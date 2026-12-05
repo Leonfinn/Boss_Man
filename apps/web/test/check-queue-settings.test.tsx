@@ -49,7 +49,7 @@ describe("Checks in Settings", () => {
       }),
     );
     render(<CheckQueueSetting />);
-    const field = (await screen.findByLabelText(/Background lane gives way for/)) as HTMLInputElement;
+    const field = (await screen.findByLabelText(/Background checks give way for/)) as HTMLInputElement;
     expect(field.value).toBe("120");
     const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
     for (const bad of ["", "1441", "-5", "1.5"]) {
@@ -65,7 +65,7 @@ describe("Checks in Settings", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(view)));
     render(<CheckQueueSetting />);
     await screen.findByLabelText(/Checks at once/);
-    expect(screen.queryByLabelText(/Background lane gives way for/)).toBeNull();
+    expect(screen.queryByLabelText(/Background checks give way for/)).toBeNull();
   });
 
   it("won't save slots outside 1 to 8, and warns about a runner too old for queued checks", async () => {

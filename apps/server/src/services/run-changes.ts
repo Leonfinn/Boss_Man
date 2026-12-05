@@ -1,15 +1,19 @@
-// Whether a run changed anything (BOS-3441, design BOS-3438 section 9.1). A wake reason whose runs change nothing
-// 9 times in 10 is a check, and a check moves into code; this is the evidence for that rule. The flag is worked out once,
-// when the run ends, from the records the run left on the board: a ticket moved, a reply, a nudge, a card raised or
-// answered, a commit, a wiki write, a check requested, a review given, a plan or file attached.
+// What a run changed, and of what kind (BOS-3441, BOS-3705; design BOS-3438 section 9.1). A wake reason whose runs change
+// nothing 9 times in 10 is a check, and a check moves into code; this is the evidence for that rule. The reading is worked
+// out once, when the run ends, from the records the run left on the board:
+//   - a record keyed by the run's id (a ticket or chat reply, a wiki write, a file or link attached, a Scrum Master action)
+//     is credited to that run, whatever else ran at the same time;
+//   - a record that carries only the agent and a time (a ticket move, a nudge, a card, a check request, a review) is
+//     credited to the run whose window it falls in: the earliest run of that agent that started at or before it and had not
+//     ended by it. Two overlapping runs of one agent therefore never share one record's credit.
+// A run whose only records are notes (a ticket reply, a chat answer) counts as look-only ("note"); every other kind is work.
 import { and, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, decisions, nudges, ownerChatMessages, reviewRequests, runs, ticketArtifacts, ticketMessages, tickets, watchdogActions, wikiRevisions } from "../db/schema.js";
 
-/** What a run did, named by the record that shows it. */
+/** What a run did, named by the kind of record that shows it. "note" is a ticket reply or a chat answer: it only looked. */
 export type RunChange =
-  | "reply"
-  | "chat_reply"
+  | "note"
   | "wiki_write"
   | "artifact"
   | "scrum_master_action"
@@ -22,10 +26,15 @@ export type RunChange =
   | "review"
   | "commit";
 
+/** The kinds that count as work: anything but a note. A run whose change kind is not work only looked. */
+export function isWorkChange(kind: RunChange | null | undefined): boolean {
+  return kind != null && kind !== "note";
+}
+
 /**
  * Activity kinds an agent's own act leaves, with the agent on the row. "state" is a ticket move (ticket-moves.ts),
- * "assigned" a reassignment, "ticket_created" a new ticket. A "message" row is also a reply, but the ticket message
- * itself (keyed by the run) says so more exactly, so it is not counted here.
+ * "assigned" a reassignment, "ticket_created" a new ticket. A "message" row is a ticket reply; the ticket message
+ * itself is keyed by the run, so it is read there.
  */
 const ACTIVITY_CHANGES: Array<{ kind: string; change: RunChange }> = [
   { kind: "state", change: "ticket_move" },
@@ -33,12 +42,11 @@ const ACTIVITY_CHANGES: Array<{ kind: string; change: RunChange }> = [
   { kind: "ticket_created", change: "ticket_created" },
 ];
 
+type Span = { id: string; startedAt: Date; endedAt: Date | null };
+
 /**
- * The first thing the run changed, or null when its records show nothing. Records that carry the run's id are matched
- * on it. The rest (a ticket move, a nudge, a card, a check request, a review, a commit) carry only the agent and a time,
- * so they count when they were made at or after the run started: this runs at the run's end, so nothing later exists
- * yet. A run that overlaps another run of the same agent can be given that run's changes; the flag is a measure over
- * many runs, not a proof for one.
+ * The kind of change the run made, or null when its records show nothing. A work change outranks a note, and a note is
+ * returned only when that is all there is.
  */
 export async function runChange(db: Db, runId: string): Promise<RunChange | null> {
   const [run] = await db.select({ companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, startedAt: runs.startedAt }).from(runs).where(eq(runs.id, runId));
@@ -46,11 +54,10 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
   const since = run.startedAt;
   const agentId = run.agentId;
 
-  // Records keyed by the run.
+  // Records keyed by the run: they belong to it alone, so two overlapping runs cannot share them.
   const [reply] = await db.select({ id: ticketMessages.id }).from(ticketMessages).where(and(eq(ticketMessages.runId, runId), eq(ticketMessages.author, "agent"))).limit(1);
-  if (reply) return "reply";
   const [chat] = await db.select({ id: ownerChatMessages.id }).from(ownerChatMessages).where(and(eq(ownerChatMessages.runId, runId), eq(ownerChatMessages.role, "assistant"))).limit(1);
-  if (chat) return "chat_reply";
+  const note = reply !== undefined || chat !== undefined;
   const [wiki] = await db.select({ id: wikiRevisions.id }).from(wikiRevisions).where(eq(wikiRevisions.runId, runId)).limit(1);
   if (wiki) return "wiki_write";
   const [artifact] = await db.select({ id: ticketArtifacts.id }).from(ticketArtifacts).where(eq(ticketArtifacts.runId, runId)).limit(1);
@@ -58,46 +65,66 @@ export async function runChange(db: Db, runId: string): Promise<RunChange | null
   const [watchdog] = await db.select({ id: watchdogActions.id }).from(watchdogActions).where(eq(watchdogActions.actorRunId, runId)).limit(1);
   if (watchdog) return "scrum_master_action";
 
+  // Every run of this agent, ordered by start (then id): a record made at a time belongs to the earliest run that had
+  // started and not yet ended, so two overlapping runs of one agent never both claim it. Only the agent held as a value
+  // up front, so the commit branch below reads it too.
+  const mine: Span[] = agentId
+    ? await db.select({ id: runs.id, startedAt: runs.startedAt, endedAt: runs.endedAt }).from(runs).where(and(eq(runs.companyId, run.companyId), eq(runs.agentId, agentId))).orderBy(runs.startedAt, runs.id)
+    : [];
+  const ownIndex = mine.findIndex((r) => r.id === runId);
+  const owns = (at: Date) => {
+    const first = mine.findIndex((r) => r.startedAt.getTime() <= at.getTime() && (r.endedAt === null || r.endedAt.getTime() >= at.getTime()));
+    return first !== -1 && first === ownIndex;
+  };
+
   if (agentId) {
+    // The company and the time lead, so this reads the activity_company_at index over the run's own span.
     for (const { kind, change } of ACTIVITY_CHANGES) {
-      // The company and the time lead, so this reads the activity_company_at index over the run's own span, not the whole table.
-      const [row] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, run.companyId), gte(activity.at, since), eq(activity.agentId, agentId), eq(activity.kind, kind))).limit(1);
-      if (row) return change;
+      const candidates = await db
+        .select({ id: activity.id, at: activity.at })
+        .from(activity)
+        .where(and(eq(activity.companyId, run.companyId), gte(activity.at, since), eq(activity.agentId, agentId), eq(activity.kind, kind)))
+        .orderBy(activity.at)
+        .limit(50);
+      if (candidates.some((c) => owns(c.at))) return change;
     }
-    const [nudge] = await db.select({ id: nudges.id }).from(nudges).where(and(eq(nudges.fromAgentId, agentId), eq(nudges.dropped, false), gte(nudges.createdAt, since))).limit(1);
-    if (nudge) return "nudge";
+    const nudgesHere = await db.select({ id: nudges.id, at: nudges.createdAt }).from(nudges).where(and(eq(nudges.fromAgentId, agentId), eq(nudges.dropped, false), gte(nudges.createdAt, since))).orderBy(nudges.createdAt).limit(50);
+    if (nudgesHere.some((c) => owns(c.at))) return "nudge";
     // A permission card is the run asking to be let do something, not something it did.
-    const [raised] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.raisedByAgentId, agentId), sql`${decisions.kind} <> 'permission'`, gte(decisions.createdAt, since))).limit(1);
-    if (raised) return "card_raised";
-    const [answered] = await db
-      .select({ id: decisions.id })
+    const raised = await db.select({ id: decisions.id, at: decisions.createdAt }).from(decisions).where(and(eq(decisions.raisedByAgentId, agentId), sql`${decisions.kind} <> 'permission'`, gte(decisions.createdAt, since))).orderBy(decisions.createdAt).limit(50);
+    if (raised.some((c) => owns(c.at))) return "card_raised";
+    const answered = await db
+      .select({ id: decisions.id, at: decisions.answeredAt })
       .from(decisions)
-      .where(and(isNotNull(decisions.answeredAt), gte(decisions.answeredAt, since), sql`${decisions.context}->'settled'->>'agentId' = ${agentId}`))
-      .limit(1);
-    if (answered) return "card_answered";
-    const [check] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.requestedBy, agentId), gte(checkJobs.queuedAt, since))).limit(1);
-    if (check) return "check_request";
-    const [review] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.reviewerAgentId, agentId), isNotNull(reviewRequests.decidedAt), gte(reviewRequests.decidedAt, since))).limit(1);
-    if (review) return "review";
+      .where(and(sql`${decisions.answeredAt} is not null`, gte(decisions.answeredAt, since), sql`${decisions.context}->'settled'->>'agentId' = ${agentId}`))
+      .orderBy(decisions.answeredAt)
+      .limit(50);
+    if (answered.some((c) => c.at !== null && owns(c.at))) return "card_answered";
+    const checks = await db.select({ id: checkJobs.id, at: checkJobs.queuedAt }).from(checkJobs).where(and(eq(checkJobs.requestedBy, agentId), gte(checkJobs.queuedAt, since))).orderBy(checkJobs.queuedAt).limit(50);
+    if (checks.some((c) => owns(c.at))) return "check_request";
+    const reviews = await db.select({ id: reviewRequests.id, at: reviewRequests.decidedAt }).from(reviewRequests).where(and(eq(reviewRequests.reviewerAgentId, agentId), sql`${reviewRequests.decidedAt} is not null`, gte(reviewRequests.decidedAt, since))).orderBy(reviewRequests.decidedAt).limit(50);
+    if (reviews.some((c) => c.at !== null && owns(c.at))) return "review";
   }
-  // A commit: the sweep saw the ticket's branch head change after the run began.
-  if (run.ticketId) {
-    const [moved] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, run.ticketId), isNotNull(tickets.progressHead), isNotNull(tickets.progressAt), gte(tickets.progressAt, since))).limit(1);
-    if (moved) return "commit";
+  // A commit the sweep saw on the ticket's branch head while the run was going. The sweep stores only the head and its
+  // time (no run id), so this is the one record that cannot name its run; a run is given it only when it holds the window.
+  if (agentId && run.ticketId) {
+    const [ticket] = await db.select({ at: tickets.progressAt }).from(tickets).where(and(eq(tickets.id, run.ticketId), isNotNull(tickets.progressHead), isNotNull(tickets.progressAt), gte(tickets.progressAt, since))).limit(1);
+    if (ticket?.at && owns(ticket.at)) return "commit";
   }
-  return null;
+  return note ? "note" : null;
 }
 
 /**
- * Sets `runs.changed_anything` for a run that has just ended, once: a later end event for the same run (a runner's
- * resend) keeps the first reading.
+ * Sets `runs.changed_anything` and `runs.change_kind` for a run that has just ended, once: a later end event for the same
+ * run (a runner's resend) keeps the first reading.
  */
 export async function recordRunChange(db: Db, runId: string): Promise<void> {
   const [row] = await db.select({ changedAnything: runs.changedAnything }).from(runs).where(eq(runs.id, runId));
   if (!row || row.changedAnything !== null) return;
-  const changed = (await runChange(db, runId)) !== null;
+  const kind = await runChange(db, runId);
+  const changed = isWorkChange(kind);
   // Only while still unread, so two end paths racing keep the first reading.
-  await db.update(runs).set({ changedAnything: changed }).where(and(eq(runs.id, runId), isNull(runs.changedAnything)));
+  await db.update(runs).set({ changedAnything: changed, changeKind: kind }).where(and(eq(runs.id, runId), isNull(runs.changedAnything)));
 }
 
 /**

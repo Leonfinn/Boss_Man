@@ -128,6 +128,70 @@ describe("search box (BOS-2192)", () => {
   });
 });
 
+// BOS-3625: the box is aria-modal, so Tab and Shift+Tab stay inside it, and Escape closes it and puts
+// focus back on the sidebar's Search button.
+describe("search box keeps focus inside and returns it (BOS-3625)", () => {
+  const press = (from: Element, key: string, shiftKey = false) => {
+    fireEvent.keyDown(from, { key, shiftKey });
+    return document.activeElement;
+  };
+
+  it("Tab stays inside the open box and Escape gives focus back to the Search button", async () => {
+    server();
+    window.location.hash = "#/dashboard";
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Main" });
+    const searchBtn = await screen.findByRole("button", { name: SEARCH_LABEL });
+    // Reach it the way a keyboard user does, then press Enter.
+    searchBtn.focus();
+    expect(document.activeElement).toBe(searchBtn);
+    await waitFor(() => {
+      if (!screen.queryByRole("dialog", { name: "Search" })) ctrlK();
+      expect(screen.getByRole("dialog", { name: "Search" })).toBeTruthy();
+    });
+    const dialog = screen.getByRole("dialog", { name: "Search" });
+    const box = screen.getByRole("combobox", { name: SEARCH_LABEL });
+    expect(document.activeElement).toBe(box);
+    // Many Tabs: focus never leaves the dialog, and it comes back round to the box.
+    let at: Element | null = document.activeElement;
+    for (let i = 0; i < 8; i++) {
+      at = press(at!, "Tab");
+      expect(dialog.contains(at)).toBe(true);
+    }
+    // One more Tab comes back round to the box.
+    expect(press(at!, "Tab")).toBe(box);
+    // Shift+Tab from the box wraps to the last control inside, not to the page behind.
+    fireEvent.keyDown(box, { key: "Tab", shiftKey: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(box);
+    // Escape anywhere in the box closes it and focus is back on the Search button.
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(searchBtn));
+  });
+
+  it("Tab wraps round Close back to the box, and Escape on an open box returns focus to its opener", async () => {
+    server();
+    const opener = document.createElement("button");
+    opener.textContent = "Open search";
+    document.body.append(opener);
+    opener.focus();
+    render(<SearchPalette companyId="c1" go={() => {}} />);
+    act(() => void window.dispatchEvent(new Event("bm-open-search")));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    // Shift+Tab off the last control inside (Clear) steps back to Close, never out to the page behind.
+    const clear = within(dialog).getByRole("button", { name: "Clear" });
+    clear.focus();
+    fireEvent.keyDown(clear, { key: "Tab", shiftKey: true });
+    expect(within(dialog).getByRole("button", { name: "Close" })).toBe(document.activeElement);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+    opener.remove();
+  });
+});
+
 describe("features, decisions and runs in the search box (BOS-2326)", () => {
   const MORE: SearchResults = {
     ...RESULTS,

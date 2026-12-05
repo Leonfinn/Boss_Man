@@ -48,6 +48,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
+import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
@@ -192,6 +193,8 @@ async function ownCheckLive(db: Db, ticketId: string, agentId: string) {
 
 /** Wakes held for a full subscription window: re-checked every pass, so adding or reordering an account releases them (BOS-449). */
 const QUOTA_HOLD_LIKE = "subscription % nearly used up%";
+/** Held for a nearly used-up window or a used-up account (BOS-3701): both are looked at again every pass. */
+const quotaHeldSql = () => sql`(coalesce(${wakes.statusReason}, '') like ${QUOTA_HOLD_LIKE} or coalesce(${wakes.statusReason}, '') like ${USED_UP_LIKE})`;
 
 /**
  * Why a closed ticket's wake is dropped (BOS-256). A wake that waited for a reason (quiet hours, the
@@ -459,6 +462,8 @@ export function schedulerService(
   async function hasRoom(fundingSourceId: string): Promise<boolean> {
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
     if (!source) return false;
+    // A used-up account (BOS-3701) has no room until its reset, whatever its last reading said.
+    if (usedUpView(source, now()).state !== "free") return false;
     const samples = await latestQuotaWindows(source);
     if (samples.length === 0) return false;
     return holdingWindows(source, samples, now()).length === 0;
@@ -1526,7 +1531,7 @@ export function schedulerService(
         .innerJoin(agents, eq(agents.id, wakes.agentId))
         .where(
           and(
-            or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t)), sql`coalesce(${wakes.statusReason}, '') not like ${QUOTA_HOLD_LIKE}`)),
+            or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t)), sql`not ${quotaHeldSql()}`)),
             sql`coalesce(${wakes.statusReason}, '') <> 'agent paused'`,
             ne(wakes.reason, CHAT_REASON),
             notInArray(wakes.reason, [...REPLY_LANE_REASONS]),
@@ -1590,15 +1595,26 @@ export function schedulerService(
         .orderBy(desc(runs.startedAt))
         .limit(20);
       const lastFail = recent.findIndex((r) => /error:.*(usage limit|rate limit|weekly limit|5-hour limit|five-hour limit|quota|limit reached|authentication|unauthori[sz]ed|forbidden|identity verification|invalid api key|credit balance)/i.test(r.outcome ?? ""));
-      if (lastFail !== -1 && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) return false;
+      // BOS-3701: a usage-limit refusal is tracked by the used-up hold below, per account, so a CEO whose ranked list still
+      // has an account with room can run; the run history decides only for login problems and an agent with no account set.
+      const trackedByHold = lastFail !== -1 && !!ceo.fundingSourceId && !isInfiniteModel(ceo.model) && !!usedUpLimit(recent[lastFail]!.outcome);
+      if (lastFail !== -1 && !trackedByHold && !recent.slice(0, lastFail).some((r) => r.endedAt && !/^(error|lost|interrupted)/i.test(r.outcome ?? ""))) return false;
       // The account test the scheduler uses for a routine run: soft hold only, and no window at its limit.
       // A CEO on an Infinite-mode model is never held by the quota (BOS-279), so the plan's reading doesn't stop it.
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          const samples = await latestQuotaWindows(source);
-          const full = holdingWindows(source, samples, now());
-          if (full.length && (source.quotaOverage !== "all" || full.some((s) => s.utilization >= 1))) return false;
+          // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
+          // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
+          const accounts = await accountsFor(db, source);
+          if (holdOf(accounts, now())) return false;
+          let room = false;
+          for (const a of accounts) {
+            if (usedUpView(a, now()).state !== "free") continue;
+            const full = holdingWindows(a, await latestQuotaWindows(a), now());
+            if (!(full.length && (a.quotaOverage !== "all" || full.some((s) => s.utilization >= 1)))) room = true;
+          }
+          if (!room) return false;
         }
       }
       return true;
@@ -2066,7 +2082,7 @@ export function schedulerService(
       const queue = await db
         .select()
         .from(wakes)
-        .where(or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t), like(wakes.statusReason, QUOTA_HOLD_LIKE)))))
+        .where(or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t), quotaHeldSql()))))
         .orderBy(desc(wakes.priority), asc(wakes.createdAt));
       if (queue.length === 0) return result;
       // Priority order, but a wake Boss Man scheduled or an agent started gains 1 for every 15 minutes
@@ -2443,6 +2459,31 @@ export function schedulerService(
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
         const holdApplies = w.priority < limits.highPriority || (w.priority < OWNER_OVERRIDE_PRIORITY && wakeClassOf(w) !== "waiting") || !!urgentTicket?.urgent;
         let onSource: string | undefined;
+        // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
+        // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
+        // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
+        // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
+        const usedUpSkip = new Set<string>();
+        let usedUpProbe: typeof fundingSources.$inferSelect | null = null;
+        if (agent?.fundingSourceId && !isChat && !isInfiniteModel(agent.model)) {
+          const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+          const accounts = own ? await accountsFor(db, own) : [];
+          const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
+          for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
+          if (accounts.length && usedUpSkip.size === accounts.length) {
+            const probe = views.find((x) => x.v.state === "probe");
+            if (probe) {
+              usedUpProbe = probe.a;
+              usedUpSkip.delete(probe.a.id);
+            } else {
+              const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: typeof fundingSources.$inferSelect; until: Date; resetAt: Date; known: boolean } | null);
+              if (first) {
+                await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
+                continue;
+              }
+            }
+          }
+        }
         if (agent?.fundingSourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
@@ -2456,6 +2497,11 @@ export function schedulerService(
             const accounts = usable.length ? usable : [source];
             const checked: { source: typeof source; rank: number; passes: boolean; hasRoom: boolean; full: Awaited<ReturnType<typeof latestQuotaWindows>> }[] = [];
             for (const a of accounts) {
+              // A used-up account (BOS-3701) can take no run of any kind: it is never picked.
+              if (usedUpSkip.has(a.id)) {
+                checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: false, hasRoom: false, full: [] });
+                continue;
+              }
               const samples = await latestQuotaWindows(a);
               const full = holdingWindows(a, samples, t);
               // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past
@@ -2463,7 +2509,9 @@ export function schedulerService(
               checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full });
             }
             const picked = pickAccount(checked);
-            if (holdApplies && !picked) {
+            // A used-up account's probe (BOS-3701) is the test of the account itself: BOS-463's made-up "full" reading
+            // from the refusal must not stop it.
+            if (holdApplies && !usedUpProbe && !picked) {
               // Every account is full: wait for the one that frees up first.
               const resets = checked.map((c) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null));
               const until = resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
@@ -2477,7 +2525,7 @@ export function schedulerService(
             }
             if (pool.length) {
               // High-priority work that skips the hold still lands on a account with room, else the agent's own.
-              const chosenId = (picked ?? source).id;
+              const chosenId = (picked ?? accounts.find((a) => !usedUpSkip.has(a.id)) ?? source).id;
               onSource = chosenId;
               // Only ordinary work says which account new runs use. An urgent ticket may pass a
               // threshold that holds everyone else, so it can land on a different account; letting it
@@ -2487,6 +2535,15 @@ export function schedulerService(
           }
         }
 
+        // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
+        // another hold stops never uses it up. Exactly one wake per account wins it; the rest wait for the next one.
+        if (usedUpProbe) {
+          if (!(await claimProbe(db, usedUpProbe, t))) {
+            await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
+            continue;
+          }
+          onSource = usedUpProbe.id;
+        }
         const launched = await launch(w, onSource);
         if (!launched.ok) {
           // Another pass already took it; leave its state alone.

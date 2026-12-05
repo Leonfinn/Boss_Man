@@ -18,7 +18,7 @@ import { record } from "./activity.js";
 import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { blocksClass } from "./update-waits.js";
+import { WAIT_RULES, blocksClass } from "./update-waits.js";
 import { agedTier, retierWaiting, setTrainLaneAge, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
@@ -569,13 +569,18 @@ export function checkQueue(db: Db) {
     // pre-review checks. The update waits only on merge checks and agent runs (deploy-wait counts nothing on a worker), a
     // worker holds no secrets and does no merges, and a quick check cut off by the restart goes back in line (requeueWorker
     // when its socket drops) and costs about 11 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
-    const held = (await softHold(db, now)).on;
+    const soft = await softHold(db, now);
+    const held = soft.on;
     const worker = isWorker(machine) ? machine.workerId : null;
     const policy = opts.policy ?? DEFAULT_SLOT_POLICY;
     const no = (declined: CheckDecline | null): ClaimResult => ({ jobs: [], declined: opts.dedicatedOnly ? null : declined });
     const ofCompany = (await servable(now, limit >= 2)).filter((j) => !companyId || j.companyId === companyId);
+    // BOS-3654: in the update's standby window (the update is live) the company runner may still run `runnerQuick` quick
+    // checks at once; every other phase parks it. A runner update queued behind the window holds the runner on its own
+    // (BOS-2786's wrap-up, read by the dispatcher), so these never stretch a runner drain either.
+    const runnerQuick = soft.on && !worker && soft.phase === "window" ? (WAIT_RULES["server-window"].runnerQuick ?? 0) : 0;
     // BOS-2058: what the hold stops is the table's `blocks` for the server wait, the same list its quiet test counts.
-    if (held && (!worker || blocksClass("server-quiet", "quick-check-worker"))) return no(ofCompany[0] ? declineOf(ofCompany[0], "update_hold", "new checks are paused for a server update", true) : null);
+    if (held && !runnerQuick && (!worker || blocksClass("server-quiet", "quick-check-worker"))) return no(ofCompany[0] ? declineOf(ofCompany[0], "update_hold", "new checks are paused for a server update", true) : null);
     // BOS-1436: `skip` leaves out jobs this machine couldn't get the code for, so they go elsewhere instead of looping.
     // BOS-2108: `quickOnly` is the runner drain's rule for a worker (the dispatcher reads it from WAIT_RULES): quick checks only.
     const longHeld = held || !!opts.quickOnly;
@@ -604,12 +609,15 @@ export function checkQueue(db: Db) {
     // concurrent claim can use it up between this read and the update below. Their use does not change while this machine claims.
     const use = await useOn(tx as unknown as Db, onMachine);
     if (use.merge + use.check >= limit) return { jobs: [], declined: null };
+    // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
+    const windowRoom = runnerQuick ? runnerQuick - (use.check - use.longCheck) : Infinity;
+    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's standby window", true));
     const quickWaits = candidates.some((j) => !isLong(j));
     let otherQuickRoom = 0;
     if (quickWaits) for (const o of opts.others ?? []) otherQuickRoom += quickRoom(o.limit, o.policy, await useOn(tx as unknown as Db, machineCond(o.workerId, companyId)), o.quickOnly);
     const claimed: CheckJob[] = [];
     for (const j of candidates) {
-      if (use.merge + use.check >= limit) break;
+      if (use.merge + use.check >= limit || claimed.length >= windowRoom) break;
       if (!admits(limit, policy, use, j, { quickWaits, dedicatedOnly: opts.dedicatedOnly, otherQuickRoom })) continue;
       // Guarded on state so two callers can't both start the same job.
       const [row] = await tx
