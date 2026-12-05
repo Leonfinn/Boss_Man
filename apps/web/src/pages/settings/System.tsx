@@ -871,7 +871,8 @@ export function stagingCheckWords(result: string): string {
   if (result === "skipped") return "skipped";
   return `ended in a way this page has no words for (reference: ${result.replace(/_/g, " ")})`;
 }
-/** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */export function cancelWrapLine(updateWaiting: boolean): string {
+/** What the page says after "Cancel wrap-up": who was told what, and what happens to the update next (BOS-3437). */
+export function cancelWrapLine(updateWaiting: boolean): string {
   return updateWaiting
     ? "Wrap-up cancelled. The agents that were asked to wrap up are not asked again: they carry on and finish by themselves. The runner update is still waiting for them to finish, and goes ahead once they have. New runs start again after it."
     : "Wrap-up cancelled. New runs start again. The agents that were asked to wrap up carry on and finish by themselves.";

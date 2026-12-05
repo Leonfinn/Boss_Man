@@ -27,11 +27,14 @@ function ownerFacingText(file: string): string {
     .join("\n");
   // Drop <code className="mono">…</code> contents: they are the technical name or a command the owner copies.
   const withoutCopyBoxes = withoutComments.replace(/<code[^>]*>[\s\S]*?<\/code>/g, "");
+  // Drop class names (className="…" / className={`…`}): a CSS class is not text on the screen. The template form
+  // contains ${…}, so allow one level of nested braces.
+  const withoutClassNames = withoutCopyBoxes.replace(/className=(?:"[^"]*"|\{(?:[^{}]|\{[^{}]*\})*\})/g, "");
   const literals: string[] = [];
   const jsxText = /(?:>|\{)(\s*[A-Za-z][^<>{}]*?)(?=<|\{)/g;
-  for (const m of withoutCopyBoxes.matchAll(jsxText)) literals.push(m[1] ?? "");
-  for (const m of withoutCopyBoxes.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"/g)) literals.push(m[1] ?? "");
-  for (const m of withoutCopyBoxes.matchAll(/`([^`\\]*(?:\\.[^`\\]*)*)`/g)) literals.push(m[1] ?? "");
+  for (const m of withoutClassNames.matchAll(jsxText)) literals.push(m[1] ?? "");
+  for (const m of withoutClassNames.matchAll(/"([^"\\]*(?:\\.[^"\\]*)*)"/g)) literals.push(m[1] ?? "");
+  for (const m of withoutClassNames.matchAll(/`([^`\\]*(?:\\.[^`\\]*)*)`/g)) literals.push(m[1] ?? "");
   return literals.join("\n");
 }
 
@@ -135,8 +138,8 @@ describe("Settings → This server: the two server copies (BOS-3647)", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url.endsWith("/api/health")) return json({ role: "leader", version: "1", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z", copy: "blue" });
-        if (url.endsWith("/api/bluegreen")) return json({ enabled: true, self: "blue", copies: [{ copy: "blue", up: true, role: "leader", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z" }, { copy: "green", up: false, role: null, commit: null, startedAt: null }] });
+        if (url.endsWith("/api/health")) return json({ role: "leader", version: "1", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z", colour: "blue" });
+        if (url.endsWith("/api/bluegreen")) return json({ enabled: true, self: "blue", colours: [{ colour: "blue", up: true, role: "leader", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z" }, { colour: "green", up: false, role: null, commit: null, startedAt: null }] });
         if (url.endsWith("/api/daily-backup")) return json({ lastAt: "2026-11-30T09:00:00.000Z", failed: null, stale: false });
         return json([]);
       }),
@@ -151,8 +154,8 @@ describe("Settings → This server: the two server copies (BOS-3647)", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url.endsWith("/api/health")) return json({ role: "standby", version: "1", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z", copy: "green" });
-        if (url.endsWith("/api/bluegreen")) return json({ enabled: true, self: "green", copies: [{ copy: "blue", up: true, role: "leader", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z" }, { copy: "green", up: false, role: "standby", commit: null, startedAt: null }] });
+        if (url.endsWith("/api/health")) return json({ role: "standby", version: "1", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z", colour: "green" });
+        if (url.endsWith("/api/bluegreen")) return json({ enabled: true, self: "green", colours: [{ colour: "blue", up: true, role: "leader", commit: "abc1234def", startedAt: "2026-11-30T09:00:00.000Z" }, { colour: "green", up: false, role: "standby", commit: null, startedAt: null }] });
         if (url.endsWith("/api/daily-backup")) return json({ lastAt: "2026-11-30T09:00:00.000Z", failed: null, stale: false });
         return json([]);
       }),
