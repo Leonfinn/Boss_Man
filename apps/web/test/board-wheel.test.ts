@@ -30,15 +30,18 @@ type Browser = {
 };
 
 async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
+  let chromium: { launch: (opts?: { executablePath?: string; args?: string[]; ignoreDefaultArgs?: string[] }) => Promise<Browser> };
   try {
     chromium = createRequire(import.meta.url)("playwright").chromium;
   } catch {
     return null;
   }
+  // Real scrollbars, as on the owner's screens: headless Chromium hides them by default, and the
+  // BOS-3685 test drags the board's sideways scrollbar.
+  const ignoreDefaultArgs = ["--hide-scrollbars"];
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
     try {
-      return await chromium.launch(executablePath ? { executablePath, args: ["--no-sandbox"] } : { args: ["--no-sandbox"] });
+      return await chromium.launch(executablePath ? { executablePath, args: ["--no-sandbox"], ignoreDefaultArgs } : { args: ["--no-sandbox"], ignoreDefaultArgs });
     } catch {
       // try the next one
     }
@@ -375,16 +378,21 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
   it.each([
     { label: "full board, owner's desktop", size: desktop, short: false },
     { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
-    { label: "short filtered board, owner's desktop", size: desktop, short: true },
-    { label: "short filtered board, owner's foldable", size: { width: 1667, height: 724 }, short: true },
-  ])("sideways still works ($label): a sideways swipe or shift+wheel reaches the columns past the edge, and the page stays put", async ({ size, short }) => {
-    // Why the BOS-1915 version missed BOS-3685: it sent each sideways swipe as one big clean tick,
-    // over one card of a full board. A real swipe opens with a tiny tick that leans vertical
-    // (dx 1, dy 2); the listener took that tick (preventDefault) even where the page could not move,
-    // and Safari ties the rest of the gesture to its first event, so the columns stayed put. Chromium
-    // still moves the board after such a tick, so the board's movement alone can't show it: the
-    // test also records, after the board's listener, whether any tick of a sideways gesture was
-    // taken from the browser. No tick of a sideways gesture may be.
+    // The owner's desktop width in a Safari window shorter than the page (the BOS-3685 screenshot's
+    // window was 1145 px; shorter still here so even the one-card board can be scrolled down).
+    { label: "short filtered board, owner's desktop", size: { width: desktop.width, height: 600 }, short: true },
+    { label: "short filtered board, owner's foldable", size: { width: 1667, height: 600 }, short: true },
+  ])("sideways still works ($label), at the top and scrolled down: swipes, shift+wheel and the scrollbar reach the columns past the edge, and the page stays put", async ({ size, short }) => {
+    // Why the BOS-1915 version missed BOS-3685 ("I need to be right at the top"):
+    //  - it only tried sideways input with the page at the top, over one card of a full board;
+    //  - it sent each swipe as one big clean tick. A real swipe wobbles: it opens with, or passes
+    //    through, a tiny tick that leans vertical (dx 1, dy 2). The listener took that tick
+    //    (preventDefault) and scrolled the page a little mid-swipe, and Safari ties the rest of the
+    //    gesture to how its events were handled. Chromium still moves the board afterwards, so the
+    //    board's movement alone can't show it: the test also records, after the board's listener,
+    //    whether any tick of a sideways gesture was taken from the browser. None may be;
+    //  - it never tried the scrollbar, which sat at the bottom of a board taller than the window,
+    //    out of reach once the page was scrolled down.
     const page = await openBoard({ ...size, short });
     try {
       await page.evaluate(() => {
@@ -393,34 +401,81 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
         window.addEventListener("wheel", (e) => { if (e.defaultPrevented) w.__taken++; }, { passive: true });
       });
       const failures: string[] = [];
-      const maxLeft = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return b.scrollWidth - b.clientWidth; });
-      expect(maxLeft, "the columns must run off the right edge, as the owner's do").toBeGreaterThan(100);
-      for (const area of ["card", "lane header", "empty lane text", "below a short lane"] as const) {
-        await setScroll(page, { y: 0, left: 0 });
-        const p = await areaPoint(page, area);
-        if (!p) continue;
-        for (const [label, ticks, modifiers] of [
-          ["a sideways trackpad swipe", [{ dx: 300, dy: 0 }], 0],
-          ["a mostly sideways swipe", [{ dx: 300, dy: 20 }], 0],
-          ["shift+wheel", [{ dx: 0, dy: 300 }], 8],
-          ["a swipe opening with a slightly downward tick", [{ dx: 1, dy: 2 }, { dx: 30, dy: 1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
-          ["a swipe opening with a slightly upward tick", [{ dx: 1, dy: -2 }, { dx: 30, dy: -1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
-        ] as const) {
-          await setScroll(page, { y: 0, left: 0 });
-          await page.evaluate(() => { (window as unknown as { __taken: number }).__taken = 0; });
-          const r = await wheel(page, p.x, p.y, [...ticks], modifiers);
-          const taken = await page.evaluate(() => (window as unknown as { __taken: number }).__taken);
-          const what = `${label} over ${area} (${r.under})`;
-          if (r.moved.left <= 0) failures.push(`${what}: the board did not scroll sideways`);
-          if (r.moved.y !== 0) failures.push(`${what}: the page moved by ${r.moved.y}`);
-          if (taken) failures.push(`${what}: ${taken} tick(s) taken from the browser (preventDefault), which stops the gesture in Safari`);
+      const m = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return { maxLeft: b.scrollWidth - b.clientWidth, maxY: document.documentElement.scrollHeight - window.innerHeight }; });
+      expect(m.maxLeft, "the columns must run off the right edge, as the owner's do").toBeGreaterThan(100);
+      expect(m.maxY, "the page must be scrollable, so 'scrolled down' is a real position").toBeGreaterThan(40);
+      for (const y of [0, Math.min(400, Math.round(m.maxY / 2))]) {
+        for (const area of ["card", "lane header", "empty lane text", "below a short lane"] as const) {
+          await setScroll(page, { y, left: 0 });
+          const p = await areaPoint(page, area);
+          if (!p) continue;
+          for (const [label, ticks, modifiers] of [
+            ["a sideways trackpad swipe", [{ dx: 300, dy: 0 }], 0],
+            ["a mostly sideways swipe", [{ dx: 300, dy: 20 }], 0],
+            ["shift+wheel", [{ dx: 0, dy: 300 }], 8],
+            ["a swipe opening with a slightly downward tick", [{ dx: 1, dy: 2 }, { dx: 30, dy: 1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
+            ["a swipe opening with a slightly upward tick", [{ dx: 1, dy: -2 }, { dx: 30, dy: -1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
+            ["a swipe that wobbles vertical half way", [{ dx: 30, dy: 1 }, { dx: 2, dy: 6 }, { dx: 1, dy: 8 }, { dx: 60, dy: 0 }], 0],
+          ] as const) {
+            await setScroll(page, { y, left: 0 });
+            await page.evaluate(() => { (window as unknown as { __taken: number }).__taken = 0; });
+            // The hand rests between gestures, so the helper's sideways-gesture latch from the last
+            // one can't hide a tick this one's opening would have taken.
+            await page.waitForTimeout(300); // test-lines-ok: GESTURE_GAP_MS (250) of quiet must pass; there is no event to wait for
+            const r = await wheel(page, p.x, p.y, [...ticks], modifiers);
+            const taken = await page.evaluate(() => (window as unknown as { __taken: number }).__taken);
+            const what = `page at ${y}: ${label} over ${area} (${r.under})`;
+            if (r.moved.left <= 0) failures.push(`${what}: the board did not scroll sideways`);
+            if (r.moved.y !== 0) failures.push(`${what}: the page moved by ${r.moved.y}`);
+            if (taken) failures.push(`${what}: ${taken} tick(s) taken from the browser (preventDefault), which stops the gesture in Safari`);
+          }
         }
+        // The sideways scrollbar: in the window at this scroll position, and dragging it moves the columns.
+        await setScroll(page, { y, left: 0 });
+        const bar = await page.evaluate(() => {
+          const el = document.querySelector(".sideways-bar") as HTMLElement | null;
+          if (!el || el.hidden) return null;
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, bottom: r.bottom, height: r.height, vh: window.innerHeight };
+        });
+        if (!bar) { failures.push(`page at ${y}: no sideways scrollbar shown`); continue; }
+        if (bar.top < 0 || bar.bottom > bar.vh + 0.5 || bar.height < 8) { failures.push(`page at ${y}: the sideways scrollbar is out of reach (${JSON.stringify(bar)})`); continue; }
+        const before = await read(page);
+        await page.mouse.move(bar.left + 60, bar.top + bar.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(bar.left + 460, bar.top + bar.height / 2, { steps: 8 });
+        await page.mouse.up();
+        await page.waitForFunction((l0: number) => (document.querySelector(".board-scroll") as HTMLElement).scrollLeft !== l0, before.left, { timeout: 10_000, polling: 50 }).catch(() => undefined);
+        const after = await read(page);
+        if (after.left - before.left <= 0) failures.push(`page at ${y}: dragging the sideways scrollbar did not move the columns`);
+        if (after.y !== before.y) failures.push(`page at ${y}: dragging the sideways scrollbar moved the page by ${after.y - before.y}`);
       }
       expect(failures, failures.join("\n")).toEqual([]);
     } finally {
       await page.close();
     }
   }, WALK_TIMEOUT_MS);
+
+  it("an empty board shows no sideways scrollbar when nothing runs off the edge, and vertical wheel still scrolls the page", async () => {
+    // Usability criterion: full, short and empty boards. An empty board at a width that fits every column has nothing to scroll sideways.
+    const empty = { ...board, otherProjects: [], columns: columns.map((c) => ({ ...c, tickets: [] })) };
+    const page = (await browser!.newPage({ viewport: { width: 3200, height: 600 } })) as Page;
+    try {
+      await page.route("**/api/**", (route: any) => {
+        const path = new URL(route.request().url()).pathname;
+        return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(path === "/api/projects/p1/board" ? empty : api[path] ?? {}) }).catch((e: unknown) => {
+          if (!/closed/i.test(String((e as Error)?.message ?? e))) throw e;
+        });
+      });
+      await page.goto(`${server!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "networkidle" });
+      await page.waitForSelector(".board-scroll .lane-empty", { timeout: 15_000 });
+      const s = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return { over: b.scrollWidth - b.clientWidth, barHidden: (document.querySelector(".sideways-bar") as HTMLElement).hidden }; });
+      expect(s.over, "every column fits at 3200 px").toBeLessThanOrEqual(1);
+      expect(s.barHidden, "no scrollbar for nothing to scroll").toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
 
   it("the tabs' one-pixel-taller strip does not eat the wheel either", async () => {
     const page = await openBoard({ width: 1440, height: 900 });

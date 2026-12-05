@@ -15,6 +15,7 @@ import { Loader } from "../components/Loader";
 import { statusLineText, type StatusLine } from "./MergeQueue";
 import { hashQuery, useHasCode, usePoll } from "../hooks";
 import { useWheelToPage } from "../wheel-to-page";
+import { SidewaysBar } from "../components/SidewaysBar";
 import { DRAFT_CHANGED, clearDraft, readDraftJson, saveFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { away } from "../server-watch";
@@ -1450,6 +1451,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
       {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
       {view !== "features" && (
+      <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
         <div className="board">
           {!board.data && current && !board.error && (
@@ -1617,6 +1619,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             );
           })}
         </div>
+      </div>
+      {/* BOS-3685: the sideways scrollbar stays at the bottom of the window while the board is on screen. */}
+      <SidewaysBar />
       </div>
       )}
     </>

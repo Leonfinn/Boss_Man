@@ -47,16 +47,23 @@ function pageCanScroll(dy: number): boolean {
 
 export function wheelToPage(board: HTMLElement): () => void {
   let takenAt = -Infinity;
+  let sidewaysAt = -Infinity;
   const onWheel = (e: WheelEvent) => {
     if (e.ctrlKey || e.shiftKey || e.defaultPrevented) return;
     const dx = pixels(e, e.deltaX);
     const dy = pixels(e, e.deltaY);
-    // BOS-3685: only clearly vertical input is taken, and only when the page can move that way.
-    // A trackpad or Magic Mouse sideways swipe often opens with a tiny tick that is a little more
-    // vertical than sideways (dx 1, dy 2). Taking that tick (preventDefault) when the page has
-    // nowhere to go, as on a board filtered down to a few cards, moved nothing, and Safari ties the
-    // rest of the gesture to its first event, so the columns stopped moving sideways.
-    if (Math.abs(dy) <= 2 * Math.abs(dx)) return; // sideways or diagonal: the board's own scroll
+    // BOS-3685: a sideways swipe on a trackpad or Magic Mouse wobbles: it often opens with, or
+    // passes through, a tiny tick that leans vertical (dx 1, dy 2). Taking such a tick
+    // (preventDefault and scroll the page) moved the page a little mid-swipe, and Safari ties the
+    // rest of the gesture to how its events were handled, so the columns stopped moving whenever
+    // the page could scroll. So: only clearly vertical ticks are taken; once a gesture has gone
+    // sideways none of its ticks is taken until the hand rests; and nothing is taken when the
+    // page has nowhere to go (a board filtered down to a few cards).
+    if (Math.abs(dy) <= 2 * Math.abs(dx)) {
+      if (Math.abs(dx) > Math.abs(dy)) sidewaysAt = e.timeStamp;
+      return; // sideways or diagonal: the board's own scroll
+    }
+    if (e.timeStamp - sidewaysAt <= GESTURE_GAP_MS) { sidewaysAt = e.timeStamp; return; } // part of a sideways gesture
     if (dx === 0 && e.timeStamp - takenAt > GESTURE_GAP_MS) return; // plain vertical: the browser already scrolls the page
     if (!pageCanScroll(dy)) return; // nothing for the page to do: leave the event to the browser
     if (innerCanScroll(e.target, board, dy)) return;
