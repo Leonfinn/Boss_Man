@@ -206,6 +206,9 @@ const LEVEL = { deployed: "note", nothing_new: "note", rejected: "flag", failed:
 /** The pass reads the host's files every time, but if they haven't changed for this long it runs anyway (BOS-414). */
 const FORCED_SYNC_MS = 60_000;
 
+/** What the owner reads when an update is asked for on an install with no updater: one sentence, no setting names. */
+const NOT_SET_UP = "Updates from this page aren't set up on this install. The install guide has the steps.";
+
 const holdSubject = (target: "server" | "runner"): HoldSubject => (target === "server" ? "server_deploy" : "runner_update");
 /** BOS-2554 (DR-076 A): what the CEO is told about a hold Boss Man just opened, and how to release it. */
 const RELEASE_HOW = `If someone else diagnoses it, link the hold to their ticket (deploy tool, action link_hold, ticketId) so its assignee can release it; only you or that assignee can. When the cause is known, call the deploy tool with action release_hold, outcome retry_safe (the same version can go out again) or do_not_retry (only a newer one), and ownerText: what was wrong and why the next step is safe, in plain words for the owner; it goes on their card.`;
@@ -415,7 +418,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const who = await diagnoser(ceo.companyId, ceo);
         if (projectId) {
           const body = [
-            `Boss Man opened this ticket by itself: the ${what} ${how}, and the next ${what} card is held off the owner's queue until the cause is known (BOS-2554). The Updates panel names you and this ticket, and says work has started only once your run has.`,
+            `Boss Man opened this ticket by itself: the ${what} ${how}, and the next ${what} card is held off the owner's queue until the cause is known. The Updates panel names you and this ticket, and says work has started only once your run has.`,
             "",
             facts,
             "",
@@ -1225,7 +1228,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (held) return { commit: held.commit, phase: "waiting", takesNewest: true };
     const s = await status();
     if (s?.result === "running" && s.target === "server") return { commit: s.to_commit, phase: "running", takesNewest: true };
-    if (wait?.phase === "window") return { commit: wait.commit ?? "", phase: "in its standby window", takesNewest: false };
+    if (wait?.phase === "window") return { commit: wait.commit ?? "", phase: "on trial", takesNewest: false };
     if (wait?.phase === "handover") return { commit: wait.commit ?? "", phase: "handing over to the runner update", takesNewest: false };
     return null;
   }
@@ -2248,7 +2251,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     stagingPending,
     /** The "Deploy to staging" button on Settings → Server and runner (owner): main's newest commit, as the host last saw it. No card: staging isn't production. */
     async deployStaging() {
-      if (!(await stagingLane())) return { error: "Staging isn't set up on this host yet: the host deployer's staging lane is off (STAGING_DIR in its host.conf, docs/22-staging.md)." } as const;
+      if (!(await stagingLane())) return { error: "Staging isn't set up on this host yet. The staging guide has the one-time steps." } as const;
       return withStagingLock(async () => {
         if ((await stagingPending()) || (await stagingStatus())?.result === "running") return { error: "A staging deploy is already queued or running. Wait for its result." } as const;
         const commit = (await available())?.tip;
@@ -2453,7 +2456,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     /** The "Deploy latest" button. Returns the open decision, or says why there is none. */
     async deployLatest() {
       const a = await available();
-      if (!dir) return { error: "Self-deploy is not set up on this install." } as const;
+      if (!dir) return { error: NOT_SET_UP } as const;
       // BOS-753: no offer is not the same as no deployer: after a deploy the host removes its offer and rewrites it next tick.
       if (!a || !a.tip) return { error: await noOfferReason(a, await status()) } as const;
       if (a.tip === a.deployed) {
@@ -2477,7 +2480,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
     /** The "Build and update runners" button: rebuilds the runner image from what is deployed, e.g. after a deploy by hand. */
     async updateRunners() {
-      if (!dir) return { error: "Self-deploy is not set up on this install." } as const;
+      if (!dir) return { error: NOT_SET_UP } as const;
       const a = await available();
       const st = await status();
       // BOS-2701: the host removes available.json on purpose after every deploy and rewrites it on its next tick, so for
@@ -2539,7 +2542,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
     /** Saves the owner's ticked add-ons for the next "Build and update runners". Returns the list written, or an error. */
     async setRunnerAddons(ids: string[], known: string[]) {
-      if (!dir) return { error: "Self-deploy is not set up on this install, so the host can't read a choice." } as const;
+      if (!dir) return { error: "Updates from this page aren't set up on this install, so the host can't read a choice." } as const;
       const current = await readRunnerAddons();
       // An id the host holds or was told about that this catalogue doesn't list is kept as it is, never dropped on the first save.
       const carried = [...(current.saved ?? current.built ?? [])].filter((id) => !known.includes(id));
@@ -2634,7 +2637,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
 
     /** Checked before an approval is recorded: one request at a time. */
     async check(ctx: SelfDeployContext) {
-      if (!inboxFile) throw new AnswerError("Self-deploy is not set up on this install (BOSSMAN_DEPLOYER_DIR).");
+      if (!inboxFile) throw new AnswerError(NOT_SET_UP);
       const s = await status();
       if (s?.result === "running") throw new AnswerError("A deploy is running now. Wait for it to finish.");
       if (await pending()) throw new AnswerError("A deploy request is already waiting for the host. Try again in a minute.");
@@ -2859,7 +2862,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
      * during a trial window; the checks here only stop a request that could never be acted on. // leader-only
      */
     async restartServer() {
-      if (!inboxFile) return { error: "Self-deploy is not set up on this install." } as const;
+      if (!inboxFile) return { error: NOT_SET_UP } as const;
       const a = await available();
       if (!a?.deployed || !/^[0-9a-f]{40}$/.test(a.deployed)) return { error: "The host deployer has not reported yet. Check that its cron job is running." } as const;
       if ((await status())?.result === "running") return { error: "A deploy is running now. Wait for it to finish." } as const;

@@ -1531,15 +1531,22 @@
     {
       "idx": 237,
       "version": "7",
-      "when": 1796374660771,
-      "tag": "0237_google_subscription",
+      "when": 1796400000000,
+      "tag": "0237_run_change_kind",
       "breakpoints": true
     },
     {
       "idx": 238,
       "version": "7",
-      "when": 1796495168880,
-      "tag": "0238_google_signin_per_runner",
+      "when": 1796492642525,
+      "tag": "0238_funding_used_up",
+      "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1796513658489,
+      "tag": "0239_google_subscription",
       "breakpoints": true
     }
   ]

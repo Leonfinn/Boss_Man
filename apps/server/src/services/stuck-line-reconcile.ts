@@ -8,7 +8,7 @@ import type { Db } from "../db/client.js";
 import { checkJobs, companies, decisions, expectations, projects, settings } from "../db/schema.js";
 import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
-import { lastLandingAt, openCiWaitSince } from "./merge-line.js";
+import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
 import { OVER_LIMIT_GRACE_MIN, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
@@ -62,7 +62,9 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.
-    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    // A seat whose own check has passed and which waits to land behind a check still running ahead is not one with no check
+    // (BOS-3674); the running check has its own limit (check-over-limit).
+    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId)) || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
     await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
     started++;
   }

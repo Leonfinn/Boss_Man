@@ -25,6 +25,7 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
@@ -995,6 +996,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     async recordQuota(fundingSourceId: string, samples: QuotaSample[], observedAt = new Date(), tx: Db = db) {
       if (samples.length === 0) return [];
       for (const s of samples) if (s.resetsAt) await noteWindowPeak(fundingSourceId, s.window, s.resetsAt, s.utilization, null, tx);
+      // BOS-3701: the account's own reading of the used-up window with room in it ends the used-up hold early.
+      await endUsedUpOnReading(tx, fundingSourceId, samples, observedAt);
       return tx
         .insert(quotaSamples)
         .values(

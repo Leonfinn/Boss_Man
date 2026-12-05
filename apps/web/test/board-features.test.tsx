@@ -57,8 +57,8 @@ describe("board", () => {
     expect(task.className).toContain("live");
     // A blocked card links to the task it waits on.
     expect(within(screen.getByText("Need infra", { selector: "a" }).closest("article")!).getByRole("link", { name: "Build the toggle" }).getAttribute("href")).toBe("#/tickets/t1");
-    // The chip names the feature in one line; its full title is the tooltip.
-    expect(within(task).getByTitle("Dark mode")).toBeTruthy();
+    // The chip shows the feature's whole name and opens the feature (BOS-3600: no tooltip, the name wraps).
+    expect(within(task).getByRole("link", { name: "Feature Dark mode" }).getAttribute("href")).toBe("#/features/c1/f1");
     // All shows the columns only: the feature cards would grow above them.
     expect(screen.queryByRole("progressbar")).toBeNull();
 

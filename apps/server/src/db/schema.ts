@@ -908,6 +908,11 @@ export const runs = pgTable("runs", {
    * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
    */
   changedAnything: boolean("changed_anything"),
+  /**
+   * BOS-3705: the kind of change the run made (run-changes.ts RunChange) at its end; "note" for a run whose only records
+   * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
+   */
+  changeKind: text("change_kind"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -974,6 +979,18 @@ export const fundingSources = pgTable("funding_sources", {
    */
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
+   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
+   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  /** Whether usedUpUntil is the provider's own reset time (true) or the next probe time (false). */
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  /** The limit the refusal named, in words ("the weekly limit"). */
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
   // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.

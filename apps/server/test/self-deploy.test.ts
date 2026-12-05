@@ -1564,7 +1564,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
 
     it("refuses when self-deploy is off, the host hasn't reported, or a deploy is running", async () => {
       const off = (ctx = await setup({ deployer: false }));
-      expect((await off.req("POST", "/api/self-deploy/restart")).json().message).toContain("not set up");
+      expect((await off.req("POST", "/api/self-deploy/restart")).json().message).toContain("aren't set up on this install");
       await off.app.close();
       await off.close();
       await rm(off.dir, { recursive: true, force: true });
@@ -1976,7 +1976,7 @@ describe("no second Deploy card while an approved server update is on its way (B
     await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: fresh() });
     await c.selfDeploy.sync();
     expect(await c.open()).toHaveLength(0);
-    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and in its standby window") });
+    expect(await c.selfDeploy.deployLatest()).toMatchObject({ error: expect.stringContaining("already approved and on trial") });
     // Handover to the runner update: the same.
     await c.db.update(settings).set({ value: { ...(await row()), phase: "handover", handoverSince: new Date().toISOString() } }).where(eq(settings.key, "deploy_wait"));
     await c.available({ deployed: B, tip: C, commits: [NEWER], checkedAt: fresh() });
@@ -4226,5 +4226,37 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(cards[0]!.context).toMatchObject({ commit: C });
       expect((cards[0]!.context as { afterPhone?: string }).afterPhone).toBeUndefined();
     }
+  });
+
+  // BOS-3645 (plain-words sweep E4, E5): what the owner reads when staging or the updater is off names no setting, file or guide path.
+  describe("owner-facing refusals in plain words (BOS-3645)", () => {
+    const INTERNAL = /STAGING_DIR|host\.conf|docs\/|BOSSMAN_DEPLOYER_DIR|Self-deploy|scripts\//;
+
+    it("Deploy to staging with staging off says so in a sentence that points to the staging guide", async () => {
+      const c = (ctx = await setup());
+      const res = await c.req("POST", "/api/self-deploy/deploy-staging");
+      expect(res.statusCode).toBe(409);
+      const message = (res.json() as { message: string }).message;
+      expect(message).toBe("Staging isn't set up on this host yet. The staging guide has the one-time steps.");
+      expect(message).not.toMatch(INTERNAL);
+    });
+
+    it("approving an update on an install with no updater answers without a setting name or the word Self-deploy", async () => {
+      const c = (ctx = await setup({ deployer: false }));
+      const approve = c.selfDeploy.check({ type: "self_deploy", target: "server", commit: B, fromCommit: A } as never);
+      await expect(approve).rejects.toThrow("Updates from this page aren't set up on this install. The install guide has the steps.");
+      await approve.catch((e: Error) => expect(e.message).not.toMatch(INTERNAL));
+      const pressed = await c.selfDeploy.deployLatest();
+      expect(pressed).toEqual({ error: "Updates from this page aren't set up on this install. The install guide has the steps." });
+      const restart = await c.selfDeploy.restartServer();
+      expect(JSON.stringify(restart)).not.toMatch(INTERNAL);
+    });
+
+    it("no owner-facing string in self-deploy.ts says 'Self-deploy is not set up' or names the staging setting", async () => {
+      const source = await readFile(path.join(import.meta.dirname, "../src/services/self-deploy.ts"), "utf8");
+      expect(source).not.toContain("Self-deploy is not set up");
+      expect(source).not.toContain("staging lane is off");
+      expect(source).not.toContain("in its standby window");
+    });
   });
 });
