@@ -21,10 +21,12 @@ const LABELS: Record<string, string> = {
 const labelOf = (id: SettingsPageId) => LABELS[id] ?? id;
 
 let reviews = "";
+let watchdog = "";
 let secrets = "";
 beforeAll(async () => {
   const { render } = await import("@testing-library/react");
   reviews = render(<SeeAlso page="reviews" companyId="c1" labelOf={labelOf} />).container.innerHTML;
+  watchdog = render(<SeeAlso page="watchdog" companyId="c1" labelOf={labelOf} />).container.innerHTML;
   secrets = render(<SeeAlso page="secrets" companyId="c1" labelOf={labelOf} />).container.innerHTML;
 });
 
@@ -69,6 +71,12 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `settings-see-also-${name}.png`) : null);
 
+// Two Settings pages that hold a subject, captured at the owner's two widths. "before" is the page's top without the
+// See also line (as it was); "after" is the same top with the line, so the pair shows what the owner gains. Read the
+// line inside the test body, after beforeAll has built it.
+const pageHtml = (pageId: string) => (pageId === "reviews" ? reviews : watchdog);
+const twoPageIds = ["reviews", "watchdog"] as const;
+
 const doc = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
 body { margin: 0; } main { padding: 16px; max-width: 760px; }
 </style></head><body><main>${inner}</main></body></html>`;
@@ -101,6 +109,10 @@ describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)
     expect(reviews).toContain("Purpose and toggles → Toggles");
     expect(reviews).toContain("#/projects");
     expect(secrets).toBe("");
+    // The Watchdog page shares stalled runs and alerts with Team and Notifications.
+    expect(watchdog).toContain("See also:");
+    expect(watchdog).toContain("Team and CEO → Run time limit");
+    expect(watchdog).toContain("Notifications");
   });
 
   for (const d of devices) {
@@ -120,5 +132,32 @@ describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)
         await page.close();
       }
     }, 30_000);
+  }
+
+  for (const pageId of twoPageIds) {
+    for (const d of devices.filter((x) => ["safari-1550", "phone-390"].includes(x.name))) {
+      it(`${pageId} at ${d.name}: before (no line) and after (with the line)`, async () => {
+        const html = pageHtml(pageId);
+        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          const heading = `<h1 class="set-title">${LABELS[pageId] ?? pageId}</h1><p class="muted">Settings</p>`;
+          const before = await shotPath(`${pageId}-${d.name}-before`);
+          if (before) {
+            await page.setContent(doc(heading), { waitUntil: "load" });
+            await page.screenshot({ path: before, fullPage: true });
+          }
+          await page.setContent(doc(heading + html), { waitUntil: "load" });
+          const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+          expect(m.shown).toBe(true);
+          expect(m.insidePage).toBe(true);
+          expect(m.linksInside).toBe(true);
+          expect(m.pageScroll).toBeLessThanOrEqual(1);
+          const after = await shotPath(`${pageId}-${d.name}-after`);
+          if (after) await page.screenshot({ path: after, fullPage: true });
+        } finally {
+          await page.close();
+        }
+      }, 30_000);
+    }
   }
 });
