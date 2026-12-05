@@ -161,12 +161,12 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
  */
 export async function overlapLinkBlockers(db: Db, ticketId: string): Promise<Set<string>> {
   const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND)));
-  const ids = new Set<string>();
+  const ids: string[] = [];
   for (const r of rows) {
     const d = r.detail as { blockerIds?: unknown } | null;
-    if (Array.isArray(d?.blockerIds)) for (const id of d.blockerIds) if (typeof id === "string") ids.add(id);
+    if (Array.isArray(d?.blockerIds)) for (const id of d.blockerIds) if (typeof id === "string") ids.push(id);
   }
-  return ids;
+  return new Set(ids);
 }
 
 /**
