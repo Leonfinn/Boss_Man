@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { finishesStep, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type InstructionFilesResult, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES, isInstructionFile, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
@@ -2362,6 +2362,52 @@ export class Workspaces {
         commits.push(c);
       }
       return { commits };
+    });
+  }
+
+  /**
+   * BOS-3670: the agent instruction files on the target's head after a fetch (CLAUDE.md, AGENTS.md, .claude and .opencode,
+   * the agent tools' settings; `isInstructionFile` says which), and which of main's newest `max` first-parent commits changed
+   * one. Read from git objects only: nothing is checked out and no repo code runs. A link is listed with its target as its
+   * content and is never followed. `withContent` also reads each text (base64) up to INSTRUCTION_FILE_MAX_BYTES; a larger file
+   * is listed by size and git fingerprint only, so a change to it still changes the set's fingerprint.
+   */
+  async instructionFiles(projectId: string, target: string, max: number, withContent = false, secrets: Record<string, string | undefined> = {}): Promise<InstructionFilesResult> {
+    const auth = gitAuthEnv(secrets);
+    return this.withRepoLock(projectId, async () => {
+      const repo = this.repoDir(projectId);
+      if (!existsSync(path.join(repo, "HEAD"))) return { head: null, files: [], commits: [] };
+      await this.fetchOrigin(repo, auth, this.fetchTimeoutMs);
+      const ref = `refs/remotes/origin/${target}`;
+      const head = (await this.gitCode(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd: repo })).stdout.trim();
+      if (!/^[0-9a-f]{40}$/.test(head)) return { head: null, files: [], commits: [] };
+      const tree = await this.git(["ls-tree", "-r", "-z", "--long", head], { cwd: repo });
+      const files: InstructionFilesResult["files"] = [];
+      for (const rec of tree.split("\0")) {
+        const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64}) +(\d+|-)\t([\s\S]+)$/.exec(rec);
+        if (!m || m[2] !== "blob" || !isInstructionFile(m[5]!)) continue;
+        files.push({ path: m[5]!, mode: m[1]!, blob: m[3]!, size: Number(m[4]) || 0 });
+      }
+      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      if (withContent) {
+        for (const f of files.slice(0, INSTRUCTION_MAX_FILES)) {
+          if (f.size > INSTRUCTION_FILE_MAX_BYTES) continue;
+          // Raw blob bytes by their own id: nothing is checked out, and a diff or text filter named in a config can't run.
+          const { stdout } = await run("git", ["cat-file", "blob", f.blob], { cwd: repo, encoding: "buffer", maxBuffer: INSTRUCTION_FILE_MAX_BYTES + 1024, env: { PATH: this.baseEnv.PATH, HOME: this.baseEnv.HOME, GIT_DIR: repo, ...SAFE_GIT_ENV } as NodeJS.ProcessEnv }).catch(() => ({ stdout: null }));
+          if (stdout) f.content = (stdout as unknown as Buffer).toString("base64");
+        }
+      }
+      // Each of main's newest first-parent commits with the paths it changed against its first parent (-m shows a merge's
+      // own change). NUL-separated so a path with an odd character is read as it is; a commit is "touched" when any path counts.
+      const count = Math.max(1, Math.min(200, Math.floor(max)));
+      const log = await this.git(["log", "--first-parent", "-m", "--name-only", "-z", `--max-count=${count}`, "--format=%x01%H", head], { cwd: repo });
+      const commits: InstructionFilesResult["commits"] = [];
+      for (const chunk of log.split("\x01")) {
+        const sha = chunk.slice(0, 40);
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+        commits.push({ sha, touched: chunk.slice(40).split(/[\0\n]/).some((p) => p !== "" && isInstructionFile(p)) });
+      }
+      return { head, files, commits };
     });
   }
 

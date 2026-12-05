@@ -252,6 +252,14 @@ export function infiniteProviderConfig(existing: Record<string, unknown> | undef
   };
 }
 
+/**
+ * BOS-3670: what a run started with holdProjectInstructions changes. Claude Code: only the user setting source (not project or
+ * local), and a strict MCP list (the checkout's .mcp.json is not read). The adapter passes both options through to Claude Code.
+ * OpenCode: its switch for project config. Read from the adapter's source (0.91.0); not yet seen on a live runner.
+ */
+export const HELD_PROJECT_INSTRUCTIONS_CLAUDE = { settingSources: ["user"], strictMcpConfig: true } as const;
+export const HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: "1" } as const;
+
 export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string): NodeJS.ProcessEnv {
   let existing: Record<string, unknown> = {};
   try {
@@ -731,6 +739,21 @@ export class SessionManager {
           );
         return;
       }
+      case "workspace.instructionFiles": {
+        const reply = this.opts.reply ?? (() => {});
+        const ws = this.opts.workspaces;
+        if (!ws) {
+          reply(command.requestId, { ok: false, error: "This runner has no workspace directory configured." });
+          return;
+        }
+        (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
+          .then((secrets) => ws.instructionFiles(command.projectId, command.target, command.max, command.withContent ?? false, secrets))
+          .then(
+            (data) => reply(command.requestId, { ok: true, data }),
+            (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),
+          );
+        return;
+      }
       case "workspace.secretScan": {
         const reply = this.opts.reply ?? (() => {});
         const ws = this.opts.workspaces;
@@ -930,6 +953,8 @@ export class SessionManager {
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model)));
+    // BOS-3670: held project instruction files: OpenCode reads the checkout's opencode.json, .opencode folder, AGENTS.md and CLAUDE.md as project config.
+    if (cmd.agentKind === "opencode" && cmd.holdProjectInstructions) Object.assign(env, HELD_PROJECT_INSTRUCTIONS_OPENCODE_ENV);
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1540,6 +1565,10 @@ export class SessionManager {
       // Claude: the servers go in a 0600 file in a folder of this run's own, not in session/new (BOS-553).
       let sentServers = mcpServers;
       let claudeOptions: Record<string, unknown> | null = cmd.boardToolsOnly && cmd.agentKind === "claude" ? { tools: [] } : null;
+      // BOS-3670: the project's own instruction files are held for the owner. Claude Code reads CLAUDE.md, .claude settings,
+      // skills and commands from the project setting source (and the checkout's .mcp.json unless the MCP list is strict), so
+      // only the user level (this agent's own config folder) is read, and only the servers Boss Man passes are started.
+      if (cmd.agentKind === "claude" && cmd.holdProjectInstructions) claudeOptions = { ...claudeOptions, ...HELD_PROJECT_INSTRUCTIONS_CLAUDE };
       if (cmd.agentKind === "claude") {
         dropMcp(); // a second pass must not leak the first folder
         mcpDir = runTmp ? path.join(runTmp, "mcp") : mkdtempSync(path.join(tmpdir(), "bossman-mcp-"));

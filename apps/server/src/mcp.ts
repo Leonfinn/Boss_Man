@@ -264,7 +264,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
   registerRoadmap(server, db, services.work, services.planning, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
-  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope);
+  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents, work: services.work }, scope);
   registerViewImage(server, services.images, scope);
   registerNotes(server, db, scope, false, { ticketChat: services.ticketChat });
   registerRequestNote(server, db, scope, hooks);
@@ -1421,7 +1421,7 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
   );
 }
 
-function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents">, scope: Scope) {
+function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team, work }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "work">, scope: Scope) {
   server.registerTool(
     "tickets",
     {
@@ -1619,7 +1619,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
   );
 
   // The agent admin tools (skills through set_agent_picture) live in mcp-agent-admin.ts (BOS-298 step 15).
-  registerAgentAdminTools(server, db, { notes, skills, skillProposals, agents: team }, scope);
+  registerAgentAdminTools(server, db, { notes, skills, skillProposals, agents: team, work }, scope);
 
   server.registerTool(
     "wiki",
@@ -1784,7 +1784,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   if (withRunTools) registerRunTools(server, db, services, scope, hooks, CHAT_SKIP);
   registerListMyWork(server, db, scope);
   registerRequestNote(server, db, scope, hooks);
-  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope);
+  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team, work }, scope);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
