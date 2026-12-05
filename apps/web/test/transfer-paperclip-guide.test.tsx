@@ -3,6 +3,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ImportCompany } from "../src/pages/settings/Transfer";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -11,7 +12,7 @@ afterEach(() => {
 
 describe("the Paperclip migration guide link (BOS-3648)", () => {
   it("names the guide and shows no file path in the page text", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } })));
+    stubFetchByUrl({ "/api/funding-sources": [] });
     render(<ImportCompany go={() => {}} onChanged={() => {}} />);
     const link = await screen.findByRole("link", { name: "the Paperclip migration guide" });
     expect(link.getAttribute("href")).toBe("https://github.com/Leonfinn/Boss_Man/blob/main/docs/14-paperclip-migration.md");

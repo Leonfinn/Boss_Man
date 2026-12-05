@@ -4,6 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { FenceSetting } from "../src/pages/settings/Permissions";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -14,7 +15,7 @@ const company = { id: "c1", name: "App Co", fenceMode: "off" } as unknown as Com
 
 describe("the agent fence choices (BOS-3648)", () => {
   it("offers Enforce with the reason in plain words and no ticket number", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ registered: false }), { status: 200, headers: { "content-type": "application/json" } })));
+    stubFetchByUrl({ "/api/companies/c1/runner": { registered: false } });
     render(<FenceSetting company={company} onChanged={() => {}} />);
     const choice = await screen.findByRole("option", { name: /Enforce: not available yet/ });
     expect(choice.textContent!.trim()).toBe("Enforce: not available yet (waiting for a security fix)");
