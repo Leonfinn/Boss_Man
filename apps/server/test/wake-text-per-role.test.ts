@@ -9,7 +9,7 @@ import { wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { BLOCKED_REFUSAL } from "../src/mcp-tickets.js";
 import { WAIT_LINK_REFUSAL } from "../src/services/owner-todo.js";
-import { REVIEWER_REPORT_BACK, WORKER_REPORT_BACK } from "../src/services/scheduler.js";
+import { REVIEW_REASON, REVIEWER_REPORT_BACK, WORKER_REPORT_BACK } from "../src/services/scheduler.js";
 
 // BOS-3713 (findings C6 and C7 of the BOS-3696 review): "how to wait" and "how to run your check" are each one text that the
 // tools, the starter rules and the wake prompt reuse; the Blocked date limit is said the same everywhere; and the wake text is
@@ -97,10 +97,11 @@ describe("the tools, the starter rules and the wake prompt use one text each (BO
 
   it("does not tell a reviewer to commit work, record a ticket state or open tickets", async () => {
     const c = await setup();
-    await c.scheduler.onTicketReview(c.ticket.id, c.writer.id);
+    // A review wake as the review service queues it: the ticket listed in the note, woken for the CEO as the reviewer.
+    const woke = await c.scheduler.wake({ agentId: c.ceo.id, ticketId: c.ticket.id, reason: REVIEW_REASON, priority: 3, note: `- ${c.ticket.id} "Write the March issue": ready\n  Your code review, round 1.` });
     await c.scheduler.tick();
-    const start = c.starts().find((s) => s.agentId !== c.writer.id && s.prompt.includes("These tickets are ready for review"));
-    expect(start, "a reviewer's run started").toBeDefined();
+    const start = c.starts().find((s) => s.agentId === c.ceo.id && s.prompt.includes("These tickets are ready for review"));
+    expect(start, `a reviewer's run started (wake ${JSON.stringify(woke)})`).toBeDefined();
     expect(start!.prompt).not.toContain("Commit your work");
     expect(start!.prompt).not.toContain("Before you end your run, record the ticket's current state");
     expect(start!.prompt).not.toContain("create_ticket for follow-up work");
