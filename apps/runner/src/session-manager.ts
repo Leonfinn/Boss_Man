@@ -2,7 +2,7 @@
 // crash or hang in one run can't take another down. Lessons from spike S2 are built in:
 // models are pinned at launch, Codex starts in workspace-write so approvals reach Boss Man,
 // and cost is reported as deltas (R34).
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -252,7 +252,15 @@ export function infiniteProviderConfig(existing: Record<string, unknown> | undef
   };
 }
 
-export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string): NodeJS.ProcessEnv {
+/**
+ * OpenCode's permission shapes differ by major version, and each version refuses the other's key outright:
+ * 1.x names them `permission` with `bash`/`task` and errors on a `permissions` array ("V2 permissions are not
+ * supported by OpenCode V1"); 2.x reads a `permissions` array of {action, resource, effect} with the names
+ * `shell`/`subagent` and ignores the legacy object, while its base policy allows everything (BOS-3540 pins 2.4.4).
+ * Boss Man must ask before a tool acts on both, so `opencodeEnv` sends the shape the running binary understands.
+ * The pin is 2.x, so an unknown version is treated as 2 (the canary on a 1.x runner still passes: see below).
+ */
+export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string, major = 2): NodeJS.ProcessEnv {
   let existing: Record<string, unknown> = {};
   try {
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
@@ -260,29 +268,36 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
     throw new Error("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
   }
-  // OpenCode 1.x names these `permission` with `bash`/`task`; OpenCode 2.x (BOS-3540 pins 2.4.4) uses a `permissions`
-  // array of {action, resource, effect} and the names `shell`/`subagent`. 2.x ignores the legacy object, and its base
-  // policy allows everything, so without the array a run's shell, edits and web fetches would never come to Boss Man
-  // (the canary caught this). Emit both: the legacy object for an older image that lags a rebuild, the array for 2.x.
-  const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
-  // Last matching rule wins, and OpenCode prepends its allow-all base, so these appended rules take effect. The owner
-  // may have granted their own rules; theirs are kept and still win because they come after these.
-  const grantedRules = Array.isArray(existing.permissions) ? (existing.permissions as unknown[]) : [];
+  // Both shapes are built, but only the one this binary reads is emitted: a 1.x binary refuses the `permissions`
+  // key and a 2.x binary ignores the `permission` object, so sending both would break a 1.x run (the canary caught
+  // it). A granted config may still carry 1.x `permission` rules; on 2.x those are carried into the array so an
+  // owner's grants (e.g. "read": "allow") aren't lost, mapping the old name `bash` to 2.x's `shell`.
+  const legacy = (existing.permission as Record<string, unknown> | undefined) ?? {};
+  const permission = { ...legacy, edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
+  // Last matching rule wins and OpenCode prepends its allow-all base, so later rules take effect. Ours come first so
+  // the owner's own rules (from either shape, and their `permissions` array) still win when they come after.
   const gate = (action: string) => ({ action, resource: "*", effect: verdict });
-  const permissions = [gate("shell"), gate("edit"), gate("webfetch"), gate("external_directory"), ...grantedRules];
+  const carriedFromLegacy = Object.entries(legacy)
+    .filter(([name]) => !["edit", "bash", "webfetch", "external_directory"].includes(name))
+    .map(([name, effect]) => ({ action: name === "bash" ? "shell" : name, resource: "*", effect }));
+  const grantedRules = Array.isArray(existing.permissions) ? (existing.permissions as unknown[]) : [];
+  const permissions = [gate("shell"), gate("edit"), gate("webfetch"), gate("external_directory"), ...carriedFromLegacy, ...grantedRules];
+  // On 2.x, drop any 1.x `permission` object the granted config carried (it's ignored there and its rules are
+  // already carried above); on 1.x it's the only shape emitted.
+  const existingForShape = major >= 2 ? Object.fromEntries(Object.entries(existing).filter(([k]) => k !== "permission")) : existing;
+  const permissionFields = major >= 2 ? { permissions } : { permission };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
   const disabled = [...new Set([...((existing.disabled_providers as string[] | undefined) ?? []), "opencode"])];
   return {
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
-      ...existing,
+      ...existingForShape,
       ...(infinite ? { provider: infiniteProviderConfig(existing.provider as Record<string, unknown> | undefined) } : {}),
       // The run's skills folder (BOS-2264): OpenCode reads skills from `skills.paths`. Its own reading of ~/.claude stays off (below),
       // so this folder is the only place the run's skills come from. Paths the owner already granted are kept.
       ...(skillsFolder ? { skills: { ...(existing.skills as object | undefined), paths: [...(((existing.skills as { paths?: string[] } | undefined)?.paths) ?? []), skillsFolder] } } : {}),
       autoupdate: false,
       share: "disabled",
-      permission,
-      permissions,
+      ...permissionFields,
       disabled_providers: disabled,
       // A refused tool call must not end the run (BOS-864/870): the model sees the refusal and goes on.
       experimental: { ...(existing.experimental as object | undefined), continue_loop_on_deny: true },
@@ -341,7 +356,24 @@ const require = createRequire(import.meta.url);
 /** OpenCode is its own ACP agent: `opencode acp`, from the @opencode/cli npm package (the Dockerfile puts it on PATH). */
 export const adapterArgs = (agentKind: string): string[] => (agentKind === "opencode" ? ["acp"] : []);
 /**
- * The ACP adapter to run for an agent kind. Claude's adapter lives in the ready Claude pack, not in the
+ * The running OpenCode's major version, so `opencodeEnv` sends the permission shape it accepts (BOS-3540). Asked once
+ * per process and cached: `opencode --version` prints "1.19.3" or "v2.4.4". If it can't be read, 2 is assumed (the
+ * image pins 2.4.4); a 1.x binary that then got a `permissions` array would fail its run, so the canary's own run
+ * detects it here and never reaches that case on a 1.x runner that has the binary on PATH.
+ */
+const opencodeMajorCache = new Map<string, number>();
+export function opencodeMajor(bin = "opencode"): Promise<number> {
+  const hit = opencodeMajorCache.get(bin);
+  if (hit !== undefined) return Promise.resolve(hit);
+  return new Promise((resolve) => {
+    execFile(bin, ["--version"], { timeout: 15_000 }, (err, stdout) => {
+      const major = err ? 2 : (Number(/\bv?(\d+)\.\d+\.\d+/.exec(stdout)?.[1]) || 2);
+      opencodeMajorCache.set(bin, major);
+      resolve(major);
+    });
+  });
+}
+/** The ACP adapter to run for an agent kind. Claude's adapter lives in the ready Claude pack, not in the
  * runner's node_modules (DR-050): the pack's bin comes in as `claudeAdapter` (from main.ts). Without a
  * ready pack, a Claude run says Claude isn't installed here rather than failing on a missing module.
  */
@@ -913,7 +945,7 @@ export class SessionManager {
     }
   }
 
-  private launchEnv(cmd: StartCommand, secrets: Record<string, string>): NodeJS.ProcessEnv {
+  private async launchEnv(cmd: StartCommand, secrets: Record<string, string>): Promise<NodeJS.ProcessEnv> {
     const base = this.opts.baseEnv ?? process.env;
     const env: NodeJS.ProcessEnv = {};
     for (const k of BASE_ENV_KEYS) if (base[k] !== undefined) env[k] = base[k];
@@ -939,7 +971,8 @@ export class SessionManager {
       env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model)));
+    // The permission shape follows the running binary's major version (BOS-3540): a 1.x OpenCode refuses a `permissions` array.
+    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, await opencodeMajor(this.opts.adapterBins?.opencode ?? "opencode")));
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
     // Kept scratch (BOS-592): proofs and check logs that /tmp loses on every restart. Made here so a command
     // that only wants to write into it never has to, and reported as a warning when it can't be made.
@@ -1123,7 +1156,7 @@ export class SessionManager {
           await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
         }
       }
-      env = this.launchEnv(cmd, secrets);
+      env = await this.launchEnv(cmd, secrets);
     } catch (err) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
       return;
@@ -1188,7 +1221,7 @@ export class SessionManager {
       try {
         skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills);
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
-        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills")));
+        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), await opencodeMajor(this.opts.adapterBins?.opencode ?? "opencode")));
       } catch (err) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
         return;

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
-import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, opencodeEnv, stderrTail, withoutGitCredentials } from "./session-manager.js";
+import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, opencodeEnv, opencodeMajor, stderrTail, withoutGitCredentials } from "./session-manager.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
 
 export type ProbedModels = Array<{ value: string; name: string; description: string | null }>;
@@ -51,7 +51,7 @@ export async function probeModels(
   const rest = withoutGitCredentials(credentials);
   Object.assign(env, rest, { DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   // The same OpenCode settings as a run, so the list leaves out models a run can't use (its hosted provider).
-  if (agentKind === "opencode") Object.assign(env, opencodeEnv(rest.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, "deny"));
+  if (agentKind === "opencode") Object.assign(env, opencodeEnv(rest.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, "deny", false, undefined, await opencodeMajor(opts.adapterBin ?? "opencode")));
   const child = spawn(opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));

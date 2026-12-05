@@ -75,25 +75,36 @@ describe("Synthetic Infinite mode on OpenCode (BOS-279)", () => {
     expect(existsSync(path.join(skillsRoot, "r1"))).toBe(false);
     // The Infinite provider and the permission settings are still there.
     expect(dump.config.provider.hf).toBeDefined();
-    expect(dump.config.permission.bash).toBe("ask");
+    expect(dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "ask" });
   });
 
   // BOS-3540: OpenCode 2.x (the pinned 2.4.4) reads permissions from a `permissions` array of
   // {action, resource, effect} and the actions `shell`/`edit`/`webfetch`/`external_directory`; it ignores the
   // 1.x `permission` object, and its base policy allows everything, so without the array a run would never come
-  // to Boss Man for a shell command or edit. Emitting both keeps a 1.x image that lags a rebuild working.
-  it("asks Boss Man through OpenCode 2.x's `permissions` array, not only the 1.x `permission` object", () => {
-    const ask = JSON.parse(opencodeEnv(undefined, "ask").OPENCODE_CONFIG_CONTENT!);
+  // to Boss Man for a shell command or edit.
+  it("2.x asks Boss Man through the `permissions` array and leaves out the 1.x object", () => {
+    const ask = JSON.parse(opencodeEnv(undefined, "ask", false, undefined, 2).OPENCODE_CONFIG_CONTENT!);
     for (const action of ["shell", "edit", "webfetch", "external_directory"]) {
       expect(ask.permissions).toContainEqual({ action, resource: "*", effect: "ask" });
     }
-    const deny = JSON.parse(opencodeEnv(undefined, "deny").OPENCODE_CONFIG_CONTENT!);
+    const deny = JSON.parse(opencodeEnv(undefined, "deny", false, undefined, 2).OPENCODE_CONFIG_CONTENT!);
     expect(deny.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
-    // The 1.x names stay, so an older image still gets the verdict.
-    expect(ask.permission.bash).toBe("ask");
+    // The legacy 1.x object is not sent: 2.x ignores it, and sending it costs nothing, but leaving it out keeps one shape.
+    expect(ask.permission).toBeUndefined();
     // The owner's own rules are kept, after ours, so theirs still win (last match wins).
-    const mine = JSON.parse(opencodeEnv(JSON.stringify({ permissions: [{ action: "shell", resource: "git status *", effect: "allow" }] }), "ask").OPENCODE_CONFIG_CONTENT!);
+    const mine = JSON.parse(opencodeEnv(JSON.stringify({ permissions: [{ action: "shell", resource: "git status *", effect: "allow" }] }), "ask", false, undefined, 2).OPENCODE_CONFIG_CONTENT!);
     expect(mine.permissions.at(-1)).toEqual({ action: "shell", resource: "git status *", effect: "allow" });
+  });
+
+  // BOS-3540: a 1.x OpenCode refuses a `permissions` array ("V2 permissions are not supported by OpenCode V1"),
+  // so the runner sends only the legacy `permission` object to it. This is what the canary hit on a 1.x host.
+  it("1.x gets only the legacy `permission` object, never a `permissions` array it refuses", () => {
+    const ask = JSON.parse(opencodeEnv(undefined, "ask", false, undefined, 1).OPENCODE_CONFIG_CONTENT!);
+    expect(ask.permission).toMatchObject({ edit: "ask", bash: "ask", webfetch: "ask", external_directory: "ask" });
+    expect(ask.permissions).toBeUndefined();
+    const deny = JSON.parse(opencodeEnv(undefined, "deny", false, undefined, 1).OPENCODE_CONFIG_CONTENT!);
+    expect(deny.permission.bash).toBe("deny");
+    expect(deny.permissions).toBeUndefined();
   });
 
   it("keeps skill folders the owner already granted", () => {

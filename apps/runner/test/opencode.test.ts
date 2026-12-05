@@ -55,7 +55,9 @@ describe("opencode agent kind", () => {
     const { events, dump } = await run({ model: "b/two", secrets: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { x: {} }, permission: { read: "allow" } }) } });
     expect(dump.argv).toEqual(["acp"]);
     expect(dump.autoupdateOff).toBe("1");
-    expect(dump.config).toMatchObject({ autoupdate: false, provider: { x: {} }, permission: { read: "allow", edit: "ask", bash: "ask", webfetch: "ask", external_directory: "ask" }, disabled_providers: ["opencode"] });
+    expect(dump.config).toMatchObject({ autoupdate: false, provider: { x: {} }, permissions: expect.arrayContaining([{ action: "read", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "ask" }]), disabled_providers: ["opencode"] });
+    // The 1.x `permission` object isn't sent to a 2.x binary: its rules are carried into the array above.
+    expect(dump.config.permission).toBeUndefined();
     expect(dump.model).toBe("b/two");
     expect(events.find((e) => e.type === "run.started")).toMatchObject({ model: "b/two" });
     expect(events.find((e) => e.type === "run.ended")).toMatchObject({ stopReason: "end_turn", error: null });
@@ -68,7 +70,8 @@ describe("opencode agent kind", () => {
     expect(kept.dump.config.experimental).toEqual({ foo: 1, continue_loop_on_deny: true });
     const chat = await run({ model: "b/two", boardToolsOnly: true });
     expect(chat.dump.config.experimental.continue_loop_on_deny).toBe(true);
-    expect(chat.dump.config.permission).toMatchObject({ edit: "deny", bash: "deny", webfetch: "deny", external_directory: "deny" });
+    expect(chat.dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
+    expect(chat.dump.config.permissions.filter((p: { effect: string }) => p.effect === "deny")).toHaveLength(4);
   });
 
   it("ends the run without quoting a malformed config secret", async () => {
@@ -86,7 +89,7 @@ describe("opencode agent kind", () => {
 
   it("denies edits and commands in board-tools-only chats, and leaves the model alone when it is already selected", async () => {
     const { dump } = await run({ model: "a/one", boardToolsOnly: true });
-    expect(dump.config.permission).toMatchObject({ edit: "deny", bash: "deny", webfetch: "deny" });
+    expect(dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
     expect(dump.model).toBeNull();
   });
 

@@ -3,6 +3,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+// The runner asks `opencode --version` to pick the permission shape (BOS-3540): answer as the pinned 2.x would.
+if (process.argv.slice(2).includes("--version")) {
+  process.stdout.write("v2.4.4\n");
+  process.exit(0);
+}
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const dump = { argv: process.argv.slice(2), config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "null"), autoupdateOff: process.env.OPENCODE_DISABLE_AUTOUPDATE, browserArgs: process.env.AGENT_BROWSER_ARGS ?? null, runnerOnly: process.env.SOME_RUNNER_ONLY_SETTING ?? null, model: null, effort: null, mcpServers: null, skillText: null };
 // BOS-2264: what a real OpenCode would find in the config's skills.paths: the named skill's SKILL.md, read while the run is live.
