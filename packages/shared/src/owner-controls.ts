@@ -529,4 +529,9 @@ export const OWNER_SECTIONS = {
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
   Budget: ["Spending limit", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
+  // BOS-3680: the Projects page (a menu entry, not a tab) and a project's Config tab. A path under either may name only
+  // these, a button or a field (and, under Projects, a project): "Projects → … → Cost correction" named a panel that
+  // isn't there and was passed.
+  Projects: ["New project", "Projects", "Archived"],
+  Config: ["Project brief", "Archive this project", "Archived"],
 } as const satisfies Record<string, readonly string[]>;

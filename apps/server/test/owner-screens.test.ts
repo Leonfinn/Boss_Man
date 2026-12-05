@@ -204,6 +204,66 @@ describe("R8: a path part must exist (BOS-1649)", () => {
   });
 });
 
+// BOS-3680: on 5 Dec a card sent the owner to "Projects → Edit settings (on the Development row) → Cost correction", a panel
+// that isn't in the app. Anything unknown under Projects was taken as a project's name, the bracketed remark ended the
+// path before "Cost correction" was read, and a project page had no list of what it holds. Each refusal below failed
+// (the step passed) on the code before this change.
+describe("R8: Projects paths name real projects and real panels (BOS-3680)", () => {
+  const projects = ["Development", "Boss Man Docs"];
+  const r8p = (s: string, names: readonly string[] | null = projects) => lintOwnerSteps([s], { ...(names ? { projects: names } : {}) }).refuse.filter((f) => f.rule === "R8");
+
+  it("refuses the 5 Dec card's panel, with and without the project names", () => {
+    const s = "Open Projects → Edit settings (on the Development row) → Cost correction and set it to 5.";
+    for (const names of [projects, null]) {
+      const [f, ...more] = r8p(s, names);
+      expect(more).toEqual([]);
+      expect(f?.problem).toContain('there is no "Cost correction" under Projects → Edit settings');
+    }
+  });
+
+  it("refuses a project that is not one of the company's, and lists the real ones", () => {
+    const [f, ...more] = r8p("Open Projects → Atlantis → Config and press Save.");
+    expect(more).toEqual([]);
+    expect(f?.problem).toContain('there is no "Atlantis" under Projects');
+    expect(f?.problem).toContain("Development, Boss Man Docs");
+    // Without the names (a caller that has none) a project name is not judged, as before.
+    expect(r8p("Open Projects → Atlantis → Config and press Save.", null)).toEqual([]);
+  });
+
+  it("passes a real project in any case, its tabs and the listed headings, buttons and fields", () => {
+    for (const s of [
+      "Open Projects → development → Config and press Save.",
+      "Open Projects → Boss Man Docs → Budget → Spending limit.",
+      "Open Projects → Development → Config → Project brief.",
+      "Open Projects → Development → Config → Archive this project.",
+      "Open Projects → Development → Kanban.",
+      "Open Projects → New project and set Name to Docs.",
+      "Open Projects → Check now.",
+      "Open Projects → Edit settings and set Git repo to example.com/acme/app.",
+      "Open Projects → Edit settings (on the Development row) → Default branch and set it to main.",
+    ])
+      expect(r8p(s), s).toEqual([]);
+  });
+
+  it("refuses a panel that is on neither the project page nor its tab", () => {
+    for (const s of [
+      "Open Projects → Development → Cost correction.",
+      "Open Projects → Development → Config → Cost correction.",
+      "Open Projects → Development → Project brief.",
+      "Open Projects → Cost correction.",
+      "Open Projects → Edit settings → Cost correction.",
+    ]) {
+      const [f, ...more] = r8p(s);
+      expect(more, s).toEqual([]);
+      expect(f?.problem, s).toMatch(/there is no "Cost correction"|there is no "Project brief"/);
+    }
+  });
+
+  it("still sends a Settings page named under Projects to where it is", () => {
+    expect(r8p("Open Projects → Secrets.")[0]?.problem).toMatch(/Secrets isn't under Projects: it is Settings → Secrets/);
+  });
+});
+
 describe("R17 counts a Settings path only if it walks (BOS-1649)", () => {
   const r17 = (step: string) => lintOwnerSteps([step]).refuse.filter((f) => f.rule === "R17");
   it("refuses a host action whose only how-to is a path to nowhere, and passes a real one", () => {

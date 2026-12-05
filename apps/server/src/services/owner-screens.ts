@@ -16,7 +16,7 @@ import { OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, t
 export const norm = (s: string) => s.toLowerCase().replace(/’/g, "'").replace(/[^\p{L}\p{N}']+/gu, " ").trim();
 
 /** A place in the app a step can send the owner to. `tabs` are the places under it; `projects` means any project name follows. */
-type Place = { route: string; screen: OwnerScreen | null; tabs: readonly string[]; projects?: boolean; sections?: readonly string[] };
+type Place = { route: string; screen: OwnerScreen | null; tabs: readonly string[]; projects?: boolean; sections?: readonly string[]; /** BOS-3680: the place lists everything on it (its tabs, headings, buttons and fields), so any other word is refused even where no heading list exists. */ closed?: boolean };
 
 const isScreen = (s: string): s is OwnerScreen => Object.hasOwn(OWNER_CONTROLS, s);
 const sectionsOf = (tabs: readonly string[]): string[] => tabs.flatMap((t) => (OWNER_SECTIONS as Record<string, readonly string[]>)[t] ?? []);
@@ -29,10 +29,12 @@ const top = (name: string): Place => ({
   screen: MENU_SCREEN[name] ?? (isScreen(name) ? name : null),
   tabs: name === "Settings" ? OWNER_TABS.Settings : [],
   ...(name === "Settings" ? { sections: sectionsOf(OWNER_TABS.Settings) } : {}),
-  ...(name === "Projects" ? { projects: true } : {}),
+  ...(name === "Projects" ? { projects: true, sections: sectionsOf(["Projects"]) } : {}),
 });
-/** A project's page: the project's name is a path part of its own ("Projects → Development → Config"). */
-const PROJECT: Place = { route: "Projects → (the project)", screen: "Board", tabs: OWNER_TABS.Board, sections: [] };
+/** A project's page: the project's name is a path part of its own ("Projects → Development → Config"). Its pages are its tabs (BOS-3680). */
+const PROJECT: Place = { route: "Projects → (the project)", screen: "Board", tabs: OWNER_TABS.Board, sections: [], closed: true };
+/** BOS-3680: what "Edit settings" on a project's row opens: the project's fields and the GitHub watcher's, with no headings of their own. */
+const ROW_FORM: Place = { route: "Projects → Edit settings", screen: "Projects", tabs: [], sections: [], closed: true };
 const BOARD_TAB_SCREEN: Record<string, OwnerScreen> = { Kanban: "Board", Config: "Config" };
 function tab(parent: Place, name: string): Place {
   const screen = parent === PROJECT ? BOARD_TAB_SCREEN[name] ?? null : isScreen(name) ? name : null;
@@ -126,11 +128,11 @@ const sentences = (prose: string) => [...prose.matchAll(/(?:[^.;!?\n]|[.!?](?!\s
  * R8: follow each path a step gives ("Settings → Secrets", "Projects → Development → Config") from the place before
  * it, and refuse a part that isn't there. A part that is a button or field ends the path and must be on its screen.
  */
-function walkPaths(prose: string, problems: string[]): PlaceHit[] {
+function walkPaths(prose: string, problems: string[], projects?: readonly string[]): PlaceHit[] {
   const hits: PlaceHit[] = [];
   for (const s of sentences(prose)) {
     for (const chain of chainsIn(s.text)) {
-      const place = walk(chain.parts, problems);
+      const place = walk(chain.parts, problems, projects);
       if (place !== undefined) hits.push({ at: s.at + chain.end, place });
     }
   }
@@ -163,9 +165,11 @@ function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
   cur = startAt(segs[0]!.text);
   for (let i = 1; i < segs.length; i++) {
     const seg = segs[i]!;
-    const whole = bare(seg.text);
+    // BOS-3680: a closing remark in brackets ("Edit settings (on the Development row)") is not the end of the path.
+    const noRemark = seg.text.replace(/\s*\([^()]*\)\s*$/, "");
+    const whole = bare(noRemark);
     const last = i === segs.length - 1;
-    if (!last && (PLACES.has(norm(whole)) || screensOf(norm(whole)) || !BREAK.test(seg.text))) {
+    if (!last && (PLACES.has(norm(whole)) || screensOf(norm(whole)) || !BREAK.test(noRemark))) {
       cur?.push(whole);
       continue;
     }
@@ -179,7 +183,7 @@ function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
 const REVIEW_KIND = /^(reviews for )?(?:security|infra|infrastructure|adversarial|code)(?: review(?:er)?)?$/;
 
 /** Follow one path from its first part; the place it reaches, null after a refusal, or undefined if it starts nowhere known. */
-function walk(parts: string[], problems: string[]): Place | null | undefined {
+function walk(parts: string[], problems: string[], projects?: readonly string[]): Place | null | undefined {
   const start = PLACES.get(norm(parts[0]!));
   if (!start) return undefined;
   let at: Place = start;
@@ -199,9 +203,17 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     if (child) { at = tab(at, child); continue; }
     if (at.route === "Settings" && (n === norm(SERVER_GROUP) || norm(SERVER_GROUP).startsWith(`${n} `))) { at = SERVER_AND_RUNNER; continue; }
     if (at.projects) {
+      // BOS-3680: with the company's project names given, a part is a project only if it is one (a made-up name is
+      // refused below, like any other unknown word). "Edit settings" opens the row's form. Without names (a caller that
+      // has none), any word is taken as a project, as before.
+      const isProject = projects?.some((p) => norm(p) === n);
       const boardTab = OWNER_TABS.Board.find((t) => norm(t) === n);
-      at = boardTab ? tab(PROJECT, boardTab) : PROJECT;
-      continue;
+      if (!isProject && (n === "edit settings" || n === "hide settings")) { at = ROW_FORM; continue; }
+      if (isProject || !projects?.length) {
+        at = boardTab && !isProject ? tab(PROJECT, boardTab) : PROJECT;
+        continue;
+      }
+      if (boardTab) { at = tab(PROJECT, boardTab); continue; }
     }
     const elsewhere = PLACES.get(n);
     if (elsewhere) {
@@ -212,8 +224,9 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     if (!screens) {
       // A listed section heading: the path goes on from the same place. Where the place lists its pages, any other
       // word is not a page there (BOS-1649). Other places have no list, so their unknown words pass.
-      if (!at.sections?.length || at.sections.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
-      problems.push(`sends the owner to ${at.route} → ${raw}, but there is no "${raw}" under ${at.route}. What is there: ${pagesOf(at).join(", ")}. Give a path the app shows`);
+      if ((!at.sections?.length && !at.closed) || at.sections?.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
+      const there = [...pagesOf(at), ...(at.projects && projects?.length ? [`a project (${projects.join(", ")})`] : [])].join(", ") || "only its buttons and fields";
+      problems.push(`sends the owner to ${at.route} → ${raw}, but there is no "${raw}" under ${at.route}. What is there: ${there}. Give a path the app shows`);
       return null;
     }
     if (at.screen && !screens.has("Any screen") && !screens.has(at.screen)) {
@@ -410,11 +423,11 @@ export type Pressed = { label: string; at: number };
  * options and keys are left out). Returns the problems for each rule, and the screen the step ends on, which R7
  * uses to list the right buttons.
  */
-export function screenFindings(prose: string, pressed: Pressed[]): ScreenFindings {
-  const key = `${JSON.stringify(pressed)}\u0000${prose}`;
+export function screenFindings(prose: string, pressed: Pressed[], projects?: readonly string[]): ScreenFindings {
+  const key = `${JSON.stringify(pressed)}\u0000${JSON.stringify(projects ?? null)}\u0000${prose}`;
   let found = findingsCache.get(key);
   if (!found) {
-    found = readScreens(prose, pressed);
+    found = readScreens(prose, pressed, projects);
     if (findingsCache.size >= FINDINGS_CACHE_MAX) findingsCache.clear();
     findingsCache.set(key, found);
   }
@@ -430,10 +443,10 @@ type ScreenFindings = { r8: string[]; r13: string[]; screen: OwnerScreen | null 
 const findingsCache = new Map<string, ScreenFindings>();
 const FINDINGS_CACHE_MAX = 500;
 
-function readScreens(prose: string, pressed: Pressed[]): ScreenFindings {
+function readScreens(prose: string, pressed: Pressed[], projects?: readonly string[]): ScreenFindings {
   const r8: string[] = [];
   const r13: string[] = [];
-  const paths = walkPaths(prose, r8);
+  const paths = walkPaths(prose, r8, projects);
   // Split once: each field and place below used to split the whole text again (BOS-2124).
   const sents = sentences(prose);
   const pathSpans = sents.filter((s) => ARROW.test(s.text)).map((s): [number, number] => [s.at, s.at + s.text.length]);

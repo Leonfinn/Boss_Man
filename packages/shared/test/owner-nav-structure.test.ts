@@ -89,8 +89,8 @@ describe("OWNER_TABS", () => {
 describe("OWNER_SECTIONS", () => {
   const screens = Object.keys(OWNER_SECTIONS);
 
-  it("files every section list under a real tab", () => {
-    const tabs = new Set<string>([...OWNER_TABS.Settings, ...OWNER_TABS.Board]);
+  it("files every section list under a real tab, or the Projects page (BOS-3680)", () => {
+    const tabs = new Set<string>([...OWNER_TABS.Settings, ...OWNER_TABS.Board, "Projects"]);
     for (const screen of screens) expect(tabs.has(screen), screen).toBe(true);
   });
 
