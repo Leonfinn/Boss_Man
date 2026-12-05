@@ -1222,7 +1222,11 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .messenger .chat-form textarea { flex: 1 1 220px; }
 @media (max-width: 760px) {
   .messenger { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; }
+  /* BOS-3675: the open thread's card fills the window (below), so its list must fill the card too: a 55dvh cap
+     stopped the list early and left the message box floating mid-card with a large blank band under it. The
+     team list (no thread picked) keeps a cap so a short list does not stretch the card. */
   .messenger .chat-log { max-height: 55dvh; min-height: 100px; }
+  .messenger[data-picked="yes"] .chat-log { max-height: none; }
   .messenger[data-picked="no"] .messenger-chat { display: none; }
   .messenger[data-picked="yes"] .messenger-list { display: none; }
   .messenger-list { border-right: 0; }
