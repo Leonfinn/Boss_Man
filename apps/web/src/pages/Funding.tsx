@@ -360,7 +360,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
       <span style={{ fontWeight: 600, fontSize: 13 }}>When the subscription is nearly used up</span>
       {/* Each label sits above its control: side by side they crush the label and push the select out of the card. */}
       <label className="field-stack">
-        <span>Hold routine work at</span>
+        <span>Hold routine work at (80–100)</span>
         <span className="field-inline">
           <NumberField aria-label="Hold routine work at this percentage" value={holdAtText} onChange={setHoldAtText} style={{ width: 96 }} aria-invalid={holdAtProblem ? true : undefined} aria-describedby={holdAtProblem ? "hold-at-error" : undefined} />
           <span>%</span>
