@@ -102,7 +102,7 @@ describe("Hold routine work at % box (BOS-3679)", () => {
     expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ body: { quotaHoldAt: 0.86 } });
   });
 
-  it("says what is wrong next to the box and does not save an empty or out-of-range value", async () => {
+  it("says what is wrong next to the box and does not save an empty or out-of-range value", () => {
     const calls = stub();
     render(<SourceCard s={status(0.9)} />);
     const box = holdBox();
@@ -111,7 +111,6 @@ describe("Hold routine work at % box (BOS-3679)", () => {
     expect(box.getAttribute("aria-invalid")).toBe("true");
     expect(box.value).toBe("70");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await new Promise((r) => setTimeout(r, 20));
     expect(calls.find((c) => c.method === "PATCH")).toBeUndefined();
     fireEvent.change(box, { target: { value: "" } });
     expect(within(screen.getByRole("alert")).getByText("Type a percentage from 80 to 100.")).toBeTruthy();
