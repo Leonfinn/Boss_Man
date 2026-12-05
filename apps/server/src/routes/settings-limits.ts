@@ -81,6 +81,8 @@ export function settingsLimitsRoutes(
       // BOS-1634: the numbers the scheduler really uses (all companies, background) and whether new merge checks are paused,
       // each differing from the saved one only with a reason (a server update's hold).
       inForce: await scheduler.limitsInForce(),
+      // BOS-3703: the CEO's batch window, shown beside the run limits.
+      ceoBatch: await ceoBatch(),
     };
   };
   owner.get("/api/run-limits", async () => runLimits());
