@@ -12,10 +12,12 @@
 //  - B urgent (urgent flag or fixesLive) and A not: B is never held. A waits on B instead (it waits in review as
 //    "Passed, held" with its approvals kept, BOS-1509).
 //  - A leaves the line without merging (sent back): the sweep removes the link and releases B (releaseLeftOverlapHolds).
+//  - BOS-3663: either way B gets one line, "No longer held before review" only when nothing else holds it; otherwise
+//    "Still held" naming what does (another same-files hold, a waits-on link, a card, a date).
 //
 // Which links this made is read from the database, never memory: each hold writes an activity row (kind
 // "overlap_hold", detail { blockerIds, files }). Nothing here changes assignment or how approvals reset on a new head.
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
@@ -160,7 +162,41 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
 export function overlapLeftNote(left: string[], still: string[]): string {
   const gone = `${list(left)} left the merge line without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
   if (!still.length) return `No longer held before review: ${gone}. Move this ticket to review again when it's ready.`;
-  return `Still held: ${gone}, but this ticket still waits on ${list(still)}. Leave it where it is: it is released when ${still.length === 1 ? "that clears" : "those clear"}.`;
+  return stillHeldNote(gone, still);
+}
+
+/** The same choice when a same-files blocker merges (BOS-3663): "no longer held" only with nothing left. */
+export function overlapMergedNote(merged: string, still: string[]): string {
+  if (!still.length) return `No longer held before review: ${merged} is on main, so nothing holds this ticket any more.`;
+  return stillHeldNote(`${merged} is on main`, still);
+}
+
+const stillHeldNote = (lifted: string, still: string[]) =>
+  `Still held: ${lifted}, but this ticket still waits on ${list(still)}. Leave it where it is: it is released when ${still.length === 1 ? "that clears" : "those clear"}.`;
+
+const LIFT_KIND = "overlap_hold_lift";
+
+/**
+ * Called when a ticket merges, for each ticket that waited on it (BOS-3663): if the merged ticket was one of that
+ * ticket's same-files holds, post one line saying whether it is now free or naming what still holds it. Once per
+ * (ticket, merged blocker), read from an activity row, so a second merge signal posts nothing. Never throws.
+ */
+export async function noteOverlapBlockerMerged(db: Db, ticketId: string, mergedId: string, at: Date = new Date()): Promise<boolean> {
+  try {
+    if (!(await overlapHoldBlockers(db, ticketId)).has(mergedId)) return false;
+    const [done] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, LIFT_KIND), sql`${activity.detail}->>'blockerId' = ${mergedId}`)).limit(1);
+    if (done) return false;
+    const [t] = await db.select({ companyId: tickets.companyId, state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+    if (!t || (t.state !== "blocked" && t.state !== "backlog")) return false;
+    const [m] = await db.select({ number: tickets.number, title: tickets.title }).from(tickets).where(eq(tickets.id, mergedId));
+    const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
+    const name = ticketRef(c?.prefix, m?.number ?? null) ?? `"${m?.title ?? "the ticket ahead"}"`;
+    await post(db, t.companyId, ticketId, overlapMergedNote(name, await stillHeldBy(db, ticketId, c?.prefix ?? null, at)), at);
+    await record(db, { companyId: t.companyId, ticketId, kind: LIFT_KIND, summary: `Same-files hold behind ${name} lifted: it merged`, detail: { blockerId: mergedId }, at });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -168,7 +168,7 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { overlapHold } from "./overlap-hold.js";
+import { noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -2651,7 +2651,11 @@ export function schedulerService(
      */
     async onTicketMerged(ticketId: string, causedByRunId?: string | null) {
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, ticketId), eq(ticketDependencies.until, "merged")));
-      for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
+      for (const { id } of dependents) {
+        // BOS-3663: a same-files hold that lifts says whether the ticket is free or what still holds it, once.
+        await noteOverlapBlockerMerged(db, id, ticketId, now());
+        await this.releaseIfUnblocked(id, causedByRunId);
+      }
       await this.confirmDoneLinks(ticketId, causedByRunId);
       // DR-085 (BOS-3245): the ledger's 30-minute deadline for each released dependent, from the stored merge time. The
       // ledger's own pass writes the same row (a no-op twice), so a failure here only delays it by a minute.
