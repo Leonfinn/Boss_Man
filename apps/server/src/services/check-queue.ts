@@ -55,7 +55,7 @@ export type CheckJob = typeof checkJobs.$inferSelect;
 
 const LIVE = ["queued", "running"] as const;
 const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
-/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (2 to 5 minutes). */
+/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (a median of about 11 minutes, QUICK_CHECK_MEDIAN_MINUTES in shared). */
 const isLong = (j: Pick<CheckJob, "kind" | "scope">) => j.kind === "merge" || j.scope === "full";
 /** DR-056: a quick check that has waited this long is served in queue-time order with the merges. */
 export const QUICK_AGE_MS = 10 * 60_000;
@@ -568,7 +568,7 @@ export function checkQueue(db: Db) {
     // BOS-1748: the hold parks the company runner and every merge check, but a separate check worker still takes quick
     // pre-review checks. The update waits only on merge checks and agent runs (deploy-wait counts nothing on a worker), a
     // worker holds no secrets and does no merges, and a quick check cut off by the restart goes back in line (requeueWorker
-    // when its socket drops) and costs 2 to 5 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
+    // when its socket drops) and costs about 11 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
     const held = (await softHold(db, now)).on;
     const worker = isWorker(machine) ? machine.workerId : null;
     const policy = opts.policy ?? DEFAULT_SLOT_POLICY;
@@ -595,7 +595,7 @@ export function checkQueue(db: Db) {
     return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"check_jobs_claim"}))`);
     // BOS-1264: with two or more slots, merge checks (15 minutes) may not take the last slot while a quick pre-review check
-    // (2 to 5 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
+    // (about 11 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
     // DR-056: long jobs (merge or full scope) count against the reserve; only a quick-scope job may use the reserved slot.
     // BOS-1435: the reserve is per machine, with that machine's own limit. BOS-1602: `admits` holds both rules, and the
     // owner's per-machine split (what it takes, slots kept for merges); with nothing set it is the rule above, unchanged.

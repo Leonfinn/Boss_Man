@@ -6,7 +6,7 @@ import { checkRequestService, CheckRequestError } from "./services/check-request
 import { checkQueue } from "./services/check-queue.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
+import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -367,7 +367,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "request_check",
     {
       description:
-        "Ask for a check of your ticket to be run for you by the runner, outside your session, so it survives the end of your run and nobody can stop it. Use it for a check in the middle of the work. When your code is finished, do not request a check and wait in In progress: move the ticket to review with set_ticket_state; Boss Man then runs the quick check itself, holds the ticket in Review as \"Being checked\", opens the reviews on a pass and sends it back to you with the failing step on a failure. ticketId; scope quick (default: the 2-5 minute check of what your branch changed) or full (only after the merge gate has bounced the ticket twice, or for a change to check-all.sh or the test setup). Commit first: the check runs on your latest commit. It queues behind merge checks. You are woken with the result: end your turn or do other work, and do not poll or run your own loop. Only the ticket's assignee can use it while the ticket is in progress or in review. The merge gate runs its own check per merge attempt: the full check for high and critical tickets, the quick check for the rest.",
+        "Ask for a check of your ticket to be run for you by the runner, outside your session, so it survives the end of your run and nobody can stop it. Use it for a check in the middle of the work. " + HOW_TO_RUN_CHECK + " ticketId; scope quick (default: the quick check of what your branch changed) or full (only after the merge gate has bounced the ticket twice, or for a change to check-all.sh or the test setup). Commit first: the check runs on your latest commit. It queues behind merge checks. You are woken with the result: end your turn or do other work, and do not poll or run your own loop. Only the ticket's assignee can use it while the ticket is in progress or in review. The merge gate runs its own check per merge attempt: the full check for high and critical tickets, the quick check for the rest.",
       inputSchema: { ticketId: z.string().uuid(), scope: z.enum(["quick", "full"]).optional(), ciNotApplicable: z.string().max(500).optional().describe("Only when your branch changes .github/workflows/ or image files: GitHub's own CI jobs then run before review and the move to review waits for them to pass. If they truly don't apply, give the reason here instead (it is shown on the ticket).") },
     },
     async ({ ticketId, scope: checkScope, ciNotApplicable }) => {
