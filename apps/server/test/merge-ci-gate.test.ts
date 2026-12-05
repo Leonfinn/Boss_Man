@@ -25,6 +25,7 @@ import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { holdView } from "../src/services/review-holds.js";
+import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue } from "./helpers/queue-runner.js";
@@ -380,6 +381,52 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
 
   it("a red CI after a waits-on link was added mid-CI holds the ticket instead of sending it back (BOS-1643)", async () => {
     await markedMidCi((c, fix) => c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: fix }));
+  });
+
+  // BOS-3747 (5 Dec, BOS-3678): an urgent ticket changing the same files moved to review while this merge's CI ran, and the
+  // overlap hold gave this one a "yield" waits-on link. That link only orders two merges; this branch's own tests failed, so
+  // it goes back to its author with the failure instead of sitting in "Passed, held" to rejoin the line and fail again.
+  // Fails on the code before: the yield link held it (outcome "held", still in review, no wake).
+  it("a red CI after a same-file yield link was added mid-CI sends the ticket back; the link isn't a fix (BOS-3747)", async () => {
+    const c = (ctx = await setup());
+    const urgent = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Urgent work on the same file", state: "in_progress" })).json() as { id: string };
+    let linked = false;
+    c.gh.state.ci = (sha) => (sha === MERGE ? (linked ? red([job("check", "failure", 3, "Run tests")]) : running()) : green());
+    const approved = approveAndWait(c.req, c.ticket.id);
+    for (let i = 0; i < 300 && !(c.gh.reads.get(MERGE) ?? 0); i++) await new Promise((r) => setTimeout(r, 10));
+    // What overlapHold writes for a yield: the link and its overlap_hold row naming the urgent ticket.
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: urgent.id, until: "merged" });
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent work to land first", detail: { blockerIds: [urgent.id], files: ["src/a.ts"], yieldTo: true } });
+    linked = true;
+    const res = (await approved).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    expect(res.message).toMatch(/GitHub CI failed/);
+    expect(await c.state()).toMatchObject({ systemState: "in_progress", mergeCommit: null });
+    expect(await holdView(c.db, c.ticket.id)).toBeNull();
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(wake!.note).toContain("GitHub CI failed on the merge of your branch");
+  });
+
+  it("the same yield link beside a marked merge-check fix still holds: the fix may explain the red (BOS-3747, BOS-1643)", async () => {
+    await markedMidCi(async (c, fix) => {
+      await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, fix));
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: fix, until: "merged" });
+      await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent work to land first", detail: { blockerIds: [fix], files: ["src/a.ts"], yieldTo: true } });
+    });
+  });
+
+  // BOS-3747: GitHub CI failed while the gate's own check still ran, and the ticket went back. Before, the job ran on to its
+  // end (it is left running for a pass to reuse), holding a check slot for a ticket no longer in the line: on 5 Dec, 5 minutes.
+  it("a red CI that sends the ticket back stops its merge check job at once (BOS-3747)", async () => {
+    const c = (ctx = await setup({ holdVerify: true, queue: true }));
+    c.gh.state.failedRerunStatus = 403;
+    c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "failure", 3, "Run tests")]) : green());
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    expect((await c.state()).systemState).toBe("in_progress");
+    const jobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id));
+    expect(jobs.map((j) => j.state)).toEqual(["cancelled"]);
+    expect(jobs[0]!.reason).toMatch(/left the merge line/);
   });
 
   // R40 (BOS-1685): once a GitHub-only red holds only what touches it, a released ticket's GitHub run still fails in
