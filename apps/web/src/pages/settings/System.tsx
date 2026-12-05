@@ -854,7 +854,7 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man switches a company's runner to a new version, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
@@ -1183,7 +1183,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         {d.runnerPolicy && (
           <>
             <p style={{ fontSize: 14, margin: 0 }} data-testid="check-runner-split">
-              Company runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
+              Runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
             </p>
             <SlotSplitFields value={v.policy} onChange={(policy) => setEdit({ ...v, policy })} slots={Number.isInteger(n) && n >= 1 ? n : 1} idPrefix="check-runner" />
           </>

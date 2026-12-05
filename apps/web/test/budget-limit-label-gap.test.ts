@@ -48,7 +48,7 @@ describe.skipIf(!browser || !vite)("Spending limit row (BOS-1896)", () => {
       await page.waitForSelector("text=Costliest tasks", { timeout: 15_000 });
 
       const label = page.locator('label[for^="limit-usd-"]').first();
-      const input = page.getByLabel("Spending limit per month (USD)").first();
+      const input = page.getByLabel("Cap per month (USD)").first();
       await input.scrollIntoViewIfNeeded();
 
       const l = await label.boundingBox();

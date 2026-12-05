@@ -176,6 +176,82 @@ export const GO_LIVE_EXPLAINED = OWNER_TERMS.find((t) => t.id === "waiting-for-g
 /** BOS-2965: the meaning of "watching", for the screens that show the word. */
 export const WATCHING_EXPLAINED = OWNER_TERMS.find((t) => t.id === "checking-live")!.meaning;
 
+// --- BOS-3712: one word per family of owner-facing names, enforced on the screens ---
+
+/** Current text that matches a refused name without carrying its meaning, so the guard lets it through. */
+export interface FamilyAllowed {
+  file: string;
+  text: string;
+  why: string;
+}
+
+/**
+ * One family of owner-facing names (BOS-3712). The owner read the code check under nine names, going live under about
+ * ten, money limits under three and the machines under five. Each family here names the one word the owner should meet
+ * and the other names a screen must not use for the same thing. The family guard
+ * (packages/shared/test/owner-families.test.ts) scans apps/web/src and fails on any refused name outside `allowed`.
+ */
+export interface OwnerFamily {
+  /** Stable key, used by the guard's describe block. */
+  id: string;
+  /** The one word the owner should meet for this family. */
+  word: string;
+  /** What the family is, in one plain sentence. */
+  meaning: string;
+  /** The other names for the same thing, which no owner screen may use. Narrow phrases, case-insensitive, whole words. */
+  refused: RegExp[];
+  /** Current lines that match a refused name without carrying its meaning: repo path, the text run, and why. */
+  allowed: FamilyAllowed[];
+  /** The plain instruction shown when the guard refuses a line. */
+  saysInstead: string;
+}
+
+export const OWNER_FAMILIES: readonly OwnerFamily[] = [
+  {
+    id: "code-check",
+    word: "Merge check",
+    meaning: "The code check. A quick check runs before reviewers are asked; the merge check is the full test run on approved work just before it merges; the after-merge check runs once the change is live.",
+    refused: [/\bpre-merge check\b/i, /\blive check\b/i],
+    allowed: [],
+    saysInstead: "Say \"merge check\" for the full test run before a ticket merges, and \"after-merge check\" for the check once it is live.",
+  },
+  {
+    id: "going-live",
+    word: "Update",
+    meaning: "Putting a new version of Boss Man or its runners live. The owner presses an update; Boss Man swaps it in, tries it, and switches back by itself if anything looks wrong.",
+    refused: [/\bnew version\b/i],
+    allowed: [
+      // A skill has its own versions, apart from Boss Man's updates.
+      { file: "apps/web/src/pages/Skills.tsx", text: "Agents get the new version from their next run", why: "An edited skill's version, not Boss Man or a runner going live." },
+      { file: "apps/web/src/components/SkillProposal.tsx", text: "This is a new version of a skill you already have", why: "A skill's version, not Boss Man or a runner going live." },
+    ],
+    saysInstead: "Say \"update\" for putting a new version of Boss Man or a runner live, not \"new version\".",
+  },
+  {
+    id: "money-limit",
+    word: "Cap",
+    meaning: "A money limit Boss Man enforces: a cap per task or a monthly cap for a project. A \"spending limit\" in a Claude account is the account's own limit, on Anthropic's website.",
+    refused: [/\bspending limits?\b/i],
+    allowed: [
+      // The owner sets this limit on Anthropic's own website, not in Boss Man: it keeps Anthropic's word.
+      { file: "apps/web/src/pages/Funding.tsx", text: "set a spending limit in your Claude account", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
+      { file: "apps/web/src/pages/SetupClaude.tsx", text: "Set a spending limit there if the site offers one", why: "The limit in the owner's Claude account, on Anthropic's site, not a Boss Man cap." },
+    ],
+    saysInstead: "Say \"cap\" for a money limit Boss Man sets, and keep \"spending limit\" only for the limit in the owner's Claude account.",
+  },
+  {
+    id: "machines",
+    word: "Runner",
+    meaning: "The machine an agent's work runs on. The Boss Man server is the main machine that runs Boss Man; a check worker is a second machine that runs checks only; the host is the computer underneath.",
+    refused: [/\bcompany runner\b/i],
+    allowed: [
+      // The server names where a check ran with this value on the wire; it is data, not a screen word.
+      { file: "apps/web/src/check-place.ts", text: "company runner", why: "The server's own value for the runner's place in check rows, mapped to \"this server\" on screen." },
+    ],
+    saysInstead: "Say \"runner\" for the machine agents run on, not \"company runner\".",
+  },
+];
+
 /**
  * BOS-2965: the words for the merged-work counts, one phrase per count. The owner read "Merged, watching 60" on the
  * lane heading (go-live + watching) and "58 merged, watching" on the strip (watching alone) as a fault. The Board

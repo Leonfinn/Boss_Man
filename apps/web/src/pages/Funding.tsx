@@ -696,7 +696,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
       {(budgets.data?.length ?? 0) > 0 && (
         <section aria-labelledby="budget-limits-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
-            Spending limits
+            Caps for companies
           </h2>
           <div className="table-wrap">
             <table>

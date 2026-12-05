@@ -256,7 +256,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
           if (id === "funding") {
             expect(await page.locator(".set-page .source-card").count(), `${vp.name}: a status card per funding source on funding`).toBe(1);
             expect(await page.locator(".set-page table").count(), `${vp.name}: the budget-policy table on funding`).toBeGreaterThan(0);
-            expect(found, `${vp.name}: Spending limits on funding`).toContain("Spending limits");
+            expect(found.some((f: string) => f.startsWith("Caps")), `${vp.name}: Caps on funding`).toBe(true);
           }
           // No page sideways-scrolls (a phone with a wide table would).
           const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);

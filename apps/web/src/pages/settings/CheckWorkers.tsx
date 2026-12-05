@@ -327,7 +327,7 @@ export function CheckWorkers({ workers, maxSlots, reload, companyId }: { workers
       {linePoll.data && Array.isArray(linePoll.data.kinds) && <CheckLine line={linePoll.data} />}
       {linePoll.error && linePoll.data === null && <LoadError what="the check line's last 7 days" message={linePoll.error.message} onRetry={linePoll.reload} />}
       <div className="card" style={{ padding: 8, display: "flex", flexDirection: "column", gap: 4 }} data-testid="check-runner-record">
-        <strong>Company runner</strong>
+        <strong>Runner</strong>
         <MachineRecord stats={statsOf("runner")} />
       </div>
       {statsPoll.error && statsPoll.data === null && <LoadError what="the machines' last 7 days" message={statsPoll.error.message} onRetry={statsPoll.reload} />}
@@ -340,7 +340,7 @@ export function CheckWorkers({ workers, maxSlots, reload, companyId }: { workers
             onClick={() =>
               download(
                 `check-workers-7-days-${csvDay()}.csv`,
-                buildCsv(MACHINES_CSV_HEAD, machinesToCsvRows([{ name: "Company runner", connected: true, stats: statsOf("runner") }, ...workers.map((w) => ({ name: w.name, connected: w.connected, stats: statsOf(w.id) }))])),
+                buildCsv(MACHINES_CSV_HEAD, machinesToCsvRows([{ name: "Runner", connected: true, stats: statsOf("runner") }, ...workers.map((w) => ({ name: w.name, connected: w.connected, stats: statsOf(w.id) }))])),
               )
             }
           >
