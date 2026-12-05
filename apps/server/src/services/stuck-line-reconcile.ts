@@ -10,7 +10,7 @@ import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince } from "./merge-line.js";
 import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
-import { OVER_LIMIT_GRACE_MIN, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
+import { OVER_LIMIT_GRACE_MIN, landingDueFrom, lastMergeCheck, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 
 export type LineApi = {
@@ -62,7 +62,21 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.
-    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t))) continue;
+    // BOS-3676: a seat whose check passed (and whose CI passed or was not needed) is not a seat with no check: it waits to land,
+    // and gets its own kind, clocked from the last pass. Once that episode is met (the seat moved on) and the seat still sits with
+    // no check, seat-no-check applies again, with words that name the passed check.
+    const landingDue = landingDueFrom(await lastMergeCheck(db, s.ticketId));
+    if (landingDue) {
+      if (await openEpisode(db, s.companyId, "passed-not-landed", s.ticketId)) continue;
+      const [had] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "passed-not-landed"), eq(expectations.subject, s.ticketId), eq(expectations.startedAt, landingDue))).limit(1);
+      if (!had) {
+        await api.start({ companyId: s.companyId, kind: "passed-not-landed", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: landingDue });
+        started++;
+        continue;
+      }
+    }
+    if (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId)) continue;
     await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
     started++;
   }
