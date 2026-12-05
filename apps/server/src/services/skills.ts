@@ -169,14 +169,12 @@ export function skillNeeds(files: SkillFile[]): { outsideFiles: string[]; accoun
   if (!ins.body) return { outsideFiles: [], accounts: [] };
   const text = ins.body;
   const have = new Set(files.map((f) => f.path));
-  const outside = new Set<string>(); // local to one call
-  for (const m of text.matchAll(OUTSIDE_FILE)) outside.add(m[1]!.replace(/[.,;:)]+$/, ""));
-  for (const m of text.matchAll(LOCAL_FILE)) {
-    const p = m[1]!.replace(/[.,;:)]+$/, "");
-    if (!have.has(p)) outside.add(p);
-  }
-  const accounts = new Set<string>(); // local to one call
-  for (const m of text.matchAll(KEY_NAME)) accounts.add(m[1]!);
+  const trim = (s: string) => s.replace(/[.,;:)]+$/, "");
+  const outside = new Set([
+    ...[...text.matchAll(OUTSIDE_FILE)].map((m) => trim(m[1]!)),
+    ...[...text.matchAll(LOCAL_FILE)].map((m) => trim(m[1]!)).filter((p) => !have.has(p)),
+  ]);
+  const accounts = new Set([...text.matchAll(KEY_NAME)].map((m) => m[1]!));
   const word = ACCOUNT_WORDS.exec(text)?.[1]?.toLowerCase();
   if (word && !accounts.size) accounts.add(word.startsWith("mcp") ? "an MCP server" : word === "oauth" ? "an OAuth sign-in" : word === "api key" ? "an API key" : `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`);
   return { outsideFiles: [...outside].sort(), accounts: [...accounts].sort() };
