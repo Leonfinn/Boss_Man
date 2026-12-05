@@ -17,7 +17,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Agent**: An AI worker with a job title (researcher, writer, checker) that works on your tasks. Each agent has instructions and a model, and runs in Claude Code, Codex or OpenCode. ([Guide 1](/guides/how-boss-man-works#companies-and-agents))
 - **Agent fence**: A kernel limit that keeps each agent's commands to its own folders, away from other tasks, other agents and the runner's keys. See its state under **Settings > Permissions > Agent fence**. ([What keeps agents fenced in](/guides/what-keeps-agents-fenced-in#the-agent-fence-each-agent-keeps-to-its-own-folders))
 - **Agent program**: The program an agent runs in: Claude Code, Codex or OpenCode. Each one can use different AI accounts. ([Guide 5](/guides/agents-and-models#agent-programs-and-accounts))
-- **Approved, merging**: The Review lane on the board for tickets that every reviewer approved, while Boss Man checks and merges them. ([Guide 4](/guides/board-and-decisions#the-three-review-lanes))
+- **Approved, merging**: Every reviewer approved it, and Boss Man is checking and merging it into the project by itself. ([Guide 4](/guides/board-and-decisions#the-three-review-lanes))
 - **API key**: A password-like code from Anthropic's website that lets Boss Man use Claude and bills you per use. ([Connect a Claude account](/guides/connect-a-claude-account))
 - **Ask**: The notification level for things that need your answer. Urgent asks go to your phone. Choose **All decisions** to get every ask. ([Guide 8](/guides/phone-notifications#notification-levels))
 - **Awaiting review**: The Review lane on the board for tickets an agent has finished and asked to have reviewed. ([Guide 4](/guides/board-and-decisions#the-three-review-lanes))
@@ -78,6 +78,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 
 - **In progress**: The board column for tickets an agent is working on. ([Guide 4](/guides/board-and-decisions#the-board-s-columns))
 - **In-progress limit**: How many tickets one agent, or the whole company, may have in progress at once, set under **Settings > Server and runner > Limits and checks**. A ticket over the limit waits in Ready and starts by itself when a place frees up. Agents also call it the WIP limit. ([Guide 4](/guides/board-and-decisions#in-progress-limits))
+- **In review**: The work is handed in and the reviewers are reading it. When they all pass it, Boss Man checks and merges it for you. ([Guide 4](/guides/board-and-decisions#the-three-review-lanes))
 
 ## K
 
