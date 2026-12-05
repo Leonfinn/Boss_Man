@@ -1234,6 +1234,9 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-agent.live { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
 .dash-agent .who { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .dash-agent .who a { color: var(--ink); text-decoration: none; }
+/* BOS-3652: the agent's current model, a small muted line under the name that never widens the card;
+   a long model name is cut with an ellipsis and the full setup is on the title (hover/long-press). */
+.dash-agent .agent-model { font-size: 12px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dash-agent .what { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-size: 14px; }
 .dash-agent .what a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .dash-agent .when { font-size: 12px; text-align: right; margin-top: auto; }

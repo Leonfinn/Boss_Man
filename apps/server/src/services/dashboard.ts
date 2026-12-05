@@ -107,7 +107,19 @@ export function dashboardService(
       const monthStart = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));
 
       const team = await db
-        .select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused, duty: agents.duty, fundingKind: fundingSources.kind })
+        .select({
+          id: agents.id,
+          name: agents.name,
+          role: agents.role,
+          paused: agents.paused,
+          duty: agents.duty,
+          fundingKind: fundingSources.kind,
+          // BOS-3652: the agent's current setup is what the Dashboard's cards show, never the last run's model.
+          model: agents.model,
+          agentKind: agents.agentKind,
+          provider: fundingSources.provider,
+          funding: fundingSources.name,
+        })
         .from(agents)
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         .where(eq(agents.companyId, companyId));
@@ -118,7 +130,19 @@ export function dashboardService(
       const agentCards = team
         .map((a) => {
           const r = byAgent.get(a.id);
-          return { id: a.id, name: a.name, role: a.role, paused: a.paused, duty: a.duty, run: r ? { id: r.id, ticketId: r.ticketId, ticket: r.ticket, purpose: r.purpose, origin: r.origin, originFrom: r.originFrom, originNote: r.originNote, wakeNote: r.wakeNote, runTicketId: r.runTicketId, startedAt: r.startedAt, endedAt: r.endedAt, result: r.endedAt ? runResult(r.outcome) : ("running" as const) } : null };
+          return {
+            id: a.id,
+            name: a.name,
+            role: a.role,
+            paused: a.paused,
+            duty: a.duty,
+            // BOS-3652: null when the agent has no model set, so the card shows no line rather than an empty pill.
+            model: a.model ?? null,
+            agentKind: a.agentKind,
+            provider: a.provider ?? null,
+            funding: a.funding ?? null,
+            run: r ? { id: r.id, ticketId: r.ticketId, ticket: r.ticket, purpose: r.purpose, origin: r.origin, originFrom: r.originFrom, originNote: r.originNote, wakeNote: r.wakeNote, runTicketId: r.runTicketId, startedAt: r.startedAt, endedAt: r.endedAt, result: r.endedAt ? runResult(r.outcome) : ("running" as const) } : null,
+          };
         })
         .sort((x, y) => Number(!!y.run && !y.run.endedAt) - Number(!!x.run && !x.run.endedAt) || rank[x.role] - rank[y.role] || x.name.localeCompare(y.name));
 
