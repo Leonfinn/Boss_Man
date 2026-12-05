@@ -83,6 +83,60 @@ describe("Blocked lane groups (BOS-3106)", () => {
     expect(screen.getByTestId("lane-merged-total").textContent).toBe("2");
   });
 
+  // BOS-3636: the Blocked lane names the blocker's Board lane ("approved, waiting to merge"), not its stored state.
+  it("BOS-3636: the group label for a held approved blocker matches the lane its card is shown in", async () => {
+    const heldBoard = {
+      project: { id: "p1", companyId: "c1", name: "App" },
+      columns: [
+        {
+          id: "col4",
+          name: "Blocked",
+          systemState: "blocked",
+          wipLimit: null,
+          tickets: [
+            card({ id: "b1", title: "Wait on held fix", blockedBy: [{ ticketId: "x1", ticketNumber: 3246, ticketState: "review", ticketReviewStage: "held", ticketWaitingOnOwner: false, engagementId: null, decisionId: null }] }),
+            card({ id: "b2", title: "Wait on being-checked fix", blockedBy: [{ ticketId: "x2", ticketNumber: 3247, ticketState: "review", ticketReviewStage: "checking", ticketWaitingOnOwner: false, engagementId: null, decisionId: null }] }),
+            card({ id: "b3", title: "Wait on awaiting-review fix", blockedBy: [{ ticketId: "x3", ticketNumber: 3248, ticketState: "review", ticketReviewStage: "awaiting_review", ticketWaitingOnOwner: false, engagementId: null, decisionId: null }] }),
+          ],
+        },
+        // The held approved card belongs in the "Passed, held" lane from the review column, as the Board groups it.
+        {
+          id: "col3",
+          name: "In review",
+          systemState: "review",
+          wipLimit: null,
+          tickets: [
+            card({ id: "x1", title: "Held fix", systemState: "review", reviewStage: "held", hold: { id: "h1", reason: "waits on another ticket", reviewer: "R", releaseAt: null, ready: false, label: "held", waits: [] } }),
+            card({ id: "x2", title: "Being-checked fix", systemState: "review", reviewStage: "checking", checkHoldAt: new Date().toISOString() }),
+            card({ id: "x3", title: "Awaiting-review fix", systemState: "review", reviewStage: "awaiting_review" }),
+          ],
+        },
+      ],
+    };
+    stubFetchByUrl({
+      "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "App", repoUrl: null }],
+      "/api/projects/p1/board": heldBoard,
+      "/api/companies/c1/features": { settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [] },
+      "/api/companies/c1/objectives": [],
+      "/api/companies/c1/watchdog": { enabled: false },
+      "/api/risk-tiers": [],
+      "/api/companies/c1/merge-queue": { running: [], waiting: [] },
+    });
+    render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
+    const lane = await screen.findByRole("region", { name: "Blocked" });
+    const labels = within(lane).getAllByTestId("block-group").map((g) => g.getAttribute("aria-label"));
+    // The held approved blocker's label names its lane ("approved, waiting to merge"), never its stored state.
+    expect(labels).toContain("1 waits on BOS-3246 (approved, waiting to merge)");
+    expect(labels.some((l) => l?.includes("(in review)") && l.includes("3246"))).toBe(false);
+    // An awaiting-review blocker keeps "(in review)"; a being-checked blocker says "being checked".
+    expect(labels).toContain("1 waits on BOS-3248 (in review)");
+    expect(labels).toContain("1 waits on BOS-3247 (being checked)");
+    // And the labels agree with the lanes the blocker cards themselves sit in.
+    expect(within(await screen.findByRole("region", { name: /Passed, held/ })).getByText("Held fix")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Being checked" })).getByText("Being-checked fix")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "In review" })).getByText("Awaiting-review fix")).toBeTruthy();
+  });
+
   it("Dashboard: the same five, parked jobs counted apart", async () => {
     stubFetchByUrl({
       "/api/companies/c1/dashboard": {

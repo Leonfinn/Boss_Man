@@ -50,11 +50,13 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 
 const NOW = Date.parse("2026-11-30T10:00:00Z");
 const ref = (n: number | null | undefined) => (n ? `BOS-${n}` : null);
-const on = (n: number, state: string) => ({ ticketId: `b${n}`, ticketNumber: n, ticketState: state, engagementId: null, decisionId: null });
+const on = (n: number, state: string, over: Partial<NonNullable<BlockWaitInput["blockedBy"]>[number]> = {}) => ({ ticketId: `b${n}`, ticketNumber: n, ticketState: state, engagementId: null, decisionId: null, ...over });
 const t = (id: string, title: string, over: Partial<BlockWaitInput> = {}) => ({ id, title, systemState: "blocked", blockedBy: [] as BlockWaitInput["blockedBy"], ...over });
+// BOS-3636: the held approved blocker (BOS-3246) is labelled with its Board lane ("approved, waiting to merge"), not "in review".
 const tickets = [
-  t("a", "Wait on the gate fix", { blockedBy: [on(2890, "review")] }),
-  t("b", "A second task waiting on the same fix, with a long title that has to wrap inside a narrow phone lane", { blockedBy: [on(2890, "review")] }),
+  t("a", "Wait on the gate fix", { blockedBy: [on(2890, "review", { ticketReviewStage: "awaiting_review" })] }),
+  t("b", "A second task waiting on the same fix, with a long title that has to wrap inside a narrow phone lane", { blockedBy: [on(2890, "review", { ticketReviewStage: "awaiting_review" })] }),
+  t("f", "Wait on the held approved fix", { blockedBy: [on(3246, "review", { ticketReviewStage: "held" })] }),
   t("c", "Needs the 1 Dec release", { blockedUntil: "2026-12-01T00:00:00Z" }),
   t("d", "Waits with no blocker recorded"),
 ];
@@ -82,6 +84,7 @@ const read = () => {
   const lane = document.querySelector(".lane")!.getBoundingClientRect();
   return {
     heading: document.querySelector('[data-testid="lane-blocked-heading"]')!.textContent,
+    groupHeads: [...document.querySelectorAll('[data-testid="block-group"] .block-group-head')].map((h) => h.textContent),
     groups: [...document.querySelectorAll('[data-testid="block-group"]')].map((g) => {
       const r = g.getBoundingClientRect();
       const head = g.querySelector(".block-group-head")!.getBoundingClientRect();
@@ -107,10 +110,14 @@ describe.skipIf(!browser)("Blocked lane groups in a real browser (BOS-3106)", ()
       try {
         await page.setContent(html, { waitUntil: "load" });
         const g = await page.evaluate(read);
-        expect(g.heading).toBe("waiting on 2 things");
+        expect(g.heading).toBe("waiting on 3 things");
         expect(g.strip).toContain("4 blocked");
         expect(g.strip).toContain("2 parked until a date");
-        expect(g.groups).toHaveLength(3);
+        expect(g.groups).toHaveLength(4);
+        // BOS-3636: the held approved blocker's label names its Board lane, never its stored state.
+        expect(g.groupHeads).toContain("1 waits on BOS-3246 (approved, waiting to merge)");
+        expect(g.groupHeads.some((h) => h?.includes("3246") && h.includes("(in review)"))).toBe(false);
+        expect(g.groupHeads).toContain("2 wait on BOS-2890 (in review)");
         for (const grp of g.groups) {
           expect(grp.left).toBeGreaterThanOrEqual(g.lane.left - 1);
           expect(grp.right).toBeLessThanOrEqual(g.lane.right + 1);

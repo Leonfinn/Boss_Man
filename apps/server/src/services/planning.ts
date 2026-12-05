@@ -1,13 +1,15 @@
 // Roadmap and plan views (v1.1). The roadmap is each company's objectives with their milestones
 // on a timeline; the plan is a company's tickets and what they wait on, as a graph with blocked
 // chains and their causes worked out on the server, so the browser only draws.
-import { and, asc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { dateIn, layoutPlan, leftGroup, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
+import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
+import { passedReviewTickets } from "./review-kinds.js";
+import { heldTicketIds } from "./review-holds.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
@@ -394,7 +396,31 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(ticketDependencies)
         .where(or(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, ticketId)));
       const tIds = [...new Set(rows.flatMap((r) => [r.blockedTicketId, r.blockerTicketId]).filter((x): x is string => !!x && x !== ticketId))];
-      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, checkHoldAt: tickets.checkHoldAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      // BOS-3636: the Board lane each ticket blocker is shown in, so the ticket page's "waits on" line names its lane
+      // ("approved, waiting to merge"), not its stored state ("in review"). Same rule as the Board and the blocker label.
+      const ticketLanes = new Map<string, { reviewStage: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner: boolean }>();
+      {
+        const inReview = ts.filter((x) => x.state === "review").map((x) => x.id);
+        const [passed, held, pending, signoffOpen] = await Promise.all([
+          passedReviewTickets(db, inReview),
+          heldTicketIds(db, inReview),
+          inReview.length ? db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReview), eq(reviewRequests.status, "pending"))) : [],
+          inReview.length ? db.select({ ticketId: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(inArray(ticketDependencies.blockedTicketId, inReview), isNotNull(ticketDependencies.blockerDecisionId))) : [],
+        ]);
+        const pendingSet = new Set(pending.map((x) => x.ticketId));
+        const ownerCards = new Set(signoffOpen.map((x) => x.ticketId).filter((x): x is string => !!x));
+        for (const x of ts) {
+          if (x.state !== "review") continue;
+          const checking = !!x.checkHoldAt;
+          // Like the Board (BOS-3636): Being checked is not the owner's yet; an open sign-off card, or a ticket with no open review at all, is.
+          const unreviewed = !checking && !pendingSet.has(x.id) && !passed.has(x.id) && !held.has(x.id) && !x.pullRequestUrl;
+          const waitingOnOwner = !checking && (ownerCards.has(x.id) || unreviewed);
+          if (waitingOnOwner) { ticketLanes.set(x.id, { reviewStage: null, waitingOnOwner: true }); continue; }
+          const reviewStage = checking ? ("checking" as const) : held.has(x.id) ? ("held" as const) : passed.has(x.id) || x.pullRequestUrl ? ("merging" as const) : ("awaiting_review" as const);
+          ticketLanes.set(x.id, { reviewStage, waitingOnOwner: false });
+        }
+      }
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
@@ -408,8 +434,10 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
           .map((r) => {
             if (r.blockerTicketId) {
               const b = t(r.blockerTicketId);
+              const lane = ticketLanes.get(r.blockerTicketId);
               // number: the ticket page's top line names the blocker as the Board does ("waits on BOS-10", BOS-3163).
-              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, number: b?.number ?? null, title: b?.title ?? "", state: b?.state ?? "", open: !ticketBlockerFinished({ ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
+              // BOS-3636: the lane words too, so "(in review)" never contradicts the column the blocker's card is in.
+              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, number: b?.number ?? null, title: b?.title ?? "", state: b?.state ?? "", reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, open: !ticketBlockerFinished({ ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
             }
             if (r.blockerEngagementId) {
               const e = es.find((x) => x.id === r.blockerEngagementId);
