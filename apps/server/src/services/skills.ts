@@ -5,6 +5,7 @@
 // Format: https://code.claude.com/docs/en/skills and https://agentskills.io.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -158,6 +159,30 @@ export const skillNameOf = (f: { folder: string; files: SkillFile[] }) => skillN
 
 const realLookup = async (host: string) => (await dnsLookup(host, { all: true })).map((a) => a.address);
 
+/** A lookup as undici's connector calls it: every address, or an error and none. */
+export type ConnectLookup = (name: string, opts: unknown, cb: (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void) => void;
+
+/**
+ * BOS-3662: the connect lookup a skill download uses. It answers only with the addresses the guard already
+ * checked (`addresses`), never a fresh DNS answer, and refuses the connection if any of them is private — so
+ * a host that answers public then private can't send the download to the second address.
+ */
+export function guardLookup(host: string, addresses: () => Promise<string[]>): ConnectLookup {
+  return (_name, _opts, cb) => {
+    void addresses().then(
+      (addrs) => {
+        const family = (a: string) => (isIP(a) === 6 ? 6 : 4);
+        if (!addrs.length || addrs.some(isPrivateAddress)) {
+          cb(Object.assign(new Error(`${host.replace(/^\[|\]$/g, "")} isn't a public address`), { code: "ENOTFOUND" }), []);
+          return;
+        }
+        cb(null, addrs.map((address) => ({ address, family: family(address) })));
+      },
+      (err) => cb(err as NodeJS.ErrnoException, []),
+    );
+  };
+}
+
 /** The only hosts the company's git token is ever sent to (BOS-1891), matched exactly per request, so a redirect elsewhere goes without it. */
 const TOKEN_HOSTS = new Set(["github.com", "api.github.com", "raw.githubusercontent.com"]);
 
@@ -262,8 +287,6 @@ export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: st
 }
 
 export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
-  const get = deps.fetch ?? fetch;
-
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -273,26 +296,64 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
 
-  /** True for loopback, private, link-local and other addresses a public skill link has no business on. */
-  async function privateHost(host: string) {
+  /**
+   * BOS-3662: the guard and the download must see the same addresses. Each host is resolved once and kept for
+   * 60 s; that same answer is what a connection may use, and only while every address in it is public.
+   */
+  const hostCache = new Map<string, { at: number; addrs: string[] }>();
+  const HOST_TTL_MS = 60_000;
+  async function publicAddresses(host: string): Promise<string[]> {
     const h = host.replace(/^\[|\]$/g, "");
-    const addrs = isIP(h) ? [h] : lookup ? await lookup(h) : [];
-    return addrs.some(isPrivateAddress);
+    if (isIP(h)) return [h];
+    if (!lookup) return [];
+    const hit = hostCache.get(h);
+    if (hit && Date.now() - hit.at < HOST_TTL_MS) return hit.addrs;
+    const addrs = await lookup(h);
+    hostCache.set(h, { at: Date.now(), addrs });
+    return addrs;
+  }
+
+  /**
+   * The dispatcher a download uses: its connect lookup answers only from the addresses the guard checked, and
+   * refuses the connection when any of them is private, so a second DNS answer can't steer it elsewhere.
+   */
+  function guardDispatcher(host: string) {
+    const h = host.replace(/^\[|\]$/g, "");
+    return new Agent({ connect: { lookup: guardLookup(h, () => publicAddresses(h)) } as unknown as Record<string, unknown> });
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
   async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
+    // Without an injected fetch, downloads go through undici so the connection is pinned to the checked address.
+    const doFetch = deps.fetch ?? (undiciFetch as unknown as typeof fetch);
+    const agents: Agent[] = [];
+    try {
+      return await fetchHops(url, as, maxBytes, auth, doFetch, agents);
+    } finally {
+      for (const a of agents) await a.close().catch(() => {});
+    }
+  }
+
+  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[]): Promise<unknown> {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
-      if (await privateHost(u.hostname).catch(() => true)) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      // No lookup means a test injected its own fetch (no real DNS): the address check is skipped, as before.
+      const addrs = lookup ? await publicAddresses(u.hostname).catch(() => null) : null;
+      if (lookup && (!addrs || !addrs.length || addrs.some(isPrivateAddress))) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
       const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+      // The connection may only use the addresses checked above, even if DNS answers again.
+      let dispatcher: Agent | undefined;
+      if (!deps.fetch) {
+        dispatcher = guardDispatcher(u.hostname);
+        agents.push(dispatcher);
+      }
       try {
-        res = await get(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual" });
+        res = await doFetch(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       } catch {
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }
