@@ -1052,8 +1052,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];
     if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];
     // BOS-3636: the review sub-lanes come from the shared boardLane function, so a blocker's label ("approved, waiting to
-    // merge") and the lane its own card shows can't disagree.
-    const lane = (t: (typeof open)[number]) => boardLane(t).key;
+    // merge") and the lane its own card shows can't disagree. The column's state is authoritative here (we are splitting
+    // the review column), so pass it rather than each card's own state.
+    const lane = (t: (typeof open)[number]) => boardLane({ systemState: col.systemState, reviewStage: t.reviewStage, waitingOnOwner: t.waitingOnOwner }).key;
     // A reviewer's hold (BOS-808): passed, kept from merging on purpose. Its own lane, shown only when something is held.
     const held = open.filter((t) => lane(t) === "held");
     // BOS-1906: handed in, its quick check is queued or running, no reviewer is asked yet. Its own lane at the top, shown only when there is one.
