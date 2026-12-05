@@ -69,6 +69,16 @@ describe("Hold routine work at % box (BOS-3679)", () => {
     expect(box.value).toBe("9");
   });
 
+  it("shows 65 as typed while editing (not snapped); saving it is refused with why, since the server takes 80 to 100", () => {
+    stub();
+    render(<SourceCard s={status(0.8)} />);
+    const box = holdBox();
+    fireEvent.change(box, { target: { value: "6" } });
+    fireEvent.change(box, { target: { value: "65" } });
+    expect(box.value).toBe("65");
+    expect(within(screen.getByRole("alert")).getByText("Use a whole number from 80 to 100.")).toBeTruthy();
+  });
+
   it("types 90 over the existing value and saves 0.9, never 1", async () => {
     const calls = stub();
     render(<SourceCard s={status(0.8)} />);
