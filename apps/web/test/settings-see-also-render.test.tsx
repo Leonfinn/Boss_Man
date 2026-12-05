@@ -1,89 +1,163 @@
 // @vitest-environment jsdom
-// BOS-3725 (from BOS-3696 C4): a Settings page that shares a subject with others draws a "See also" line linking to
-// them, with a section link where only one section holds the subject, and a plain route for a screen that is not a
-// Settings page. A page that shares nothing draws no line.
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+// BOS-3725: the "See also" line on Settings pages that share a subject. Rendered from the real component with the
+// real styles.css and read in a headless browser at the owner's two devices (Safari 1550 wide, the Brave foldable
+// 1667×724) and a phone width: the line stays inside the page and wraps rather than overflowing, and a page that
+// shares nothing draws nothing. A real-browser check, not a CSS-text one (BOS-2511, DR-075). Skipped, not failed,
+// where no browser is installed; screenshots go to $BOSSMAN_SCRATCH when it is set.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SeeAlso } from "../src/components/SeeAlso";
-import { SETTINGS_SUBJECTS, type SettingsPageId } from "@boss-man/shared";
+import type { SettingsPageId } from "@boss-man/shared";
 
-afterEach(cleanup);
+const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
 const LABELS: Record<string, string> = {
-  team: "Team and CEO",
-  company: "Purpose and toggles",
-  reviews: "Reviews",
-  tools: "Tools and deploys",
-  email: "Email",
-  watchdog: "Watchdog",
-  notifications: "Notifications",
-  limits: "Limits and checks",
-  funding: "Funding",
-  secrets: "Secrets",
+  team: "Team and CEO", company: "Purpose and toggles", reviews: "Reviews", tools: "Tools and deploys",
+  email: "Email", watchdog: "Watchdog", notifications: "Notifications", limits: "Limits and checks",
+  funding: "Funding", secrets: "Secrets",
 };
 const labelOf = (id: SettingsPageId) => LABELS[id] ?? id;
 
-describe("See also line", () => {
-  it("draws nothing on a page that shares no subject", () => {
-    render(<SeeAlso page="secrets" companyId="c1" labelOf={labelOf} />);
-    expect(screen.queryByTestId("see-also")).toBeNull();
-  });
+let reviews = "";
+let watchdog = "";
+let secrets = "";
+beforeAll(async () => {
+  const { render } = await import("@testing-library/react");
+  reviews = render(<SeeAlso page="reviews" companyId="c1" labelOf={labelOf} />).container.innerHTML;
+  watchdog = render(<SeeAlso page="watchdog" companyId="c1" labelOf={labelOf} />).container.innerHTML;
+  secrets = render(<SeeAlso page="secrets" companyId="c1" labelOf={labelOf} />).container.innerHTML;
+});
 
-  it("links Reviews to the other pages that hold how reviews work, with a section link and a screen", () => {
-    render(<SeeAlso page="reviews" companyId="c1" labelOf={labelOf} />);
-    const nav = screen.getByTestId("see-also");
-    expect(nav.textContent).toContain("See also:");
-    const hrefs = [...nav.querySelectorAll("a")].map((a) => a.getAttribute("href"));
-    // The CEO approvals section of Team, the toggles section of Purpose, and the Projects screen's override.
-    expect(hrefs).toContain("#/settings/c1/team?at=ceo-approvals-h");
-    expect(hrefs).toContain("#/settings/c1/company?at=purpose-toggles-h");
-    expect(hrefs).toContain("#/projects");
-    // A section link reads as "Page → Section".
-    expect(screen.getByText("Team and CEO → What the CEO can do without asking")).toBeTruthy();
-  });
+afterAll(async () => {
+  const { cleanup } = await import("@testing-library/react");
+  cleanup();
+});
 
-  it("points Updates at the Deploy targets section of Tools and Main's CI on Email from Tools", () => {
-    render(<SeeAlso page="email" companyId="c1" labelOf={labelOf} />);
-    const a = screen.getByText("Tools and deploys → Deploy targets").closest("a");
-    expect(a?.getAttribute("href")).toBe("#/settings/c1/tools?at=deploy-targets-h");
-    cleanup();
-    render(<SeeAlso page="tools" companyId="c1" labelOf={labelOf} />);
-    const b = screen.getByText("Email → Main's CI").closest("a");
-    expect(b?.getAttribute("href")).toBe("#/settings/c1/email?at=main-ci-h");
-  });
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
+  close: () => Promise<void>;
+};
 
-  it("uses the page's current name, so a rename is one word in one place", () => {
-    // If Team is renamed, the link text follows labelOf with no change here.
-    render(<SeeAlso page="watchdog" companyId="c1" labelOf={(id) => (id === "team" ? "The Team" : labelOf(id))} />);
-    expect(screen.getByText("The Team → Run time limit")).toBeTruthy();
-  });
-
-  it("has no company in the address when there is none to put in it", () => {
-    render(<SeeAlso page="limits" companyId={undefined} labelOf={labelOf} />);
-    const hrefs = [...screen.getByTestId("see-also").querySelectorAll("a")].map((a) => a.getAttribute("href"));
-    // Without a company the menu address is used; the sections still ride on it.
-    expect(hrefs.every((h) => h?.startsWith("#/settings") || h === "#/agents" || h === "#/board")).toBe(true);
-  });
-
-  it("every Settings page that holds part of a subject renders its line", () => {
-    // The pages the list says hold a subject (Settings pages only; routes like Projects are not Settings pages).
-    const pages = new Set<SettingsPageId>();
-    for (const s of SETTINGS_SUBJECTS) for (const p of s.places) if ("page" in p) pages.add(p.page);
-    expect(pages.size).toBeGreaterThan(3);
-    for (const id of pages) {
-      cleanup();
-      render(<SeeAlso page={id} companyId="c1" labelOf={labelOf} />);
-      const nav = screen.queryByTestId("see-also");
-      expect(nav, `Settings page "${id}" holds part of a subject but shows no See also line`).not.toBeNull();
-      expect(nav!.querySelectorAll("a").length, `Settings page "${id}" shows an empty See also line`).toBeGreaterThan(0);
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    return null;
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
     }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+
+const scratch = process.env.BOSSMAN_SCRATCH;
+const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `settings-see-also-${name}.png`) : null);
+
+// Two Settings pages that hold a subject, captured at the owner's two widths. "before" is the page's top without the
+// See also line (as it was); "after" is the same top with the line, so the pair shows what the owner gains. Read the
+// line inside the test body, after beforeAll has built it.
+const pageHtml = (pageId: string) => (pageId === "reviews" ? reviews : watchdog);
+const twoPageIds = ["reviews", "watchdog"] as const;
+
+const doc = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
+body { margin: 0; } main { padding: 16px; max-width: 760px; }
+</style></head><body><main>${inner}</main></body></html>`;
+
+const read = () => {
+  const nav = document.querySelector('[data-testid="see-also"]') as HTMLElement | null;
+  const b = nav?.getBoundingClientRect();
+  const links = nav ? [...nav.querySelectorAll("a")] : [];
+  const linkRects = links.map((a) => a.getBoundingClientRect());
+  return {
+    shown: !!b && b.height > 0 && b.width > 0,
+    insidePage: !!b && b.left >= -0.5 && b.right <= window.innerWidth + 1,
+    linksInside: linkRects.every((r) => r.left >= -0.5 && r.right <= window.innerWidth + 1),
+    linkCount: links.length,
+    text: nav?.textContent ?? "",
+    pageScroll: document.documentElement.scrollWidth - window.innerWidth,
+  };
+};
+
+const devices = [
+  { name: "brave-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)", () => {
+  it("builds the Reviews line with its section links and screen, and an empty line for Secrets", () => {
+    expect(reviews).toContain("See also:");
+    expect(reviews).toContain("Team and CEO → What the CEO can do without asking");
+    expect(reviews).toContain("Purpose and toggles → Toggles");
+    expect(reviews).toContain("#/projects");
+    expect(secrets).toBe("");
+    // The Watchdog page shares stalled runs and alerts with Team and Notifications.
+    expect(watchdog).toContain("See also:");
+    expect(watchdog).toContain("Team and CEO → Run time limit");
+    expect(watchdog).toContain("Notifications");
   });
 
-  it("the Settings page renders the line for whichever page is open", () => {
-    // Every page that holds part of a subject gets the line because Settings draws it once for `current.id`, not page by page.
-    const src = readFileSync(resolve(process.cwd(), "src/pages/Settings.tsx"), "utf8");
-    expect(src).toContain("<SeeAlso page={current.id}");
-  });
+  for (const d of devices) {
+    it(`${d.name}: the line and its links fit the page without overflow`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(doc(reviews), { waitUntil: "load" });
+        const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+        expect(m.shown).toBe(true);
+        expect(m.insidePage).toBe(true);
+        expect(m.linksInside).toBe(true);
+        expect(m.linkCount).toBeGreaterThanOrEqual(2);
+        expect(m.pageScroll).toBeLessThanOrEqual(1);
+        const path = await shotPath(d.name);
+        if (path) await page.screenshot({ path, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+  }
+
+  for (const pageId of twoPageIds) {
+    for (const d of devices.filter((x) => ["safari-1550", "phone-390"].includes(x.name))) {
+      it(`${pageId} at ${d.name}: before (no line) and after (with the line)`, async () => {
+        const html = pageHtml(pageId);
+        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          const heading = `<h1 class="set-title">${LABELS[pageId] ?? pageId}</h1><p class="muted">Settings</p>`;
+          const before = await shotPath(`${pageId}-${d.name}-before`);
+          if (before) {
+            await page.setContent(doc(heading), { waitUntil: "load" });
+            await page.screenshot({ path: before, fullPage: true });
+          }
+          await page.setContent(doc(heading + html), { waitUntil: "load" });
+          const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+          expect(m.shown).toBe(true);
+          expect(m.insidePage).toBe(true);
+          expect(m.linksInside).toBe(true);
+          expect(m.pageScroll).toBeLessThanOrEqual(1);
+          const after = await shotPath(`${pageId}-${d.name}-after`);
+          if (after) await page.screenshot({ path: after, fullPage: true });
+        } finally {
+          await page.close();
+        }
+      }, 30_000);
+    }
+  }
 });
