@@ -7,6 +7,9 @@ import { agents, costEvents, runs, tickets, wakes } from "../db/schema.js";
 /** The run's wake reason: what the scheduler stored on the run, else the reason on the wake row that started it (`wakes.run_id`). */
 export const wakeReasonOf = () => sql<string | null>`coalesce(${runs.origin}, (select w."reason" from "wakes" w where w."run_id" = ${runs.id} limit 1))`;
 
+/** BOS-3703: how many colleagues' notes the run's wake carried when it was the CEO's batch (wakes.batch_items); null for any other run. */
+export const batchSizeOfRun = () => sql<number | null>`(select jsonb_array_length(w."batch_items") from "wakes" w where w."run_id" = ${runs.id} and w."batch_items" is not null limit 1)`;
+
 /** A reason is called a check when it has at least this many runs with a reading and this share of them changed nothing. */
 export const CHECK_MIN_RUNS = 10;
 export const CHECK_SHARE = 0.9;
@@ -20,12 +23,14 @@ export type WakeLine = {
   ticketNumber: number | null;
   createdAt: Date;
   runId: string | null;
+  /** BOS-3703: the notes a "ceo batch" wake holds; null for any other wake. */
+  batchSize: number | null;
 };
 
 /** Wake rows created in [from, to), newest first. */
 export async function wakeLines(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number): Promise<WakeLine[]> {
   return db
-    .select({ id: wakes.id, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, agent: agents.name, ticketNumber: tickets.number, createdAt: wakes.createdAt, runId: wakes.runId })
+    .select({ id: wakes.id, reason: wakes.reason, status: wakes.status, statusReason: wakes.statusReason, agent: agents.name, ticketNumber: tickets.number, createdAt: wakes.createdAt, runId: wakes.runId, batchSize: sql<number | null>`jsonb_array_length(${wakes.batchItems})` })
     .from(wakes)
     .leftJoin(agents, eq(agents.id, wakes.agentId))
     .leftJoin(tickets, eq(tickets.id, wakes.ticketId))

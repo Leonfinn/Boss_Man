@@ -26,6 +26,7 @@ import { getHold, type maintenanceService } from "../services/maintenance.js";
 import { MERGE_TURN_MAX_MIN, type reviewService } from "../services/review.js";
 import type { runnersService } from "../services/runners.js";
 import { DEFAULT_LIMITS, type schedulerService } from "../services/scheduler.js";
+import { CEO_BATCH_SETTING, ceoBatchMinutes, DEFAULT_CEO_BATCH_MINUTES, MAX_CEO_BATCH_MINUTES } from "../services/ceo-batch.js";
 import { serverCompanyView, setServerCompany } from "../services/server-company.js";
 import { record } from "../services/activity.js";
 
@@ -97,6 +98,14 @@ export function settingsLimitsRoutes(
     // the launcher is told, and the runners that would change are recreated through the settings drain as each company goes idle.
     if (launch.enabled && agentsAtOnce(merged) !== agentsAtOnce({ instance: before?.instance ?? scheduler.limits.instance, company: before?.company ?? scheduler.limits.company, background: before?.background ?? scheduler.limits.background })) await pushToRunners();
     return runLimits();
+  });
+  // BOS-3703: how long a colleague's note for the CEO may wait to be read with the others in one CEO run; 0 = a run per note, as before.
+  const ceoBatch = async () => ({ minutes: await ceoBatchMinutes(db), default: DEFAULT_CEO_BATCH_MINUTES, max: MAX_CEO_BATCH_MINUTES });
+  owner.get("/api/ceo-batch", async () => ceoBatch());
+  owner.put("/api/ceo-batch", async (req) => {
+    const value = z.object({ minutes: z.number().int().min(0).max(MAX_CEO_BATCH_MINUTES) }).parse(req.body);
+    await db.insert(settings).values({ key: CEO_BATCH_SETTING, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return ceoBatch();
   });
   /** Tells the launcher both settings and starts the settings drain when a runner would change. Never fails the save. */
   const pushToRunners = async (): Promise<boolean> => {
