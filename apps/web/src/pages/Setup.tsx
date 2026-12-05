@@ -87,7 +87,7 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
   );
 }
 
-function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
+export function CompanyStep({ company, onCreated }: { company: Company | undefined; onCreated: (id: string) => void }) {
   const [name, setName] = useState(company?.name ?? "");
   const [mission, setMission] = useState(company?.mission ?? "");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
