@@ -469,10 +469,13 @@ p { margin: 0; }
 .ticket .note a { color: var(--type-ink); }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
-.fchip { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; padding: 2px 8px 2px 3px; border-radius: 999px; background: var(--purple-soft); color: var(--purple-ink); }
-/* One line, cut with an ellipsis; the full title is the chip's tooltip. */
-.fchip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fchip b { font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
+.fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }
+/* BOS-3600: the name wraps instead of being cut, since a 200 px lane cut even "Changelog page" and a touch screen has no tooltip.
+   The badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px. */
+.fchip > span { min-width: 0; overflow-wrap: anywhere; }
+a.fchip { text-decoration: none; }
+a.fchip:hover > span { text-decoration: underline; }
+.fchip b { flex: none; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
 .done-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .done-list li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-start; }
 .done-list svg { flex: none; margin-top: 2px; color: var(--green-ink); }
