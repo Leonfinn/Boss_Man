@@ -7,6 +7,7 @@ import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner,
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
+import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -3965,6 +3966,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (!closed) return null;
       // The card is settled, so its notification is read now rather than on the next feed poll (BOS-413).
       await markDecisionNotificationRead(db, id, now());
+      // BOS-3558: the CEO's queued or held wakes that were only for this card would start a run for nothing.
+      await dropSettledCardWakes(db, d.companyId, id, now).catch((err) => log(`answering decision ${id} was saved, but dropping the CEO's wakes for it failed: ${(err as Error).message}`));
 
       // The answer goes on the conversation of every ticket the card was about (BOS-951): the wake that
       // follows is short, so this is where the assignee reads the whole answer and note, whether the card was

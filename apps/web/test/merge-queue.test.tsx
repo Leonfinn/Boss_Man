@@ -221,6 +221,51 @@ describe("status line (BOS-1517)", () => {
     const button = screen.getByRole("button", { name: /Move to front/ });
     expect(button.tagName).toBe("BUTTON");
   });
+
+  // BOS-3542: a merge that waits on GitHub CI (or a seat) for too long can be stopped by the owner from this page.
+  describe("'Stop this merge' (BOS-3542)", () => {
+    const row = (state: string, over: Record<string, unknown> = {}) => ({ ticketId: "t1", ref: "APP-12", title: "Slow GitHub run", minutes: 95, state, label: "waiting for GitHub CI", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, ...over });
+    const serveWith = (waiting: unknown[], onStop?: () => Response) => {
+      const calls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url) === "/api/tickets/t1/merge/cancel" && init?.method === "POST") {
+            calls.push(String(url));
+            return onStop ? onStop() : json({ stopped: true, message: "The merge attempt is being stopped." });
+          }
+          // Every other path is the merge queue's own read (stubbed by URL: an unexpected write fails the test below).
+          if (init?.method && init.method !== "GET") throw new Error(`no stub for ${init.method} ${url}`);
+          return json({ ...data, mode: "server", waitingCount: waiting.length, running: [], waiting, recent: [] });
+        }),
+      );
+      return calls;
+    };
+
+    it("a row waiting on GitHub CI has the button; pressing it asks the server to stop that ticket's merge and shows the server's words", async () => {
+      const calls = serveWith([row("waiting_for_ci")]);
+      render(<MergeQueue companies={[company]} companyId="c1" />);
+      expect((await screen.findAllByText("Slow GitHub run")).length).toBeGreaterThan(0);
+      fireEvent.click(screen.getByRole("button", { name: "Stop this merge" }));
+      expect(await screen.findByText(/The merge attempt is being stopped\./)).toBeTruthy();
+      expect(calls).toEqual(["/api/tickets/t1/merge/cancel"]);
+    });
+
+    it("says why when the server refuses (nothing to stop), and never claims it stopped", async () => {
+      serveWith([row("waiting_for_ci")], () => new Response(JSON.stringify({ message: "This ticket has no merge attempt running, so there is nothing to stop." }), { status: 409 }));
+      render(<MergeQueue companies={[company]} companyId="c1" />);
+      expect((await screen.findAllByText("Slow GitHub run")).length).toBeGreaterThan(0);
+      fireEvent.click(screen.getByRole("button", { name: "Stop this merge" }));
+      expect(await screen.findByText(/nothing to stop/)).toBeTruthy();
+    });
+
+    it("a row that has no merge attempt running (waiting for sign-off) has no such button", async () => {
+      serveWith([row("waiting_for_sign_off", { label: "waiting for your sign-off", actor: "owner" })]);
+      render(<MergeQueue companies={[company]} companyId="c1" />);
+      expect((await screen.findAllByText("Slow GitHub run")).length).toBeGreaterThan(0);
+      expect(screen.queryByRole("button", { name: "Stop this merge" })).toBeNull();
+    });
+  });
 });
 
 // The Merge queue's attention layout (BOS-1239, design BOS-1207).
