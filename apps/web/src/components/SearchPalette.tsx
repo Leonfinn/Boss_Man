@@ -5,6 +5,7 @@
 // neither has to pass state through the shell.
 import { Search } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { stateWords } from "@boss-man/shared";
 import { api } from "../api";
 
 export type SearchHit = { id: string; title: string; snippet: string; link: string; ref?: string | null; exact?: boolean; who?: string; at?: string; state?: string; outcome?: string | null };
@@ -84,11 +85,10 @@ export function clearRecent(): void {
 }
 const hitsOf = (r: SearchResults, key: (typeof GROUPS)[number]["key"]) => r[key] ?? [];
 
-// (BOS-2477) A ticket hit's state, in the ticket page's words and colours (Ticket.tsx STATE_LABEL / STATE_TONE).
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
+// (BOS-2477) A ticket hit's state, in the ticket page's words and colours (stateWords from shared; Ticket.tsx STATE_TONE).
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
-/** The tag's word: a done ticket that was cancelled reads "Cancelled". */
-export const ticketStateWord = (state: string, outcome?: string | null) => (state === "done" && outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[state] ?? state));
+/** The tag's word: from the one shared function (BOS-3711), so a done ticket that was cancelled reads "Cancelled". */
+export const ticketStateWord = (state: string, outcome?: string | null) => stateWords(state, outcome);
 /** The small state tag at the start of a ticket hit's title line (first, as a long title is cut with "…" at the end); nothing for other kinds, or from a server that sends no state. */
 export function HitState({ hit }: { hit: SearchHit }) {
   if (!hit.state) return null;

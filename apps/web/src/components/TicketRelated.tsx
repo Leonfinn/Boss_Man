@@ -1,8 +1,8 @@
+import { stateWords } from "@boss-man/shared";
 import { useState } from "react";
 import { api, FEATURE_STATUS_LABEL, type FeatureStatus, type RelatedTicket, type TicketRelated as Related } from "../api";
 import { usePoll } from "../hooks";
 
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 const SHOWN = 5;
 
@@ -17,7 +17,7 @@ function Row({ t }: { t: RelatedTicket }) {
         <span className="related-title">{t.title}</span>
       </a>
       {t.until && <span className="muted" style={{ fontSize: 12 }}>(until {t.until})</span>}
-      <span className={`tag ${t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.cancelled ? "Cancelled" : (STATE_LABEL[t.state] ?? t.state)}</span>
+      <span className={`tag ${t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{stateWords(t.state, t.cancelled ? "cancelled" : null)}</span>
     </li>
   );
 }

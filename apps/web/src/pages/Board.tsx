@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, stateWords, SYSTEM_STATES, DEFAULT_COLUMNS, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -58,8 +58,10 @@ const PROJECT_TABS = [
 ] as const;
 const projectTab = (s: string | undefined) => PROJECT_TABS.find((t) => t.id === s)?.id ?? "kanban";
 
-/** What a column is called until the owner renames it (the server's DEFAULT_COLUMNS). */
-const DEFAULT_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "Review", done: "Done" };
+/** What a column is called until the owner renames it (the server's DEFAULT_COLUMNS, whose review column is still "Review"). */
+const DEFAULT_COLUMN_NAME: Record<string, string> = Object.fromEntries(DEFAULT_COLUMNS.map((c) => [c.systemState, c.name]));
+/** The owner's word for each stored state, from the one shared function (BOS-3711): so the untouched Review column reads "In review". */
+const STATE_WORD: Record<string, string> = Object.fromEntries(SYSTEM_STATES.map((s) => [s, stateWords(s)]));
 /** One line shown in a column with no tasks. */
 const EMPTY_HINT: Record<string, string> = {
   backlog: "Nothing waiting. Add a task to start, or ask the CEO in Chat to plan the work.",
@@ -1040,7 +1042,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // The review column is three lanes (BOS-667): still with its reviewers, approved by all of them and
   // only merging, and every ticket, from any column, whose next step is the owner's. Approved work used
   // to sit with the work awaiting review, so a long merge line read as a reviewer shortage.
-  const label = (c: BoardData["columns"][number]) => (c.systemState === "review" && c.name === DEFAULT_LABEL.review ? "In review" : c.name);
+  // An untouched column shows the owner's word for its state (the default review column is stored as "Review" but reads
+  // "In review", like the ticket page, BOS-3711); a renamed column keeps its own name.
+  const label = (c: BoardData["columns"][number]) => (c.name === DEFAULT_COLUMN_NAME[c.systemState] ? (STATE_WORD[c.systemState] ?? c.name) : c.name);
   const waiting = (board.data?.columns ?? []).flatMap((c) => c.tickets.filter((t) => t.waitingOnOwner));
   // BOS-3106: one clock read per render, so every lane and the strip agree on what is parked.
   const nowMs = Date.now();
@@ -1568,7 +1572,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     )}
                     {blockGroups && blockedHeading(blockGroups) && <span className="lane-hint" data-testid="lane-blocked-heading">{blockedHeading(blockGroups)}</span>}
                     {oldestAge(shown) && <span className="lane-hint mono lane-oldest" title="The longest any card here has sat in its state">{oldestAge(shown)}</span>}
-                    {col.name !== DEFAULT_LABEL[col.systemState] && (
+                    {col.name !== DEFAULT_COLUMN_NAME[col.systemState] && (
                       <span className="lane-hint">
                         Agents see: <span className="mono">{col.systemState}</span>
                       </span>

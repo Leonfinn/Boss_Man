@@ -1,7 +1,7 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm, stateWords } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
 import { NoCompany } from "../components/NoCompany";
@@ -69,6 +69,11 @@ const RESULT: Record<Result, { icon: string; label: string; tone: string }> = {
   other: { icon: "◻", label: "Stopped", tone: "" },
 };
 const STATE_TONE: Record<string, string> = { backlog: "grey", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
+
+/** The recent-task tag (BOS-3711): its stored state in the one shared word ("In review", never "Review"), or a repeating job's park date. */
+export function RecentTaskTag({ t }: { t: { state: string; outcome: string | null; parkedUntil?: string | null } }) {
+  return <span className={`tag ${t.parkedUntil ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : stateWords(t.state, t.outcome)}</span>;
+}
 
 /** Words in the middle of a chart with nothing to draw, so it isn't just bare axes (BOS-1125). */
 function NoData({ children }: { children: string }) {
@@ -359,7 +364,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             {d.recentTickets.length === 0 && <li className="muted">No tasks yet.</li>}
             {d.recentTickets.map((t) => (
               <li key={t.id}>
-                <span className={`tag ${t.parkedUntil ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.parkedUntil ? `Parked until ${dayWords(t.parkedUntil)}` : t.state === "done" && t.outcome === "cancelled" ? "Cancelled" : t.state.charAt(0).toUpperCase() + t.state.slice(1).replace(/_/g, " ")}</span>
+                <RecentTaskTag t={t} />
                 <a href={`#/tickets/${t.id}`}>{t.title}</a>
                 <span className="muted">{t.assignee ?? "Unassigned"}</span>
                 <time className="muted">{ago(t.lastActivityAt)}</time>

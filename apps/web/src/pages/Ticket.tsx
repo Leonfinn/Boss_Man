@@ -18,7 +18,7 @@ import { TicketChecks } from "../components/TicketChecks";
 import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
-import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
+import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, stateWords, SYSTEM_STATES, ticketStage, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -368,7 +368,6 @@ const atTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { ho
 const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Checking and merging", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
 const startedByLabel = (who: string) => (/interrupted merge/i.test(who) ? "the automatic retry" : who);
 const ALREADY_LANDING = /already being checked and merged|merge is running now/i;
-const STATE_LABEL: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
 const STATE_TONE: Record<string, string> = { backlog: "", ready: "amber", in_progress: "blue", blocked: "red", review: "purple", done: "green" };
 
 /**
@@ -400,7 +399,7 @@ function refusedReason(t: Pick<TicketDetail, "systemState" | "mergeCommit">, sta
 function refusedNote(t: Pick<TicketDetail, "systemState" | "mergeCommit" | "acceptanceCriteria" | "stateNote">): string | null {
   const refused = refusedStatuses(t);
   if (!refused.size) return null;
-  const names = [...refused].map((k) => STATE_LABEL[k]).join(" and ");
+  const names = [...refused].map((k) => stateWords(k)).join(" and ");
   if (refused.has("blocked") && refused.has("watching")) return null;
   const reason = refused.has("blocked") ? "a merged task goes in Watching, not Blocked" : "Watching is only for merged work whose after-merge checks are still to report";
   return `${names} is greyed out: ${reason}.`;
@@ -417,9 +416,9 @@ export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, 
     <>
       <select aria-label="Change status" value="" onChange={(e) => e.target.value && onMove(e.target.value)}>
         <option value="">Change…</option>
-        {Object.entries(STATE_LABEL).map(([k, label]) => (
+        {SYSTEM_STATES.map((k) => (
           <option key={k} value={k} disabled={k === t.systemState || refused.has(k)} title={k === t.systemState ? undefined : refusedReason(t, k)}>
-            {label}
+            {stateWords(k)}
           </option>
         ))}
       </select>
@@ -837,6 +836,16 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
   const openCard = (links.data?.waitsOn ?? []).find((w) => w.kind === "decision" && w.open);
+  // BOS-3711: the ticket's stage in the owner's words, from the one shared function, so the properties tag agrees with the
+  // Board and the Dashboard. The page's own facts stand in for the board card's reviewStage/waitingOnOwner (the detail
+  // payload has neither): an owed sign-off or an open card is the owner's turn; a held, approved or checking ticket names
+  // its review sub-stage. Every other stored state reads through stateWords.
+  const pageStage = ticketStage({
+    systemState: t.systemState,
+    outcome: t.outcome,
+    waitingOnOwner: t.systemState !== "done" && (t.signoff === "waiting" || t.signoff === "missing" || !!openCard),
+    reviewStage: t.systemState === "review" ? (beingChecked ? "checking" : heldNotOwner ? "held" : approvedMerging ? "merging" : "awaiting_review") : null,
+  });
   const wait = waitLine(
     t,
     open.length > 0,
@@ -1289,7 +1298,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             {/* Folded on a phone, the heading says what the panel holds: one line instead of a whole card. */}
             {propsCollapsed && (
               <span className="props-glance muted">
-                · {t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}
+                · {pageStage.words}
                 {t.assignee ? ` · ${t.assignee}` : ""}
               </span>
             )}
@@ -1304,7 +1313,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
               <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee. <GuideLink slug="board-and-decisions">Read more</GuideLink></FieldHelp>
             </dt>
             <dd>
-              <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
+              <span className={`tag ${pageStage.stage === "waiting_for_you" ? "amber" : (t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? ""))}`}>{pageStage.words}</span>
               {t.recurring && <RecurringTag />}
               <StatusMovesMenu t={t} refusal={moveRefusal} onMove={(state) => void moveTo(state)} />
               {blocking && (

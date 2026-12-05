@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { short } from "../short-date";
-import { featureHorizon, HORIZONS, portalTitle, type Horizon } from "@boss-man/shared";
+import { featureHorizon, HORIZONS, portalTitle, stateWords, type Horizon } from "@boss-man/shared";
 import {
   api,
   FEATURE_STATUS_LABEL,
@@ -992,12 +992,12 @@ type FeatureTask = { id: string; title: string; state: string; outcome: string |
 const TASK_FILTERS: Array<{ key: string; label: string; match: (t: FeatureTask) => boolean }> = [
   { key: "all", label: "All", match: () => true },
   { key: "open", label: "Open", match: (t) => t.state !== "done" },
-  { key: "backlog", label: "Backlog", match: (t) => t.state === "backlog" },
-  { key: "ready", label: "Ready", match: (t) => t.state === "ready" },
-  { key: "in_progress", label: "In progress", match: (t) => t.state === "in_progress" },
-  { key: "blocked", label: "Blocked", match: (t) => t.state === "blocked" },
-  { key: "review", label: "Review", match: (t) => t.state === "review" },
-  { key: "done", label: "Done", match: (t) => t.state === "done" && t.outcome !== "cancelled" },
+  { key: "backlog", label: stateWords("backlog"), match: (t) => t.state === "backlog" },
+  { key: "ready", label: stateWords("ready"), match: (t) => t.state === "ready" },
+  { key: "in_progress", label: stateWords("in_progress"), match: (t) => t.state === "in_progress" },
+  { key: "blocked", label: stateWords("blocked"), match: (t) => t.state === "blocked" },
+  { key: "review", label: stateWords("review"), match: (t) => t.state === "review" },
+  { key: "done", label: stateWords("done"), match: (t) => t.state === "done" && t.outcome !== "cancelled" },
   { key: "cancelled", label: "Cancelled", match: (t) => t.state === "done" && t.outcome === "cancelled" },
 ];
 

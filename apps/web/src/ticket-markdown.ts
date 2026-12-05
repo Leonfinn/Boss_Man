@@ -1,6 +1,6 @@
 // "Download" on the ticket page (BOS-2314): the whole ticket as one Markdown file the owner can keep or share.
 // Kept apart from Ticket.tsx and Chat.tsx so the Markdown is testable without rendering the page.
-import { isAfterMerge, readVerdicts, systemAuthor, type Criterion } from "@boss-man/shared";
+import { isAfterMerge, readVerdicts, stateWords, systemAuthor, type Criterion } from "@boss-man/shared";
 import { api } from "./api";
 
 export type ExportMessage = { id: string; author: "owner" | "agent" | "system"; agent: string | null; text: string; delivery: string | null; createdAt: string };
@@ -19,7 +19,6 @@ export type ExportTicket = {
   stateNote: string | null;
 };
 
-const STATE: Record<string, string> = { backlog: "Backlog", ready: "Ready", in_progress: "In progress", blocked: "Blocked", watching: "Watching", review: "In review", done: "Done" };
 const VERDICT: Record<string, string> = { pass: "pass", fail: "fail", none: "not reported" };
 
 /** "BOS-12-fix-the-login-page.md": the ref, then the title cut to a few words, safe on every file system. */
@@ -44,7 +43,7 @@ function who(m: ExportMessage): string {
 
 /** The ticket as Markdown: heading, facts, description, criteria with verdicts, state note, then the conversation oldest first. */
 export function ticketMarkdown(t: ExportTicket, messages: ExportMessage[], feature: string | null): string {
-  const state = t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE[t.systemState] ?? t.systemState);
+  const state = stateWords(t.systemState, t.outcome);
   const out: string[] = [`# ${t.ref ? `${t.ref}: ` : ""}${t.title}`, ""];
   out.push(`- State: ${state}`, `- Assignee: ${t.assignee ?? "nobody"}`, `- Risk: ${t.risk ?? "not rated"}`, `- Size: ${t.size ?? "not sized"}`, `- Feature: ${feature ?? "none"}`, "");
   out.push("## Description", "", t.body?.trim() || "_No description._", "");
