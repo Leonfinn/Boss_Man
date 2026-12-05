@@ -872,6 +872,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // brings. A runner card rebuilds from the live commit, so none of that range is in its image; it never lists or heads it.
     const range = target === "server" ? a : null;
     const changes = (range?.commits ?? []).flatMap((c) => (c.subject && !c.subject.startsWith("Merge ") ? [c.subject] : [])).slice(0, 10);
+    // BOS-3720: THE one answer to "will the runners need rebuilding for the version this deploy goes to?". The Deploy
+    // card asks runnerUpdateNeed for the commit it would deploy (`until`), the very rule the after-deploy runner card
+    // uses on the live commit, so the two can no longer disagree the way available.json's runnerChanged and the runner
+    // card did. `needed` also covers "can't tell" (we don't offer a plain Deploy when we may be leaving the runners stale).
+    const deployRunnerNeed = target === "server" && !infra ? await runnerUpdateNeed(db, repo, { liveFallback: fromCommit ?? null, until: commit }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer for the deploy card failed: ${err.message}`), null)) : null;
+    const deployRunnersNeeded = deployRunnerNeed ? deployRunnerNeed.state !== "not_needed" : !!a?.runnerChanged;
     // An infra change can only be applied by hand on the host. The steps, the check and the rollback
     // are kept structured so the approval card and the to-do it leaves behind both show them (BOS-122).
     // The approved commit is pinned in every step (BOS-124): `main` may have moved on by the time the
@@ -983,7 +989,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
     if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
     // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt.
-    if (a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.${infra ? ` Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.` : ""}`);
+    if (infra ? a?.runnerChanged : deployRunnersNeeded) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.${infra ? ` Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.` : ""}`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -998,7 +1004,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(infra ? { handFiles: a!.infraPaths } : {}),
       ...(handEffect ? { handEffect } : {}),
       ...(infra ? { needsDeployerCopy: hostDeployerChanged } : {}),
-      ...(target === "server" ? { needsRunnerUpdate: !!a?.runnerChanged } : {}),
+      ...(target === "server" ? { needsRunnerUpdate: infra ? !!a?.runnerChanged : deployRunnersNeeded } : {}),
       risks,
     });
     // BOS-1462: a runner card carries the same heading and one page when a live fix only needs the runners rebuilt
@@ -1033,8 +1039,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const held = hold ? holdCardLead(hold, commit, pickupWords(await pickupOf(db, hold), false)) : null;
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
-    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...(a?.runnerChanged && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
-    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
+    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...((infra ? a?.runnerChanged : deployRunnersNeeded) && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
+    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${(infra ? a?.runnerChanged : deployRunnersNeeded) ? ", runner code changed (separate approval after this)" : ""}`;
     // The heading is the card's first paragraph, so the card, its phone push and the CEO's view all lead with it.
     const lead = urgent ? `${urgent.heading}.\n\n` : "";
     // The tickets this update carries, in the owner's words (BOS-683, DR-036): the new card lists them, so
@@ -1050,11 +1056,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
           ? `Apply update ${short(commit)} on the machine that runs Boss Man?\n\nPressing Approve doesn't change anything yet: it puts the commands on your queue as the next card, and you run them on that machine yourself.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
-          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
+          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${deployRunnersNeeded ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Choose "${DEPLOY_AND_RUNNERS}" to have Boss Man start that by itself once this update's trial is over, so you don't have to come back for it.` : "\n\nRunners don't need updating for this one."}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
-    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : a?.runnerChanged ? [DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW] : [DEPLOY, NOT_NOW];
+    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : deployRunnersNeeded ? [DEPLOY_AND_RUNNERS, DEPLOY, NOT_NOW] : [DEPLOY, NOT_NOW];
     // BOS-2783: a server card raised while the last by-hand update's steps are still to do names them (the remaining
     // card is also in its "do first" list, through doAfter above), so a newer card never drops them. Before the staging
     // line, which stagingTick rewrites at the end of the question.

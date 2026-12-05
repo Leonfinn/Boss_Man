@@ -518,7 +518,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       tone: "blue",
       tag: "Update ready",
       say: n > 0 ? `A server update with ${plural(n, "change", "changes")} is ready.` : "A server update is ready.",
-      more: `Pages keep working while it goes in, about 5 minutes. A 15-minute trial follows; if a check fails, Boss Man switches back by itself.${view.available?.runnerChanged ? " This one also needs a runner update: after it goes in, press Build and update runners under Other actions." : ""}`,
+      more: `Pages keep working while it goes in, about 5 minutes. A 15-minute trial follows; if a check fails, Boss Man switches back by itself.${view.runnerUpdate?.state !== "not_needed" && view.runnerUpdate ? " This one may also need a runner update: choose \"Deploy, then update runners after the trial\" on the card to have it start by itself once the trial ends." : ""}`,
       next: when_ || null,
       primary: waitOnHold ? null : { id: "review-deploy", label: "Review and deploy", blue: true, disabled: rateLimited, hint: when_ || undefined },
       normal: waitOnHold ? [{ id: "review-deploy-normal", label: "Review and deploy anyway" }, ...queueNormal] : queueNormal,

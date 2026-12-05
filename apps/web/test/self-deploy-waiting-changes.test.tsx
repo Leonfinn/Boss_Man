@@ -84,24 +84,25 @@ describe("Settings → Updates lists the changes waiting to go live (BOS-875)", 
     expect(link!.getAttribute("href")).toBe(`#/tickets/${ticketId(7)}`);
   });
 
-  it("says the update changes the runners when runnerChanged is true, and not otherwise", async () => {
-    stub(view({ runnerChanged: true, commits: [merge("Only change", ticketId(1))] }));
+  it("says the update may need a runner update when the server's one answer says so, and not otherwise (BOS-3720)", async () => {
+    // The Updates panel follows the server's one answer (runnerUpdate), not the host's separate runnerChanged flag.
+    stub({ ...view({ commits: [merge("Only change", ticketId(1))], runnerChanged: false }), runnerUpdate: { state: "needed", words: "Runner update needed: BOS-1 changes what the runners are built from.", tickets: ["BOS-1"] } });
     const { unmount } = render(<SelfDeploy go={() => {}} />);
-    const line = await screen.findByText(/This one also needs a runner update: after it goes in, press Build and update runners under Other actions\./);
+    const line = await screen.findByText(/This one may also need a runner update: choose "Deploy, then update runners after the trial" on the card to have it start by itself once the trial ends\./);
     expect(line.textContent).toContain("Pages keep working while it goes in");
     unmount();
 
-    stub(view({ runnerChanged: false }));
+    stub({ ...view({ commits: [merge("Only change", ticketId(1))], runnerChanged: true }), runnerUpdate: { state: "not_needed", words: "Runners are up to date.", tickets: [] } });
     render(<SelfDeploy go={() => {}} />);
     await screen.findByRole("button", { name: "Review and deploy" });
-    expect(screen.queryByText(/also needs a runner update/)).toBeNull();
+    expect(screen.queryByText(/may also need a runner update/)).toBeNull();
   });
 
-  it("says nothing about runners when an older server leaves runnerChanged out", async () => {
+  it("says nothing about runners when the server sends no runner answer", async () => {
     stub(view({ commits: undefined }));
     render(<SelfDeploy go={() => {}} />);
     await screen.findByRole("button", { name: "Review and deploy" });
-    expect(screen.queryByText(/also needs a runner update/)).toBeNull();
+    expect(screen.queryByText(/also need a runner update/)).toBeNull();
   });
 
   it("shows the section as today when an older server sends no commits", async () => {

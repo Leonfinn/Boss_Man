@@ -4125,6 +4125,58 @@ describe("a queued runner update, its cancel and the deploys behind it (BOS-1086
   });
 });
 
+describe("one rule decides the runner update on the Deploy card (BOS-3720)", () => {
+  // Seed Boss Man's own view of the runners (image built from A, live at A, merges A then B with the given runner
+  // touches) so the unified answer can answer for the deploy target B without any host runnerChanged flag.
+  async function withRunner(c: Awaited<ReturnType<typeof setup>>, touchesB: boolean | null) {
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Before the image", number: 3701, mergeCommit: A, mergedAt: new Date("2026-11-02T10:00:00Z"), touchesRunner: false });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "The change being deployed", number: 3702, mergeCommit: B, mergedAt: new Date("2026-11-02T11:00:00Z"), touchesRunner: touchesB });
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: A, new: A } });
+  }
+
+  it("offers and recommends the combined answer when the rule says a runner update is needed, even if the host said no", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, true);
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
+    expect(d!.question).toContain('Choose "Deploy, then update runners after the trial"');
+    expect((d!.context as { runnerChanged?: boolean }).runnerChanged).toBe(true);
+    expect((d!.context as { update?: { needsRunnerUpdate?: boolean } }).update?.needsRunnerUpdate).toBe(true);
+  });
+
+  it("says plainly that the runners don't need updating when the rule says no, even if the host said yes", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, false);
+    await c.available({ deployed: A, tip: B, runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy");
+    expect(d!.question).toContain("Runners don't need updating for this one.");
+    expect(d!.question).not.toContain("After this,");
+    expect((d!.context as { runnerChanged?: boolean }).runnerChanged).toBeUndefined();
+  });
+
+  it("offers and recommends the combined answer when the rule can't tell (never a silent plain Deploy)", async () => {
+    const c = (ctx = await setup());
+    // A runner whose image never said its commit: the answer is "can't tell", so the combined answer is offered.
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: null });
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
+  });
+});
+
 describe("the combined button: deploy, then update runners after the trial (BOS-1086)", () => {
   afterEach(() => vi.useRealTimers());
   const inbox = (c: Awaited<ReturnType<typeof setup>>) => path.join(c.dir, "inbox", "request.json");
@@ -4137,7 +4189,7 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy", "Deploy, then update runners after the trial", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy, then update runners after the trial" })).statusCode).toBe(200);
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "server", commit: B });
     await rm(inbox(c));
@@ -4151,10 +4203,14 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.selfDeploy.sync();
     expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
     await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+    // BOS-3720: a runner update queued from the Deploy card raises no separate "Update the runners" card for that version.
+    const runnerOpen = async () => (await c.open()).filter((x) => (x.context as { target?: string }).target === "runner");
+    expect(await runnerOpen()).toHaveLength(0);
     vi.setSystemTime(new Date("2026-11-10T17:16:30Z"));
     await hostTicks(c, "2026-11-10T17:16:30Z");
     await c.selfDeploy.sync();
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect(await runnerOpen()).toHaveLength(0);
   });
 
   it("is cancelled, with the reason, when the deploy is switched back", async () => {
