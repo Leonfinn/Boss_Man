@@ -19,6 +19,22 @@ Prices are from [claude.com/pricing](https://claude.com/pricing), confirmed on 2
 
 Not sure? Start with whichever account you already have. You can add the other one later under **Settings → Secrets**, and Boss Man can use both.
 
+## Claude plan or API key for a team of agents
+
+With several agents, the choice works like this.
+
+**On a plan, every agent shares one allowance.** So does your own use of Claude: Anthropic says chats on the web, desktop and phone and Claude Code all draw from the same pool ([claude.com/pricing](https://claude.com/pricing), read on 4 December 2026). By default, Boss Man pauses routine work when 95% of the allowance is used, and starts it again when the allowance resets. Chats with you and reviews keep running. See [What agents cost](/guides/what-agents-cost).
+
+**A bigger plan gives more room.** Anthropic says Max gives 5 times the usage of Pro, every 5 hours and every week, and Ultra gives 10 times Pro's weekly usage (same page, same date).
+
+**A second plan adds room.** Boss Man sends each new run to the first plan in your order that is under its hold level. See [Several Claude plans](/guides/agents-and-models#several-claude-plans).
+
+**On an API key, nothing pauses.** Each run costs money, so set limits: a cost cap per task and a monthly limit per project in Boss Man, and a monthly spend limit in the Claude Console (step 3 below).
+
+**You can mix them.** Each agent is paid from one funding source, chosen under **Paid from** when you hire it. For example, run the CEO and most agents on a plan, and one agent on an API key.
+
+A good start for a team is one plan, the CEO and one or two agents. Once you know how far your plan goes, hire more, or add a second plan or a key.
+
 ## Connect an API key
 
 You need a Claude Console account, which is separate from a claude.ai chat account. Steps confirmed against Anthropic's own help pages on 27 November 2026. They have not yet been walked through in a signed-in Console for this guide.
