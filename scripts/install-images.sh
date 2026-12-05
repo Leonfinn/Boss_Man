@@ -143,6 +143,17 @@ lxc_runtime_refusal() {
   grep -qiE 'OCI runtime|permission denied|keyctl|sysctl|error mounting|apparmor|operation not permitted|unable to apply|failed to create shim|cgroup' "$1"
 }
 die_lxc() { die "Docker could not start a container, and this machine is an LXC container. In the Proxmox web page select this container, open Options → Features, tick Nesting and keyctl, then stop and start the container and run this again (nothing is lost)."; }
+# In an LXC container, try one throwaway container before anything is asked or made, so a missing setting stops the command with
+# nothing written. Only a runtime refusal stops it: a failed download of the tiny test image (no internet, a pull limit) goes on to the
+# real steps, whose own messages cover it, and which still explain a runtime refusal if one comes later.
+if [ "$hostkind" = lxc ]; then
+  say "checking that Docker can start a container in this LXC container"
+  probe_log="$(mktemp "${TMPDIR:-/tmp}/install-images-probe.XXXXXX")"
+  if ! docker run --rm hello-world >"$probe_log" 2>&1 </dev/null; then
+    if lxc_runtime_refusal "$probe_log"; then cat "$probe_log" >&2; rm -f "$probe_log"; die_lxc; fi
+  fi
+  rm -f "$probe_log"
+fi
 
 compose=docker-compose.images.yml
 # Compose never reads our standard input. The guide's command is `curl ... | bash`, so bash reads this script from that pipe as it goes,

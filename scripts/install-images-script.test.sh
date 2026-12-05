@@ -22,6 +22,10 @@ echo "docker $*" >>"$FAKE_LOG"
 case "$*" in *" run "*|*" up "*) [ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null ;; esac
 case "$*" in
   # BOS-3691: what Docker prints inside an LXC container without Nesting (a runtime refusal), and what it prints when a download fails.
+  # The LXC probe (a throwaway container before anything is made): FAKE_PROBE_FAIL is a runtime refusal, FAKE_PULL_FAIL a failed download.
+  "run --rm hello-world")
+    if [ -n "${FAKE_PROBE_FAIL:-}" ]; then echo "docker: Error response from daemon: failed to create task for container: OCI runtime create failed: open sysctl net.ipv4.ip_unprivileged_port_start file: permission denied: unknown." >&2; exit 125; fi
+    if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Unable to find image 'hello-world:latest' locally; docker: Error response from daemon: pull access denied for hello-world, repository does not exist" >&2; exit 1; fi ;;
   *"run --rm setup"*|*" up -d"*)
     case "$*" in *" up -d"*) [ -z "${FAKE_UP_RUNTIME_FAIL:-}" ] || FAKE_RUNTIME_FAIL=1 ;; esac
     if [ -n "${FAKE_RUNTIME_FAIL:-}" ]; then echo "docker: Error response from daemon: failed to create task for container: OCI runtime create failed: open sysctl net.ipv4.ip_unprivileged_port_start file: permission denied: unknown." >&2; exit 125; fi
@@ -267,6 +271,17 @@ logged " up -d" || fail "the piped script did not start the stack"
 # 11. A Proxmox LXC container (BOS-3691). A runtime refusal while the keys are made or the stack starts is explained with the Proxmox
 # setting; a failed download is not (it is the internet, not the container); a plain host never gets the LXC words; a new install
 # sets BOSSMAN_NETGUARD=enforce and says so; a rerun keeps images.env as it is.
+rm -rf "$D" "$T/key-made"
+# First, the early probe: a refusal to start a throwaway container stops the command before anything is made, asked or downloaded.
+if BOSSMAN_INSTALL_HOST=lxc FAKE_PROBE_FAIL=1 run --host 127.0.0.1; then fail "the LXC probe passed although Docker could not start a container"; fi
+said "Options → Features" || fail "the LXC probe's refusal did not name the Proxmox setting"
+said "tick Nesting and keyctl" || fail "the LXC probe's sentence does not name Nesting and keyctl"
+[ ! -e "$D" ] || fail "the LXC probe's refusal left a folder behind"
+grep -qE 'curl|compose --env-file' "$FAKE_LOG" && fail "something was downloaded or run before the LXC probe's refusal: $(cat "$FAKE_LOG")"
+# A failed download of the test image is not the container's fault: the install goes on to its own steps.
+if BOSSMAN_INSTALL_HOST=lxc FAKE_PULL_FAIL=1 run --host 127.0.0.1; then fail "passed with a failed download"; fi
+logged "run --rm hello-world" || fail "the LXC probe did not run"
+said "Options → Features" && fail "a failed download of the probe image was blamed on the LXC container"
 rm -rf "$D" "$T/key-made"
 if BOSSMAN_INSTALL_HOST=lxc FAKE_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when Docker could not start a container in an LXC container"; fi
 said "Options → Features" || fail "no Proxmox setting named for an LXC container that cannot start a container"
