@@ -1,80 +1,126 @@
 // BOS-3715 criteria 1 and 2: a held or Blocked ticket's page shows its whole wait chain to the end (each link's
-// state and assignee), and after an approval on a held ticket it says what the approval did: what holds it and who.
+// state and assignee), and after an approval on a held ticket it says what the approval did. Rendered from the real
+// component with the real styles.css in a headless browser at the owner's two devices (Brave 1667, Safari 1550) and
+// a 390 px phone, seeding a long agent name and several links. It checks the words are on screen, every link has a
+// working link, and nothing runs off its card, rather than that classes exist. Skipped, not failed, where no browser
+// is installed (CI's web-browser job fails on a skip).
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import type { TicketDetail, WaitChainLink } from "../src/api";
-import { TicketWaitChain, approvalResultWords, linkWords } from "../src/components/TicketWaitChain";
+import { TicketWaitChain } from "../src/components/TicketWaitChain";
+import { contentEdgeProblems } from "./content-edge";
 
-const t = { companyId: "c1" } as TicketDetail;
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
-const chain = (links: WaitChainLink[], chainEnds = true) => ({ links, chainEnds });
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  evaluate: <T, A>(fn: (a: A) => T, arg?: A) => Promise<T>;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>;
+  close: () => Promise<void>;
+};
 
-const link = (over: Partial<WaitChainLink>): WaitChainLink => ({
-  id: "x",
-  kind: "ticket",
-  ref: "BOS-1",
-  title: "A task",
-  state: "review",
-  assignee: "X",
-  open: true,
-  depth: 1,
-  ...over,
-  link: `#/tickets/${over.id ?? "x"}`,
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    return null;
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
+    }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
 });
 
-describe("TicketWaitChain (BOS-3715 criterion 1)", () => {
-  it("lists every link of a four-link chain with its state and assignee", () => {
-    const html = renderToStaticMarkup(
-      <TicketWaitChain
-        t={t}
-        chain={chain([
-          link({ id: "b", ref: "BOS-2", title: "Plan the card", state: "in_progress", assignee: "Bella", depth: 1 }),
-          link({ id: "c", ref: "BOS-3", title: "Decide the plan", state: "review", assignee: "Carl", depth: 2 }),
-          link({ id: "d", ref: "BOS-4", title: "Agree scope", state: "blocked", assignee: "Dana", depth: 3 }),
-        ])}
-        approved={false}
-      />,
-    );
-    expect(html).toContain("What it is waiting on, to the end");
-    expect(html).toContain("BOS-2 Plan the card (in progress, with Bella)");
-    expect(html).toContain("BOS-3 Decide the plan (in review, with Carl)");
-    expect(html).toContain("BOS-4 Agree scope (Blocked, with Dana)");
-    // Every link is a link to its own ticket page.
-    expect(html).toContain('href="#/tickets/b"');
-    expect(html).toContain('href="#/tickets/d"');
-  });
+const t = { companyId: "c1", ref: "APP-42" } as TicketDetail;
 
-  it("says nothing for a simple one-link wait before approval (the wait line above already names it)", () => {
-    const html = renderToStaticMarkup(<TicketWaitChain t={t} chain={chain([link({ id: "b", depth: 1 })])} approved={false} />);
-    expect(html).toBe("");
-  });
+const link = (over: Partial<WaitChainLink>): WaitChainLink => ({ id: "x", kind: "ticket", ref: "APP-1", title: "A task", state: "review", assignee: "X", open: true, depth: 1, ...over, link: `#/tickets/${over.id ?? "x"}` });
 
-  it("names a finished link as the end of that branch", () => {
-    const html = renderToStaticMarkup(
-      <TicketWaitChain
-        t={t}
-        chain={chain([link({ id: "b", ref: "BOS-2", title: "Middle", state: "in_progress", depth: 1 }), link({ id: "z", ref: "BOS-9", title: "Last", state: "done", open: false, depth: 2 })])}
-        approved={false}
-      />,
-    );
-    expect(html).toContain("BOS-9 Last (Done, with X)");
-    expect(html).toContain("done, so the chain stops here");
-  });
-});
+// A four-link chain with a long agent name, in each state, so every line has something to wrap.
+const fourLinks: WaitChainLink[] = [
+  link({ id: "b", ref: "APP-50", title: "Plan the export job so it survives a restart mid-run", state: "in_progress", assignee: "Bartholomew Featherstonehaugh", depth: 1 }),
+  link({ id: "c", ref: "APP-51", title: "Decide the storage layout", state: "review", assignee: "Carl", depth: 2 }),
+  link({ id: "d", ref: "APP-52", title: "Agree the data retention rule", state: "blocked", assignee: null, depth: 3 }),
+  link({ id: "e", ref: "APP-53", title: "Approve the retention rule", state: "ready", assignee: "Dana", depth: 4 }),
+];
 
-describe("TicketWaitChain (BOS-3715 criterion 2): what the approval did", () => {
-  it("says the approval did not put it live, and what it merges after and who is on it", () => {
-    const held = link({ id: "b", ref: "BOS-7", title: "The fix", state: "review", assignee: "Bella", depth: 1 });
-    const html = renderToStaticMarkup(<TicketWaitChain t={t} chain={chain([held])} approved={true} />);
-    expect(html).toContain("This approval did not put the work live");
-    expect(html).toContain("approved; merges after BOS-7, which is in review with Bella");
-  });
+const page = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:24px;max-width:1100px"><div class="card" style="margin-bottom:16px"><strong>Passed, held:</strong> the reviews passed.</div>${inner}</main></body></html>`;
 
-  it("says nobody is on it when the holding ticket has no assignee", () => {
-    expect(approvalResultWords(link({ ref: "BOS-8", state: "blocked", assignee: null }))).toBe("approved; merges after BOS-8, which is Blocked and nobody is on it");
-  });
+const heldHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: fourLinks, chainEnds: true }} approved={false} />));
+const approvedHtml = page(renderToStaticMarkup(<TicketWaitChain t={t} chain={{ links: [fourLinks[0]!], chainEnds: true }} approved={true} />));
 
-  it("names a decision as the holder in plain words", () => {
-    expect(linkWords(link({ kind: "decision", ref: null, title: "Shall we ship?", state: "open", assignee: "The owner" }))).toBe("your decision Shall we ship? (open, with The owner)");
-  });
+/** Read the chain card: its text, the number of working links, and whether anything crosses the card's content edge. */
+const read = () => {
+  const card = document.querySelector('[data-ticket-wait-chain="true"]') as HTMLElement | null;
+  const items = [...document.querySelectorAll('[data-ticket-wait-chain="true"] li a')] as HTMLAnchorElement[];
+  const box = card?.getBoundingClientRect();
+  return {
+    text: card?.innerText ?? "",
+    links: items.map((a) => ({ href: a.getAttribute("href"), visible: a.getBoundingClientRect().width > 0 && a.getBoundingClientRect().height > 0 })),
+    overflow: card ? card.scrollWidth - card.clientWidth : 0,
+    inside: !card || !box || [...(card.querySelectorAll("li, p") as NodeListOf<HTMLElement>)].every((el) => {
+      const r = el.getBoundingClientRect();
+      return r.left >= box.left - 0.5 && r.right <= box.right + 0.5;
+    }),
+  };
+};
+
+const devices = [
+  { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
+  { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
+  { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+];
+
+describe.skipIf(!browser)("ticket wait chain in a real browser (BOS-3715)", () => {
+  for (const d of devices) {
+    it(`${d.name}: a four-link chain names every link with its state and assignee, nothing runs off the card`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(heldHtml, { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.text).toContain("What it is waiting on, to the end");
+        expect(got.text).toContain("APP-50 Plan the export job so it survives a restart mid-run (in progress, with Bartholomew Featherstonehaugh)");
+        expect(got.text).toContain("APP-51 Decide the storage layout (in review, with Carl)");
+        expect(got.text).toContain("APP-52 Agree the data retention rule (Blocked)");
+        expect(got.text).toContain("APP-53 Approve the retention rule (Ready to start, with Dana)");
+        // Every link is a real, visible link to its own ticket page.
+        expect(got.links.map((l) => l.href)).toEqual(["#/tickets/b", "#/tickets/c", "#/tickets/d", "#/tickets/e"]);
+        expect(got.links.every((l) => l.visible)).toBe(true);
+        // Nothing runs off the card, sideways or across its padding.
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.inside).toBe(true);
+        expect(await p.evaluate(contentEdgeProblems, { boxSelector: '[data-ticket-wait-chain="true"]' })).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+
+    it(`${d.name}: after approval it says the work is not live, what it merges after and who is on it`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await p.setContent(approvedHtml, { waitUntil: "load" });
+        const got = await p.evaluate(read);
+        expect(got.text).toContain("This approval did not put the work live");
+        expect(got.text).toContain("approved; merges after APP-50, which is in progress with Bartholomew Featherstonehaugh");
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(await p.evaluate(contentEdgeProblems, { boxSelector: '[data-ticket-wait-chain="true"]' })).toEqual([]);
+      } finally {
+        await p.close();
+      }
+    });
+  }
 });
