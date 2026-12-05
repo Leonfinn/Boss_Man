@@ -5,7 +5,7 @@
 // from the list: adding a family is one entry there, with no new test to write.
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OWNER_FAMILIES } from "../src/owner-terms.js";
+import { newWordsProblem, OWNER_FAMILIES } from "../src/owner-terms.js";
 import { REPO, SCAN_TEST_MS, describeHit, sourcesUnder, staleAllowed, unaccountedHits } from "./owner-text-scan.js";
 
 const sources = sourcesUnder(join(REPO, "apps/web/src"), REPO);
@@ -20,6 +20,12 @@ describe("the owner family rulings (BOS-3712)", () => {
       expect(f.refused.length, `${f.id} has refused names`).toBeGreaterThan(0);
       expect(f.refused.filter((p) => !p.flags.includes("i")).map(String), `${f.id}: every refused pattern needs /i`).toEqual([]);
       expect(f.saysInstead.trim(), `${f.id} says what to use instead`).not.toBe("");
+    }
+  });
+
+  it("lets the New words check accept each family's one word, so a reviewer can name it without adding it twice", () => {
+    for (const f of OWNER_FAMILIES) {
+      expect(newWordsProblem(`New words: ${f.word}`), `${f.id}: "${f.word}" is a known word`).toBeNull();
     }
   });
 });

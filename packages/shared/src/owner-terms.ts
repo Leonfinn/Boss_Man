@@ -305,10 +305,11 @@ export function branchOwnerTerms(fileText: string | null | undefined): BranchOwn
   return out;
 }
 
-/** True when the word is in the live list or in the terms a branch defines (BOS-3283). */
+/** True when the word is in the live list, in the family rulings (BOS-3712), or in the terms a branch defines (BOS-3283). */
 const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
   if (ownerTerm(w)) return true;
   const k = norm(w);
+  if (OWNER_FAMILIES.some((f) => norm(f.word) === k)) return true;
   return branch.some((t) => t.id === k || norm(t.term) === k);
 };
 
