@@ -75,6 +75,7 @@ const KIND: Record<string, { label: string; many: string; tone: string }> = {
   owner_setup: { label: "Ready to use", many: "Ready to use", tone: "green" },
   rule_proposal: { label: "Proposed rule", many: "Proposed rules", tone: "blue" },
   skill: { label: "Skill", many: "Skills", tone: "blue" },
+  report_ready: { label: "Report ready", many: "Reports ready", tone: "green" },
 };
 
 const EFFECT = {
@@ -437,6 +438,8 @@ export function kindKeyOf(d: Pick<Decision, "kind" | "options"> & { context?: un
   const ctx = d.context as { type?: string; target?: string } | undefined;
   // BOS-3074: the to-do an approved by-hand update leaves is "Waiting for you", not a second "Question".
   if (ctx?.type === "owner_todo" && ctx.target) return "owner_todo";
+  // BOS-3690: a finished report the owner asked for reads as its own thing, not a "Question".
+  if (ctx?.type === "report_ready") return "report_ready";
   return ctx?.type === "deploy" || ctx?.type === "self_deploy" || ctx?.type === "rule_proposal" ? ctx.type : d.options.includes("Approve plan") ? "plan" : ctx?.type === "risk_review" ? "signoff" : ctx?.type === "review_stall" ? "review_stall" : d.kind;
 }
 

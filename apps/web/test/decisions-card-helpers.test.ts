@@ -113,6 +113,10 @@ describe("kindKeyOf", () => {
     expect(key("question", [], "review_stall")).toBe("review_stall");
   });
 
+  it("reads a finished report the owner asked for as its own kind", () => {
+    expect(key("question", ["Got it"], "report_ready")).toBe("report_ready");
+  });
+
   it("otherwise falls back to the card's own kind", () => {
     expect(key("permission", ["Allow once", "Deny"])).toBe("permission");
     expect(key("question", [], "something_else")).toBe("question");
