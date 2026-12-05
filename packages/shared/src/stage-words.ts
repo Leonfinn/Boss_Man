@@ -82,7 +82,7 @@ function reviewStageWords(stage: ReviewStage): string {
     case "checking":
       return "Being checked";
     case "merging":
-      return "Approved, waiting to merge";
+      return "Approved, merging";
     case "held":
       return "Passed, held";
     case "awaiting_review":
@@ -124,7 +124,7 @@ function reviewWaitWords(stage: ReviewStage): string {
  * - A finished ticket is Done or Cancelled, whatever else its record says.
  * - Waiting on the owner comes first, on any stored state: the ticket's next step is theirs, so it reads
  *   "Waiting for you" wherever it appears, not its raw stored state (the "Blocked on its own page" bug, BOS-3711).
- * - In review, the review sub-stage names the words ("Being checked", "Approved, waiting to merge", "Passed, held",
+ * - In review, the review sub-stage names the words ("Being checked", "Approved, merging", "Passed, held",
  *   else "In review").
  * - A Blocked ticket's waitsOn reuses blocked-groups' blockGroupKey, so it names the task, card, event or date the
  *   Board's lane already names.

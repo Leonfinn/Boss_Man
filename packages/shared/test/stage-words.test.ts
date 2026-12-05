@@ -39,7 +39,7 @@ describe("ticketStage: the honest stage, the owner's words, and what it waits on
   it("in review, the review sub-stage names the words", () => {
     expect(ticketStage({ systemState: "review", reviewStage: "awaiting_review" })).toMatchObject({ stage: "in_review", words: "In review", waitsOn: "a reviewer" });
     expect(ticketStage({ systemState: "review", reviewStage: "checking" })).toMatchObject({ stage: "being_checked", words: "Being checked", waitsOn: "its check" });
-    expect(ticketStage({ systemState: "review", reviewStage: "merging" })).toMatchObject({ stage: "approved_waiting_to_merge", words: "Approved, waiting to merge", waitsOn: "its merge" });
+    expect(ticketStage({ systemState: "review", reviewStage: "merging" })).toMatchObject({ stage: "approved_waiting_to_merge", words: "Approved, merging", waitsOn: "its merge" });
     expect(ticketStage({ systemState: "review", reviewStage: "held" })).toMatchObject({ stage: "passed_held", words: "Passed, held", waitsOn: "a reviewer's hold to be released" });
   });
 
