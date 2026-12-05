@@ -6,7 +6,7 @@ import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
-import { NumberField } from "../components/NumberField";
+import { NumberField, NumberFieldProblem, readNumber } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
@@ -338,6 +338,11 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const claude = s.source.provider === "anthropic";
   const synthetic = s.source.provider === "synthetic";
   const [rank, setRank] = useState<string>(s.source.fallbackRank ? String(s.source.fallbackRank) : "");
+  // Kept as typed and checked on Save (BOS-3679): empty means "keep this account out of the list", a whole number from
+  // 1 to 10 is a place in the order, and anything else is said next to the box instead of quietly saving as no rank.
+  const rankNum = readNumber(rank);
+  const rankOk = rank.trim() === "" || (rankNum !== undefined && Number.isInteger(rankNum) && rankNum >= 1 && rankNum <= 10);
+  const rankProblem = rank.trim() === "" || rankOk ? null : "Use a whole number from 1 to 10, or leave it empty to take this account out of the list.";
   const [secretId, setSecretId] = useState<string>(s.source.secretId ?? "");
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
   const [saved, setSaved] = useState(false);
@@ -345,9 +350,9 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
   const save = async () => {
     setError(null);
-    if (!holdAtOk) return;
+    if (!holdAtOk || !rankOk) return;
     try {
-      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank ? Number(rank) : null, secretId: secretId || undefined } : {}) } });
+      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank.trim() === "" ? null : Math.round(rankNum as number), secretId: secretId || undefined } : {}) } });
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (err) {
@@ -421,7 +426,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span style={{ fontWeight: 600, fontSize: 13 }}>Switch between Claude accounts</span>
           <label className="field-stack">
             <span>Order (1 is used first; leave empty to keep this account out of the list)</span>
-            <NumberField aria-label="Claude account order" value={rank} onChange={setRank} style={{ width: 96 }} />
+            <NumberField aria-label="Claude account order" value={rank} onChange={setRank} style={{ width: 96 }} aria-invalid={rankProblem ? true : undefined} aria-describedby={rankProblem ? "claude-order-error" : undefined} />
+            <NumberFieldProblem id="claude-order-error" problem={rankProblem} />
           </label>
           <label className="field-stack">
             <span>Login for this account</span>
@@ -438,7 +444,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
         </div>
       )}
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <button type="button" className="btn" onClick={() => void save()}>
+        <button type="button" className="btn" onClick={() => void save()} disabled={!holdAtOk || !rankOk}>
           Save
         </button>
         {saved && <span className="muted" style={{ fontSize: 12 }}>Saved.</span>}

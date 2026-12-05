@@ -115,4 +115,45 @@ describe("Hold routine work at % box (BOS-3679)", () => {
     fireEvent.change(box, { target: { value: "" } });
     expect(within(screen.getByRole("alert")).getByText("Type a percentage from 80 to 100.")).toBeTruthy();
   });
+
+  // BOS-3679 (Rex, criterion 4): the Claude account order box turned bad text like "abc" or "1,0" into a null on save,
+  // which quietly took the account out of the switch list. It now says so next to the box and does not save.
+  const rankBox = () => screen.getByLabelText("Claude account order") as HTMLInputElement;
+
+  it("saves a whole account order, and an empty box as no rank (out of the list)", async () => {
+    const calls = stub();
+    render(<SourceCard s={status(0.9)} />);
+    fireEvent.change(rankBox(), { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeTruthy());
+    expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ body: { fallbackRank: 3 } });
+    calls.length = 0;
+    fireEvent.change(rankBox(), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeTruthy());
+    expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ body: { fallbackRank: null } });
+  });
+
+  it("refuses 'abc' or '1.5' for the account order, says why, and never saves a silent null", () => {
+    const calls = stub();
+    render(<SourceCard s={status(0.9)} />);
+    for (const bad of ["abc", "1.5"]) {
+      fireEvent.change(rankBox(), { target: { value: bad } });
+      expect(rankBox().value).toBe(bad);
+      expect(rankBox().getAttribute("aria-invalid")).toBe("true");
+      expect(within(screen.getByRole("alert")).getByText("Use a whole number from 1 to 10, or leave it empty to take this account out of the list.")).toBeTruthy();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(calls.find((c) => c.method === "PATCH")).toBeUndefined();
+  });
+
+  it("reads a comma keypad's '1,0' as the whole number 1, not a silent null", async () => {
+    const calls = stub();
+    render(<SourceCard s={status(0.9)} />);
+    fireEvent.change(rankBox(), { target: { value: "1,0" } });
+    expect(rankBox().getAttribute("aria-invalid")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(calls.find((c) => c.method === "PATCH")).toBeTruthy());
+    expect(calls.find((c) => c.method === "PATCH")).toMatchObject({ body: { fallbackRank: 1 } });
+  });
 });
