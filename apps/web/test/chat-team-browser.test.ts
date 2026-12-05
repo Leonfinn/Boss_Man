@@ -189,4 +189,15 @@ describe.skipIf(!browser || !server)("BOS-3629 Chat landmarks and one h1", () =>
       await page.close();
     }
   });
+
+  // The ticket's acceptance criteria name 390 px for page-has-heading-one, so check exactly that width too.
+  it("390 px (criterion width): one h1 with a conversation open", async () => {
+    const page = await open(390, 844, true, "#/chat/c1/a1");
+    try {
+      expect(await page.getAttribute(".messenger", "data-picked")).toBe("yes");
+      expect(await h1s(page)).toEqual(["Chat"]);
+    } finally {
+      await page.close();
+    }
+  });
 });
