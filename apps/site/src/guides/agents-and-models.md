@@ -94,6 +94,8 @@ Agents can run on your Google AI subscription through Google's own Antigravity t
 
 Your sign-in stays in Google's tool on the runner. It is never sent to Boss Man's server and survives runner restarts and updates. Use a personal Google Account, not a Workspace one, for your own subscription only: Google's terms don't allow one subscription to be shared.
 
+With more than one company, each company's runner has its own sign-in. A company's Google agents wait until its runner is signed in. To sign in the next company's runner, press **Sign in to Google** again. **Sign out of Google** signs out every runner.
+
 **Agents can read this sign-in.** Google's tool must read its sign-in to work, so an agent running on a Google model can read it too, and could use it from elsewhere. Each Google run gets its own copy, deleted when the run ends, and never sees other runs' conversations, but the copy is still the real sign-in. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects (read from the sign-in link of Google's tool, version 1.5.23, on 4 December 2026). So sign in with a Google Account you keep only for this, with no Google Cloud projects or billing on it.
 
 Google uses these conversations to improve its products unless you turn that off in Antigravity's settings. (Where exactly: not yet confirmed.)

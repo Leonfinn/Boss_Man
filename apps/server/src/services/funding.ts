@@ -25,7 +25,7 @@ import {
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { notRecorded, servedBy } from "./served-account.js";
-import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -993,14 +993,20 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * what is left per model group as quota samples (`gemini.five_hour`, used = 1 - left), so the card, the forecast and
      * the hold read them like any subscription's windows. Nothing is stored when the reading couldn't be taken: the
      * card then says "unknown since", never a figure. Returns the state before and after, or null with no Google source.
+     *
+     * The sign-in lives on each runner's own volume, and each company has its own runner, so the state is kept per
+     * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
+     * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
      */
-    async recordAntigravity(reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string }, tx: Db = db) {
-      const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).orderBy(fundingSources.createdAt).limit(1);
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string }, tx: Db = db) {
+      const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
       if (!source) return null;
       const readAt = new Date(reading.readAt);
       const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
       const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
-      await tx.update(fundingSources).set({ signinState: state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
+      const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
+      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
       if (reading.signedIn === true && reading.windows.length) {
         const samples: QuotaSample[] = reading.windows.map((w) => ({
           provider: "google",

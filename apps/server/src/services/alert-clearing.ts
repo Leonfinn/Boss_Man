@@ -89,8 +89,8 @@ export type ClearWhen =
   | { kind: "spendReconcileClosed"; companyId: string; month: string }
   /** The held-cost-repair card (BOS-3206): the owner applied the correction anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
-  /** The Google sign-in card (BOS-3379): agy on the runner says it is signed in again. */
-  | { kind: "googleSignedIn"; fundingSourceId: string }
+  /** The Google sign-in card (BOS-3379): agy on the company's runner (any runner, on an older card) says it is signed in again. */
+  | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string }
   /** The idle-slots alert's card (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
   | { kind: "idleSlotsGone"; companyId: string }
   /** The daily-backup card (BOS-2176): a new automatic backup was saved, so the newest is under 36 hours old. */
@@ -211,7 +211,7 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         if (typeof c.companyId === "string") out.push({ kind: "costRepairReleased", companyId: c.companyId });
         break;
       case "googleSignedIn":
-        if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId });
+        if (typeof c.fundingSourceId === "string") out.push({ kind: "googleSignedIn", fundingSourceId: c.fundingSourceId, ...(typeof c.companyId === "string" ? { companyId: c.companyId } : {}) });
         break;
       case "idleSlotsGone":
         if (typeof c.companyId === "string") out.push({ kind: "idleSlotsGone", companyId: c.companyId });
@@ -455,6 +455,11 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         // A deleted source has nothing left to sign in to; otherwise only agy's own "signed in" closes it.
         const [s] = await db.select({ state: fundingSources.signinState }).from(fundingSources).where(eq(fundingSources.id, c.fundingSourceId));
         if (!s) return "the Google subscription was removed";
+        if (c.companyId) {
+          const [r] = await db.select({ state: runners.agySigninState }).from(runners).where(eq(runners.companyId, c.companyId));
+          if (!r) return "the company's runner was removed";
+          return r.state === "signed_in" ? "Google's agy on the company's runner is signed in again" : null;
+        }
         return s.state === "signed_in" ? "Google's agy on the runner is signed in again" : null;
       }
       case "idleSlotsGone":

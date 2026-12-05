@@ -506,11 +506,13 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [state, setState] = useState(source.signinState ?? null);
-  const call = async (what: string, path: string, body: object, done: (r: { signedIn?: boolean | "unknown"; url?: string; expiresAt?: string }) => string | null) => {
+  // The company whose runner gave the link: the code goes back to that same agy (each company's runner signs in on its own).
+  const [linkCompany, setLinkCompany] = useState<string | null>(null);
+  const call = async (what: string, path: string, body: object, done: (r: { signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }) => string | null) => {
     setBusy(what);
     setMessage(null);
     try {
-      const r = await api<{ signedIn?: boolean | "unknown"; url?: string; expiresAt?: string }>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
+      const r = await api<{ signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
       if (r.signedIn !== undefined) setState(r.signedIn === true ? "signed_in" : r.signedIn === false ? "signed_out" : "unknown");
       const text = done(r);
       if (text) setMessage({ ok: true, text });
@@ -523,11 +525,12 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
   const start = () =>
     call("start", "signin", {}, (r) => {
       setLink(r.url && r.expiresAt ? { url: r.url, expiresAt: r.expiresAt } : null);
+      setLinkCompany(r.companyId ?? null);
       setCode("");
       return null;
     });
   const send = () =>
-    call("code", "code", { code }, (r) => {
+    call("code", "code", linkCompany ? { code, companyId: linkCompany } : { code }, (r) => {
       setCode("");
       setLink(null);
       return r.signedIn === true ? "Signed in. Google agents can start now." : r.signedIn === false ? "Google didn't accept that code. Press Get a new link and try again." : "Sent, but the runner couldn't confirm the sign-in yet. Press Check now in a minute.";

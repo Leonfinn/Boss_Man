@@ -258,6 +258,13 @@ export const runners = pgTable("runners", {
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
   sandbox: jsonb("sandbox").$type<SandboxReport>(),
   sandboxCheckedAt: timestamp("sandbox_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3379: whether Google's agy on this runner last said it was signed in ("signed_in", "signed_out" or "unknown"),
+   * and when; null until its first reading. The sign-in lives in this runner's own volume, so a company's Google work
+   * waits on its own runner's state, not on another company's.
+   */
+  agySigninState: text("agy_signin_state"),
+  agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 
@@ -968,7 +975,10 @@ export const fundingSources = pgTable("funding_sources", {
   signinState: text("signin_state"),
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
-});
+}, (t) => [
+  // BOS-3379: one person's Google subscription (Antigravity terms 6(c)), so at most one Google source, even when two saves race.
+  uniqueIndex("funding_sources_one_google").on(t.provider).where(sql`${t.provider} = 'google'`),
+]);
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
 

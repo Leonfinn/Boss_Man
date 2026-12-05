@@ -406,6 +406,12 @@ export function schedulerService(
    * its own model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's
    * closer) only the groups the source's live agents use count. Every other source's samples pass unchanged.
    */
+  /** BOS-3379: what Google's agy on the company's own runner last said (its sign-in lives on that runner's volume); null before any reading. */
+  async function companyAgyState(companyId: string): Promise<string | null> {
+    const [r] = await db.select({ state: runners.agySigninState }).from(runners).where(eq(runners.companyId, companyId));
+    return r?.state ?? null;
+  }
+
   async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
     if (source.provider !== "google") return samples;
     const groups =
@@ -1601,7 +1607,7 @@ export function schedulerService(
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
-          if (source.provider === "google" && source.signinState !== "signed_in") return false;
+          if (source.provider === "google" && (await companyAgyState(companyId)) !== "signed_in") return false;
           const samples = await sourceSamplesFor(source, await latestQuotaWindows(source), ceo.model);
           const full = holdingWindows(source, samples, now());
           if (full.length && (source.quotaOverage !== "all" || full.some((s) => s.utilization >= 1))) return false;
@@ -2432,8 +2438,10 @@ export function schedulerService(
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
           // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
           // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
-          if (source?.provider === "google" && source.signinState !== "signed_in") {
-            await defer(`Google sign-in needed: ${source.name} is ${source.signinState === "unknown" ? "not readable on the runner" : "signed out on the runner"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+          // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
+          const agyState = source?.provider === "google" ? await companyAgyState(w.companyId) : null;
+          if (source?.provider === "google" && agyState !== "signed_in") {
+            await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
             continue;
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the

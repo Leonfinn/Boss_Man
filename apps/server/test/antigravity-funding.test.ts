@@ -59,7 +59,33 @@ async function setup(features: string[] = ["antigravity"]) {
     return w!.id;
   };
   const wake = async (id: string) => (await db.select().from(wakes).where(eq(wakes.id, id)))[0]!;
-  return { ...built, db, close, req, company, sent, emit, reading, google, agentOn, wake };
+  /** A second company with its own connected runner (its own agy sign-in), and a reading from that runner. */
+  const secondCompany = async () => {
+    const { company: b } = (await req("POST", "/api/companies", { name: "Shop Co" })).json() as { company: { id: string } };
+    const regB = (await req("POST", `/api/companies/${b.id}/runner`)).json() as { runnerId: string };
+    const [rowB] = await db.select().from(runners).where(eq(runners.id, regB.runnerId));
+    const sentB: RunnerCommand[] = [];
+    built.runners.connect(
+      regB.runnerId,
+      (c) => {
+        sentB.push(c);
+        if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=b", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
+        return true;
+      },
+      features,
+    );
+    let seqB = 0;
+    const readingB = (signedIn: boolean | "unknown") =>
+      built.runners.ingest(rowB!, { seq: ++seqB, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn, windows: [], readAt: new Date().toISOString() } });
+    const agentOnB = async (sourceId: string, model: string) => {
+      const a = (await req("POST", `/api/companies/${b.id}/agents`, { name: `B ${model}` })).json() as { id: string };
+      await db.update(agents).set({ agentKind: "antigravity", fundingSourceId: sourceId, model }).where(eq(agents.id, a.id));
+      const [w] = await db.insert(wakes).values({ companyId: b.id, agentId: a.id, reason: "assigned", note: "work" }).returning();
+      return w!.id;
+    };
+    return { id: b.id, sentB, readingB, agentOnB };
+  };
+  return { ...built, db, close, req, company, sent, emit, reading, google, agentOn, wake, secondCompany };
 }
 
 describe("the Google funding source", () => {
@@ -73,6 +99,18 @@ describe("the Google funding source", () => {
     // Turning another source into a second Google one is refused the same way.
     const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     expect((await c.req("PATCH", `/api/funding-sources/${other.id}`, { provider: "google" })).statusCode).toBe(409);
+  });
+
+  it("stays one when two saves race (Freddy's B2)", async () => {
+    const c = (ctx = await setup());
+    const both = await Promise.all([
+      c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" }),
+      c.req("POST", "/api/funding-sources", { name: "Google AI Ultra", kind: "subscription", provider: "google" }),
+    ]);
+    expect(both.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+    expect(await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "google"))).toHaveLength(1);
+    // And the database itself refuses a second one, whatever path writes it.
+    await expect(c.db.insert(fundingSources).values({ name: "Sneaky", kind: "subscription", provider: "google" })).rejects.toThrow();
   });
 
   it("never runs past the allowance on Google's paid AI credits, whatever is asked", async () => {
@@ -188,6 +226,46 @@ describe("holding Google work", () => {
     await c.reading(true, { "gemini.weekly": 0.9 });
     await c.scheduler.tickOnce();
     expect((await c.wake(w)).status).toBe("launched");
+  });
+
+  it("each company waits on its own runner's sign-in, not another company's (Freddy's B1)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    const b = await c.secondCompany();
+    const wB = await b.agentOnB(g.id, "gemini-3-pro");
+    // Company A's runner is signed in; company B's runner never was, so B's Google work waits instead of failing on it.
+    await c.scheduler.tickOnce();
+    expect(await c.wake(wB)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/not signed in on this company's runner yet/) });
+    // Sign in with no company named goes to the runner that still needs it: B's.
+    const start = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(start.json()).toMatchObject({ companyId: b.id, url: expect.stringContaining("state=b") });
+    expect(b.sentB.some((s) => s.type === "antigravity.signin.start")).toBe(true);
+    // B's runner lapses: B gets the card, A's runner staying signed in neither hides it nor closes it.
+    await b.readingB(false);
+    const key = `google-signin:${b.id}:${g.id}`;
+    const deadline = Date.now() + 10_000;
+    let cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    while (!cards.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    }
+    expect(cards).toHaveLength(1);
+    expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `google-signin:${c.company.id}:${g.id}`))).toHaveLength(0);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect((await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("open");
+    // The owner-wide card still reads signed in, since A's runner is.
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("signed_in");
+    // B signs in: its card closes and its work starts.
+    await b.readingB(true);
+    let open = "open";
+    while (open === "open" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      open = (await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status;
+    }
+    expect(open).not.toBe("open");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(wB)).status).toBe("launched");
   });
 
   it("a used-up Claude/GPT group never holds a Gemini agent; a used-up Gemini group does", async () => {

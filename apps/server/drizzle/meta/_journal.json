@@ -1534,6 +1534,13 @@
       "when": 1796374660771,
       "tag": "0237_google_subscription",
       "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796495168880,
+      "tag": "0238_google_signin_per_runner",
+      "breakpoints": true
     }
   ]
 }

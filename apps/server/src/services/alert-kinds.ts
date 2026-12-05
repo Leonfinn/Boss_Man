@@ -50,8 +50,8 @@ export type ClearWhen =
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
   | { kind: "costRepairReleased"; companyId: string }
-  /** The Google sign-in card (BOS-3379): agy on the runner says it is signed in again. */
-  | { kind: "googleSignedIn"; fundingSourceId: string };
+  /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
+  | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
