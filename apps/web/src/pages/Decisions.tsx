@@ -259,9 +259,9 @@ function ProjectLabel({ d }: { d: Pick<Decision, "projects"> }) {
 const shortSha = (sha: string) => sha.slice(0, 8);
 
 const HAND_EFFECT: Record<NonNullable<DeployUpdate["handEffect"]>, string> = {
-  deployer: "This changes the script that runs deploys on your server (scripts/host-deployer.sh); Boss Man's own server doesn't change.",
+  deployer: "This changes the script that runs deploys on your server; Boss Man's own server doesn't change.",
   server: "This changes how Boss Man runs on your server: its compose file, Dockerfiles or other deploy scripts.",
-  both: "This changes both the script that runs deploys on your server (scripts/host-deployer.sh) and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
+  both: "This changes both the script that runs deploys on your server and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
 };
 
 /**
@@ -334,7 +334,7 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
       {/* BOS-3074: why it is by hand is said once, on the card ("data-hand-why"), not again here. */}
       {u.handEffect && <p style={{ margin: "2px 0" }}>{HAND_EFFECT[u.handEffect]}</p>}
       {u.needsDeployerCopy !== undefined && (
-        <p style={{ margin: "2px 0" }}>Deployer copy: {u.needsDeployerCopy ? "needed" : "not needed"}.</p>
+        <p style={{ margin: "2px 0" }}>You copy the deploy script into place by hand: {u.needsDeployerCopy ? "yes" : "no"}.</p>
       )}
       {u.needsRunnerUpdate !== undefined && (
         <p style={{ margin: "2px 0" }}>Runner update afterwards: {u.needsRunnerUpdate ? "needed" : "not needed"}.</p>
@@ -1405,7 +1405,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           <div className="muted" data-lint-override style={{ fontSize: 12 }}>
                             {(d.context.lint.override.entries ?? [{ reason: d.context.lint.override.reason, findings: d.context.lint.override.findings }]).map((e, i) => (
                               <p key={i} style={{ margin: 0 }}>
-                                Boss Man flagged {e.findings.map((f) => `step ${f.step}${f.rule ? ` (${f.rule})` : ""}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
+                                Boss Man flagged {e.findings.map((f) => `step ${f.step}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
                               </p>
                             ))}
                           </div>
@@ -1556,7 +1556,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <label htmlFor={`reason-${d.id}`}>Why (shown on the Changes table, required)</label>
                               <DraftTextarea draftKey={draftNote(d.id)} ref={(el) => {
                                 reasonBoxes.current.set(d.id, el);
-                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for BOS-172" />
+                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for another ticket" />
                             </div>
                             <div className="field">
                               <label htmlFor={`reason-link-${d.id}`}>Wiki page that explains it (optional)</label>

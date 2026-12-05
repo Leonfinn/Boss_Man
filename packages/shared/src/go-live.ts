@@ -169,7 +169,7 @@ export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; live
   return new Date(ends);
 }
 /** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
-export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests (DR-080)";
+export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests";
 /**
  * BOS-3119: the Merged lane's two counts, from the lane's own cards and the Board's rule (watchGroup), so a reported count
  * matches the lane the owner reads. One watch is one entry: a check ticket whose build is itself in the lane counts with the
