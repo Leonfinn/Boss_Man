@@ -173,9 +173,13 @@ export function settingsLimitsRoutes(
     // `train` is optional, so an older page that doesn't send it leaves the switch as it was.
     // BOS-1602: `runnerPolicy` is optional too (an older page leaves it as it was); kept for merges can't exceed the slots.
     // BOS-1503: the server queue is the only mode. A page from before still sends `mode: "server"`, which is accepted and
-    // ignored; "legacy" is refused with the reason rather than quietly not applied.
+    // ignored; any other mode is refused in the owner's words rather than quietly not applied (BOS-3648).
+    const sentMode = (req.body as { mode?: unknown } | null)?.mode;
+    if (sentMode !== undefined && sentMode !== "server") {
+      throw Object.assign(new Error("That setting no longer exists: checks always go through the server's queue. Reload the page."), { statusCode: 400 });
+    }
     const b = z
-      .object({ mode: z.literal("server", { error: "The legacy check mode was removed (BOS-1503): checks always go through the server queue." }).optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
+      .object({ mode: z.literal("server").optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
       .refine((v) => !v.runnerPolicy || v.runnerPolicy.mergeKept <= v.slots, { message: "Kept for merges can't be more than the runner's check slots." })
       .parse(req.body);
     const slotsWere = await checkQueueSvc.slots();

@@ -901,6 +901,11 @@ export const runs = pgTable("runs", {
    * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
    */
   changedAnything: boolean("changed_anything"),
+  /**
+   * BOS-3705: the kind of change the run made (run-changes.ts RunChange) at its end; "note" for a run whose only records
+   * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
+   */
+  changeKind: text("change_kind"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
