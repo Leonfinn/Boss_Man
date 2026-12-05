@@ -56,13 +56,14 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 |---|---|
 | **Supported** | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
 | **Preview** | Docker Desktop 4.60 or newer on macOS and Windows. **Apple silicon Mac: preview, fence and guard proven** (Docker Desktop 4.99, tested on a real Mac on 29 Nov 2026). Intel Mac and Windows: expected to work, not yet proven. Expect rough edges. Docker Desktop's Enhanced Container Isolation must be off, or the Boss Man images allowed. |
-| **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, **Proxmox LXC containers** (use a full virtual machine), and **32-bit ARM** (Raspberry Pi OS 32-bit; use a 64-bit OS). |
+| **Preview, not yet confirmed on a real host** | **Proxmox LXC container** (BOS-3691: with Nesting and keyctl turned on, and only with the network guard on "enforce"; a virtual machine is still the better choice, see [docs/32-proxmox.md](32-proxmox.md)) and **TrueNAS SCALE 24.10 or newer** (the one command from its shell, with the folder on a pool). |
+| **Not yet** | Podman, rootless Docker, Docker Desktop before 4.60, and **32-bit ARM** (Raspberry Pi OS 32-bit; use a 64-bit OS). |
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
 
 ## Install with one command
 
-This is the install for plain Linux and a Proxmox virtual machine (BOS-3669). It does sections 1 to 3 below for you. **The command only works once a release carries the script:** the first one is the weekly release of 8 Dec 2026. Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's install guides are built from a release's own commit, so they show this command only when that release has the script. With Docker installed (above), find this machine's address on your network, which the command asks for:
+This is the install for plain Linux, a Proxmox virtual machine (BOS-3669), a Proxmox LXC container and TrueNAS SCALE (BOS-3691). It does sections 1 to 3 below for you. The script notices an LXC container and a TrueNAS shell by itself; what it does differently there is under "Per-host notes" at the end, and the steps for each are in [Proxmox](#proxmox-a-virtual-machine-or-an-lxc-container) and [TrueNAS SCALE](#truenas-scale). **On TrueNAS the command also needs `--dir`** (a folder on a storage pool): it has no default folder there and asks for one. **The command only works once a release carries the script:** the first one is the weekly release of 8 Dec 2026. Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's install guides are built from a release's own commit, so they show this command only when that release has the script. With Docker installed (above), find this machine's address on your network, which the command asks for:
 
 ```
 hostname -I
@@ -92,7 +93,7 @@ Not yet confirmed by a person on a real host (5 Dec 2026). Covered by `scripts/i
 
 ## Do it by hand
 
-Sections 1 to 3 are the same install, one step at a time. Use them if you would rather run each step yourself, on TrueNAS (the one command does not cover it), or when the command stops and you want to see which step failed.
+Sections 1 to 3 are the same install, one step at a time. Use them if you would rather run each step yourself, or when the command stops and you want to see which step failed.
 
 ## 1. Get the files
 
@@ -342,13 +343,36 @@ The Boss Man runner image does not contain Claude Code. It is not ours to hand o
 
 On Ubuntu or Debian, install Docker with the lines under "Install Docker" above, then paste the command under "Install with one command" (or follow sections 1 to 3 by hand). Nothing else is needed. Check the kernel with `uname -r` (5.19 or newer). Confirmed on plain x86 Linux, 27 Nov 2026; arm64 not yet confirmed by a person.
 
-### Proxmox (a virtual machine)
+### Proxmox (a virtual machine or an LXC container)
 
-Create a **virtual machine**, not an LXC container (LXC is not supported). Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
+**A virtual machine (the better choice).** Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
+
+**An LXC container (BOS-3691; not yet confirmed on a real Proxmox host, 5 Dec 2026).** The same command works inside a Debian or Ubuntu LXC container with Docker installed, if the container has these Proxmox settings (container selected → Options → Features, then stop and start it): **Nesting** and **keyctl**. Without them Docker cannot start a container; the command notices that and stops with one sentence naming the settings (it only says so when Docker's own message is a refusal to start, not when a download fails). Nothing is lost: run it again. What it does differently in an LXC container:
+
+- **The network guard.** Many LXC containers cannot load the firewall rules the guard needs (see [docs/27-netguard.md](27-netguard.md), "Hosts that can't run it"). On a new install in an LXC container the command writes `BOSSMAN_NETGUARD=enforce` into `images.env`, so **no agent runs unless the guard loads**: Settings → Server and runner → Runner shows the guard, and the launcher says why when it cannot start one. This is on purpose: the default (`auto`) would run agents with no guard, able to reach your home network. To accept that anyway, change the line to `BOSSMAN_NETGUARD=auto` in `images.env` and run the start command again. A rerun never changes `images.env`.
+- **Docker's storage.** Docker needs a storage driver the container's disk supports. If Docker starts but the images fail with an error about mounting, look at the container's disk (storage backed by ZFS in particular); this is not yet confirmed either way and is not detected by the command.
 
 ### TrueNAS SCALE
 
-Use **System → Shell** (a root shell), make the folder on a dataset as section 1 shows, and follow sections 1 to 3. TrueNAS SCALE 24.10 or newer has Docker already, so skip "Install Docker". The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool. TrueNAS SCALE versions differ in how they run Docker and Compose, so check `docker compose version` works first. For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This section has not been run on a real TrueNAS machine for the image install.
+TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command with `--dir` after `bash -s --`, naming a folder on a storage pool:
+
+```
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir /mnt/<your pool>/boss-man
+```
+
+The website's guide gives the same command with the folder named from where you stand, so it never needs the path typed out: `cd /mnt && ls` lists your pools; go into one:
+
+```
+cd <your pool>
+```
+
+Then:
+
+```
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+```
+
+`/mnt` holds your pools. The command notices a TrueNAS shell, has **no default folder** (the home folder is on the boot disk), and refuses a folder that is not under a pool or is TrueNAS's own `.ix-apps` folder, before it makes anything. With no `--dir` it asks on a terminal, or stops and says how to give it. Add `--host <address>` after `--dir` to skip the address question. If Docker does not answer, it says to choose the apps pool. The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool (the folder holds only the two release files and `images.env`). For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This route has not been run on a real TrueNAS machine (5 Dec 2026): the script is tested with a fake Docker and a pretend pool folder only. If TrueNAS's shell turns out not to run it, "Do it by hand" (section 1, "On TrueNAS, make it on a dataset instead") is the fallback.
 
 ### Docker Desktop (macOS, Windows) — preview
 
