@@ -102,6 +102,11 @@ describe("server_status one section at a time (BOS-3678)", () => {
     expect(JSON.parse(r.part)).toMatchObject({ background: { because: "a server update's hold" } });
     expect(r.nextOffset).toBeNull();
     expect(r.size).toBe(r.part.length);
+    // mergeTrain comes back in full: the seats, their phases and who waits, exactly as the status holds them.
+    const train = JSON.parse(sectionPart(s, "mergeTrain").part);
+    expect(train[0].seated).toEqual(["BOS-12", "BOS-14"]);
+    expect(train[0].seatDetails.map((d: { phase: string }) => d.phase)).toEqual(["waiting for GitHub CI since 14:05 UTC", "checking"]);
+    expect(train[0].waiting).toEqual(["BOS-15", "BOS-16"]);
   });
 
   it("cuts a long section into parts and says how to continue, until it is read whole", async () => {
