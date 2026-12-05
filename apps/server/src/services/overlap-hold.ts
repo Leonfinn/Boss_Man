@@ -22,7 +22,7 @@ import { activity, companies, ticketDependencies, ticketMessages, tickets } from
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
-import { addTicketDependency, ticketBlockerFinished } from "./ticket-links.js";
+import { addTicketDependency, openBlockers, openCardIds, ticketBlockerFinished } from "./ticket-links.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
 export const OVERLAP_HOLD_KIND = "overlap_hold";
@@ -154,6 +154,32 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
 }
 
 /**
+ * The note posted when same-files holds lift because their tickets left the merge line (BOS-3663). `left` names those
+ * tickets; `still` names what holds the ticket after that. "No longer held" is said only when `still` is empty.
+ */
+export function overlapLeftNote(left: string[], still: string[]): string {
+  const gone = `${list(left)} left the merge line without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
+  if (!still.length) return `No longer held before review: ${gone}. Move this ticket to review again when it's ready.`;
+  return `Still held: ${gone}, but this ticket still waits on ${list(still)}. Leave it where it is: it is released when ${still.length === 1 ? "that clears" : "those clear"}.`;
+}
+
+/**
+ * What still holds a ticket, in words for a note (BOS-3663): the same holds the release reads (blockedHolds and
+ * openBlockers: open ticket links, requests to another company, cards, a blocked-until date still ahead).
+ */
+export async function stillHeldBy(db: Db, ticketId: string, prefix: string | null, at: Date): Promise<string[]> {
+  const out: string[] = [];
+  for (const b of await openBlockers(db, ticketId)) {
+    if (b.kind === "ticket") out.push(ticketRef(prefix, b.number ?? null) ?? `"${b.title ?? "another ticket"}"`);
+    else if (b.kind === "engagement") out.push("a request to another company");
+  }
+  if ((await openCardIds(db, ticketId)).length) out.push("an open card");
+  const [t] = await db.select({ until: tickets.blockedUntil }).from(tickets).where(eq(tickets.id, ticketId));
+  if (t?.until && t.until.getTime() > at.getTime()) out.push(`its blocked-until date (${t.until.toISOString().slice(0, 16).replace("T", " ")} UTC)`);
+  return [...new Set(out)];
+}
+
+/**
  * Sweep step: an overlap hold whose blocker left the merge line without merging (sent back for changes, moved out of
  * review) no longer holds anything back, so the link is removed and the held ticket released (its assignee is woken
  * by the release). Returns how many links were removed.
@@ -187,7 +213,10 @@ export async function releaseLeftOverlapHolds(db: Db, release: (ticketId: string
     removed += gone.length;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, r.companyId));
     const names = gone.map((g) => ticketRef(c?.prefix, g.number) ?? `"${g.title}"`);
-    await post(db, r.companyId, r.ticketId, `No longer held before review: ${list(names)} left the merge line without merging, so ${gone.length === 1 ? "it is" : "they are"} no longer ahead. Move this ticket to review again when it's ready.`, now());
+    // BOS-3663: "no longer held" only when nothing else holds it (another same-files hold, a waits-on link, a card, a
+    // date); otherwise the note names what still does, so nobody moves it or tells the owner it is moving.
+    const still = await stillHeldBy(db, r.ticketId, c?.prefix ?? null, now());
+    await post(db, r.companyId, r.ticketId, overlapLeftNote(names, still), now());
     await release(r.ticketId);
   }
   return removed;
