@@ -11,9 +11,10 @@ import { useCallback, useRef } from "react";
  * onto the board as well, so the page stops responding to the wheel until the hand stops.
  * `overflow-y: hidden` (the BOS-554 fix) cannot help: the board is still the sideways target.
  *
- * What it does: a wheel event that is mostly vertical (and not shift+wheel, which means "sideways",
- * or ctrl+wheel, which is pinch-zoom) is taken off the board and scrolls the page by its vertical
- * amount instead. A purely vertical event is left to the browser (it already scrolls the page, with
+ * What it does: a wheel event that is clearly vertical (more than twice as much up-and-down as
+ * sideways; not shift+wheel, which means "sideways", or ctrl+wheel, which is pinch-zoom), while the
+ * page can still move that way, is taken off the board and scrolls the page by its vertical
+ * amount instead (BOS-3685 added the last two conditions). A purely vertical event is left to the browser (it already scrolls the page, with
  * the browser's own smoothing), unless an event of the same gesture was just taken over, so one
  * gesture is never split between the browser and this code. Mostly-sideways input (a sideways
  * swipe, shift+wheel) is left alone, so the board still scrolls sideways.
@@ -38,14 +39,26 @@ function innerCanScroll(target: EventTarget | null, board: HTMLElement, dy: numb
   return false;
 }
 
+/** True when the page itself can still move in the wheel's direction. */
+function pageCanScroll(dy: number): boolean {
+  const max = (document.scrollingElement ?? document.documentElement).scrollHeight - window.innerHeight;
+  return dy > 0 ? window.scrollY < max - 1 : window.scrollY > 0;
+}
+
 export function wheelToPage(board: HTMLElement): () => void {
   let takenAt = -Infinity;
   const onWheel = (e: WheelEvent) => {
     if (e.ctrlKey || e.shiftKey || e.defaultPrevented) return;
     const dx = pixels(e, e.deltaX);
     const dy = pixels(e, e.deltaY);
-    if (Math.abs(dy) <= Math.abs(dx)) return; // sideways: the board's own scroll
+    // BOS-3685: only clearly vertical input is taken, and only when the page can move that way.
+    // A trackpad or Magic Mouse sideways swipe often opens with a tiny tick that is a little more
+    // vertical than sideways (dx 1, dy 2). Taking that tick (preventDefault) when the page has
+    // nowhere to go, as on a board filtered down to a few cards, moved nothing, and Safari ties the
+    // rest of the gesture to its first event, so the columns stopped moving sideways.
+    if (Math.abs(dy) <= 2 * Math.abs(dx)) return; // sideways or diagonal: the board's own scroll
     if (dx === 0 && e.timeStamp - takenAt > GESTURE_GAP_MS) return; // plain vertical: the browser already scrolls the page
+    if (!pageCanScroll(dy)) return; // nothing for the page to do: leave the event to the browser
     if (innerCanScroll(e.target, board, dy)) return;
     takenAt = e.timeStamp;
     e.preventDefault();

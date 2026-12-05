@@ -131,18 +131,27 @@ const api: Record<string, unknown> = {
   "/api/policy": {},
 };
 
-async function openBoard(opts: { width: number; height: number; deviceScaleFactor?: number; hasTouch?: boolean }): Promise<Page> {
+// The owner's BOS-3685 board: filtered down to one card, so every lane is short and the page has
+// nothing to scroll up and down, while the columns still run off the right edge.
+const shortBoard = {
+  ...board,
+  otherProjects: [],
+  columns: columns.map((c) => ({ ...c, tickets: c.systemState === "in_progress" ? c.tickets.slice(0, 1) : [] })),
+};
+
+async function openBoard(opts: { width: number; height: number; deviceScaleFactor?: number; hasTouch?: boolean; short?: boolean }): Promise<Page> {
   const page = (await browser!.newPage({ viewport: { width: opts.width, height: opts.height }, deviceScaleFactor: opts.deviceScaleFactor, hasTouch: !!opts.hasTouch, isMobile: !!opts.hasTouch })) as Page;
+  const answers: Record<string, unknown> = opts.short ? { ...api, "/api/projects/p1/board": shortBoard } : api;
   await page.route("**/api/**", (route: any) => {
     const path = new URL(route.request().url()).pathname;
     // An answer in flight when the test closes its page rejects with "has been closed": expected, not a failure (BOS-1708).
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(api[path] ?? {}) }).catch((e: unknown) => {
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answers[path] ?? {}) }).catch((e: unknown) => {
       if (!/closed/i.test(String((e as Error)?.message ?? e))) throw e;
     });
   });
   await page.goto(`${server!.resolvedUrls.local[0]}#board/p1`, { waitUntil: "networkidle" });
   // The board paints once its data poll answers; wait for the last lane's cards, so every lane is there.
-  await page.waitForSelector(".board-scroll #lane-live-check", { timeout: 15_000 });
+  if (!opts.short) await page.waitForSelector(".board-scroll #lane-live-check", { timeout: 15_000 });
   await page.waitForSelector(".board-scroll .ticket h3", { timeout: 15_000 });
   return page;
 }
@@ -363,24 +372,55 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
     }
   });
 
-  it("sideways still works: a sideways swipe or shift+wheel reaches the columns past the edge, and the page stays put", async () => {
-    const page = await openBoard(desktop);
+  it.each([
+    { label: "full board, owner's desktop", size: desktop, short: false },
+    { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
+    { label: "short filtered board, owner's desktop", size: desktop, short: true },
+    { label: "short filtered board, owner's foldable", size: { width: 1667, height: 724 }, short: true },
+  ])("sideways still works ($label): a sideways swipe or shift+wheel reaches the columns past the edge, and the page stays put", async ({ size, short }) => {
+    // Why the BOS-1915 version missed BOS-3685: it sent each sideways swipe as one big clean tick,
+    // over one card of a full board. A real swipe opens with a tiny tick that leans vertical
+    // (dx 1, dy 2); the listener took that tick (preventDefault) even where the page could not move,
+    // and Safari ties the rest of the gesture to its first event, so the columns stayed put. Chromium
+    // still moves the board after such a tick, so the board's movement alone can't show it: the
+    // test also records, after the board's listener, whether any tick of a sideways gesture was
+    // taken from the browser. No tick of a sideways gesture may be.
+    const page = await openBoard({ ...size, short });
     try {
-      const p = (await areaPoint(page, "card"))!;
-      for (const [label, ticks, modifiers] of [
-        ["a sideways trackpad swipe", [{ dx: 300, dy: 0 }], 0],
-        ["a mostly sideways swipe", [{ dx: 300, dy: 20 }], 0],
-        ["shift+wheel", [{ dx: 0, dy: 300 }], 8],
-      ] as const) {
+      await page.evaluate(() => {
+        const w = window as unknown as { __taken: number };
+        w.__taken = 0;
+        window.addEventListener("wheel", (e) => { if (e.defaultPrevented) w.__taken++; }, { passive: true });
+      });
+      const failures: string[] = [];
+      const maxLeft = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return b.scrollWidth - b.clientWidth; });
+      expect(maxLeft, "the columns must run off the right edge, as the owner's do").toBeGreaterThan(100);
+      for (const area of ["card", "lane header", "empty lane text", "below a short lane"] as const) {
         await setScroll(page, { y: 0, left: 0 });
-        const r = await wheel(page, p.x, p.y, [...ticks], modifiers);
-        expect(r.moved.left, `${label} should scroll the board sideways`).toBeGreaterThan(0);
-        expect(r.moved.y, `${label} must not scroll the page`).toBe(0);
+        const p = await areaPoint(page, area);
+        if (!p) continue;
+        for (const [label, ticks, modifiers] of [
+          ["a sideways trackpad swipe", [{ dx: 300, dy: 0 }], 0],
+          ["a mostly sideways swipe", [{ dx: 300, dy: 20 }], 0],
+          ["shift+wheel", [{ dx: 0, dy: 300 }], 8],
+          ["a swipe opening with a slightly downward tick", [{ dx: 1, dy: 2 }, { dx: 30, dy: 1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
+          ["a swipe opening with a slightly upward tick", [{ dx: 1, dy: -2 }, { dx: 30, dy: -1 }, { dx: 60, dy: 0 }, { dx: 60, dy: 0 }], 0],
+        ] as const) {
+          await setScroll(page, { y: 0, left: 0 });
+          await page.evaluate(() => { (window as unknown as { __taken: number }).__taken = 0; });
+          const r = await wheel(page, p.x, p.y, [...ticks], modifiers);
+          const taken = await page.evaluate(() => (window as unknown as { __taken: number }).__taken);
+          const what = `${label} over ${area} (${r.under})`;
+          if (r.moved.left <= 0) failures.push(`${what}: the board did not scroll sideways`);
+          if (r.moved.y !== 0) failures.push(`${what}: the page moved by ${r.moved.y}`);
+          if (taken) failures.push(`${what}: ${taken} tick(s) taken from the browser (preventDefault), which stops the gesture in Safari`);
+        }
       }
+      expect(failures, failures.join("\n")).toEqual([]);
     } finally {
       await page.close();
     }
-  });
+  }, WALK_TIMEOUT_MS);
 
   it("the tabs' one-pixel-taller strip does not eat the wheel either", async () => {
     const page = await openBoard({ width: 1440, height: 900 });
