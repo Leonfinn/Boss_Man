@@ -442,7 +442,7 @@ jobs:
           # Any run may release a commit older than main's head, which is what is checked out: take the compose files as
           # they were at the released commit, so they match that release's images. BOS-3203: a pressed run with a blank box
           # now takes the newest checked commit, often older than the head, so this is no longer for the weekly run only.
-          git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml
+          git checkout "$RELEASE_SHA" -- docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml deploy/penpot.yml scripts/install-images.sh
           # The image install needs all four images. Until the runner image is published (BOS-972) a release has no images.env;
           # say so and carry on, so the existing beta release is not held up.
           # BOS-1227: the updater is in the default stack, so the install files need it too.
@@ -458,7 +458,10 @@ jobs:
           # BOS-2913: the same for the public portal tunnel (docker-compose.cloudflared.images.yml) and Penpot, which is
           # deploy/penpot.yml as it is, published as penpot.yml (a build install uses it from the checkout).
           cp deploy/penpot.yml penpot.yml
-          for f in images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml; do
+          # BOS-3669: the one-command install (scripts/install-images.sh) is published signed, as the one file name install-images.sh,
+          # so the guide's pasted command downloads it from the release it installs. The script is taken from the released commit.
+          cp scripts/install-images.sh install-images.sh
+          for f in images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml install-images.sh; do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -478,7 +481,7 @@ jobs:
           flags=(--prerelease)
           [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || flags=()
           assets=(release.json release.json.sigstore.json)
-          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
+          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json install-images.sh install-images.sh.sigstore.json); fi
           # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing
           # file, and put GitHub's own error text in an annotation (annotations are readable without the log).
           for f in "${assets[@]}"; do
