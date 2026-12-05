@@ -2,8 +2,8 @@
 // and what happened to every job. The runner runs the jobs; nothing here touches a lock file or a process.
 //
 // Rules the tests pin down:
-//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then seated merge
-//    train members (on machines with two or more slots), then the "with the merges" group (every merge job, and any pre-review
+//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then (on machines
+//    with two or more slots) pre-review jobs that have waited QUICK_STARVE_MS, then seated merge train members, then the "with the merges" group (every merge job, and any pre-review
 //    job, quick or full, that has waited QUICK_AGE_MS, is urgent or was moved to front), then the other pre-review jobs; inside
 //    a group, moved to front first, then tier (urgent, ordinary, background lane until it ages), then oldest. A merge does not
 //    simply go before every quick check, and a slot is kept for a waiting quick check (`admits`);
@@ -59,6 +59,13 @@ const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
 const isLong = (j: Pick<CheckJob, "kind" | "scope">) => j.kind === "merge" || j.scope === "full";
 /** DR-056: a quick check that has waited this long is served in queue-time order with the merges. */
 export const QUICK_AGE_MS = 10 * 60_000;
+/**
+ * BOS-3743: the longest a pre-review check lets the merge line's seated members go first (BOS-1511). Past it, it ranks above
+ * them, so the next slot that frees on any machine is its. Without it, 5 Dec 18:00-20:30, the runner's 3 slots ran only
+ * merges and quick checks shared one worker slot: 18 waited, the oldest 248 minutes. 60 minutes keeps BOS-1511's case (quick
+ * checks 35-45 minutes old while the train waited, 14 Nov) and bounds a quick check's wait to about this plus one slot freeing.
+ */
+export const QUICK_STARVE_MS = 60 * 60_000;
 
 export type EnqueueInput = {
   companyId: string;
@@ -386,6 +393,8 @@ export function checkQueue(db: Db) {
     // seated members rank above the aged-quick group. Quick checks still get a slot: claimOn passes trainFirst only for a
     // machine with two or more slots, where the slots−1 long-job reserve keeps one for them. On a one-slot machine the
     // train would otherwise take the only slot for as long as it has members, so there the DR-056 order stands.
+    // BOS-3743: only for QUICK_STARVE_MS. A pre-review check that has waited that long ranks above the seated members again.
+    const lift = (j: CheckJob) => (j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS ? 2 : seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
@@ -442,7 +451,7 @@ export function checkQueue(db: Db) {
           Number(b.fixesMain) - Number(a.fixesMain) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
-          (trainFirst ? Number(seatOf.has(b.id)) - Number(seatOf.has(a.id)) : 0) ||
+          (trainFirst ? lift(b) - lift(a) : 0) ||
           Number(withMerges(b)) - Number(withMerges(a)) ||
           kb.front - ka.front ||
           ka.tier - kb.tier ||
