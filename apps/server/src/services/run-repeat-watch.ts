@@ -150,7 +150,7 @@ const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 /** One plain line about one run, with its figures. */
-export function runLine(run: { agentName: string; ref: string; title: string }, f: RepeatFindings): string {
+export function runLine(run: { runId: string; agentName: string; ref: string; title: string }, f: RepeatFindings): string {
   const parts: string[] = [];
   if (f.repeat) parts.push(`ran the same call ${f.repeat.count} times (${clip(f.repeat.what, 120)})`);
   if (f.error) parts.push(`hit the same error ${f.error.count} times ("${clip(f.error.text, 120)}")`);
@@ -158,7 +158,7 @@ export function runLine(run: { agentName: string; ref: string; title: string }, 
     const spend = f.idle.spendMicros === null ? "spend not counted: its provider has no list price during the run" : `${usd(f.idle.spendMicros)} at list price`;
     parts.push(`has worked ${f.idle.minutes} minutes (${spend}) since the ticket last moved or got a commit, not counting check waits`);
   }
-  return `- ${run.agentName} on ${run.ref} "${clip(run.title, 80)}": ${parts.join("; ")}.`;
+  return `- ${run.agentName} on ${run.ref} "${clip(run.title, 80)}" (run ${run.runId.slice(0, 8)}): ${parts.join("; ")}.`;
 }
 
 /** The CEO's note: report-only, so it says plainly that nothing was stopped and the owner needs no card. */
@@ -289,7 +289,7 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
       if (!findings) continue;
       const ref = ticketRef(r.prefix, r.number) ?? r.ticketId!;
       const list = byCompany.get(r.companyId) ?? [];
-      list.push({ run: r, findings, line: runLine({ agentName: r.agentName ?? "An agent", ref, title: r.title }, findings) });
+      list.push({ run: r, findings, line: runLine({ runId: r.id, agentName: r.agentName ?? "An agent", ref, title: r.title }, findings) });
       byCompany.set(r.companyId, list);
     }
 

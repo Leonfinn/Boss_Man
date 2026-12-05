@@ -150,6 +150,30 @@ describe("run repeat watch: the sweep", () => {
     expect(row!.detail).toMatchObject({ runId, sent: true, repeat: { count: REPEAT_CALLS } });
   });
 
+  it("a run repeating the same failing command gets exactly one note naming the run, ticket and command", async () => {
+    const { runId, ticketId } = await liveRun({ title: "Broken build" });
+    for (let i = 0; i < REPEAT_CALLS; i++) await toolCall(runId, `b${i}`, 1 + i, { title: "pnpm build", toolKind: "execute", inputSummary: "pnpm --filter web build", status: "failed", resultSummary: `error TS2345 at line ${40 + i}` });
+    const w = watch();
+    expect(await w.run(at(10))).toEqual({ told: 1, logged: 0 });
+    expect(await w.run(at(20))).toEqual({ told: 0, logged: 0 });
+    expect(wakes).toHaveLength(1);
+    const [t] = await db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, ticketId));
+    const note = wakes[0]!.note!;
+    expect(note).toContain(`CO-${t!.number} "Broken build" (run ${runId.slice(0, 8)})`);
+    expect(note).toContain(`ran the same call ${REPEAT_CALLS} times (pnpm build: pnpm --filter web build)`);
+    expect(note).toContain(`hit the same error ${REPEAT_CALLS} times`);
+    expect(wakes[0]).toMatchObject({ agentId: ceoId, ticketId, reason: RUN_REPEAT_REASON });
+  });
+
+  it("a run waiting on a queued check, asking for it again and again, gets no note", async () => {
+    const { runId, ticketId } = await liveRun({ title: "Waiting on its check" });
+    await db.insert(checkJobs).values({ companyId, projectId, ticketId, kind: "pre_review", scope: "quick", commit: "c", tree: "t", queuedAt: at(2) });
+    for (let i = 0; i < REPEAT_CALLS + 4; i++) await toolCall(runId, `rc${i}`, 2 + i * 5, { title: "mcp__bossman__request_check", toolKind: "other", inputSummary: "scope: quick" });
+    for (let i = 0; i < REPEAT_CALLS + 4; i++) await toolCall(runId, `sc${i}`, 3 + i * 5, { title: "mcp__bossman__schedule_check", toolKind: "other", inputSummary: "waitFor: check result" });
+    expect(await watch().run(at(IDLE_MINUTES + 30))).toEqual({ told: 0, logged: 0 });
+    expect(wakes).toHaveLength(0);
+  });
+
   it("reads at most once per five minutes in one process", async () => {
     const w = watch();
     await w.run(at(10));
@@ -194,7 +218,8 @@ describe("run repeat watch: the sweep", () => {
     // An idle run beside them is the only one reported.
     await liveRun({ title: "Idle" });
     expect(await watch().run(at(IDLE_MINUTES + 5))).toEqual({ told: 1, logged: 0 });
-    expect(wakes[0]!.note).toContain(`"Idle": has worked ${IDLE_MINUTES + 5} minutes ($0.00 at list price)`);
+    expect(wakes[0]!.note).toMatch(/"Idle" \(run [0-9a-f]{8}\): has worked/);
+    expect(wakes[0]!.note).toContain(`has worked ${IDLE_MINUTES + 5} minutes ($0.00 at list price)`);
     for (const t of ["Moved", "Committed", "In a check", "Check queued"]) expect(wakes[0]!.note).not.toContain(`"${t}"`);
   });
 
