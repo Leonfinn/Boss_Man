@@ -1534,6 +1534,13 @@
       "when": 1796400000000,
       "tag": "0237_run_change_kind",
       "breakpoints": true
+    },
+    {
+      "idx": 238,
+      "version": "7",
+      "when": 1796492642525,
+      "tag": "0238_funding_used_up",
+      "breakpoints": true
     }
   ]
 }
