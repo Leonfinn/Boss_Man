@@ -4,8 +4,10 @@
 // Settings page. A page that shares nothing draws no line.
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { SeeAlso } from "../src/components/SeeAlso";
-import type { SettingsPageId } from "@boss-man/shared";
+import { SETTINGS_SUBJECTS, type SettingsPageId } from "@boss-man/shared";
 
 afterEach(cleanup);
 
@@ -63,5 +65,25 @@ describe("See also line", () => {
     const hrefs = [...screen.getByTestId("see-also").querySelectorAll("a")].map((a) => a.getAttribute("href"));
     // Without a company the menu address is used; the sections still ride on it.
     expect(hrefs.every((h) => h?.startsWith("#/settings") || h === "#/agents" || h === "#/board")).toBe(true);
+  });
+
+  it("every Settings page that holds part of a subject renders its line", () => {
+    // The pages the list says hold a subject (Settings pages only; routes like Projects are not Settings pages).
+    const pages = new Set<SettingsPageId>();
+    for (const s of SETTINGS_SUBJECTS) for (const p of s.places) if ("page" in p) pages.add(p.page);
+    expect(pages.size).toBeGreaterThan(3);
+    for (const id of pages) {
+      cleanup();
+      render(<SeeAlso page={id} companyId="c1" labelOf={labelOf} />);
+      const nav = screen.queryByTestId("see-also");
+      expect(nav, `Settings page "${id}" holds part of a subject but shows no See also line`).not.toBeNull();
+      expect(nav!.querySelectorAll("a").length, `Settings page "${id}" shows an empty See also line`).toBeGreaterThan(0);
+    }
+  });
+
+  it("the Settings page renders the line for whichever page is open", () => {
+    // Every page that holds part of a subject gets the line because Settings draws it once for `current.id`, not page by page.
+    const src = readFileSync(resolve(process.cwd(), "src/pages/Settings.tsx"), "utf8");
+    expect(src).toContain("<SeeAlso page={current.id}");
   });
 });
