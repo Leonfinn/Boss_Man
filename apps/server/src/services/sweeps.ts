@@ -39,6 +39,7 @@ import { noProgressSweep } from "./no-progress.js";
 import { runTimeLimitSweep } from "./run-time-limit.js";
 import { stepAlone, sweepStepGuard } from "./sweep-step-guard.js";
 import { spendRateSweep } from "./spend-rate.js";
+import { CHECK_SCRIPT, runRepeatWatch } from "./run-repeat-watch.js";
 import { reconcileSweep } from "./spend-reconcile.js";
 import { fenceDefaultSweep, guardHoldSweep } from "./fence-default.js";
 import { HELD_AGENT } from "./fair-share.js";
@@ -169,9 +170,7 @@ const CLASH_REASON = "review clash";
 
 /** A clock time in plain words, e.g. "14:05" (UTC, like the rest of the server's notes). */
 const hhmm = (d: Date) => d.toISOString().slice(11, 16);
-/** A command that is the repo check script, which waits silently for the one-slot check lock (BOS-518). */
-const CHECK_SCRIPT = /(?:^|[\s/"';&|(])scripts\/check-(?:quick|all)\.sh(?![\w.-])/;
-/** The same, as a Postgres regular expression over a stored command or title (BOS-574). */
+/** The same as CHECK_SCRIPT (run-repeat-watch.ts), as a Postgres regular expression over a stored command or title (BOS-574). */
 const CHECK_SCRIPT_SQL = "scripts/check-(quick|all)\\.sh";
 /**
  * A run that ended by itself (BOS-574): not cut off (those get a resume wake), not stopped or
@@ -2041,6 +2040,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     now,
   });
   const spendRate = spendRateSweep(db, { alert: opts.alert, now });
+  // BOS-3667: a live run repeating itself or spending with nothing to show; one report-only CEO note per run.
+  const repeatWatch = runRepeatWatch(db, { wake: (input) => opts.wake(input), log: opts.log });
   // BOS-3207: each month's recorded cost against its runs' tokens at list price, so an over-recorded figure can't drift
   // unseen the way November's plan use did.
   const spendReconcile = reconcileSweep(db, { alert: opts.fault ? (input) => opts.fault!("spend_reconcile", input as unknown as AlertInput) : (opts.alert as (input: Record<string, unknown>) => Promise<unknown>), now });
@@ -2114,6 +2115,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       await step("idle slots alert", () => idleSlots30.run(), undefined);
       // BOS-2173: a day's spend over 3 times the usual rate tells the owner once a day.
       await step("spend rate alert", () => spendRate.run(), undefined);
+      // Report-only: it never stops a run. A hold stops new runs, and its note would start a CEO run, so it waits a pass.
+      if (!held) await step("run repeat watch", () => repeatWatch.run(t), { told: 0, logged: 0 });
       // BOS-3207: a month's recorded cost outside 0.4 to 1.5 of its tokens at list price tells the CEO once per month.
       await step("spend reconcile", () => spendReconcile.run(), undefined);
       // Silent runs, reviews that end without a verdict, and causes left unproven (BOS-314): these run whether or not the watchdog is on.

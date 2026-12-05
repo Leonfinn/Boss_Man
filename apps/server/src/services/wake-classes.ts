@@ -35,6 +35,8 @@ const WAKE_TABLE = {
   "priority watch": "waiting",
   // Merge stall (BOS-1515): the CEO is told the merge train has an empty seat or no landing while tickets wait. Never dropped.
   "merge line stalled": "waiting",
+  // BOS-3667: report-only note that a live run repeats itself or spends with nothing to show; once per run. Never dropped.
+  "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
