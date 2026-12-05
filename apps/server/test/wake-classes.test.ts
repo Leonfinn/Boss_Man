@@ -366,6 +366,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/check-dispatcher.ts": NEVER_DROPPED + " (check_result is scheduled)",
     "services/check-hold.ts": NEVER_DROPPED + " (check_result is scheduled)",
     "services/chat.ts": NEVER_DROPPED,
+    "services/chat-silence.ts": NEVER_DROPPED + " (the restart of an unanswered chat run uses the owner chat reason)",
     "services/closed-notice.ts": NEVER_DROPPED + " (a flag note to an engaged owner, passed in as a dep)",
     "services/pa.ts": NEVER_DROPPED,
     "services/decisions.ts": NEVER_DROPPED + "; chased and engagement are " + DROP_RECORDED,
