@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckWorkers, MachineRecord, type MachineStatsView } from "../src/pages/settings/CheckWorkers";
 import { ChecksTable } from "../src/components/TicketChecks";
-import { checkKindWords, checkResultWords, checkWhatOf } from "../src/check-words";
+import { checkKindWords, checkResultWords, checkScopeWords, checkWhatOf } from "../src/check-words";
 
 // BOS-2373: the 7-day line and the "Last 10 checks" fold under each machine.
 afterEach(cleanup);
@@ -73,10 +73,13 @@ describe("the words in Last 10 checks (BOS-3648)", () => {
     expect(tabRows).toHaveLength(combos.length);
     for (const [i, c] of combos.entries()) {
       const kind = machineRows[i]!.cells[1]!.textContent!;
-      const result = machineRows[i]!.cells[2]!.textContent!;
+      const scope = machineRows[i]!.cells[2]!.textContent!;
+      const result = machineRows[i]!.cells[3]!.textContent!;
       expect(kind).toBe(checkKindWords(c.kind, c.scope));
+      expect(scope).toBe(checkScopeWords(c.scope));
       expect(result).toBe(checkResultWords(c.result));
       expect(kind).not.toContain("_");
+      expect(scope).not.toContain("_");
       expect(result).not.toContain("_");
       // The ticket's Checks tab uses the same map, so both say the same thing for the same check.
       expect(kind).toBe(tabRows[i]!.cells[1]!.textContent);

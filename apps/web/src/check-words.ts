@@ -9,6 +9,10 @@ export type CheckWhat = keyof typeof CHECK_WHAT;
 export const checkWhatOf = (kind: string, scope: string): CheckWhat => (kind === "merge" ? "merge" : scope === "full" ? "full" : "quick");
 export const checkKindWords = (kind: string, scope: string): string => CHECK_WHAT[checkWhatOf(kind, scope)];
 
+/** How wide the check ran, in a plain word; the check's own name above already says it, so no code is printed. */
+export const CHECK_SCOPE = { quick: "Quick", full: "Full" } as const;
+export const checkScopeWords = (scope: string): string => (CHECK_SCOPE as Record<string, string>)[scope] ?? scope.replace(/_/g, " ");
+
 /** Every state a check job is stored in, in the words the ticket's Checks tab uses. */
 export const CHECK_RESULT = {
   queued: "queued",
