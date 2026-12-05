@@ -1820,19 +1820,23 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {recheckCards.length > 0 && (
             // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-              {recheckCards.map((d) => (
-                <li key={d.id} id={`decision-${d.id}`} role="status" className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                  <TicketRefs about={d.about} />
-                  <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                  <div style={{ fontSize: 13 }}>
-                    Being re-checked by {d.rechecking!.by}
-                    {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                    {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                  </div>
-                </li>
-              ))}
-            </ul>
+            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
+            // and took the list role away, so screen readers lost the list structure.
+            <div role="status">
+              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
+                {recheckCards.map((d) => (
+                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
+                    <TicketRefs about={d.about} />
+                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
+                    <div style={{ fontSize: 13 }}>
+                      Being re-checked by {d.rechecking!.by}
+                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
+                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           {waitingCards.length > 0 && (
             // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
