@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# scripts/install-images.sh (BOS-3669) against a fake docker, curl and cosign (no daemon, no network): a first run downloads the two
+# release files, checks their signatures when cosign exists, asks for (or takes) the address, writes it into images.env, makes the keys
+# and starts the stack; a second run keeps everything and says so; bad input stops before anything is written or started.
+# The real install (a Docker daemon) is scripts/install-images.test.sh with INSTALL_RELEASE_JSON, which runs this script.
+# Run: scripts/install-images-script.test.sh
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*"; [ ! -f "$T/out" ] || cat "$T/out"; echo "--- fake log:"; [ ! -f "$T/log" ] || cat "$T/log"; exit 1; }
+mkdir -p "$T/bin" "$T/web"
+echo "services: {}" >"$T/web/docker-compose.images.yml"
+printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' >"$T/web/images.env"
+printf '[{"tag_name": "v0.2.0-beta.1"},\n{"tag_name": "v0.1.0"}]\n' >"$T/web/releases.json"
+for f in docker-compose.images.yml images.env; do echo "sig of $f" >"$T/web/$f.sigstore.json"; done
+
+# The fake docker: every call is logged; `run --rm setup` makes a key file once and prints what the real setup prints.
+cat >"$T/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+echo "docker $*" >>"$FAKE_LOG"
+# With FAKE_READS_STDIN set, `run` and `up` read their standard input to the end, as `docker compose run` does when it passes it on.
+case "$*" in *" run "*|*" up "*) [ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null ;; esac
+case "$*" in
+  *"run --rm setup"*)
+    if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
+    else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
+    echo "Setup is done. Two small keys were made, and you need a copy of both:"
+    echo "  (umask 077; docker run --rm -v boss-man_config:/from/config:ro tar czf - -C /from . > boss-man-keys.tgz)" ;;
+  "compose version") [ -z "${NO_COMPOSE:-}" ] || exit 1 ;;
+  "info") [ -z "${NO_DAEMON:-}" ] || exit 1 ;;
+esac
+exit 0
+FAKE
+# The fake curl: a download writes the file from $T/web (a missing one fails like curl -f); an API call prints releases.json;
+# the health probe fails CURL_FAILS times first, so the wait loop must retry.
+cat >"$T/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+echo "curl $*" >>"$FAKE_LOG"
+out="" url=""
+while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
+case "$url" in
+  https://api.github.com/*) cat "$FAKE_DIR/web/releases.json" ;;
+  https://github.com/*/releases/download/*) f="${url##*/}"; [ -f "$FAKE_DIR/web/$f" ] || exit 22; cp "$FAKE_DIR/web/$f" "$out" ;;
+  http://*/api/health)
+    prev=0; [ ! -f "$FAKE_DIR/health-calls" ] || prev=$(cat "$FAKE_DIR/health-calls")
+    n=$((prev + 1)); echo "$n" >"$FAKE_DIR/health-calls"
+    [ "$n" -gt "${CURL_FAILS:-0}" ] ;;
+  *) exit 6 ;;
+esac
+FAKE
+cat >"$T/bin/cosign" <<'FAKE'
+#!/usr/bin/env bash
+echo "cosign $*" >>"$FAKE_LOG"
+[ -z "${COSIGN_FAILS:-}" ]
+FAKE
+chmod +x "$T/bin/docker" "$T/bin/curl" "$T/bin/cosign"
+: >"$T/sock"
+# The script must not need openssl, git or sudo: the PATH here is the fakes plus the bare system tools the script itself uses.
+export PATH="$T/bin:$PATH" FAKE_LOG="$T/log" FAKE_DIR="$T" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_WAIT=30 HOME="$T/home"
+export BOSSMAN_INSTALL_REPO=example/boss-man
+# A cosign the host may have must not change the result: the script looks for this name, which no host has, until section 3 sets it.
+export BOSSMAN_INSTALL_COSIGN=cosign-not-installed
+S="$here/install-images.sh"
+D="$T/inst"
+run() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; "$S" --dir "$D" "$@" >"$T/out" 2>&1 </dev/null; }
+logged() { grep -qF -- "$1" "$FAKE_LOG"; }
+said() { grep -qF -- "$1" "$T/out"; }
+
+# 1. A first run, address by flag, no cosign: nothing asked, newest release found (the first tag_name, a pre-release), files in place.
+CURL_FAILS=1 run --host 192.168.1.50 --port 3200 || fail "a first run failed"
+logged "https://api.github.com/repos/example/boss-man/releases" || fail "the release list was not read"
+logged "releases/download/v0.2.0-beta.1/docker-compose.images.yml" || fail "the newest release's compose file was not downloaded"
+logged "releases/download/v0.2.0-beta.1/images.env" || fail "the newest release's images.env was not downloaded"
+cmp -s "$T/web/docker-compose.images.yml" "$D/docker-compose.images.yml" || fail "compose file differs from the release's"
+head -n 2 "$D/images.env" | cmp -s - "$T/web/images.env" || fail "the release's images.env lines were changed"
+for l in BOSSMAN_BIND=192.168.1.50 BOSSMAN_HOST_PORT=3200 BOSSMAN_INSECURE_COOKIES=1; do grep -qxF -- "$l" "$D/images.env" || fail "images.env lacks $l"; done
+logged "docker compose --env-file images.env -f docker-compose.images.yml run --rm setup" || fail "the keys step did not run with the guide's command"
+logged "docker compose --env-file images.env -f docker-compose.images.yml up -d" || fail "the start command did not run with the guide's command"
+logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "health not probed on the host and port"
+[ "$(grep -c 'api/health' "$FAKE_LOG")" -ge 2 ] || fail "the wait loop did not retry"
+said "http://192.168.1.50:3200" || fail "the final message lacks the address"
+said "did not check the signatures: cosign is not installed" || fail "a missing cosign was not said"
+said "boss-man-keys.tgz" || fail "the key copy command was not shown after the keys were made"
+logged "cosign" && fail "cosign called when it is not installed"
+[ -z "$(find "$D" -mindepth 1 -maxdepth 1 -name '.install-*')" ] || fail "a temporary file was left in the install folder"
+
+# 2. Run again: images.env and the compose file are byte for byte the same, the keys step says kept, the start runs again, and no
+# download or question happens. --host and --port are ignored with a message.
+cp "$D/images.env" "$T/env.before"; cp "$D/docker-compose.images.yml" "$T/compose.before"
+run --host 10.0.0.9 --port 3999 || fail "a second run failed"
+cmp -s "$T/env.before" "$D/images.env" || fail "images.env was rewritten on a second run"
+cmp -s "$T/compose.before" "$D/docker-compose.images.yml" || fail "the compose file was rewritten on a second run"
+said "kept as it was" || fail "the second run did not say what it kept"
+said "images.env" || fail "the second run did not name images.env"
+said "master.key" || fail "the second run did not name the kept keys"
+said "ignoring --host and --port" || fail "the second run did not say it ignored the flags"
+logged "releases/download" && fail "the second run downloaded something"
+logged "api.github.com" && fail "the second run asked GitHub for a release"
+logged "up -d" || fail "the second run did not start the stack"
+logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "the second run probed the wrong address"
+said "Setup is done" && fail "the second run showed the key-copy text again as if keys were new"
+# Infra review: a rerun still puts the key copy in front of the owner (a first run may have died at the health wait before they saw it).
+said "If you have not copied them" || fail "the second run did not remind the owner to copy the keys"
+said "boss-man-keys.tgz" || fail "the second run did not show the key copy command"
+
+# 3. cosign present: both files verified with the release workflow's identity; a failed check installs nothing.
+rm -rf "$D" "$T/key-made"
+export BOSSMAN_INSTALL_COSIGN=cosign
+run --host 0.0.0.0 --version v0.1.0 || fail "a run with cosign failed"
+for f in docker-compose.images.yml images.env; do
+  logged "cosign verify-blob --bundle" || fail "no cosign check"
+  logged "$f.sigstore.json" || fail "the signature of $f was not downloaded"
+done
+logged "--certificate-identity https://github.com/example/boss-man/.github/workflows/release.yml@refs/heads/main" || fail "cosign was not given the release workflow's identity"
+logged "releases/download/v0.1.0/images.env" || fail "--version did not pick that release"
+logged "api.github.com" && fail "--version still asked GitHub for the newest"
+grep -qxF "BOSSMAN_BIND=0.0.0.0" "$D/images.env" || fail "0.0.0.0 not written"
+logged "curl -fsS http://127.0.0.1:3100/api/health" || fail "0.0.0.0 not probed on loopback, port 3100"
+said "checked the signatures" || fail "the signature check was not reported"
+rm -rf "$D"
+if COSIGN_FAILS=1 run --host 127.0.0.1; then fail "passed with a bad signature"; fi
+said "does not match the release" || fail "no message for a bad signature"
+[ ! -e "$D/images.env" ] || fail "images.env was installed although its signature failed"
+logged "up -d" && fail "started although a signature failed"
+export BOSSMAN_INSTALL_COSIGN=cosign-not-installed
+
+# 4. The question: with no --host, a terminal answers it; the loopback address needs no insecure-cookie line.
+rm -rf "$D" "$T/key-made"
+echo "192.168.5.5" >"$T/answer"
+BOSSMAN_INSTALL_TTY="$T/answer" run || fail "a run with a question failed"
+grep -qxF "BOSSMAN_BIND=192.168.5.5" "$D/images.env" || fail "the answer was not written"
+said "Which address" || fail "the question was not shown"
+rm -rf "$D"; echo "" >"$T/answer"
+BOSSMAN_INSTALL_TTY="$T/answer" run || fail "an empty answer failed"
+grep -qxF "BOSSMAN_BIND=127.0.0.1" "$D/images.env" || fail "an empty answer did not give 127.0.0.1"
+grep -q 'INSECURE_COOKIES' "$D/images.env" && fail "insecure cookies written for the loopback address"
+grep -q 'BOSSMAN_HOST_PORT' "$D/images.env" && fail "a port line written with no --port"
+# --yes and no terminal: no question, 127.0.0.1, said.
+rm -rf "$D"
+BOSSMAN_INSTALL_TTY="$T/answer" run --yes || fail "--yes failed"
+said "Which address" && fail "--yes asked the question"
+grep -qxF "BOSSMAN_BIND=127.0.0.1" "$D/images.env" || fail "--yes did not default to 127.0.0.1"
+# No --host, no --yes and no terminal (the command piped from another program): it stops with a plain sentence, before it makes the
+# folder, downloads anything or runs Docker, so nothing is left half-installed.
+rm -rf "$D"
+if BOSSMAN_INSTALL_TTY="$T/no-such-terminal" run; then fail "a first run with no address and no terminal went on"; fi
+said "no terminal to ask for the address on" || fail "no sentence for a missing address"
+said "--host <address>" || fail "the refusal does not say how to give the address"
+[ ! -e "$D" ] || fail "a folder was made before the refusal"
+grep -qE 'curl|docker compose (--env-file|run|up)' "$FAKE_LOG" && fail "something ran before the refusal: $(cat "$FAKE_LOG")"
+# On an existing install no question is needed, so a run with no flags and no terminal goes ahead.
+BOSSMAN_INSTALL_FILES="$T/web" BOSSMAN_INSTALL_TTY="$T/no-such-terminal" run --host 192.168.7.7 || fail "the setup run for the next check failed"
+BOSSMAN_INSTALL_TTY="$T/no-such-terminal" run || fail "a rerun with no flags and no terminal failed"
+said "kept as it was" || fail "the flagless rerun did not say what it kept"
+
+# 5. The socket and test hooks: BOSSMAN_DOCKER_SOCK is written into a new images.env; BOSSMAN_INSTALL_FILES skips the download.
+rm -rf "$D"
+BOSSMAN_INSTALL_FILES="$T/web" run --yes || fail "a run from local files failed"
+logged "releases/download" && fail "BOSSMAN_INSTALL_FILES still downloaded"
+grep -qxF "BOSSMAN_DOCKER_SOCK=$T/sock" "$D/images.env" || fail "the Docker socket setting was not written to images.env"
+
+# 6. Bad input stops before anything is written or started.
+for bad in "--host a;b" "--host x --port 99999" "--port abc" "--version latest" "--bogus" "--host"; do
+  rm -rf "$D"
+  # shellcheck disable=SC2086
+  if run $bad; then fail "accepted: $bad"; fi
+  [ ! -e "$D/images.env" ] || fail "wrote images.env for: $bad"
+  logged "up -d" && fail "started for: $bad"
+done
+# One of the two files without the other: refused, nothing changed.
+rm -rf "$D"; mkdir -p "$D"; echo x >"$D/images.env"
+if run --yes; then fail "accepted a folder with images.env and no compose file"; fi
+said "only one of" || fail "no message for one file without the other"
+[ "$(cat "$D/images.env")" = x ] || fail "the lone images.env was changed"
+# A release that does not exist, and a GitHub that does not answer.
+rm -rf "$D"; mv "$T/web/images.env" "$T/web/images.env.off"
+if run --yes; then fail "passed with a release that has no images.env"; fi
+said "could not download" || fail "no message for a missing release file"
+[ -z "$(find "$D" -mindepth 1 -maxdepth 1 | head -n 1)" ] || fail "files left after a failed download: $(ls -A "$D")"
+mv "$T/web/images.env.off" "$T/web/images.env"
+mv "$T/web/releases.json" "$T/web/releases.json.off"
+if run --yes; then fail "passed when GitHub gave no release list"; fi
+mv "$T/web/releases.json.off" "$T/web/releases.json"
+
+# 7. The server never answers: a plain message with the log command, not a hang. Docker missing, daemon off, Compose v2 missing, no socket.
+rm -rf "$D"
+if CURL_FAILS=999 BOSSMAN_INSTALL_WAIT=1 run --yes; then fail "passed with a dead server"; fi
+said "logs --tail 30 updater" || fail "no hint for a server that does not answer"
+said "Running this again is safe" || fail "a timeout did not say a second run is safe"
+# The keys were made in that dead run, and the owner never saw the copy text. The rerun, as the message says, must show it.
+run || fail "the rerun after a timeout failed"
+said "kept as it was" || fail "the rerun after a timeout did not say what it kept"
+said "If you have not copied them" || fail "the rerun after a timeout lost the key copy reminder"
+said "boss-man-keys.tgz" || fail "the rerun after a timeout lost the key copy command"
+rm -rf "$D"
+if NO_COMPOSE=1 run --yes; then fail "passed without compose v2"; fi
+said "Compose v2" || fail "no compose message"
+if NO_DAEMON=1 run --yes; then fail "passed with no Docker daemon"; fi
+said "Docker does not answer" || fail "no daemon message"
+if BOSSMAN_DOCKER_SOCK="$T/no-socket" run --yes; then fail "passed with no socket"; fi
+said "BOSSMAN_DOCKER_SOCK" || fail "no socket message"
+# 8. The pieces around the script agree (read from the repo, no daemon): the release workflow signs and attaches the file the guides'
+# pasted command downloads, from the released commit; the Install test workflow checks its signature; both guides show that command.
+repo_root="$(cd "$here/.." && pwd)"
+rel="$repo_root/.github/workflows/release.yml"
+# shellcheck disable=SC2016 # the text searched for holds a literal $RELEASE_SHA
+grep -q 'git checkout "\$RELEASE_SHA" -- scripts/install-images.sh' "$rel" || fail "release.yml does not take install-images.sh from the released commit"
+# shellcheck disable=SC2016 # the text searched for holds literal $-signs
+grep -q 'git checkout "\$RELEASE_SHA" -- docker-compose.images.yml .*deploy/penpot.yml$' "$rel" || fail "release.yml's required-files checkout changed: it must not name the optional script"
+grep -q 'cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh)' "$rel" || fail "release.yml does not publish and sign scripts/install-images.sh as install-images.sh"
+grep -q 'install-images.sh install-images.sh.sigstore.json' "$rel" || fail "release.yml does not attach install-images.sh and its signature to the release"
+grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
+# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
+for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
+  grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
+  grep -qF 'curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1' "$repo_root/$g" || fail "$g's command does not find the newest release first"
+done
+for p in install-on-linux install-on-proxmox; do
+  grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
+  [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
+done
+grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/install-on-truenas.md" && fail "the TrueNAS guide must stay as it is"
+# 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
+# has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
+# The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
+snippet="$T/release-snippet.sh"
+{ echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
+grep -q 'git ls-tree' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
+G="$T/rel-repo"; mkdir -p "$G/scripts"
+git -C "$G" init -q
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
+old_sha="$(git -C "$G" rev-parse HEAD)"
+echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
+new_sha="$(git -C "$G" rev-parse HEAD)"
+# The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
+( cd "$G" && RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "the release step failed for a commit with no install script: $(cat "$T/old.out")"
+grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
+grep -q '::notice::' "$T/old.out" || fail "a release without the script did not say so"
+( cd "$G" && RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
+grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+# 10. The pasted command is `curl ... | bash`: bash reads the script from the pipe as it runs, so a program that reads the same standard
+# input would swallow the rest of the script (Rex's review). The fake `docker compose run` and `up` read their input to the end here;
+# the piped script must still make the keys, start the stack, wait for the server and say it is running.
+rm -rf "$D" "$T/key-made"; : >"$FAKE_LOG"; rm -f "$T/health-calls"
+# shellcheck disable=SC2002 # a pipe on purpose: the same way `curl ... | bash` hands the script to bash
+cat "$S" | FAKE_READS_STDIN=1 bash -s -- --dir "$D" --host 192.168.2.2 >"$T/out" 2>&1 || fail "the piped script failed"
+said "Boss Man is running" || fail "the piped script did not reach its last message: a program read the rest of the script from the pipe"
+logged "run --rm setup" || fail "the piped script did not make the keys"
+logged " up -d" || fail "the piped script did not start the stack"
+# --help works with nothing installed and prints the options.
+"$S" --help | grep -q -- '--host' || fail "--help does not list --host"
+echo "install-images-script.test.sh: ok"
