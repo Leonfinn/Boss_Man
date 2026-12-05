@@ -248,9 +248,8 @@ describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones 
         await box.fill("65");
         expect(await box.inputValue()).toBe("65");
         await expect(page.getByRole("alert").filter({ hasText: "80 to 100" }).first().isVisible()).resolves.toBe(true);
-        await page.getByRole("button", { name: "Save", exact: true }).click();
-        // Give the click a moment; no PATCH must go out.
-        await page.waitForTimeout(300);
+        // Save is held disabled while the value reads wrong, so it can send no PATCH at all (no click to wait on).
+        await expect(page.getByRole("button", { name: "Save", exact: true }).isDisabled()).resolves.toBe(true);
         expect(patches.find((p) => p.url === "/api/funding-sources/s1")).toBeUndefined();
         await saveShot(`bos-3679-refused-${s.name}.png`, page);
       } finally {
