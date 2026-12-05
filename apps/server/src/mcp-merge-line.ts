@@ -49,6 +49,7 @@ type JobRow = Record<(typeof CHECK_JOB_COLUMNS)[number], string | number | null>
 export type RepeatCounts = Map<string, number>;
 /** Earlier passed pre-review jobs of one ticket, oldest first: `count(jobId)` is how many came before it (0 for the first). */
 export function repeatsFor(jobs: Array<{ id: string; ticketId: string; kind: string; state: string; queuedAt: Date }>): RepeatCounts {
+  // shortcut: these Maps live only for this one call, so they are never shared between requests.
   const seen = new Map<string, number>();
   const out: RepeatCounts = new Map();
   const ordered = jobs.filter((j) => j.kind === "pre_review").sort((a, b) => a.queuedAt.getTime() - b.queuedAt.getTime());
@@ -102,11 +103,11 @@ export function jobRow(j: { ticketId: string; kind: string; scope: string; state
 }
 
 /** A reused request: queued is when it was asked; it never waits or runs; reused is "passed" or "live"; outcome is the answering job's state then. */
-export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }, repeats = 0): JobRow {
+export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }, repeats = 1): JobRow {
   const d = r.detail ?? {};
   // A reused request is itself a repeat: it was answered by a pass an earlier job ran, so its reason says which.
   const why = str(d.reused) === "passed" ? "Answered by an earlier pass on the same code, so it never ran." : str(d.reused) === "live" ? "Answered by a check of the same code already in line, so it never ran." : null;
-  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats: repeats || 1, reason: why };
+  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats, reason: why };
 }
 
 /**
