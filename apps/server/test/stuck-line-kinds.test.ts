@@ -540,6 +540,32 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
   });
 });
 
+describe("quick-check-overdue: a quick check waits past the line's promised ceiling (BOS-3743)", () => {
+  it("names the oldest check and its minutes once past 90, adds nothing on later passes, and closes when that check starts", async () => {
+    const old = await ctx.ticket("Old quick change");
+    const j = await ctx.job(old.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+    await ctx.job((await ctx.ticket("Second quick change")).id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 91 * MIN) });
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("quick-check-overdue");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id, status: "open" });
+    expect(cards[0]!.question).toContain(`"Old quick change" has waited 95 minutes, past the 90 minutes the check line promises; 1 more waits past it`);
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(1);
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
+  });
+
+  it("not for a quick check that has waited 80 minutes, nor for a merge check past 90", async () => {
+    await ctx.job((await ctx.ticket("Young quick change")).id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 80 * MIN) });
+    await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 120 * MIN) });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
+  });
+});
+
 describe("the ledger stays quiet when the line is healthy", () => {
   it("a day of normal landings, short checks and a queue that grows then drains raises no fault card and wakes nobody", async () => {
     const t = await ctx.ticket("Ticket");

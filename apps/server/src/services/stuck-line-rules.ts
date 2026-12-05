@@ -25,6 +25,7 @@ export const LINE_KINDS = [
   "check-over-limit",
   "no-landing",
   "queue-growing",
+  "quick-check-overdue",
   "shared-check-failure",
   "main-red",
   "merge-failures",
@@ -211,6 +212,16 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return w?.waitKind && w.since ? { kind: "updateWaitGone", waitKind: w.waitKind, since: w.since } : { kind: "queueGrowthOver", companyId: row.companyId };
     },
   },
+
+  // BOS-3743: a pre-review check has waited past QUICK_CEILING_MIN, the longest wait the line promises. One card per company,
+  // naming the oldest such check and its minutes; it closes when that check starts (a later overdue one raises the next card).
+  "quick-check-overdue": eventRule({
+    actByMin: 30,
+    fixer: "infra",
+    key: (row) => `quick-check-overdue:${row.companyId}`,
+    clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
+    fallback: "A quick check has waited past the longest wait the check line promises.",
+  }),
 
   // Section 4 A and section 10 row 2: the same failing check line on 2 or more tickets in 2 hours, none of whose branches
   // changed the failing file (check-failure-key.ts decides). One fault to the infra engineer; the tickets are held on it.

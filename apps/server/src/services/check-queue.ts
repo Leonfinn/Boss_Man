@@ -66,6 +66,11 @@ export const QUICK_AGE_MS = 10 * 60_000;
  * checks 35-45 minutes old while the train waited, 14 Nov) and bounds a quick check's wait to about this plus one slot freeing.
  */
 export const QUICK_STARVE_MS = 60 * 60_000;
+/**
+ * BOS-3743: the longest wait the line promises a pre-review check: QUICK_STARVE_MS, then up to 30 minutes for a slot to free
+ * (merge checks run 40-65 minutes; with several slots one frees far sooner). Past it the ledger raises quick-check-overdue.
+ */
+export const QUICK_CEILING_MIN = 90;
 
 export type EnqueueInput = {
   companyId: string;

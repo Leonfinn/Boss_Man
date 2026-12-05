@@ -3,9 +3,10 @@
  * queue for `queue-growing`. The write is idempotent (the unique index on kind, subject and start), so a crash between an
  * event and the next pass loses nothing, and a restart or a takeover keeps every clock: the row, not this function, holds it.
  */
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { checkJobs, companies, decisions, expectations, projects, settings } from "../db/schema.js";
+import { checkJobs, companies, decisions, expectations, projects, settings, tickets } from "../db/schema.js";
+import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
@@ -15,7 +16,7 @@ import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from
 
 export type LineApi = {
   start: (e: { companyId: string; kind: LineKind; subject: string; ref: unknown; startedAt: Date; dueAt?: Date }) => Promise<void>;
-  found: (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null }) => Promise<{ id: string } | null>;
+  found: (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null; once?: boolean }) => Promise<{ id: string } | null>;
   tally: (companyId: string, kind: LineKind, add: Partial<{ checked: number; found: number; raised: number }>) => Promise<void>;
   waits: () => Promise<ActiveWait[]>;
 };
@@ -120,6 +121,25 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
       subject: c.id,
       ref: { words: `The check queue has grown on ${QUEUE_PASSES} passes in a row (${rec.len} waiting, ${before} ${QUEUE_PASSES} passes ago) and the oldest waiting check has waited ${rec.oldestMin} minutes${cause}.`, len: rec.len, before, oldestMin: rec.oldestMin, ...(wait ? { updateWait: { waitKind: wait.kind, since: wait.since } } : {}) },
     });
+    if (card) raised++;
+  }
+  // BOS-3743: quick-check-overdue, a pre-review check waiting past QUICK_CEILING_MIN. Not while an update holds quick checks on
+  // purpose: that wait has its own overdue fault.
+  const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner"));
+  for (const c of quickHeld ? [] : await db.select({ id: companies.id }).from(companies)) {
+    await api.tally(c.id, "quick-check-overdue", { checked: 1 });
+    const over = await db
+      .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, queuedAt: checkJobs.queuedAt, title: tickets.title })
+      .from(checkJobs)
+      .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
+      .where(and(eq(checkJobs.companyId, c.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, new Date(t.getTime() - QUICK_CEILING_MIN * 60_000))))
+      .orderBy(asc(checkJobs.queuedAt));
+    const oldest = over[0];
+    if (!oldest) continue;
+    const minutes = Math.floor((t.getTime() - oldest.queuedAt.getTime()) / 60_000);
+    const more = over.length > 1 ? `; ${over.length - 1} more wait${over.length === 2 ? "s" : ""} past it` : "";
+    const words = `The quick check of ${oldest.title ? `"${oldest.title}"` : "a ticket"} has waited ${minutes} minutes, past the ${QUICK_CEILING_MIN} minutes the check line promises${more}. Look at which machines are running quick checks and what holds their slots (the Merge queue's Quick checks tab) before anything is moved.`;
+    const card = await api.found("quick-check-overdue", { companyId: c.id, subject: oldest.id, ticketId: oldest.ticketId, ref: { words, jobId: oldest.id, minutes, over: over.length }, once: true });
     if (card) raised++;
   }
   // main-red: a project whose main is red (set only by a failed check of main's own tip, check-queue.ts mainTipResult) is one
