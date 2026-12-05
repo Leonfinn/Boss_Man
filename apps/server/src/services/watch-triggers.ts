@@ -1,10 +1,10 @@
 // BOS-2288: a ticket in "Merged, watching" may name the event that wakes it (set_ticket_state watching_for +
 // watch_trigger). When the event happens, the watchers of that trigger are woken once each, on their own ticket.
 // BOS-2082 sat watching while 20 GitHub runs failed and nothing woke its owner; this closes that gap.
-import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
-import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { tickets, updateHolds } from "../db/schema.js";
 import type { Db } from "../db/client.js";
+import { DAILY_WATCH_NOTE } from "./check-wording.js";
 import { markFired, pruneEndedSubscriptions, subscribersOf } from "./event-subscriptions.js";
 
 export type WatchNotify = (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
@@ -20,25 +20,18 @@ const WHAT: Record<WatchTrigger, string> = {
 };
 
 /**
- * Watches set before the update triggers existed (or by an agent that left the trigger out) name the update only in
- * their words, e.g. "the next real server update where the owner presses Ask agents to wrap up". BOS-2755: on 26 Nov such
- * a watch had no event to name and slept through the update it waited for. A watch with no trigger whose words name an
- * update of this kind is woken as well; one extra wake on a near miss costs a re-read, a missed one costs the check.
- */
-const UPDATE_WORDS: Partial<Record<WatchTrigger, RegExp>> = {
-  server_update: /\bserver update\b|\b(?:real|next) update\b|\bwrap[- ]?up\b/i,
-  runner_update: /\brunner update\b|\b(?:real|next) update\b|\bwrap[- ]?up\b/i,
-};
-
-/**
  * Wakes the assignee of every blocked, merged ticket that is watching for `trigger`. `detail` says which ticket or job
  * it was. Returns how many watchers were woken. A failed wake never stops the event that caused it.
+ *
+ * BOS-3707: only a watch that names the trigger (watch_trigger) is woken. Until then a watch with no trigger whose words
+ * said "real update", "next update" or "wrap-up" was woken by every server update and every runner update, whatever
+ * event it really waited for (BOS-1225 waits on a real update of the image-install updater on x86 and arm64, which
+ * neither update brings, and was woken 25 to 34 times a week to post the same reply). Words never wake a watch now.
  */
 export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trigger: WatchTrigger, detail: string, opts?: { exceptTicketId?: string }): Promise<number> {
   if (!notify || !WATCH_TRIGGERS.includes(trigger)) return 0;
-  const words = UPDATE_WORDS[trigger];
-  // BOS-3111: the subscription table is the record of who waits on which event; the trigger column and the words stay
-  // as a second way in during the move (one wake per ticket either way).
+  // BOS-3111: the subscription table is the record of who waits on which event; the trigger column stays as a second
+  // way in (one wake per ticket either way).
   await pruneEndedSubscriptions(db).catch(() => undefined);
   const subs = await subscribersOf(db, trigger);
   const rows = await db
@@ -46,7 +39,7 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
     .from(tickets)
     .where(
       and(
-        or(words ? or(eq(tickets.watchTrigger, trigger), and(isNull(tickets.watchTrigger), isNotNull(tickets.watchingFor))) : eq(tickets.watchTrigger, trigger), subs.length ? inArray(tickets.id, subs) : undefined),
+        or(eq(tickets.watchTrigger, trigger), subs.length ? inArray(tickets.id, subs) : undefined),
         isNotNull(tickets.assigneeAgentId),
         // BOS-2417: a check ticket that took the watch of its parent (closed at go-live) has no merge of its own.
         // DR-080 step B: Watching is where these wait, read from the stored state alone.
@@ -56,12 +49,43 @@ export async function wakeWatchers(db: Db, notify: WatchNotify | undefined, trig
   let woken = 0;
   for (const r of rows) {
     if (!r.agentId || r.id === opts?.exceptTicketId) continue;
-    if (!subs.includes(r.id) && r.watchTrigger !== trigger && !(words && r.watchingFor && words.test(r.watchingFor))) continue;
+    if (!subs.includes(r.id) && r.watchTrigger !== trigger) continue;
     const w = (await notify(r.agentId, { ticketId: r.id, reason: WATCH_TRIGGER_REASON, priority: 2, note: `Your watch fired: ${WHAT[trigger]} (${detail}). You were watching for: ${r.watchingFor ?? r.title}. Look at it now and report on this ticket, or keep watching.` }).catch(() => null)) as { status?: string } | null;
     if (w && w.status !== "dropped") woken++;
     if (subs.includes(r.id)) await markFired(db, r.id, trigger, detail);
   }
   return woken;
+}
+
+/**
+ * BOS-3707: a watch names the event that wakes it (watch_trigger) or, for what Boss Man can't see, an outside reason
+ * (watch_outside); only the second gets a daily re-read. Watches set before that name neither (21 of 31 on 5 Dec). Each
+ * one's assignee is asked once, here, to name a trigger, give a reason or end the watch; the old daily re-read of a
+ * watch that names neither is cleared, so nothing keeps re-reading it for no reason. The ask is marked on the ticket
+ * (watchAskedAt), so a restart or a second pass asks no one twice. Returns how many were asked.
+ */
+export async function askUnnamedWatches(db: Db, notify: WatchNotify | undefined, now: () => Date = () => new Date()): Promise<number> {
+  if (!notify) return 0;
+  const rows = await db
+    .select({ id: tickets.id, agentId: tickets.assigneeAgentId, watchingFor: tickets.watchingFor, monitorNote: tickets.monitorNote })
+    .from(tickets)
+    // Only a watch an agent set (watching_for): a ticket Boss Man moved to Watching with no watch of its own has no daily
+    // re-read and waits for its go-live and its checks, which wake it by themselves.
+    .where(and(eq(tickets.systemState, "watching"), isNotNull(tickets.watchingFor), isNotNull(tickets.assigneeAgentId), isNull(tickets.watchTrigger), isNull(tickets.watchOutside), isNull(tickets.watchAskedAt)));
+  let asked = 0;
+  for (const r of rows) {
+    if (!r.agentId) continue;
+    const w = (await notify(r.agentId, {
+      ticketId: r.id,
+      reason: WATCH_TRIGGER_REASON,
+      note: `Your watch names no event Boss Man can match and no outside reason${r.watchingFor ? ` (you were watching for: ${r.watchingFor})` : ""}. Boss Man no longer re-reads it every day. Do one of three things on this ticket: call set_ticket_state with state watching, watching_for and watch_trigger (${WATCH_TRIGGERS.join(", ")}) when an event Boss Man records is what you wait for; call it with watching_for and watch_outside (one line on what Boss Man can't see, for example a panel only the owner can open) when only a daily read can settle it; or finish the watch (report the criteria you can, and close or hand on the rest).`,
+    }).catch(() => null)) as { status?: string } | null;
+    if (!w || w.status === "dropped") continue;
+    const dailyRead = r.monitorNote?.startsWith(DAILY_WATCH_NOTE);
+    await db.update(tickets).set({ watchAskedAt: now(), ...(dailyRead ? { monitorAt: null, monitorAttempts: 0 } : {}) }).where(eq(tickets.id, r.id));
+    asked++;
+  }
+  return asked;
 }
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;

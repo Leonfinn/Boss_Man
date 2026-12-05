@@ -56,9 +56,12 @@ async function setup() {
   const block = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "blocked", summary: "Waiting.", ...extra } }));
   // DR-080 (BOS-3108): a merged ticket's watch is recorded with state watching, never blocked.
+  // BOS-3707: a watch names a trigger or an outside reason; a call with neither (and no watching_for to refuse on) gets an outside reason here, so the tests of other rules keep their own shape.
   const watch = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
+    textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...(extra.watch_trigger || extra.watch_outside || (extra.watch_until && !extra.watching_for) ? {} : { ...(extra.watching_for ? {} : { watching_for: "a panel only the owner can open" }), watch_outside: "a panel only the owner can open" }), ...extra } }));
+  const watchRaw = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...extra } }));
-  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch };
+  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch, watchRaw };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -220,8 +223,35 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     expect(kinds).not.toContain("date_park_alert");
   });
 
+  // BOS-3707: a watch names the event that wakes it or one outside reason; with neither the move is refused, and the words never wake it.
+  it("refuses a watch that names neither a trigger nor an outside reason, and a move into Watching with neither", async () => {
+    const c = await setup();
+    const agent = await c.mcp(c.worker.id);
+    const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] };
+    const t = await c.ticket();
+    await c.put(t.id, merged);
+    // The words of a watch, even "the next real update", name nothing Boss Man records.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "the next real update" })).toMatch(/A watch names what wakes it/);
+    // A move into Watching with no watching_for at all is refused the same way.
+    expect(await c.watchRaw(agent, t.id)).toMatch(/A watch names what wakes it/);
+    expect((await c.row(t.id)).systemState).toBe("in_progress");
+    // Both, or an outside reason with no line, are refused too.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "x", watch_trigger: "server_update", watch_outside: "a panel only the owner can open" })).toMatch(/not both/);
+    expect(await c.watchRaw(agent, t.id, { watch_outside: "a panel only the owner can open" })).toMatch(/goes with watching_for/);
+    expect(await c.watchRaw(agent, t.id, { watching_for: "x", watch_outside: "two\nlines" })).toMatch(/one line/);
+    // An outside reason is stored and moves the ticket.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "the owner's own panel", watch_outside: "a panel only the owner can open" })).toContain("is now watching");
+    const r = await c.row(t.id);
+    expect([r.systemState, r.watchOutside, r.watchTrigger]).toEqual(["watching", "a panel only the owner can open", null]);
+    // Already in Watching, a note-only call keeps the watch it has.
+    expect(await c.watchRaw(agent, t.id)).toContain("is now watching");
+    expect((await c.row(t.id)).watchOutside).toBe("a panel only the owner can open");
+    // A new watching_for with neither is refused again.
+    expect(await c.watchRaw(agent, t.id, { watching_for: "something else" })).toMatch(/A watch names what wakes it/);
+  });
+
   // BOS-2288: a watch names the event that wakes it, or gets a daily re-read; the event wakes only the matching watchers.
-  it("a watch with no trigger books a daily re-read and says so; a named trigger is stored and wakes its watchers", async () => {
+  it("a watch with an outside reason books a daily re-read and says so; a named trigger is stored and wakes its watchers", async () => {
     const c = await setup();
     const agent = await c.mcp(c.worker.id);
     const merged = { systemState: "in_progress" as const, mergeCommit: "d".repeat(40), mergedAt: new Date(), acceptanceCriteria: [{ text: "A week of real use shows no new alerts", after: "merge" as const }] };
@@ -229,6 +259,7 @@ describe("Blocked accepts every kind of wait (BOS-1171)", () => {
     await c.put(none.id, merged);
     const reply = await c.watch(agent, none.id, { watching_for: "a week of real use" });
     expect(reply).toMatch(/booked a re-read of this watch once a day/);
+    expect(reply).toMatch(/Outside reason: a panel only the owner can open/);
     const r = await c.row(none.id);
     expect(r.watchTrigger).toBeNull();
     expect(r.monitorNote).toMatch(/Daily re-read of your watch: a week of real use/);
