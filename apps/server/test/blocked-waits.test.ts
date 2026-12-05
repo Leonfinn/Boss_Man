@@ -387,7 +387,7 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     ["the assignee's card is answered last", ["ceo", "worker"], true],
     ["the CEO's card is answered last", ["worker", "ceo"], true],
     ["the assignee's card is answered last, the assignee idle", ["ceo", "worker"], false],
-  ] as const)("two plan cards from ended runs on a connected runner: %s (busy elsewhere: %s), a wake for the assignee on that ticket is queued", async (_name, order, busy) => {
+  ] as const)("two plan cards from ended runs on a connected runner: %s, a wake for the assignee on that ticket is queued", async (_name, order, busy) => {
     // The live agent could run two at once (Kit's missed-work run started beside his run on BOS-3680).
     const c = await setup({ agent: 2 });
     const t = await c.ticket({ planFirst: true });
