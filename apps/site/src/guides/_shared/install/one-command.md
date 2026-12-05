@@ -22,7 +22,9 @@ To skip the question, give the address in the command. This is also how to run i
 curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --host <host-ip>
 ```
 
-The command is safe to run again. If the `boss-man` folder already has Boss Man in it, it keeps the two files, the keys and all your data, says what it kept, and only starts anything that has stopped. It never installs a newer release over a running one: do that with the **Install** button in Settings. At the end it prints a command that copies the two keys into one file. Run it and move that file off this machine: without the master key, Boss Man cannot read your stored secrets again.
+The command is safe to run again. If the `boss-man` folder already has Boss Man in it, it keeps the two files, the keys and all your data, says what it kept, and only starts anything that has stopped. It never installs a newer release over a running one: do that with the **Install** button in Settings. Every time it ends well it prints a command that copies the two keys into one file (on a repeat run it says "if you have not copied them yet"). Run it once and move that file off this machine: without the master key, Boss Man cannot read your stored secrets again.
+
+If the command stops with `curl: (22)` straight away, GitHub did not name the newest release (it answers each address only 60 times an hour, and a release made before this command existed has no script). Wait a few minutes and paste it again, or use "Do it by hand" below.
 
 If you have [cosign](https://docs.sigstore.dev/cosign/installation/) installed, the command also checks the signature of the two files. Without it, it says so and carries on.
 

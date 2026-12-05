@@ -97,6 +97,9 @@ logged "api.github.com" && fail "the second run asked GitHub for a release"
 logged "up -d" || fail "the second run did not start the stack"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "the second run probed the wrong address"
 said "Setup is done" && fail "the second run showed the key-copy text again as if keys were new"
+# Infra review: a rerun still puts the key copy in front of the owner (a first run may have died at the health wait before they saw it).
+said "If you have not copied them" || fail "the second run did not remind the owner to copy the keys"
+said "boss-man-keys.tgz" || fail "the second run did not show the key copy command"
 
 # 3. cosign present: both files verified with the release workflow's identity; a failed check installs nothing.
 rm -rf "$D" "$T/key-made"
@@ -182,6 +185,11 @@ rm -rf "$D"
 if CURL_FAILS=999 BOSSMAN_INSTALL_WAIT=1 run --yes; then fail "passed with a dead server"; fi
 said "logs --tail 30 updater" || fail "no hint for a server that does not answer"
 said "Running this again is safe" || fail "a timeout did not say a second run is safe"
+# The keys were made in that dead run, and the owner never saw the copy text. The rerun, as the message says, must show it.
+run || fail "the rerun after a timeout failed"
+said "kept as it was" || fail "the rerun after a timeout did not say what it kept"
+said "If you have not copied them" || fail "the rerun after a timeout lost the key copy reminder"
+said "boss-man-keys.tgz" || fail "the rerun after a timeout lost the key copy command"
 rm -rf "$D"
 if NO_COMPOSE=1 run --yes; then fail "passed without compose v2"; fi
 said "Compose v2" || fail "no compose message"
@@ -194,9 +202,10 @@ said "BOSSMAN_DOCKER_SOCK" || fail "no socket message"
 repo_root="$(cd "$here/.." && pwd)"
 rel="$repo_root/.github/workflows/release.yml"
 # shellcheck disable=SC2016 # the text searched for holds a literal $RELEASE_SHA
-grep -q 'git checkout "\$RELEASE_SHA" --.*scripts/install-images.sh' "$rel" || fail "release.yml does not take install-images.sh from the released commit"
-grep -q '^ *cp scripts/install-images.sh install-images.sh$' "$rel" || fail "release.yml does not publish scripts/install-images.sh as install-images.sh"
-grep -q 'for f in images.env .* install-images.sh; do' "$rel" || fail "release.yml does not sign install-images.sh"
+grep -q 'git checkout "\$RELEASE_SHA" -- scripts/install-images.sh' "$rel" || fail "release.yml does not take install-images.sh from the released commit"
+# shellcheck disable=SC2016 # the text searched for holds literal $-signs
+grep -q 'git checkout "\$RELEASE_SHA" -- docker-compose.images.yml .*deploy/penpot.yml$' "$rel" || fail "release.yml's required-files checkout changed: it must not name the optional script"
+grep -q 'cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh)' "$rel" || fail "release.yml does not publish and sign scripts/install-images.sh as install-images.sh"
 grep -q 'install-images.sh install-images.sh.sigstore.json' "$rel" || fail "release.yml does not attach install-images.sh and its signature to the release"
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
@@ -209,6 +218,25 @@ for p in install-on-linux install-on-proxmox; do
   [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
 done
 grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/install-on-truenas.md" && fail "the TrueNAS guide must stay as it is"
+# 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
+# has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
+# The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
+snippet="$T/release-snippet.sh"
+{ echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
+grep -q 'git ls-tree' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
+G="$T/rel-repo"; mkdir -p "$G/scripts"
+git -C "$G" init -q
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
+old_sha="$(git -C "$G" rev-parse HEAD)"
+echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
+new_sha="$(git -C "$G" rev-parse HEAD)"
+# The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
+( cd "$G" && RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "the release step failed for a commit with no install script: $(cat "$T/old.out")"
+grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
+grep -q '::notice::' "$T/old.out" || fail "a release without the script did not say so"
+( cd "$G" && RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
+grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
 # --help works with nothing installed and prints the options.
 "$S" --help | grep -q -- '--host' || fail "--help does not list --host"
 echo "install-images-script.test.sh: ok"

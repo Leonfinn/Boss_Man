@@ -237,8 +237,14 @@ if [ "$host" = 0.0.0.0 ]; then
 else
   say "Boss Man is running. Open http://$shown:$port in a browser and make the owner account."
 fi
-if [ "$fresh" = 1 ] || grep -q '^Created ' "$setup_log"; then
-  echo
+echo
+if grep -q '^Created ' "$setup_log"; then
   say "Now copy the keys to another machine or an external disk. Without them, stored secrets cannot be read again:"
   sed -n '/^Setup is done/,$p' "$setup_log"
+else
+  # BOS-3669 (infra review): every run that ends well says this, not only the run that made the keys. A first run can die at the
+  # health wait (a slow pull, Ctrl-C); the rerun then keeps the keys and must still put the one thing that cannot be recreated in front of the owner.
+  say "The keys were already there. If you have not copied them to another machine or an external disk yet, do it now. Without them, stored secrets cannot be read again:"
+  # The setup step's first line says the keys were just made; drop it, keep the volume names and the copy command.
+  sed -n '/^Setup is done/,$p' "$setup_log" | tail -n +2
 fi
