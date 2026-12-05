@@ -35,10 +35,17 @@ const open = async (width: number, height: number, touch: boolean, hash: string)
   const page = await browser!.newPage({ viewport: { width, height }, hasTouch: touch, isMobile: touch });
   await stubApi(page, api);
   await page.goto(`${server!.resolvedUrls.local[0]}${hash}`, { waitUntil: "networkidle" });
-  await page.waitForSelector(".messenger-list ul li a", { timeout: 15_000 }).catch(async (e: Error) => {
-    const text = await page.evaluate(() => document.body.innerText);
-    throw new Error(`${e.message}\nPage text: ${text.slice(0, 600)}`);
-  });
+  // A thread may be open, in which case the team list is hidden on a phone; wait for the panel that shows instead.
+  await page
+    .waitForFunction(
+      () => !!document.querySelector(".messenger-list ul li a") || !!document.querySelector(".messenger-chat"),
+      undefined,
+      { timeout: 15_000 },
+    )
+    .catch(async (e: Error) => {
+      const text = await page.evaluate(() => document.body.innerText);
+      throw new Error(`${e.message}\nPage text: ${text.slice(0, 600)}`);
+    });
   return page;
 };
 const names = (page: Page): Promise<string[]> =>
@@ -114,6 +121,70 @@ describe.skipIf(!browser || !server)("BOS-2490 Chat team list filter in a real b
       await shot(page, "bos-2490-phone-2-unread-only");
       const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
       expect(overflow.sw, JSON.stringify(overflow)).toBeLessThanOrEqual(overflow.cw);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+// BOS-3629: the axe-core walk found two in-page `search` regions with no distinct names at 1667 px (the team
+// filter and the in-conversation find bar), and no level-one heading on a phone (the page title is hidden).
+// This mounts the real app at the owner's foldable width and a 380 px phone, checks each search region has its
+// own aria-label, and that each width has exactly one h1 (the page's "Chat" title, kept visually hidden on a phone).
+describe.skipIf(!browser || !server)("BOS-3629 Chat landmarks and one h1", () => {
+  const searchLabels = (page: Page): Promise<(string | null)[]> =>
+    page.$$eval('[role="search"]', (els: Element[]) => els.map((e) => e.getAttribute("aria-label")));
+  // Headings a screen reader would count: in the accessibility tree. `checkVisibility` follows ancestors, so a
+  // page title hidden with display:none on its wrapper drops out, while a visually hidden (sr-only) h1 stays in
+  // (it is absolute, not display:none), which is exactly what the page exposes at the measured width.
+  const h1s = (page: Page): Promise<string[]> =>
+    page.$$eval("h1", (els: Element[]) =>
+      els
+        .filter((e) => !(e as HTMLElement).closest('[aria-hidden="true"]') && (e as HTMLElement).checkVisibility())
+        .map((e) => (e.textContent ?? "").trim()),
+    );
+
+  it("1667 px: each search region has a distinct aria-label, and the page has one h1", async () => {
+    const page = await open(1667, 724, true, "#/chat/c1/a1");
+    try {
+      const labels = await searchLabels(page);
+      expect(labels).toHaveLength(2);
+      expect(labels.every((l) => !!l)).toBe(true);
+      expect(new Set(labels).size).toBe(labels.length);
+      expect(labels).toEqual(expect.arrayContaining(["Search the team", "Search this conversation"]));
+      const heads = await h1s(page);
+      expect(heads).toEqual(["Chat"]);
+      await shot(page, "bos-3629-1667-1-default");
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("380 px with a conversation open: one h1, and the in-conversation search region is named", async () => {
+    const page = await open(380, 800, true, "#/chat/c1/a1");
+    try {
+      expect(await page.getAttribute(".messenger", "data-picked")).toBe("yes");
+      const heads = await h1s(page);
+      expect(heads).toEqual(["Chat"]);
+      // The visible heading stays the agent name (h2); the page title is visually hidden but still an h1.
+      expect(await page.textContent(".messenger-head h2")).toBe("Radagast");
+      const labels = await searchLabels(page);
+      expect(new Set(labels).size).toBe(labels.length);
+      expect(labels).toEqual(expect.arrayContaining(["Search this conversation"]));
+      await shot(page, "bos-3629-380-1-thread");
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("380 px on the team list: one h1 and a named search region even with no conversation picked", async () => {
+    const page = await open(380, 800, true, "#/chat/c1");
+    try {
+      expect(await page.getAttribute(".messenger", "data-picked")).toBe("no");
+      const heads = await h1s(page);
+      expect(heads).toEqual(["Chat"]);
+      expect(await searchLabels(page)).toEqual(expect.arrayContaining(["Search the team"]));
+      await shot(page, "bos-3629-380-2-team-list");
     } finally {
       await page.close();
     }

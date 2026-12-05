@@ -2240,8 +2240,9 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
   .messenger-head .back { min-width: 36px; padding: 0; }
-  /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
-  .chat-page > .page-head { display: none; }
+  /* Chat on a phone: the page heading takes no room, but its h1 stays in the accessibility tree so the page
+     keeps one level-one heading at every width (BOS-3629). The find bar and Go to date open from a search button. */
+  .chat-page > .page-head { display: block; position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   .chat-page { gap: 8px; }
   .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
