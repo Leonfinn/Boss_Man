@@ -87,7 +87,7 @@ describe("the check queue settings (BOS-798; the legacy mode was retired by BOS-
     const c = (ctx = await setup(["check-jobs"]));
     const legacy = await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 2 });
     expect(legacy.statusCode).toBe(400);
-    expect(legacy.body).toMatch(/legacy check mode was removed/);
+    expect(legacy.json()).toMatchObject({ message: "That setting no longer exists: checks always go through the server's queue. Reload the page." });
     for (const body of [{ mode: "on", slots: 2 }, { slots: 0 }, { slots: 9 }, { slots: 1.5 }, { mode: "server" }, {}])
       expect((await c.req("PUT", "/api/settings/check-queue", body)).statusCode).toBe(400);
     expect(await c.queue.slots()).toBe(1);

@@ -903,6 +903,11 @@ export const runs = pgTable("runs", {
    * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
    */
   changedAnything: boolean("changed_anything"),
+  /**
+   * BOS-3705: the kind of change the run made (run-changes.ts RunChange) at its end; "note" for a run whose only records
+   * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
+   */
+  changeKind: text("change_kind"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -962,6 +967,18 @@ export const fundingSources = pgTable("funding_sources", {
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
+  /**
+   * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
+   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
+   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  /** Whether usedUpUntil is the provider's own reset time (true) or the next probe time (false). */
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  /** The limit the refusal named, in words ("the weekly limit"). */
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
 });
 

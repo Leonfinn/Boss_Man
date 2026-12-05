@@ -46,14 +46,16 @@ export type WakeSummaryLine = {
   /** Runs that started in the window and have ended. */
   runs: number;
   changed: number;
-  /** Runs that ended with nothing changed: they only looked. */
+  /** Runs that ended with nothing changed, or only a note (a ticket reply or a chat answer): they only looked (BOS-3705). */
   changedNothing: number;
+  /** Of those, the runs whose only change was a note (BOS-3705); the rest changed nothing at all. */
+  lookOnly: number;
   /** Ended runs with no reading (they ended before BOS-3441 kept one). Not counted in the share. */
   unread: number;
   costMicros: number;
   /** changedNothing over the runs that have a reading; null when none has. */
   nothingShare: number | null;
-  /** Enough readings, and nearly all changed nothing: by the design's rule this wake is a check, and moves into code. */
+  /** Enough readings, and nearly all changed nothing or only a note: by the design's rule this wake is a check, and moves into code. */
   looksLikeCheck: boolean;
 };
 
@@ -69,6 +71,8 @@ export async function wakeSummary(db: Db, companyId: string, from: Date, to: Dat
       runs: sql<number>`count(*)::int`,
       changed: sql<number>`(count(*) filter (where ${runs.changedAnything} is true))::int`,
       changedNothing: sql<number>`(count(*) filter (where ${runs.changedAnything} is false))::int`,
+      // BOS-3705: a look-only run is one whose only change was a note (change_kind 'note'); a run with no reading is not one.
+      lookOnly: sql<number>`(count(*) filter (where ${runs.changeKind} = 'note'))::int`,
       unread: sql<number>`(count(*) filter (where ${runs.changedAnything} is null))::int`,
     })
     .from(runs)
@@ -93,6 +97,7 @@ export async function wakeSummary(db: Db, companyId: string, from: Date, to: Dat
         runs: r.runs,
         changed: r.changed,
         changedNothing: r.changedNothing,
+        lookOnly: r.lookOnly,
         unread: r.unread,
         costMicros: costOf.get(`${r.agentId ?? ""}|${r.reason}`) ?? 0,
         nothingShare: share === null ? null : Math.round(share * 1000) / 1000,
