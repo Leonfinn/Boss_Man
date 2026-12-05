@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { SETTINGS_SUBJECTS, seeAlsoFor, settingsPagesIn, subjectsFor, type SettingsPageId } from "../src/settings-see-also.js";
+import { SETTINGS_SUBJECTS, seeAlsoFor, settingsPagesIn, subjectsFor, type SeeAlsoEntry, type SettingsPageId } from "../src/settings-see-also.js";
 
 // BOS-3725 (from BOS-3696 C4): one list of Settings pages that share a subject, so each shows a "See also" line
 // naming the others. These tests read the list, not the screens; the web render test draws the line.
 
-const isSettings = (p: { page?: SettingsPageId }) => p.page !== undefined;
+const isSettings = (p: SeeAlsoEntry): p is SeeAlsoEntry & { page: SettingsPageId } => "page" in p;
 
 describe("settings see also", () => {
   it("links the four pages that hold how reviews work to each other", () => {

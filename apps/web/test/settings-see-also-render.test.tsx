@@ -5,7 +5,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SeeAlso } from "../src/components/SeeAlso";
-import { SettingsPageId } from "@boss-man/shared";
+import type { SettingsPageId } from "@boss-man/shared";
 
 afterEach(cleanup);
 
