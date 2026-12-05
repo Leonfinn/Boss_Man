@@ -142,6 +142,32 @@ afterAll(async () => {
 
 describe.skipIf(!built || !browser)("BOS-3679 hold % box can be typed on phones (real browser)", () => {
   for (const s of SIZES) {
+    // Criterion 1's own wording: clear the box, type 85, and saving stores 85.
+    it(`${s.name}: clear, type 85, save stores 0.85`, async () => {
+      patches.length = 0;
+      source.quotaHoldAt = 0.8;
+      const ctx = await browser!.newContext({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, deviceScaleFactor: 1 });
+      try {
+        const page = await ctx.newPage();
+        await page.goto(`${base}/#/settings/c1/funding`, { waitUntil: "domcontentloaded" });
+        const box = page.getByLabel("Hold routine work at this percentage");
+        await box.waitFor({ timeout: 15_000 });
+        await box.scrollIntoViewIfNeeded();
+        await box.fill("");
+        expect(await box.inputValue()).toBe("");
+        await box.fill("85");
+        expect(await box.inputValue()).toBe("85");
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.waitForFunction(() => document.body.innerText.includes("Saved"), undefined, { timeout: 5000 });
+        const patch = patches.find((p) => p.url === "/api/funding-sources/s1");
+        expect(patch, "a PATCH was sent").toBeTruthy();
+        expect((patch!.body as { quotaHoldAt: number }).quotaHoldAt).toBeCloseTo(0.85, 5);
+        expect(await box.inputValue()).toBe("85");
+      } finally {
+        await ctx.close();
+      }
+    });
+
     it(`${s.name}: clear, type 90, save stores 0.9`, async () => {
       patches.length = 0;
       source.quotaHoldAt = 0.8;
