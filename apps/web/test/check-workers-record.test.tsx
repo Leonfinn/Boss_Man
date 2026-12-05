@@ -2,6 +2,8 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckWorkers, MachineRecord, type MachineStatsView } from "../src/pages/settings/CheckWorkers";
+import { ChecksTable } from "../src/components/TicketChecks";
+import { checkKindWords, checkResultWords, checkWhatOf } from "../src/check-words";
 
 // BOS-2373: the 7-day line and the "Last 10 checks" fold under each machine.
 afterEach(cleanup);
@@ -39,5 +41,46 @@ describe("MachineRecord", () => {
   it("says so when a machine has no checks", () => {
     render(<MachineRecord stats={undefined} />);
     expect(screen.getByTestId("machine-record").textContent).toBe("No checks in the last 7 days");
+  });
+});
+
+describe("the words in Last 10 checks (BOS-3648)", () => {
+  const KINDS = ["merge", "pre_review"] as const;
+  const SCOPES = ["quick", "full"] as const;
+  const RESULTS = ["queued", "running", "passed", "failed", "stuck", "cancelled"] as const;
+
+  it("walks every stored kind, scope and result: each reads as the ticket page's words, from one map, with no underscore", () => {
+    const combos = KINDS.flatMap((kind) => SCOPES.flatMap((scope) => RESULTS.map((result) => ({ kind, scope, result }))));
+    const recent = combos.map((c, i) => ({ id: `j${i}`, ticketId: `t${i}`, ref: `BOS-${i}`, title: "A ticket", ...c, seconds: 60, endedAt: "2026-11-23T10:00:00Z" }));
+    const machines = render(<MachineRecord stats={{ ...stats, total: recent.length, recent }} />);
+    const tab = render(
+      <ChecksTable
+        rows={combos.map((c, i) => ({
+          id: `j${i}`,
+          what: checkWhatOf(c.kind, c.scope),
+          state: c.result,
+          queuedAt: "2026-11-23T10:00:00Z",
+          startedAt: null,
+          endedAt: "2026-11-23T10:00:00Z",
+          machine: null,
+          firstLine: null,
+        }))}
+      />,
+    );
+    const machineRows = [...machines.container.querySelectorAll<HTMLTableRowElement>("tbody tr")];
+    const tabRows = [...tab.container.querySelectorAll<HTMLTableRowElement>("tbody tr")];
+    expect(machineRows).toHaveLength(combos.length);
+    expect(tabRows).toHaveLength(combos.length);
+    for (const [i, c] of combos.entries()) {
+      const kind = machineRows[i]!.cells[1]!.textContent!;
+      const result = machineRows[i]!.cells[2]!.textContent!;
+      expect(kind).toBe(checkKindWords(c.kind, c.scope));
+      expect(result).toBe(checkResultWords(c.result));
+      expect(kind).not.toContain("_");
+      expect(result).not.toContain("_");
+      // The ticket's Checks tab uses the same map, so both say the same thing for the same check.
+      expect(kind).toBe(tabRows[i]!.cells[1]!.textContent);
+      expect(result).toBe(tabRows[i]!.cells[2]!.textContent);
+    }
   });
 });

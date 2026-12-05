@@ -3,6 +3,7 @@
 // can turn it off or remove it. Each worker says, per company, whether it takes checks and if not, why.
 import { useState } from "react";
 import { CHECK_PEAK_MB, checkMemoryWarning } from "@boss-man/shared";
+import { checkKindWords, checkResultWords } from "../../check-words";
 
 const MEMORY_GUIDE = "https://github.com/Leonfinn/Boss_Man/blob/main/docs/34-check-workers.md#changing-the-memory-on-any-docker-host";
 import { api, type Company } from "../../api";
@@ -77,8 +78,7 @@ export function MachineRecord({ stats }: { stats: MachineStatsView | undefined }
           <thead>
             <tr>
               <th>Ticket</th>
-              <th>Kind</th>
-              <th>Scope</th>
+              <th>Check</th>
               <th>Result</th>
               <th>Length</th>
               <th>Ended</th>
@@ -90,9 +90,8 @@ export function MachineRecord({ stats }: { stats: MachineStatsView | undefined }
                 <td>
                   <a href={`#/tickets/${c.ticketId}`}>{c.ref ?? "ticket"}</a> {c.title}
                 </td>
-                <td>{c.kind}</td>
-                <td>{c.scope}</td>
-                <td>{c.result}</td>
+                <td>{checkKindWords(c.kind, c.scope)}</td>
+                <td>{checkResultWords(c.result)}</td>
                 <td>{lengthText(c.seconds)}</td>
                 <td>{when(c.endedAt)}</td>
               </tr>
