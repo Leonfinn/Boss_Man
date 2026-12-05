@@ -15,6 +15,7 @@
 //   sweeps put their line on that card, naming the account, instead of blaming the agent.
 //
 // Any funding source kind can be used up (Claude account, API key, Synthetic, Ollama): the hold reads only the refusal.
+import { dateFormat } from "@boss-man/shared";
 import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, decisions, fundingSources, runs } from "../db/schema.js";
@@ -56,7 +57,7 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 
 /** The zone's offset from UTC at an instant, in ms; throws on an unknown zone. */
 function zoneOffsetMs(instant: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(instant));
+  const parts = dateFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(instant));
   const n = (type: string) => Number(parts.find((p) => p.type === type)?.value);
   return Date.UTC(n("year"), n("month") - 1, n("day"), n("hour") % 24, n("minute"), n("second")) - (instant - (instant % 1000));
 }
@@ -97,7 +98,7 @@ export function parseLimitReset(text: string, at: Date): Date | null {
   const zone = zoneText?.trim() || "UTC";
   try {
     // Today's date where the reset is stated, for a time with no date.
-    const today = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at).split("-").map(Number) as [number, number, number];
+    const today = dateFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at).split("-").map(Number) as [number, number, number];
     if (mon) {
       const mo = MONTHS.indexOf(mon.toLowerCase());
       if (mo < 0) return null;
