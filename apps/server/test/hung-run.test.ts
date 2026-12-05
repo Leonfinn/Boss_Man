@@ -30,6 +30,9 @@ async function setup() {
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  // This suite is about the hung-run guard, not the run time limit: a new company now starts with one (BOS-3666), so
+  // clear it here so a long-but-honest run is judged only by the hung-run rule this file tests.
+  await req("PATCH", `/api/companies/${company.id}`, { maxRunMinutes: null });
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "App" })).json() as { id: string };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Reviewer" })).json() as { id: string };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };

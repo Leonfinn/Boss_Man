@@ -91,6 +91,13 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
   const [name, setName] = useState(company?.name ?? "");
   const [mission, setMission] = useState(company?.mission ?? "");
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // The run time limit (BOS-3666): a new company starts with one so its first runaway run has a stop. The owner can
+  // change it or clear it here; it is the same setting as Settings → Team and CEO → Run time limit.
+  const [mins, setMins] = useState(company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
+  useEffect(() => {
+    setMins(company?.maxRunMinutes != null ? String(company.maxRunMinutes) : "");
+  }, [company?.id, company?.maxRunMinutes]);
+  const limitNote = mins.trim() === "" ? "Leave it empty for no limit." : "Stops any single run longer than this, the same as pressing Stop, and asks whether to raise it.";
   // The mission box is kept in this browser as it is typed (DR-045); it goes once the company is saved.
   const missionKey = `setup-mission/${company?.id ?? "new"}`;
   const [busy, setBusy] = useState(false);
@@ -115,6 +122,23 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
       setBusy(false);
     }
   };
+  // The run limit's own save: it is a separate PATCH so the owner can change just it without re-saving the name.
+  const limitNum = Number(mins);
+  const limitEmpty = mins.trim() === "";
+  const limitValid = limitEmpty || (Number.isInteger(limitNum) && limitNum >= 1 && limitNum <= 10_080);
+  const saveLimit = async () => {
+    if (!company || !limitValid) return;
+    setBusy(true);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { maxRunMinutes: limitEmpty ? null : limitNum } });
+      onCreated(company.id);
+      setNote({ ok: true, text: limitEmpty ? "Saved: no run time limit." : "Saved." });
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <form onSubmit={save} style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 640 }}>
       <div className="field">
@@ -125,6 +149,16 @@ function CompanyStep({ company, onCreated }: { company: Company | undefined; onC
         <label htmlFor="setup-mission">What it's for</label>
         <DraftTextarea draftKey={missionKey} id="setup-mission" rows={3} maxLength={2000} placeholder="e.g. Research and write a monthly report on garden-centre trends for our customers." value={mission} onChange={setMission} />
       </div>
+      {company && (
+        <div className="field">
+          <label htmlFor="setup-run-limit">Most minutes one run may go</label>
+          <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <input id="setup-run-limit" type="number" min={1} max={10080} step={1} placeholder="No limit" value={mins} onChange={(e) => setMins(e.target.value)} style={{ width: 100 }} />
+            <SaveButton dirty={mins.trim() !== (company.maxRunMinutes != null ? String(company.maxRunMinutes) : "")} saved={false} busy={busy} disabled={!limitValid} ariaLabel="Save run time limit" onClick={() => void saveLimit()} />
+          </div>
+          <p className="muted" style={{ fontSize: 14, margin: 0 }}>{limitNote}</p>
+        </div>
+      )}
       {company ? (
         <SaveButton {...sv} busy={busy} disabled={!name.trim()} style={{ alignSelf: "flex-start" }} />
       ) : (

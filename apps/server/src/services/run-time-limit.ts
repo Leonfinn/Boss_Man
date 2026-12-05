@@ -13,6 +13,18 @@ import type { AlertInput } from "./alert-ladder.js";
 export const RAISE_RUN_LIMIT = "Raise the limit";
 export const LEAVE_RUN_LIMIT = "Leave it";
 
+/**
+ * BOS-3666: the limit a company starts with when the setup wizard creates it, so a new user's first runaway run
+ * has a stop. The owner can change or clear it on the same step and in Settings.
+ *
+ * The figure comes from the runs history, not a guess. In the BOS-3436 export (368 runs, 26 Nov 15:00 to 3 Dec
+ * 15:00 UTC, wiki engineering/bos-3436-runs-export-rows), the longest honest work run — the slowest plan refresh in
+ * that week — was 397 seconds (6.6 minutes); the slowest "checking an old card" run was 151 seconds. Every other run
+ * was shorter. 90 minutes is over 13x the longest of them, so it stops a run that has genuinely hung without cutting
+ * off even the slowest honest run, and the owner still gets the "stop or raise it" card if it fires.
+ */
+export const DEFAULT_MAX_RUN_MINUTES = 90;
+
 /** The text a stopped run carries as its reason; the outcome is "stopped: " plus this. */
 export const runLimitReason = (minutes: number) => `run time limit (${minutes} min)`;
 
