@@ -43,7 +43,7 @@ export type WaitRule = {
   waitsFor: WorkClass[];
   /** What the wait's hold stops from starting. Always a superset of `waitsFor` (rule a). */
   blocks: WorkClass[];
-  /** Minutes after `since` when the CEO is woken (rule d). */
+  /** Minutes after `since` the wait is expected to be over, shown on the screens (rule d). BOS-3714: the stuck-work fault waits for `endMin`. */
   expectedMin: number;
   /** Minutes after `since` when the wait ends by itself (rule b). */
   endMin: number;
