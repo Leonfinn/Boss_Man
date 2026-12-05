@@ -440,63 +440,74 @@ export function CostRepairReadout({ p }: { p: Project }) {
     <section aria-labelledby={`cost-repair-${p.id}`} style={{ display: "grid", gap: 8, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
       <h3 id={`cost-repair-${p.id}`}>Cost correction</h3>
       {r ? (
-        <>
-          <p className="muted" style={{ fontSize: 13, margin: 0 }}>
-            The one-time correction of past cost rows. Figures are what the correction saw and did{r.figuresAt ? `, saved ${new Date(r.figuresAt).toLocaleString()}` : ""}. Read-only.{" "}
-            <button type="button" className="linkish" onClick={load}>
-              Refresh
-            </button>
-          </p>
-          {/* A server answer with no report yet (an older database still doing its one dry run, or none) shows the
-              note and the audit only, never a crash on a missing table. */}
-          {r.report?.months && (
-            <div style={{ overflowX: "auto" }}>
-              <table style={{ fontSize: 13 }}>
-                <thead>
-                  <tr>
-                    <th scope="col">Month</th>
-                    <th scope="col">Recorded</th>
-                    <th scope="col">Token-priced</th>
-                    <th scope="col">Corrected</th>
-                    <th scope="col">Rows</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {r.report.months.map((m) => (
-                    <tr key={m.month}>
-                      <th scope="row">{m.month}</th>
-                      <td>{usd(m.recordedMicros)}</td>
-                      <td>{usd(m.tokenPricedMicros)}</td>
-                      <td>{usd(m.correctedMicros)}</td>
-                      <td>{m.rows}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {r.report && (
-            <p style={{ fontSize: 13, margin: 0 }}>
-              {r.report.dryRun ? `The correction would change ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).` : `The correction changed ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).`}
-            </p>
-          )}
-          {r.held && (
-            <p className="error" style={{ fontSize: 13, margin: 0 }}>
-              Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
-            </p>
-          )}
-          {r.audit && (
-            <p className="muted" style={{ fontSize: 13, margin: 0 }}>
-              Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
-            </p>
-          )}
-        </>
+        <CostRepairPanel r={r} onRefresh={load} />
       ) : error ? (
         <LoadError what="the cost correction's figures" message={error} onRetry={load} />
       ) : (
         <Loader label="Loading the cost correction's figures" />
       )}
     </section>
+  );
+}
+
+/**
+ * The readout's figures once loaded, kept separate from the fetch so a render test can put it on a page with the real
+ * stylesheet and measure it (BOS-3719). A reply with no report yet (an older database still doing its one dry run, or
+ * none) shows the note and the audit only, never a crash on a missing table.
+ */
+export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefresh?: () => void }) {
+  return (
+    <>
+      <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+        The one-time correction of past cost rows. Figures are what the correction saw and did{r.figuresAt ? `, saved ${new Date(r.figuresAt).toLocaleString()}` : ""}. Read-only.{" "}
+        {onRefresh && (
+          <button type="button" className="linkish" onClick={onRefresh}>
+            Refresh
+          </button>
+        )}
+      </p>
+      {r.report?.months && (
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ fontSize: 13 }}>
+            <thead>
+              <tr>
+                <th scope="col">Month</th>
+                <th scope="col">Recorded</th>
+                <th scope="col">Token-priced</th>
+                <th scope="col">Corrected</th>
+                <th scope="col">Rows</th>
+              </tr>
+            </thead>
+            <tbody>
+              {r.report.months.map((m) => (
+                <tr key={m.month}>
+                  <th scope="row">{m.month}</th>
+                  <td>{usd(m.recordedMicros)}</td>
+                  <td>{usd(m.tokenPricedMicros)}</td>
+                  <td>{usd(m.correctedMicros)}</td>
+                  <td>{m.rows}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {r.report && (
+        <p style={{ fontSize: 13, margin: 0 }}>
+          {r.report.dryRun ? `The correction would change ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).` : `The correction changed ${r.report.runsChanged} run${r.report.runsChanged === 1 ? "" : "s"} (${r.report.rowsChanged} cost row${r.report.rowsChanged === 1 ? "" : "s"}).`}
+        </p>
+      )}
+      {r.held && (
+        <p className="error" style={{ fontSize: 13, margin: 0 }}>
+          Held back: November's token-priced total was {r.held.novMicros != null ? usd(r.held.novMicros) : "outside the expected range"}, so nothing was changed until it is settled.
+        </p>
+      )}
+      {r.audit && (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          Old cost-row check: {r.audit.duplicateRowCount} run{r.audit.duplicateRowCount === 1 ? "" : "s"} with more than one cost row, {r.audit.orphanRowCount} cost row{r.audit.orphanRowCount === 1 ? "" : "s"} with no run, {r.audit.mismatchedRowCount} row{r.audit.mismatchedRowCount === 1 ? "" : "s"} whose company or funding source differs from its run's.
+        </p>
+      )}
+    </>
   );
 }
 
