@@ -4046,10 +4046,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         delivered = send(ctx.runnerId, { type: "permission.decide", runId: ctx.runId, requestId: ctx.requestId, verdict: allowed ? "allow" : "deny" });
         const [asked] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, ctx.runId));
         permLog.answer({ companyId: d.companyId, runId: ctx.runId, agentId: asked?.agentId ?? null, ticketId: asked?.ticketId ?? null, decisionId: id, answeredBy: extra.settledByJudge ? "judge" : extra.settledBy ? "ceo" : "owner", answer });
+        // BOS-3688: a connected runner takes the verdict ("delivered") even when the run it names has ended and nothing waits
+        // for it, so a plan card's run having ended is read from the run, never from the send. Without this the assignee's own
+        // plan card, answered after its run ended, queued no wake and the ticket sat Ready until the missed-work sweep.
+        if (ctx.plan && permRun?.endedAt) planRunEnded = true;
         if (!delivered && permRun?.endedAt) {
           // The agent has finished, so there is nothing to deliver to: record that and don't alarm the owner (BOS-342).
           await db.update(decisions).set({ context: mergeContext({ ...(repeatsNow ? { repeats: repeatsNow } : {}), delivered: "run_ended" }) }).where(eq(decisions.id, id));
-          planRunEnded = !!ctx.plan;
         } else if (!delivered) {
           // Never fail silently (R22): flag it, and re-send when the runner reconnects.
           await db.update(decisions).set({ context: mergeContext({ repeats: repeatsNow, delivered: false }) }).where(eq(decisions.id, id));
@@ -4367,7 +4370,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         try {
           const [pt] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, merged: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ctx.ticketId));
           const woken = unblocked.some((u) => u.id === ctx.ticketId && u.assigneeAgentId && u.assigneeAgentId !== d.raisedByAgentId);
-          if (pt?.assignee && !woken && pt.state !== "done" && !pt.merged) {
+          // BOS-3688: a ticket another open card still holds stays Blocked; that card's answer releases it and wakes the assignee then.
+          if (pt?.assignee && !woken && pt.state !== "done" && pt.state !== "blocked" && !pt.merged) {
             const who = extra.by === "ceo" ? "The CEO settled" : "The owner answered";
             const approved = answer === ALLOW || answer === APPROVE_PLAN;
             await wake({
