@@ -655,6 +655,29 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return row!;
     },
 
+    /**
+     * BOS-3379: one Google source (Antigravity terms 6(c)). A save that would make a source Google (a create, or an
+     * edit to provider google) takes one lock, re-checks under it and writes in the same transaction, so two saves at
+     * once give one source and one refusal. A partial unique index can't do it: Postgres refuses to name an enum value
+     * in the release that adds it. Returns the existing source's name when it refuses, else the saved row.
+     */
+    async saveGoogle(
+      save: { create: typeof fundingSources.$inferInsert } | { id: string; patch: Partial<typeof fundingSources.$inferInsert> },
+    ): Promise<{ other: string } | { row: typeof fundingSources.$inferSelect }> {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"funding_sources_one_google"}))`);
+        const others = await tx.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
+        const other = others.find((o) => !("id" in save) || o.id !== save.id);
+        if (other) return { other: other.name } as const;
+        if ("create" in save) {
+          const [row] = await tx.insert(fundingSources).values(save.create).returning();
+          return { row: row! } as const;
+        }
+        const [row] = await tx.update(fundingSources).set(save.patch).where(eq(fundingSources.id, save.id)).returning();
+        return { row: row! } as const;
+      });
+    },
+
     /** Deletes a source with no history; agents on it fall back to none. Null: unknown id. */
     async remove(id: string) {
       const [source] = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));

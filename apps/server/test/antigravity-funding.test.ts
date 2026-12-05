@@ -109,8 +109,17 @@ describe("the Google funding source", () => {
     ]);
     expect(both.map((r) => r.statusCode).sort()).toEqual([201, 409]);
     expect(await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "google"))).toHaveLength(1);
-    // And the database itself refuses a second one, whatever path writes it.
-    await expect(c.db.insert(fundingSources).values({ name: "Sneaky", kind: "subscription", provider: "google" })).rejects.toThrow();
+    // A create racing an edit that turns another source into Google also leaves one (both take the same lock).
+    await c.db.delete(fundingSources).where(eq(fundingSources.provider, "google"));
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const mixed = await Promise.all([
+      c.req("PATCH", `/api/funding-sources/${claude.id}`, { provider: "google" }),
+      c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" }),
+    ]);
+    // One of the two saves wins (the edit's 200 or the create's 201); the other is refused.
+    expect(mixed.filter((r) => r.statusCode === 409)).toHaveLength(1);
+    expect(mixed.filter((r) => r.statusCode === 200 || r.statusCode === 201)).toHaveLength(1);
+    expect(await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "google"))).toHaveLength(1);
   });
 
   it("never runs past the allowance on Google's paid AI credits, whatever is asked", async () => {

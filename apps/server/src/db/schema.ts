@@ -976,7 +976,7 @@ export const fundingSources = pgTable("funding_sources", {
   signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
   // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
-  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take fundingService.withGoogleLock instead.
+  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);

@@ -2348,18 +2348,15 @@ export async function buildApp(opts: AppOptions) {
       return s?.kind === "claude_oauth_token" ? null : "Pick a Claude setup-token secret as this account's login.";
     };
 
+    const googleTaken = (name: string) => `There's already a Google subscription (${name}). Google's terms allow one person's subscription, so Boss Man keeps one.`;
+
     owner.post("/api/funding-sources", async (req, reply) => {
       const b = FundingInput.parse(req.body);
       const bad = await rankProblem(b.kind, b.provider, b.fallbackRank, b.secretId);
       if (bad) return reply.code(400).send({ error: "invalid_request", message: bad });
       // BOS-3379: one person's Google subscription (Antigravity terms 6(c): no sharing or pooling), so one Google source.
-      if (b.provider === "google") {
-        const [other] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
-        if (other) return reply.code(409).send({ error: "already_exists", message: `There's already a Google subscription (${other.name}). Google's terms allow one person's subscription, so Boss Man keeps one.` });
-        if (b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
-      }
-      // Two saves at once both pass the check above; the unique index funding_sources_one_google refuses the second.
-      const row = await funding.create({
+      if (b.provider === "google" && b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
+      const input = {
         name: b.name,
         kind: b.kind,
         provider: b.provider,
@@ -2371,12 +2368,12 @@ export async function buildApp(opts: AppOptions) {
         // A Synthetic plan carries on past its weekly allowance by default (BOS-3424): it's tracked by credits %, not dollars.
         quotaOverage: b.quotaOverage ?? defaultQuotaOverage(b.kind, b.provider) ?? "pause",
         quotaDisabledWindows: b.quotaDisabledWindows ?? [],
-      }).catch(async (err: unknown) => {
-        if (b.provider === "google" && pgCode(err) === "23505" && (await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.provider, "google"))).length) return null;
-        throw err;
-      });
-      if (!row) return reply.code(409).send({ error: "already_exists", message: "There's already a Google subscription. Google's terms allow one person's subscription, so Boss Man keeps one." });
-      return reply.code(201).send(row);
+      };
+      if (b.provider !== "google") return reply.code(201).send(await funding.create(input));
+      // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
+      const saved = await funding.saveGoogle({ create: input });
+      if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+      return reply.code(201).send(saved.row);
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
@@ -2395,12 +2392,8 @@ export async function buildApp(opts: AppOptions) {
       if (badRank) return reply.code(400).send({ error: "invalid_request", message: badRank });
       // BOS-3379: one Google source, and it never runs past its allowance (no Google AI credits), whatever the edit.
       const google = (b.provider ?? cur.provider) === "google";
-      if (google && cur.provider !== "google") {
-        const [other] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
-        if (other) return reply.code(409).send({ error: "already_exists", message: `There's already a Google subscription (${other.name}). Google's terms allow one person's subscription, so Boss Man keeps one.` });
-      }
       if (google && b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
-      const row = await funding.update(id, {
+      const patch = {
         name: b.name,
         kind: b.kind,
         provider: b.provider,
@@ -2409,9 +2402,16 @@ export async function buildApp(opts: AppOptions) {
         secretId: b.secretId,
         fallbackRank: b.fallbackRank,
         quotaHoldAt: b.quotaHoldAt,
-        quotaOverage: google ? "pause" : b.quotaOverage,
+        quotaOverage: google ? ("pause" as const) : b.quotaOverage,
         quotaDisabledWindows: b.quotaDisabledWindows,
-      });
+      };
+      // An edit that makes a source Google re-checks under the one-Google lock, like a create.
+      let row;
+      if (google && cur.provider !== "google") {
+        const saved = await funding.saveGoogle({ id, patch });
+        if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+        row = saved.row;
+      } else row = await funding.update(id, patch);
       models.forget(id);
       return row;
     });
