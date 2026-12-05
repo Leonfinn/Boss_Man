@@ -1,3 +1,4 @@
+import type { CSSProperties, ReactNode } from "react";
 import type { Breakdown as BreakdownData } from "@boss-man/shared";
 
 /**
@@ -28,55 +29,45 @@ export function Breakdown({
   ceilingText?: (value: number, ceiling: number | null) => string;
 }) {
   const b = breakdown;
-  const cell = { paddingRight: 16, verticalAlign: "top" as const };
-  const num = { ...cell, textAlign: "right" as const, whiteSpace: "nowrap" as const };
-  const note = (text: string | null | undefined) => (text ? <div className="muted" style={{ fontSize: 13, maxWidth: 420 }}>{text}</div> : null);
+  // BOS-3544: rows are a CSS grid, not a table. A table takes its minimum width from the widest column, so at the owner's
+  // text size it could be wider than the card and the figures were clipped to their leading digits ("15." with no unit).
+  // With a grid the label column is `minmax(0, 1fr)` and wraps, and the figure column (`auto`) keeps its whole value and unit.
+  const row = { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "baseline", columnGap: 16 };
+  const label = { textAlign: "left" as const, overflowWrap: "anywhere" as const, minWidth: 0 };
+  const figure = { textAlign: "right" as const, whiteSpace: "nowrap" as const };
+  const note = (text: string | null | undefined) => (text ? <div className="muted" style={{ fontSize: 13 }}>{text}</div> : null);
+  const changeLine = (p: (typeof b.parts)[number]) =>
+    change && p.weekAgo !== null && p.weekAgo !== undefined ? <div className="muted" style={{ fontSize: 13 }}>{change(p.value, p.weekAgo)}</div> : null;
+  const line = (testid: string, left: ReactNode, right: ReactNode, style?: CSSProperties) => (
+    <div role="row" data-testid={testid} style={{ ...row, ...style }}>
+      <div role="cell" style={label}>{left}</div>
+      <div role="cell" style={figure} data-testid={`${testid}-value`}>{right}</div>
+    </div>
+  );
   return (
-    <div data-testid={id}>
-      <div style={{ overflowX: "auto", marginTop: 4 }}>
-        <table style={{ borderCollapse: "collapse", fontSize: 14 }}>
-          <tbody>
-            {b.parts.map((p) => (
-              <tr key={p.key} data-testid={`${id}-part-${p.key}`}>
-                <td style={cell}>
-                  {p.label}
-                  {note(p.note)}
-                  {ceilingText && p.ceiling !== undefined ? (
-                    <div className="muted" style={{ fontSize: 13, maxWidth: 420 }} data-testid={`${id}-ceiling-${p.key}`}>
-                      {ceilingText(p.value, p.ceiling)}
-                    </div>
-                  ) : null}
-                </td>
-                <td style={num}>{format(p.value)}</td>
-                <td className="muted" style={{ verticalAlign: "top", whiteSpace: "nowrap" }}>{change && p.weekAgo !== null && p.weekAgo !== undefined ? change(p.value, p.weekAgo) : ""}</td>
-              </tr>
-            ))}
-            {b.overlap > 0 ? (
-              <tr data-testid={`${id}-overlap`}>
-                <td style={cell}>
-                  Overlap
-                  {note("The parts above come to more than the total. They were read at different times, or two of them count the same files.")}
-                </td>
-                <td style={num}>{format(b.overlap)}</td>
-                <td />
-              </tr>
-            ) : (
-              <tr data-testid={`${id}-remainder`}>
-                <td style={cell}>
-                  {b.remainderLabel}
-                  {note(remainderNote)}
-                </td>
-                <td style={num}>{format(b.remainder)}</td>
-                <td />
-              </tr>
-            )}
-            <tr data-testid={`${id}-total`} style={{ fontWeight: 600, borderTop: "1px solid currentColor" }}>
-              <td style={{ paddingRight: 16 }}>{totalLabel}</td>
-              <td style={num}>{format(b.total)}</td>
-              <td />
-            </tr>
-          </tbody>
-        </table>
+    <div data-testid={id} role="table" aria-label={totalLabel}>
+      <div style={{ marginTop: 4, fontSize: 14 }} role="rowgroup">
+        {b.parts.map((p) => (
+          <div key={p.key} role="row" data-testid={`${id}-part-${p.key}`} style={{ ...row, paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" }}>
+            <div role="cell" style={label}>
+              {p.label}
+              {note(p.note)}
+              {ceilingText && p.ceiling !== undefined ? (
+                <div className="muted" style={{ fontSize: 13, maxWidth: 420 }} data-testid={`${id}-ceiling-${p.key}`}>
+                  {ceilingText(p.value, p.ceiling)}
+                </div>
+              ) : null}
+            </div>
+            <div role="cell" style={figure} data-testid={`${id}-value-${p.key}`}>
+              <span data-testid={`${id}-figure-${p.key}`}>{format(p.value)}</span>
+              {changeLine(p)}
+            </div>
+          </div>
+        ))}
+        {b.overlap > 0
+          ? line(`${id}-overlap`, <>Overlap{note("The parts above come to more than the total. They were read at different times, or two of them count the same files.")}</>, format(b.overlap), { paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" })
+          : line(`${id}-remainder`, <>{b.remainderLabel}{note(remainderNote)}</>, format(b.remainder), { paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" })}
+        {line(`${id}-total`, totalLabel, format(b.total), { fontWeight: 600, borderTop: "1px solid currentColor", paddingTop: 2 })}
       </div>
       {b.mostlyNotItemised && b.overlap === 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid={`${id}-mostly`}>

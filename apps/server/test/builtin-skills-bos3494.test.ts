@@ -133,6 +133,30 @@ describe("built-in outcome-first-design skill (BOS-3494)", () => {
     expect((await skillsForRun(c.db, writer.id)).give.map((s) => s.name)).toContain(SKILL);
   });
 
+  it("skills list shows a readable source label on every skill, and the built-in reads 'Built in to Boss Man' (BOS-3522)", async () => {
+    const c = (ctx = await setup());
+    const m = await c.agentAs(c.ceo.id);
+    // A skill the CEO wrote, so the list holds more than one source.
+    await c.req("POST", `/api/companies/${c.company.id}/skills`, { name: "house-style", description: "How we write", body: "Write plainly." });
+    const listed = JSON.parse(textOf(await m.callTool({ name: "skills", arguments: { action: "list" } }))) as Array<{ name: string; source?: string }>;
+    expect(listed.find((s) => s.name === SKILL)?.source).toBe("Built in to Boss Man");
+    expect(listed.length).toBeGreaterThan(0);
+    for (const s of listed) expect(typeof s.source === "string" && s.source.length > 0, `${s.name} has a source label`).toBe(true);
+  });
+
+  it("skills give without skill is refused with a message that names the skill field (BOS-3522)", async () => {
+    const c = (ctx = await setup());
+    await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Wren", template: "writer" });
+    const m = await c.agentAs(c.ceo.id);
+    // `name` is the wrong field: the old refusal read as if both skill and agent were missing.
+    const noSkill = textOf(await m.callTool({ name: "skills", arguments: { action: "give", name: SKILL, agent: "Wren" } }));
+    expect(noSkill).toContain("`skill`");
+    expect(noSkill).not.toContain("agent's name");
+    const noAgent = textOf(await m.callTool({ name: "skills", arguments: { action: "give", skill: SKILL } }));
+    expect(noAgent).toContain("`agent`");
+    expect(noAgent).not.toContain("skill's name");
+  });
+
   it("a built-in cannot be deleted, so every company keeps it", async () => {
     const c = (ctx = await setup());
     await seedBuiltins(c.db, c.company.id);

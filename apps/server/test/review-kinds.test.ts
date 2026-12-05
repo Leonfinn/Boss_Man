@@ -367,6 +367,13 @@ describe("review kinds", () => {
     expect(await c.call(c.ceo.id, { action: "retry_merge" })).toContain("isn't approved yet");
   });
 
+  // BOS-3542: the CEO can stop a merge attempt that waits too long; no one else, and nothing changes for a ticket with no attempt running.
+  it("lets only the CEO stop a merge attempt, and only one that is running (BOS-3542)", async () => {
+    const c = await kinds();
+    expect(await c.call(c.sec.id, { action: "cancel_merge" })).toBe("Only your company's CEO can do that.");
+    expect(await c.call(c.ceo.id, { action: "cancel_merge" })).toContain("nothing to stop");
+  });
+
   it("cannot overrule its way past the owner's sign-off", async () => {
     const c = await kinds();
     await c.setPolicy((p) => {

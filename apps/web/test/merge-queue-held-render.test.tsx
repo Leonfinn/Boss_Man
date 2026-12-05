@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { Waiting } from "../src/pages/MergeQueue";
+import { contentEdgeProblems } from "./content-edge";
 
 // A rendering check of the Merge queue's held rows (BOS-1078). The owner saw BOS-979 and BOS-972 as
 // "WAITING FOR A DECISION … Needs you: open the card" after signing both off, and took it for a second
@@ -164,6 +165,8 @@ describe.skipIf(!browser)("merge queue held rows in a real browser (BOS-1078)", 
           expect(row.inside).toBe(true);
           expect(row.overflow).toBeLessThanOrEqual(1);
         }
+        // The text also stays inside the row's padding, not just its border (BOS-3552; docs/28).
+        expect(await page.evaluate(contentEdgeProblems, { boxSelector: "article.mq-item" })).toEqual([]);
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });
       } finally {
