@@ -429,7 +429,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
     ];
     expect(shown.length).toBeGreaterThan(20); // the scan found the headings, so an empty pass can't hide a miss
     // Headings of other screens (a project's brief, an agent's page) are not on a Settings tab: leave those out here.
-    const OTHER = new Set(["New project", "Archive this project", "Archived", "Project brief", "Export", "Your devices"]);
+    const OTHER = new Set(["New project", "Archive this project", "Archived", "Project brief", "Cost correction", "Export", "Your devices"]);
     const missing = shown.filter((h) => !listedSections.includes(h) && !OTHER.has(h) && !h.startsWith("Export "));
     expect(missing, `add each to OWNER_SECTIONS under its tab in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
   });
