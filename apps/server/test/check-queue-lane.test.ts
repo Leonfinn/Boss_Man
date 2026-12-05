@@ -100,8 +100,8 @@ describe("merge line: a background-lane merge ages up (BOS-1803)", () => {
     const aged = await s.merge({ lane: true, minutesAgo: 200 });
     const normal = await s.merge({ minutesAgo: 5 });
     const rows = new Map((await s.q.list(s.co.id)).rows.map((r) => [r.ticketId, r]));
-    expect(rows.get(lane)!.lane).toBe("background lane: newer ordinary work goes first for up to 1 h 10 min more");
-    expect(rows.get(aged)!.lane).toBe("background lane, waited over 2 h, so now in line by when it joined");
+    expect(rows.get(lane)!.lane).toBe("background work: newer ordinary work goes first for up to 1 h 10 min more");
+    expect(rows.get(aged)!.lane).toBe("background work, waited over 2 h, so now in line by when it joined");
     expect(rows.get(normal)!.lane).toBeNull();
     await s.q.moveToFront(s.co.id, lane, "Sam");
     expect((await s.q.list(s.co.id)).rows.find((r) => r.ticketId === lane)!.lane).toBeNull(); // moved to front: no lane to explain
@@ -115,7 +115,7 @@ describe("merge line: a background-lane merge ages up (BOS-1803)", () => {
     await db.insert(settings).values({ key: "background_lane_age_minutes", value: "soon" });
     expect(await s.q.laneAge()).toBe(120);
     expect(laneWords(1, 0, 0)).toBeNull();
-    expect(laneWords(2, 0, 0)).toBe("background lane: newer ordinary work goes first");
+    expect(laneWords(2, 0, 0)).toBe("background work: newer ordinary work goes first");
   });
 });
 

@@ -90,6 +90,26 @@ p { margin: 0; }
 
 /* ---------- Layout ---------- */
 .app { min-height: 100vh; display: flex; flex-wrap: wrap; }
+/* BOS-3624: the "Skip to main content" link. It is the app's first focusable element and sits out of
+   the way (clipped, not display:none, so Tab still reaches it) until it has focus, when it drops in
+   over the top-left corner. It takes no space in .app's flex row while hidden, so no page moves. */
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -100px;
+  z-index: 100;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+.skip-link:focus { top: 8px; outline: 3px solid #fff; outline-offset: 2px; }
+/* A programmatic focus on the page body (after following the skip link) is not the start of a
+   keyboard walk, so it draws no ring; the page's own controls keep theirs. */
+.app > main:focus { outline: none; }
 /* One width for the expanded menu on every screen (BOS-2745); 240px is what it measured on Chat, where the footer's Settings label fits. */
 :root { --side-width: 240px; }
 .app > nav { flex: 1 1 var(--side-width); max-width: 100%; }
@@ -2234,12 +2254,22 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger .chat-form:has(.image-previews) textarea { height: 64px; }
   .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
   .messenger-chat { min-width: 0; }
-  .messenger-head > div { min-width: 0; flex: 1 1 auto; }
-  .messenger-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* BOS-3583: the name block is wide enough to read (160px at least) and the name wraps, so the owner sees
+     who they are talking to; Download and search drop to a second row only when they would squeeze it (a short name
+     keeps the one-row head, so the message list keeps its height), and sit right. The block is as wide as its name
+     needs, up to 200px, then the name wraps. */
+  .messenger-head { flex-wrap: wrap; }
+  .messenger-head > div { min-width: 0; flex: 0 1 auto; max-width: 200px; }
+  .messenger-head h2 { overflow-wrap: anywhere; white-space: normal; }
+  .messenger-head .btn:not(.star) { margin-left: auto; }
+  .messenger-head .btn:not(.star) + .btn { margin-left: 0; }
   .messenger-head { gap: 6px; padding: 6px 10px; }
   .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
   .messenger-head .back { min-width: 36px; padding: 0; }
+  /* On the narrowest phones the round picture goes (the name says who it is) so a short name still fits the
+     one-row head and the message list keeps its height (BOS-3365 measures this at 360x640). */
+  @media (max-width: 400px) { .messenger-head .avatar { display: none; } }
   /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
   .chat-page > .page-head { display: none; }
   .chat-page { gap: 8px; }
