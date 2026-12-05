@@ -642,16 +642,19 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
   });
 
   // BOS-835: the merge gate runs in the runner, so a server update alone leaves it on old code (BOS-690's
-  // renumbering was on main and live on the server, yet BOS-619 and BOS-708 still bounced).
-  it("names Build and update runners and the stale merge gate on a server card whose update changes runner code", async () => {
+  // renumbering was on main and live on the server, yet BOS-619 and BOS-708 still bounced). BOS-3720: on the one-click
+  // Deploy card the point lives in the question's own "after the trial" sentence, not in a repeated risk line, and the
+  // card no longer says "separate approval after this" or "Boss Man raises that card after the trial".
+  it("names Build and update runners and the stale merge gate in the question on a server card whose update changes runner code", async () => {
     const c = (ctx = await setup());
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d!.question).toContain("Settings → Server and runner → Updates → Build and update runners");
     expect(d!.question).toContain("the merge gate keeps running the old code");
-    const risks = (d!.context as { update: { risks: string[] } }).update.risks;
-    expect(risks.some((r) => r.includes("Build and update runners") && r.includes("merge gate"))).toBe(true);
+    expect(d!.question).not.toContain("separate approval after this");
+    expect(d!.question).not.toContain("Boss Man raises that card after the trial");
+    expect(d!.options[0]).toBe("Deploy, then update runners after the trial");
   });
 
   it("says nothing about the runners on a server card whose update leaves runner code alone", async () => {

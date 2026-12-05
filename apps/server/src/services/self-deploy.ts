@@ -988,8 +988,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
     if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
-    // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt.
-    if (infra ? a?.runnerChanged : deployRunnersNeeded) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.${infra ? ` Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.` : ""}`);
+    // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt. BOS-3720: on a
+    // one-click Deploy card the question's own "Choose … after the trial" sentence says this, so it isn't repeated here
+    // (and never "Boss Man asks you about it after this update's trial", which was the misleading line the owner saw).
+    if (infra && a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -1040,7 +1042,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
     const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...((infra ? a?.runnerChanged : deployRunnersNeeded) && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
-    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${(infra ? a?.runnerChanged : deployRunnersNeeded) ? ", runner code changed (separate approval after this)" : ""}`;
+    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${infra && a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
     // The heading is the card's first paragraph, so the card, its phone push and the CEO's view all lead with it.
     const lead = urgent ? `${urgent.heading}.\n\n` : "";
     // The tickets this update carries, in the owner's words (BOS-683, DR-036): the new card lists them, so

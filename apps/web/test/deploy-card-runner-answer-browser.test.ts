@@ -36,7 +36,7 @@ const card = (over: Record<string, unknown>) => ({
 
 const needed = card({
   question:
-    'Deploy Boss Man aaaaaaaa -> bbbbbbbb? 3 files changed, runner code changed (separate approval after this). The database is backed up first, then Boss Man restarts (a minute or two).\n\nAfter this, update the runners: the merge gate keeps running the old code until you do. Choose "Deploy, then update runners after the trial" to have Boss Man start that by itself once this update\'s trial is over, so you don\'t have to come back for it.',
+    'Deploy Boss Man aaaaaaaa -> bbbbbbbb? 3 files changed. The database is backed up first, then Boss Man restarts (a minute or two).\n\nAfter this, update the runners: the merge gate keeps running the old code until you do. Choose "Deploy, then update runners after the trial" to have Boss Man start that by itself once this update\'s trial is over, so you don\'t have to come back for it.',
   options: ["Deploy, then update runners after the trial", "Deploy", "Not now"],
   recommendedOption: "Deploy, then update runners after the trial",
 });
