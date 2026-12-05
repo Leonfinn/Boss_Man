@@ -14,7 +14,7 @@ lead: A check is an automatic test run of your project's code. Boss Man runs one
 
 ## Do I need checks?
 
-**No, if your company does not write code.** A company whose projects have no repository (the online folder where code is kept), such as one that writes reports or research, never runs a check. If you pick **Documents, research and writing** in the setup wizard, it leaves out the **A git token** and **Checks before merging** steps, so there is nothing to skip.
+**No, if your company does not write code.** A company whose projects have no repository (the online folder where code is kept), such as one that writes reports or research, never runs a check. Only **Code on git** in the setup wizard's "What will your team work on?" choice shows the code steps. If you pick **Documents and wiki**, **Homelab and operations** or **Media (preview)**, the wizard leaves out the **A git token** and **Checks before merging** steps, so there is nothing to skip.
 
 **No, if you would rather rely on reviews alone.** Choose **Nothing: merge after review only**. Approved work then joins the project as soon as its reviews pass. This is fine for a project with no tests, or one where a mistake is easy to put right. Checks then use no memory or processor at all.
 
@@ -81,13 +81,13 @@ How much your checks need depends on your project: a small website's tests may n
 
 - **What Boss Man plans for:** when it sizes the [runner](/guides/the-runner) (the container where your agents and checks run), Boss Man allows 2 GB for the runner itself, 1 GB for each agent and 3 GB for each check at once. This is a ceiling the runner may use, not memory set aside. The memory line in **Settings → Server and runner → Limits and checks** works it out for you, for example "This machine can run 6 agents at once, or 3 agents plus 1 check."
 - **Real example:** a full check of Boss Man's own project peaks at 3.8 to 4.7 GB, measured on a real machine. One such check needs about as much memory as four agents.
-- **A safety stop:** the **Checks** section names a per-check limit, for example "each single check is stopped with a clear message if it uses more than 6.8 GB". Boss Man's own check scripts stop a single check that goes over it, so one runaway check cannot starve the others.
+- **A safety stop, for Boss Man's own check script only:** the **Checks** section names a per-check limit, for example "each single check is stopped with a clear message if it uses more than 6.8 GB". That stop is built into the check script Boss Man uses for its own project. A check command you choose for your project is not stopped at that figure: it can keep using memory until the runner's whole memory ceiling is reached. If your tests are memory-hungry, keep **Checks at once** low, or give them their own machine with a [check worker](#check-workers-another-machine-for-checks), where **Memory limit per check** caps each check.
 
 ### Processor
 
 The **processor** (CPU) does the actual work. A machine has a number of **cores**, each able to work on one thing at a time.
 
-- **Real example:** a check of Boss Man's own project runs up to 4 test programs at once, and on a quiet machine uses about 6 cores. An agent's own program used about 0.01 cores. The processor an agent uses comes from the commands it runs, such as its own tests and builds.
+- **Real example:** a check of Boss Man's own project runs up to 4 test programs at once, and at its busiest moments can use up to about 6 cores, with less at other steps. An agent's own program used about 0.01 cores. The processor an agent uses comes from the commands it runs, such as its own tests and builds.
 - **When the processor is busy,** nothing breaks, but everything slows down. Checks share the cores with agents and with each other, so a check that takes 5 minutes on a quiet machine can take 20 when agents are busy too.
 
 ### Time
@@ -174,7 +174,7 @@ If a worker goes offline, its checks go back in line and run on your main machin
 | What you see | What it means | What to do |
 |---|---|---|
 | A task stays **Being checked** for a long time | Its quick check is waiting for a free slot | Open **Merge queue → Quick checks** to see its place. If checks often wait, see [Your choices](#your-choices). |
-| **Idle check capacity.** on the Quick checks tab | A slot is free but a waiting check is not taking it; the tab says why | Usually nothing: Boss Man tells the CEO after 5 minutes and you after 30. |
+| **Idle check capacity.** on the Quick checks tab | A slot is free but a waiting check is not taking it; the tab says why | Usually nothing. After 5 minutes Boss Man raises it as stuck work with your infrastructure engineer, and with the CEO if it is not dealt with, so someone finds out why. You are not paged for it. |
 | Checks are slow: the **How long** column keeps growing | The machine's processor is shared with busy agents and other checks | Lower **Checks at once** or **Agents at once**, use a lighter check command, or add a check worker. |
 | "The check ran past its time limit and was stopped." | The check took more than 30 minutes (quick) or 90 (merge) | If it happens once on a busy machine, the agent simply tries again. If it keeps happening, the check command is too slow for the machine: split it as in [Choosing a good check command](#choosing-a-good-check-command). |
 | A check result says it was killed, or "stopped before it reported" | Usually the machine ran out of memory | Lower **Checks at once**, or give the machine more memory. On a check worker, also see the red **Memory** warning on its card. |
