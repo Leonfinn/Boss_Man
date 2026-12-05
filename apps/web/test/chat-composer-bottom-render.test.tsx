@@ -4,10 +4,10 @@ import { API, launch, startVite, stubApi, type Browser, type Server } from "./re
 // BOS-3675: the chat message box sat high in the card with a large blank band below it (owner's Brave, 5 Dec; the
 // screenshot has no "Chat" heading, so the pop-up window was phone-width). On a phone the open thread's card fills
 // the window but its message list was capped at 55dvh, so the list stopped early and the composer floated mid-card
-// with the gap under it. The list now fills the card on an open thread. This mounts the real app with a short
-// conversation (the owner's: two replies and one message), and a long one, and measures at the owner's devices
-// (Brave 1667x724, Safari 1550x1611) and a 390px phone, with 4 attachments and at a short 724px window. Skipped,
-// not failed, where no browser or Vite is installed. Screenshots go to BOSSMAN_SCRATCH, never the repo.
+// with the gap under it. The list now fills the card on an open thread. This mounts the real app through Vite, so it
+// loads the real apps/web/src/styles.css, and drives playwright's chromium to measure box geometry: at the owner's
+// devices (Brave 1667x724, Safari 1550x1611) and a 390px phone, with 4 attachments and at a short 724px window.
+// Skipped, not failed, where no browser or Vite is installed. Screenshots go to BOSSMAN_SCRATCH, never the repo.
 
 const browser: Browser | null = await launch();
 const server: Server | null = await startVite();
