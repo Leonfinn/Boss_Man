@@ -36,8 +36,8 @@ import type { Db } from "../db/client.js";
 import { activity, agentSkills, agents, companies, costEvents, decisions, projects, retros, reviewRequests, runs, settings, skillProposals, skills as skillsTable, ticketReviews, tickets, watchdogFlags, wikiPages, wikiRevisions, workflowChanges } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkPolicy, legacyMarks } from "./review-policy.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonLine } from "./project-brief.js";
-import { serialiseWrite } from "./wiki.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonLine } from "./project-brief.js";
+import { COMPANY_LESSONS_SLUG, serialiseWrite } from "./wiki.js";
 import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
 import type { skillProposalsService } from "./skill-proposals.js";
@@ -538,7 +538,7 @@ export function retroService(
       });
       let decisionId: string | undefined;
       if (input.lever === "lesson") {
-        const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note.`;
+        const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Tick "Every project in this company" to keep it for every project in the company instead.`;
         const [row] = await db
           .insert(decisions)
           .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
@@ -958,6 +958,13 @@ export function retroService(
         const changedSince = installed.proposal ? hashFiles(installed.skill.files).bundleHash !== installed.proposal.bundleHash : after.skillUpdatedAt ? installed.skill.updatedAt.toISOString() !== after.skillUpdatedAt : false;
         if (changedSince) return moved(`The playbook ${installed.skill.name}`);
       } else if (c.lever === "lesson") {
+        // BOS-3462: a company-wide lesson lives on the company, not a project's brief.
+        const [d] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, c.decisionId ?? ""));
+        const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
+        if (company) {
+          if (!(await companyLessons(db, c.companyId)).includes(after.lesson)) return "The lesson is no longer among the company's lessons, so there is nothing to drop. Choose Keep.";
+          return null;
+        }
         const page = await lessonsPageRow(db, c.companyId, c.targetRole!.slice("project:".length));
         if (!page || !lessonsFrom(page.body).includes(after.lesson)) return "The lesson is no longer in the brief's Lessons section, so there is nothing to drop. Choose Keep.";
       }
@@ -1010,6 +1017,17 @@ export function retroService(
           }
         }
       } else if (c.lever === "lesson") {
+        const [d] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, c.decisionId ?? ""));
+        const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
+        if (company) {
+          // A company-wide lesson is a list on the company's row, not page text; drop it there, under the same queue.
+          await serialiseWrite(async () => {
+            const [row] = await db.select().from(wikiPages).where(and(eq(wikiPages.companyId, c.companyId), eq(wikiPages.slug, COMPANY_LESSONS_SLUG)));
+            if (!row) return;
+            await db.update(wikiPages).set({ companyLessons: row.companyLessons.filter((l) => l !== after.lesson), updatedAt: now() }).where(eq(wikiPages.id, row.id));
+          });
+          return;
+        }
         // Queued with every wiki write, so the version saved below matches what the page held (BOS-496).
         await serialiseWrite(async () => {
           const page = await lessonsPageRow(db, c.companyId, c.targetRole!.slice("project:".length));
@@ -1034,10 +1052,17 @@ export function retroService(
         return;
       }
       const projectId = c.targetRole!.slice("project:".length);
-      const page = await lessonsPageRow(db, c.companyId, projectId);
       const written = normalizeLesson(answer === LESSON_EDIT ? (note ?? "") : ((c.after as { lesson: string }).lesson));
-      // shortcut: a full Lessons section raises a "which line goes" decision and this change stays proposed; upgrade if that is common.
-      if (!page || !lessonsFrom(page.body).includes(written)) return;
+      // The line lands where the answer's scope put it (BOS-3462): the company's lessons when the owner ticked it, else the project brief.
+      const [d] = await db.select({ context: decisions.context }).from(decisions).where(eq(decisions.id, decisionId));
+      const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
+      if (company) {
+        if (!(await companyLessons(db, c.companyId)).includes(written)) return;
+      } else {
+        const page = await lessonsPageRow(db, c.companyId, projectId);
+        // shortcut: a full Lessons section raises a "which line goes" decision and this change stays proposed; upgrade if that is common.
+        if (!page || !lessonsFrom(page.body).includes(written)) return;
+      }
       const t = now();
       // The CEO may have edited the wording: Revert has to find the line that is in the brief.
       await db.update(workflowChanges).set({ status: "applied", after: { lesson: written }, appliedAt: t, checkDueAt: new Date(t.getTime() + CHECK_AFTER_DAYS * DAY), ...(reason ? { reason, decidedBy: "ceo" as const } : {}) }).where(eq(workflowChanges.id, c.id));
