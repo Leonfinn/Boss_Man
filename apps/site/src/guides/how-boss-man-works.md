@@ -24,7 +24,7 @@ A project is one stream of work with its own task board, such as "Client reports
 
 A task is one piece of work in a project. Each task has a title, a description, a risk level and up to 10 "Done when" lines that say what finished means. Agents and some pages also call a task a ticket: it means the same thing.
 
-A task is always in one of six states: backlog, ready, in progress, blocked, review or done. See [Tasks and the board](/guides/tasks-and-the-board) for how to write a good task and what each column means.
+A task is always in one of seven states: backlog, ready, in progress, blocked, review, watching or done. Watching means the work is merged and Boss Man is waiting for its after-merge checks; the board shows a **Watching** column only when a task is in it. See [Tasks and the board](/guides/tasks-and-the-board) for how to write a good task and what each column means.
 
 ## Features, tasks and sub-tasks
 

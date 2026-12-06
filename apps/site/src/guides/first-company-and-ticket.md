@@ -3,7 +3,7 @@ title: Your first company and task
 description: Use the setup wizard to create a company, say what your team works on, connect your Claude account, start a first task and hire your first agent. Code is optional.
 group: Start here
 order: 3
-lead: This guide uses the setup wizard to create a company, connect your Claude account and start a first task. A team that works on documents and research sees six steps. A team that works on code sees two more. You can skip any step.
+lead: This guide uses the setup wizard to create a company, connect your Claude account and start a first task. A team that works on documents and research sees seven steps. A team that works on code sees two more, nine in all. You can skip any step.
 ---
 
 :::note Before you start
@@ -12,13 +12,13 @@ You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) a
 
 ![Your first half hour: create the company and its project, connect the runner and your accounts, add a first task, hire your first agent, then add more tasks.](/img/first-half-hour.svg =1160x420 narrow=/img/first-half-hour-narrow.svg:360x1040 "The first half hour, from the setup wizard to your first agent and tasks.")
 
-The top of each wizard page says which step you are on, for example "Step 2 of 6".
+The top of each wizard page says which step you are on, for example "Setting up · step 2 of 7". Below it, a numbered list of the steps lets you go back to any of them.
 
 ## Your company
 
 Type a **Company name** and a sentence or two under **What it's for**, for example "We write market research reports for small shops". The CEO, the agent in charge of your company, plans the work from this. See [The CEO](/guides/the-ceo). Choose **Create the company**, then **Next**.
 
-Boss Man creates the company's CEO agent and a paused Wiki Maintainer. If the launcher is on (the image install always turns it on, and the build install sets `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man#build-from-source) shows), Boss Man also starts the company's runner. If it is off, you start the runner yourself at the runner step.
+Boss Man creates the company's CEO agent and a paused Wiki Maintainer. The runner is your agents' workspace. If Boss Man's runner starter (the launcher) is on, Boss Man also starts the company's runner for you. The image install always turns the launcher on. The build install turns it on with one line, `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man#build-from-source) shows. If it is off, you start the runner yourself at the workspace step.
 
 ## What will your team work on?
 
@@ -29,7 +29,7 @@ Pick your company's purpose, one of four:
 - **Homelab and operations**: the agents change the machines and services you run at home.
 - **Media (preview)**: the agents prepare writing and designs. Large files such as video are handed over as links for now.
 
-The purpose fills in a list of toggles for the company, such as whether this guide shows the git and checks steps and which roles the Hire form lists first. Only **Code on git** shows the **A git token** and **Checks before merging** steps. You can change the purpose, or any toggle on its own, later in **Settings → Company → Purpose and toggles**. There, a new purpose first lists the toggles it would change, and nothing changes until you confirm.
+The purpose sets a list of on and off switches for the company, called toggles, such as whether the wizard shows the git and checks steps and which roles the **Hire** form on the **Agents** page lists first. Only **Code on git** shows the **A git token** and **Checks before merging** steps. You can change the purpose, or any toggle on its own, later in **Settings → Company → Purpose and toggles**. There, a new purpose first lists the toggles it would change, and nothing changes until you confirm.
 
 ### Your starter team
 
@@ -70,36 +70,39 @@ Times are your server's time. Each job waits in **Backlog** and nobody is woken 
 
 To change a job's schedule, open the task, set **Repeats** under **Regular job** and choose **Save schedule**. To stop it for a while, choose **Pause schedule**. Boss Man makes each job only once, so a job you delete does not come back. A company that has not picked a purpose gets none of these. It gets them when you pick one.
 
+## How do you want to connect your first agent?
+
+Your agents need an account to run on, and that account is what you pay for their work. This step lists every way to connect, one row each: **Claude Pro or Max plan**, **Anthropic API key**, **ChatGPT plan**, **OpenAI API key**, **Ollama Cloud plan**, **Ollama Cloud API key**, **Synthetic**, **OpenRouter** and **Other API provider**. Pick the one you already have, and it opens with its own short steps. To choose between a Claude plan and an API key, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
+
+- **Claude Pro or Max plan**: on your own computer, install Claude Code, then run `claude setup-token`. It prints a setup token. Paste it into **The setup token** and choose **Save and connect**.
+- **An API key** (Anthropic, OpenAI, Ollama Cloud, Synthetic or OpenRouter): make the key on the provider's website, as the row's steps say. Paste it into the box, for example **Anthropic key**, and choose **Save and connect**.
+- **ChatGPT plan** or **Ollama Cloud plan**: you sign in to these in their own tool on the computer the runner runs on, as the row's steps say. Choose **Pay for the CEO with** that plan.
+- **Other API provider** (Amazon Bedrock, Microsoft Foundry or an LLM gateway): these need more than one value, so the row sends you to **Settings → Secrets** instead.
+
+A saved key or token also pays for the CEO, so the **What pays for the CEO** step is done for you. The step then shows **Connected** and names the account your agents can run on. If it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.
+
+Paste tokens and keys only into these forms. Never paste one into a chat, a task or the wiki, because agents can read those.
+
 ## The runner
 
-The runner is your agents' workspace: a separate, locked-down space where they work. Wait for it to say **Connected**. This can take up to a minute. If it says **Not connected**, choose **Start the runner**. To find out more, see [Your agents' workspace (the runner)](/guides/the-runner).
-
-## Claude
-
-Your agents need a Claude account: a Claude plan or an API key. To choose one, and for every step on a Mac or Windows, see [Connect a Claude account: plan or API key?](/guides/connect-a-claude-account)
-
-For a plan: on your own computer, install Claude Code, then run `claude setup-token`. It prints a code for your Claude plan. In the wizard, paste the code into **Claude sign-in code** and choose **Save the code**. This also sets up what pays for the CEO.
-
-Using another account? Open **Use an API key instead**, choose its kind under **Add**, such as **OpenRouter API key**, **Ollama Cloud API key** or **Synthetic API key**, paste the key and save. At the **What pays for the CEO** step, pick the matching provider. If it is not a Claude account, change the CEO's agent to OpenCode or Codex on the **Agents** page.
-
-Paste codes and keys only into these forms. Never paste one into a chat, a task or the wiki, because agents can read those.
+The runner is your agents' workspace: a separate, locked-down space where they work. The wizard calls this step **Your agents' workspace**. Wait for it to say **Connected**. This can take up to a minute. If it says **Not connected**, choose **Start the runner**. To find out more, see [Your agents' workspace (the runner)](/guides/the-runner).
 
 ## A git token (code companies only)
 
-The wizard shows this step only if you picked **Code in a git repository**. A git token lets agents save work to your repository. Choose **Git token (GitHub or Gitea)** under **Add**.
+The wizard shows this step only if you picked **Code on git**. A git token lets agents save work to your repository.
 
 - On GitHub, make a fine-grained personal access token for only the repositories this company works on, with Contents, Pull requests, Workflows and Actions set to read and write. The wizard's **How do I get a token?** lists every step.
 - On Gitea, open **Settings > Applications > Generate New Token** and give it repository Read and Write.
 
-Paste it, save, and choose **Check the token against** your project. You should see "The token can read and push to the repo." Step-by-step help and what to do when it expires are in [Git token](/guides/checks-and-check-workers#git-token).
+Paste it into **Git token**, choose **Save the token**, then choose **Check the token against** your project. You should see "The token can read and push to the repo." Step-by-step help and what to do when it expires are in [Git token](/guides/checks-and-check-workers#git-token).
 
 ## Checks before merging (code companies only)
 
-The wizard shows this step only if you picked **Code in a git repository**. A check is an automatic test Boss Man runs on finished code before it joins the project. Under **Before merging, Boss Man will**, choose the command Boss Man runs before it merges approved work. Boss Man suggests one from your repository. Choose **Re-detect** if the list looks generic. To find out whether you need a check at all, see [Checks and check workers](/guides/checks-and-check-workers).
+The wizard shows this step only if you picked **Code on git**. A check is an automatic test Boss Man runs on finished code before it joins the project. Under **Before merging, Boss Man will**, choose the command Boss Man runs before it merges approved work. Boss Man suggests one from your repository. Choose **Re-detect** if the list looks generic. To find out whether you need a check at all, see [Checks and check workers](/guides/checks-and-check-workers).
 
 ## What pays for the CEO
 
-If you saved a Claude sign-in code at the Claude step, this step is already done, and **Next** skips it. Otherwise, under **Funding sources**, name your plan, for example "Claude Max", and choose a **Kind**. Choose **Add funding source**, then pick it under "The CEO runs on". Boss Man uses this to track cost and quota. To learn about limits and where to see spend, see [What agents cost](/guides/what-agents-cost).
+If you saved a token or key at the connect step, this step is already done, and **Next** skips it. Otherwise, under **Funding sources**, name your plan, for example "Claude Max", and choose a **Kind**. Choose **Add funding source**, then pick it under "The CEO runs on". Boss Man uses this to track cost and quota. To learn about limits and where to see spend, see [What agents cost](/guides/what-agents-cost).
 
 ## A first task
 
@@ -110,7 +113,9 @@ Type a **Title** and, under **Description**, say what you want back. For example
 - Documents: "Compare the three biggest garden centres near us and write a one-page summary".
 - Code: "Read the repo and propose a roadmap".
 
-Tick **Give it to** your CEO **now (it starts straight away)**. The box shows your CEO's name, which is "CEO" unless you changed it. Choose **Add the task to** your project. Then choose **Finish**.
+Tick **Give it to** your CEO **now (it starts straight away)**. The box shows your CEO's name, which is "CEO" unless you changed it. Choose **Add the task to** your project.
+
+The last step, **Before you go**, lists what is ready and what still stops agents starting, with **Fix this** beside each gap. Choose **Leave setup for now** to close the wizard.
 
 :::worked
 A run shows under **Activity > Runs** in the sidebar, and the task moves on the board. If no run shows, see "If nothing starts" below.

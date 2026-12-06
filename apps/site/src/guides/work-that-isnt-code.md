@@ -19,7 +19,7 @@ With that choice, the wizard has seven steps:
 2. **What will your team work on?**: your purpose, the starter team and the first project.
 3. **How do you want to connect your first agent?**: the account your agents run on. See [Connect a Claude account](/guides/connect-a-claude-account).
 4. **Your agents' workspace**: the runner. Wait for **Connected**.
-5. **What pays for the CEO**: done for you if you saved a Claude sign-in code or an API key in step 3.
+5. **What pays for the CEO**: done for you if you saved a Claude setup token or an API key in step 3.
 6. **First task**: what you want back, given to your CEO.
 7. **Before you go**: what is ready, and what still stops agents starting.
 
