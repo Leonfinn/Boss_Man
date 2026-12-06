@@ -13,7 +13,7 @@ Use a virtual machine (VM), not an LXC container. Boss Man's network guard needs
 ## Install from ready-made images
 
 {{> install/what-you-need}}
-- a Proxmox VE server with room for a new VM: at least 4 GB of memory for it (size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need)), and 100 GB or more of disk.
+- a Proxmox VE server with room for a new VM: at least 8 GB of memory for it, 16 GB for the default settings (size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need)), and 100 GB or more of disk.
 
 ### 1. Make the virtual machine
 

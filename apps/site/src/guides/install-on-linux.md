@@ -11,7 +11,7 @@ lead: This page takes you from a 64-bit Linux machine to the Boss Man web page i
 ## Install from ready-made images
 
 {{> install/what-you-need}}
-- a 64-bit Linux machine (x86-64 or arm64) with at least 4 GB of memory, kernel 5.19 or newer. Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+- a 64-bit Linux machine (x86-64 or arm64) with at least 8 GB of memory (16 GB for the default settings), kernel 5.19 or newer. Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
 ### 1. Open a terminal on the machine
 
