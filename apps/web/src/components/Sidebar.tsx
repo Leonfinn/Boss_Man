@@ -274,7 +274,7 @@ export function Sidebar(props: {
   const needsOwner = props.decisions.filter((d) => !d.waiting).filter((d) => !props.current || d.companyId === props.current.id).length;
   const badgeCount = props.decisionsTally ? props.decisionsTally.open : needsOwner;
   const isCurrent = (id: string) => props.active === id || ((props.active === "tickets" || props.active === "board") && id === "projects");
-  const label = ALL_ITEMS.find((i) => isCurrent(i.id))?.label ?? "Menu";
+  const label = ALL_ITEMS.find((i) => isCurrent(i.id))?.label ?? null; // BOS-3842: null on a page that is not in the menu, so the button reads "Menu", not "Menu, Menu"
   // R43 (BOS-1716): every badge's words come from the one label list (@boss-man/shared owner-figures), so the
   // badge reads exactly as the page, banner and dashboard write the same figure.
   const badge = (n: Item) =>
@@ -308,7 +308,7 @@ export function Sidebar(props: {
         <CompanySwitcher companies={props.companies} current={props.current} waiting={waiting} onPick={props.onPickCompany} onCreate={props.onCreateCompany} />
         <button type="button" className="menu-toggle" aria-expanded={menu} aria-controls="nav-groups" onClick={() => setMenu((m) => !m)}>
           <MenuIcon size={20} strokeWidth={1.75} aria-hidden="true" />
-          <span className="sr-only">{menu ? "Close menu" : `Menu, ${label}`}</span>
+          <span className="sr-only">{menu ? "Close menu" : label ? `Menu, ${label}` : "Menu"}</span>
         </button>
         {/* BOS-2192: opens the search box, for touch screens with no Ctrl+K. */}
         <SearchButton />
