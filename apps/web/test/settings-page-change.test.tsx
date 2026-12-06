@@ -1,21 +1,23 @@
 // @vitest-environment jsdom
 // BOS-3806 (from the BOS-3797 accessibility walk): choosing a Settings page by keyboard must move focus to the
 // page's title, so the next Tab reaches the page's own controls instead of starting again at "Skip to main
-// content". The shell rebuilds Settings on every change (`<PageGuard key={route}>`), so the page must move focus
-// on every draw, not only when a memory of the last page differs. And every page must name itself in the tab
+// content". The shell rebuilds Settings on every change (`<PageGuard key={route}>`), so the page keeps "which page
+// was shown" for the whole app, not in a memory the rebuild resets. And every page must name itself in the tab
 // (WCAG 2.4.2): "Settings: <page> · <company>" for Settings, "<page> · Boss Man" for the rest.
 import { cleanup, render } from "@testing-library/react";
 import { useEffect } from "react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Company } from "../src/api";
 import { pageTitle, PageGuard } from "../src/App";
-import { Settings } from "../src/pages/Settings";
+import { Settings, resetSettingsPageMemory } from "../src/pages/Settings";
 import { SETTINGS_PAGES } from "../src/pages/Settings";
 import { SETTINGS_PAGE_TITLES, SETTINGS_PAGE_IDS } from "../src/pages/settings-redirect";
 
+beforeEach(() => resetSettingsPageMemory());
 afterEach(() => {
   cleanup();
   document.title = "";
+  resetSettingsPageMemory();
 });
 
 const company = { id: "c1", name: "Fernleaf Studio", mission: null, paused: false, agents: [] } as Company;
@@ -29,51 +31,53 @@ function TitleFor({ route }: { route: string[] }) {
   return null;
 }
 
-describe("Settings focus follows the page (BOS-3806)", () => {
-  for (const id of SETTINGS_PAGE_IDS) {
-    it(`focuses the ${id} page's title when the shell rebuilds Settings for it`, () => {
-      const route = ["settings", "c1", id];
-      const { container } = render(
-        <PageGuard key={route.join("/")}>
-          <Settings key={route.join("/")} companies={[company]} companyId="c1" tab={id} go={noop} onChanged={noop} />
-        </PageGuard>,
-      );
-      expect(document.activeElement).not.toBe(document.body);
-      expect(document.activeElement).toBe(container.querySelector("h1"));
-      cleanup();
-    });
-  }
+/** One Settings address as the shell draws it: a new `<PageGuard key={route}>` per address, so a change remounts it. */
+function shell(route: string[]) {
+  const tab = route[2];
+  return (
+    <PageGuard key={route.join("/")}>
+      <Settings companies={[company]} companyId="c1" tab={tab} go={noop} onChanged={noop} />
+    </PageGuard>
+  );
+}
 
-  it("focuses the menu's own title when the address is the bare Settings menu (the back link's landing)", () => {
-    for (const route of [["settings"], ["settings", "c1"]]) {
-      const { container } = render(
-        <PageGuard key={route.join("/")}>
-          <Settings companies={[company]} companyId="c1" tab={undefined} go={noop} onChanged={noop} />
-        </PageGuard>,
-      );
-      const title = container.querySelector("h1");
-      expect(title?.textContent).toBe("Settings");
-      expect(document.activeElement).toBe(title);
+describe("Settings focus follows a page change, not a landing (BOS-3806)", () => {
+  it("leaves focus where the browser put it on the first draw of a page opened from the address bar", () => {
+    for (const id of SETTINGS_PAGE_IDS) {
+      // Nothing has been shown yet: an address typed in or a reload is a landing, and must not steal focus.
+      resetSettingsPageMemory();
+      render(shell(["settings", "c1", id]));
+      expect(document.activeElement, `${id}: a landing moved focus`).toBe(document.body);
       cleanup();
     }
+    resetSettingsPageMemory();
+    const { container } = render(shell(["settings"]));
+    expect(container.querySelector("h1")?.textContent).toBe("Settings");
+    expect(document.activeElement, "the menu landing moved focus").toBe(document.body);
+  });
+
+  it("focuses the new page's title when the address changes, for every Settings page and the menu", () => {
+    // Land on Funding first (a landing), then every change moves focus to the new title.
+    const first = render(shell(["settings", "c1", "funding"]));
+    for (const id of [...SETTINGS_PAGE_IDS, ""] as const) {
+      const route = id ? ["settings", "c1", id] : ["settings"];
+      if (id === "funding") continue; // the landing above
+      first.rerender(shell(route));
+      const title = document.querySelector(".page-head h1");
+      expect(title, `${id || "menu"}: no title drawn`).toBeTruthy();
+      expect(document.activeElement, `${id || "menu"}: focus is not on the new page's title`).toBe(title);
+    }
+    cleanup();
   });
 
   it("does not move focus when the page is redrawn for the same address", () => {
-    const route = ["settings", "c1", "funding"];
-    const page = (key: string) => (
-      <PageGuard key={key}>
-        <Settings companies={[company]} companyId="c1" tab="funding" go={noop} onChanged={noop} />
-      </PageGuard>
-    );
-    const { rerender, container } = render(page(route.join("/")));
-    const title = container.querySelector("h1");
-    expect(document.activeElement).toBe(title);
-    // The owner moves on to a control in the page; a poll's redraw must not pull focus back to the title.
+    render(shell(["settings", "c1", "funding"]));
+    // Now shown: a change to another page moves focus, then a redraw for the same address must leave it alone.
+    const { rerender, container } = render(shell(["settings", "c1", "secrets"]));
     const input = container.querySelector<HTMLElement>(".set-find input")!;
     input.focus();
-    rerender(page(route.join("/")));
+    rerender(shell(["settings", "c1", "secrets"]));
     expect(document.activeElement).toBe(input);
-    expect(document.activeElement).not.toBe(title);
   });
 });
 

@@ -504,6 +504,23 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
         await page.goto(`${base}/#/settings/c1/funding`);
         await page.waitForSelector(".set-page", { timeout: waitMs() });
       }
+      // A Settings address opened from the address bar (a fresh page, a reload, a bookmark) is a landing: it must not
+      // steal focus from where the browser put it (BOS-3806 criterion 3), and the tab still names the page.
+      for (const id of ["funding", "secrets", "email"]) {
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/settings/c1/${id}`);
+        await page.waitForSelector(".set-page", { timeout: waitMs() });
+        // Give the page's own effect a frame to run (a mistaken focus move would happen here).
+        await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0)))));
+        const landing = await page.evaluate(() => {
+          const a = document.activeElement;
+          const h1 = document.querySelector(".page-head h1");
+          return { isBody: a === document.body, onTitle: !!h1 && a === h1, title: document.title };
+        });
+        await shot(`landing-${id}`);
+        expect(landing.onTitle, `${vp.name}/${id}: opening the address from the address bar moved focus to the title`).toBe(false);
+        expect(landing.title, `${vp.name}/${id}: landing tab`).toBe(`Settings: ${{ funding: "Funding", secrets: "Secrets", email: "Email" }[id]} · ${company.name}`);
+      }
       // Settings pages name themselves too (the other routes' titles are in settings-page-change.test.tsx, which needs
       // no browser), and the menu is not left with a page's name.
       for (const [route, title] of [
