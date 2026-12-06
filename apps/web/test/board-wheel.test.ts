@@ -407,14 +407,23 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
     }
   });
 
-  it.each([
-    { label: "full board, owner's desktop", size: desktop, short: false },
-    { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
-    // The owner's desktop width in a Safari window shorter than the page (the BOS-3685 screenshot's
-    // window was 1145 px; shorter still here so even the one-card board can be scrolled down).
-    { label: "short filtered board, owner's desktop", size: { width: desktop.width, height: 600 }, short: true },
-    { label: "short filtered board, owner's foldable", size: { width: 1667, height: 600 }, short: true },
-  ])("sideways still works ($label), at the top and scrolled down: swipes, shift+wheel and the scrollbar reach the columns past the edge, and the page stays put", async ({ size, short }) => {
+  // One test per board and per page position (BOS-3828): one test for both positions was ~50 wheel
+  // turns, 20 s here but over the 150 s limit on a busy GitHub runner (the 6 Dec main run timed out;
+  // on one CPU shared with 9 busy loops it takes 83 s). Half the turns each keeps the same
+  // coverage and the same limit.
+  it.each(
+    [
+      { label: "full board, owner's desktop", size: desktop, short: false },
+      { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
+      // The owner's desktop width in a Safari window shorter than the page (the BOS-3685 screenshot's
+      // window was 1145 px; shorter still here so even the one-card board can be scrolled down).
+      { label: "short filtered board, owner's desktop", size: { width: desktop.width, height: 600 }, short: true },
+      { label: "short filtered board, owner's foldable", size: { width: 1667, height: 600 }, short: true },
+    ].flatMap((b) => [
+      { ...b, where: "at the top", down: false },
+      { ...b, where: "scrolled down", down: true },
+    ]),
+  )("sideways still works ($label), $where: swipes, shift+wheel and the scrollbar reach the columns past the edge, and the page stays put", async ({ size, short, down }) => {
     // Why the BOS-1915 version missed BOS-3685 ("I need to be right at the top"):
     //  - it only tried sideways input with the page at the top, over one card of a full board;
     //  - it sent each swipe as one big clean tick. A real swipe wobbles: it opens with, or passes
@@ -436,7 +445,7 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
       const m = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return { maxLeft: b.scrollWidth - b.clientWidth, maxY: document.documentElement.scrollHeight - window.innerHeight }; });
       expect(m.maxLeft, "the columns must run off the right edge, as the owner's do").toBeGreaterThan(100);
       expect(m.maxY, "the page must be scrollable, so 'scrolled down' is a real position").toBeGreaterThan(40);
-      for (const y of [0, Math.min(400, Math.round(m.maxY / 2))]) {
+      for (const y of [down ? Math.min(400, Math.round(m.maxY / 2)) : 0]) {
         for (const area of ["card", "lane header", "empty lane text", "below a short lane"] as const) {
           await setScroll(page, { y, left: 0 });
           const p = await areaPoint(page, area);
