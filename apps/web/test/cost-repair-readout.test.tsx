@@ -60,6 +60,19 @@ describe("Settings → Projects → Cost correction (BOS-3415)", () => {
     await screen.findByText("2026-11");
   });
 
+  it("does not render an empty table for an answer with neither report nor audit, and retries", async () => {
+    let empty = true;
+    vi.stubGlobal("fetch", vi.fn(async () => (empty ? json({ figuresAt: null, held: null }) : json(readout))));
+    render(<CostRepairReadout p={project} />);
+    // The quiet server's reply has neither report nor audit: that is not the readout, so show the error with Retry.
+    await screen.findByText(/Couldn't load the cost correction's figures/);
+    expect(screen.queryByRole("table")).toBeNull();
+    empty = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("2026-11");
+    expect(screen.getByRole("table")).toBeTruthy();
+  });
+
   it("loads once, not on a timer", async () => {
     const fetch = vi.fn(async () => json(readout));
     vi.stubGlobal("fetch", fetch);
