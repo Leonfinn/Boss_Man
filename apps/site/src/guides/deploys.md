@@ -17,7 +17,7 @@ A deploy target is a place where agents may put their work live, such as "Produc
 | Kind | Address, for example |
 |---|---|
 | **SSH host** | `deploy@example.com` |
-| **Docker endpoint** | `tcp://socket-proxy:2375` |
+| **Docker endpoint** (a Docker program reached over the network) | `tcp://socket-proxy:2375` |
 | **Git remote** | `https://git.example.com/you/app.git` |
 
 An agent can only deploy to a target you added. Without a target, nothing goes live.
@@ -30,7 +30,7 @@ You choose this for each target:
 - **Requires approval** (tick box): you approve every deploy, without the staging rule.
 - **Neither**: a deploy starts straight away, with no card.
 
-When a deploy needs you, an **Approval** card comes to Decisions, such as "Sam wants to deploy main (ships 3f2a9c1) to Production (production)." Choose **Approve** or **Reject**.
+When a deploy needs you, an **Approval** card comes to Decisions, such as "Sam wants to deploy main (ships 3f2a9c1) to Production (production)." The short code after "ships" names the exact saved version of the work (a commit) that would go live. Choose **Approve** or **Reject**.
 
 ## Add a deploy target
 
