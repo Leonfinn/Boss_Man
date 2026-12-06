@@ -26,7 +26,7 @@ export const OWNER_CONTROLS = {
     "Edit", "Edit shortcuts",
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
-    "Switch company", "Create", "Creating", "New company", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
+    "Switch company", "Create company", "Creating", "New company", "No purpose for now", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
     "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
@@ -104,6 +104,9 @@ export const OWNER_CONTROLS = {
     "Select", "Done selecting", "Backlog", "Ready", "Blocked", "Assign", "Priority 1 on", "Priority 1 off", "Clear",
     // The toolbar's CSV of the tickets shown (BOS-2258).
     "Download CSV",
+    // BOS-3864: a new company with no purpose shows the starter-team card on its first screen (the board), so the
+    // same hire button and busy label Setup lists appear here too.
+    "Hire the starter team", "Hiring",
   ],
   Ticket: [
     // BOS-3263: a regular job's schedule panel.
