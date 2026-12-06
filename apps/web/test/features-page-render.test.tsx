@@ -136,19 +136,19 @@ const open = async (hash: string, vp: { width: number; height: number }, extra: 
 };
 
 /** The focused element after the edit form opens: its id and accessible name, as the browser sees it. */
-function focused() {
+function focused(): { tag: string | null; id: string | null; label: string | null; isBody: boolean } {
   const el = document.activeElement as HTMLElement | null;
   return {
     tag: el?.tagName.toLowerCase() ?? null,
     id: el?.id ?? null,
-    label: el?.getAttribute("aria-label") ?? (el?.id ? document.querySelector(`label[for="${el.id}"]`)?.textContent : null),
+    label: el?.getAttribute("aria-label") ?? (el?.id ? document.querySelector(`label[for="${el.id}"]`)?.textContent ?? null : null),
     isBody: el === document.body || el === document.documentElement,
   };
 }
 
 /** Every status chip as painted: text, background, opacity, contrast (WCAG), and whether it fits the page. Fades the
  * zero-count chips when `fault` is set, the way the fault did. */
-function readChips(fault: boolean) {
+function readChips(fault: boolean): Array<{ text: string; ratio: number; inside: boolean }> {
   const all = [...document.querySelectorAll("button.chip")] as HTMLElement[];
   const nums = (s: string) => (s.match(/[\d.]+/g) ?? []).map(Number);
   const lin = (c: number) => {
@@ -206,7 +206,7 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
         const bar = page.getByRole("img", { name: "Demand 3" });
         await expect(bar.count()).resolves.toBeGreaterThanOrEqual(1);
         // A plain span with an aria-label (the fault) is refused by axe; the fix gives it a role.
-        const named = await bar.first().evaluate((el) => ({ role: el.getAttribute("role"), label: el.getAttribute("aria-label") }));
+        const named = await bar.first().evaluate((el: HTMLElement) => ({ role: el.getAttribute("role"), label: el.getAttribute("aria-label") }));
         expect(named.role).toBe("img");
         expect(named.label).toBe("Demand 3");
         await saveShot(`features-bar-${d.name}.png`, page);
@@ -219,7 +219,7 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
       const page = await open("#/features/c1/f1", d.viewport, { hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.getByRole("button", { name: /^All \d/ }).waitFor({ state: "visible", timeout: 15_000 });
-        const rows = await page.evaluate(readChips, false);
+        const rows = (await page.evaluate(readChips, false)) as Array<{ text: string; ratio: number; inside: boolean }>;
         expect(rows.length).toBeGreaterThan(5);
         for (const r of rows) {
           expect(r.ratio, `chip "${r.text}" contrast`).toBeGreaterThanOrEqual(4.5);
@@ -229,7 +229,7 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
         expect(scroll).toBeLessThanOrEqual(1);
         await saveShot(`features-chips-${d.name}.png`, page);
 
-        const faulty = (await page.evaluate(readChips, true)).filter((r) => /\b0$/.test(r.text));
+        const faulty = ((await page.evaluate(readChips, true)) as Array<{ text: string; ratio: number; inside: boolean }>).filter((r) => /\b0$/.test(r.text));
         expect(faulty.length).toBeGreaterThan(0);
         expect(Math.min(...faulty.map((r) => r.ratio))).toBeLessThan(4.5);
       } finally {
