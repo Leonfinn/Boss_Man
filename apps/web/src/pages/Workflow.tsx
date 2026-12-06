@@ -146,7 +146,7 @@ function StateWaitsSection({ w }: { w: StateWaits }) {
       </details>
       {w.timed ? (
         <>
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Where tickets wait, table, scrolls sideways">
             <table>
               <thead>
                 <tr>
@@ -304,7 +304,7 @@ function Retro({ companyId }: { companyId: string }) {
           Changes a retro suggested. Nothing changes until it is approved: the CEO approves playbooks and lessons, and you approve the rest. Once a change has had time to work, you or the CEO get a Keep or Revert question. "Was" is where the measure stood when it was suggested; "now" is what the check found.
         </p>
         {data.changes.length ? (
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Changes, table, scrolls sideways">
             <table>
               <thead>
                 <tr>
@@ -398,7 +398,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
               <p className="muted" style={{ fontSize: 14 }}>
                 The last 8 whole weeks (Monday to Monday, UTC), oldest first, whatever period is picked above. A week with nothing finished shows 0 and a dash.
               </p>
-              <div className="table-wrap">
+              <div className="table-wrap" tabIndex={0} role="region" aria-label="Week by week, table, scrolls sideways">
                 <table>
                   <thead>
                     <tr>
@@ -440,7 +440,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
                 <label className="muted" style={{ fontSize: 14 }}>
                   <input type="checkbox" checked={showAgents} onChange={(e) => setShowAgents(e.target.checked)} /> Show each agent
                 </label>
-                <div className="table-wrap">
+                <div className="table-wrap" tabIndex={0} role="region" aria-label="Roles, table, scrolls sideways">
                   <table>
                     <thead>
                       <tr>
@@ -485,7 +485,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
             </p>
             {d.handoffs.length ? (
               <>
-              <div className="table-wrap">
+              <div className="table-wrap" tabIndex={0} role="region" aria-label="Handoffs, table, scrolls sideways">
                 <table>
                   <thead>
                     <tr>
@@ -589,7 +589,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
             ))}
             {d.sizes.length ? (
               <>
-              <div className="table-wrap">
+              <div className="table-wrap" tabIndex={0} role="region" aria-label="Sizes, table, scrolls sideways">
                 <table>
                   <thead>
                     <tr>
