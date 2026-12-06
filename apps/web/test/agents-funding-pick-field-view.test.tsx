@@ -72,6 +72,17 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(screen.queryByText(/OpenAI/)).toBeNull();
   });
 
+  it("lets the owner choose between two accounts that can run the harness on a blank model (BOS-3586)", async () => {
+    // Two Claude accounts both connect; a Default agent can run on either, so the Edit form is a real choice, not a
+    // hidden default, and an OpenAI one is never offered for a Claude Code agent.
+    stub([agent({ model: null, agentKind: "claude", fundingSourceId: null })], [source("b", "Claude Max 2", "anthropic", { fallbackRank: 2 }), source("a", "Claude Max", "anthropic", { fallbackRank: 1 }), source("openai", "OpenAI", "openai")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    const select = (await screen.findByRole("combobox", { name: "Paid from" })) as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Claude Max", "Claude Max 2"]);
+    expect(select.value).toBe("a");
+  });
+
   it("a row with no account links to its own Paid from choice, not the setup page (BOS-3586)", async () => {
     // The company has accounts but none can run a Claude Code agent on this harness, so the row warns and its
     // link opens the agent's own settings (where Paid from lives), never a page that says "Connected".
