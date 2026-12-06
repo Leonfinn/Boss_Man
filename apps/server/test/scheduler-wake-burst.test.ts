@@ -66,8 +66,9 @@ describe("scheduler: a burst of wakes (BOS-3815)", () => {
     const many = await ctx.count(() => ctx.scheduler.tickOnce());
     const waiting = (await ctx.db.select().from(wakes)).filter((w) => w.status === "queued" && w.statusReason === RUNNER_OFFLINE);
     expect(waiting).toHaveLength(60);
-    // Old code read about 7 rows per waiting wake (agent twice, ticket state, caps, urgent, company, runner): 54 more
-    // wakes cost about 380 more statements. Now the facts are read once per pass, whatever the number of wakes.
+    // Old code read about 9 rows per waiting wake (agent twice in the pass and once in launch, ticket state twice, caps,
+    // urgent, company, runner): 66 statements for 6 wakes, 552 for 60. Now the facts are read once per pass, whatever the
+    // number of wakes.
     expect(many - few, `6 wakes: ${few} statements, 60 wakes: ${many}`).toBeLessThanOrEqual(5);
   });
 
