@@ -654,7 +654,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(d!.question).toContain("the merge gate keeps running the old code");
     expect(d!.question).not.toContain("separate approval after this");
     expect(d!.question).not.toContain("Boss Man raises that card after the trial");
-    expect(d!.options[0]).toBe("Deploy, then update runners after the trial");
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
   });
 
   it("says nothing about the runners on a server card whose update leaves runner code alone", async () => {
