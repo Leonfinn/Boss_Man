@@ -10,6 +10,9 @@ import { agents, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { batchSizeOfRun } from "../src/services/run-wakes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_SETTING, renderBatch, type BatchItem } from "../src/services/ceo-batch.js";
 
+// Every other server test runs with the batch window off (test/live-run-tokens.ts); this file is about the window and its default.
+(globalThis as { __bossmanCeoBatchDefaultOn?: boolean }).__bossmanCeoBatchDefaultOn = true;
+
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();

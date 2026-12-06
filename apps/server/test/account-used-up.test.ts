@@ -9,8 +9,7 @@ import { and, eq, like, or } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions, failureSignatures, fundingSources, reviewRequests, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
-import { CEO_BATCH_SETTING } from "../src/services/ceo-batch.js";
+import { agents, decisions, failureSignatures, fundingSources, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
 import { parseLimitReset, PROBE_MS, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView } from "../src/services/account-used-up.js";
 
@@ -89,8 +88,6 @@ afterEach(async () => {
 
 async function setup(opts: { secondAccount?: boolean } = {}) {
   const { db, close } = await openPglite();
-  // BOS-3703: these tests are about the wake itself, so the CEO's batch window is off (ceo-batch.test.ts covers the window).
-  await db.insert(settings).values({ key: CEO_BATCH_SETTING, value: { minutes: 0 } });
   const clock = { t: new Date(START) };
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => new Date(clock.t) });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
