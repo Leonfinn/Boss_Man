@@ -27,6 +27,7 @@ import { recordDiffFiles } from "./branch-overlaps.js";
 import { failedQuickCheck } from "./review-holds.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
+import { markRemergePending } from "./remerge-pending.js";
 
 type TicketRepo = Awaited<ReturnType<ReviewCtx["ticketWithRepo"]>>;
 /**
@@ -128,6 +129,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // `what`: one line for the CEO when this ticket holds the merge line (R32); defaults to the reason.
   const sendBack = async (text: string, reason: string, what?: string) => {
     await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+    // BOS-3889: a priority ticket sent back only for a clash with main keeps its place in the line for up to 4 hours.
+    await markRemergePending(db, ticketId, reason);
     const delivered = await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
     await tellCeoLineHolderSentBack(db, deps.fault, t, what ?? reason);
     return delivered;

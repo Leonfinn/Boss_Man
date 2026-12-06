@@ -10,6 +10,7 @@ import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERG
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
+import { endRemergePending } from "./remerge-pending.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -2172,6 +2173,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (!held) await step("backlog re-check", () => wakeDueBacklog(t), 0);
 
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
+      // BOS-3889: a priority ticket sent back for a clash keeps its place for up to 4 hours; past that (or once it is back in
+      // the line, or gone for another reason) its pending mark ends here, before the left holds below are let go.
+      if (!held) await step("end re-merge pending", () => endRemergePending(db, tellCeo, () => t), 0);
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
       // After missed work, so its wakes already count against the free slots (BOS-574).
