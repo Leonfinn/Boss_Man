@@ -10,7 +10,7 @@ import { setHold, useHold } from "./hold";
 import { checkNow, serverDown, subscribeServer } from "./server-watch";
 import { Auth } from "./pages/Auth";
 import { lazyPage, PageSuspense } from "./lazy-page";
-import { settingsRedirect } from "./pages/settings-redirect";
+import { SETTINGS_PAGE_TITLES, settingsRedirect, type SettingsPage } from "./pages/settings-redirect";
 import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
 import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
@@ -97,6 +97,58 @@ function useFeedNotifications(feed: NoticeFeed | null) {
       n.close();
     };
   }, [feed]);
+}
+
+/**
+ * Each screen's name for the browser tab and the page title (WCAG 2.4.2, BOS-3806). Every route here names itself:
+ * Settings says "Settings: <page> · <company>", the others "<page> · Boss Man". A page not in the map falls back to
+ * the app's name, so a new screen never leaves the last page's title showing.
+ */
+const PAGE_TITLES: Readonly<Record<string, string>> = {
+  dashboard: "Dashboard",
+  board: "Tickets",
+  tickets: "Ticket",
+  decisions: "Decisions",
+  chat: "Chat",
+  wiki: "Wiki",
+  agents: "Agents",
+  skills: "Skills",
+  features: "Features",
+  feedback: "Feedback",
+  roadmap: "Roadmap",
+  plan: "Plan",
+  runs: "Runs",
+  "merge-queue": "Merge queue",
+  "merge-history": "Merge history",
+  search: "Search",
+  "scrum-master": "Scrum Master log",
+  workflow: "Workflow report",
+  notifications: "Notifications",
+  spend: "Spend",
+  projects: "Projects",
+  engagements: "Engagements",
+  setup: "Setup",
+  "shortcut-gone": "Shortcut",
+};
+
+/** The words in the tab for an address: e.g. "Settings: Updates · Fernleaf Studio" or "Decisions · Boss Man". */
+export function pageTitle(route: readonly string[], companyName: string | undefined): string {
+  const page = route[0] || "dashboard";
+  const company = companyName ?? "this company";
+  if (page === "settings") {
+    const entry = SETTINGS_PAGE_TITLES[route[2] as SettingsPage] as string | undefined;
+    return entry ? `Settings: ${entry} · ${company}` : `Settings · ${company}`;
+  }
+  if (route[1] && (page === "tickets" || page === "runs" || page === "engagements")) return `${PAGE_TITLES[page]} · Boss Man`;
+  if (route[1] && (page === "tickets" || page === "runs" || page === "engagements")) return `${PAGE_TITLES[page]} · Boss Man`;
+  return `${PAGE_TITLES[page] ?? "Boss Man"} · Boss Man`;
+}
+
+function usePageTitle(route: readonly string[], companyName: string | undefined) {
+  const title = pageTitle(route, companyName);
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
 }
 
 /** Screens whose address names a company, e.g. #/wiki/<company>/… (R72). */
@@ -381,6 +433,8 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   useEffect(() => {
     if (inRoute && inRoute !== chosen) remember(inRoute, setChosen);
   }, [inRoute, chosen]);
+  // The browser tab names the page (WCAG 2.4.2, BOS-3806), so tabs and history can be told apart.
+  usePageTitle(rawRoute, current?.name);
   // The Decisions menu badge (BOS-969): what needs the owner now, from the server's one count (the
   // Decisions page heading asks the same function), so the two can't drift. It follows the chosen
   // company and refreshes on the same poll as the queue, and on every answer.

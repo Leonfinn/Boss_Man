@@ -196,16 +196,15 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
   const company = companies.find((c) => c.id === companyId) ?? companies[0];
   const current = settingsEntry(tab);
   const heading = useRef<HTMLHeadingElement>(null);
-  // Focus goes to the page's title when the page changes (BOS-1018 §3), not on the first draw.
-  const shown = useRef<string | undefined>(undefined);
+  const menuHeading = useRef<HTMLHeadingElement>(null);
+  // Focus goes to the page's title (BOS-1018 §3), and to the menu's own title when the address is the menu (the
+  // "‹ Settings" back link). The shell rebuilds this page on every Settings address change (`PageGuard key={route}`),
+  // so a memory here starts empty each time and the move never runs: it happens on every draw instead (BOS-3806). The
+  // first draw after opening a Settings address is a page change too.
   useEffect(() => {
-    if (!current) return;
-    if (shown.current === undefined) shown.current = current.id;
-    else if (shown.current !== current.id) {
-      shown.current = current.id;
-      heading.current?.focus?.({ preventScroll: false });
-    }
-  }, [current]);
+    if (current) heading.current?.focus?.({ preventScroll: false });
+    else menuHeading.current?.focus?.({ preventScroll: false });
+  }, [current?.id]);
   const [query, setQuery] = useState("");
   const found = findSettings(query);
   // A click on a matching jump entry opens its page; once the page has drawn, scroll to the section.
@@ -444,7 +443,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         <header className="page-head">
           <div>
-            <h1>Settings</h1>
+            <h1 ref={menuHeading} tabIndex={-1}>Settings</h1>
             <p className="sub">How {company?.name ?? "this company"} and this Boss Man are set up. Projects and their repos are on the Projects page.</p>
           </div>
           <div className="set-head-wizard">{wizard}</div>
