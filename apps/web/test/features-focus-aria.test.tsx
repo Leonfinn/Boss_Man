@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 // BOS-3802: the Features page's loss of focus from the 6 Dec walk (BOS-3797). Enter on a keyboard-focused "Edit title
-// and description" or "Create task" swaps the button for a form; focus must land in the form's first field, not fall to
-// the top of the page. A press is two events (keydown, then the click the browser makes from it), and jsdom does not
-// move focus for a click, so the test presses the key and clicks as the browser does. The Demand bar's role is checked
-// in the same file; the empty chip's contrast is measured in Chromium by features-chips-contrast-render.test.tsx.
+// and description" swaps the button for a form; focus must land in the form's first field, not fall to the top of the
+// page. A press is two events (keydown, then the click the browser makes from it), and jsdom does not move focus for a
+// click, so the test presses the key and clicks as the browser does. "Create task" sits inside the form it submits and
+// opens nothing, so a visit must not take focus for it (BOS-3802 review). The Demand bar's role is checked in the same
+// file; the empty chip's contrast is measured in Chromium by features-chips-contrast-render.test.tsx.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
@@ -64,14 +65,14 @@ describe("Features page: forms take focus on their first field (BOS-3802)", () =
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  it("the Create task form's first field takes focus when it opens, not the top of the page", async () => {
+  it("a visit does not take focus for the Create task form, which is open already", async () => {
     stub();
     render(<Features companies={[company]} companyId="c1" featureId="f1" go={() => {}} />);
-    // Create task is a submit button inside the form it describes, so it does not swap itself for a form. The form's
-    // first field must still take focus once the projects it offers have replied, not leave the user at the top.
+    // Create task is a submit button inside the form it describes, so it does not swap itself for a form. Auto-focusing
+    // its box scrolled every visit down to Delivery, so the form takes no focus of its own.
     const box = await screen.findByRole("textbox", { name: "New task" });
-    await waitFor(() => expect(document.activeElement).toBe(box));
-    expect(document.activeElement).not.toBe(document.body);
+    expect(box).toBeTruthy();
+    expect(document.activeElement).not.toBe(box);
   });
 });
 

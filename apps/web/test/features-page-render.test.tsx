@@ -1,9 +1,9 @@
 // BOS-3802, a real-browser check of the Features page as a keyboard and low-vision user meets it (DR-075, BOS-2511).
 // The built app (apps/web/dist) is served with seeded /api answers and driven in Chromium at the owner's recorded
 // devices (Safari 1550, the Brave foldable 1667×724) and a 390 px phone:
-//  (1) Click (or Enter) on "Edit title and description" lands focus in the title box, not the top of the page;
-//      clicking "Create task" lands it in New task. The page is scrolled so the buttons are in view first, as a person
-//      would have them.
+//  (1) Enter on "Edit title and description" lands focus in the title box, not the top of the page. The page is
+//      scrolled so the button is in view first, as a person would have it. "Create task" sits inside the form it
+//      submits (Delivery section), so it opens nothing and is checked to take no focus on its own (BOS-3802, review).
 //  (2) The Demand bar is exposed as an image named "Demand N" (axe aria-prohibited-attr), not a bare span.
 //  (3) Every status chip's text is at least 4.5:1 against its own background and no chip is faded (axe color-contrast:
 //      a count-of-0 chip used to be drawn at opacity 0.55, 3.79:1); chips stay inside the page (no sideways scroll).
@@ -174,7 +174,7 @@ function readChips(fault: boolean): Array<{ text: string; ratio: number; inside:
 
 describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)", () => {
   for (const d of devices) {
-    it(`${d.name}: Enter on Edit lands in the title box; Create task lands in New task`, async () => {
+    it(`${d.name}: Enter on Edit lands in the title box; a visit does not take focus`, async () => {
       const page = await open("#/features/c1/f1", d.viewport, { hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         const edit = page.getByRole("button", { name: "Edit title and description" });
@@ -189,14 +189,12 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
         expect(f.label).toBe("Title");
         await saveShot(`features-focus-${d.name}.png`, page);
 
-        // The page reloads (a fresh visit), then Create task's form takes focus on its own first field.
+        // A fresh visit loads the page with "New task" open in Delivery; it must not take focus (the review's fault:
+        // auto-focusing it scrolled every visit down to Delivery). The first heading keeps focus where it belongs.
         await page.reload({ waitUntil: "networkidle" });
-        const create = page.getByRole("button", { name: "Create task" });
-        await create.scrollIntoViewIfNeeded();
-        await page.waitForFunction(() => document.activeElement?.id === "ft-title", undefined, { timeout: 15_000 });
+        await page.getByRole("textbox", { name: "New task" }).waitFor({ state: "visible", timeout: 15_000 });
         const g = await page.evaluate(focused);
-        expect(g.isBody).toBe(false);
-        expect(g.id).toBe("ft-title");
+        expect(g.id).not.toBe("ft-title");
       } finally {
         await page.close();
       }

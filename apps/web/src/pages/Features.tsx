@@ -904,8 +904,7 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
   );
 }
 
-/** A new task's form takes focus on its first field once the projects it offers have replied, so the button that
- * opened it is not swapped for a form with focus left at the top of the page (BOS-3802). */
+/** A new task's form; it sits open in the Delivery section, so it takes no focus of its own (BOS-3802). */
 function CreateTicket({ featureId, companyId, title, go }: { featureId: string; companyId: string; title: string; go: (to: string) => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${companyId}/projects`, { signal }), 120_000, `projects-${companyId}`);
   const [projectId, setProjectId] = useState("");
@@ -914,15 +913,6 @@ function CreateTicket({ featureId, companyId, title, go }: { featureId: string; 
   const [error, setError] = useState<string | null>(null);
   const list = projects.data ?? [];
   const pid = projectId || list[0]?.id || "";
-  const titleBox = useRef<HTMLInputElement>(null);
-  const focused = useRef(false);
-  useEffect(() => {
-    if (focused.current || !projects.data) return;
-    focused.current = true;
-    // One task later, so a reply that remounts this form has settled and the box is still the one on screen.
-    const id = window.setTimeout(() => titleBox.current?.focus(), 0);
-    return () => window.clearTimeout(id);
-  }, [projects.data]);
   if (projects.data && !list.length)
     return (
       <p className="muted" style={{ fontSize: 14 }}>
@@ -937,7 +927,7 @@ function CreateTicket({ featureId, companyId, title, go }: { featureId: string; 
     <form onSubmit={submit} style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }} aria-label="Create a task for this feature">
       <div className="field" style={{ flex: "2 1 220px" }}>
         <label htmlFor="ft-title">New task</label>
-        <input id="ft-title" ref={titleBox} maxLength={200} value={name} onChange={(e) => setName(e.target.value)} />
+        <input id="ft-title" maxLength={200} value={name} onChange={(e) => setName(e.target.value)} />
       </div>
       {list.length > 1 && (
         <div className="field">
@@ -1054,13 +1044,14 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const settings = usePoll((signal) => api<FeedbackSettingsView>(`/api/companies/${companyId}/feedback-settings`, { signal }), 60_000, `fs-page-${companyId}`);
   const tree = usePoll((signal) => api<Tree>(`/api/companies/${companyId}/objectives`, { signal }), 120_000, `tree-f-${companyId}`);
   const [editing, setEditing] = useState(false);
-  // The box Enter (or a click) opened takes focus once the form is drawn: the edit form's title box, or the new task's
-  // first field. Without it focus fell to the top of the page and the side menu had to be tabbed again (BOS-3802).
+  // The edit form's title box takes focus when the form is drawn, so a user pressing Enter or a click on "Edit title
+  // and description" lands in it instead of at the top of the page with the side menu to tab through again (BOS-3802).
+  // Only a user action sets this; a page load never takes focus.
   const editTitle = useRef<HTMLInputElement>(null);
-  const opened = useRef<"edit" | null>(null);
+  const opened = useRef(false);
   useEffect(() => {
     if (!opened.current || !editTitle.current) return;
-    opened.current = null;
+    opened.current = false;
     // One task later, so a restore of the kept draft that remounts the form has settled first.
     const id = window.setTimeout(() => editTitle.current?.focus(), 0);
     return () => window.clearTimeout(id);
@@ -1071,7 +1062,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const startEdit = (seed: { title: string; description: string }) => {
     // Only seed when nothing was kept; a kept draft wins so a reload doesn't reset the owner's words.
     if (!readDraftJson<{ title: string; description: string }>(`feature-edit/${id}`)) setFields(seed);
-    opened.current = "edit";
+    opened.current = true;
     setEditing(true);
   };
   // The public summary is kept in this browser as it is typed (DR-045); the draft is used only while
