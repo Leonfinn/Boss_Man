@@ -194,7 +194,7 @@ function canScrollFurther(page: any): Promise<boolean> {
 
 /** Each page and the section headings the old → new map puts on it (headings as the app shows them). */
 const MAP: Record<string, string[]> = {
-  funding: ["Funding sources", "Budgets"],
+  funding: ["Funding sources", "Caps per project"],
   tools: ["Tool servers (MCP)", "Deploy targets"],
   reviews: ["Reviews", "Did it move the goal?"],
   team: ["Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references"],
