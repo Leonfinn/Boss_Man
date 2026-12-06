@@ -104,7 +104,6 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
       { id: "server", label: "This server", hint: "Version, who looks after it, this host, the network guard", help: "This server's version and role, the company that looks after it, the facts only you can give about its host, and the network guard.", allCompanies: true },
       { id: "devices", label: "Devices and privacy", hint: "Your screens, and private details to block", help: "The screens you use Boss Man on, and details agents must never put in public text.", allCompanies: true },
       { id: "transfer", label: "Import and export", hint: "Move a company in or out as one file", help: "Move a company in or out of Boss Man as one file: a backup, a copy for another Boss Man, or a template.", allCompanies: true },
-      { id: "delete", label: "Delete a company", hint: "Remove another company and its runner for good", help: "Delete a company you no longer want: its work, its runner and its folder on the server. Your other companies are not touched.", allCompanies: true },
     ],
   },
   // (BOS-3256) Company is one page, so on the bare menu's wide three-column layout it takes its own row under the
@@ -125,6 +124,9 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
           { id: "recommended-setup-h", label: "Recommended setup" },
         ],
       },
+      // BOS-3869: here, not under Server and runner: an eighth page there made that group scroll on the owner's 724 px tall
+      // foldable when it is the open group (settings-layout.test.ts, BOS-1655).
+      { id: "delete", label: "Delete a company", hint: "Remove another company and its runner for good", help: "Delete a company you no longer want: its work, its runner and its folder on the server. Your other companies are not touched.", allCompanies: true },
     ],
   },
 ];

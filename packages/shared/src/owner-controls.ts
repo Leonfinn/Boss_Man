@@ -208,9 +208,9 @@ export const OWNER_CONTROLS = {
   // Settings itself: the tabs along the top (each tab is a screen of its own below, BOS-442).
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
-    "Purpose and toggles",
+    "Purpose and toggles", "Delete a company",
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
-    "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export", "Delete a company",
+    "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
     "Run the setup wizard", "Clear",
     // Purpose and toggles (BOS-3256): confirm a purpose, or back out of picking one.
@@ -501,8 +501,8 @@ export const OWNER_MENU = [
 export const OWNER_TABS = {
   Settings: [
     "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
-    "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export", "Delete a company",
-    "Purpose and toggles",
+    "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
+    "Purpose and toggles", "Delete a company",
   ],
   Board: ["Kanban", "Budget", "Config"],
 } as const;
