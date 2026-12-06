@@ -43,6 +43,14 @@ test("a date past the 60-day window is not flagged", () => {
   assert.deepEqual(scanSource(`const t = Date.now();\nconst d = "2027-06-01";\n`, { today }), []);
 });
 
+test("an expected value of an assertion is not a date fed to the clock", () => {
+  // account-used-up expects a formatted reset string while its helper polls with Date.now(); the output cannot expire.
+  const src = `const at = new Date("2026-11-14T15:00:00Z");\nconst t = Date.now();\nexpect(parseLimitReset(REFUSAL, at)?.toISOString()).toBe("2026-12-14T14:00:00.000Z");\nexpect(list).toEqual(["2026-12-14"]);\n`;
+  assert.deepEqual(scanSource(src, { today }), []);
+  // A date that is an input, not an expected value, is still flagged.
+  assert.deepEqual(scanSource(`const t = Date.now();\nconst until = "2026-12-14T09:00:00Z";\nexpect(ok).toBe(true);\n`, { today }), [{ line: 2, date: "2026-12-14" }]);
+});
+
 test("a file with a fake clock says so in a type: its dates are pinned, not today", () => {
   // The guard does not read TypeScript types, so `Date` in a signature or `Promise<void>` can look like a clock read.
   const src = `import { afterAll, vi } from "vitest";\nconst settle = (x: Date): Promise<void> => Promise.resolve();\nvi.useFakeTimers({ toFake: ["Date"] });\nafterAll(() => { vi.useRealTimers(); });\nconst day = "2026-12-14";\nvi.setSystemTime(new Date(\`\${day}T00:00:00Z\`));\nvi.setSystemTime(new Date("2026-12-31T00:00:00Z"));\n`;

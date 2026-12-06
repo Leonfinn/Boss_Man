@@ -70,6 +70,23 @@ function insideFixedDate(code, index) {
   return /^["'`]\s*\)/.test(after);
 }
 
+/**
+ * True when the literal at `index` is the expected value of an assertion (`expect(x).toBe("…")`, `toEqual`, `toMatch`,
+ * `toContain`, `toHaveBeenCalledWith`, or a nested `expect(...).resolves.toBe(...)`). An expected value is compared with
+ * the test's output, never fed to code that reads the real clock, so it cannot expire the way a `blocked_until` input can
+ * (BOS-3564: `account-used-up` expects a formatted `2026-12-06T14:00:00.000Z` string).
+ */
+function insideExpectation(code, index) {
+  const lineStart = code.lastIndexOf("\n", index) + 1;
+  const before = code.slice(lineStart, index);
+  // The nearest `(` before the literal on this line; the matcher name just before it takes the literal as its argument.
+  const open = before.lastIndexOf("(");
+  if (open < 0) return false;
+  const beforeOpen = before.slice(0, open);
+  const matcher = /(?:\.|\b)(toBe|toEqual|toStrictEqual|toMatch|toContain|toHaveBeenCalledWith|toHaveLength|toBeGreaterThan(?:OrEqual)?|toBeLessThan(?:OrEqual)?)\s*$/.exec(beforeOpen);
+  return Boolean(matcher);
+}
+
 /** True when the literal at `index` is the `T00:00:00Z` of a `new Date(`${day}T00:00:00Z`)` that is then pinned with `vi.setSystemTime`. */
 function insidePinned(systemTime, index) {
   const lineStart = systemTime.lastIndexOf("\n", index) + 1;
@@ -158,6 +175,7 @@ export function scanSource(src, { today, days = WINDOW_DAYS } = {}) {
         const at = Date.parse(`${m[0]}T12:00:00Z`);
         if (Number.isNaN(at) || at < from || at > to) continue;
         if (insideFixedDate(code, offset + m.index)) continue;
+        if (insideExpectation(code, offset + m.index)) continue;
         if (pinned.some((span) => insidePinned(span, span.indexOf(m[0])))) continue;
         if (fake.some((span) => span.includes(m[0]))) continue;
         hits.push({ line: i + 1, date: m[0] });
