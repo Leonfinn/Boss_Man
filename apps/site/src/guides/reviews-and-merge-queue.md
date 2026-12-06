@@ -125,7 +125,7 @@ If a check slot is free but a queued check is not taking it, the tab says **Idle
 
 The line at the top says how many check slots are busy, for example "1 of 4 check slots busy, shared with merge checks". Quick checks and merge checks take turns on the same slots. You set the number under **Settings > Server and runner > Limits and checks**, in **Checks at once**. The tab is read-only.
 
-The full list needs **Boss Man runs them** under **Who runs the checks** in the same place. With **Each agent runs its own**, the tab shows only the checks Boss Man already knows about.
+How checks use your machine's memory and processor, and how to add a second machine for them, is in [Using checks and check workers](/guides/checks-and-check-workers#how-much-machine-power-checks-need).
 
 ## When the check fails
 
