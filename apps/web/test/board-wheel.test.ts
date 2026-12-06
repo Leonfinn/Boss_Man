@@ -249,6 +249,19 @@ function cdpFor(page: Page): Promise<any> {
 // own 10 s deadline, so this limit only bounds the whole walk: a hung wheel still fails.
 const WALK_TIMEOUT_MS = 150_000;
 
+// Wheel event times (CDP `timestamp`, seconds): one tick per frame inside a gesture, and a rest
+// longer than wheel-to-page.ts's GESTURE_GAP_MS (250 ms) between gestures.
+const TICK_S = 0.016;
+const REST_S = 0.3;
+const lastStamp = new WeakMap<object, number>();
+
+/** Until a gesture spanning `span` seconds and ending now would open REST_S after the page's last tick (usually already so: settling takes longer). */
+async function waitUntilRested(page: Page, span: number): Promise<void> {
+  const last = lastStamp.get(page);
+  if (last === undefined) return;
+  while (Date.now() / 1000 - span < last + REST_S) await new Promise((r) => setTimeout(r, 20));
+}
+
 /**
  * Real wheel events at one point (one per entry in `ticks`, sent back to back like one gesture),
  * then wait for the page or the board to move. A timeout is not an error here: the caller's
@@ -261,7 +274,26 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     const e = document.elementFromPoint(x, y);
     return e ? `${e.tagName}.${String((e as HTMLElement).className)}` : "nothing";
   }, [x, y]);
-  for (const t of ticks) await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: t.dx, deltaY: t.dy, modifiers, pointerType: "mouse" });
+  // Each tick carries its own event time: 16 ms apart inside a gesture (a real trackpad's pace), and
+  // a gesture starts at least REST_S after the last tick of the one before (the hand rested, past
+  // the helper's 250 ms GESTURE_GAP_MS). Without it the event time was when the tick reached the
+  // browser: one round trip per tick, which on a busy GitHub runner passed 250 ms mid-swipe, so the
+  // helper saw the wobble as a new vertical gesture and the test failed (BOS-3685, 6 Dec). The
+  // stamps make the gesture timing the same on every machine. They end at "now" and run backwards,
+  // never ahead of the clock (a stamp in the future sometimes hung the wheel here).
+  const span = (ticks.length - 1) * TICK_S;
+  await waitUntilRested(page, span);
+  let stamp = Date.now() / 1000 - span;
+  for (const t of ticks) {
+    // A tick the browser never acknowledges fails here, by name, instead of as the walk's timeout.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: t.dx, deltaY: t.dy, modifiers, pointerType: "mouse", timestamp: stamp }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`wheel tick ${JSON.stringify(t)} at ${x},${y} not acknowledged by the browser in 20 s`)), 20_000); }),
+    ]).finally(() => clearTimeout(timer));
+    lastStamp.set(page, stamp);
+    stamp += TICK_S;
+  }
   // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way):
   // until the position stops changing for 3 reads in a row after it first moved.
   try {
@@ -419,9 +451,9 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
           ] as const) {
             await setScroll(page, { y, left: 0 });
             await page.evaluate(() => { (window as unknown as { __taken: number }).__taken = 0; });
-            // The hand rests between gestures, so the helper's sideways-gesture latch from the last
-            // one can't hide a tick this one's opening would have taken.
-            await page.waitForTimeout(300); // test-lines-ok: GESTURE_GAP_MS (250) of quiet must pass; there is no event to wait for
+            // The hand rests between gestures (wheel() stamps this one REST_S after the last), so
+            // the helper's sideways-gesture latch from the last one can't hide a tick this one's
+            // opening would have taken.
             const r = await wheel(page, p.x, p.y, [...ticks], modifiers);
             const taken = await page.evaluate(() => (window as unknown as { __taken: number }).__taken);
             const what = `page at ${y}: ${label} over ${area} (${r.under})`;
