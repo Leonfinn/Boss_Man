@@ -38,6 +38,7 @@ reads:
 
 ## #/board
 sections: 
+  - Approve your starter team
   - Being checked
   - Cap
   - Costliest tasks
@@ -47,16 +48,19 @@ sections:
   - Parked until
   - Passed, held
   - Pay-as-you-go spend
+  - Pick what this company is for
   - Project brief
   - Tokens
   - Watching
   - Your review
+  - Your starter team
 reads: 
   - /api/companies/:id/features
   - /api/companies/:id/merge-queue
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
   - /api/projects/:id/board
   - /api/projects/:id/brief
