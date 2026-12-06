@@ -213,6 +213,24 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect(w.some((x) => x.reason === "decision answered" && x.note?.includes("report back"))).toBe(true);
   });
 
+  // BOS-3724: one event, one item. The card has one row in Notifications; answering it clears that row and leaves nothing else.
+  it("raising a card gives one Notifications item; answering it with information clears that item and adds no other", async () => {
+    const c = await setup();
+    const t = await c.ticket("Find the deploy failure");
+    const d = await c.card(t, "Please paste the deploy log from the failed update.");
+    await c.notes.syncDecisions();
+    await c.notes.syncDecisions();
+    expect(await c.flags()).toHaveLength(1);
+    expect((await c.flags())[0]).toMatchObject({ decisionId: d.id, readAt: null });
+    expect((await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it", note: "Full log pasted" })).statusCode).toBe(200);
+    const after = await c.flags();
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ decisionId: d.id });
+    expect(after[0]!.readAt).not.toBeNull();
+    // The chat line, the one thing the answer adds, stays.
+    expect((await c.chatLines()).some((l) => l.role === "system" && l.text.includes("your answer to"))).toBe(true);
+  });
+
   it("a normal question card does not schedule a result", async () => {
     const c = await setup();
     const t = await c.ticket("Pick a colour");
