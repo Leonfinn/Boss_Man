@@ -6,7 +6,7 @@
 // - `acp [--gemini-dir D]`: ACP over stdio. initialize advertises no MCP capability (as agy does); session/new is
 //   -32000 "Authentication required" when D/antigravity-cli has no marker, else a session with a model option;
 //   session/prompt writes a history file and rewrites the marker in D/antigravity-cli, then ends the turn; logout removes the marker. FAKE_AGY_REPORT gets what it saw (args, env, config).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -37,9 +37,13 @@ if (args[0] === "usage") {
 if (args[0] === "acp" && args.includes("--login")) {
   // A marker file in HOME makes the stand-in end without a link (the runner passes agy no test env).
   if (existsSync(path.join(home, "fake-agy-no-link"))) process.exit(3);
+  // A `fake-agy-close-stdin` file in HOME: agy closes its input (before the link, so the code's write is sure to be
+  // EPIPE) but keeps running for a second.
+  const closeInput = existsSync(path.join(home, "fake-agy-close-stdin"));
+  if (closeInput) closeSync(0);
   process.stdout.write("Open https://accounts.google.com/o/oauth2/v2/auth?client_id=fake&state=xyz in a browser,\nthen paste the authorization code, or the full URL of the page you land on:\n");
-  const rl = createInterface({ input: process.stdin });
-  rl.once("line", (line) => {
+  if (closeInput) setTimeout(() => process.exit(1), 1000);
+  else createInterface({ input: process.stdin }).once("line", (line) => {
     // The code reaches agy's prompt; the stand-in records only whether it was the right one, never the code.
     report({ login: line.trim() === "good-code" ? "accepted" : "refused" });
     if (line.trim() !== "good-code") process.exit(1);

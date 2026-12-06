@@ -885,7 +885,10 @@ export async function buildApp(opts: AppOptions) {
   }
   // Funding sources are the owner's, shared by every company (no company column), and there is at most one Google
   // source. The sign-in is per runner, so the card is per company: it names the company's runner and clears on its state.
-  async function googleSignin(companyId: string, signedIn: boolean | "unknown") {
+  // BOS-3379 round 3: the card is raised only for a lapse (`lapsed`: this runner went from signed in to signed out without
+  // the owner's Sign out, decided as the reading is stored). The first sign-in's "not signed in" readings and the owner's
+  // own Sign out raise nothing.
+  async function googleSignin(companyId: string, signedIn: boolean | "unknown", lapsed = false) {
     const [source] = await db.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
     if (!source) return;
     if (signedIn === true) {
@@ -893,7 +896,7 @@ export async function buildApp(opts: AppOptions) {
       await scheduler.tick();
       return;
     }
-    if (signedIn !== false) return;
+    if (signedIn !== false || !lapsed) return;
     await alerts.raise({
       companyId,
       kind: "google_signin",
@@ -906,6 +909,12 @@ export async function buildApp(opts: AppOptions) {
     });
     await notes.syncDecisions();
   }
+  // A signed-in reading's closing and scheduler pass is not awaited, so the event stream never waits on it; a lapse card is
+  // (one insert), so it is there once the reading is stored. A failure is logged, never retried as a bad event.
+  runners.setGoogleSigninHook(async (companyId, signedIn, lapsed) => {
+    const done = googleSignin(companyId, signedIn, lapsed).catch((err) => app.log.error({ err, companyId }, "Google sign-in reading failed"));
+    if (signedIn !== true) await done;
+  });
   // A run the runner's hello left out was closed by the server: resume it like an interrupted one (BOS-583, BOS-574).
   runners.onLost((runId) =>
     deploysSvc
@@ -942,7 +951,6 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.quota") void quotaWatch(event.fundingSourceId).catch((err) => app.log.error({ err }, "quota forecast failed"));
     // BOS-3379: Google's agy says it is signed out: one owner card per company (the raise dedupes), closed by itself
     // once a reading says signed in again; a reading that is signed in lets held Google work start at once.
-    if (event.type === "runner.antigravity") void googleSignin(runner.companyId, event.signedIn).catch((err) => app.log.error({ err, companyId: runner.companyId }, "Google sign-in reading failed"));
     // What each agent kind offers, for the model picker (R60).
     if (event.type === "runner.models") void models.record(runner.companyId, event.agentKind, event.models).catch((err) => app.log.error({ err, companyId: runner.companyId }, "model list failed"));
     if (event.type === "runner.sandbox") void runners.recordSandbox(runner.id, event.report, (opts.now ?? (() => new Date()))()).catch((err) => app.log.error({ err, companyId: runner.companyId }, "sandbox report failed"));
@@ -2479,11 +2487,13 @@ export async function buildApp(opts: AppOptions) {
       const b = GoogleBody.parse(req.body ?? {});
       if (!b.companyId) {
         const signedIn = await db.select({ companyId: runnersTable.companyId }).from(runnersTable).where(eq(runnersTable.agySigninState, "signed_in"));
-        for (const r of signedIn.slice(1)) {
-          const out = await googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId: r.companyId }, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
+        let out: unknown;
+        // One at a time; the first that fails has already sent its error, so stop there. Otherwise answer with the last.
+        for (const r of signedIn) {
+          out = await googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId: r.companyId }, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
           if (reply.sent) return out;
         }
-        if (signedIn[0]) return googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId: signedIn[0].companyId }, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
+        if (signedIn.length) return out;
       }
       return googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, req.body, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
     });

@@ -123,6 +123,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     windows: z.array(AgyWindowWire).max(8),
     readAt: z.string().max(40),
     error: z.string().max(300).optional(),
+    /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
+    ownerSignedOut: z.boolean().optional(),
   }),
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({

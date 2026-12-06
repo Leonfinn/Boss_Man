@@ -1018,18 +1018,26 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * BOS-3379: a runner's reading of Google's agy. Sets the Google source's sign-in state and, when signed in, stores
      * what is left per model group as quota samples (`gemini.five_hour`, used = 1 - left), so the card, the forecast and
      * the hold read them like any subscription's windows. Nothing is stored when the reading couldn't be taken: the
-     * card then says "unknown since", never a figure. Returns the state before and after, or null with no Google source.
+     * card then says "unknown since", never a figure. Returns the state before and after, and whether this reading is a
+     * lapse (the sign-in card's trigger), or null with no Google source.
      *
      * The sign-in lives on each runner's own volume, and each company has its own runner, so the state is kept per
      * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
      * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
      */
-    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string }, tx: Db = db) {
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean }, tx: Db = db) {
       const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
       if (!source) return null;
       const readAt = new Date(reading.readAt);
       const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
       const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
+      // A lapse is this runner going from signed in to signed out without the owner's Sign out. Not one: the first
+      // sign-in (its timer reads "not signed in" before the code is pasted), a second reading after a lapse, and the
+      // owner's own Sign out. "unknown" (a reading that failed) between signed in and signed out still counts when
+      // Google's allowance was ever read, which only a signed-in agy gives.
+      const [prev] = await tx.select({ state: runners.agySigninState }).from(runners).where(eq(runners.id, runnerId));
+      const wasIn = prev?.state === "signed_in" || (prev?.state === "unknown" && (await tx.select({ id: quotaSamples.id }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).limit(1)).length > 0);
+      const lapsed = reading.signedIn === false && reading.ownerSignedOut !== true && wasIn;
       await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
       const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
       await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
@@ -1044,7 +1052,7 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         }));
         await this.recordQuota(source.id, samples, at, tx);
       }
-      return { source, before: source.signinState, after: state };
+      return { source, before: source.signinState, after: state, lapsed };
     },
 
     /** Raw adapter payloads straight from the runner. */

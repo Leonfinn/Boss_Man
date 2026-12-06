@@ -150,6 +150,40 @@ describe("signing in with agy's own sign-in", () => {
     expect(await a.signOut()).toEqual({ signedIn: false });
     expect(readings.at(-1)).toMatchObject({ signedIn: false });
   });
+
+  it("marks the readings after the owner's Sign out, so the server raises no lapse card, until signed in again", async () => {
+    const a = make();
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    expect(readings.at(-1)!.ownerSignedOut).toBeUndefined();
+    await a.signOut();
+    expect(readings.at(-1)).toMatchObject({ signedIn: false, ownerSignedOut: true });
+    // The timer's later readings keep the mark: still the owner's own choice.
+    expect(await a.read()).toMatchObject({ signedIn: false, ownerSignedOut: true });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    expect(readings.at(-1)).toMatchObject({ signedIn: true });
+    expect(readings.at(-1)!.ownerSignedOut).toBeUndefined();
+  });
+
+  it("two Sign in presses at once: the older one failing never ends the newer one (Freddy's round 2)", async () => {
+    const a = make();
+    const [first, second] = await Promise.allSettled([a.startSignIn(), a.startSignIn()]);
+    expect(second.status).toBe("fulfilled");
+    // The first was replaced; whatever it answered, the newer sign-in is still the one waiting.
+    void first;
+    expect(a.signInWaiting()).toBe(true);
+    expect(await a.submitCode(CODE)).toEqual({ signedIn: true });
+  });
+
+  it("a code written to an agy that closed its input doesn't end the runner (Dougal's EPIPE)", async () => {
+    const a = make();
+    mkdirSync(a.home(), { recursive: true });
+    writeFileSync(path.join(a.home(), "fake-agy-close-stdin"), "");
+    await a.startSignIn();
+    // Without the input's error listener the EPIPE is an unhandled error event, which ends the process (and fails here).
+    expect(await a.submitCode(CODE)).toEqual({ signedIn: false });
+  });
 });
 
 describe("the usage reading", () => {

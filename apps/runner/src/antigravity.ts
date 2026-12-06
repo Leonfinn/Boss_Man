@@ -29,6 +29,8 @@ export type AgyReading = {
   windows: Array<{ group: "gemini" | "partner"; window: "five_hour" | "weekly"; remainingFraction: number; resetsAt: string | null }>;
   readAt: string;
   error?: string;
+  /** The owner pressed Sign out here and hasn't signed in since, so "not signed in" is no lapse (no card). */
+  ownerSignedOut?: boolean;
 };
 
 export type AgyMcpServer = { name: string; url: string; headers: Array<{ name: string; value: string }> };
@@ -68,6 +70,8 @@ export class Antigravity {
   private installing: Promise<string> | null = null;
   private timer: NodeJS.Timeout | null = null;
   private probedAt = 0;
+  /** Set by the owner's Sign out, cleared once agy says signed in again; lost on a restart, when the server's own record answers. */
+  private ownerSignedOut = false;
   readonly pin: AgyPin;
 
   constructor(private readonly opts: AntigravityOpts) {
@@ -172,9 +176,16 @@ export class Antigravity {
     this.ensureHome();
     this.stopSignIn();
     const child = spawn(this.binPath(), ["acp", "--login"], { env: this.env(), cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
+    // A write to an agy that has closed its input raises EPIPE here; unhandled, it would end the runner and every run on it.
+    child.stdin?.on("error", () => {});
     const exited = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
     const waitMs = this.opts.signInTimeoutMs ?? 15 * 60_000;
-    const timer = setTimeout(() => this.stopSignIn(), waitMs);
+    // Each step below stops only this sign-in: a second press (a newer sign-in) is never ended by the older one failing.
+    const stopMine = () => {
+      if (this.pending?.child === child) this.stopSignIn();
+      else if (child.exitCode === null) child.kill("SIGKILL");
+    };
+    const timer = setTimeout(stopMine, waitMs);
     timer.unref?.();
     this.pending = { child, timer, exited };
     const url = await new Promise<string>((resolve, reject) => {
@@ -190,7 +201,7 @@ export class Antigravity {
       void exited.then((code) => reject(new Error(`agy's sign-in ended before it showed Google's link (exit ${code}).`)));
       setTimeout(() => reject(new Error("agy didn't show Google's sign-in link within 60 seconds.")), 60_000).unref?.();
     }).catch((err) => {
-      this.stopSignIn();
+      stopMine();
       throw err;
     });
     return { url, expiresAt: new Date(Date.now() + waitMs).toISOString() };
@@ -233,6 +244,7 @@ export class Antigravity {
   async signOut(): Promise<{ signedIn: boolean | "unknown" }> {
     if (!this.installed()) return { signedIn: false };
     this.stopSignIn();
+    this.ownerSignedOut = true;
     await this.acp(async (ask) => {
       await ask("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
       const out = await ask("logout", {});
@@ -266,6 +278,8 @@ export class Antigravity {
   private async acp<T>(fn: (ask: (method: string, params: unknown) => Promise<{ result?: unknown; error?: { message?: string } }>) => Promise<T>): Promise<T> {
     this.ensureHome();
     const child = spawn(this.binPath(), ["acp"], { env: this.env(), cwd: this.home(), stdio: ["pipe", "pipe", "pipe"] });
+    // EPIPE from a closed agy input is answered by the 30 s timeout below, never by ending the runner.
+    child.stdin?.on("error", () => {});
     const replies = new Map<number, (m: { result?: unknown; error?: { message?: string } }) => void>();
     let buf = "";
     child.stdout?.on("data", (d) => {
@@ -324,6 +338,8 @@ export class Antigravity {
       readAt,
       ...(usage.signedIn === "unknown" ? { error: usage.error.slice(0, 300) } : {}),
     };
+    if (usage.signedIn === true) this.ownerSignedOut = false;
+    else if (this.ownerSignedOut) reading.ownerSignedOut = true;
     this.opts.emit(reading);
     return reading;
   }

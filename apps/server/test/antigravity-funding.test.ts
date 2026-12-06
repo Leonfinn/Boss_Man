@@ -200,18 +200,51 @@ describe("agy's readings", () => {
     expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
   });
 
-  it("signed out: one owner card, closed by itself once signed in again", async () => {
+  it("no card on the first sign-in: its readings say not signed in before the code is pasted (round 3 blocker)", async () => {
     const c = (ctx = await setup());
     const g = await c.google();
+    // Sign in starts the runner's timer at once; its readings say "not signed in" (or can't be read) until the code is in.
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {})).statusCode).toBe(200);
+    await c.reading(false);
+    await c.reading("unknown");
+    await c.reading(false);
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: CODE })).json()).toMatchObject({ signedIn: true });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    // A lapse card is written as its reading is stored (app.ts awaits it), so none here means none was raised.
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+  });
+
+  it("no card after the owner's own Sign out", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    // The runner marks the readings after the owner's Sign out (Antigravity.signOut) until agy is signed in again.
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ownerSignedOut: true });
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ownerSignedOut: true });
+    // After a runner restart the mark is gone, but the server's record already says signed out, so still no card.
+    await c.reading(false);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("signed_out");
+  });
+
+  it("a lapse through a failed reading (signed in, unknown, signed out) still raises the card", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await c.reading("unknown");
+    await c.reading(false);
+    expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `google-signin:${c.company.id}:${g.id}`))).toHaveLength(1);
+  });
+
+  it("signed out after signed in: one owner card, closed by itself once signed in again", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
     await c.reading(false);
     await c.reading(false);
     const key = `google-signin:${c.company.id}:${g.id}`;
     const deadline = Date.now() + 10_000;
-    let cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
-    while (!cards.length && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 50));
-      cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
-    }
+    const cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toMatch(/Settings → Funding → Funding sources, press Sign in to Google on the Google AI Pro card/);
     await c.reading(true, { "gemini.weekly": 0.9 });
@@ -250,7 +283,8 @@ describe("holding Google work", () => {
     const start = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
     expect(start.json()).toMatchObject({ companyId: b.id, url: expect.stringContaining("state=b") });
     expect(b.sentB.some((s) => s.type === "antigravity.signin.start")).toBe(true);
-    // B's runner lapses: B gets the card, A's runner staying signed in neither hides it nor closes it.
+    // B's runner signs in, then lapses: B gets the card, A's runner staying signed in neither hides it nor closes it.
+    await b.readingB(true);
     await b.readingB(false);
     const key = `google-signin:${b.id}:${g.id}`;
     const deadline = Date.now() + 10_000;
