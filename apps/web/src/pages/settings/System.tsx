@@ -213,7 +213,7 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
         breakdown={breakdown}
         format={healthGb}
         change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
-        ceilingText={(value, ceiling) => (ceiling === null ? "No ceiling set yet" : value > ceiling ? `Ceiling ${healthGb(ceiling)}: over it by ${healthGb(value - ceiling)}` : `Ceiling ${healthGb(ceiling)}`)}
+        ceilingText={(value, ceiling) => (ceiling === null ? "No size limit set yet" : value > ceiling ? `Should stay under ${healthGb(ceiling)}: over it by ${healthGb(value - ceiling)}` : `Should stay under ${healthGb(ceiling)}`)}
         totalLabel="Used on the disk"
         remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
       />

@@ -1,6 +1,6 @@
 # 36. Folder ceilings: how big a Boss Man folder is allowed to get
 
-Settings → Server health lists where the data disk's used space goes. Each Boss Man folder in that list (runner workspaces, runner working data, OpenCode run history, Claude run history) has a **ceiling**: the most that whole folder is expected to hold. The card shows the ceiling under the folder's size, or "No ceiling set yet".
+Settings → Server health lists where the data disk's used space goes. Each Boss Man folder in that list (runner workspaces, runner working data, OpenCode run history, Claude run history) has a **ceiling**: the most that whole folder is expected to hold. The card shows the ceiling under the folder's size as "Should stay under 20.0 GB" (with "over it by …" when it is over), or "No size limit set yet".
 
 Why: on 4 Dec 2026 the OpenCode folder reached 75 GB against a predicted 17 GB and nobody noticed. The prediction was for one file inside the folder, not the folder the card measures, and the only check was a "look again a week later" that nobody did.
 

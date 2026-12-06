@@ -126,8 +126,8 @@ describe.skipIf(!browser)("server health 'where the used space goes' in a real b
         expect(got.text).toContain("Shown for information, not added above: Database 6.0 GB");
         expect(got.text).not.toContain("Other");
         // BOS-3548: each folder's ceiling sits under its name, inside the card: the one it is over says by how much, and one with none says so.
-        expect(got.ceilingOpencode).toBe("Ceiling 20.0 GB: over it by 60.0 GB");
-        expect(got.ceilingWorkspaces).toBe("No ceiling set yet");
+        expect(got.ceilingOpencode).toBe("Should stay under 20.0 GB: over it by 60.0 GB");
+        expect(got.ceilingWorkspaces).toBe("No size limit set yet");
         expect(got.ceilingDocker).toBeNull();
         expect(got.ceilingRight).toBeLessThanOrEqual(got.cardRight + 0.5);
         // The figures on screen add up: the parts plus the leftover are the used figure.
