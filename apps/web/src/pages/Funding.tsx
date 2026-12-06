@@ -79,6 +79,8 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
  * an unpriced provider's card reads as a bare $0.00 and a full bar, as if nothing was used. The owner banner names the
  * models; it is never a guess at a price. It applies to every provider, not only Ollama.
  */
+// The card's totals are run money; BOS-3377 shows its unpriced runs in the `UnpricedRuns` line just below them (the
+// models and their tokens), so the totals are never read as complete. The guard treats that line as this card's coverage.
 function UnpricedRuns({ s }: { s: FundingStatus }) {
   const u = s.unpricedRuns;
   if (!u || u.runs <= 0) return null;
@@ -714,7 +716,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
       {(budgets.data?.length ?? 0) > 0 && (
         <section aria-labelledby="budget-limits-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
-            Spending limits
+            Caps for companies
           </h2>
           <div className="table-wrap">
             <table>

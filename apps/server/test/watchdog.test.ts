@@ -1622,11 +1622,14 @@ describe("the owner's watchdog changes leave activity lines (BOS-2150)", () => {
 describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
   const rewakes = (agentId: string) => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, WATCHDOG_REWAKE_REASON)));
   const autoRows = () => ctx.db.select().from(watchdogActions).where(sql`${watchdogActions.after}->>'auto' = 'true'`);
-  /** Sweeps every 5 minutes for this long; before each, every wake not for the Scrum Master has been picked up and changed nothing. */
+  /** Sweeps every 15 minutes for this long; before each, every wake not for the Scrum Master has been picked up and changed nothing. */
+  // BOS-3762: was every 5 minutes (the live interval), 72 sweeps for 6 h and about 2.5 s a test. The flag and step logic
+  // reads stored times, never a count of sweeps, so 24 sweeps over the same 6 h still pass each hand-off back-off point
+  // (1, 2 and 4 h after the flag); a second step or a Scrum Master wake on any of them still fails the test.
   const stillStuck = async (minutes: number) => {
-    for (let m = 0; m < minutes; m += 5) {
+    for (let m = 0; m < minutes; m += 15) {
       await ctx.db.update(wakes).set({ status: "launched" }).where(and(sql`${wakes.agentId} <> ${ctx.sm.id}`, eq(wakes.status, "queued")));
-      ctx.advance(5);
+      ctx.advance(15);
       await ctx.watchdog.run();
     }
   };

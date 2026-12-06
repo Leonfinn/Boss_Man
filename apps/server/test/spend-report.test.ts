@@ -136,6 +136,35 @@ describe("spendReport", () => {
   });
 });
 
+describe("pricedCoverage (BOS-3381)", () => {
+  it("counts a run on a model with no price on a money source as unpriced, and leaves a subscription's runs out of the money coverage", async () => {
+    const s = await setup();
+    // A pay-as-you-go run with no list price: it is in the money window, so it must be named, not counted as $0.
+    await db().insert(runs).values({ companyId: s.company.id, ticketId: null, fundingSourceId: s.api.id, model: "brand-new-model", costCheck: "skipped:no_list_price", startedAt: new Date("2026-11-20T09:00:00Z"), inputTokens: 1000, outputTokens: 0 }).returning();
+    await s.cost(s.api.id, 2_000_000, "2026-11-20T10:00:00Z"); // a priced API run
+    // A subscription run with no price is not money (left out of the totals), so it must not appear in this coverage.
+    await db().insert(runs).values({ companyId: s.company.id, fundingSourceId: s.sub.id, model: "synthetic-x", costCheck: "skipped:no_list_price", startedAt: new Date("2026-11-20T11:00:00Z") }).returning();
+    const r = await spendReport(db(), s.company.id, { days: 7, timeZone: "UTC", now: NOW });
+    expect(r.pricedCoverage.unpricedRuns).toBeGreaterThanOrEqual(1);
+    expect(r.pricedCoverage.unpricedModels).toContain("brand-new-model");
+    expect(r.pricedCoverage.unpricedModels).not.toContain("synthetic-x");
+    expect(r.pricedCoverage.unpricedTokens).toBeGreaterThanOrEqual(1000);
+    // The model table's own figure for that model carries the coverage, so its $0 does not read as a complete price.
+    expect(r.modelCoverage["brand-new-model"]?.unpricedRuns).toBeGreaterThanOrEqual(1);
+    expect(r.modelCoverage["synthetic-x"]?.unpricedRuns ?? 0).toBe(0);
+  });
+
+  it("gives the previous period's figure its own coverage, so the comparison is not read as complete", async () => {
+    const s = await setup();
+    const now = new Date("2026-11-21T12:00:00Z");
+    // An unpriced money run in the previous 7-day window (the 7 days before the period the page shows).
+    await db().insert(runs).values({ companyId: s.company.id, ticketId: null, fundingSourceId: s.api.id, model: "brand-new-model", costCheck: "skipped:no_list_price", startedAt: new Date("2026-11-10T09:00:00Z"), inputTokens: 500, outputTokens: 0 }).returning();
+    const r = await spendReport(db(), s.company.id, { days: 7, timeZone: "UTC", now });
+    expect(r.previous.pricedCoverage?.unpricedRuns).toBeGreaterThanOrEqual(1);
+    expect(r.previous.pricedCoverage?.unpricedModels).toContain("brand-new-model");
+  });
+});
+
 describe("validZone", () => {
   it("falls back to UTC for a missing or unknown zone", () => {
     expect(validZone(undefined)).toBe("UTC");

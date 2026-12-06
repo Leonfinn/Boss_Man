@@ -1497,6 +1497,8 @@ bgreq "$b1"; bg --dry-run; has "$T/out" "the real run would stop"; rm -f "$D/inb
 bgreq "$b1"; bg
 has "$D/outbox/status.json" '"result": "failed"'
 has "$D/outbox/status.json" "can't be read by the server"
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$D/outbox/status.json" || fail "the unreadable-files message still mentions umask"
 [[ "$(git -C "$T/src" rev-parse HEAD)" == "$cur" ]] || fail "moved the checkout despite unreadable files"
 grep -q 'pg_dump' "$STUB_LOG" && fail "backed up despite unreadable files"
 (cd "$T/src" && chmod 644 "$(git ls-files | head -1)")

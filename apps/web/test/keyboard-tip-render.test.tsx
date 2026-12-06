@@ -116,3 +116,63 @@ describe.skipIf(!browser)("the one-time tip stays clear of the menu's pinned row
     });
   }
 });
+
+// BOS-3807: the tip must never hide the control Tab just moved to. A real page with the tip and a run of
+// controls down to the bottom; each one focused in turn, with the page scrolled to its top first, as Tab does it.
+const controlsPage = (withTip: boolean) => {
+  const rows = Array.from({ length: 40 }, (_, i) => `<label><input type="checkbox"> Settings control ${i + 1}</label>`).join("");
+  return (
+    `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="app">` +
+    `<main id="main-content" tabindex="-1">${rows}</main>` +
+    (withTip ? renderToStaticMarkup(<Shortcuts go={() => {}} hasProjects keyboardTipSeen={false} onTipSeen={() => {}} initialTip />) : "") +
+    "</div></body></html>"
+  );
+};
+
+const tabThrough = () => {
+  const tip = document.querySelector(".shortcuts-tip")?.getBoundingClientRect();
+  const controls = [...document.querySelectorAll<HTMLInputElement>("main input")];
+  const covered = [];
+  for (const el of controls) {
+    window.scrollTo(0, 0);
+    el.focus();
+    el.scrollIntoView({ block: "nearest" });
+    const r = el.getBoundingClientRect();
+    const under = !!tip && !(r.right <= tip.left || r.left >= tip.right || r.bottom <= tip.top || r.top >= tip.bottom);
+    if (under) covered.push(el.parentElement?.textContent ?? "");
+  }
+  return { tip: !!tip, covered, count: controls.length, padding: getComputedStyle(document.documentElement).scrollPaddingBottom };
+};
+
+describe.skipIf(!browser)("the tip never hides the control Tab reached (BOS-3807)", () => {
+  for (const d of devices.filter((x) => !x.collapsed)) {
+    it(`${d.name}: no focused control comes to rest under the tip, and its height is kept clear`, async () => {
+      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch });
+      try {
+        await p.setContent(controlsPage(true), { waitUntil: "load" });
+        const got = await p.evaluate(tabThrough);
+        expect(got.tip).toBe(true);
+        expect(got.count).toBe(40);
+        expect(got.covered).toEqual([]);
+        // The tip is 122 px tall, 60 px above the bottom: the page keeps more than that free.
+        expect(parseFloat(got.padding)).toBeGreaterThanOrEqual(122 + 60);
+        const path = scratch ? (await import("node:path")).join(scratch, `keyboard-tip-tab-${d.name}.png`) : null;
+        if (path) await p.screenshot({ path });
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  it("with no tip on screen the page keeps its usual scroll padding", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 });
+    try {
+      await p.setContent(controlsPage(false), { waitUntil: "load" });
+      const got = await p.evaluate(tabThrough);
+      expect(got.tip).toBe(false);
+      expect(parseFloat(got.padding) || 0).toBe(0);
+    } finally {
+      await p.close();
+    }
+  });
+});

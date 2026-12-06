@@ -105,7 +105,7 @@ describe.skipIf(skip)("BOS-3630 phone-width accessibility render check", () => {
       const page = await openApp(browser!, server!, { width: size.width, height: size.height, hasTouch: size.touch, sideCollapsed: size.width < 640, hash: "#board/p1" });
       try {
         const box = await page.evaluate(() => {
-          const el = document.querySelector('a[aria-label="Watchdog health"]') as HTMLElement | null;
+          const el = document.querySelector('a.tag[href^="#/scrum-master/"]') as HTMLElement | null;
           if (!el) return null;
           const r = el.getBoundingClientRect();
           return { width: r.width, height: r.height, text: el.textContent?.trim() };
