@@ -25,6 +25,10 @@ export type MovedRun = {
   harness: string | null;
   fromSource: string;
   toSource: string;
+  /** The agent's "Paid from" setting today, when it differs from where the run was booked (it may have moved since). */
+  agentSource: string | null;
+  /** Why the run was booked to `fromSource`: the agent's own setting, the ordered Claude-account switch, or a cost booking. */
+  why: string;
 };
 export type RepairReport = {
   moved: MovedRun[];
@@ -48,11 +52,12 @@ export async function findMisBookedRuns(db: Db): Promise<{ rows: MovedRun[]; str
   // A run's own source, else the source its cost rows were booked to (the served-account fallback). The model is the
   // run's own; the harness is the agent's (a Claude Code agent on an OpenAI model is judged by that harness's rules).
   const rows = await db
-    .select({ runId: runs.id, company: companies.name, agent: agents.name, model: runs.model, harness: agents.agentKind, fundingSourceId: runs.fundingSourceId, bookedId: sql<string | null>`(select ${costEvents.fundingSourceId} from ${costEvents} where ${costEvents.runId} = ${runs.id} order by ${costEvents.occurredAt} limit 1)` })
+    .select({ runId: runs.id, company: companies.name, agent: agents.name, model: runs.model, harness: agents.agentKind, fundingSourceId: runs.fundingSourceId, agentSourceId: agents.fundingSourceId, bookedId: sql<string | null>`(select ${costEvents.fundingSourceId} from ${costEvents} where ${costEvents.runId} = ${runs.id} order by ${costEvents.occurredAt} limit 1)` })
     .from(runs)
     .leftJoin(agents, eq(agents.id, runs.agentId))
     .leftJoin(companies, eq(companies.id, runs.companyId))
     .where(and(isNotNull(runs.model), sql`coalesce(${runs.fundingSourceId}, (select ${costEvents.fundingSourceId} from ${costEvents} where ${costEvents.runId} = ${runs.id} order by ${costEvents.occurredAt} limit 1)) is not null`));
+  const nameOf = (id: string | null | undefined) => (id ? byId.get(id)?.name ?? null : null);
   const moved: MovedRun[] = [];
   const stranded: MovedRun[] = [];
   for (const r of rows) {
@@ -64,7 +69,18 @@ export async function findMisBookedRuns(db: Db): Promise<{ rows: MovedRun[]; str
     if (!from || !model) continue;
     if (sourceServesModel(harness, from, model)) continue;
     const to = bestServingSource(harness, model, sources);
-    const entry: MovedRun = { runId: r.runId, company: r.company, agent: r.agent, model, harness: r.harness, fromSource: from.name, toSource: to?.name ?? "(none)" };
+    // Why the run sits on `from`: its own row names it, so it was the account the scheduler started it on — the
+    // agent's own "Paid from", or another account the ordered switch moved it to (same ranked Claude pool, a
+    // different account). When only a cost row books it, that was the fallback. Generic: names come from the rows.
+    const switched = from.fallbackRank != null && r.agentSourceId != null && r.agentSourceId !== sourceId && byId.get(r.agentSourceId)?.fallbackRank != null;
+    const why = r.fundingSourceId
+      ? switched
+        ? `the ordered Claude-account switch moved it from ${nameOf(r.agentSourceId) ?? "the agent's account"} to ${from.name}`
+        : r.agentSourceId === sourceId
+          ? `the agent's own "Paid from" was ${from.name}`
+          : `the run was started on ${from.name}`
+      : `only a cost booking named ${from.name}`;
+    const entry: MovedRun = { runId: r.runId, company: r.company, agent: r.agent, model, harness: r.harness, fromSource: from.name, toSource: to?.name ?? "(none)", agentSource: nameOf(r.agentSourceId), why };
     if (to) moved.push(entry);
     else stranded.push(entry);
   }
@@ -123,8 +139,8 @@ export async function repairRunSourcesOnce(db: Db, log: (message: string) => voi
     await db.insert(settings).values({ key: RUN_SOURCE_REPAIR_DONE, value: { at: new Date().toISOString(), moved: report.moved.length, stranded: report.stranded.length, runs: report.moved, left: report.stranded, before: report.before, after: report.after } }).onConflictDoNothing();
     if (report.moved.length || report.stranded.length) {
       log(`run-source repair (BOS-3609): moved ${report.moved.length} run${report.moved.length === 1 ? "" : "s"} to the source that served the model${report.stranded.length ? `, ${report.stranded.length} left with no source that serves the model` : ""}.`);
-      for (const r of report.moved) log(`  moved ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → ${r.toSource}`);
-      for (const r of report.stranded) log(`  left ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → no source serves this model`);
+      for (const r of report.moved) log(`  moved ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → ${r.toSource} (${r.why})`);
+      for (const r of report.stranded) log(`  left ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → no source serves this model (${r.why})`);
     }
     return { applied: true, moved: report.moved.length };
   } catch (err) {

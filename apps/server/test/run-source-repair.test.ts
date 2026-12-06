@@ -4,7 +4,7 @@
 // the Agents page, and reports before/after counts.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { costEvents, runs } from "../src/db/schema.js";
+import { agents, costEvents, runs } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { bestServingSource, findMisBookedRuns, repairRunSources } from "../src/services/run-source-repair.js";
 
@@ -51,6 +51,8 @@ describe("repairRunSources (BOS-3609): a kimi run leaves the Claude card and cou
     const max = (await (await post("/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json()) as { id: string };
     const ollama = (await (await post("/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json()) as { id: string };
     await post("/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 });
+    // The agent is set to Claude Max 1 today, so the run's own Claude Max 1 booking was the agent's own setting.
+    await t.db.update(agents).set({ fundingSourceId: max.id }).where(eq(agents.id, ceo));
     // A kimi run recorded on the Claude Max card, with a cost row booked there too (the rows the owner saw).
     const [run] = await t.db
       .insert(runs)
@@ -71,6 +73,8 @@ describe("repairRunSources (BOS-3609): a kimi run leaves the Claude card and cou
     const applied = await repairRunSources(t.db, { apply: true });
     expect(applied.moved.map((m) => m.runId)).toEqual([run!.id]);
     expect(applied.moved[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fromSource: "Claude Max 1", toSource: "Ollama Cloud" });
+    // The report says why the run was on the Claude card: the agent's own "Paid from" (the CEO is set to Max 1).
+    expect(applied.moved[0]!.why).toMatch(/agent's own "Paid from"/);
     // Before: two runs on the Claude card; after: one there, one on Ollama.
     expect(applied.before["Claude Max 1"]).toBe(2);
     expect(applied.after["Claude Max 1"]).toBe(1);
@@ -98,6 +102,23 @@ describe("repairRunSources (BOS-3609): a kimi run leaves the Claude card and cou
     const afterOllama = ((await t.app.inject({ method: "GET", url: `/api/funding-sources/${ollama.id}/status`, headers: { cookie } })).json() as { unpricedRuns: { runs: number } });
     expect(afterMax.unpricedRuns.runs).toBe(0);
     expect(afterOllama.unpricedRuns.runs).toBe(1);
+  });
+
+  it("says a run was moved to another Claude account by the ordered switch, not the agent's own setting", async () => {
+    const { id: appCo, ceo } = await company("App Co");
+    const max1 = (await (await post("/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json()) as { id: string };
+    // A second ranked Claude account needs its own login token (BOS-383).
+    const sec = (await (await post("/api/secrets", { name: "Max two login", kind: "claude_oauth_token", value: "sk-ant-oat01-abcdefghijklmnop" })).json() as { secret: { id: string } }).secret.id;
+    const max2 = (await (await post("/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2, secretId: sec })).json()) as { id: string };
+    await post("/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    // The agent is set to Max 1, but the run was booked to Max 2: the switch moved it, and kimi never fit either.
+    await t.db.update(agents).set({ fundingSourceId: max1.id }).where(eq(agents.id, ceo));
+    const [run] = await t.db
+      .insert(runs)
+      .values({ companyId: appCo, agentId: ceo, model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max2.id, startedAt: new Date() })
+      .returning();
+    const found = await findMisBookedRuns(t.db);
+    expect(found.rows[0]!.why).toMatch(/Claude-account switch.*Claude Max 1 to Claude Max 2/);
   });
 
   it("leaves a run alone, and reports it, when no source serves the model", async () => {
