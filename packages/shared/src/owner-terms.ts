@@ -170,7 +170,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bcached write\b/i,
   },
   {
-    // BOS-3719: the read-only panel on Settings → Projects that shows the one-time correction of past cost figures.
+    // BOS-3719: the read-only panel on the Projects page that shows the one-time correction of past cost figures.
     id: "cost-correction",
     term: "Cost correction",
     meaning: "A one-time read-only page that shows how Boss Man fixed earlier cost figures that were worked out before it knew a model's real price. It changes nothing; it only shows the figures it saw and did.",

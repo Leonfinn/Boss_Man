@@ -531,7 +531,7 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats, showCo
       <div id={`settings-${p.id}`} hidden={!open} style={{ marginTop: 10 }}>
         <ProjectRow p={p} agents={agents} onChanged={onChanged} />
         {/* BOS-3415 review: the figures come from one company-wide row, so the panel is on one card only, and only while
-            that card is open — otherwise opening Settings → Projects sent one slow request per project at once. */}
+            that card is open — otherwise opening the Projects page sent one slow request per project at once. */}
         {open && showCostRepair && <CostRepairReadout p={p} />}
         <GithubWatch projectId={p.id} />
       </div>
