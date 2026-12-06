@@ -48,7 +48,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
@@ -1579,8 +1579,13 @@ export function schedulerService(
      * waits instead of landing on the owner.
      */
     async ceoCanRun(companyId: string): Promise<boolean> {
-      const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, agentKind: agents.agentKind, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo) return true;
+      // BOS-3730: a CEO on the company's default login can't run while that login is used up.
+      if (onDefaultLogin(ceo)) {
+        const login = await defaultLogin(db, companyId);
+        if (login && usedUpView(login, now()).state !== "free") return false;
+      }
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
       const recent = await db
@@ -2448,7 +2453,7 @@ export function schedulerService(
         // Above high priority a wake, or any wake on an urgent ticket, still goes through the quota
         // check: under the default "pause" it is held at the limit, so nothing spends unapproved
         // extra usage (BOS-253).
-        const [urgentTicket] = w.ticketId && w.reason !== WATCH_REASON ? await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, w.ticketId)) : [];
+        const [urgentTicket] = w.ticketId && w.reason !== WATCH_REASON ? await db.select({ urgent: tickets.urgent, assigneeAgentId: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId)) : [];
         // BOS-1943: a high priority alone no longer skips the hold. Resumes, check results, GitHub feedback
         // and "changes requested" wakes carry priority 3 but are routine work; they were starting on a held
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
@@ -2458,20 +2463,36 @@ export function schedulerService(
         // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
         // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
         // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
+        // BOS-3730: a Claude agent with no account is held by its company's default login the same way; the owner's Run
+        // now (OWNER_OVERRIDE_PRIORITY) and an urgent ticket's own work pass the hold: the owner chose to try the account.
+        // Only the assignee's wakes pass for urgent, not its reviewers' or alerts (on 4-5 Dec the failing runs were mostly
+        // those); a refusal there only extends the hold.
         const usedUpSkip = new Set<string>();
-        let usedUpProbe: typeof fundingSources.$inferSelect | null = null;
-        if (agent?.fundingSourceId && !isChat && !isInfiniteModel(agent.model)) {
-          const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
-          const accounts = own ? await accountsFor(db, own) : [];
+        let usedUpProbe: HoldTarget | null = null;
+        let usedUpBypass = false;
+        const ownerBypass = w.priority >= OWNER_OVERRIDE_PRIORITY || (!!urgentTicket?.urgent && urgentTicket.assigneeAgentId === w.agentId);
+        if (agent && (agent.fundingSourceId || onDefaultLogin(agent)) && !isChat && !isInfiniteModel(agent.model)) {
+          let accounts: HoldTarget[] = [];
+          if (agent.fundingSourceId) {
+            const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+            accounts = own ? await accountsFor(db, own) : [];
+          } else {
+            const login = await defaultLogin(db, w.companyId);
+            accounts = login ? [login] : [];
+          }
           const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
           for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
-          if (accounts.length && usedUpSkip.size === accounts.length) {
+          if (accounts.length && usedUpSkip.size === accounts.length && ownerBypass) {
+            // Every account is used up and the owner asked: run on the agent's own as if it had room (no probe taken).
+            usedUpSkip.clear();
+            usedUpBypass = true;
+          } else if (accounts.length && usedUpSkip.size === accounts.length) {
             const probe = views.find((x) => x.v.state === "probe");
             if (probe) {
               usedUpProbe = probe.a;
               usedUpSkip.delete(probe.a.id);
             } else {
-              const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: typeof fundingSources.$inferSelect; until: Date; resetAt: Date; known: boolean } | null);
+              const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: HoldTarget; until: Date; resetAt: Date; known: boolean } | null);
               if (first) {
                 await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
                 continue;
@@ -2504,9 +2525,10 @@ export function schedulerService(
               checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: quotaPasses(a, full, samples, !!urgentTicket?.urgent), hasRoom: full.length === 0, full });
             }
             const picked = pickAccount(checked);
-            // A used-up account's probe (BOS-3701) is the test of the account itself: BOS-463's made-up "full" reading
-            // from the refusal must not stop it.
-            if (holdApplies && !usedUpProbe && !picked) {
+            // A used-up account's probe (BOS-3701), or the owner's pass of the used-up hold (BOS-3730), is the test of the
+            // account itself: BOS-463's made-up "full" reading from the refusal must not stop it. A refused account spends
+            // no extra usage, so an urgent ticket passing here breaks no "pause" setting.
+            if (holdApplies && !usedUpProbe && !usedUpBypass && !picked) {
               // Every account is full: wait for the one that frees up first.
               const resets = checked.map((c) => c.full.reduce<Date | null>((m, s) => (s.resetsAt && (!m || s.resetsAt > m) ? s.resetsAt : m), null));
               const until = resets.reduce<Date | null>((m, r) => (r && (!m || r < m) ? r : m), null);
@@ -2537,7 +2559,8 @@ export function schedulerService(
             await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
             continue;
           }
-          onSource = usedUpProbe.id;
+          // A default login's probe runs on the company's token, recorded as no funding source.
+          if (!("defaultOf" in usedUpProbe)) onSource = usedUpProbe.id;
         }
         const launched = await launch(w, onSource);
         if (!launched.ok) {
