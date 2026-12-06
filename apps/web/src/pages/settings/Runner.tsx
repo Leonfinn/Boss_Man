@@ -217,6 +217,20 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
 type Safety = { fingerprint: string | null; fence: { proven: boolean; runWithout: boolean }; guard: { proven: boolean; runWithout: boolean; reason: string | null } } | null;
 
 /**
+ * BOS-3776: the launcher's guard state words in plain words for the guard row. The stored words ("down", "retrying",
+ * "frozen", "unavailable") say nothing to an owner; the launcher keeps sending them (apps/launcher wording is P3a).
+ */
+const LAUNCHER_GUARD_WORDS = new Map<string, string>([
+  ["off", "off"],
+  ["down", "off"],
+  ["retrying", "starting again"],
+  ["frozen", "paused until the guard works"],
+  ["unavailable", "can't run on this machine"],
+]);
+
+const launcherGuardWord = (guard: string | undefined): string => LAUNCHER_GUARD_WORDS.get(guard ?? "") ?? "not reported";
+
+/**
  * One card per safety feature the runner hasn't proven (DR-049 point 1): agents stay stopped unless the owner chooses
  * to run them without it. The choice is kept with the runner's platform, so a new host or kernel asks again.
  */
@@ -352,7 +366,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             <>
               <dt>Network guard</dt>
               <dd data-testid="runner-guard-row">
-                Network guard: {c ? (c.guard === "on" ? "on for the launcher" : `missing for the launcher (${c.guard ?? "not reported"})`) : "missing for the launcher (no container)"} · {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on for the runner" : `missing for the runner (${s.sandbox.guard.reason})`) : "not reported for the runner yet"}
+                Network guard: {c ? (c.guard === "on" ? "on for the launcher" : `not on for the launcher: ${launcherGuardWord(c.guard)}`) : "not on for the launcher: no runner container"} · {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on for the runner" : `missing for the runner (${s.sandbox.guard.reason})`) : "not reported for the runner yet"}
               </dd>
             </>
           )}
