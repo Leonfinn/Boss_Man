@@ -28,16 +28,27 @@
     var toggle = document.querySelector(".g-toggle");
     if (toggle && window.innerWidth <= 760) toggle.removeAttribute("open");
 
-    // Copy buttons on code blocks: copy, then read "Copied" for two seconds.
+    // Copy buttons on code blocks: copy, then read "Copied" for two seconds. Each button carries its own name
+    // ("Copy: <block label>"), and a polite live message says "Copied: <block label>" so a screen reader hears it.
+    var copied = document.createElement("p");
+    copied.className = "sr-only";
+    copied.setAttribute("role", "status");
+    copied.setAttribute("aria-live", "polite");
+    document.body.appendChild(copied);
     document.querySelectorAll("[data-copy]").forEach(function (button) {
+      var name = button.getAttribute("aria-label") || "Copy";
+      var block = name.replace(/^Copy:\s*/, "");
       button.addEventListener("click", function () {
         var code = button.parentElement.querySelector("code");
         var text = code ? code.textContent : "";
         var done = function () {
           button.textContent = "Copied";
+          button.setAttribute("aria-label", "Copied: " + block);
           button.setAttribute("data-state", "done");
+          copied.textContent = "Copied: " + block;
           setTimeout(function () {
             button.textContent = "Copy";
+            button.setAttribute("aria-label", "Copy: " + block);
             button.removeAttribute("data-state");
           }, 2000);
         };
