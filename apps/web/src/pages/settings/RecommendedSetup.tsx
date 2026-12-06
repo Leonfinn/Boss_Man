@@ -29,21 +29,24 @@ export function RecommendedRows({ setup, busy, working, onPress }: { setup: Setu
             </ul>
           </details>
         )}
-        {i.status === "todo" && i.blockedBy && <small className="muted">{i.blockedBy}</small>}
       </div>
-      {i.kind === "purpose" ? (
-        <a className="btn" href="#purpose-h">
-          Choose a purpose
-        </a>
-      ) : i.status === "todo" ? (
-        <button type="button" className="btn primary" disabled={busy || !i.canApply} onClick={() => onPress(i, "apply")}>
-          {working === i.key ? "Working" : applyLabel(i)}
-        </button>
-      ) : (
-        <button type="button" className="btn" disabled={busy} onClick={() => onPress(i, "undo")}>
-          {working === i.key ? "Working" : undoLabel(i)}
-        </button>
-      )}
+      <div className="rec-action">
+        {i.kind === "purpose" ? (
+          <a className="btn" href="#purpose-h">
+            Choose a purpose
+          </a>
+        ) : i.status === "todo" ? (
+          <button type="button" className="btn primary" disabled={busy || !i.canApply} onClick={() => onPress(i, "apply")}>
+            {working === i.key ? "Working" : applyLabel(i)}
+          </button>
+        ) : (
+          <button type="button" className="btn" disabled={busy} onClick={() => onPress(i, "undo")}>
+            {working === i.key ? "Working" : undoLabel(i)}
+          </button>
+        )}
+        {/* BOS-3864: why a disabled button can't be pressed sits right beside it, not only at the bottom of the row. */}
+        {i.kind !== "purpose" && i.status === "todo" && !i.canApply && i.blockedBy && <small className="rec-blocked">{i.blockedBy}</small>}
+      </div>
     </li>
   );
   return (

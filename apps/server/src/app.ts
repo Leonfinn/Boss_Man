@@ -1950,13 +1950,16 @@ export async function buildApp(opts: AppOptions) {
     const CompanyInput = z.object({
       name: z.string().trim().min(1).max(80),
       mission: z.string().max(2000).optional(),
+      // BOS-3864: the create-company flow asks for the purpose up front (it can be skipped), so it is stored here the
+      // same way PATCH /api/companies stores a later pick.
+      purpose: z.enum(PURPOSE_IDS).optional(),
       ceo: z.object({ name: z.string().trim().min(1).max(80).default("CEO"), agentKind: z.string().min(1).default("claude"), model: z.string().optional() }).default({ name: "CEO", agentKind: "claude" }),
     });
 
     owner.post("/api/companies", async (req, reply) => {
       const body = CompanyInput.parse(req.body);
       const result = await db.transaction(async (tx) => {
-        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name) }).returning();
+        const [company] = await tx.insert(companies).values({ name: body.name, mission: body.mission, ticketPrefix: defaultTicketPrefix(body.name), ...(body.purpose ? { purpose: body.purpose, purposeToggles: presetToggles(body.purpose) } : {}) }).returning();
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })

@@ -11,7 +11,7 @@ import { checkNow, serverDown, subscribeServer } from "./server-watch";
 import { Auth } from "./pages/Auth";
 import { lazyPage, PageSuspense } from "./lazy-page";
 import { settingsRedirect } from "./pages/settings-redirect";
-import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
+import { wrapUpWords, type Purpose, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
 import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
 import { useStartBlock } from "./components/StartBlock";
@@ -427,10 +427,12 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
     if (COMPANY_SCREENS.has(page)) go(`${page}/${id}`);
     else if (page === "board" || page === "tickets") go("board");
   };
-  const createCompany = async (name: string) => {
-    const { company } = await api<{ company: Company }>("/api/companies", { method: "POST", body: { name } });
+  const createCompany = async (name: string, purpose?: Purpose) => {
+    const { company } = await api<{ company: Company }>("/api/companies", { method: "POST", body: { name, ...(purpose ? { purpose } : {}) } });
     companies.reload();
     remember(company.id, setChosen);
+    // BOS-3864: go to the company's first screen (its board), where the purpose prompt and the starter team live, before
+    // any project question, so a new owner approves the team in the same path they created the company.
     go("board");
   };
   const mine = current ? [current] : [];

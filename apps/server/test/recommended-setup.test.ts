@@ -103,6 +103,8 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
   it("adds the 4 starter lessons to a brief that lacks them on Apply, and removes them on Undo", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Brief Co");
+    // BOS-3864: the rest of the list (lessons included) appears once a purpose is chosen.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const [project] = await c.db.insert(projects).values({ companyId: co.id, name: "App", defaultBranch: "main" }).returning();
     await c.db.insert(wikiPages).values({ companyId: co.id, slug: briefSlug(project!.id), folder: "Projects/App", title: "App — project brief", body: "Describes commit abc1234 on main.\n\n## Lessons\n\n- Check the migration number first.\n" });
     const key = `lessons:${project!.id}`;
@@ -119,9 +121,10 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
   it("starts a starter job only on Apply, and Undo cancels it and frees it to start again", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Jobs Co");
-    const noProject = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
-    expect(noProject.canApply).toBe(false);
+    // The project is added while the company still has no purpose, so nothing auto-starts yet; the checklist is what
+    // starts a job (BOS-3864: the job rows themselves list only once a purpose is chosen).
     await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const pm = (await c.list(co.id)).find((i) => i.key === "job:feature-review")!;
     expect(pm.canApply).toBe(false);
     expect(pm.blockedBy).toContain("Product Manager");
@@ -154,9 +157,11 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect(await read()).toBe(false);
   });
 
-  it("lists a company rule that repeats built-in guidance, removes only that line on Apply, and puts it back on Undo", async () => {
+  it("lists a company rule that repeats built-in guidance, names the line it removes, removes only that line on Apply, and puts it back on Undo", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Rules Co");
+    // BOS-3864: rule rows list only once a purpose is chosen, along with the rest of the recommended setup.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const dup = STARTER_RULES_ALL[0]!.slice(2);
     const own = "Always greet the owner by first name in chat.";
     const text = `${own}\n${dup}\nNever deploy on a Friday.`;
@@ -165,11 +170,34 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     const rows = items.filter((i) => i.kind === "rule");
     expect(rows.length).toBe(1);
     expect(rows[0]!.lines[0]).toBe(dup);
+    // BOS-3864: the heading names the rule line, so several such rows don't read as one repeated heading.
+    expect(rows[0]!.title).toContain(dup.slice(0, 40));
     const read = async () => (await c.db.select({ t: companies.standingRules }).from(companies).where(eq(companies.id, co.id)))[0]!.t;
     expect((await c.apply(co.id, rows[0]!.key)).statusCode).toBe(200);
     expect(await read()).toBe(`${own}\nNever deploy on a Friday.`);
     expect((await c.undo(co.id, rows[0]!.key)).statusCode).toBe(200);
     expect(await read()).toBe(text);
+  });
+
+  it("lists no apply rows at all until a purpose is chosen (BOS-3864)", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("No Purpose Co");
+    const dup = STARTER_RULES_ALL[0]!.slice(2);
+    await c.req("PUT", `/api/companies/${co.id}/standing-rules`, { text: dup });
+    const items = await c.list(co.id);
+    expect(items.map((i) => i.kind)).toEqual(["purpose"]);
+    // Once a purpose is picked the rest fills in, including the rule row.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    expect((await c.list(co.id)).some((i) => i.kind === "rule")).toBe(true);
+  });
+
+  it("a company made with a purpose from the create form stores it and its preset (BOS-3864)", async () => {
+    const c = (ctx = await setup());
+    const r = (await c.req("POST", "/api/companies", { name: "Born With Purpose", purpose: "documents" })).json() as { company: { id: string; purpose: string; purposeToggles: Record<string, unknown> } };
+    expect(r.company.purpose).toBe("documents");
+    expect(r.company.purposeToggles?.documentsCloseWithoutRepo).toBe(true);
+    // Its recommended setup is the purpose-gated list from the start, not the lone prompt.
+    expect((await c.list(r.company.id)).some((i) => i.kind === "team")).toBe(true);
   });
 
   it("refuses an item that is not on the list", async () => {

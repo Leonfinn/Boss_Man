@@ -2,7 +2,7 @@
 // with progress saved so it resumes. The steps reuse the Settings sections, so there's one way
 // to do each thing. What's still undone shows on Decisions until it's done or dismissed.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { PURPOSES, ownerTerm, type Purpose, type StarterRole } from "@boss-man/shared";
+import { PURPOSES, purposeLabel, ownerTerm, type Purpose, type StarterRole } from "@boss-man/shared";
 import { api, type Company, type FundingSource, type Project } from "../api";
 import { SaveButton, useSaveState } from "../components/SaveButton";
 import { usePoll } from "../hooks";
@@ -263,6 +263,53 @@ export function StarterTeamCard({ company, purpose, onHired }: { company: Compan
       onHire={hire}
       note={note}
     />
+  );
+}
+
+/**
+ * A company's first screen when it is made from the company list (BOS-3864): the create form there asks the name and
+ * maybe the purpose, so this offers the purpose (the same four cards as the setup guide) and then the starter team,
+ * before the board asks for a project name. Picking a purpose stores it and reloads, so the rest fills in.
+ */
+export function FirstScreenSetup({ company, onChanged }: { company: Company; onChanged: () => void }) {
+  const [purpose, setPurpose] = useState<Purpose | null>(company.purpose ?? null);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pick = async (p: Purpose) => {
+    setPicking(true);
+    setError(null);
+    try {
+      await api(`/api/companies/${company.id}`, { method: "PATCH", body: { purpose: p } });
+      setPurpose(p);
+      onChanged();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
+  if (!purpose) {
+    return (
+      <div className="first-screen-purpose" style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+        <h1 style={{ margin: 0 }}>Pick what this company is for</h1>
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>
+          This sets the starter team and how the company works, as a starting point you can change later. You do not need to go into Settings for it.
+        </p>
+        <PurposeChoice purpose={purpose} onPick={pick} busy={picking} />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <a href="#/settings" className="linkish">Skip for now</a>
+      </div>
+    );
+  }
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
+      <h1 style={{ margin: 0 }}>Approve your starter team</h1>
+      <StarterTeamCard company={company} purpose={purpose} onHired={onChanged} />
+    </div>
   );
 }
 

@@ -169,11 +169,12 @@ describe("Feature page: Priority 1 switch (BOS-2091)", () => {
 
 describe("Sidebar: new company", () => {
   const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [], projects: [] };
-  const show = (onCreateCompany: (n: string) => Promise<void>) => {
+  const show = (onCreateCompany: (n: string, p?: string) => Promise<void>, beforeType?: () => void) => {
     const noop = () => {};
     render(<Sidebar active="chat" companies={[company]} current={company} decisions={[]} unread={0} feedback={0} mergeWaiting={0} mergeStuck={0} notifications="unsupported" collapsed={false} narrow={false} onToggleCollapsed={noop} onPickCompany={noop} onCreateCompany={onCreateCompany} onEnableNotifications={noop} onLogout={noop} />);
     fireEvent.click(screen.getByRole("button", { name: /Switch company/ }));
     fireEvent.click(screen.getByRole("button", { name: "+ New company" }));
+    beforeType?.();
     fireEvent.change(screen.getByLabelText("New company name"), { target: { value: "Fresh Co" } });
   };
 
@@ -190,13 +191,30 @@ describe("Sidebar: new company", () => {
     await act(async () => release());
   });
 
+  it("shows the four purposes on the create form and passes the picked one with the name (BOS-3864)", async () => {
+    const create = vi.fn(async (_n: string, _p?: string) => {});
+    show(create, () => {
+      for (const label of ["Code on git", "Documents and wiki", "Homelab and operations", "Media (preview)"]) expect(screen.getByRole("radio", { name: new RegExp(label) })).toBeTruthy();
+      fireEvent.click(screen.getByRole("radio", { name: /Documents and wiki/ }));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith("Fresh Co", "documents"));
+  });
+
+  it("the purpose can be skipped, so only the name is passed", async () => {
+    const create = vi.fn(async (_n: string, _p?: string) => {});
+    show(create);
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith("Fresh Co", undefined));
+  });
+
   it("a failed create shows the message and the button comes back", async () => {
     show(async () => {
       throw new Error("A company with that name already exists.");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create company" }));
     expect((await screen.findByRole("alert")).textContent).toContain("already exists");
-    expect((screen.getByRole("button", { name: "Create" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Create company" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 

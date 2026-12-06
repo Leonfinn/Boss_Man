@@ -7,7 +7,7 @@
 // to put it back, so an applied row stays on the list until it is undone. Every row is keyed so the same part is the same
 // row on every load.
 import { and, asc, eq, isNull } from "drizzle-orm";
-import { STARTER_JOBS, STARTER_LESSONS, TOGGLE_INFO, builtInRulesFor, duplicateRuleLines, missingTemplateLines, presetToggles, ruleKey, templateById, toggleChanges, toggleWords, withTemplateLines, withoutTemplateLines, PURPOSE_TOGGLES, type PurposeToggle, type RecommendedItem, type RecommendedSetup } from "@boss-man/shared";
+import { STARTER_JOBS, STARTER_LESSONS, TOGGLE_INFO, builtInRulesFor, duplicateRuleLines, duplicatedRuleTitle, missingTemplateLines, presetToggles, ruleKey, templateById, toggleChanges, toggleWords, withTemplateLines, withoutTemplateLines, PURPOSE_TOGGLES, type PurposeToggle, type RecommendedItem, type RecommendedSetup } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -71,68 +71,71 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
     };
 
     // 1. The purpose. Picking one needs a choice among four, so this row points at the Purpose section instead of a button.
+    // BOS-3864: with no purpose there is no recommended setup to list yet, so the owner sees only this one prompt rather
+    // than twenty-odd rows; the rest fills in once a purpose is picked.
     if (!c.purpose) {
       push({ key: "purpose", kind: "purpose", title: "Pick what this company is for", what: "The purpose sets the starter team, the review wording and the toggles for you, as a preset you can change. Until you pick one, nothing below it changes.", lines: [], status: "todo", canApply: false, blockedBy: "Pick one in the Purpose section above, then the rest of this list fills in.", jumpTo: "purpose-h" });
-    }
+    } else {
+      // Everything below is part of the recommended setup a purpose selects, so it is listed only once one is picked.
 
-    // 2. The starter team (needs a purpose: the roles come from it).
-    if (c.purpose) {
-      const team = await deps.setup.starterTeam(companyId);
-      if (team && (!team.hired || applied.team)) {
-        push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: true });
+      // 2. The starter team (the roles come from the purpose).
+      {
+        const team = await deps.setup.starterTeam(companyId);
+        if (team && (!team.hired || applied.team)) {
+          push({ key: "team", kind: "team", title: "Hire the starter team", what: "Hires the roles below on the model your CEO already runs on, starts the Wiki Maintainer, and names the second reviewer for medium-risk work. No extra model or provider is switched on.", lines: team.roles.map((r) => `${r.name}: ${r.why}`), status: "todo", canApply: true });
+        }
       }
-    }
 
-    // 3. New template lines for each agent hired from a template.
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
-    const codeRules = !!c.purpose && togglesOf(c.toggles).codeRules;
-    for (const a of team) {
-      const tpl = templateById(a.template);
-      if (!tpl) continue;
-      const missing = missingTemplateLines(tpl, a.instructions ?? tpl.instructions, codeRules);
-      if (missing.length || applied[`lines:${a.id}`]) {
-        push({ key: `lines:${a.id}`, kind: "lines", title: `Add the new ${tpl.title} lines to ${a.name}`, what: `Adds these lines to the end of ${a.name}'s own instructions. Nothing else in them changes.`, lines: missing.length ? missing : ((applied[`lines:${a.id}`]?.undo.lines as string[] | undefined) ?? []), status: "todo", canApply: true });
+      // 3. New template lines for each agent hired from a template.
+      const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const codeRules = togglesOf(c.toggles).codeRules;
+      for (const a of team) {
+        const tpl = templateById(a.template);
+        if (!tpl) continue;
+        const missing = missingTemplateLines(tpl, a.instructions ?? tpl.instructions, codeRules);
+        if (missing.length || applied[`lines:${a.id}`]) {
+          push({ key: `lines:${a.id}`, kind: "lines", title: `Add the new ${tpl.title} lines to ${a.name}`, what: `Adds these lines to the end of ${a.name}'s own instructions. Nothing else in them changes.`, lines: missing.length ? missing : ((applied[`lines:${a.id}`]?.undo.lines as string[] | undefined) ?? []), status: "todo", canApply: true });
+        }
       }
-    }
 
-    // 4. The four starter lessons, for each project that already has a brief.
-    const projs = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))).orderBy(asc(projects.createdAt));
-    for (const p of projs) {
-      const m = await missingLessons(companyId, p.id);
-      if (!m) continue;
-      if (m.missing.length || applied[`lessons:${p.id}`]) {
-        const tooFull = !!m.missing.length && !m.room;
-        push({ key: `lessons:${p.id}`, kind: "lessons", title: `Add the 4 starter lessons to ${p.name}`, what: `Adds the process lessons below to the Lessons section of ${p.name}'s project brief, so the team doesn't relearn them.`, lines: m.missing.length ? m.missing : [...STARTER_LESSONS], status: "todo", canApply: !tooFull, ...(tooFull ? { blockedBy: "The brief's Lessons section has too little room. Remove a lesson from it first." } : {}) });
+      // 4. The four starter lessons, for each project that already has a brief.
+      const projs = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))).orderBy(asc(projects.createdAt));
+      for (const p of projs) {
+        const m = await missingLessons(companyId, p.id);
+        if (!m) continue;
+        if (m.missing.length || applied[`lessons:${p.id}`]) {
+          const tooFull = !!m.missing.length && !m.room;
+          push({ key: `lessons:${p.id}`, kind: "lessons", title: `Add the 4 starter lessons to ${p.name}`, what: `Adds the process lessons below to the Lessons section of ${p.name}'s project brief, so the team doesn't relearn them.`, lines: m.missing.length ? m.missing : [...STARTER_LESSONS], status: "todo", canApply: !tooFull, ...(tooFull ? { blockedBy: "The brief's Lessons section has too little room. Remove a lesson from it first." } : {}) });
+        }
       }
-    }
 
-    // 5. Each starter regular job the company doesn't have.
-    const made = await deps.starterJobs.made(companyId);
-    const hasRecurring = await db.select({ title: tickets.title, schedule: tickets.recurSchedule }).from(tickets).where(eq(tickets.companyId, companyId));
-    const team2 = team.map((a) => a.template);
-    for (const job of STARTER_JOBS) {
-      const key = `job:${job.key}`;
-      const own = hasRecurring.some((t) => t.schedule && t.title === job.title);
-      if ((made.has(job.key) || own) && !applied[key]) continue;
-      const roleHired = job.owner === "product-manager" ? team2.includes("product-manager") : true;
-      const noProject = projs.length === 0;
-      const blockedBy = !roleHired ? "Needs a Product Manager first. Hire the starter team above." : noProject ? "Needs a project first." : undefined;
-      push({ key, kind: "job", title: `Start the regular job: ${job.title}`, what: `Starts a ticket that reopens itself on a schedule and is given to ${job.owner === "product-manager" ? "the Product Manager" : job.owner === "ceo" ? "the CEO" : "the Senior Developer, or the CEO until one is hired"}${job.log ? `, and makes the wiki page "${job.log.title}"` : ""}.`, lines: [], status: "todo", canApply: !blockedBy, ...(blockedBy ? { blockedBy } : {}) });
-    }
+      // 5. Each starter regular job the company doesn't have.
+      const made = await deps.starterJobs.made(companyId);
+      const hasRecurring = await db.select({ title: tickets.title, schedule: tickets.recurSchedule }).from(tickets).where(eq(tickets.companyId, companyId));
+      const team2 = team.map((a) => a.template);
+      for (const job of STARTER_JOBS) {
+        const key = `job:${job.key}`;
+        const own = hasRecurring.some((t) => t.schedule && t.title === job.title);
+        if ((made.has(job.key) || own) && !applied[key]) continue;
+        const roleHired = job.owner === "product-manager" ? team2.includes("product-manager") : true;
+        const noProject = projs.length === 0;
+        const blockedBy = !roleHired ? "Needs a Product Manager first. Hire the starter team above." : noProject ? "Needs a project first." : undefined;
+        push({ key, kind: "job", title: `Start the regular job: ${job.title}`, what: `Starts a ticket that reopens itself on a schedule and is given to ${job.owner === "product-manager" ? "the Product Manager" : job.owner === "ceo" ? "the CEO" : "the Senior Developer, or the CEO until one is hired"}${job.log ? `, and makes the wiki page "${job.log.title}"` : ""}.`, lines: [], status: "todo", canApply: !blockedBy, ...(blockedBy ? { blockedBy } : {}) });
+      }
 
-    // 6. The purpose's toggles that differ from its preset.
-    if (c.purpose) {
+      // 6. The purpose's toggles that differ from its preset.
       const diffs = toggleChanges(togglesOf(c.toggles), presetToggles(c.purpose));
       for (const d of diffs) {
         push({ key: `toggle:${d.toggle}`, kind: "toggle", title: `${TOGGLE_INFO[d.toggle].label}: recommended ${toggleWords(d.to)}`, what: `Now ${toggleWords(d.from)}. ${TOGGLE_INFO[d.toggle].help} Apply sets it to ${toggleWords(d.to)}.`, lines: [], status: "todo", canApply: true });
       }
-    }
 
-    // 7. Company rules that now repeat built-in guidance.
-    const builtIn = builtInRulesFor(c.purpose ? togglesOf(c.toggles) : null).filter((l) => l.startsWith("- "));
-    for (const d of duplicateRuleLines(c.rules, builtIn)) {
-      const key = ruleKey(d.line);
-      push({ key, kind: "rule", title: "Remove a company rule that built-in guidance now repeats", what: "Built-in guidance every agent reads already says this. Remove takes the line out of your company rules; Undo puts it back.", lines: [d.line, `Built-in: ${d.builtIn.slice(2)}`], status: "todo", canApply: true });
+      // 7. Company rules that now repeat built-in guidance. Each row names the rule line it removes (BOS-3864), so
+      // several such rows do not read as one repeated heading.
+      const builtIn = builtInRulesFor(togglesOf(c.toggles)).filter((l) => l.startsWith("- "));
+      for (const d of duplicateRuleLines(c.rules, builtIn)) {
+        const key = ruleKey(d.line);
+        push({ key, kind: "rule", title: duplicatedRuleTitle(d.line), what: "Built-in guidance every agent reads already says this. Remove takes the line out of your company rules; Undo puts it back.", lines: [d.line, `Built-in: ${d.builtIn.slice(2)}`], status: "todo", canApply: true });
+      }
     }
 
     // An applied row whose own difference is gone still shows until it is undone.
