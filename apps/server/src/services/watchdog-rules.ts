@@ -33,6 +33,12 @@ export type SnapTicket = {
    * idle clock restarts when the last one ends. Absent in the backtest, which has no check history.
    */
   checks?: Array<{ from: Date; to: Date | null; /** Place in the check line while queued (1 = next). Absent once running or ended. */ position?: number }>;
+  /**
+   * BOS-3740: a ticket in review that Boss Man holds as "Being checked" (`check_hold_at` set): no review is open and none can be
+   * until its quick check (and any GitHub CI before review) ends. Read from the same mark the board shows, so a check job the
+   * `checks` list misses (a newer cancelled row, a pass waiting on GitHub's CI) cannot turn the wait into a "no movement in review" flag.
+   */
+  beingChecked?: boolean;
 };
 
 export type SnapRun = { id: string; ticketId: string; agentId: string | null; startedAt: Date; endedAt: Date | null; outcome: string | null };
@@ -210,6 +216,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
         }
         continue;
       }
+      // BOS-3740: held as "Being checked" with no live job in the list: the reviews open when the check settles, so nobody can act.
+      if (x.beingChecked) continue;
       const idle = t - since - covered(runs.map((r) => [r.startedAt.getTime(), (r.endedAt ?? now).getTime()]), since, t);
       if (idle >= s.reviewHours * H) add("stale_review", { idleMs: idle, limitMs: s.reviewHours * H });
     } else if (x.state === "blocked") {

@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { clearMergeCards } from "./decisions.js";
@@ -116,15 +116,27 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
 }
 
 /** The host's checks on the ticket's branch head as data, for the ticket page (BOS-1418). Null whenever there's nothing to show, including any host error. */
-export async function branchChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<(CommitChecks & { sha: string }) | null> {
+export async function branchChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<(CommitChecks & { sha: string; copy?: string }) | null> {
   try {
-    return await this.branchChecksOrThrow(ticketId, companyId);
+    return await this.branchChecksOrThrow(ticketId, companyId, true);
   } catch {
     return null;
   }
 }
 
-export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<(CommitChecks & { sha: string }) | null> {
+/** BOS-3549: the ticket's own branch is never pushed and there is no merge copy on the host either (bossman-ci/<ticket>). */
+export class NoCiCopy extends Error {
+  constructor(readonly copy: string) {
+    super(`No CI copy ${copy} on the host`);
+  }
+}
+
+/**
+ * With `ciCopy` set (BOS-3549), a ticket branch the host doesn't have (404: Boss Man never pushes it) is not an error: the
+ * checks come from the copy the merge and the pre-review check push to bossman-ci/<ticket>, returned with `copy` set to its
+ * name; with no such copy either, `NoCiCopy` is thrown. The board leaves it off and keeps its "unavailable" tag.
+ */
+export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, ciCopy = false): Promise<(CommitChecks & { sha: string; copy?: string }) | null> {
   const { deps, ticketWithRepo } = ctx;
   const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId, companyId);
   if (!t.branch || t.mergeCommit || t.systemState === "done" || !deps.gitHosts) return null;
@@ -132,8 +144,21 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
   const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
-  const sha = await deps.gitHosts.branchHead(cfg, token, t.branch);
-  return { ...(await deps.gitHosts.checks(cfg, token, sha)), sha };
+  let sha: string;
+  let copy: string | undefined;
+  try {
+    sha = await deps.gitHosts.branchHead(cfg, token, t.branch);
+  } catch (err) {
+    if (!ciCopy || !(err instanceof GitHostError) || err.status !== 404) throw err;
+    copy = ciBranchFor(t.id);
+    try {
+      sha = await deps.gitHosts.branchHead(cfg, token, copy);
+    } catch (err2) {
+      if (err2 instanceof GitHostError && err2.status === 404) throw new NoCiCopy(copy);
+      throw err2;
+    }
+  }
+  return { ...(await deps.gitHosts.checks(cfg, token, sha)), sha, ...(copy ? { copy } : {}) };
 }
 
 /**
@@ -143,17 +168,26 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
   try {
-    const r = await this.branchChecksOrThrow(ticketId, companyId);
+    const r = await this.branchChecksOrThrow(ticketId, companyId, true);
     if (!r) return null;
     const c = r;
     const sha = r.sha;
     const at = sha.slice(0, 8);
     const names = c.failing.join(", ");
-    if (c.state === "none") return `CI on branch head ${at}: no checks reported (yet).`;
-    if (c.state === "failed") return `CI on branch head ${at}: FAILED${names ? ` (${names})` : ""}.`;
-    if (c.state === "pending") return `CI on branch head ${at}: still running.`;
-    return `CI on branch head ${at}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
+    // BOS-3549: the ticket's branch is never pushed; the merge (and the pre-review check) read CI on the copy, so say that.
+    const what = r.copy ? `CI on the merge copy ${r.copy} ${at}` : `CI on branch head ${at}`;
+    if (c.state === "none") return `${what}: no checks reported (yet).`;
+    if (c.state === "failed") return `${what}: FAILED${names ? ` (${names})` : ""}.`;
+    if (c.state === "pending") return `${what}: still running.`;
+    return `${what}: passed${c.total ? ` (${c.total} check${c.total === 1 ? "" : "s"})` : ""}.`;
   } catch (err) {
+    if (err instanceof NoCiCopy) {
+      const l = await this.landing(ticketId);
+      const merging = l?.state === "running" && !l.stale;
+      return merging
+        ? `CI on the merge copy ${err.copy}: not pushed yet (the merge is running and has not reached GitHub). The ticket's own branch is never pushed, so there is no CI on it.`
+        : `CI on the merge copy ${err.copy}: no CI copy yet (Boss Man pushes one when a merge or a pre-review check starts). The ticket's own branch is never pushed, so there is no CI on it.`;
+    }
     if (err instanceof GitHostError) {
       return `CI on branch head: not available (${err.message}).`;
     }

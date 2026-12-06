@@ -60,7 +60,8 @@ has "$B/src/.env" "FOO=bar"
 ls "$B"/src/.env.bak-* >/dev/null || fail "no .env backup"
 has "$T/etc/cron.d/boss-man-deployer" "* * * * * root $D/host-deployer.sh > /dev/null"
 [[ $(mode "$T/etc/cron.d/boss-man-deployer") == 644 ]] || fail "cron file mode"
-has "$T/o" "trial tick wrote outbox/available.json"
+has "$T/o" "the deployer's first check ran and found what is new on GitHub"
+hasnt "$T/o" "trial tick"
 has "$T/o" "docker compose up -d server"
 
 # --- second run: nothing changes ---
@@ -125,5 +126,8 @@ hasnt "$SC_LOG" "enable --now"; hasnt "$T/o" "changed "
 
 # --- none prints what to do; a checkout that is not at <dir>/src is refused ---
 "$I" --timer none --no-tick >"$T/o"; has "$T/o" "every minute"
+# --- TrueNAS (a machine with midclt) is told to add the cron job by hand, and the steps say they are not yet confirmed there ---
+SETUP_TEST_TRUENAS=1 "$I" --timer auto --no-tick --no-compose >"$T/o"
+has "$T/o" "Cron Jobs > Add (not yet confirmed on a real TrueNAS SCALE machine)"
 mkdir -p "$T/other"; if "$I" --dir "$T/other" >/dev/null 2>&1; then fail "wrong --dir should be refused"; fi
 echo "setup-host-deployer.test.sh: all passed"

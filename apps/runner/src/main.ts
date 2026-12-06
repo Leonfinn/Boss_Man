@@ -3,11 +3,12 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
+import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { probeGuardWhenReady } from "./guard-probe.js";
 import { platformReport } from "./platform.js";
-import { applyCheckSlots, pnpmStoreDir, pruneStores, runnerFence, sandboxSelfTest } from "./fence.js";
+import { applyCheckSlots, checkQueueDirs, pnpmStoreDir, pruneStores, runnerFence, sandboxSelfTest } from "./fence.js";
 import { harnessVersions } from "./harness-versions.js";
 import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
@@ -277,9 +278,21 @@ const beat = setInterval(() => {
   }
 }, 15_000);
 
+// BOS-3509: who uses the container's CPU (agent runs, checks, the rest), as lines in gate/cpu-samples.log, which agent
+// sessions can read (the server's stored runner log has no reader, so lines sent there would never be seen).
+const cpuLog = path.join(checkQueueDirs(coordDir).gate, "cpu-samples.log");
+const cpuSampler = new CpuSampler({
+  runGroups: () => sessions.runGroups(),
+  checkGroups,
+  emit: (message) => appendCpuLogLine(cpuLog, message),
+});
+const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
+cpuBeat.unref();
+
 const stop = () => {
   markStopped(dataDir);
   clearInterval(beat);
+  clearInterval(cpuBeat);
   clearInterval(sweep);
   clearInterval(prune);
   rmSync(marker, { force: true });

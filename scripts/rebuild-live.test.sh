@@ -7,6 +7,13 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*"; cat "$T/out" 2>/dev/null; exit 1; }
+# BOS-3774: what the owner reads has no "colour", "standby" or "leader" (blue and green stay: they are the names the
+# commands take). Run after each run whose output is checked.
+plain_out() {
+  local bad
+  bad="$(grep -nE '[Cc]olour|[Ss]tandby|[Ll]eader|[Ll]eads at|trial window|/api/ready' "$T/out" || true)"
+  [[ -z $bad ]] || fail "$1: the output has words the owner shouldn't read: $bad"
+}
 mkdir -p "$T/bin" "$T/repo/scripts" "$T/deployer/proxy" "$T/backups"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
@@ -55,7 +62,9 @@ s=$(grep -n "kill -s SIGUSR2" "$FAKE_LOG" | head -1 | cut -d: -f1); i=$(grep -n 
 # Every logged compose up/run must carry --no-deps, so a rebuild can never recreate the database.
 ! grep -E "compose (up|run) " "$FAKE_LOG" | grep -v -- "--no-deps" | grep -q . || fail "a compose up/run without --no-deps"
 logged "compose kill -s SIGUSR2 server-green" || fail "didn't tell it to take charge"
-grep -q "server-green leads at" "$T/out" || fail "didn't confirm the leader"
+plain_out "good rebuild"
+grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge"
+grep -q "Rebuilding the live copy of the server, green," "$T/out" || fail "didn't say which copy it rebuilds"
 [[ $(find "$T/backups" -name 'rebuild-*.sql.gz' | wc -l) == 1 ]] || fail "no backup kept"
 [[ $(stat -c %a "$(find "$T/backups" -name 'rebuild-*.sql.gz')") == 600 ]] || fail "the backup is not owner-only"
 # Retention: only rebuild-* backups are pruned, newest 14 kept.
@@ -74,21 +83,24 @@ logged "image prune" && fail "pruned images after a failed build (BOS-2925)"
 # BOS-2925: an image prune that fails changes nothing about the result.
 IMAGE_PRUNE_RC=1 run || fail "a failing image prune failed the rebuild"
 logged "image prune" || fail "the failing image prune was not tried"
-grep -q "server-green leads at" "$T/out" || fail "no leader confirmed after a failing image prune"
+grep -q "server-green is in charge at" "$T/out" || fail "no confirmation after a failing image prune"
 # BOS-2924: a prune that fails changes nothing about the result: the rebuild still migrates, recreates and confirms the leader.
 PRUNE_RC=1 run || fail "a failing build cache prune failed the rebuild"
 logged "builder prune" || fail "the failing prune was not tried"
 logged "force-recreate server-green" || fail "didn't recreate after a failing prune"
-grep -q "server-green leads at" "$T/out" || fail "no leader confirmed after a failing prune"
+grep -q "server-green is in charge at" "$T/out" || fail "no confirmation after a failing prune"
 
 # A server that stays on standby fails loudly instead of leaving Boss Man without a leader unnoticed.
 LEADER_AFTER=999 REBUILD_WAIT_SECONDS=1 run && fail "a standby server reported success"
-grep -q "didn't become leader" "$T/out" || fail "didn't say it isn't leading"
+plain_out "a server that never takes charge"
+grep -q "didn't take charge at" "$T/out" || fail "didn't say it isn't in charge"
 
 # A server that isn't listening yet gets no signal (it would be lost); once it answers as a standby it is signalled,
 # and asked again after 30 s while it is still a standby (here it needs two signals).
 SILENT_POLLS=3 SIGNALS_NEEDED=2 REBUILD_POLL_SECONDS=1 REBUILD_WAIT_SECONDS=90 run || fail "a server needing two signals never led"
-grep -q "server-green leads at" "$T/out" || fail "didn't confirm the leader after resending"
+plain_out "a server needing two signals"
+grep -q "server-green is waiting; telling it to take charge." "$T/out" || fail "didn't say it was telling the waiting server to take charge"
+grep -q "server-green is in charge at" "$T/out" || fail "didn't confirm the new server is in charge after resending"
 [[ $(cat "$T/signals") == 2 ]] || fail "expected exactly two signals, got $(cat "$T/signals")"
 first_kill=$(grep -n 'kill -s' "$FAKE_LOG" | head -1 | cut -d: -f1)
 fourth_poll=$(grep -n 'api/ready' "$FAKE_LOG" | sed -n 4p | cut -d: -f1)
@@ -96,7 +108,9 @@ fourth_poll=$(grep -n 'api/ready' "$FAKE_LOG" | sed -n 4p | cut -d: -f1)
 
 # On timeout it says the last role and the command to recover by hand.
 LEADER_AFTER=999 REBUILD_WAIT_SECONDS=1 run && fail "a standby server reported success"
-grep -q "Last role seen: standby" "$T/out" || fail "didn't print the last role"
+plain_out "a timeout"
+grep -q "Last state seen: waiting" "$T/out" || fail "didn't print the last state in plain words"
+grep -q "Last answer from the server's readiness check: ready: true, state: waiting, commit: old" "$T/out" || fail "didn't print the last answer in plain words"
 grep -q "docker compose kill -s SIGUSR2 server-green" "$T/out" || fail "didn't print the recovery command"
 
 # The front-network form of the include names the same colour.
@@ -109,7 +123,11 @@ run blue || fail "naming blue failed"
 logged "compose build server-blue" || fail "didn't build the named colour"
 rm "$T/deployer/proxy/active.caddy"
 run && fail "ran without knowing the live colour"
-grep -q "can't find which colour is live" "$T/out" || fail "didn't explain the missing include"
+plain_out "a missing include"
+grep -q "can't find which copy of the server is live" "$T/out" || fail "didn't explain the missing include"
+grep -q "scripts/rebuild-live.sh blue (or scripts/rebuild-live.sh green)" "$T/out" || fail "didn't give the command in full for each copy"
+run purple && fail "accepted a copy that is not blue or green"
+grep -q "must be named blue or green, not 'purple'" "$T/out" || fail "didn't say the copy must be blue or green"
 # The failure message ends with the last lines of that colour's log, so the cause is not hidden.
 LEADER_AFTER=999 REBUILD_WAIT_SECONDS=1 run green && fail "a standby server reported success"
 grep -q "Last 20 lines of the server-green log" "$T/out" || fail "no log header"
@@ -123,6 +141,8 @@ run green && fail "rebuilt with unreadable files"
 grep -q "^  tracked.txt$" "$T/out" || fail "tracked.txt not listed"
 grep -q "^  dir$" "$T/out" || fail "didn't list the unreadable paths"
 grep -q "chmod go+r" "$T/out" || fail "didn't print the fix"
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$T/out" || fail "the unreadable-files message still mentions umask"
 [[ ! -s $FAKE_LOG ]] || fail "touched docker despite unreadable files"
 [[ "$(ls "$T/backups")" == "$(cat "$T/before")" ]] || fail "made a backup despite unreadable files"
 # More than 10 are cut to 10 paths.
@@ -167,7 +187,8 @@ h40="$(printf 'a%.0s' $(seq 1 40))"
 printf 'old=blue new=green deadline=%s commit=%s prev=%s\n' "$(($(date +%s) + 900))" "$h40" "$h40" >"$T/deployer/state/soak"
 before="$(ls "$T/backups")"
 run green && fail "rebuilt during a trial window"
-grep -q "STOPPED: an update's trial window is running until" "$T/out" || fail "didn't say a trial window is running"
+plain_out "a running trial"
+grep -q "STOPPED: an update is still in its trial period, until" "$T/out" || fail "didn't say an update is in its trial period"
 grep -q "Nothing was changed" "$T/out" || fail "didn't say nothing was changed"
 grep -Eq "about 1[45] min" "$T/out" || fail "didn't say how long to wait"
 [[ ! -s $FAKE_LOG ]] || fail "touched docker during a trial window"
