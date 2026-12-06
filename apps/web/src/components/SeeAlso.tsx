@@ -21,7 +21,7 @@ export function SeeAlso({
   const entries = seeAlsoFor(page);
   if (entries.length === 0) return null;
   return (
-    <nav aria-label="See also" className="set-jump" data-testid="see-also">
+    <nav aria-label="See also" className="set-see-also" data-testid="see-also">
       <span className="muted">See also:</span>
       <ul>
         {entries.map((e) => {
