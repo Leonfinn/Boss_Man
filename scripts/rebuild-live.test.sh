@@ -141,6 +141,8 @@ run green && fail "rebuilt with unreadable files"
 grep -q "^  tracked.txt$" "$T/out" || fail "tracked.txt not listed"
 grep -q "^  dir$" "$T/out" || fail "didn't list the unreadable paths"
 grep -q "chmod go+r" "$T/out" || fail "didn't print the fix"
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$T/out" || fail "the unreadable-files message still mentions umask"
 [[ ! -s $FAKE_LOG ]] || fail "touched docker despite unreadable files"
 [[ "$(ls "$T/backups")" == "$(cat "$T/before")" ]] || fail "made a backup despite unreadable files"
 # More than 10 are cut to 10 paths.
