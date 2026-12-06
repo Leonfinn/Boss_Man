@@ -280,8 +280,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // check_ended (when the new leader's CI push superseded this copy's run) looked like a check nobody waited on.
           if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
           // GitHub CI failed meanwhile (BOS-1070): the job runs on (a pass is reused next time), but this attempt is over.
+          // BOS-3747: unless CI's verdict takes the ticket out of the line (sent back, held): then ciVerdict stops the job.
           if (o.stop?.stopped) {
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on and a pass is reused" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge line" });
             return { status: "stopped" };
           }
           await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
@@ -475,6 +476,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         return own ? { status: "early", result: own } : null;
       });
       if (r) return r;
+      // BOS-3542: the CI wait also ends when the merge attempt is stopped (alongsideCi); a stopped wait is never a pass.
+      if (await leftReview()) return { status: "left_review" };
       await touch();
       phases.set(ticketId, "merging");
       const fin = (await landPassed(prep))!;
@@ -499,8 +502,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    *   re-joins as head only and gets the real answer on main alone, unless it already clashes with main alone (asked at
    *   once, BOS-1518), which sends it back without waiting;
    * - a failed check counts only once every member ahead has passed (attribution); a stale member restacks instead, uncharged;
-   * - a failure that stands runs once more on the same tree (a flaky test then costs one check, no restarts behind);
-   *   killed, timed-out or unanswered checks keep today's handling;
+   * - a failure of the gate's own check that stands runs once more on the same tree (a flaky test then costs one check, no
+   *   restarts behind); killed, timed-out or unanswered checks keep today's handling. A GitHub CI failure is not run again
+   *   here: its one retry is GitHub's re-run of the failed jobs on the same commit (publishAndWait), and a failure that
+   *   stands after it sends the ticket back (ciVerdict; BOS-3747: a same-file ordering link no longer holds it instead);
+   * - a member that leaves without landing (sent back, held, GitHub given up on) makes every member behind it stale: each
+   *   restacks and its running check is dropped, uncharged. On 5 Dec urgent BOS-3654 left the head when GitHub CI was given
+   *   up on, and the four seats behind restacked about 30 minutes into their checks (each shows on the merge line as a
+   *   check_ended with no result followed by restacked);
    * - any exit that isn't a landing leaves the train (finally), so a seat is never held by a dead landing.
    */
   const trainMerge = async (): Promise<ServerMergeEnd | Early> => {
@@ -651,6 +660,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         },
       );
       return {
+        /** BOS-3542: this member's own check passed: GitHub's wait for it has CI_AFTER_GATE_PASS_MS from now (publishAndWait reads it). */
+        ownPassed: () => {
+          ciStop.ownPassedAt ??= Date.now();
+        },
         /** null while undecided; "restack": the member must prepare again; an Early ends the attempt; "ok": it may land. */
         end: (): "ok" | "restack" | Early | null => {
           const e = side.end;
@@ -868,6 +881,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (r.status === "refreshed") throw new Error("A merge-train check round was refreshed for a CI wait that the train doesn't run.");
           if (r.status !== "passed") return settle(r);
           train.passed(ticketId);
+          side?.ownPassed();
           // Land only as the head, on exactly the base this tree was prepared on, and (BOS-2360) once GitHub CI lets it: its
           // own run passed, or a pass behind it covers it.
           let why = train.stale(ticketId);

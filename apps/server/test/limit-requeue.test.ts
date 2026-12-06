@@ -108,7 +108,8 @@ describe("a run refused for an account limit (BOS-1438)", () => {
     expect(c.commands).toHaveLength(started + 1);
   });
 
-  it("3. a second refusal in the same window raises the account card and does not requeue again", async () => {
+  // BOS-3701: the card is the used-up account's one card (account_used_up), no longer a per-run account_limit card.
+  it("3. a second refusal in the same window goes on the account card and does not requeue again", async () => {
     const c = (ctx = await setup());
     const first = await refuse(c, "Claude Max: You've hit your weekly limit", async () => (await heldWakes(c)).length === 1);
     // The account shows room again (a real reading), which frees the held wake early.
@@ -119,8 +120,8 @@ describe("a run refused for an account limit (BOS-1438)", () => {
     const second = c.commands.at(-1)!;
     expect(second.runId).not.toBe(first.runId);
     await c.endRun(second.runId, "Claude Max: You've hit your weekly limit");
-    const hasCard = async () => (await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).some((d) => JSON.stringify(d.context).includes("account_limit"));
-    await waitUntil("the account_limit card", hasCard);
+    const hasCard = async () => (await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).some((d) => JSON.stringify(d.context).includes("alert:account_used_up") && (d.context as { items?: unknown[] }).items?.length === 2);
+    await waitUntil("the second refusal on the account card", hasCard);
     expect(await heldWakes(c)).toHaveLength(0); // the first one was released; no new one was made
   });
 

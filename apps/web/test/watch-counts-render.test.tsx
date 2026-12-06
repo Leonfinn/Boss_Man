@@ -93,12 +93,12 @@ describe("watch counts (BOS-2934)", () => {
     expect(renderToStaticMarkup(<WatchLaneCounts tickets={[{ systemState: "blocked" }]} />)).toContain("0 checking live");
   });
   it("the strip hides waiting for go-live at 0 and shows it apart when there is one", () => {
-    const none = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);
+    const none = renderToStaticMarkup(<WorkStands working={0} counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 0, watching: 4 }} />);
     expect(none).not.toContain("waiting for go-live");
     expect(none).toContain("checking live");
     expect(none).not.toContain("merged");
     expect(none).toContain(`title="${WATCHING_EXPLAINED}"`);
-    const some = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 3, watching: 4 }} />);
+    const some = renderToStaticMarkup(<WorkStands working={0} counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 3, watching: 4 }} />);
     expect(some).toContain('data-testid="standing-waitingGoLive"');
     expect(some).toContain(`title="${GO_LIVE_EXPLAINED}"`);
   });
@@ -121,7 +121,7 @@ describe("watch counts (BOS-2934)", () => {
     // The page the owner saw, as text: the helper names the clash; the new words have none.
     const old = "2 waiting for go-live · 58 merged, watching … 2 waiting for go-live · 58 watching";
     expect(phrasesWithTwoNumbers(old, [{ phrase: "Merged, watching", n: 60 }], ["merged, watching", "waiting for go-live"])).toEqual(['"merged, watching" shows 58 and 60']);
-    const strip = renderToStaticMarkup(<WorkStands counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 2, watching: 3 }} />).replace(/<[^>]+>/g, " ");
+    const strip = renderToStaticMarkup(<WorkStands working={0} counts={{ inProgress: 1, nextUp: 0, beingChecked: 0, waitingGoLive: 2, watching: 3 }} />).replace(/<[^>]+>/g, " ");
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "Watching", n: 5 }])).toEqual([]);
     // A heading that reused a strip phrase for its total would be named.
     expect(phrasesWithTwoNumbers(`${strip} ${head}`, [{ phrase: "checking live", n: 5 }])).toEqual(['"checking live" shows 3 and 5']);
