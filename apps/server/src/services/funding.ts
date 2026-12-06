@@ -23,6 +23,7 @@ import {
   type SyntheticQuota,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
+import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
@@ -210,8 +211,8 @@ function toWindow(p: PolicyRow, source: FundingRow | undefined): BudgetWindow {
 /**
  * Runs inside a budget policy's window whose model has no price, so their cost is not counted (BOS-3382). A cap that
  * only sums priced runs would otherwise read "ok" for an agent on an unpriced model, which can never trip it. A run is
- * unpriced when its own end check says `skipped:no_list_price` (the same rule the Funding card's `unpricedRuns` uses,
- * BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
+ * unpriced when its own end check is the shared no-list-price marker (`isUnpricedCheck`, BOS-3381; the same rule the
+ * Funding card's `unpricedRuns` uses, BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
  * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs, by the account the
  * run itself records (`servedBy`: its own account, else its cost rows), the same reader every money figure uses (BOS-3390),
  * not the agent's "Paid from" setting, which is where its NEXT run goes.
@@ -236,7 +237,7 @@ export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWi
       and(
         ...(after ? [after] : []),
         ...(before ? [before] : []),
-        eq(runs.costCheck, "skipped:no_list_price"),
+        eq(runs.costCheck, NO_LIST_PRICE_CHECK),
         ...(scope ? [scope] : []),
         ...(p.fundingSourceId ? [servedBy(p.fundingSourceId)] : []),
       ),
@@ -729,28 +730,16 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     /**
-     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377). The
-     * card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full bar
-     * (BOS-3208 never guesses a price). A run is unpriced when its own end check says `skipped:no_list_price`; the source
-     * is the one its cost events name, or the agent's source for a run with no cost event (a tokens-only run).
+     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377).
+     * The card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full
+     * bar (BOS-3208 never guesses a price). Read from the one `pricedCoverage` rule (BOS-3381), so the card can't hold a
+     * copy of "which runs are unpriced" that disagrees with the spend page: the source is the account that served the run
+     * (`servedBy`), the same rule the daily bars use.
      */
     async unpricedRuns(id: string, now = new Date(), days = 7) {
       const since = new Date(now.getTime() - days * 86_400_000);
-      const rows = await db
-        .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens })
-        .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(
-          and(
-            gte(runs.startedAt, since),
-            lt(runs.startedAt, now),
-            eq(runs.costCheck, "skipped:no_list_price"),
-            sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${id} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
-          ),
-        );
-      if (!rows.length) return { runs: 0, models: [] as string[], tokens: 0 };
-      const models = [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort();
-      return { runs: rows.length, models, tokens: rows.reduce((n, r) => n + Number(r.input ?? 0) + Number(r.output ?? 0), 0) };
+      const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lt(runs.startedAt, now), servedBy(id)));
+      return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
     },
 
     /**
