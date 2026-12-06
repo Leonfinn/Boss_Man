@@ -6,7 +6,7 @@ import { checkRequestService, CheckRequestError } from "./services/check-request
 import { checkQueue } from "./services/check-queue.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated } from "@boss-man/shared";
+import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -394,6 +394,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       inputSchema: { ticketId: z.string().uuid(), text: z.string().min(1).max(8000), notAnAsk: z.boolean().optional().describe("Send a reply that only reports status and asks nothing of the owner, even though its wording looks like an ask. Without it, a reply that asks the owner to act is held (not posted) until an open decision on this ticket covers it."), quotesUrgent: QUOTES_URGENT, closesOwnerLoop: z.boolean().optional().describe("After the owner answered a card about this ticket and had its result, your later replies here (and the CEO's) go into their chat for 24 hours, corrections included. Set this on the last word once the matter is settled: it is posted there too, then later replies stay on the ticket.") },
     },
     async ({ ticketId, text: body, notAnAsk, quotesUrgent, closesOwnerLoop }) => {
+      // BOS-3695: the settled-facts lint over the reply too, before it posts: the next wrong line is often written here.
+      const settledText = settledFactRefusal([body], { how: "ticket" });
+      if (settledText) return fail(settledText);
       const urgentHold = quotesUrgent === true ? null : await ceoUrgentHold(db, scope, body, ticketId);
       if (urgentHold) return fail(urgentHold);
       const factHold = await ownerFactHeldLive(db, scope.companyId, gitTokenProbe, [body]); // BOS-1596, R34
