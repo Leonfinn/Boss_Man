@@ -139,8 +139,6 @@ export function pageTitle(route: readonly string[], companyName: string | undefi
     const entry = SETTINGS_PAGE_TITLES[route[2] as SettingsPage] as string | undefined;
     return entry ? `Settings: ${entry} · ${company}` : `Settings · ${company}`;
   }
-  if (route[1] && (page === "tickets" || page === "runs" || page === "engagements")) return `${PAGE_TITLES[page]} · Boss Man`;
-  if (route[1] && (page === "tickets" || page === "runs" || page === "engagements")) return `${PAGE_TITLES[page]} · Boss Man`;
   return `${PAGE_TITLES[page] ?? "Boss Man"} · Boss Man`;
 }
 
