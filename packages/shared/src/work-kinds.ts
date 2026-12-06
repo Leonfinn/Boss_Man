@@ -82,6 +82,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   message: "colleagues",
   nudge: "colleagues",
   "ceo reply": "colleagues",
+  // BOS-3703: colleagues' state-change notes gathered into one CEO wake.
+  "ceo batch": "colleagues",
   "nudge dropped": "colleagues",
   decision: "manager_cards",
   "decision answered": "manager_cards",
