@@ -41,7 +41,8 @@ async function setup(opts: { train?: boolean; slots?: number } = {}) {
     return id;
   };
   const waiting = async () => (await q.list(co!.id)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId);
-  const train = () => trainFor(p!.id, 3).train;
+  // BOS-3859: these tests are about how checks follow a train of three, so the unproven cap is lifted (merge-train.test.ts has its own).
+  const train = () => trainFor(p!.id, 3, undefined, 20).train;
   const state = async (ticketId: string) => (await db.select({ s: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, ticketId)))[0]?.s;
   return { db, q, co: co!, projectId: p!.id, ticket, job, merge, waiting, train, state };
 }
