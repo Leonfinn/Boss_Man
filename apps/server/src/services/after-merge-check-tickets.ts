@@ -334,7 +334,7 @@ export async function parkWaitingChecks(db: Db, opts: { log?: (line: string) => 
     if ((await openBlockers(db, r.id)).some((b) => b.kind !== "ticket")) continue;
     const [parent] = r.parentId ? await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, r.parentId)) : [];
     if (parent?.mergeCommit) continue;
-    const t = await systemMoveTicket(db, { ticketId: r.id, from: ["blocked"], to: "backlog", reason: "Boss Man: a check that only waits on another ticket waits in Backlog (BOS-3886)", now: new Date() });
+    const t = await systemMoveTicket(db, { ticketId: r.id, from: ["blocked"], to: "backlog", reason: "Boss Man: a check that only waits on another ticket waits in Backlog", now: new Date() });
     if (!t) continue;
     await record(db, { companyId: r.companyId, ticketId: r.id, kind: "watchdog", summary: "Moved from Blocked to Backlog: it only waits on another ticket, and its waits-on link is kept.", detail: { key } });
     opts.log?.(`one-time check move to backlog:${ticketRef(r.prefix, r.number) ?? r.id} (${r.id})`);
