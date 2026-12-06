@@ -586,6 +586,57 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
           That message isn't in this conversation.
         </p>
       )}
+      {/* The reply box sits above the conversation (BOS-3845), so on a short screen it is above the fold and the
+          feed grows downward beneath it instead of pushing it off. */}
+      <form className="activity-compose" onSubmit={(e: FormEvent) => (e.preventDefault(), void send())}>
+        {agents.length > 0 && (
+          <div className="compose-to">
+            <label htmlFor="activity-to">To</label>
+            <select id="activity-to" value={to} onChange={(e) => setTo(e.target.value)}>
+              <option value="">{working ? `${working} (${notStarted ? "assigned, not started" : "working on it"})` :"Nobody yet (a note only)"}</option>
+              {agents
+                .filter((a) => a.id !== assigneeId && a.name !== live?.agent)
+                .map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+            </select>
+          </div>
+        )}
+        <OwnerMessageBox
+          id="activity-text"
+          label="Message to the agent"
+          rows={2}
+          enterKeyHint={NEWLINE_KEY_HINT}
+          placeholder={placeholder}
+          value={text}
+          onChange={setText}
+          onKeyDown={onKey}
+          onPaste={img.onPaste}
+          onSendAsFile={sendAsFile}
+          attaching={img.busy}
+          error={img.error}
+        >
+          {img.attached.length > 0 && <ImagePreviews attached={img.attached} onRemove={img.remove} />}
+        </OwnerMessageBox>
+        <div className="compose-actions">
+          {img.button}
+          <button className="btn primary" type="submit" disabled={(!text.trim() && !img.attached.length) || img.busy || tooLongToSend(text, img.attached)} title={!text.trim() && !img.attached.length ? "Type a message first" : undefined}>
+            Send
+          </button>
+          {live && (
+            <>
+              <button className="btn" type="button" disabled={(!text.trim() && !img.attached.length) || !!other} onClick={() => void send(true)} title="Stops the agent's current turn, then gives it your message">
+                Interrupt and send
+              </button>
+              <button className="btn" type="button" disabled={stopping} onClick={() => void stop()} style={{ color: "var(--red-ink)" }}>
+                Stop
+              </button>
+            </>
+          )}
+        </div>
+      </form>
       <div className="activity-feed" role="log" aria-live="polite" ref={feedBox}>
         {hasOlder && messages.length > 0 && (
           <div style={{ textAlign: "center" }}>
@@ -671,55 +722,6 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
         )}
         <div ref={end} />
       </div>
-      <form className="activity-compose" onSubmit={(e: FormEvent) => (e.preventDefault(), void send())}>
-        {agents.length > 0 && (
-          <div className="compose-to">
-            <label htmlFor="activity-to">To</label>
-            <select id="activity-to" value={to} onChange={(e) => setTo(e.target.value)}>
-              <option value="">{working ? `${working} (${notStarted ? "assigned, not started" : "working on it"})` :"Nobody yet (a note only)"}</option>
-              {agents
-                .filter((a) => a.id !== assigneeId && a.name !== live?.agent)
-                .map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-            </select>
-          </div>
-        )}
-        <OwnerMessageBox
-          id="activity-text"
-          label="Message to the agent"
-          rows={2}
-          enterKeyHint={NEWLINE_KEY_HINT}
-          placeholder={placeholder}
-          value={text}
-          onChange={setText}
-          onKeyDown={onKey}
-          onPaste={img.onPaste}
-          onSendAsFile={sendAsFile}
-          attaching={img.busy}
-          error={img.error}
-        >
-          {img.attached.length > 0 && <ImagePreviews attached={img.attached} onRemove={img.remove} />}
-        </OwnerMessageBox>
-        <div className="compose-actions">
-          {img.button}
-          <button className="btn primary" type="submit" disabled={(!text.trim() && !img.attached.length) || img.busy || tooLongToSend(text, img.attached)} title={!text.trim() && !img.attached.length ? "Type a message first" : undefined}>
-            Send
-          </button>
-          {live && (
-            <>
-              <button className="btn" type="button" disabled={(!text.trim() && !img.attached.length) || !!other} onClick={() => void send(true)} title="Stops the agent's current turn, then gives it your message">
-                Interrupt and send
-              </button>
-              <button className="btn" type="button" disabled={stopping} onClick={() => void stop()} style={{ color: "var(--red-ink)" }}>
-                Stop
-              </button>
-            </>
-          )}
-        </div>
-      </form>
       {note && (
         <p className={note.ok ? "muted" : "error"} role={note.ok ? "status" : "alert"} style={{ padding: "0 18px 14px" }}>
           {note.text}

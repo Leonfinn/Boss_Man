@@ -797,6 +797,18 @@ code { font-family: var(--mono); font-size: 0.92em; }
   .plan-page .pl-refresh { min-height: 32px; padding: 4px 12px; }
   .plan-page .pl-causes-toggle { min-height: 40px; }
 }
+/* A short screen (BOS-3845): one line per part, so the title gets a single line and the reply box and approve
+   controls keep their place above the fold. It goes by height alone (a mouse screen can be short too), so the
+   only touch-sized target here, the title's link, keeps its 44px. */
+@media (max-height: 900px) {
+  .app > main:has(> .page-head.ticket-head) { padding-top: 16px; padding-bottom: 32px; gap: 16px; }
+  .ticket-head { gap: 2px 12px; align-items: flex-start; }
+  .ticket-head > div { width: 100%; }
+  .ticket-head .label { font-size: 13px; margin: 0; }
+  .ticket-head h1 { font-size: 24px; }
+  .ticket-head .ticket-head-more { margin-top: 2px; }
+  .ticket-head .ticket-head-more > summary { min-height: 32px; display: flex; align-items: center; }
+}
 
 /* ---------- CEO chapters ---------- */
 .chapter-text { margin: 8px 0 0; padding: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--sans); font-size: 13.5px; background: var(--ground); border-radius: 8px; }

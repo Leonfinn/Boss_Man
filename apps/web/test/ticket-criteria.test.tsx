@@ -143,6 +143,8 @@ describe("the collapsible Work panel", () => {
     localStorage.clear();
     vi.stubGlobal("fetch", stub({}));
     vi.stubGlobal("innerWidth", 1440);
+    // A tall screen (BOS-3845: under 900px tall the Work panel starts folded, so the short-screen case is below).
+    vi.stubGlobal("innerHeight", 1200);
     const first = render(<Ticket id="t1" companies={[company]} />);
     const hide = await screen.findByRole("button", { name: "Hide" });
     expect(first.container.querySelector("#ticket-props-body")!.hasAttribute("hidden")).toBe(false);
@@ -165,8 +167,19 @@ describe("the collapsible Work panel", () => {
     await screen.findByRole("button", { name: "Show" });
     tablet.unmount();
     vi.stubGlobal("innerWidth", 1440);
+    vi.stubGlobal("innerHeight", 1200);
     render(<Ticket id="t1" companies={[company]} />);
     await screen.findByRole("button", { name: "Hide" });
+  });
+
+  it("starts collapsed on a short screen, where an open panel would push the reply box below the fold (BOS-3845)", async () => {
+    localStorage.clear();
+    vi.stubGlobal("fetch", stub({}));
+    vi.stubGlobal("innerWidth", 1667);
+    vi.stubGlobal("innerHeight", 724);
+    const { container } = render(<Ticket id="t1" companies={[company]} />);
+    await screen.findByRole("button", { name: "Show" });
+    expect(container.querySelector("#ticket-props-body")!.hasAttribute("hidden")).toBe(true);
   });
 
   it("starts collapsed on a phone, with the status and assignee on the one-line heading (BOS-245)", async () => {
