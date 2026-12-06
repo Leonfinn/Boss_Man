@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi, type Browser, type Server } from "./real-page";
+import { contentEdgeProblems } from "./content-edge";
 
 // BOS-3845: on the owner's installed-app screen (1667x724) a ticket page showed its title and status, but the
 // reply box started about 3px past the fold, and on a ticket in review the approve and reply controls were well
@@ -123,6 +124,8 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
       expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.send, `the Send button must be on screen, not clipped; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
       expect(m.overflow, `no sideways scroll; ${JSON.stringify(m)}`).toBeLessThanOrEqual(1);
+      const edges = await page.evaluate(contentEdgeProblems, { boxSelector: ".activity, .review-card" });
+      expect(edges, `text must stay inside its card's padding; ${JSON.stringify(edges)}`).toEqual([]);
     } finally {
       await page.close();
     }
@@ -136,6 +139,8 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
       expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.send, `the Send button must be on screen, not clipped; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
       expect(m.overflow, `no sideways scroll; ${JSON.stringify(m)}`).toBeLessThanOrEqual(1);
+      const edges = await page.evaluate(contentEdgeProblems, { boxSelector: ".activity" });
+      expect(edges, `text must stay inside the card's padding; ${JSON.stringify(edges)}`).toEqual([]);
     } finally {
       await page.close();
     }
