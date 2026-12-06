@@ -187,13 +187,17 @@ export function instructionReviewsService(db: Db, deps: Deps) {
   };
   const listOf = (files: Array<{ path: string; size: number }>) => files.map((f) => ({ path: f.path, size: f.size }));
 
-  /** The commits' shas among these that Boss Man itself merged (recorded against a ticket): only those are explained away. */
+  /**
+   * The commits' shas among these that the merge gate itself pushed: only those are explained away. A merge the missed-merges
+   * sweep recorded, or a ticket's mergeCommit, is not enough: both can come from a commit whose message anyone with push
+   * access copied from Boss Man's own (Jane, BOS-3670). The cost is that a real gate merge whose answer was lost and found
+   * later by the sweep opens a review; the owner can Allow it in one tap.
+   */
   async function bossMerged(companyId: string, shas: string[]): Promise<Set<string>> {
     if (!shas.length) return new Set();
     const low = shas.map((s) => s.toLowerCase());
-    const rows = await db.select({ commit: ticketMerges.commit }).from(ticketMerges).where(and(eq(ticketMerges.companyId, companyId), inArray(ticketMerges.commit, low)));
-    const latest = await db.select({ commit: tickets.mergeCommit }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.mergeCommit, low)));
-    return new Set([...rows.map((r) => r.commit.toLowerCase()), ...latest.map((r) => (r.commit ?? "").toLowerCase())]);
+    const rows = await db.select({ commit: ticketMerges.commit }).from(ticketMerges).where(and(eq(ticketMerges.companyId, companyId), eq(ticketMerges.gatePushed, true), inArray(ticketMerges.commit, low)));
+    return new Set(rows.map((r) => r.commit.toLowerCase()));
   }
 
   /** Takes a review's card off the owner's queue and closes its task, when it is replaced or no longer needed. */

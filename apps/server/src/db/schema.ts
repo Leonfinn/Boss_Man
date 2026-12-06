@@ -646,6 +646,10 @@ export const ticketMerges = pgTable(
     touchesRunner: boolean("touches_runner"),
     touchesRunnerUpdate: boolean("touches_runner_update"),
     deploysNothing: boolean("deploys_nothing"),
+    // BOS-3670: true only for a commit the merge gate itself pushed (or merged through the git host's API) and saw come back.
+    // The missed-merges sweep matches a commit by its message alone, which anyone who can push to main can copy, so a row it
+    // writes stays false: the instruction-file review never treats it as Boss Man's own change.
+    gatePushed: boolean("gate_pushed").notNull().default(false),
   },
   (t) => [uniqueIndex("ticket_merges_ticket_commit").on(t.ticketId, t.commit), index("ticket_merges_company").on(t.companyId, t.mergedAt)],
 );

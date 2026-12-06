@@ -427,8 +427,13 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
       createTicket: (projectId, input) => deps.work.createTicket(projectId, input),
       closeReview: (ticketId, note, outcome) => deps.work.updateTicket(ticketId, { state: "done", outcome, stateNote: note }),
     });
+    // Only the gate's own record excuses a change (instruction-reviews.ts bossMerged), so a project whose gate push is going
+    // now (pushed, not yet recorded: markPushing keeps it until land() ends) waits for the next pass, which runs right after
+    // that landing (afterLandingSweep); otherwise the gate's own merge would be read as an outside change.
+    const pushingIds = [...ctx.pushing.keys()].filter((id) => ctx.landings.get(id)?.state === "running");
+    const pushingProjects = new Set(pushingIds.length ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(inArray(tickets.id, pushingIds)).catch(() => [])).map((r) => r.projectId) : []);
     for (const p of rows) {
-      if (p.repoUrl) await instructions.scan(p.id, "main").catch(() => undefined);
+      if (p.repoUrl && !pushingProjects.has(p.id)) await instructions.scan(p.id, "main").catch(() => undefined);
     }
     for (const [companyId, onMain] of read) await wakeCeoIfLiveUnplaced(db, companyId, onMain, reviewState.wake).catch(() => false);
   })();
