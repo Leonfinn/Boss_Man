@@ -844,6 +844,8 @@ export const wakes = pgTable(
     deployId: uuid("deploy_id").references((): AnyPgColumn => deploys.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     launchedAt: timestamp("launched_at", { withTimezone: true }),
+    /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
+    batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
   },
   (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
 );
@@ -965,6 +967,18 @@ export const fundingSources = pgTable("funding_sources", {
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
+  /**
+   * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
+   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
+   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  /** Whether usedUpUntil is the provider's own reset time (true) or the next probe time (false). */
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  /** The limit the refusal named, in words ("the weekly limit"). */
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
 });
 

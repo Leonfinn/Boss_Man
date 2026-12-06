@@ -452,6 +452,7 @@ The wait is one `settings` row, `deploy_wait` (no migration; not the maintenance
 
 - the scheduler starts at most `DEPLOY_QUIET_RUNS` runs at once (urgent wakes first); runs already going finish normally;
 - no new merge check starts on either path; checks already running finish. The merge queue screen shows "waiting for the server update";
+- in the **window** phase only (the update is live), the company runner still runs one quick check at a time (BOS-3654): the window ends at its own time and counts no check, so this never delays the update. Merge and full checks stay parked, and a runner update queued behind the window holds the runner by its own wrap-up;
 - Settings → Server and runner → Updates shows what it waits for, with **Cancel the update** (before the host has taken it) or **Lift the hold now** (once it is live).
 
 Phases: **waiting** (not sent) → **sent** (in the inbox or running) → **window** (deployed; until the standby window ends; a single-server host has none and the hold lifts on `deployed`) → **handover** (only when a runner update card is open: the hold stays until the runner drain's full hold starts, the card is put off, or 30 minutes pass). A switch-back, failure or refusal ends it.

@@ -96,7 +96,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # BOS-3755: 5 and 6 Dec 2026, 14 recent runs read through the public Actions API: of 13 that ran, 7 finished, in 10.8 to
+    # 14.5 min (the test step is 10.3 to 14.1 of that; everything before it takes about 0.7 min), and 6 were cut off at
+    # 15.1 to 15.3 min by the old 15, so the real longest run is not known (at least 15.3). GitHub reports a timed-out job
+    # as "cancelled" with no failing test, which sent BOS-3713 back three times. 25 is 1.5x the longest green run (14.5),
+    # rounded up to 5; with changes (10) ahead of it the chain is 35, far under the gate's 90 minutes (CI_TIMING.ceilingMs).
+    # If runs again end at the cap, read the "Slowest web test files" step before raising it. Was 15.
+    timeout-minutes: 25
     env:
       # Same pin as the runner image's webkit add-on (apps/runner/Dockerfile); the tests resolve the
       # global install through NODE_PATH, as on the runner.
@@ -153,6 +159,19 @@ jobs:
             const skipped = r.testResults.flatMap((f) => f.assertionResults.filter((t) => t.status !== "passed" && t.status !== "failed").map((t) => `${f.name}: ${t.fullName}`));
             console.log(`web tests: ${r.numPassedTests} passed, ${skipped.length} skipped`);
             if (skipped.length || r.numPassedTests === 0) { console.error(skipped.join("\n")); process.exit(1); }
+          ' "$RUNNER_TEMP/web-tests.json"
+      # BOS-3755: the 15 slowest test files of this run, as one notice annotation (readable through the public check-runs
+      # API; the raw log needs a login), so a creeping suite is named instead of guessed at. Report only: it never fails the job.
+      - name: Slowest web test files
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          node -e '
+            let r; try { r = require(process.argv[1]); } catch { process.exit(0); }
+            const rows = r.testResults.map((f) => `${(((f.endTime || 0) - (f.startTime || 0)) / 1000).toFixed(1)}s ${f.name.split("/apps/web/").pop()}`);
+            rows.sort((a, b) => parseFloat(b) - parseFloat(a));
+            const total = r.testResults.reduce((s, f) => s + ((f.endTime || 0) - (f.startTime || 0)), 0) / 1000;
+            console.log(`::notice title=slowest web test files (${r.testResults.length} files, ${total.toFixed(0)}s of file time)::${rows.slice(0, 15).join(" | ").replace(/[\r\n%]/g, " ").slice(0, 1500)}`);
           ' "$RUNNER_TEMP/web-tests.json"
 
   check:

@@ -137,7 +137,7 @@ export function TicketLinks({ t, onChanged, bare = false, links: given }: { t: T
         </p>
       )}
       <p className="muted" style={{ fontSize: 13 }}>
-        See every chain on the <a href={`#/plan/${t.companyId}`}>Plan</a>.
+        See every chain on the <a href={`#/plan/${t.companyId}`}>Dependencies page</a>.
       </p>
     </section>
   );
