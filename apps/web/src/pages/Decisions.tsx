@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -711,6 +711,16 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const [reasonLinks, setReasonLinks] = useState<Record<string, string>>({});
   // The owner's own answer to an agent's question, being written; absent while not.
   const [ownWords, setOwnWords] = useState<Record<string, string>>({});
+  // BOS-3865: the info-only card whose "Ask a question" box is open (the question text is kept in `notes`), so the box
+  // stays hidden until that option is pressed and never reads as a paste prompt.
+  const [questionOpen, setQuestionOpen] = useState<Record<string, boolean>>({});
+  const forgetAsking = (id: string) => {
+    setQuestionOpen((a) => {
+      const next = { ...a };
+      delete next[id];
+      return next;
+    });
+  };
   const editOwn = (id: string, text: string) => {
     setOwnWords((w) => ({ ...w, [id]: text }));
     saveDraft(draftOwn(id), text);
@@ -907,6 +917,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   // BOS-2742: an option that promises a screenshot is pressed only with one attached on this card; otherwise the card
   // stays open and says so (the server refuses it too).
   const pressOption = (d: Decision, o: string) => {
+    // BOS-3865: "Ask a question" on an info-only card opens a "Your question" box first; it is sent only with the
+    // question itself, so the card never shows a paste prompt or closes before the owner has said anything.
+    if (isAskAQuestion(o)) {
+      if (!questionOpen[d.id]) {
+        setQuestionOpen((a) => ({ ...a, [d.id]: true }));
+        setTimeout(() => document.getElementById(`note-${d.id}`)?.focus(), 0);
+        return;
+      }
+      if (!notes[d.id]?.trim()) {
+        setErrors((e) => ({ ...e, [d.id]: "Write your question first, then send it." }));
+        document.getElementById(`note-${d.id}`)?.focus();
+        return;
+      }
+    }
     const need = optionNeeds(o, d.context);
     if (need === "attachment" && !attachedTo(d.id).length) {
       setErrors((e) => ({ ...e, [d.id]: `${ATTACH_FIRST}: paste it into the box under the answers, or use Attach file, then press "${o}" again.` }));
@@ -940,6 +964,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
       forgetOwn(d.id);
+      forgetAsking(d.id);
       if (attachFor === d.id) {
         img.clear();
         setAttachFor(null);
@@ -1696,8 +1721,35 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                   )}
                                 </div>
                               );
+                            // BOS-3865: on an info-only card (a finished report), "Ask a question" opens this box, labelled
+                            // "Your question", and it is hidden until that option is pressed, so the card never looks like it
+                            // wants a paste. The text goes in the card's note, which is required to send it.
+                            const askingHere = d.options.some((o) => isAskAQuestion(o)) && !!questionOpen[d.id];
+                            const questionField = !askingHere ? null : (
+                              <div className="field" data-testid="card-question">
+                                <label htmlFor={`note-${d.id}`}>Your question</label>
+                                <DraftTextarea draftKey={draftNote(d.id)} id={`note-${d.id}`} rows={3} value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} />
+                                <div className="actions">
+                                  <button type="button" className="btn primary" disabled={busy === d.id || !notes[d.id]?.trim()} onClick={() => pressOption(d, ASK_A_QUESTION)}>
+                                    Send my question
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    onClick={() => {
+                                      forgetAsking(d.id);
+                                      forgetNote(d.id);
+                                      setErrors(({ [d.id]: _, ...rest }) => rest);
+                                    }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            );
                             return (
                               <>
+                                {questionField}
                                 {noteFor.length > 0 && noteField}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {

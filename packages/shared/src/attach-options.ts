@@ -86,3 +86,13 @@ export function attachmentIds(text: string | null | undefined): string[] {
 export const ATTACH_FIRST = "Attach the screenshot first";
 /** The plain message the owner sees when they press an option that needs a note with the note empty. */
 export const NOTE_FIRST = "Paste it in the note first";
+
+// BOS-3865: an info-only card (a finished report, a Got it alert) says nothing the owner must hand over. Its second
+// option is a plain "Ask a question": pressing it opens a "Your question" box, which is hidden until then, so the card
+// never looks like it wants a paste. This is not a hand-over, so it carries no needsNote flag (BOS-2798 stays for real
+// hand-over options: "Done, output pasted in my note", "Screenshot attached").
+export const ASK_A_QUESTION = "Ask a question";
+/** Whether `option` is the info-only card's "Ask a question": it reveals the question box rather than answering at once. */
+export function isAskAQuestion(option: string): boolean {
+  return option === ASK_A_QUESTION;
+}

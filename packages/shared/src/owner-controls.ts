@@ -78,6 +78,8 @@ export const OWNER_CONTROLS = {
     "All projects", "Company-wide",
     "Reassign to the one I picked", "Let the CEO decide", "Back to the options", "Write my own answer", "Use suggestion",
     "Send my answer", "Ask the CEO for advice",
+    // BOS-3865: the info-only card's "Ask a question" reveals a box; this sends the question.
+    "Send my question",
     // An update card's ticket list (BOS-809): "+N more" opens it, "Show fewer" folds it back.
     "Show fewer",
     // The Answered list's export button (BOS-2312).
@@ -316,6 +318,8 @@ export const OWNER_FIELDS = {
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
+    // BOS-3865: the box "Ask a question" opens on an info-only card (a finished report).
+    "Your question",
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",

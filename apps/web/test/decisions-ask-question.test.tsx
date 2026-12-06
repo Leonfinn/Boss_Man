@@ -1,0 +1,105 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Company, Decision } from "../src/api";
+import { Decisions } from "../src/pages/Decisions";
+import { stubFetchByUrl } from "./stub-fetch";
+
+// BOS-3865: on 6 Dec the owner read a finished-report card as asking them to paste something. Its second option,
+// "I have a question (in my note)", carried the needs-note flag (BOS-2798), so the note box showed at once. On an
+// info-only card the second option is now a plain "Ask a question": no note box shows until it is pressed, and it is
+// labelled "Your question" and needs the question itself. The card never reads as a paste prompt.
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+const company: Company = { id: "c1", name: "App Co", mission: null, paused: false, agents: [] };
+const card = (over: Partial<Decision> = {}): Decision => ({
+  id: "d1",
+  companyId: "c1",
+  kind: "question",
+  question: 'BOS-3750 "The finished report" is done. The report: "What I found" (page reports/found).',
+  options: ["Got it", "Ask a question"],
+  recommendedOption: "Got it",
+  tier: "owner",
+  createdAt: new Date().toISOString(),
+  companyName: "App Co",
+  agentName: null,
+  blocks: [],
+  about: [{ ticketId: "t1", title: "The finished report", ref: "BOS-3750" }] as Decision["about"],
+  score: 10,
+  parts: { blocking: 0, urgency: 0, age: 10, liveRun: 0 },
+  reasons: [],
+  ageReason: "",
+  dueDate: null,
+  context: { type: "report_ready", ticketId: "t1" },
+  ...over,
+});
+
+function stub() {
+  const answers: Array<Record<string, unknown>> = [];
+  stubFetchByUrl({
+    "/api/decisions/tally*": { open: 1, waiting: 0 },
+    "/api/decisions/d1/answer": (_: string, init?: RequestInit) => {
+      answers.push(JSON.parse(String(init?.body)));
+      return { id: "d1" };
+    },
+    "/api/decisions/d1/opened": {},
+  });
+  return { answers };
+}
+
+const gotIt = () => screen.getByRole("button", { name: "Got it, recommended" }) as HTMLButtonElement;
+const ask = () => screen.getByRole("button", { name: "Ask a question" }) as HTMLButtonElement;
+
+describe("a finished-report card (BOS-3865)", () => {
+  it("shows Got it and Ask a question, with no note box or paste prompt until Ask a question is pressed", () => {
+    stub();
+    render(<Decisions decisions={[card()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(gotIt()).toBeTruthy();
+    expect(ask()).toBeTruthy();
+    // Nothing to paste: no note box, no "Paste your output here" label.
+    expect(screen.queryByTestId("card-question")).toBeNull();
+    expect(screen.queryByTestId("card-note")).toBeNull();
+    expect(screen.queryByLabelText(/Paste your output here/)).toBeNull();
+  });
+
+  it("opens the 'Your question' box only after Ask a question is pressed", () => {
+    stub();
+    render(<Decisions decisions={[card()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    fireEvent.click(ask());
+    expect(screen.getByLabelText("Your question")).toBeTruthy();
+  });
+
+  it("Got it with an empty note closes the card", async () => {
+    const s = stub();
+    render(<Decisions decisions={[card()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(gotIt().disabled).toBe(false);
+    fireEvent.click(gotIt());
+    await waitFor(() => expect(s.answers).toHaveLength(1));
+    expect(s.answers[0]).toMatchObject({ answer: "Got it" });
+    expect(s.answers[0]).not.toHaveProperty("note");
+  });
+
+  it("Ask a question requires the question text before it sends, then sends it as the note", async () => {
+    const s = stub();
+    render(<Decisions decisions={[card()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    fireEvent.click(ask());
+    const box = screen.getByLabelText("Your question");
+    const send = screen.getByRole("button", { name: "Send my question" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    // Spaces only still count as empty.
+    fireEvent.change(box, { target: { value: "   " } });
+    expect(send.disabled).toBe(true);
+    fireEvent.click(send);
+    expect(s.answers).toEqual([]);
+    fireEvent.change(box, { target: { value: "Which check was retried?" } });
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    await waitFor(() => expect(s.answers).toHaveLength(1));
+    expect(s.answers[0]).toMatchObject({ answer: "Ask a question", note: "Which check was retried?" });
+  });
+});
