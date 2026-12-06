@@ -1220,7 +1220,7 @@ function sameAsk(a: { toolTitle?: string | null; toolInput?: string }, b: { titl
   return (a.toolTitle ?? null) === (b.title ?? null) && a.toolInput === b.fingerprint;
 }
 
-type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<unknown>;
+type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean; batch?: boolean }) => Promise<unknown>;
 
 type EngagementHook = (engagementId: string, approved: boolean) => Promise<unknown>;
 type DeployHook = (deployId: string, approved: boolean) => Promise<unknown>;
@@ -1663,7 +1663,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         })
         .onConflictDoNothing()
         .returning({ question: decisions.question });
-      if (row) await tellCeo(d.companyId, row.question);
+      if (row) await tellCeo(d.companyId, row.question, undefined, { batch: true });
       return;
     }
     await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, text);
@@ -1690,7 +1690,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         })
         .onConflictDoNothing()
         .returning({ id: decisions.id, question: decisions.question });
-      if (row) await tellCeo(d.companyId, row.question);
+      if (row) await tellCeo(d.companyId, row.question, undefined, { batch: true });
       return;
     }
     const dropped = replacedLesson(answer);
@@ -1802,9 +1802,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return (ev.payload as { fenced?: boolean }).fenced === true;
   }
 
-  async function tellCeo(companyId: string, question: string, agentId?: string) {
+  /** `batch` (BOS-3703): the card is a lesson, which can wait in the CEO's batch; every other card the CEO is told of at once. */
+  async function tellCeo(companyId: string, question: string, agentId?: string, opts?: { batch?: boolean }) {
     const [ceo] = agentId ? [{ id: agentId }] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
-    if (ceo && wake) await wake({ agentId: ceo.id, reason: "decision", note: `A decision is waiting for you: ${question}\nUse the decisions tool to read it and answer.` });
+    if (ceo && wake) await wake({ agentId: ceo.id, reason: "decision", ...(opts?.batch ? { batch: true } : {}), note: `A decision is waiting for you: ${question}\nUse the decisions tool to read it and answer.` });
   }
 
   /**

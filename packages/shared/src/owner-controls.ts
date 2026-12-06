@@ -405,6 +405,8 @@ export const OWNER_FIELDS = {
     "Tell me about new releases", "Also send it to my phone",
     "Across all companies (1 to 32)", "In one company (1 to 16, no more than the number above)",
     "Background agents at once (0 to 16)",
+    // Settings → Server and runner → Agents at once: the CEO's batch window (BOS-3703). The label carries the server's maximum.
+    "Gather colleagues' notes for the CEO for (0 to 30 minutes)",
     // Settings → Server and runner → Private details to block (BOS-979).
     "New list (replaces the saved one; leave empty and save to clear it)",
     // Settings → Server and runner → Agents at once (BOS-1029).
