@@ -52,6 +52,16 @@ describe("setup wizard checks", () => {
     expect(details.textContent).toContain("Actions read and write");
   });
 
+  it("never skips a heading level on the git token step (BOS-3841, axe heading-order)", async () => {
+    mock(4);
+    render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+    await screen.findByText("How do I get a token?");
+    const levels = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")].map((h) => Number(h.tagName[1]));
+    expect(levels[0]).toBe(1);
+    levels.forEach((l, n) => n && expect(l - levels[n - 1]!).toBeLessThanOrEqual(1));
+    expect(screen.getByRole("heading", { name: "GitHub (fine-grained personal access token)" }).tagName).toBe("H2");
+  });
+
   it("is one Git token box: first line, no Credentials form, a Check button only once saved (BOS-2823)", async () => {
     mock(4);
     render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
@@ -652,6 +662,26 @@ describe("Before you go, leaving and the checklist count (BOS-2818)", () => {
     expect(screen.getByText("Get a push on your phone when agents need you").getAttribute("href")).toBe("#/settings/notifications");
     fireEvent.click(screen.getByText("Fix this"));
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("How do you want to connect your first agent?");
+  });
+
+  it("names each Fix this button by its item and says Ready or Still needed in words, not marks (BOS-3841)", async () => {
+    items[1]!.done = false;
+    try {
+      stub(8);
+      render(<Setup companies={[company]} go={() => {}} onChanged={() => {}} />);
+      await screen.findByRole("heading", { level: 1, name: "Before you go" });
+      const fixes = screen.getAllByRole("button", { name: /^Fix this/ }).map((b) => b.getAttribute("aria-label"));
+      expect(fixes).toEqual(["Fix this: Start the runner", "Fix this: Add a Claude sign-in code"]);
+      for (const mark of ["✓", "○"]) {
+        const shown = [...document.querySelectorAll(".setup-before span")].filter((s) => s.textContent === mark);
+        expect(shown.length).toBeGreaterThan(0);
+        shown.forEach((s) => expect(s.getAttribute("aria-hidden")).toBe("true"));
+      }
+      expect(screen.getByText(/Say what the company is for/, { selector: "span" }).textContent).toContain("Ready: Say what the company is for");
+      expect(screen.getByText(/Start the runner/, { selector: "span" }).textContent).toContain("Still needed: Start the runner");
+    } finally {
+      items[1]!.done = true;
+    }
   });
 
   it("Leave setup for now closes the wizard without dismissing the checklist", async () => {
