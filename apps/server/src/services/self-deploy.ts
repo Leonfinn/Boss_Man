@@ -2584,7 +2584,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
       const companyId = await repoCompany();
       const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
-      const need = await runnerNeed(a).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
+      // BOS-3720 (Rod, Dougal): the panel's runner sentence must be the answer for the update the Deploy card is about, not
+      // for what runs now. When a server update is pending (the offered tip differs from what the server runs), the Deploy
+      // card asks runnerUpdateNeed with `until` = a.tip; the panel must ask the same, or it can say "Runners don't need
+      // updating for this one." while the card recommends "Deploy, then update runners after the trial". A server deploy
+      // already under way has its own status and isn't a pending tip, so `until` is used only when there is a real next tip.
+      const live = runningServer(a, s);
+      // A server deploy already waiting for the host, waiting for a quiet machine, held behind a runner update, running or
+      // on its trial has its own status; it is not the tip the next Deploy card would offer, so the panel keeps the answer
+      // for what runs then. Otherwise the offered tip is the version the next Deploy card asks about.
+      const serverBusy = !!(await serverUpdateUnderway().catch(() => null));
+      const pendingTip = a?.tip && live && a.tip.toLowerCase() !== live.toLowerCase() && !serverBusy ? a.tip : null;
+      const need = await (pendingTip && companyId ? runnerUpdateNeed(db, companyId, { liveFallback: live, until: pendingTip }) : runnerNeed(a)).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
       // BOS-753: when the host deployer last showed it is alive, so Settings only says "not reported" when it really is overdue.

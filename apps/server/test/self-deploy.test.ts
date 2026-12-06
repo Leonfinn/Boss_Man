@@ -4178,6 +4178,54 @@ describe("one rule decides the runner update on the Deploy card (BOS-3720)", () 
     expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
     expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
   });
+
+  // Rod and Dougal (BOS-3720): the Updates panel's sentence reads overview().runnerUpdate. With a pending deploy it must be
+  // the answer for the version the Deploy card is about (the offered tip), not for what runs now, or the panel and the card
+  // disagree. Both directions: needed -> card offers the combined answer and the panel says needed; not needed -> card says
+  // plainly and the panel says so too.
+  it("the Updates panel's runner answer agrees with the Deploy card while a deploy is pending (needed)", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, true);
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const o = await c.selfDeploy.overview();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(o.runnerUpdate).toMatchObject({ state: "needed" });
+    expect(o.runnerUpdate!.words).toContain("will run"); // for a pending version, not "runs"
+  });
+
+  it("the Updates panel's runner answer agrees with the Deploy card while a deploy is pending (not needed)", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, false);
+    await c.available({ deployed: A, tip: B, runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const o = await c.selfDeploy.overview();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.question).toContain("Runners don't need updating for this one.");
+    expect(o.runnerUpdate).toMatchObject({ state: "not_needed" });
+  });
+
+  it("once nothing is pending, the panel answers for what runs (the live commit)", async () => {
+    const before = process.env.BOSSMAN_COMMIT;
+    process.env.BOSSMAN_COMMIT = B;
+    try {
+      const c = (ctx = await setup());
+      await withRunner(c, true);
+      // The release log records B as live now, so the panel's answer is for what runs.
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.update(settings).set({ value: { old: A, new: B } }).where(eq(settings.key, `live_release:${co!.id}`));
+      await c.available({ deployed: B, tip: B, runnerChanged: false });
+      const o = await c.selfDeploy.overview();
+      expect(o.runnerUpdate).toMatchObject({ state: "needed" });
+      expect(o.runnerUpdate!.words).toContain("the server runs");
+      expect(o.runnerUpdate!.words).not.toContain("will run");
+    } finally {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    }
+  });
 });
 
 describe("the combined button: deploy, then update runners after the trial (BOS-1086)", () => {

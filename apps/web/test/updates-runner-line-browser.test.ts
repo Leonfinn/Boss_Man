@@ -31,8 +31,9 @@ const view = (runnerUpdate: object | null) => ({
 });
 
 const STATES = {
-  needed: { state: "needed", words: "Runner update needed: BOS-1 changes what the runners are built from.", tickets: ["BOS-1"] },
-  "not-needed": { state: "not_needed", words: "Runners are up to date.", tickets: [] },
+  // BOS-3720: while a deploy is pending the server answers for the offered tip, so its words say "will run" (not "runs").
+  needed: { state: "needed", words: "Runner update needed: BOS-1 changes what the runners are built from (they were built from aaaaaaa1; the server will run bbbbbbb2).", tickets: ["BOS-1"] },
+  "not-needed": { state: "not_needed", words: "Runners are up to date: they were built from the version the server will run (bbbbbbb2).", tickets: [] },
   "can-tell-not": { state: "unknown", words: "Boss Man can't tell whether a runner update is needed, because the image is unknown.", tickets: [] },
 } as const;
 
@@ -73,7 +74,7 @@ describe.skipIf(!browser || !server)("BOS-3720 Updates panel runner line", () =>
   ] as const) {
     it(`names the combined action when needed, and the plain no-update sentence when not, at ${n}`, async () => {
       const needed = await readPanel(STATES.needed, w, h, `bos-3720-updates-needed-${n}`);
-      expect(needed.text).toContain("Runner update needed: BOS-1 changes what the runners are built from.");
+      expect(needed.text).toContain("Runner update needed: BOS-1 changes what the runners are built from");
       expect(needed.text).toContain('Choose "Deploy, then update runners after the trial"');
       expect(needed.text).not.toMatch(/may also need a runner update/);
       expect(needed.overflow).toBeLessThanOrEqual(1);
