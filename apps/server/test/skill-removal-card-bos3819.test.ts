@@ -106,6 +106,7 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Unused." } });
     const [card] = await cards(c);
     expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Keep them" })).statusCode).toBe(200);
+    expect((await cards(c))[0]!.status).not.toBe("open");
     expect(await names(c)).toContain("seo-audit");
     expect(await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"))).toEqual([]);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Still unused." } }))).toContain("Asked the owner");
