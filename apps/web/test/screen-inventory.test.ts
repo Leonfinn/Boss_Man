@@ -18,7 +18,7 @@ type Redirect = {
 
 // The redirects in settingsRedirect (pages/Settings.tsx). Add a line here when you add a redirect there.
 const REDIRECTS: Redirect[] = [
-  { from: "#/funding", to: "#/settings/<company>/funding", keeps: { sections: ["Funding sources", "Budgets"], reads: ["/api/funding-sources", "/api/funding-sources/:id/status", "/api/budgets"] } },
+  { from: "#/funding", to: "#/settings/<company>/funding", keeps: { sections: ["Funding sources", "Caps per project"], reads: ["/api/funding-sources", "/api/funding-sources/:id/status", "/api/budgets"] } },
   { from: "#/secrets", to: "#/settings/<company>/secrets", keeps: { sections: ["All stored secrets"], reads: ["/api/secrets"] } },
   { from: "#/rules", to: "#/settings/<company>/permissions", keeps: { sections: ["Try a command"], reads: ["/api/policy-rules"] } },
   {
