@@ -183,14 +183,15 @@ const SIZES = [
   { name: "phone", width: 390, height: 844, touch: true },
 ];
 
-/** The page's own text: the main area without the banners above every page. */
-function pageText(page: any): Promise<string> {
+/** The page's own text and headings: the main area without the banners above every page. */
+function pageContent(page: any): Promise<{ text: string; headings: string[] }> {
   return page.evaluate(() => {
     const main = document.getElementById("main-content");
-    if (!main) return "";
+    if (!main) return { text: "", headings: [] };
     const copy = main.cloneNode(true) as HTMLElement;
     copy.querySelectorAll(".banner, .update-banner").forEach((b) => b.remove());
-    return (copy.innerText ?? copy.textContent ?? "").trim();
+    const headings = [...copy.querySelectorAll("h1, h2, h3, [role=heading]")].map((h) => (h.textContent ?? "").trim()).filter(Boolean);
+    return { text: (copy.textContent ?? "").trim(), headings };
   });
 }
 
@@ -235,11 +236,12 @@ describe.skipIf(!built)("BOS-3761 every menu page opens with no error and is not
             .catch(() => undefined);
           // Let the page's own follow-up requests land: wait until nothing has been asked for a moment.
           await page.waitForLoadState("networkidle", { timeout: waitMs() }).catch(() => undefined);
-          const text = await pageText(page);
+          const { text, headings } = await pageContent(page);
           const crashed = await page.locator("#main-content [role=alert]", { hasText: "This page hit an error" }).count();
           const misses = api.takeMisses();
           if (crashed) problems.push(`${id}: shows "This page hit an error": ${JSON.stringify((await page.locator("#main-content [role=alert]").first().innerText()).slice(0, 400))}`);
-          if (text.length < 20 || /^Loading[.…]*$/i.test(text)) problems.push(`${id}: blank page (shows ${JSON.stringify(text.slice(0, 80))})`);
+          // Blank: no heading in the main content (every page names itself), or only a loading line.
+          else if (!headings.length || /^Loading[.…]*$/i.test(text)) problems.push(`${id}: blank page, no heading (shows ${JSON.stringify(text.slice(0, 80))})`);
           if (errors.length > before) problems.push(`${id}: page error ${errors.slice(before).join(" | ").slice(0, 400)}`);
           if (misses.length) problems.push(`${id}: requests with no stub: ${JSON.stringify(misses)}`);
         }
