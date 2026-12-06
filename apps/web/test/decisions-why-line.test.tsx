@@ -104,7 +104,8 @@ describe("effectiveRecommendation and whyUnderRecommended", () => {
     const eff = effectiveRecommendation(perm);
     expect(eff.option).toBe("Allow once");
     expect(whyUnderRecommended(perm, eff.option)).toBeNull();
-    expect(whyUnderRecommended({ ...perm, context: { type: "permission" } }, "Deny")).toBe("Why: The command reaches outside the checkout.");
+    // With no advice on the card, "Deny" is tagged and Boss Man's reason sits under it.
+    expect(whyUnderRecommended(perm, "Deny")).toBe("Why: The command reaches outside the checkout.");
   });
 });
 
