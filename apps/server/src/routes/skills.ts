@@ -141,7 +141,13 @@ export function skillRoutes(
   });
   owner.delete("/api/companies/:id/skills/:skillId", async (req, reply) => {
     const { id, skillId } = SkillParams.parse(req.params);
-    return skillsSvc.remove(id, skillId).then(() => reply.code(204).send(), skillErrors(reply));
+    return skillsSvc
+      .remove(id, skillId)
+      .then(async (gone) => {
+        // The owner's own call, and it can't be undone: say who removed what, and where it came from.
+        await record(db, { companyId: id, kind: "skill.removed_by_owner", summary: `The owner removed the skill ${gone.name} from the library. No agent had it.`, detail: { skillId, name: gone.name, source: gone.source, pack: gone.pack } });
+        return reply.code(204).send();
+      }, skillErrors(reply));
   });
   // Packs: skills added together from one link (R71), given and updated as one. A pack's name
   // has a slash in it (owner/repo), so it travels in the body or the query.

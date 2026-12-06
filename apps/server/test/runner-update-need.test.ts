@@ -86,6 +86,23 @@ describe("runnerUpdateNeed", () => {
       expect((await runnerUpdateNeed(db, COMPANY, { liveFallback: D }))!.state).toBe("needed");
     });
 
+    // BOS-3720: the Deploy card asks the same rule for the commit the deploy would go to (`until`), so it and the
+    // after-deploy runner card can't disagree. The range ends at that commit, not at what runs now.
+    it("`until` answers for a version that isn't live yet (the Deploy card's question)", async () => {
+      await setImage(A);
+      await setLive(A);
+      // Nothing has changed since the image: the deploy to B carries only server code.
+      const toB = await runnerUpdateNeed(db, COMPANY, { until: B });
+      expect(toB).toMatchObject({ state: "not_needed", live: B });
+      expect(toB!.words).toBe("Runners are up to date: the changes since they were built (BOS-1635) are server-only.");
+      // The same deploy to D would carry the runner change in C.
+      expect(await runnerUpdateNeed(db, COMPANY, { until: D })).toMatchObject({ state: "needed", tickets: ["BOS-1583"], live: D });
+      // "Will run", not "runs": the deploy hasn't happened.
+      expect((await runnerUpdateNeed(db, COMPANY, { until: D }))!.words).toContain("the server will run");
+      // A commit Boss Man can't place is a "can't tell", never a "not needed".
+      expect(await runnerUpdateNeed(db, COMPANY, { until: X })).toMatchObject({ state: "unknown", key: `live-unplaced:${X}` });
+    });
+
     // BOS-1640's case: the live commit is no ticket's recorded merge. Never "not needed" by default.
     it("can't tell when the live commit can't be placed, with the reason and the fix", async () => {
       await setImage(A);

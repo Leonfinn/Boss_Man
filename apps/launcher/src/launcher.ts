@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type Docker } from "./docker.js";
-import { ensurePack } from "./claude-pack.js";
+import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
 import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
@@ -23,7 +23,7 @@ export class LauncherError extends Error {
 }
 
 /** `current` is true when the container runs the image `boss-man-runner:current` points at now. */
-export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string };
+export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault };
 /**
  * "on": the guard container is running and newer than the runner; "off": turned off by BOSSMAN_NETGUARD=off; "unavailable": this
  * host can't load the rules (BOSSMAN_NETGUARD=auto lets the runner go without); "down": the guard is missing, stopped, unhealthy or
@@ -243,8 +243,15 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (!existsSync(path.join(netguardDir(cfg, slug), "allow"))) writeAllow(slug, []);
     // The Claude pack (DR-050): install it into the shared named volume before the runner starts. It never
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
-    const packReady = await ensurePack(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
-    if (!packReady) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
+    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+    if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
+    // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
+    try {
+      if (pack.ok) clearPackFault(companyDir(cfg, slug));
+      else writePackFault(companyDir(cfg, slug), pack.reason);
+    } catch (err) {
+      console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
+    }
     await retireLegacy(slug);
     const old = await ours(slug);
     if (old) await removeSettled(docker, old.Id);
@@ -370,6 +377,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       noRetry.delete(slug);
       trouble.delete(slug);
       rmSync(tokenFile(cfg, slug), { force: true });
+      clearPackFault(companyDir(cfg, slug));
       return { slug, removed: !!c };
     }),
 
@@ -385,7 +393,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
           const read = await guardStatus(slug, info?.State.StartedAt);
           // DR-007: a guard being started again, or one that didn't come back, is named as such; the owner sees why.
           const t = read === "off" || read === "unavailable" || read === "on" ? undefined : trouble.get(slug);
-          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}) };
+          const packFault = readPackFault(companyDir(cfg, slug));
+          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}) };
         }),
       );
     },

@@ -77,9 +77,12 @@ describe("priority watch: what counts as a next step", () => {
     expect(causes(facts({ state: "in_progress", queuedWakes: 1, left: { id: "a2", to: "in_progress" } }))).toEqual(["left_line"]);
   });
 
-  it("waiting for a train seat while a seat is free alarms; with the seats full it does not", () => {
+  it("waiting for a place in the merge line while a seat is free alarms; with the seats full it does not", () => {
     const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
     expect(causes(facts({ state: "review", line, seatsFree: true }))).toEqual(["seat_free"]);
+    // BOS-3642: the alarm's own words say "a place in the merge line", never "merge-train seat".
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
+    expect(alarm!.text).toMatch(/for a place in the merge line while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
   });
 

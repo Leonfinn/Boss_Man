@@ -123,7 +123,7 @@ export function landingTurnText(t: LandingTurn): string {
   return `${who} holds the landing turn since ${clockText(h.since)}, ${wait}.${usual}${lands}`;
 }
 
-/** "Waiting for a train seat · since 20:39 (12m). Next: …. In the way: …." */
+/** "Waiting for a place in the merge line · since 20:39 (12m). Next: …. In the way: …." */
 export function StatusLineView({ line }: { line: StatusLine }) {
   return (
     <p className="mq-line" data-status-line="true">
@@ -529,7 +529,7 @@ export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueDat
   const places = quickCheckPlaces(rows);
   return (
     <section>
-      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (Background lane after ordinary work)`} />
+      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (background work goes after ordinary work)`} />
       {(held > 0 || heldBehind) && <MainRedBanner held={held} rows={data.rows} heldBehind={heldBehind} />}
       {paused && (
         <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(paused)}</strong> {pausedWaitText(paused)}</p>
@@ -565,8 +565,8 @@ export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueDat
                 {/* BOS-1435, BOS-1942: where a running check runs, in the same words as the Merges tab; BOS-2861: and whether a draining update waits for it. */}
                 {r.state === "running" ? <PlaceLine as="span" ranOn={r.ranOn} serverHost={data.serverHost} mark={data.updateWait?.checks.find((m) => m.jobId === r.id)} update={data.updateWait?.update} /> : null}
                 {/* BOS-1602: why a waiting check waits, e.g. "waiting for a merge slot: 2 of 2 busy". */}
-                {r.state === "waiting" && r.heldBy ? <span className="muted" data-check-wait-why=""> {upFirst(r.heldBy)}{r.seatPlace ? ` (${r.seatPlace === 1 ? "next for a seat" : `${r.seatPlace - 1} ahead for a seat`})` : ""}.</span> : null}
-                {/* BOS-1803: a background-lane wait says so, and for how long newer ordinary work still goes first. */}
+                {r.state === "waiting" && r.heldBy ? <span className="muted" data-check-wait-why=""> {upFirst(r.heldBy)}{r.seatPlace ? ` (${r.seatPlace === 1 ? "next in line" : `${r.seatPlace - 1} ahead in line`})` : ""}.</span> : null}
+                {/* BOS-1803: a background-work wait says so, and for how long newer ordinary work still goes first. */}
                 {r.lane ? <span className="muted" data-check-lane=""> {upFirst(r.lane)}.</span> : null}
               </p>
             </article>

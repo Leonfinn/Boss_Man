@@ -52,7 +52,7 @@
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
 import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, companies, settings, tickets } from "../db/schema.js";
+import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 
 export const MERGE_LINE_KIND = "merge_line";
@@ -267,6 +267,24 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
     .limit(1);
   if (!row || (row.detail as unknown as MergeLineEvent).event !== "ci_wait_started") return null;
   return now.getTime() - row.at.getTime() <= OPEN_CI_WAIT_MAX_MS ? row.at : null;
+}
+
+/**
+ * BOS-3674: true when the ticket's own merge check has passed (its newest non-passive merge-line row is a passed `check_ended`)
+ * and some merge check of the project is still queued or running. Such a seat is waiting its turn to land behind the change
+ * ahead of it, a normal wait (5 Dec: two seats whose checks had passed waited 18 minutes behind a front check that ran 80
+ * minutes). It is not a seat with no check. With nothing queued or running in the project the wait has no work ahead of it
+ * to explain it, so this is false and the seat-no-check deadline applies again. Read from stored rows, so a restart keeps it.
+ */
+export async function passedCheckWaitingToLand(db: Db, ticketId: string, projectId: string): Promise<boolean> {
+  const last = await lastEvent(db, ticketId, true);
+  if (!last || last.detail.event !== "check_ended" || last.detail.passed !== true) return false;
+  const [ahead] = await db
+    .select({ id: checkJobs.id })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
+    .limit(1);
+  return !!ahead;
 }
 
 /** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */
