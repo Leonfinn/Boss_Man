@@ -1169,7 +1169,8 @@ describe("scheduler", () => {
     await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, {});
     await ctx.req("POST", `/api/agents/${worker.id}/wake`, {});
     const results = await Promise.all([ctx.scheduler.tick(), ctx.scheduler.tick(), ctx.scheduler.tick()]);
-    expect(results.reduce((n, r) => n + r.launched, 0)).toBe(1);
+    // BOS-3815: calls made before a pass starts join it and share its result, so each pass is counted once.
+    expect([...new Set(results)].reduce((n, r) => n + r.launched, 0)).toBe(1);
     expect(ctx.commands).toHaveLength(1);
     const launched = (await ctx.db.select().from(wakes)).filter((w) => w.status === "launched");
     expect(launched).toHaveLength(1);
