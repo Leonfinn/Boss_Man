@@ -531,6 +531,8 @@ describe("BOS-2643: a watch of a day or more is opened as its own check ticket",
     // The check waits on both merges, since its reading only counts once both are live.
     const deps = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until]).sort()).toEqual([[a.id, "merged"], [b.id, "merged"]].sort());
+    // BOS-3886: the extra wait is a link only; the check stays in Backlog, never Blocked.
+    expect(folded.systemState).toBe("backlog");
     // Setting B's criteria again doesn't fold it twice or open a check.
     await c.call(c.co.ceo.id, "update_ticket", { ticketId: b.id, acceptanceCriteria: [BEFORE, ONCE, UPDATE_B], reason: "same again" });
     expect((await c.row(check!.id)).acceptanceCriteria).toHaveLength(2);
@@ -961,6 +963,23 @@ describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, check.id));
     expect(await parkWaitingChecks(c.db)).toEqual([]);
     expect((await c.row(check.id)).systemState).toBe("blocked");
+  });
+
+  it("a second build folded into an open check adds a link only: Backlog stays Backlog and Watching stays Watching, never Blocked", async () => {
+    const c = await setup();
+    const A = { text: "On the next real server update, the update card closes by itself", after: "merge" as const };
+    const B = { text: "After the next real update, the wrap-up note names the commit", after: "merge" as const };
+    const a = await c.create(c.co.ceo.id, { title: "Update card closes", noCode: false, assignee: "Dev", acceptanceCriteria: [BEFORE, A] });
+    const [check] = await c.db.select().from(tickets).where(eq(tickets.checksTicketId, a.id!));
+    expect(check!.systemState).toBe("backlog");
+    const b = await c.create(c.co.ceo.id, { title: "Wrap-up names the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, B] });
+    expect(b.text).toContain("Boss Man added it there");
+    expect((await c.row(check!.id)).systemState).toBe("backlog");
+    // A check already Watching (its first build is live) takes a third build's wait the same way.
+    await c.db.update(tickets).set({ systemState: "watching" }).where(eq(tickets.id, check!.id));
+    const d = await c.create(c.co.ceo.id, { title: "Banner shows the commit", noCode: false, assignee: "Other", acceptanceCriteria: [BEFORE, { text: "After the next real update, the banner shows the commit", after: "merge" as const }] });
+    expect(d.text).toContain("Boss Man added it there");
+    expect((await c.row(check!.id)).systemState).toBe("watching");
   });
 
   it("a Backlog check is released when its build merges: Watching, with its assignee woken", async () => {
