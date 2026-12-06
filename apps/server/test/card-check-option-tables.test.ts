@@ -52,6 +52,7 @@ describe("OWNER_ONLY_ANSWER_TYPES", () => {
     "owner_todo",
     "project_cap",
     "rename",
+    "report_ready",
     "risk_review",
     "rule_proposal",
     "run_time_limit",

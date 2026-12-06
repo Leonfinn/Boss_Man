@@ -39,6 +39,7 @@ reads:
 ## #/board
 sections: 
   - Being checked
+  - Cap
   - Costliest tasks
   - Filter tasks
   - Month by month
@@ -47,7 +48,6 @@ sections:
   - Passed, held
   - Pay-as-you-go spend
   - Project brief
-  - Spending limit
   - Tokens
   - Watching
   - Your review
@@ -162,7 +162,7 @@ reads:
 
 ## #/plan
 sections: 
-  - Plan
+  - Dependencies
 reads: 
   - /api/companies/:id/plan
 
@@ -257,14 +257,14 @@ reads:
 
 ## #/settings/<company>/funding
 sections: 
-  - Budgets
+  - Cap
+  - Caps for companies
+  - Caps per project
   - Costliest tasks
   - Funding sources
   - Month by month
   - On your subscriptions
   - Pay-as-you-go spend
-  - Spending limit
-  - Spending limits
   - Tokens
 reads: 
   - /api/budgets
@@ -455,6 +455,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/funding-sources
+  - /api/secrets
   - /api/setup-progress
 
 ## #/shortcut-gone
@@ -552,7 +553,7 @@ reads:
 ## Redirects
 #/funding -> #/settings/<company>/funding
   keeps section: Funding sources
-  keeps section: Budgets
+  keeps section: Caps per project
   keeps read: /api/funding-sources
   keeps read: /api/funding-sources/:id/status
   keeps read: /api/budgets

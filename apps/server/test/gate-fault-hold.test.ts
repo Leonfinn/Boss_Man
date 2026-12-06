@@ -12,6 +12,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, projects, reviewHolds, reviewRequests, runners, settings, ticketDependencies, tickets } from "../src/db/schema.js";
 import { holdView, wakeReadyHolds } from "../src/services/review-holds.js";
+import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED } from "./helpers/queue-runner.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -217,6 +218,23 @@ describe("a ticket marked as fixing the merge check holds other approved work (c
     // Not counted against the author, and no failure trail.
     expect(await ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_failed")))).toHaveLength(0);
     expect((await ctx.rounds(id))[0]!.status).toBe("approved");
+  });
+
+  // BOS-3747: an urgent same-file ticket's yield link (the overlap hold's), added while this check ran, only orders the two
+  // merges; this branch's own check failed, so it goes back. Fails on the code before: the link held it in "Passed, held".
+  it("a check that fails after a same-file yield link was added mid-check sends the ticket back", async () => {
+    ctx = await setup();
+    ctx.state.verify = RED;
+    const urgent = await ctx.ticket("Urgent work on the same file", { systemState: "in_progress", urgent: true });
+    const id = await ctx.ticket("Approved work");
+    await ctx.slot(id);
+    ctx.state.onVerify = async () => {
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: id, blockerTicketId: urgent, until: "merged" });
+      await ctx.db.insert(activity).values({ companyId: ctx.company.id, ticketId: id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent work to land first", detail: { blockerIds: [urgent], files: ["src/a.ts"], yieldTo: true } });
+    };
+    expect(await ctx.approve(id)).not.toMatchObject({ outcome: "held" });
+    expect((await ctx.row(id)).systemState).toBe("in_progress");
+    expect(await holdView(ctx.db, id)).toBeNull();
   });
 
   it("without a mark or link, a failed check still sends the ticket back (unchanged)", async () => {

@@ -59,8 +59,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
+   * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),
@@ -376,8 +378,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * turn is stopped first. The max leaves room for the prefix the server adds to a longest-allowed owner message (BOS-502).
    * With steer, an agent that supports ACP steering gets it inside the running turn instead, without a cancel (BOS-1016);
    * others queue it as usual. Optional, so either side can be older.
+   * With atNextStep (BOS-3731), an agent that can NOT be steered gets the message at its next step instead of when its
+   * whole job ends: the runner waits until no tool call is open (at most 2 minutes), sends session/cancel once, and the
+   * queued text runs as the next turn of the same session. An agent that can be steered ignores it.
    */
-  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional() }),
+  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional(), atNextStep: z.boolean().optional() }),
   z.object({ type: z.literal("permission.decide"), runId: Uuid, requestId: z.string(), verdict: z.enum(["allow", "deny"]) }),
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
@@ -750,6 +755,17 @@ export const FENCE_OFF_CONSEQUENCE = "With the fence Off, agents can read the ru
  */
 export const FENCE_UNAVAILABLE_ERROR =
   "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
+/**
+ * How the runner's run-end error starts when the agent process died (BOS-3741): `The agent process exited (code N). <stderr tail>`.
+ * Everything after it is the process's stderr, text the agent's own session may be able to write, so the server never takes
+ * a reset time or a funding-account hold length from it. The server tells this form by this prefix, so the runner and the
+ * server share one text (and runners already deployed keep working: the words are the same).
+ */
+export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
+/** The error a runner reports for a dead agent process: the prefix, the exit code, then the stderr tail. */
+export const agentProcessExitedError = (code: number | null, stderrTail: string) => `${AGENT_PROCESS_EXITED_PREFIX}${code}). ${stderrTail}`.trim();
+/** True for a run-end error (with or without the server's leading "error: ") that is the dead-process form, whose tail is stderr. */
+export const isAgentProcessExitedError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_EXITED_PREFIX);
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */

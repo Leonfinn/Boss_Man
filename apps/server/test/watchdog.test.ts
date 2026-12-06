@@ -1622,11 +1622,14 @@ describe("the owner's watchdog changes leave activity lines (BOS-2150)", () => {
 describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
   const rewakes = (agentId: string) => ctx.db.select().from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, WATCHDOG_REWAKE_REASON)));
   const autoRows = () => ctx.db.select().from(watchdogActions).where(sql`${watchdogActions.after}->>'auto' = 'true'`);
-  /** Sweeps every 5 minutes for this long; before each, every wake not for the Scrum Master has been picked up and changed nothing. */
+  /** Sweeps every 15 minutes for this long; before each, every wake not for the Scrum Master has been picked up and changed nothing. */
+  // BOS-3762: was every 5 minutes (the live interval), 72 sweeps for 6 h and about 2.5 s a test. The flag and step logic
+  // reads stored times, never a count of sweeps, so 24 sweeps over the same 6 h still pass each hand-off back-off point
+  // (1, 2 and 4 h after the flag); a second step or a Scrum Master wake on any of them still fails the test.
   const stillStuck = async (minutes: number) => {
-    for (let m = 0; m < minutes; m += 5) {
+    for (let m = 0; m < minutes; m += 15) {
       await ctx.db.update(wakes).set({ status: "launched" }).where(and(sql`${wakes.agentId} <> ${ctx.sm.id}`, eq(wakes.status, "queued")));
-      ctx.advance(5);
+      ctx.advance(15);
       await ctx.watchdog.run();
     }
   };
@@ -1824,6 +1827,49 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
     ctx.advance(5);
     await ctx.watchdog.run();
     expect(await told()).toHaveLength(1);
+  });
+
+  // BOS-3740 (BOS-2416 regression, 5 Dec): BOS-3685 and BOS-3692 were "Being checked" (their quick check waited in the line), and the
+  // Scrum Master chased a reviewer that did not exist and escalated "in review ~3.8h idle, no pending reviewer" to the CEO.
+  const quickJob = (ticketId: string, v: { commit?: string; state: string; queuedAt: Date; endedAt?: Date }) =>
+    ctx.db.insert(checkJobs).values({ companyId: ctx.companyId, projectId: ctx.project.id, ticketId, kind: "pre_review", scope: "quick", commit: v.commit ?? "aaa", tree: "t", state: v.state, queuedAt: v.queuedAt, endedAt: v.endedAt ?? null });
+
+  it("BOS-3740: a ticket held as Being checked raises no review flag, whatever its check jobs look like", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    // No live job in the list at all (a pass waiting on GitHub's CI before review): still held, still no reviewer to chase.
+    const ci = await ctx.ticket({ title: "Waits on GitHub CI", systemState: "review", stateChangedAt: ctx.ago(300), checkHoldAt: ctx.ago(299) });
+    await quickJob(ci.id, { state: "passed", queuedAt: ctx.ago(290), endedAt: ctx.ago(280) });
+    // A newer request on another commit was cancelled and the older one still waits: the newest-head filter drops the waiting one.
+    const swapped = await ctx.ticket({ title: "Newer request cancelled", systemState: "review", stateChangedAt: ctx.ago(300), checkHoldAt: ctx.ago(299) });
+    await quickJob(swapped.id, { commit: "old", state: "queued", queuedAt: ctx.ago(250) });
+    await quickJob(swapped.id, { commit: "new", state: "cancelled", queuedAt: ctx.ago(200), endedAt: ctx.ago(190) });
+    // Not held and its check passed long ago, no review open: that is a real stale review.
+    const real = await ctx.ticket({ title: "Check passed, nobody reviewing", systemState: "review", stateChangedAt: ctx.ago(300) });
+    await quickJob(real.id, { state: "passed", queuedAt: ctx.ago(290), endedAt: ctx.ago(280) });
+    await ctx.watchdog.run();
+    const open = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.status, "open"));
+    expect(open.map((f) => `${f.ticketId}:${f.rule}`)).toEqual([`${real.id}:stale_review`]);
+  });
+
+  it("BOS-3740: the Scrum Master's chase_review and escalate are refused for a ticket that is Being checked", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const t = await ctx.ticket({ title: "Checking", systemState: "review", stateChangedAt: ctx.ago(230), checkHoldAt: ctx.ago(229) });
+    await quickJob(t.id, { state: "queued", queuedAt: ctx.ago(229) });
+    // A flag handed to the Scrum Master before the ticket was held (or by a rule that reads the jobs differently).
+    await ctx.db.insert(watchdogFlags).values({ companyId: ctx.companyId, ticketId: t.id, rule: "stale_review", dueAt: ctx.now(), lastFlaggedAt: ctx.now(), detail: { idleMs: 230 * 60_000 } });
+    const chase = await call({ action: "chase_review", ticketId: t.id, reason: "In review 3.8h with no movement." });
+    expect(isError(chase)).toBe(true);
+    expect(textOf(chase)).toContain("Being checked");
+    expect(textOf(chase)).not.toContain("no pending reviewer");
+    const escalate = await call({ action: "escalate", ticketId: t.id, reason: "In review 3.8h, no reviewer found." });
+    expect(isError(escalate)).toBe(true);
+    expect(textOf(escalate)).toContain("Being checked");
+    // Nobody was woken and nothing was logged against the hourly cap or the CEO's alerts.
+    expect(await ctx.db.select().from(wakes).where(and(eq(wakes.agentId, ctx.ceo.id), eq(wakes.reason, WATCHDOG_ESCALATE_REASON)))).toHaveLength(0);
+    expect(await ctx.db.select().from(watchdogActions).where(inArray(watchdogActions.kind, ["chase_review", "escalate"]))).toHaveLength(0);
+    // Snoozing it is still open to the Scrum Master.
+    const [flag] = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, t.id));
+    expect(isError(await call({ action: "snooze", flagId: flag!.id, hours: 4, reason: "Being checked: reviews open when the quick check passes." }))).toBe(false);
   });
 
   it("in record-only mode writes the step down and reaches nobody; with no Scrum Master picked it takes no step at all", async () => {
