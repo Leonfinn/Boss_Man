@@ -7,6 +7,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { checkJobs, runs, tickets, wakes } from "../src/db/schema.js";
+import { HOLD_REASON } from "../src/services/maintenance.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -37,7 +38,7 @@ describe("BOS-3531: idle In progress reasons and one runs-going figure", () => {
   it("says an idle In progress ticket is held by an update, from its held wake", async () => {
     const c = (ctx = await setup());
     const id = await c.make("Held by an update", "in_progress");
-    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: id, reason: "nudge", status: "deferred", statusReason: "update pending", notBefore: new Date(Date.now() + 600_000) });
+    await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: id, reason: "nudge", status: "deferred", statusReason: HOLD_REASON, notBefore: new Date(Date.now() + 600_000) });
     const card = await c.card(id);
     expect(card.working ?? []).toHaveLength(0);
     expect(card.idleReason).toBe("update_hold");

@@ -35,6 +35,7 @@ import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
 import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
 import { workingHoursNotes } from "./working-hours-note.js";
@@ -538,7 +539,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // held by a server/runner update (a queued or deferred wake whose reason is an update hold), and waiting to be woken
       // after a failed check (its newest check job failed and no live run has picked it back up). Every other case is the
       // card's own (plan, agent busy, quota, working hours), so this field is null and the card falls back to those.
-      const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+      // The exact status_reason a wake carries while a server/runner update or the owner's wrap-up holds it (maintenance.ts).
+      const updateHoldReasons = [HOLD_REASON, WRAPUP_HOLD_REASON];
       const inProgressNoRun = rows.filter((r) => r.t.systemState === "in_progress");
       const updateHoldIds = new Set<string>();
       {
@@ -547,10 +549,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const held = await db
             .select({ ticketId: wakes.ticketId, agentId: wakes.agentId, statusReason: wakes.statusReason })
             .from(wakes)
-            .where(and(inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"]), isNotNull(wakes.statusReason)));
+            .where(and(inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"]), inArray(wakes.statusReason, updateHoldReasons)));
           const owners = new Map(inProgressNoRun.map((r) => [r.t.id, r.t.assigneeAgentId]));
           for (const h of held) {
-            if (!h.statusReason || !isUpdateHold(h.statusReason)) continue;
             const onTicket = h.ticketId && ids.includes(h.ticketId) ? h.ticketId : null;
             const onAssignee = [...owners].find(([, a]) => a && a === h.agentId)?.[0] ?? null;
             if (onTicket) updateHoldIds.add(onTicket);
@@ -564,7 +565,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         if (ids.length) {
           // Newest non-merge check job per ticket; a failed one with nothing newer queued/running/passed is "waiting after a failed check".
           const jobs = await db
-            .select({ ticketId: checkJobs.ticketId, state: checkJobs.state, commit: checkJobs.commit, queuedAt: checkJobs.queuedAt })
+            .select({ ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt })
             .from(checkJobs)
             .where(and(inArray(checkJobs.ticketId, ids), ne(checkJobs.kind, "merge")))
             .orderBy(desc(checkJobs.queuedAt));
