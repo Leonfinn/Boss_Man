@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { finishesStep, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
@@ -1765,6 +1765,8 @@ export class Workspaces {
       readWrite.push(grant.readWrite);
       readOnly.push(grant.readOnly);
     }
+    // WebKit's media temp folder (BOS-3846): a web test that plays video in WebKit needs it.
+    readWrite.push(...webkitMediaGrant());
     const rules = fenceProfile({ cwd: dir, home, tmp, repo: repoGrant(repo), readOnly, readWrite });
     return { env, wrap: (bin, args) => fencedCommand(rules, bin, args) };
   }
@@ -1951,6 +1953,7 @@ export class Workspaces {
     }
     // The check's copy is thrown away at the end: auto-gc there is wasted work.
     addGitConfig(out, "gc.auto", "0");
+    readWrite.push(...webkitMediaGrant()); // WebKit's media temp folder (BOS-3846)
     const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId)), readOnly, readWrite });
     return { env: out, launch: fencedCommand(rules, launch.bin, launch.args), tmp };
   }
