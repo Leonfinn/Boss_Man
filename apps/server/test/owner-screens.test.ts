@@ -233,7 +233,7 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
   it("passes a real project in any case, its tabs and the listed headings, buttons and fields", () => {
     for (const s of [
       "Open Projects → development → Config and press Save.",
-      "Open Projects → Boss Man Docs → Budget → Spending limit.",
+      "Open Projects → Boss Man Docs → Budget → Cap.",
       "Open Projects → Development → Config → Project brief.",
       "Open Projects → Development → Config → Archive this project.",
       "Open Projects → Development → Kanban.",
