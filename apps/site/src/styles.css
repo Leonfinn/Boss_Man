@@ -95,6 +95,23 @@ a { color: inherit; text-underline-offset: 3px; }
 .stage .card-label { position: absolute; left: 22px; top: -18px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 15px; padding: 4px 12px; border-radius: 6px; }
 .caption { font-size: 15px; color: var(--chalk-2); padding: 16px 0 40px; }
 
+/* The promo video (BOS-3693): the silent loop near the top, the full video only when asked for. */
+.promo { margin-top: 48px; max-width: 960px; }
+.promo-frame { position: relative; border-radius: 14px; overflow: hidden; background: #0f151d; box-shadow: 0 -2px 0 var(--line-dark), 0 30px 80px rgba(5, 9, 15, 0.55); }
+.promo-frame video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+.promo-frame video[hidden] { display: none; }
+.promo-caption { padding: 14px 0 0; }
+.promo-watch { font: inherit; color: var(--chalk); background: none; border: 0; padding: 0; text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); text-underline-offset: 3px; cursor: pointer; }
+.promo-watch:hover { color: #fff; }
+.promo-play { display: none; }
+/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks. */
+@media (prefers-reduced-motion: reduce) {
+  .promo-loop { display: none; }
+  .promo-play { display: grid; place-items: center; position: absolute; inset: 0; margin: auto; width: 96px; height: 96px; border: 0; border-radius: 50%; background: var(--amber); cursor: pointer; }
+  .promo-play::before { content: ""; width: 0; height: 0; margin-left: 8px; border-style: solid; border-width: 18px 0 18px 28px; border-color: transparent transparent transparent var(--ink); }
+  .promo-play:hover { background: #f5c97f; }
+}
+
 /* Section rhythm */
 .band { padding: 104px 0 112px; overflow-x: clip; } /* the install head's glow reaches past the screen edge on a phone: this was the 5 px sideways scroll the design note asked to find */
 .band h2 { font-size: 52px; max-width: 900px; }

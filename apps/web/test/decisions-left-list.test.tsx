@@ -100,6 +100,28 @@ describe("a card that leaves the list says why (BOS-1691)", () => {
     sh.mockRestore();
   });
 
+  it("the re-check lines stay a real list: items are plain li and the live region is a wrapper (BOS-3628)", () => {
+    stubFetch();
+    const d = decision({
+      staleAt: new Date(Date.now() - 60_000).toISOString(),
+      staleReason: "the owner answered a related card",
+      waiting: "Being re-checked by CEO",
+      rechecking: { by: "CEO", stage: "author", backBy: new Date(Date.now() + 3_600_000).toISOString(), hidden: true },
+    });
+    render(<Decisions decisions={[d]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    const list = screen.getByTestId("recheck-lines");
+    expect(list.tagName).toBe("UL");
+    const items = Array.from(list.querySelectorAll(":scope > li"));
+    expect(items).toHaveLength(1);
+    // role="status" is not allowed on an li, and it removed the list role.
+    expect(items[0]!.getAttribute("role")).toBeNull();
+    expect(list.getAttribute("role")).toBeNull();
+    // The live region is a wrapper around the list, so the list itself keeps its structure.
+    const region = list.closest('[role="status"]');
+    expect(region).not.toBeNull();
+    expect(region).not.toBe(list);
+  });
+
   it("touching a card marks it opened, once", () => {
     const calls = stubFetch();
     render(<Decisions decisions={[decision()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);

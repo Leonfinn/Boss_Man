@@ -192,7 +192,7 @@ describe("R8: a path part must exist (BOS-1649)", () => {
       "Open Settings → Server and runner → Checks → Check workers.",
       "Open Settings → Permissions → Agent fence → Setting up a host.",
       "Open Settings → Server and runner → Checks lands tickets one at a time meanwhile.",
-      "Open Projects → Development → Budget → Spending limit.",
+      "Open Projects → Development → Budget → Cap.",
       "Open Projects → Development → Config → Re-detect.",
       "Open Settings and look around for the thing that suits you.",
     ])
@@ -254,5 +254,21 @@ describe("walkingMenuRoot: the menu entry a walking path starts from (BOS-2117)"
 
   it("gives null for a menu entry whose path the walker refuses", () => {
     expect(walkingMenuRoot("Open Settings → Wiki and tick the box.")).toBeNull();
+  });
+});
+
+describe("R8: removing a skill from the Skills screen (BOS-3616)", () => {
+  it("passes a step that names the Skills screen as the app shows it", () => {
+    for (const s of [
+      "Open Skills → claude-seo, then press Remove.",
+      "Open Skills, pick claude-seo and press **Remove**.",
+      "On the Skills page, pick claude-seo and press Remove.",
+    ])
+      expect(all([s]), s).toEqual([]);
+  });
+
+  it("refuses the same step written under Settings, and names Skills as a screen of its own", () => {
+    const [f] = r8(["Open Settings → Skills → claude-seo and press Remove."]);
+    expect(f?.problem).toMatch(/Skills isn't under Settings: it is Skills/);
   });
 });
