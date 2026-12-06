@@ -9,7 +9,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { checkTicketLine, DURATION_WATCH_NOT_OBSERVED, eventKey, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkTicketLinks, decisions, features, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { activity, checkTicketLinks, decisions, features, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { CEO_BATCH_SETTING } from "../src/services/ceo-batch.js";
 import { workflowService } from "../src/services/workflow.js";
 import { issueRunToken } from "../src/mcp.js";
 import { appendLine, CHECK_REPORTED_REASON, checkTicketDoneRefusal, checkTicketVerdict, FOLD_FROM, LONG_WATCH_FROM, openLongWatchChecks, splitStuckWatches, SPLIT_LATER_FROM } from "../src/services/after-merge-check-tickets.js";
@@ -86,6 +87,8 @@ describe("check ticket results: the rules", () => {
 let server: Awaited<ReturnType<typeof boot>>;
 async function boot() {
   const { db, close } = await openPglite();
+  // BOS-3703: these tests are about the wake itself, so the CEO's batch window is off (ceo-batch.test.ts covers the window).
+  await db.insert(settings).values({ key: CEO_BATCH_SETTING, value: { minutes: 0 } });
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
