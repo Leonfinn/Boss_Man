@@ -1,0 +1,349 @@
+import { createReadStream, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { build } from "../scripts/build.mjs";
+
+// BOS-3781: the keyboard fixes from the BOS-3780 accessibility walk, measured in a real browser on the built site:
+//   1. a focus ring you can see on light pages (ink, at least 3:1 against what is behind it, WCAG 1.4.11), with the
+//      amber ring kept on the dark header and dark sections;
+//   2. the guide list, taller than the window, scrolls inside the window and can be reached by Tab (a named region);
+//   3. on a phone the Menu button comes before the links it opens, so Enter then Tab goes into the menu; the open menu
+//      closes when focus leaves it.
+// The build, server and browser launch follow layout.test.ts: the pages link /styles.css and /menu.js from the site
+// root, so they are served over HTTP. A missing browser skips on a developer's machine and fails at the merge gate and
+// on GitHub CI, so a green run there always measured the pages.
+
+const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
+
+type Box = { x: number; y: number; width: number; height: number };
+type Page = {
+  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  keyboard: { press: (key: string) => Promise<void> };
+  viewportSize: () => { width: number; height: number } | null;
+  close: () => Promise<void>;
+};
+type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
+  close: () => Promise<void>;
+};
+
+const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
+
+let reason = "";
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    try {
+      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
+    } catch {
+      reason = "the playwright module is not installed";
+      return null;
+    }
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
+    } catch (error) {
+      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
+    }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+const needsBrowser = strict ? it : it.skipIf(!browser);
+
+let tmp = "";
+let out = "";
+let server: Server | undefined;
+let base = "";
+const contentType = (file: string) =>
+  ({ ".css": "text/css", ".js": "text/javascript", ".html": "text/html", ".xml": "application/xml" })[path.extname(file)] ?? "application/octet-stream";
+
+beforeAll(async () => {
+  tmp = mkdtempSync(path.join(tmpdir(), "site-keyboard-"));
+  out = path.join(tmp, "dist");
+  build({ outDir: out, siteUrl: "", portalUrl: "" });
+  server = createServer((req, res) => {
+    const p = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+    const clean = path.normalize(p).replace(/^(\.\.[/\\])+/, "");
+    const page = clean === "/" || clean === path.sep ? "index.html" : clean.endsWith("/") ? path.join(clean, "index.html") : clean;
+    const file = path.join(out, existsSync(path.join(out, page)) || path.extname(page) ? page : `${page}.html`);
+    if (!existsSync(file) || file.endsWith(path.sep)) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": contentType(file) });
+    createReadStream(file).pipe(res);
+  });
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+  const address = server!.address();
+  base = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+});
+
+// The ring's own colour, its thickness, and the contrast between it and the colour behind it, for the focused element
+// (or the element at a point on the page). Works out the background by walking up to the first non-transparent one.
+function focusProbe() {
+  type Rgb = { r: number; g: number; b: number; a: number };
+  const parse = (value: string): Rgb => {
+    const m = /rgba?\(([^)]+)\)/.exec(value);
+    const parts = m ? m[1].split(/[\s,/]+/).filter(Boolean).map(Number) : [0, 0, 0, 1];
+    return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+  };
+  const lum = (c: Rgb) => {
+    const ch = (v: number) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+  };
+  const contrast = (a: Rgb, b: Rgb) => {
+    const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const background = (el: Element | null): Rgb => {
+    for (let e = el; e; e = e.parentElement) {
+      const c = parse(getComputedStyle(e).backgroundColor);
+      if (c.a > 0) return c;
+    }
+    return { r: 255, g: 255, b: 255, a: 1 };
+  };
+  (window as unknown as { ringOf: (el: Element) => { colour: Rgb; width: number; ratio: number } }).ringOf = (el) => {
+    const cs = getComputedStyle(el);
+    const colour = parse(cs.outlineColor);
+    return { colour, width: parseFloat(cs.outlineWidth) || 0, ratio: contrast(colour, background(el)) };
+  };
+}
+
+const RULE = `(${focusProbe.toString()})();`;
+
+type RingWindow = Window & { ringOf: (el: Element) => { colour: { r: number; g: number; b: number }; width: number; ratio: number } };
+
+const newPage = async (width: number, height: number) => {
+  const page = await browser!.newPage({ viewport: { width, height } });
+  await page.addInitScript({ content: RULE });
+  return page;
+};
+
+const visit = async (page: Page, route = "/") => {
+  await page.goto(`${base}${route}`, { waitUntil: "load" });
+};
+
+// The header's own links are dark-page links; a main-section link or button is what a light page shows.
+describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () => {
+  needsBrowser("has a browser to measure the pages", () => {
+    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
+  });
+
+  needsBrowser("on the home page and a guide page, at 1667 and 390 px, the ring is at least 3:1 on every link and button", async () => {
+    const routes = ["/", "/guides/install-boss-man"];
+    const sizes = [
+      [1667, 1100],
+      [390, 780],
+    ];
+    for (const width of sizes) {
+      const page = await newPage(width[0], width[1]);
+      try {
+        for (const route of routes) {
+          await visit(page, route);
+          const weak = await page.evaluate(() => {
+            const win = window as unknown as RingWindow;
+            const out: string[] = [];
+            const els = [...document.querySelectorAll("a, button")].filter((el) => {
+              const box = el.getBoundingClientRect();
+              return box.width > 0 && box.height > 0;
+            }) as HTMLElement[];
+            for (const el of els) {
+              el.focus();
+              const ring = win.ringOf(el);
+              if (ring.width < 2 || ring.ratio < 3) {
+                const chain = [];
+                for (let e = el; e; e = e.parentElement) chain.push(e.tagName + (typeof e.className === "string" && e.className ? "." + e.className.trim().split(/\s+/).join(".") : ""));
+                out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 30)}" ${ring.ratio.toFixed(2)}:1 ring=${getComputedStyle(el).outlineColor} chain=${chain.slice(0, 6).join(" < ")}`);
+              }
+            }
+            return out;
+          });
+          expect(weak, `${route} at ${width[0]}px`).toEqual([]);
+        }
+      } finally {
+        await page.close();
+      }
+    }
+  }, 120_000);
+
+  needsBrowser("the header keeps the amber ring, which is 9:1 on the dark bar", async () => {
+    const page = await newPage(1667, 1100);
+    try {
+      await visit(page, "/");
+      const ring = await page.evaluate(() => {
+        const win = window as unknown as RingWindow;
+        const link = document.querySelector(".top nav a") as HTMLElement;
+        link.focus();
+        return win.ringOf(link);
+      });
+      expect(ring.width).toBeGreaterThanOrEqual(2);
+      expect(ring.ratio).toBeGreaterThanOrEqual(3);
+      // Amber, not ink: the bar is dark, and the walk found amber fine there.
+      expect(ring.colour.r).toBeGreaterThan(200);
+      expect(ring.colour.b).toBeLessThan(150);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+});
+
+describe("The guide list stays inside the window and in reach (BOS-3781)", () => {
+  needsBrowser("a tall list scrolls in the window, and its region can be reached and scrolled by keyboard", async () => {
+    const page = await newPage(1667, 1100);
+    try {
+      await visit(page, "/guides/");
+      const nav = await page.evaluate(() => {
+        const el = document.querySelector(".g-nav") as HTMLElement | null;
+        if (!el) return null;
+        const box = el.getBoundingClientRect();
+        const inner = el.querySelector(".g-toggle") as HTMLElement | null;
+        const ics = inner ? getComputedStyle(inner) : null;
+        return {
+          tabindex: el.getAttribute("tabindex"),
+          label: el.getAttribute("aria-label") || "",
+          top: box.top,
+          bottom: box.bottom,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+          overflowY: getComputedStyle(el).overflowY,
+          innerDisplay: ics?.display ?? "",
+          innerMax: ics?.maxHeight ?? "",
+          innerOverflow: ics?.overflowY ?? "",
+          innerScroll: inner?.scrollHeight ?? 0,
+          innerClient: inner?.clientHeight ?? 0,
+          viewport: window.innerHeight,
+        };
+      });
+      expect(nav, "the guide list is on the page").not.toBeNull();
+      // The list scrolls inside itself: its links are taller than the box it is given, so the last of them is reached
+      // by scrolling it, not by moving the whole page (the fault: it was 1795px tall beside an 1100px window).
+      expect(nav!.innerScroll, `nav box ${JSON.stringify(nav)}`).toBeGreaterThan(nav!.innerClient);
+      expect(nav!.innerOverflow === "auto" || nav!.innerOverflow === "scroll", `overflow ${nav!.innerOverflow}`).toBe(true);
+      // The box it scrolls in fits a window: the inner element is capped at the window's height less its sticky offset.
+      expect(nav!.innerMax, `max-height ${nav!.innerMax}`).not.toBe("none");
+      // Inside the window: the last guide-list link is on screen after Tab reaches it (criterion: at 1667x1100 its
+      // box is inside the window). Tab from the page start into the nav and its links.
+      await page.evaluate(() => (document.querySelector(".g-nav") as HTMLElement).focus());
+      const lastLinkSeen = await page.evaluate(() => {
+        const inner = document.querySelector(".g-nav .g-toggle") as HTMLElement;
+        const links = inner.querySelectorAll("a");
+        const last = links[links.length - 1] as HTMLElement;
+        last.focus();
+        const box = last.getBoundingClientRect();
+        return { top: box.top, bottom: box.bottom, height: box.height, viewport: window.innerHeight };
+      });
+      // Focusing the last link scrolls the list box to it: it must then be inside the window (not below the fold).
+      expect(lastLinkSeen.top).toBeGreaterThanOrEqual(0);
+      expect(lastLinkSeen.bottom, `last link box ${JSON.stringify(lastLinkSeen)}`).toBeLessThanOrEqual(lastLinkSeen.viewport + 1);
+      // Reachable and named, like .g-table on a phone.
+      expect(nav!.tabindex).toBe("0");
+      expect(nav!.label.length).toBeGreaterThan(0);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+});
+
+describe("The phone menu reads in order and closes when focus leaves it (BOS-3781)", () => {
+  needsBrowser("Enter on Menu then Tab lands on the first link; Tab through the links reaches the page and closes the menu", async () => {
+    const page = await newPage(390, 800);
+    try {
+      await visit(page, "/");
+      const toButton = await page.evaluate(() => {
+        const btn = document.querySelector(".menu") as HTMLElement;
+        const nav = document.querySelector(".top nav") as HTMLElement;
+        return {
+          buttonFirst: Boolean(btn.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING),
+          visible: getComputedStyle(btn).display !== "none",
+          linkCount: nav.querySelectorAll("a").length,
+        };
+      });
+      expect(toButton.buttonFirst).toBe(true);
+      expect(toButton.visible).toBe(true);
+      // Focus the button and press Enter, then Tab once: focus must be on the first menu link.
+      await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).focus());
+      await page.keyboard.press("Enter");
+      expect(await page.evaluate(() => document.querySelector(".menu")!.getAttribute("aria-expanded"))).toBe("true");
+      await page.keyboard.press("Tab");
+      const first = await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement;
+        const firstLink = document.querySelector("#main-menu a") as HTMLElement;
+        return { inMenu: Boolean(active.closest("#main-menu")), isFirst: active === firstLink };
+      });
+      expect(first.inMenu).toBe(true);
+      expect(first.isFirst).toBe(true);
+      // Tab through the links; one Tab past the last closes the menu and focus carries on into the page content.
+      for (let i = 0; i < toButton.linkCount; i++) await page.keyboard.press("Tab");
+      const after = await page.evaluate(() => {
+        const active = document.activeElement as HTMLElement;
+        return {
+          expanded: document.querySelector(".menu")!.getAttribute("aria-expanded"),
+          inMenu: Boolean(active.closest("#main-menu")),
+          inPage: Boolean(active.closest("main")),
+        };
+      });
+      expect(after.expanded).toBe("false");
+      expect(after.inMenu).toBe(false);
+      expect(after.inPage).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  needsBrowser("Escape closes the menu and returns focus to the button", async () => {
+    const page = await newPage(390, 800);
+    try {
+      await visit(page, "/");
+      await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).focus());
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Escape");
+      const state = await page.evaluate(() => ({
+        expanded: document.querySelector(".menu")!.getAttribute("aria-expanded"),
+        onButton: document.activeElement === document.querySelector(".menu"),
+      }));
+      expect(state.expanded).toBe("false");
+      expect(state.onButton).toBe(true);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  needsBrowser("moving focus out of the open menu closes it", async () => {
+    const page = await newPage(390, 800);
+    try {
+      await visit(page, "/");
+      await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).focus());
+      await page.keyboard.press("Enter");
+      expect(await page.evaluate(() => document.querySelector(".menu")!.getAttribute("aria-expanded"))).toBe("true");
+      const closed = await page.evaluate(() => {
+        const main = document.getElementById("main") as HTMLElement;
+        main.focus();
+        return document.querySelector(".menu")!.getAttribute("aria-expanded");
+      });
+      expect(closed).toBe("false");
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+});
+
+afterAll(() => {
+  server?.close();
+  if (tmp) rmSync(tmp, { recursive: true, force: true });
+});

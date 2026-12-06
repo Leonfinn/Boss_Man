@@ -131,14 +131,16 @@ function header(config, vars, current) {
       return ext;
     })
     .join("\n      ");
+  // The Menu button comes first in the markup so that on a phone Enter on it lands on the first link below; on a wide
+  // screen a source order keeps it at the right, after the links, as it looks (BOS-3781).
   return `<header class="top">
   <div class="wrap">
     <a class="brand" href="/"><img src="/img/boss-mark-64.png" srcset="/img/boss-mark-64.png 1x, /img/boss-mark-256.png 4x" width="40" height="40" alt=""><span>Boss Man</span><span class="sr"> home</span></a>
+    <button class="menu" type="button" aria-expanded="false" aria-controls="main-menu">Menu</button>
     <nav aria-label="Main" id="main-menu">
       ${links}
       <a class="btn small" href="${escapeHtml(config.installHref)}"${current === "install" ? ' aria-current="page"' : ""}>Install</a>
     </nav>
-    <button class="menu" type="button" aria-expanded="false" aria-controls="main-menu">Menu</button>
   </div>
 </header>`;
 }
@@ -273,7 +275,7 @@ function guideNav(guides, currentPath) {
       .join("");
     return `<p class="g-group">${g}</p>\n<ul>${lis}</ul>`;
   }).join("\n");
-  return `<nav class="g-nav" aria-label="Guides">
+  return `<nav class="g-nav" tabindex="0" role="region" aria-label="Guides, scrolls when the window is shorter than the list">
 <details class="g-toggle" open>
 <summary>All guides</summary>
 ${groups}
