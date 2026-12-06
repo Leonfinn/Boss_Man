@@ -52,6 +52,20 @@ const SERVER_AND_RUNNER: Place = {
   sections: sectionsOf(["Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy"]),
 };
 
+/**
+ * "Company" is the heading of the last group on the Settings menu, with one page under it, "Purpose and toggles"
+ * (BOS-3256; `SETTINGS_GROUPS` in pages/Settings.tsx, and pages/settings/Purpose.tsx names itself "Settings → Company →
+ * Purpose and toggles"). Like "Server and runner" it is a group, not a page, and the website guides write the path with
+ * it (BOS-3760). It is not in PLACES: "Company" alone is too common a word to start a path from.
+ */
+const COMPANY_GROUP = "Company";
+const COMPANY: Place = {
+  route: `Settings → ${COMPANY_GROUP}`,
+  screen: null,
+  tabs: OWNER_TABS.Settings.filter((t) => t === "Purpose and toggles"),
+  sections: sectionsOf(["Purpose and toggles"]),
+};
+
 /** Every place a step can name, by its normalised name: the side menu, Setup, and the tabs of Settings and a project. */
 const PLACES = (() => {
   const out = new Map<string, Place>(); // not state: local to the PLACES lookup-table builder
@@ -198,6 +212,7 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     const child = at.tabs.find((t) => norm(t) === n) ?? at.tabs.find((t) => norm(t).startsWith(`${n} `));
     if (child) { at = tab(at, child); continue; }
     if (at.route === "Settings" && (n === norm(SERVER_GROUP) || norm(SERVER_GROUP).startsWith(`${n} `))) { at = SERVER_AND_RUNNER; continue; }
+    if (at.route === "Settings" && n === norm(COMPANY_GROUP)) { at = COMPANY; continue; }
     if (at.projects) {
       const boardTab = OWNER_TABS.Board.find((t) => norm(t) === n);
       at = boardTab ? tab(PROJECT, boardTab) : PROJECT;
@@ -223,6 +238,17 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     break; // A button or field ends the path.
   }
   return at;
+}
+
+/**
+ * What is wrong with the menu paths in a text ("Settings → Nonsense"), one refusal each; empty when every path walks
+ * to a real place. Only the paths: a button or field named without one is not read. The website guides' paths are
+ * checked with this (BOS-3760).
+ */
+export function menuPathProblems(prose: string): string[] {
+  const problems: string[] = [];
+  walkPaths(prose, problems);
+  return problems;
 }
 
 /** Whether the text has a "Settings → …" path that walks to a real page, tab or heading (R17 counts only such a path as a how-to, BOS-1649). */
