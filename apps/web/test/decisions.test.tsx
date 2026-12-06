@@ -731,6 +731,44 @@ describe("model change cards (BOS-128)", () => {
     expect(screen.queryByText(warning)).toBeNull();
   });
 
+  it("offers the models the runner reported for an Ollama account, and says plainly when there is no list (BOS-3716)", async () => {
+    const sources = [
+      { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+      { id: "f2", name: "Ollama Cloud", kind: "subscription", provider: "ollama" },
+    ];
+    const lists = { current: { runner: {} as Record<string, unknown>, api: [] as unknown[] } };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? lists.current : {};
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(screen.getByLabelText("Harness")).toBeTruthy());
+    // No list from the runner: no empty drop-down, a plain line, and the typed ID still goes through.
+    await waitFor(() => expect(screen.getByText(/No model list yet for this setup/)).toBeTruthy());
+    expect(screen.getByText(/ollama-cloud\/<name>/)).toBeTruthy();
+    expect(screen.getByLabelText("Model").getAttribute("list")).toBeNull();
+    expect(document.querySelector("datalist")).toBeNull();
+  });
+
+  it("suggests only the models the chosen account can run once the runner has a list (BOS-3716)", async () => {
+    const sources = [
+      { id: "f1", name: "Claude Max", kind: "subscription", provider: "anthropic" },
+      { id: "f2", name: "Ollama Cloud", kind: "subscription", provider: "ollama" },
+    ];
+    const runner = { opencode: { models: [{ value: "ollama-cloud/mistral-large-4", name: "Mistral Large 4" }, { value: "ollama-cloud/kimi-k3.1-pro", name: "ollama-cloud/kimi-k3.1-pro" }, { value: "openrouter/anthropic/claude-sonnet-4", name: "Sonnet via OpenRouter" }] } };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const body = String(url) === "/api/funding-sources" ? sources : String(url).endsWith("/models") ? { runner, api: [] } : {};
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    render(<Decisions decisions={[modelChange()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(document.querySelector("datalist")).not.toBeNull());
+    const values = Array.from(document.querySelectorAll("datalist option")).map((o) => o.getAttribute("value"));
+    expect(values).toEqual(["ollama-cloud/mistral-large-4", "ollama-cloud/kimi-k3.1-pro"]);
+    expect(screen.getByLabelText("Model").getAttribute("list")).toBe(document.querySelector("datalist")!.id);
+  });
+
   it("refuses an edited model the account can't serve before sending it (BOS-477)", async () => {
     const fetch = vi.fn(async (url: string) => {
       if (String(url) === "/api/funding-sources") return new Response(JSON.stringify([
