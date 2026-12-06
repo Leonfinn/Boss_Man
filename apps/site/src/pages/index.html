@@ -31,6 +31,19 @@ nav: home
       <figcaption class="caption promo-caption">
         Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 3 seconds)</button>
       </figcaption>
+      <div class="promo-bar">
+        <button class="promo-pause" type="button" aria-pressed="true" aria-label="Pause the silent loop" aria-controls="promo"><span class="promo-pause-glow" aria-hidden="true"><i></i><i></i></span>Pause</button>
+        <span class="promo-bar-note" aria-hidden="true">The moving picture above can be stopped at any time.</span>
+      </div>
+      <details class="promo-transcript">
+        <summary>Read what the video shows</summary>
+        <p>Both videos show the same screens of Boss Man, with a made-up Fernleaf website as the example. No words are spoken, and the full video has no sound.</p>
+        <p>It opens on the board: tickets in a row of columns from Backlog to Done, each card naming the agent working on it and the feature it belongs to. Some work is in progress; the amber "Your review" column holds tickets waiting for the owner.</p>
+        <p>Next, the agents list shows the people Boss Man has hired (a designer, a developer, a reviewer) and what each is doing.</p>
+        <p>Then the merge queue: finished work waits in a short line while its checks run, and each item shows whether it passed, failed or is still running.</p>
+        <p>Finally the roadmap puts features in Now, Next and Later under an objective, each with a priority score and the number of its tickets that are done.</p>
+        <p>A decision card ends it: a question from an agent, what it tried first, its recommendation and the options for the owner.</p>
+      </details>
     </figure>
     <div class="stage">
       <div class="mascot"><img src="/img/hero-clean.webp" width="720" height="683" alt=""></div>
@@ -96,7 +109,7 @@ nav: home
     <h2>Feedback, features and a roadmap, next to the work</h2>
     <p class="intro">Log what people ask for, link it to features, and Boss Man ranks them by demand and effort. Features sit on a Now, Next and Later roadmap, and move along as their tickets are done.</p>
     <div class="pm-stage">
-      <div class="window roadmap-shot"><img src="/img/roadmap-crop.webp" width="2000" height="1027" alt="The Roadmap page for Fernleaf. Under the objective Twice as many sign-ups by spring, Changelog page and Faster home page are in Now, in progress. Sign-up that works on phones and Docs search are in Next, planned. Dark mode and Blog RSS feed are in Later. Each feature shows its priority score and how many of its tickets are done."></div>
+      <div class="window roadmap-shot" tabindex="0" role="region" aria-label="The Roadmap page close-up. On a phone, swipe to see all of it."><img src="/img/roadmap-crop.webp" width="2000" height="1027" alt="The Roadmap page for Fernleaf. Under the objective Twice as many sign-ups by spring, Changelog page and Faster home page are in Now, in progress. Sign-up that works on phones and Docs search are in Next, planned. Dark mode and Blog RSS feed are in Later. Each feature shows its priority score and how many of its tickets are done."></div>
       <figure class="portal-shot">
         <span class="card-label">Your public page</span>
         <img src="/img/portal-phone.webp" width="780" height="1688" alt="The feedback portal on a phone, titled Fernleaf: what's next, listing features under consideration with buttons to vote Nice to have, Important or Critical.">
