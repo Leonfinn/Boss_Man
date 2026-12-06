@@ -54,8 +54,8 @@ const SERVER_AND_RUNNER: Place = {
 
 /**
  * "Company" is the heading of the last group on the Settings menu, with one page under it, "Purpose and toggles"
- * (BOS-3256; `SETTINGS_GROUPS` in pages/Settings.tsx, and pages/settings/Purpose.tsx names itself "Settings → Company →
- * Purpose and toggles"). Like "Server and runner" it is a group, not a page, and the website guides write the path with
+ * (BOS-3256; `SETTINGS_GROUPS` in pages/Settings.tsx, and pages/settings/Purpose.tsx names itself with the group
+ * and the page). Like "Server and runner" it is a group, not a page, and the website guides write the path with
  * it (BOS-3760). It is not in PLACES: "Company" alone is too common a word to start a path from.
  */
 const COMPANY_GROUP = "Company";
@@ -241,7 +241,7 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
 }
 
 /**
- * What is wrong with the menu paths in a text ("Settings → Nonsense"), one refusal each; empty when every path walks
+ * What is wrong with the menu paths in a text (a path that ends at a page the app lacks), one refusal each; empty when every path walks
  * to a real place. Only the paths: a button or field named without one is not read. The website guides' paths are
  * checked with this (BOS-3760).
  */
