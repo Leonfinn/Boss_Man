@@ -740,7 +740,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
               ) : run.gotMessage ? (
                 <span className="tag grey" title="It has the message and is saving its work.">Finishing up</span>
               ) : step ? (
-                <span className="tag grey" title={`It is running ${step.title}. An agent that can't be steered reads the wrap-up message when this step ends; Boss Man cancels its turn within 2 minutes of the ask so it can. If you want it to stop right now, use Stop this run.`}>In a long step: it will stop when this step ends</span>
+                <span className="tag grey" title={`It is running ${step.title}. Some agents can only read the wrap-up message when this step ends; Boss Man ends the step within 2 minutes of the ask so they can. If you want it to stop right now, use Stop this run.`}>In a long step: it will stop when this step ends</span>
               ) : (
                 <span className="tag grey">Working</span>
               )}
