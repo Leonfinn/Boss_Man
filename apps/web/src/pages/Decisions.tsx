@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -940,7 +940,8 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     // BOS-2798 (DR-078): an option that needs a note is disabled while the note is empty; this catches any other way of
     // pressing it (a keyboard shortcut) with the same words the server uses.
     if (need === "note" && !notes[d.id]?.trim() && !attachedTo(d.id).length) {
-      setErrors((e) => ({ ...e, [d.id]: `${NOTE_FIRST}: paste or write it in the box above the answers, then press "${o}" again.` }));
+      // BOS-3865: word it after the option. A question option wants the question written; an output option wants it pasted.
+      setErrors((e) => ({ ...e, [d.id]: noteBoxKind(o) === "question" ? `Write your question in the box above the answers, then press "${o}" again.` : `${NOTE_FIRST}: paste or write it in the box above the answers, then press "${o}" again.` }));
       document.getElementById(`note-${d.id}`)?.focus();
       return;
     }
@@ -1682,6 +1683,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             // BOS-3140: a plan card's note ("Keep planning") takes a picture or file too, like a to-do's.
                             const attachable = shotFor.length > 0 || d.context?.type === "owner_todo" || d.options.includes("Keep planning");
                             const noteFor = d.options.filter((o) => optionNeeds(o, d.context) === "note");
+                            // BOS-3865: word the note box after its option. "Paste your output" only where the option really
+                            // hands over a command's output; a question or a plain note gets a box worded for that instead,
+                            // so a card like "I have a question (in my note)" never reads as "paste something here".
+                            const noteIsQuestion = noteFor.length > 0 && noteFor.every((o) => noteBoxKind(o) === "question");
                             const noteEmpty = !notes[d.id]?.trim() && !attachedTo(d.id).length;
                             const hasBase = noted || d.context?.type === "owner_todo";
                             const shotLine = shotFor.length ? `Screenshot for "${shotFor.join('" or "')}": paste it here or use Attach file.` : attachable ? "Paste a screenshot here or use Attach file." : null;
@@ -1691,7 +1696,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 <div className="field" data-testid={noteFor.length ? "card-note" : attachable ? "card-attach" : undefined}>
                                   {/* The wording stays inline in the label: the owner-controls list guard reads field labels from here. */}
                                   <label htmlFor={`note-${d.id}`}>
-                                    {noteFor.length ? `Paste your output here for "${noteFor.join('" or "')}"` : d.options.includes("Edit") && d.options.includes("Add") ? "Your one-line reason, or the corrected lesson (needed for Edit)" : d.context?.type === "owner_todo" ? "What went wrong (if a step failed)" : noted ? `Note for ${d.context?.type === "risk_review" ? (d.context.builder ?? "the builder") : agentOf(d)}, sent with "${d.options.find((o) => o === "Keep planning" || o === "Send it back")}"` : null}
+                                    {noteFor.length ? noteIsQuestion ? `Type your question (only if you press "${noteFor.join('" or "')}")` : `Paste your output here for "${noteFor.join('" or "')}"` : d.options.includes("Edit") && d.options.includes("Add") ? "Your one-line reason, or the corrected lesson (needed for Edit)" : d.context?.type === "owner_todo" ? "What went wrong (if a step failed)" : noted ? `Note for ${d.context?.type === "risk_review" ? (d.context.builder ?? "the builder") : agentOf(d)}, sent with "${d.options.find((o) => o === "Keep planning" || o === "Send it back")}"` : null}
                                     {(hasBase || noteFor.length) && shotLine ? `. ${shotLine}` : shotLine}
                                   </label>
                                   <DraftTextarea
@@ -1783,7 +1788,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                   )}
                                   {!modelEdits[d.id] && noteFor.length > 0 && noteEmpty && (
                                     <p className="muted" id={`note-first-${d.id}`} style={{ fontSize: 13 }}>
-                                      {NOTE_FIRST}: &quot;{noteFor.join('" or "')}&quot; can be pressed once the box above has your output or answer.
+                                      {noteIsQuestion ? `Write your question first: "${noteFor.join('" or "')}" can be pressed once the box above has it.` : `${NOTE_FIRST}: "${noteFor.join('" or "')}" can be pressed once the box above has your output or answer.`}
                                     </p>
                                   )}
                                 </div>

@@ -318,8 +318,9 @@ export const OWNER_FIELDS = {
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
-    // BOS-3865: the box "Ask a question" opens on an info-only card (a finished report).
-    "Your question",
+    // BOS-3865: a question option ("I have a question (in my note)") gets a question box, not a paste prompt; the
+    // info-only card's "Ask a question" opens a "Your question" box.
+    "Type your question (only if you press", "Your question",
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",

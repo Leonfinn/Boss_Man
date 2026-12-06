@@ -96,3 +96,18 @@ export const ASK_A_QUESTION = "Ask a question";
 export function isAskAQuestion(option: string): boolean {
   return option === ASK_A_QUESTION;
 }
+
+/**
+ * BOS-3865: how the note box on a note-taking option is worded. "Paste your output here" only fits an option that really
+ * hands over a command's output ("Done, output pasted in my note", "the error is below"). A question or a plain note
+ * ("I have a question (in my note)", "Leave a note for Zebedee") gets a box worded after it instead, so it never reads as
+ * a paste prompt. The BOS-2798 rule (the option can't be sent with an empty note) is unchanged either way.
+ */
+export type NoteBoxKind = "output" | "question";
+const OUTPUT_WORDS = /\b(?:output|log|logs|result|results|error|errors|text|code|details|value|link|screenshot)\b/i;
+export function noteBoxKind(option: string): NoteBoxKind {
+  // A question ("I have a question (in my note)") is never an output hand-over, whatever else it says.
+  if (/\b(?:question|ask\b|asking\b)/i.test(option)) return "question";
+  // Hand over a command's output when the option names what is being pasted; otherwise it is a plain note.
+  return OUTPUT_WORDS.test(option) ? "output" : "question";
+}

@@ -103,3 +103,54 @@ describe("a finished-report card (BOS-3865)", () => {
     expect(s.answers[0]).toMatchObject({ answer: "Ask a question", note: "Which check was retried?" });
   });
 });
+
+// BOS-3865 (criterion 1): the CEO's own cards said "I have a question (in my note)" and carried the needs-note flag, so
+// their box read "Paste your output here for …". It must be worded for a question instead, and never say "Paste your output".
+describe("a needs-note question option (BOS-3865 acceptance)", () => {
+  const askCard = (over: Partial<Decision> = {}) =>
+    card({
+      question: 'BOS-3847 "The finished report" is done. The report: "What I found".',
+      options: ["Got it", "I have a question (in my note)"],
+      recommendedOption: "Got it",
+      context: { type: "report_ready", ticketId: "t1", noteOptions: ["I have a question (in my note)"] },
+      ...over,
+    });
+
+  it("words the box for a question and shows no 'Paste your output' text", () => {
+    stub();
+    render(<Decisions decisions={[askCard()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(screen.queryByLabelText(/Paste your output here/)).toBeNull();
+    expect(screen.queryByText(/Paste your output here/)).toBeNull();
+    expect(screen.getByLabelText(/Type your question/)).toBeTruthy();
+  });
+
+  it("still keeps BOS-2798: the question option can't be sent empty, and Got it can", async () => {
+    const s = stub();
+    render(<Decisions decisions={[askCard()]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    const askBtn = screen.getByRole("button", { name: "I have a question (in my note)" }) as HTMLButtonElement;
+    expect(askBtn.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText(/Type your question/), { target: { value: "Which check was retried?" } });
+    expect(askBtn.disabled).toBe(false);
+    // Got it needs nothing in the box.
+    const gotItBtn = screen.getByRole("button", { name: "Got it, recommended" }) as HTMLButtonElement;
+    expect(gotItBtn.disabled).toBe(false);
+    fireEvent.click(gotItBtn);
+    await waitFor(() => expect(s.answers).toHaveLength(1));
+    expect(s.answers[0]).toMatchObject({ answer: "Got it" });
+  });
+});
+
+// BOS-3865 (criterion 2): an option that really hands over command output keeps "Paste your output".
+describe("a needs-note output option (BOS-3865 acceptance)", () => {
+  it("still says 'Paste your output here'", () => {
+    stub();
+    const c = card({
+      question: "Did the migration run clean on the live host?",
+      options: ["Got it", "Done, output pasted in the note"],
+      recommendedOption: "Got it",
+      context: { type: "owner_todo", target: "server", noteOptions: ["Done, output pasted in the note"] },
+    });
+    render(<Decisions decisions={[c]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(screen.getByLabelText(/Paste your output here/)).toBeTruthy();
+  });
+});
