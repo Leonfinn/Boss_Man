@@ -105,8 +105,14 @@ const read = () => {
 const focusAndScrollRight = (index: number) => {
   const el = (document.querySelectorAll('[role="region"]')[index] as HTMLElement);
   el.focus();
+  const ring = getComputedStyle(el);
   el.scrollLeft = el.scrollWidth;
-  return { focused: document.activeElement === el, scrollLeft: el.scrollLeft };
+  return {
+    focused: document.activeElement === el,
+    scrollLeft: el.scrollLeft,
+    outlineStyle: ring.outlineStyle,
+    outlineWidth: ring.outlineWidth,
+  };
 };
 
 const phone = { width: 390, height: 844 };
@@ -132,11 +138,14 @@ describe.skipIf(!browser)("Spend page tables reachable by keyboard on a phone (B
         expect(got!.label).toBeTruthy();
         expect(got!.tabIndex).toBe(0);
         expect(got!.right).toBeLessThanOrEqual(got!.mainRight + 1);
+        const focused = (await p.evaluate(focusAndScrollRight, 0))!;
+        expect(focused.focused, "the wrapper takes focus").toBe(true);
+        // A focus ring shows the keyboard user where they are: the global :focus-visible rule draws one.
+        expect(focused.outlineStyle).not.toBe("none");
+        expect(parseFloat(focused.outlineWidth)).toBeGreaterThan(0);
         if (c.scrolls) {
-          const scrolled = (await p.evaluate(focusAndScrollRight, 0))!;
-          expect(scrolled.focused).toBe(true);
           // A sideways scroller takes the focus; the arrow keys then reach it only if it really overflows.
-          if (got!.overflow > 1) expect(scrolled.scrollLeft).toBeGreaterThan(0);
+          if (got!.overflow > 1) expect(focused.scrollLeft).toBeGreaterThan(0);
         }
         expect(await p.evaluate(cellsInside, { boxSelector: "table" })).toEqual([]);
         const path = await shotPath(`${c.name}-390`);
