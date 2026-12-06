@@ -201,20 +201,28 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
     }, LIMIT);
 
     // The Demand bar is drawn in the list's table, which the page keeps for wide screens; a phone shows a card whose
-    // demand is plain text, so there is no bar to name there.
-    it.skipIf(d.name === "phone-390")(`${d.name}: the Demand bar is a named image`, async () => {
+    // demand is plain text. Wide screens must name the bar as an image; a phone has no bar, so nothing there carries
+    // aria-label on a plain span. Neither device skips: CI's web-browser job fails a skipped test (BOS-2082, BOS-3755).
+    it(`${d.name}: the Demand bar is named on a wide screen, plain text on a phone`, async () => {
       const page = await open("#/features/c1", d.viewport, { hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
-        // Wait for the row itself (the list's poll resolves after mount), then for the bar it draws.
+        // Wait for the row itself (the list's poll resolves after mount), then read the bar it draws.
         await page.getByRole("link", { name: "Dark mode" }).waitFor({ state: "visible", timeout: 15_000 });
-        await page.waitForFunction(() => !!document.querySelector('.bar[role="img"][aria-label="Demand 3"]'), undefined, { timeout: 15_000 });
-        const named = await page.evaluate(() => {
-          const el = document.querySelector('.bar[role="img"]') as HTMLElement | null;
-          return el ? { role: el.getAttribute("role"), label: el.getAttribute("aria-label") } : null;
-        });
-        expect(named).not.toBeNull();
-        expect(named!.role).toBe("img");
-        expect(named!.label).toBe("Demand 3");
+        const seen = await page.evaluate(() => ({
+          named: !!document.querySelector('.bar[role="img"][aria-label="Demand 3"]'),
+          role: (document.querySelector(".bar") as HTMLElement | null)?.getAttribute("role") ?? null,
+          label: (document.querySelector(".bar") as HTMLElement | null)?.getAttribute("aria-label") ?? null,
+          // A plain span carrying aria-label is what axe flags aria-prohibited-attr on.
+          bareLabelled: !!document.querySelector('span[aria-label]:not([role])'),
+        }));
+        if (d.name === "phone-390") {
+          expect(seen.role, "a phone draws no bar").toBeNull();
+          expect(seen.bareLabelled, "no plain span carries a name").toBe(false);
+        } else {
+          expect(seen.named).toBe(true);
+          expect(seen.role).toBe("img");
+          expect(seen.label).toBe("Demand 3");
+        }
         await saveShot(`features-bar-${d.name}.png`, page);
       } finally {
         await page.close();
