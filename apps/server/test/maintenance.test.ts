@@ -8,6 +8,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
+import { CEO_BATCH_SETTING } from "../src/services/ceo-batch.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
@@ -82,6 +83,8 @@ async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?
   await writeFile(path.join(dir, "key"), `${KEY}\n`);
   const fake = fakeLauncher();
   const { db, close } = await openPglite();
+  // BOS-3703: these tests are about the wake itself, so the CEO's batch window is off (ceo-batch.test.ts covers the window).
+  await db.insert(settings).values({ key: CEO_BATCH_SETTING, value: { minutes: 0 } });
   let offset = 0;
   const clock = () => new Date(Date.now() + offset);
   const built = await buildApp({

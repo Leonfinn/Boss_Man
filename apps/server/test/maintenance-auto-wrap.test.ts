@@ -13,6 +13,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { checkJobs, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { CEO_BATCH_SETTING } from "../src/services/ceo-batch.js";
 import { AUTO_WRAP_EVERY_MS, getHold, WRAP_UP_ASKED, WRAP_UP_AUTO, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN } from "../src/services/update-waits.js";
 
@@ -34,6 +35,8 @@ async function setup() {
   await mkdir(path.join(dir, "outbox"));
   await writeFile(path.join(dir, "key"), `${KEY}\n`);
   const { db, close } = await openPglite();
+  // BOS-3703: these tests are about the wake itself, so the CEO's batch window is off (ceo-batch.test.ts covers the window).
+  await db.insert(settings).values({ key: CEO_BATCH_SETTING, value: { minutes: 0 } });
   let offset = 0;
   const clock = () => new Date(Date.now() + offset);
   // No launcher: the swap finishes on the pass after the drain takes over (nothing to recreate).

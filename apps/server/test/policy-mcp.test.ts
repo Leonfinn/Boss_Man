@@ -10,7 +10,8 @@ import { Journal, RunnerConnection } from "@boss-man/runner";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, engagements, policyRules, projects, runners, tickets, wakes } from "../src/db/schema.js";
+import { decisions, engagements, policyRules, projects, runners, settings, tickets, wakes } from "../src/db/schema.js";
+import { CEO_BATCH_SETTING } from "../src/services/ceo-batch.js";
 import { issueRunToken } from "../src/mcp.js";
 
 // Each test here makes up to six waits through a real socket and an in-process database. The file-wide 30 s test limit
@@ -34,6 +35,8 @@ let ctx: Awaited<ReturnType<typeof setup>>;
 
 async function setup() {
   const { db, close } = await openPglite();
+  // BOS-3703: these tests are about the wake itself, so the CEO's batch window is off (ceo-batch.test.ts covers the window).
+  await db.insert(settings).values({ key: CEO_BATCH_SETTING, value: { minutes: 0 } });
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, heartbeatMs: 200 });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
