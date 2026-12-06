@@ -19,14 +19,56 @@ describe("Account settings", () => {
     const button = screen.getByRole("button", { name: "Change password" }) as HTMLButtonElement;
     type("Current password", "old made-up password");
     type("New password", "short");
-    expect(button.disabled).toBe(true);
-    expect(screen.getByText(/Too short/)).toBeTruthy();
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getAllByText(/Too short/).length).toBeGreaterThan(0);
     type("New password", "a long enough new one");
     type("New password again", "something different");
-    expect(button.disabled).toBe(true);
-    expect(screen.getByText(/not the same/)).toBeTruthy();
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getAllByText(/not the same/).length).toBeGreaterThan(0);
     type("New password again", "a long enough new one");
+    expect(button.getAttribute("aria-disabled")).toBeNull();
+  });
+
+  // BOS-3808: errors are tied to their fields and announced; the button stays reachable by Tab and says what is missing.
+  it("ties each error to its field and announces it politely", () => {
+    render(<Account />);
+    const live = screen.getByRole("status");
+    expect(live.textContent).toBe("");
+    type("New password", "abc");
+    type("New password again", "abd");
+    const fresh = screen.getByLabelText("New password");
+    const again = screen.getByLabelText("New password again");
+    expect(fresh.getAttribute("aria-invalid")).toBe("true");
+    expect(again.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById(fresh.getAttribute("aria-describedby")!)?.textContent).toMatch(/Too short/);
+    expect(document.getElementById(again.getAttribute("aria-describedby")!)?.textContent).toMatch(/not the same/);
+    expect(live.textContent).toMatch(/Too short.*not the same/);
+    type("New password", "a long enough new one");
+    type("New password again", "a long enough new one");
+    expect(fresh.getAttribute("aria-invalid")).toBeNull();
+    expect(fresh.getAttribute("aria-describedby")).toBeNull();
+    expect(again.getAttribute("aria-invalid")).toBeNull();
+    expect(live.textContent).toBe("");
+  });
+
+  it("keeps Change password focusable, says what is missing, and a press goes to the first missing field", () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    render(<Account />);
+    const button = screen.getByRole("button", { name: "Change password" }) as HTMLButtonElement;
     expect(button.disabled).toBe(false);
+    expect(button.tabIndex).toBe(0);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    const why = () => document.getElementById(button.getAttribute("aria-describedby")!)?.textContent;
+    expect(why()).toBe("Still needed: the current password; a new password of at least 12 characters; the same new password typed again.");
+    type("Current password", "old made-up password");
+    type("New password", "a long enough new one");
+    expect(why()).toBe("Still needed: the same new password typed again.");
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(screen.getByLabelText("New password again"));
+    expect(fetch).not.toHaveBeenCalled();
+    type("New password again", "a long enough new one");
+    expect(button.getAttribute("aria-describedby")).toBeNull();
   });
 
   it("posts the change, says how many devices were signed out and clears the boxes", async () => {
