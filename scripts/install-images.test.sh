@@ -85,6 +85,22 @@ if grep -v '^[[:space:]]*#' docker-compose.images.yml | grep -Eq '\b(openssl|sud
 echo "$cfg" | jq -e '.services.backup.volumes | map(.source) | contains(["backups"])' >/dev/null && ok "the backup service writes to the backups volume" || bad "backup service volume"
 echo "$cfg" | jq -r '.services.backup.command[0]' | grep -q 'daily_backup_last' && ok "the backup service records daily_backup_last" || bad "backup service does not record daily_backup_last"
 echo "$cfg" | jq -r '.services.backup.command[0]' | sed 's/\$\$/$/g' | bash -n && ok "the backup loop is valid shell" || bad "backup loop has a shell syntax error"
+# BOS-3794: when the dump fails, the failure row says what to check and that Boss Man tries again in 15 minutes (the same words as
+# scripts/daily-backup.sh). Run the real loop once with a pg_dump that fails, a psql that logs the SQL, and a sleep that ends the
+# loop (it kills its parent, the loop's shell), so the check waits for nothing.
+bk="$T/backup-fail"; mkdir -p "$bk/bin" "$bk/data"
+# shellcheck disable=SC2016 # the fake commands are written out as text, so their variables must not expand here
+printf '#!/bin/sh\necho boom >&2\nexit 1\n' > "$bk/bin/pg_dump"
+# shellcheck disable=SC2016 # same reason
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -c ] && { echo "$2" >> "$BK_SQL"; break; }; shift; done\n' > "$bk/bin/psql"
+# shellcheck disable=SC2016 # same reason
+printf '#!/bin/sh\nkill -TERM "$PPID"\n' > "$bk/bin/sleep"
+chmod +x "$bk/bin/pg_dump" "$bk/bin/psql" "$bk/bin/sleep"
+: > "$bk/sql"
+echo "$cfg" | jq -r '.services.backup.command[0]' | sed -e 's/\$\$/$/g' -e "s#D=/backups#D=$bk/data#" > "$bk/loop.sh"
+BK_SQL="$bk/sql" PATH="$bk/bin:$PATH" BOSSMAN_BACKUP_KEEP=3 PGHOST=x bash "$bk/loop.sh" > "$bk/out" 2>&1 || true
+want='"message":"The database dump failed or was empty. Check that the database is running and that the disk has free space. Boss Man tries again in 15 minutes."'
+if grep -qF -- "$want" "$bk/sql" && grep -qF 'FAILED: The database dump failed or was empty. Check that the database is running' "$bk/out"; then ok "a failed dump says to check the database and the disk, and that Boss Man tries again in 15 minutes"; else bad "a failed dump gives no next step: $(tr '\n' ' ' < "$bk/out") / $(tr '\n' ' ' < "$bk/sql")"; fi
 [ -f docs/35-install-from-images.md ] && ok "the install guide exists" || bad "docs/35-install-from-images.md is missing"
 # BOS-2803: the guide's removal steps, in order (the real half's cleanup runs the same commands for its own project).
 # BOS-2851: the runners and guards are found by the install label; for older unlabelled ones (made before BOS-2803) the guide lists

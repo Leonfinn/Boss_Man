@@ -2,8 +2,8 @@
 // and what happened to every job. The runner runs the jobs; nothing here touches a lock file or a process.
 //
 // Rules the tests pin down:
-//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then seated merge
-//    train members (on machines with two or more slots), then the "with the merges" group (every merge job, and any pre-review
+//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then (on machines
+//    with two or more slots) pre-review jobs that have waited QUICK_STARVE_MS, then seated merge train members, then the "with the merges" group (every merge job, and any pre-review
 //    job, quick or full, that has waited QUICK_AGE_MS, is urgent or was moved to front), then the other pre-review jobs; inside
 //    a group, moved to front first, then tier (urgent, ordinary, background lane until it ages), then oldest. A merge does not
 //    simply go before every quick check, and a slot is kept for a waiting quick check (`admits`);
@@ -55,10 +55,22 @@ export type CheckJob = typeof checkJobs.$inferSelect;
 
 const LIVE = ["queued", "running"] as const;
 const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
-/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (2 to 5 minutes). */
+/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (a median of about 11 minutes, QUICK_CHECK_MEDIAN_MINUTES in shared). */
 const isLong = (j: Pick<CheckJob, "kind" | "scope">) => j.kind === "merge" || j.scope === "full";
 /** DR-056: a quick check that has waited this long is served in queue-time order with the merges. */
 export const QUICK_AGE_MS = 10 * 60_000;
+/**
+ * BOS-3743: the longest a pre-review check lets the merge line's seated members go first (BOS-1511). Past it, it ranks above
+ * them, so the next slot that frees on any machine is its. Without it, 5 Dec 18:00-20:30, the runner's 3 slots ran only
+ * merges and quick checks shared one worker slot: 18 waited, the oldest 248 minutes. 60 minutes keeps BOS-1511's case (quick
+ * checks 35-45 minutes old while the train waited, 14 Nov) and bounds a quick check's wait to about this plus one slot freeing.
+ */
+export const QUICK_STARVE_MS = 60 * 60_000;
+/**
+ * BOS-3743: the longest wait the line promises a pre-review check: QUICK_STARVE_MS, then up to 30 minutes for a slot to free
+ * (merge checks run 40-65 minutes; with several slots one frees far sooner). Past it the ledger raises quick-check-overdue.
+ */
+export const QUICK_CEILING_MIN = 90;
 
 export type EnqueueInput = {
   companyId: string;
@@ -386,6 +398,8 @@ export function checkQueue(db: Db) {
     // seated members rank above the aged-quick group. Quick checks still get a slot: claimOn passes trainFirst only for a
     // machine with two or more slots, where the slots−1 long-job reserve keeps one for them. On a one-slot machine the
     // train would otherwise take the only slot for as long as it has members, so there the DR-056 order stands.
+    // BOS-3743: only for QUICK_STARVE_MS. A pre-review check that has waited that long ranks above the seated members again.
+    const lift = (j: CheckJob) => (j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS ? 2 : seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
@@ -442,7 +456,7 @@ export function checkQueue(db: Db) {
           Number(b.fixesMain) - Number(a.fixesMain) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
-          (trainFirst ? Number(seatOf.has(b.id)) - Number(seatOf.has(a.id)) : 0) ||
+          (trainFirst ? lift(b) - lift(a) : 0) ||
           Number(withMerges(b)) - Number(withMerges(a)) ||
           kb.front - ka.front ||
           ka.tier - kb.tier ||
@@ -568,7 +582,7 @@ export function checkQueue(db: Db) {
     // BOS-1748: the hold parks the company runner and every merge check, but a separate check worker still takes quick
     // pre-review checks. The update waits only on merge checks and agent runs (deploy-wait counts nothing on a worker), a
     // worker holds no secrets and does no merges, and a quick check cut off by the restart goes back in line (requeueWorker
-    // when its socket drops) and costs 2 to 5 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
+    // when its socket drops) and costs about 11 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
     const soft = await softHold(db, now);
     const held = soft.on;
     const worker = isWorker(machine) ? machine.workerId : null;
@@ -600,7 +614,7 @@ export function checkQueue(db: Db) {
     return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"check_jobs_claim"}))`);
     // BOS-1264: with two or more slots, merge checks (15 minutes) may not take the last slot while a quick pre-review check
-    // (2 to 5 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
+    // (about 11 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
     // DR-056: long jobs (merge or full scope) count against the reserve; only a quick-scope job may use the reserved slot.
     // BOS-1435: the reserve is per machine, with that machine's own limit. BOS-1602: `admits` holds both rules, and the
     // owner's per-machine split (what it takes, slots kept for merges); with nothing set it is the rule above, unchanged.
