@@ -253,6 +253,7 @@ export function expandIncludes(text, guidesDir, name) {
     if (!existsSync(file)) throw new Error(`${name}: unknown include {{> ${ref}}}: no file _shared/${ref}.md`);
     const block = readFileSync(file, "utf8").replace(/\s+$/, "");
     if (/\{\{>/.test(block)) throw new Error(`${name}: _shared/${ref}.md includes another block; blocks may not nest`);
+    refuseTicketNumbers(block, `_shared/${ref}.md`);
     used.push(file);
     return block;
   });
