@@ -61,7 +61,16 @@ const api = urlStub({
   // BOS-3461: This server's "Company that looks after this server" section.
   "/api/settings/server-company": { companies: [{ id: "c1", name: "Acme", paused: false }], chosen: null, oldestId: "c1", inUse: "c1", fallback: null },
   "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
-  "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
+  "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false, repoUrl: null }],
+  // The Dashboard and Board, for BOS-3806’s tab-title check.
+  "/api/companies/c1/dashboard": { agents: [], stats: { agents: 1, running: 0, paused: 0, inProgress: 0, inReview: 0, open: 0, blocked: 0, decisionsWaiting: 0, monthCostMicros: 0, monthSubscriptionTokens: { input: 0, output: 0 }, monthSubscriptionRuns: 0, monthSubscriptionUnrecorded: 0 }, runsByDay: [], ticketsByDay: [], recentTickets: [] },
+  "/api/companies/c1/start-block": { items: [], noFunding: [] },
+  "/api/projects/p1/board": { project: { id: "p1", companyId: "c1", name: "Boss Man", repoUrl: null }, workingAgents: 0, withoutTicket: [], columns: [] },
+  "/api/projects/p1/review-policy": { policy: null },
+  "/api/risk-tiers": [],
+  "/api/companies/c1/import-checklist": () => new Response(JSON.stringify({ error: "not imported" }), { status: 404 }),
+  "/api/companies/c1/features": { settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [] },
+  "/api/companies/c1/objectives": [],
   "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },
   "/api/companies/c1/watchdog": { settings: DEFAULT_WATCHDOG, scrumMaster: null, lastSweepAt: null, trippedAt: null, trippedReason: null, openFlags: 0 },
   "/api/projects/*": () => ({ monthMicros: 0, totalMicros: 0, ticketCostCapMicros: null, monthlyCapMicros: null, monthStart: now(), topTickets: [] }),
@@ -521,22 +530,24 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
         expect(landing.onTitle, `${vp.name}/${id}: opening the address from the address bar moved focus to the title`).toBe(false);
         expect(landing.title, `${vp.name}/${id}: landing tab`).toBe(`Settings: ${{ funding: "Funding", secrets: "Secrets", email: "Email" }[id]} · ${company.name}`);
       }
-      // Settings pages name themselves too (the other routes' titles are in settings-page-change.test.tsx, which needs
-      // no browser), and the menu is not left with a page's name.
+      // Settings pages and two other routes name themselves too; the tab names differ page to page and name the page.
       for (const [route, title] of [
         ["settings", "Settings · Boss Man Co"],
         ["settings/c1/funding", "Settings: Funding · Boss Man Co"],
         ["settings/c1/team", "Settings: Team and CEO · Boss Man Co"],
+        ["dashboard", "Dashboard · Boss Man"],
+        ["board", "Tickets · Boss Man"],
       ] as const) {
         await page.goto("about:blank");
         await page.goto(`${base}/#/${route}`);
-        await page.waitForSelector("main .page-head h1", { timeout: waitMs() }).catch(() => undefined);
+        await page.waitForSelector("main .page-head h1, main h1", { timeout: waitMs() }).catch(() => undefined);
         const seen = await page
           .waitForFunction((t: string) => document.title === t, title, { timeout: waitMs() })
           .then(() => true)
           .catch(() => false);
         expect(seen, `${vp.name}/#/${route}: browser tab was ${JSON.stringify(await page.evaluate(() => document.title))}`).toBe(true);
         if (route === "settings") await shot("title-settings-menu");
+        if (route === "board") await shot("title-board");
       }
       expect(api.takeMisses(), `${vp.name}: requests with no stub`).toEqual([]);
       await page.close();
