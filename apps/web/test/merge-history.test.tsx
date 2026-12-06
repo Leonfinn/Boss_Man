@@ -77,6 +77,9 @@ describe("Merge history page (BOS-2379)", () => {
     expect(screen.getByRole("button", { name: "7 days" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "30 days" }).getAttribute("aria-pressed")).toBe("true");
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "30 days" }));
+    // The last figures stay on screen while the new period's load, rather than the whole results area blanking.
+    expect(screen.getByRole("link", { name: /Ticket 1$/ })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toMatch(/Updating to the last 30 days/);
     release!();
     await vi.waitFor(() => expect(screen.getByRole("link", { name: /Ticket 1$/ })).toBeTruthy());
     window.history.replaceState(null, "", "#/");

@@ -2172,6 +2172,10 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .search-all { margin: 0; padding: 10px 16px; border-top: 1px solid var(--line); }
 .search-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px; }
 .search-filters input[type="search"] { flex: 1 1 260px; min-width: 0; }
+/* Merge history's filter bar: a wrapping row, so its controls stay on screen (and keep their focus) on a phone (BOS-3840). */
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px; }
+.filters input[type="search"] { flex: 1 1 220px; min-width: 0; }
+.filters span { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; }
 .search-open { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
 .search-group { margin: 0 0 20px; }
 .search-group h2 { font-size: 15px; margin: 0 0 6px; }
