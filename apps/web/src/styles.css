@@ -287,7 +287,21 @@ p { margin: 0; }
    side padding with negative margins so it runs from the menu to the window edge and the screen clips
    the columns. The same amount returns as its own side padding: a gutter before the first column (so
    at rest it still lines up with the page heading) and after the last one. */
-.board-scroll { overflow-x: auto; overflow-y: hidden; padding-bottom: 8px; margin-inline: calc(var(--board-gutter) * -1); padding-inline: var(--board-gutter); }
+.board-scroll { overflow-x: auto; overflow-y: hidden; padding-bottom: 8px; margin-inline: calc(var(--board-gutter) * -1); padding-inline: var(--board-gutter); scrollbar-width: none; }
+.board-scroll::-webkit-scrollbar { display: none; }
+/* BOS-3685: the board's own sideways bar sat at the bottom of a board taller than the window, out of
+   reach once the page was scrolled down. `.sideways-bar` (components/SidewaysBar.tsx) replaces it: it
+   mirrors the board's scroll and sticks to the window's bottom edge while the board is on screen.
+   Sticky works against `.board-frame`, so past the board's end the bar sits right under the columns.
+   Sideways-only for the same reason as the board (BOS-554). The bar is drawn always-visible, since a
+   Mac hides an overlay bar until something scrolls. Safari and Chrome draw a ::-webkit-scrollbar
+   bar always; Chrome ignores those rules once `scrollbar-color` is set, so that is kept for Firefox only. */
+.sideways-bar { position: sticky; bottom: 0; z-index: 4; overflow-x: auto; overflow-y: hidden; margin-inline: calc(var(--board-gutter) * -1); padding-top: 2px; background: var(--ground); }
+@supports not selector(::-webkit-scrollbar) { .sideways-bar { scrollbar-color: var(--muted) var(--lane); } }
+.sideways-bar > div { height: 1px; }
+.sideways-bar::-webkit-scrollbar { height: 12px; }
+.sideways-bar::-webkit-scrollbar-track { background: var(--lane); }
+.sideways-bar::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 6px; border: 2px solid var(--lane); }
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: 12px; align-items: start; }
 .board-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .board-bar > div, .board-bar label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -469,10 +483,13 @@ p { margin: 0; }
 .ticket .note a { color: var(--type-ink); }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
-.fchip { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; padding: 2px 8px 2px 3px; border-radius: 999px; background: var(--purple-soft); color: var(--purple-ink); }
-/* One line, cut with an ellipsis; the full title is the chip's tooltip. */
-.fchip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fchip b { font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
+.fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }
+/* BOS-3600: the name wraps instead of being cut, since a 200 px lane cut even "Changelog page" and a touch screen has no tooltip.
+   The badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px. */
+.fchip > span { min-width: 0; overflow-wrap: anywhere; }
+a.fchip { text-decoration: none; }
+a.fchip:hover > span { text-decoration: underline; }
+.fchip b { flex: none; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
 .done-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .done-list li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-start; }
 .done-list svg { flex: none; margin-top: 2px; color: var(--green-ink); }
@@ -1222,7 +1239,11 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .messenger .chat-form textarea { flex: 1 1 220px; }
 @media (max-width: 760px) {
   .messenger { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; }
+  /* BOS-3675: the open thread's card fills the window (below), so its list must fill the card too: a 55dvh cap
+     stopped the list early and left the message box floating mid-card with a large blank band under it. The
+     team list (no thread picked) keeps a cap so a short list does not stretch the card. */
   .messenger .chat-log { max-height: 55dvh; min-height: 100px; }
+  .messenger[data-picked="yes"] .chat-log { max-height: none; }
   .messenger[data-picked="no"] .messenger-chat { display: none; }
   .messenger[data-picked="yes"] .messenger-list { display: none; }
   .messenger-list { border-right: 0; }
