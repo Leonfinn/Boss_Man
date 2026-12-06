@@ -132,7 +132,8 @@ export function cleanPath(p: string) {
   // no lookalike letters or spaces that aren't ordinary ones. Simpler than guessing which non-ASCII is safe.
   if (/[^\x20-\x7e]/.test(p)) return null;
   const parts = p.replace(/\\/g, "/").split("/").filter((x) => x && x !== ".");
-  if (!parts.length || parts.some((x) => x === ".." || x.includes("\0") || x !== x.trim())) return null;
+  // `__proto__` is refused as a name: no skill file needs it, and it is the one key that behaves differently in a plain object (BOS-3827).
+  if (!parts.length || parts.some((x) => x === ".." || x === "__proto__" || x.includes("\0") || x !== x.trim())) return null;
   return parts.join("/");
 }
 

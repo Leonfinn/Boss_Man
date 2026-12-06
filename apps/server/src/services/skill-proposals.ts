@@ -458,7 +458,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       // An update says how much of it was reviewed and how much is what you already have (BOS-3827).
       const base = await baselineOf(p);
       const change = base ? skillDelta(p.files, p.fileHashes, base) : null;
-      const covered = change ? ` Compared with what you have installed: ${change.added.length} files added, ${change.changed.length} changed, ${change.removed.length} removed, ${change.unchanged.length} the same. The review read the ${change.added.length + change.changed.length} added and changed files (${change.newBytes} bytes) in full.` : "";
+      const covered = change ? ` Compared with what you have installed: ${change.added.length} files added, ${change.changed.length} changed, ${change.removed.length} removed, ${change.unchanged.length} the same. The ${change.added.length + change.changed.length} added and changed files (${change.newBytes} bytes) were sent to the security review; the reviewer's verdict says which they read in full.` : "";
       const question = `${advise ? `WARNING, ${reviewer} advises against this. ` : ""}${conditional ? `${reviewer[0]!.toUpperCase()}${reviewer.slice(1)}'s recommendation has conditions; adding it means you accept them. ` : ""}${who} wants to ${p.replacesSkillId ? "update the skill" : "add the skill"} "${p.name}" (${source}) for ${names.map((n) => n.name).join(", ") || "no one yet"}. Why (the proposer's words, not checked): ${p.why} ${review}${covered}`;
       // One transaction: a crash can no longer leave the owner's card open while the proposal still
       // says `in_review`, or the proposal `awaiting_owner` with no card at all.
@@ -757,11 +757,12 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       const agentsNamed = p.proposedAgentIds.length ? await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, p.proposedAgentIds)) : [];
       const had = p.replacesSkillId ? await db.select({ files: skills.files }).from(skills).where(eq(skills.id, p.replacesSkillId)) : [];
       const before = had[0] ? hashFiles(had[0].files).fileHashes : null;
-      const changes = before ? { added: files.filter((f) => !(f.path in before)).map((f) => f.path), changed: files.filter((f) => f.path in before && before[f.path] !== p.fileHashes[f.path]).map((f) => f.path), removed: Object.keys(before).filter((k) => !(k in p.fileHashes)) } : null;
+      const delta = before ? skillDelta(files, p.fileHashes, before) : null;
+      const changes = delta ? { added: delta.added, changed: delta.changed, removed: delta.removed } : null;
       // The files of an update that are the installed bytes (BOS-3827): the owner's card does not carry their text (a big skill
       // would be megabytes per view), only path, size and hash; `unchangedText` (the reviewer's proposal_file) reads them in full.
       // Only while the library copy is still what the update was proposed against; after that every file has its text.
-      const same = new Set((await baselineOf(p)) ? skillDelta(files, p.fileHashes, before).unchanged.filter((path) => path !== "SKILL.md") : []);
+      const same = new Set(delta && (await baselineOf(p)) ? delta.unchanged.filter((path) => path !== "SKILL.md") : []);
       return {
         ...rest,
         agents: agentsNamed,
