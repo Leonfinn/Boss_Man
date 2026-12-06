@@ -69,6 +69,26 @@ describe("More about this", () => {
     const [first, second] = screen.getAllByRole("button", { name: "More about this" });
     expect(first!.getAttribute("aria-controls")).not.toBe(second!.getAttribute("aria-controls"));
   });
+
+  it("names the section after the visible words when the page gives one, so two folds can be told apart (BOS-3811)", () => {
+    render(
+      <>
+        <MoreAbout section="How you're told" lead="First lead.">
+          <li>A.</li>
+        </MoreAbout>
+        <MoreAbout section="Other places to send alerts" lead="Second lead.">
+          <li>B.</li>
+        </MoreAbout>
+        <MoreAbout lead="Third lead.">
+          <li>C.</li>
+        </MoreAbout>
+      </>,
+    );
+    const names = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    expect(names).toEqual(["More about this: How you're told", "More about this: Other places to send alerts", "More about this"]);
+    // Each name starts with the visible words, so "click More about this" by voice still finds it.
+    for (const b of screen.getAllByRole("button")) expect(b.textContent).toBe("More about this");
+  });
 });
 
 describe("Stop all work: the P7 intro", () => {

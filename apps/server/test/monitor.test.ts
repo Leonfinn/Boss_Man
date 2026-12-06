@@ -229,6 +229,84 @@ describe("carry on after a run", () => {
     expect((await row(t.id)).monitorAt).toEqual(own);
   });
 
+  // BOS-3634: a run cut off before it did anything (BOS-3516 sat about 7 hours after one) is booked a carry-on once; a run that ended by itself with nothing done still is not.
+  describe("a run that ends cancelled (BOS-3634)", () => {
+    const endedAs = async (ticketId: string, outcome: string) =>
+      (await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.co.ceo.id, ticketId, purpose: "ticket", startedAt: new Date(Date.now() - 60_000), endedAt: new Date(), outcome }).returning())[0]!;
+    const logged = async (id: string) => (await ctx.db.select().from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "monitor")))).map((a) => a.summary).join();
+
+    it("books the 15-minute carry-on for a cancelled run that did nothing, and says so", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      const before = Date.now();
+      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      const after = Date.now();
+      const r = await row(t.id);
+      expect(r.monitorNote).toBe(CARRY_ON_NOTE);
+      // Booked 15 minutes from a moment between the two clock reads, whatever the machine's speed.
+      expect(r.monitorAt!.getTime()).toBeGreaterThanOrEqual(before + 15 * 60_000);
+      expect(r.monitorAt!.getTime()).toBeLessThanOrEqual(after + 15 * 60_000);
+      expect(await logged(t.id)).toMatch(/was stopped before finishing with this still in progress and no check set, so Boss Man will wake CEO at \d\d:\d\d UTC/);
+      // The booked time arrives (15 minutes, inside the 30-minute missed-work delay): one wake for the same agent and ticket.
+      await due(t.id);
+      await ctx.scheduler.slow();
+      const w = await checkWakes(t.id);
+      expect(w).toHaveLength(1);
+      expect(w[0]).toMatchObject({ agentId: ctx.co.ceo.id, ticketId: t.id });
+    });
+
+    it("books it once: a cancel after Boss Man's own carry-on already fired books no second one and raises one alert", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      await due(t.id);
+      await ctx.scheduler.slow();
+      expect(await row(t.id)).toMatchObject({ monitorAt: null, monitorAttempts: 1, monitorNote: CARRY_ON_NOTE });
+      await ctx.db.delete(wakes); // the woken run starts and is cancelled too
+      for (let i = 0; i < 3; i++) await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      expect((await row(t.id)).monitorAt).toBeNull();
+      expect((await checkWakes(t.id))).toHaveLength(0);
+      const a = (await alerts()).filter((d) => d.question.includes("was stopped again before it did anything"));
+      expect(a).toHaveLength(1);
+      expect(a[0]!.question).toContain('"Ship it"');
+    });
+
+    it("an agent's own check that already fired does not count as Boss Man's carry-on: the cancel still books one", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      await ctx.db.update(tickets).set({ monitorAttempts: 1, monitorNote: "CI on the PR" }).where(eq(tickets.id, t.id));
+      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      expect(await row(t.id)).toMatchObject({ monitorNote: CARRY_ON_NOTE, monitorAttempts: 1 });
+      expect((await row(t.id)).monitorAt).not.toBeNull();
+      expect(await alerts()).toHaveLength(0);
+    });
+
+    it("books nothing for a run that ended by itself with nothing done, a run stopped for a reason, or a queued wake", async () => {
+      const t = await working();
+      await ctx.db.delete(wakes);
+      for (const outcome of ["end_turn", "completed", "stopped: runner offline", "error: boom"]) {
+        await ctx.scheduler.afterTicketRun((await endedAs(t.id, outcome)).id);
+        expect((await row(t.id)).monitorAt, outcome).toBeNull();
+      }
+      // A wake already waiting on the ticket does the job.
+      await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId: ctx.co.ceo.id, ticketId: t.id, reason: "message", status: "queued" });
+      await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+      expect((await row(t.id)).monitorAt).toBeNull();
+    });
+
+    it("books nothing when the cancel came with the ticket moving to review, blocked or done", async () => {
+      for (const systemState of ["review", "blocked", "done"] as const) {
+        const t = await working();
+        await ctx.db.delete(wakes);
+        await ctx.db.update(tickets).set({ systemState }).where(eq(tickets.id, t.id));
+        await ctx.scheduler.afterTicketRun((await endedAs(t.id, "cancelled")).id);
+        expect((await row(t.id)).monitorAt, systemState).toBeNull();
+        expect(await checkWakes(t.id), systemState).toHaveLength(0);
+      }
+      expect(await alerts()).toHaveLength(0);
+    });
+  });
+
   // BOS-1273: the check's result wakes the agent, so a carry-on wake meanwhile is a ~20 s run that sees "still queued" and stops.
   const ownCheck = async (ticketId: string, state = "queued", requestedBy: string | null = ctx.co.ceo.id) =>
     (await ctx.db.insert(checkJobs).values({ companyId: ctx.co.company.id, projectId: ctx.p.id, ticketId, kind: "pre_review", scope: "quick", commit: "c".repeat(40), tree: "t".repeat(40), state, requestedBy }).returning())[0]!;

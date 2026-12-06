@@ -15,6 +15,7 @@ import { Loader } from "../components/Loader";
 import { statusLineText, type StatusLine } from "./MergeQueue";
 import { hashQuery, useHasCode, usePoll } from "../hooks";
 import { useWheelToPage } from "../wheel-to-page";
+import { SidewaysBar } from "../components/SidewaysBar";
 import { DRAFT_CHANGED, clearDraft, readDraftJson, saveFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { away } from "../server-watch";
@@ -670,7 +671,7 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
   );
 }
 
-function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const titleRef = useRef<HTMLAnchorElement>(null);
@@ -789,12 +790,19 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
         </span>
       )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
-      {t.featureTitle && (
-        <span className="fchip" title={t.featureTitle}>
-          <b>Feature</b>
-          <span>{t.featureTitle}</span>
-        </span>
-      )}
+      {/* BOS-3600: the chip opens its feature; the name wraps in full, so no tooltip is needed. */}
+      {t.featureTitle &&
+        (t.featureId && companyId ? (
+          <a className="fchip" href={`#/features/${companyId}/${t.featureId}`}>
+            <b>Feature</b>{" "}
+            <span>{t.featureTitle}</span>
+          </a>
+        ) : (
+          <span className="fchip">
+            <b>Feature</b>{" "}
+            <span>{t.featureTitle}</span>
+          </span>
+        ))}
       {blockers.length > 0 &&
         (open ? (
           <span className="note waits-open">
@@ -1253,7 +1261,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {current && (
         <div className="tabs" role="tablist" aria-label="Project views">
           {PROJECT_TABS.map((t) => (
-            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="proj-panel" onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
+            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls={tab === t.id && t.id !== "kanban" ? "proj-panel" : undefined} onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
               {t.label}
             </button>
           ))}
@@ -1450,6 +1458,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
       {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
       {view !== "features" && (
+      <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
         <div className="board">
           {!board.data && current && !board.error && (
@@ -1487,6 +1496,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
                 name={named(t)}
                 prefix={company?.ticketPrefix}
+                companyId={company?.id}
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
@@ -1617,6 +1627,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             );
           })}
         </div>
+      </div>
+      {/* BOS-3685: the sideways scrollbar stays at the bottom of the window while the board is on screen. */}
+      <SidewaysBar />
       </div>
       )}
     </>

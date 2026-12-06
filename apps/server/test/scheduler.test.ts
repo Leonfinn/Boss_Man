@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { BUILT_IN_RULES, type RunnerCommand } from "@boss-man/shared";
+import { BUILT_IN_RULES, HOW_TO_WAIT, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
@@ -70,7 +70,7 @@ describe("scheduler", () => {
     expect(cmd).toMatchObject({ agentId: ctx.ceo.id, agentKind: "claude", cwd: `/ws/${t1.id}` });
     expect(cmd.prompt).toContain("Checkout error states");
     expect(cmd.prompt).toContain("set_ticket_state");
-    expect(cmd.prompt).toContain("call schedule_check rather than ending without a plan");
+    expect(cmd.prompt).toContain(HOW_TO_WAIT); // BOS-3713: how to wait is said once, in the starter rules every prompt carries
     expect(cmd.prompt).toMatch(/version 2\)[^\n]*Checkout error states/); // started by the launch, so the version it quotes is current (R81)
     expect(cmd.prompt).toContain("expected_version");
     expect(cmd.prompt).toContain("Every ticket_reply starts with 1 to 3 plain sentences");

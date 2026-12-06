@@ -159,12 +159,12 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   );
 }
 
-/** Each project's budget (Funding → Budgets, BOS-1018): the same figures the project's Budget tab shows. */
+/** Each project's budget (Funding → Caps, BOS-1018): the same figures the project's Budget tab shows. */
 export function ProjectBudgets({ company }: { company: Company }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `settings-budgets-${company.id}`);
   const rows = (projects.data ?? []).filter((p) => !p.archivedAt);
   return (
-    <Section id="budgets-h" title="Budgets">
+    <Section id="budgets-h" title="Caps per project">
       <p className="muted" style={{ fontSize: 14 }}>
         What each project has cost on API and credit runs (list-price estimates, not a bill), and its cap per task and per month. Runs paid from a subscription are left out of the dollar figures. Set a project's caps on its Config tab.
       </p>
