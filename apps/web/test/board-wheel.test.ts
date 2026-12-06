@@ -256,7 +256,11 @@ const REST_S = 0.3;
 const lastStamp = new WeakMap<object, number>();
 /** How long the page's scroll position must hold still, in real time, before a wheel's move counts as finished. */
 const SETTLE_MS = 400;
-/** After that quiet window, look again this much later, to tell a finished scroll from one the starved runner only paused (BOS-3863). */
+/**
+ * The held-still window must last this much longer than SETTLE_MS, so a scroll the starved runner only
+ * paused for a while is not mistaken for a finished one (BOS-3863). It is one continuous quiet window
+ * read inside the browser, not a fixed sleep after it: any movement restarts the window.
+ */
 const CONFIRM_MS = 200;
 
 /** Until a gesture spanning `span` seconds and ending now would open REST_S after the page's last tick (usually already so: settling takes longer). */
@@ -303,31 +307,24 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
   // in a row", 150 ms). But under a starved runner the browser's smooth-scroll animation can pause
   // for longer than SETTLE_MS between two frames, so the window said "still" while the scroll was
   // only paused, and the read caught it part way (338 px against 359, 6 Dec, BOS-3863). A finished
-  // scroll never moves again, whereas a paused one does: so after the quiet window we look again a
-  // little later and, if the position changed, keep waiting. That confirms the animation really
-  // ended instead of pausing. The overall deadline only bounds a hung wheel.
+  // scroll never moves again, whereas a paused one does: so the quiet window lasts SETTLE_MS plus a
+  // confirming CONFIRM_MS, and any movement restarts it. That tells a finished scroll from one that
+  // only paused, without a fixed sleep. The overall deadline only bounds a hung wheel.
+  const quietFor = SETTLE_MS + CONFIRM_MS;
   const settled = async (): Promise<void> => {
     const deadline = Date.now() + 20_000;
-    for (;;) {
-      const quiet = await page.waitForFunction(
-        ([y0, l0, settleMs]: [number, number, number]) => {
-          const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
-          const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
-          if (now === `${y0},${l0}`) return false;
-          const t = performance.now();
-          if (!w.__wheelHeld || w.__wheelHeld.at !== now) { w.__wheelHeld = { at: now, since: t }; return false; }
-          return t - w.__wheelHeld.since >= settleMs;
-        },
-        [before.y, before.left, SETTLE_MS],
-        { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
-      ).then(() => true).catch(() => false);
-      if (!quiet) return; // ran out of time: read what we have (a hung wheel fails the assertion below)
-      await page.evaluate(() => { delete (window as unknown as { __wheelHeld?: unknown }).__wheelHeld; });
-      const a = await read(page);
-      await new Promise((r) => setTimeout(r, CONFIRM_MS));
-      const b = await read(page);
-      if (a.y === b.y && a.left === b.left) return; // still the same a moment later: the scroll has really finished
-    }
+    await page.waitForFunction(
+      ([y0, l0, settleMs]: [number, number, number]) => {
+        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
+        const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
+        if (now === `${y0},${l0}`) return false;
+        const t = performance.now();
+        if (!w.__wheelHeld || w.__wheelHeld.at !== now) { w.__wheelHeld = { at: now, since: t }; return false; }
+        return t - w.__wheelHeld.since >= settleMs;
+      },
+      [before.y, before.left, quietFor],
+      { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
+    ).then(() => undefined).catch(() => undefined); // ran out of time: read what we have (a hung wheel fails the assertion below)
   };
   await settled();
   const after = await read(page);
