@@ -764,9 +764,8 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     },
 
     /**
-     * BOS-3819: the skills the CEO asks to remove, from skill names (a pack's name stands for every skill in it, as give
-     * and take do). Nothing is removed here: this only says what the owner would be asked about, and why a name can't be
-     * asked about yet. A skill any working agent still holds is refused (take it from them first), so the owner's one
+     * BOS-3819: the skills the CEO asks to remove, from exact skill names. Nothing is removed here: this only says what
+     * the owner would be asked about, and why a name can't be asked about yet. A skill any working agent still holds is refused (take it from them first), so the owner's one
      * press never takes a skill away from an agent. Every problem is listed at once, not only the first.
      */
     async removalPlan(companyId: string, names: string[]): Promise<{ skills: { id: string; name: string; source: string; pack: string | null }[]; problems: string[] }> {
@@ -774,8 +773,8 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       const problems: string[] = [];
       for (const raw of names) {
         const n = raw.trim();
-        const inPack = await db.select({ id: skills.id, name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, n)));
-        const rows = inPack.length ? inPack : await db.select({ id: skills.id, name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, n)));
+        // Exact skill names only, never a pack's name: a name that also matched a pack (or part of a name) must not take more than was named.
+        const rows = await db.select({ id: skills.id, name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, n)));
         if (!rows.length) problems.push(`No skill called ${n}.`);
         for (const r of rows) found.set(r.id, r);
       }

@@ -59,7 +59,7 @@ const cards = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(decis
 describe("BOS-3819: the CEO asks to remove skills", () => {
   it("raises one owner-only card listing every skill, and removes nothing until the owner presses Remove them", async () => {
     const c = (ctx = await setup());
-    for (const n of ["seo-audit", "seo-links", "seo-plan"]) await c.write(n);
+    for (const n of ["seo", "seo-audit", "seo-links", "seo-plan"]) await c.write(n);
     const asCeo = await c.mcp(c.ceo.id);
     const said = textOf(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit", "seo-links", "seo-plan"], why: "They are broken and no agent uses them.", ticketId: c.ticket.id } }));
     expect(said).toContain("Nothing is removed until they press");
@@ -91,6 +91,8 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Remove them" })).statusCode).toBe(200);
     const left = await names(c);
     for (const n of ["seo-audit", "seo-links", "seo-plan"]) expect(left).not.toContain(n);
+    // A skill with a shorter, similar name that was not asked about stays.
+    expect(left).toContain("seo");
     const messages = (await c.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, c.ticket.id))).map((m) => m.text);
     expect(messages.some((t) => t.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
     const log = await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"));
@@ -133,6 +135,25 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     await asCeo.callTool({ name: "skills", arguments: { action: "take", skill: "seo-held", agent: "Engineer" } });
     expect(isError(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-held"], why: "Clear out." } }))).toBe(false);
     expect(await cards(c)).toHaveLength(1);
+    await asCeo.close();
+  });
+
+  it("takes exact skill names only: a pack's name asks about nothing, so one name can't pull in more skills", async () => {
+    const c = (ctx = await setup());
+    const a = await c.write("seo-audit");
+    const b = await c.write("seo-links");
+    await c.db.update(skills).set({ pack: "example/seo-pack" }).where(eq(skills.id, a));
+    await c.db.update(skills).set({ pack: "example/seo-pack" }).where(eq(skills.id, b));
+    const asCeo = await c.mcp(c.ceo.id);
+    const r = await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["example/seo-pack"], why: "Unused." } });
+    expect(isError(r)).toBe(true);
+    expect(textOf(r)).toContain("No skill called example/seo-pack.");
+    expect(await cards(c)).toEqual([]);
+    // Naming one skill of the pack asks about that skill alone.
+    expect(isError(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Unused." } }))).toBe(false);
+    const [card] = await cards(c);
+    expect(card!.question).toContain("seo-audit");
+    expect(card!.question).not.toContain("seo-links");
     await asCeo.close();
   });
 
