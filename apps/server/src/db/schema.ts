@@ -1633,6 +1633,9 @@ export const notifications = pgTable(
     /** Why a clear did not happen, e.g. the ntfy server is too old to clear (BOS-1097). */
     pushClearNote: text("push_clear_note"),
     readAt: timestamp("read_at", { withTimezone: true }),
+    /** BOS-3724: how many times Boss Man reminded the owner of this open card. A reminder updates this row instead of adding a flag. */
+    remindedCount: integer("reminded_count").notNull().default(0),
+    remindedAt: timestamp("reminded_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [

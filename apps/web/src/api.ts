@@ -558,6 +558,8 @@ export type Notice = {
   link: string;
   pushedAt: string | null;
   pushError: string | null;
+  /** BOS-3724: how many times Boss Man reminded the owner of this open card, on the card's own row (no separate flag). */
+  remindedCount?: number;
   readAt: string | null;
   createdAt: string;
 };

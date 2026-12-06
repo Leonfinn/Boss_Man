@@ -3992,7 +3992,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // for the result is set. Their own answer only; a CEO settling it is answering for them.
       if (infoAsk) {
         try {
-          await startedInfoAnswer(db, d, infoWhy!, { notify: notifyFeed, log, now: now() });
+          await startedInfoAnswer(db, d, infoWhy!, { log, now: now() });
         } catch (err) {
           log(`answering decision ${id} was saved, but telling the owner their answer was received failed: ${(err as Error).message}`);
         }

@@ -318,6 +318,34 @@ describe("the watchdog sweep (BOS-58)", () => {
     expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
   });
 
+  it("rule 2: a reminder about an open card updates the card's one Notifications row and adds no flag (BOS-3724)", async () => {
+    await ctx.switchOn();
+    const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });
+    const [waiting] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Add the secrets?", options: ["Done", "Not yet"], recommendedOption: "Done", createdAt: ctx.ago(479) }).returning();
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: waiting!.id });
+    // The card already has its one row in Notifications, which the owner read.
+    expect(await ctx.notes.syncDecisions()).toBe(1);
+    await ctx.db.update(notifications).set({ readAt: ctx.now() }).where(eq(notifications.decisionId, waiting!.id));
+    await ctx.watchdog.run();
+    ctx.advance(2);
+    await ctx.watchdog.run();
+    ctx.advance(24 * 60);
+    await ctx.watchdog.run();
+    // No separate "has waited ... for your decision" flag: the card's own row counts the reminder and is unread again.
+    expect(await ctx.db.select().from(notifications).where(sql`${notifications.title} like '%waited%for your decision'`)).toHaveLength(0);
+    const rows = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ remindedCount: 1, readAt: null });
+    expect(rows[0]!.remindedAt).not.toBeNull();
+    expect(await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "owner_reminder"))).toHaveLength(1);
+    // Answering the card clears that same row, and nothing else is left open for it.
+    await ctx.decisions.answer(waiting!.id, "Done");
+    const [after] = await ctx.db.select().from(notifications).where(eq(notifications.decisionId, waiting!.id));
+    expect(after!.readAt).not.toBeNull();
+    // A reminder after the answer touches nothing.
+    expect(await ctx.notes.remindCard(waiting!.id)).toBe(false);
+  });
+
   it("rule 2: does not remind the owner about a card they have answered (BOS-175)", async () => {
     await ctx.switchOn();
     const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });

@@ -31,6 +31,17 @@ describe("notifications", () => {
     expect(screen.queryByRole("button", { name: /Show all/ })).toBeNull();
   });
 
+  // BOS-3724: a reminder about an open card is on the card's own row, not a second item.
+  it("says how many times a card's row was reminded, and nothing for a row never reminded", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    const { rerender } = render(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 2 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.getByText("Reminded 2 times.")).toBeTruthy();
+    rerender(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 1 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.getByText("Reminded once.")).toBeTruthy();
+    rerender(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 0 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.queryByText(/Reminded/)).toBeNull();
+  });
+
   // BOS-2853: a chat reply mirrored into the feed can hold a fenced command; the feed shows the command, never the ``` lines.
   it("shows a fenced command in a mirrored reply without the fence lines", () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));

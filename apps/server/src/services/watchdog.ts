@@ -90,6 +90,8 @@ export type WatchdogDeps = {
    */
   capacity?: (companyId: string) => Promise<{ busy: number; limit: number }>;
   notifyOwner: (n: { companyId: string; level: "note" | "flag" | "page"; title: string; body?: string; link: string; /** Feed and browser only, never the phone (BOS-1097). */ noPush?: boolean; /** For the owner's Slack, Discord and webhook destinations (BOS-2199). */ kind?: "daily_summary" }) => Promise<unknown>;
+  /** BOS-3724: a reminder about an open card updates the card's own Notifications row; false when it has none to update (the reminder is then a flag). */
+  remindCard?: (decisionId: string) => Promise<boolean>;
   now?: () => Date;
   /** The host facts Boss Man recorded (BOS-427), for R6 when it raises an owner card. Absent: only the host/account check runs. */
   hosts?: () => Promise<HostFacts[]>;
@@ -1034,15 +1036,25 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // passing message on the ticket leaves it waiting (BOS-175).
       if (!told && !(await recentOwnerAnswer(db, { companyId: c.id, ticketIds: [f.ticketId], since: f.openedAt, decisionTypes: ["question", "deploy"], decisionId: (f.detail as Trip["detail"]).decisionId ?? null }))) reminders.push({ f, info: snap.titles.get(f.ticketId), idle: (f.detail as Trip["detail"]).idleMs ?? 0 });
     }
+    // BOS-3724: a reminder about a card that is still open updates that card's one row in Notifications ("Reminded 2 times")
+    // and adds no flag. Only a reminder with no open card row left (the card settled, or the row was never made) is a flag.
+    const reminded = new Set<string>();
+    if (!s.recordOnly && deps.remindCard) {
+      for (const r of reminders) {
+        const decisionId = (r.f.detail as Trip["detail"]).decisionId;
+        if (decisionId && (await deps.remindCard(decisionId).catch(() => false))) reminded.add(r.f.id);
+      }
+    }
+    const flagged = reminders.filter((r) => !reminded.has(r.f.id));
     // Record only (BOS-166): the owner is told nothing, and each reminder it would have sent is written down instead.
-    if (reminders.length > MAX_OWNER_REMINDERS && !s.recordOnly) {
-      const oldest = Math.max(...reminders.map((r) => r.idle));
+    if (flagged.length > MAX_OWNER_REMINDERS && !s.recordOnly) {
+      const oldest = Math.max(...flagged.map((r) => r.idle));
       await deps.notifyOwner({
         companyId: c.id,
         level: "flag",
-        title: `${reminders.length} tickets are waiting for your decision`,
-        body: `The longest has waited ${ago(oldest)}. They can't move until you answer: ${reminders.slice(0, 5).map((r) => r.info?.ref ?? "a ticket").join(", ")}${reminders.length > 5 ? " and more" : ""}. They're in Your Review.`,
-        link: `#/tickets/${reminders[0]!.f.ticketId}`,
+        title: `${flagged.length} tickets are waiting for your decision`,
+        body: `The longest has waited ${ago(oldest)}. They can't move until you answer: ${flagged.slice(0, 5).map((r) => r.info?.ref ?? "a ticket").join(", ")}${flagged.length > 5 ? " and more" : ""}. They're in Your Review.`,
+        link: `#/tickets/${flagged[0]!.f.ticketId}`,
       });
     }
     for (const { f, info, idle } of reminders) {
@@ -1051,7 +1063,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         await recordMove({ companyId: c.id, kind: "record_owner_reminder", ticketId: f.ticketId, flagId: f.id, reason, after: { wouldBeOneOf: reminders.length }, summary: `Record only: would have reminded the owner that ${info?.ref ?? "a ticket"} has waited ${ago(idle)} for their decision. Nothing was sent.` });
         continue;
       }
-      if (reminders.length <= MAX_OWNER_REMINDERS) await deps.notifyOwner({ companyId: c.id, level: "flag", title: `${info?.ref ?? "A ticket"} has waited ${ago(idle)} for your decision`, body: `"${info?.title ?? ""}" can't move until you answer. It's in Your Review.`, link: `#/tickets/${f.ticketId}` });
+      if (!reminded.has(f.id) && flagged.length <= MAX_OWNER_REMINDERS) await deps.notifyOwner({ companyId: c.id, level: "flag", title: `${info?.ref ?? "A ticket"} has waited ${ago(idle)} for your decision`, body: `"${info?.title ?? ""}" can't move until you answer. It's in Your Review.`, link: `#/tickets/${f.ticketId}` });
       await log({ companyId: c.id, kind: "owner_reminder", ticketId: f.ticketId, flagId: f.id, reason, summary: `Boss Man reminded the owner: this has waited ${ago(idle)} for their decision` });
     }
 

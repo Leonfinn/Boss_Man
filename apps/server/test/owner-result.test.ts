@@ -12,7 +12,6 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, notifications, ownerChatMessages, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import {
-  answerReceivedFlag,
   answerReceivedLine,
   ceoResultNote,
   FOLLOW_HOURS,
@@ -116,8 +115,7 @@ describe("the exact words the owner and the CEO read", () => {
     expect(answerReceivedLine("Dougal", question, null)).not.toContain("#/tickets/");
     // BOS-3243 (settled fact who-is-acting): the answer is with the raiser; no run backs "is looking at it" yet.
     expect(line).toContain("It is with Dougal, and the result");
-    expect(answerReceivedFlag("Dougal", question, null).body).toContain("It is with Dougal, and the result");
-    expect(`${line} ${answerReceivedFlag("Dougal", question, null).body}`).not.toMatch(/looking at/);
+    expect(line).not.toMatch(/looking at/);
   });
 
   it("answerReceivedLine squashes a long question with newlines and repeated spaces to one 120-character line", () => {
@@ -128,14 +126,6 @@ describe("the exact words the owner and the CEO read", () => {
     expect(line).toContain(`"${squashed}"`);
     expect(line).not.toContain("\n");
     expect(line).not.toContain(messy.replace(/\s+/g, " ").trim().slice(0, 121));
-  });
-
-  it("answerReceivedFlag titles it with the raiser and links to the ticket or the notifications", () => {
-    const flag = answerReceivedFlag("Dougal", question, ticketId);
-    expect(flag.title).toBe("Your answer is with Dougal");
-    expect(flag.body).toContain(question);
-    expect(flag.link).toBe(`#/tickets/${ticketId}`);
-    expect(answerReceivedFlag("Dougal", question, null).link).toBe("#/notifications");
   });
 
   it("reportBackNote uses the ref when given, else the ticket id, names both reply tools, and cuts the question to 200", () => {
@@ -206,7 +196,7 @@ describe("the exact words the owner and the CEO read", () => {
 });
 
 describe("BOS-2555: an information answer reaches the owner", () => {
-  it("puts a line and a flag in front of them at the answer, and wakes the raiser to report back", async () => {
+  it("puts a line in their chat at the answer (and no extra flag, BOS-3724), and wakes the raiser to report back", async () => {
     const c = await setup();
     const t = await c.ticket("Find the deploy failure");
     const d = await c.card(t, "Please paste the deploy log from the failed update.");
@@ -214,7 +204,8 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect(res.statusCode).toBe(200);
     const lines = (await c.chatLines()).filter((l) => l.role === "system");
     expect(lines.some((l) => l.text.includes("your answer to") && l.text.includes("Dougal"))).toBe(true);
-    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("Dougal"))).toBe(true);
+    // BOS-3724: the answer adds no feed flag: the chat line is the one thing, and the card's own row is read.
+    expect((await c.flags()).filter((n) => n.title.includes("Dougal"))).toEqual([]);
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, d.id));
     expect(after!.infoAskWhy).not.toBeNull();
     expect(after!.infoAskDueAt).not.toBeNull();
@@ -232,7 +223,7 @@ describe("BOS-2555: an information answer reaches the owner", () => {
   });
 
   // BOS-2593 (DR-076 B): the 25 Nov case. A release steps card answered "I think step 4 failed" with a screenshot got nothing back.
-  it("a steps card answered with a note and a picture starts the loop: line, flag, deadline and report-back note", async () => {
+  it("a steps card answered with a note and a picture starts the loop: line, deadline and report-back note, no flag", async () => {
     const c = await setup();
     const t = await c.ticket("Release beta.2");
     const [d] = await c.db
@@ -251,7 +242,7 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect(after!.infoAskWhy).toContain("picture");
     expect(after!.infoAskDueAt).not.toBeNull();
     expect((await c.chatLines()).some((l) => l.role === "system" && l.text.includes("your answer to") && l.text.includes("Dougal"))).toBe(true);
-    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("Dougal"))).toBe(true);
+    expect((await c.flags()).filter((n) => n.title.includes("Dougal"))).toEqual([]);
     const w = await c.db.select().from(wakes).where(eq(wakes.agentId, c.dev.id));
     expect(w.some((x) => x.reason === "decision answered" && x.note?.includes("report back") && x.note.includes("step 4 failed"))).toBe(true);
   });
