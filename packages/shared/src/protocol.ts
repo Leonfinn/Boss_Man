@@ -69,8 +69,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
+   * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),
@@ -400,8 +402,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * turn is stopped first. The max leaves room for the prefix the server adds to a longest-allowed owner message (BOS-502).
    * With steer, an agent that supports ACP steering gets it inside the running turn instead, without a cancel (BOS-1016);
    * others queue it as usual. Optional, so either side can be older.
+   * With atNextStep (BOS-3731), an agent that can NOT be steered gets the message at its next step instead of when its
+   * whole job ends: the runner waits until no tool call is open (at most 2 minutes), sends session/cancel once, and the
+   * queued text runs as the next turn of the same session. An agent that can be steered ignores it.
    */
-  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional() }),
+  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional(), atNextStep: z.boolean().optional() }),
   z.object({ type: z.literal("permission.decide"), runId: Uuid, requestId: z.string(), verdict: z.enum(["allow", "deny"]) }),
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;

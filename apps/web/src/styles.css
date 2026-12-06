@@ -2165,6 +2165,11 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .shortcuts-tip-actions .btn { min-height: 40px; }
 /* BOS-3630: the tip's "Got it" is a tap target too; 23 px tall was under the 24 px minimum. */
 .shortcuts-tip-actions .linkish { min-height: 24px; display: inline-flex; align-items: center; }
+/* BOS-3807: while the tip is drawn, keep the page's last 200 px free for it, so Tab (and "Skip to main
+   content") never scrolls a control to rest under the tip (WCAG 2.2 2.4.11; measured 122 px tall, 60 px up).
+   Tied to the tip being in the page, not to its position, so a browser without :has just drops the rule. */
+html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
+@media (max-width: 640px) { html:has(.shortcuts-tip) { scroll-padding-bottom: 0; } }
 /* BOS-2330: the card j/k moved to. Inside the outline, as a lane's scroll box would clip one drawn outside. */
 [data-shortcut-card]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .search-snippet { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2236,7 +2241,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .side.collapsed .nav-groups .side-shortcuts + section { border-top: 1px solid var(--line); padding-top: 8px; }
 /* The toast after a press: bottom centre, above everything but the menu sheet, with room for Undo. */
 .pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
-.pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link-hover); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 @media (max-width: 640px) { .pin-toast-undo { min-height: 44px; } }
 
 /* ---------- Setup wizard: "How do you want to connect your first agent?" (BOS-2815) ---------- */

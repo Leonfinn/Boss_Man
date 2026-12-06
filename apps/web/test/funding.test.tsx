@@ -79,7 +79,7 @@ describe("Settings → Funding page", () => {
     const { container } = render(<Settings companies={[company]} companyId="c1" tab="funding" go={() => {}} onChanged={() => {}} />);
     await waitFor(() => expect(container.querySelectorAll(".source-card").length).toBe(1));
     expect(container.querySelector(".source-card")!.textContent).toContain("42%");
-    expect(await screen.findByText("Spending limits")).toBeTruthy();
+    expect((await screen.findAllByText(/^Caps/)).length).toBeGreaterThan(0);
     expect(screen.getByText("All companies")).toBeTruthy();
     const urls = fetchMock.mock.calls.map(([u]) => String(u));
     expect(urls.some((u) => /^\/api\/funding-sources\/f1\/status/.test(u))).toBe(true);
