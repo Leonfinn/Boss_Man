@@ -188,7 +188,7 @@ const NOT_A_SECTION = new Set(["stack", "stackWhy"]);
  */
 export function sectionPart(status: ServerStatus, section: string, offset = 0): { keys: ServerStatusSection[]; part: string; nextOffset: number | null; size: number } {
   const keys = Object.keys(status).filter((k): k is ServerStatusSection => !NOT_A_SECTION.has(k));
-  if (NOT_A_SECTION.has(section) || !(section in status)) return { keys, part: "", nextOffset: null, size: 0 };
+  if (NOT_A_SECTION.has(section) || !Object.hasOwn(status, section)) return { keys, part: "", nextOffset: null, size: 0 };
   const whole = JSON.stringify((status as unknown as Record<string, unknown>)[section], null, 2) ?? "null";
   const start = Math.max(0, offset);
   const end = Math.min(whole.length, start + CAP);

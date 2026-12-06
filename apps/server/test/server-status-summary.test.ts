@@ -130,6 +130,13 @@ describe("server_status one section at a time (BOS-3678)", () => {
     expect(missing.keys).toContain("runLimits");
     expect(missing.keys).not.toContain("stack");
     expect(sectionPart(s, "stack").part).toBe("");
+    // A name from the object's prototype ("constructor", "toString") is not a section: the caller gets the list, not "null".
+    for (const proto of ["constructor", "toString", "hasOwnProperty"]) {
+      const r = sectionPart(s, proto);
+      expect(r.part).toBe("");
+      expect(r.size).toBe(0);
+      expect(r.keys).toContain("runLimits");
+    }
   });
 
   it("keeps each section's full value reachable: no section's size is lost by the summary", async () => {

@@ -1367,7 +1367,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         const status = await serverStatus.status(scope.companyId);
         if (!section) return text(JSON.stringify(serverStatusSummary(status), null, 2));
         const read = sectionPart(status, section, offset ?? 0);
-        if (!(section in status) || section === "stack" || section === "stackWhy") {
+        if (!Object.hasOwn(status, section) || section === "stack" || section === "stackWhy") {
           return fail(`No section "${section}". Sections: ${read.keys.join(", ")} (stack and stackWhy are in the summary: call with no section).`);
         }
         const shown = `${section} (${read.size.toLocaleString("en-US")} chars)${
