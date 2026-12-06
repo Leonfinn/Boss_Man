@@ -763,6 +763,51 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       return { name: s.name, source: s.source, pack: s.pack };
     },
 
+    /**
+     * BOS-3819: the skills the CEO asks to remove, from skill names (a pack's name stands for every skill in it, as give
+     * and take do). Nothing is removed here: this only says what the owner would be asked about, and why a name can't be
+     * asked about yet. A skill any working agent still holds is refused (take it from them first), so the owner's one
+     * press never takes a skill away from an agent. Every problem is listed at once, not only the first.
+     */
+    async removalPlan(companyId: string, names: string[]): Promise<{ skills: { id: string; name: string; source: string; pack: string | null }[]; problems: string[] }> {
+      const found = new Map<string, { id: string; name: string; source: string; pack: string | null }>();
+      const problems: string[] = [];
+      for (const raw of names) {
+        const n = raw.trim();
+        const inPack = await db.select({ id: skills.id, name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, n)));
+        const rows = inPack.length ? inPack : await db.select({ id: skills.id, name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, n)));
+        if (!rows.length) problems.push(`No skill called ${n}.`);
+        for (const r of rows) found.set(r.id, r);
+      }
+      const ids = [...found.keys()];
+      const held = ids.length ? await db.select({ skillId: agentSkills.skillId, agent: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(inArray(agentSkills.skillId, ids), isNull(agents.retiredAt))).orderBy(asc(agents.name)) : [];
+      for (const s of found.values()) {
+        if (s.source === "builtin") problems.push(`${s.name} is built in to Boss Man, so it stays in the library. To stop an agent using it, take it from that agent.`);
+        const who = held.filter((h) => h.skillId === s.id).map((h) => h.agent);
+        if (who.length) problems.push(`${s.name} is still held by ${who.length > 3 ? `${who.slice(0, 3).join(", ")} and ${who.length - 3} more` : who.join(", ")}. Take it from them first (skills action take), then ask again.`);
+      }
+      return { skills: [...found.values()], problems };
+    },
+
+    /**
+     * BOS-3819: removes the skills of an approved removal card, one by one, the same way the Skills page's Remove button
+     * does (so a skill an agent was given since the card was raised is left, with the reason, never taken from them).
+     */
+    async removeApproved(companyId: string, ids: string[]): Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }> {
+      const removed: { id: string; name: string; source: string; pack: string | null }[] = [];
+      const left: { name: string; why: string }[] = [];
+      for (const id of ids) {
+        const [row] = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
+        try {
+          removed.push({ id, ...(await this.remove(companyId, id)) });
+        } catch (err) {
+          if (!(err instanceof SkillError)) throw err;
+          left.push({ name: row?.name ?? id, why: err.status === 404 ? "it was already gone" : err.message });
+        }
+      }
+      return { removed, left };
+    },
+
     /** Sets exactly which agents of the company have a skill. */
     /** Sets exactly which agents have every skill in a pack. */
     async setPackHolders(companyId: string, pack: string, agentIds: string[], by: string | null = null) {
