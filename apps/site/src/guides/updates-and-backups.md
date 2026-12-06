@@ -20,11 +20,14 @@ You need no scripts and no source code. Run the commands below in the folder wit
 
 Take a new release from **Settings → Server and runner → Updates**: choose **Install** and the version. The steps, and what you see, are in [How updates work](/guides/how-updates-work#on-an-image-install). The runners update with the release, so there is no separate runner update. **Build and update runners** and `scripts/deploy.sh` do not apply to this install.
 
-### Backups made before each update
+### Backups made before each update and every day
 
-Before every update the updater backs up the database into the Docker volume `boss-man_backups`. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`. An image install does not make a daily backup yet.
+An image install makes two kinds of database backup. Both go into the same Docker volume, `boss-man_backups`:
 
-These copies are on the same machine. To keep one somewhere else, this copies the whole volume into one file, `boss-man-backups.tgz`, in the folder you are in. Not yet confirmed on a real image install.
+- **Before every update**, the updater backs up the database. It keeps the newest 3, named `bossman-YYYYMMDD-HHMMSS.sql.gz`.
+- **Every day**, a service called `backup` (it is in `docker-compose.images.yml`, and you set nothing up) makes a new backup when the newest one is more than 24 hours old. It keeps the newest 14, named `daily-YYYY-MM-DD-HHMM.sql.gz`. Settings shows when the last one was made. To stop the service, run `docker compose --env-file images.env -f docker-compose.images.yml stop backup`.
+
+These copies are on the same machine. To keep them somewhere else, this copies the whole volume, both kinds of file, into one file, `boss-man-backups.tgz`, in the folder you are in. Not yet confirmed on a real image install.
 
 ```sh Run in the folder with images.env
 docker run --rm -v boss-man_backups:/from:ro -v "$PWD":/to pgvector/pgvector:0.8.7-pg17-bookworm tar czf /to/boss-man-backups.tgz -C /from .
@@ -50,7 +53,7 @@ To get agents to save their work and stop before you update, see [Stopping work]
 
 To see what an update brings before you run it, read [What's new](/whats-new). Before you update, check **Breaking changes** in [`docs/23-updating.md`](@repo/blob/main/docs/23-updating.md#breaking-changes): some updates need a step by hand.
 
-On a blue/green install, `scripts/deploy.sh` refuses to run. Update from the web page instead (see below).
+On an install that keeps two copies of the server (a [blue/green install](/guides/how-updates-work#what-blue-green-means)), `scripts/deploy.sh` refuses to run. Update from the web page instead (see below).
 
 From the install folder, run:
 
@@ -58,7 +61,7 @@ From the install folder, run:
 cd $B/src && scripts/deploy.sh
 ```
 
-The script backs up the database, pulls the code, rebuilds, restarts and waits for the server to report healthy. If the runners' code changed too, it asks whether to update them as well. Add `--dry-run` to see the steps without running them. A single server is down for about a minute while it restarts.
+The script backs up the database, downloads the new code, rebuilds, restarts and waits for the server to report healthy. If the runners' code changed too, it asks whether to update them as well. Add `--dry-run` to see the steps without running them. A single server is down for about a minute while it restarts.
 
 If there is nothing new, the script says "Nothing new to deploy" and stops before the backup, so no backup is made. Add `--force` to rebuild and restart anyway. It backs up first.
 
@@ -72,7 +75,7 @@ Update the runners about once a week, for new Claude Code releases:
 cd $B/src && scripts/update-runner.sh
 ```
 
-It builds a new runner image and checks it with networking off. If the check fails, the script says "The canary failed", and the runners keep the old image. If the check passes, the script also rebuilds the launcher, the part that starts each company's runner. Then the runners move to the new image:
+It builds a new runner image and checks it with networking off. If the check fails, the script says "The safety check failed, so nothing changed: the runners keep running the image they have now", and the runners keep the old image. If the check passes, the script also rebuilds the launcher, the part that starts each company's runner. Then the runners move to the new image:
 
 - **With the host deployer set up** (see below), Boss Man stops starting new runs, lets the current ones finish, and swaps each company's runner when it is idle.
 - **Without the host deployer**, the runners stay on the old image until you start the swap. Open **Settings > Server and runner**, find **Updates**, and choose **Update runners (finish runs first)**.
@@ -82,7 +85,7 @@ Follow the swap in **Updates**, which also has **Cancel the update**. While the 
 
 ## Update from the web page (optional)
 
-With the optional host deployer, you can update from Boss Man. The host deployer is a root script on the machine, run every minute by cron. Setting it up is in [`docs/30-in-app-updates.md`](@repo/blob/main/docs/30-in-app-updates.md), which works on any Linux host, with a short section for TrueNAS.
+With the optional host deployer, you can update from Boss Man. The host deployer is a small program on your machine that runs every minute (using cron, the system's timer). Setting it up is in [`docs/30-in-app-updates.md`](@repo/blob/main/docs/30-in-app-updates.md), which works on any Linux host, with a short section for TrueNAS.
 
 Once it is set up:
 
@@ -99,7 +102,7 @@ The host deployer will not apply changes to these files:
 - `.env` files, `.npmrc` and `.dockerignore`
 - the scripts `deploy.sh`, `rebuild-live.sh`, `update-runner.sh`, `host-deployer.sh` and `install-deployer.sh`
 
-Boss Man shows a card for these. The card lists the steps under **What you'll need to do**, so you can read them before you choose **Approve**. Then run them on the machine. If the card says "Don't press Approve yet", the machine has not reported where Boss Man is installed, so there are no steps to show. Ask on the ticket for the exact commands.
+Boss Man shows a card for these. The card lists the steps under **What you'll need to do**, so you can read them before you choose **Approve**. Then run them on the machine. If the card says "Don't press Approve yet", the machine has not reported where Boss Man is installed, so there are no steps to show. Ask the CEO in chat for the exact commands.
 
 ## Where backups are kept
 
@@ -123,7 +126,7 @@ It makes a new backup and loads it into a throwaway database. The live database 
 
 Do this only when an update has damaged the data. A restore replaces the live data and loses everything written after the backup. If only the code is wrong, use `scripts/deploy.sh --rollback` instead, which never touches the data.
 
-Run every command as root from `$B/src`. These steps are for a single-server install. For blue/green, follow [`docs/23-updating.md`](@repo/blob/main/docs/23-updating.md).
+Run every command as root from `$B/src`. These steps are for a single-server install. For an install that keeps two copies of the server ([blue/green](/guides/how-updates-work#what-blue-green-means)), follow [`docs/23-updating.md`](@repo/blob/main/docs/23-updating.md).
 
 1. Test the backup you chose on the throwaway database with `scripts/restore-test.sh ../bossman-YYYY-MM-DD-HHMM.sql.gz`. The output must end with a line starting `OK:`. If it does not, choose another file.
 2. Stop the server so nothing writes: `docker compose stop server`.

@@ -11,7 +11,7 @@ lead: An update is a new version of Boss Man itself, installed by Boss Man when 
 - **Nothing updates by itself.** Boss Man tells you a new version is ready, and you choose when to take it.
 - **Your data is safe.** Boss Man backs up its database before every update of the server.
 - **Work pauses briefly, not for long.** Running work is allowed to finish. New work waits a few minutes and then carries on.
-- **A failed update goes back by itself** on the image install and on a blue/green install, so you keep the version that worked.
+- **A failed update goes back by itself** on the image install and on a [blue/green install](#what-blue-green-means), so you keep the version that worked.
 
 What you press depends on how you installed Boss Man. If you used the ready-made images, see [On an image install](#on-an-image-install). If you built it from the source code, see [On a build-from-source install](#on-a-build-from-source-install).
 
@@ -22,9 +22,13 @@ Boss Man has two parts that update:
 - **The server**: the web pages you use, and the part that plans and records the work. Your companies, tasks, wiki and settings are kept.
 - **The runners**: [your agents' workspaces](/guides/the-runner). A runner update brings new tools for agents, such as a newer Claude Code. It does not touch your data.
 
+### What blue/green means
+
+A blue/green install keeps two copies of the server, called blue and green, and switches from one to the other during an update, so the pages keep working. An image install always works this way. A build-from-source install does only if you chose that when you set it up. Other guides say "blue/green install" and point back here.
+
 ## Does work stop?
 
-**Server update.** On the image install and on a blue/green install, the new version starts beside the old one, and the pages keep working while it goes in (about 5 minutes). Then comes a **15-minute trial**: Boss Man watches the new version and switches back to the old one by itself if anything fails. On a single-server install, Boss Man is unreachable for a minute or two while it restarts. Runners keep running, and reconnect by themselves.
+**Server update.** On the image install and on a [blue/green install](#what-blue-green-means), the new version starts beside the old one, and the pages keep working while it goes in (about 5 minutes). Then comes a **15-minute trial**: Boss Man watches the new version and switches back to the old one by itself if anything fails. On a single-server install, Boss Man is unreachable for a minute or two while it restarts. Runners keep running, and reconnect by themselves.
 
 **Runner update.** Agents that are working are allowed to finish. New runs and checks wait until the runners have been swapped. Boss Man swaps each company's runner as soon as that company has nothing running.
 
@@ -34,7 +38,7 @@ Boss Man has two parts that update:
 
 ## On an image install
 
-**Not yet confirmed.** The **Install** button below is written from the build that adds it, before it has been tried on a real image install.
+**Not yet confirmed on a real image install:** the **Install** button below has not been tried on one yet.
 
 Once a day, Boss Man checks whether a new release is out.
 

@@ -6,9 +6,9 @@ order: 12
 lead: Boss Man has several ways to stop work. Most of them only stop new work from starting and let running agents finish. Two of them end running work now, and anything an agent has not saved is lost.
 ---
 
-This guide is for you if you want to stop an agent, or every agent, for example before an update or because one agent is doing the wrong thing.
+This guide is for you if you want to stop an agent, or every agent, for example before an update or because one agent is doing the wrong thing. Most owners need only **Pause** or **Stop all work**.
 
-**Image install or build-from-source?** Everything here is a button in Boss Man, so it works the same on both, with one exception: **Ask agents to wrap up** needs the host deployer, which only a build-from-source install has. On an image install you do not need to stop work before an update: the new version starts beside the old one, and working runners move over when they next restart (see [How updates work](/guides/how-updates-work#on-an-image-install)).
+**Image install or build-from-source?** Everything here is a button in Boss Man, so it works the same on both, with one exception: **Ask agents to wrap up** needs the host deployer (the optional helper that lets Boss Man update itself from its web page), which only a build-from-source install can have. On an image install you do not need to stop work before an update: the new version starts beside the old one, and working runners move over when they next restart (see [How updates work](/guides/how-updates-work#on-an-image-install)).
 
 ## Which one do I need?
 
@@ -47,7 +47,7 @@ To undo it, choose **Resume company** in the same place.
 
 Open **Settings > Server and runner > Updates** and find **Stop all work**. Choose **Stop all work**, then confirm.
 
-No new agent run starts in any company until you resume. Runs already going are not cut off: they finish by themselves. Wake-ups and messages wait in line, and start when you resume. The hold stays on after a server restart or an update.
+No new agent run starts in any company until you resume. Runs already going are not cut off: they finish by themselves. Scheduled starts and messages wait in line, and start when you resume. The hold stays on after a server restart or an update.
 
 To undo it, choose **Resume** on the banner at the top of any page.
 
@@ -68,7 +68,7 @@ Under the status box, a list shows each agent still running, its ticket, and how
 - **Waiting for an answer**: it is waiting for an answer on a card before it can stop.
 - **Still going after 30 min** (in red): it has not stopped 30 minutes after being asked. Boss Man never stops it by itself. Choose **Stop this run** to end it now. Anything it has not saved is lost.
 
-The wrap-up lifts by itself. If it was for a server update, it lifts when that update is no longer waiting. If no update was waiting, it lifts after 60 minutes. A runner update you start takes it over. To lift it sooner, choose **Cancel wrap-up**. Agents that ended cleanly are woken again on their tickets.
+The wrap-up lifts by itself. If it was for a server update, it lifts when that update is no longer waiting. If no update was waiting, it lifts after 60 minutes. Starting a runner update replaces it. To lift it sooner, choose **Cancel wrap-up**. Agents that ended cleanly are woken again on their tickets.
 
 You only see **Ask agents to wrap up** if the optional host deployer is set up (see [Update from the web page](/guides/updates-and-backups#update-from-the-web-page-optional)), so never on an image install. Without it, use **Stop all work** and wait for the **Runs** page to show no runs.
 
