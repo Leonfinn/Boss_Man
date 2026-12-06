@@ -23,7 +23,7 @@ export function linkWords(l: WaitChainLink): string {
 /** BOS-3715: what an approval did when the work is still held: "approved; merges after BOS-n, which is in review with X". */
 export function approvalResultWords(last: WaitChainLink): string {
   const state = STATE_WORDS[last.state] ?? last.state.replace(/_/g, " ");
-  const who = last.assignee ? ` with ${last.assignee}` : " and nobody is on it";
+  const who = last.assignee ? ` with ${last.assignee}` : ", with nobody assigned";
   return `approved; merges after ${refOf(last)}, which is ${state}${who}`;
 }
 
