@@ -90,6 +90,9 @@ export function likelyCause(f: NoProgressFacts): NoProgressCause {
   const ownLimit = heldAs(HELD_COMPANY, HELD_AGENT);
   // Its own runs are 0, so the limit holding it is the all-companies one, kept full by others (DR-031's proof).
   if (allCompanies && f.liveRuns === 0) return { text: `${allCompanies} of its wakes are held "at a concurrency limit" while it has nothing running: other companies' runs are filling the all-companies run limit`, platform: "run limit" };
+  // BOS-3701: an account the provider refused for a usage limit waits for its reset, which the hold's reason names.
+  const usedUp = f.holds.filter((h) => h?.startsWith("subscription used up:"));
+  if (usedUp.length) return { text: `${usedUp.length} of its wakes are held because ${usedUp[0]!.replace(/^subscription used up:\s*waiting for /, "they wait for ")}`, platform: false };
   const quota = held(/^subscription /);
   if (quota) return { text: `${quota} of its wakes are held because the owner's account is near its usage limit`, platform: false };
   const budget = held(/budget|cost cap|monthly cap/);

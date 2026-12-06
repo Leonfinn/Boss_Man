@@ -47,7 +47,16 @@ describe("jobRow", () => {
       busy_at_start: 3,
       ran: "quick+full",
       steps: "typecheck=90 related_tests=120",
+      repeats: 0,
+      reason: null,
     });
+  });
+
+  it("counts repeats and keeps a reason only on a cancelled or stuck job (BOS-3710)", () => {
+    expect(jobRow(job(), 3)).toMatchObject({ repeats: 3, reason: null });
+    expect(jobRow(job({ state: "cancelled", reason: "bot_busy" }))).toMatchObject({ repeats: 0, reason: "bot_busy" });
+    expect(jobRow(job({ state: "stuck", reason: "  " }))).toMatchObject({ repeats: 0, reason: null });
+    expect(jobRow(job({ state: "passed", reason: "bot_busy" }))).toMatchObject({ reason: null });
   });
 
   it("says where a started job ran: the worker's name, a check worker, or the company runner", () => {
@@ -103,7 +112,16 @@ describe("reusedRow", () => {
       busy_at_start: null,
       ran: null,
       steps: null,
+      repeats: 1,
+      reason: "Answered by an earlier pass on the same code, so it never ran.",
     });
+  });
+
+  it("is a repeat unless told otherwise, and says which check answered it (BOS-3710)", () => {
+    const live = reusedRow({ ticketId: "t-2", at: queued, detail: { reused: "live" } });
+    expect(live).toMatchObject({ repeats: 1, reason: "Answered by a check of the same code already in line, so it never ran." });
+    expect(reusedRow({ ticketId: "t-2", at: queued, detail: { reused: "passed" } }, 4)).toMatchObject({ repeats: 4 });
+    expect(reusedRow({ ticketId: "t-2", at: queued, detail: {} })).toMatchObject({ repeats: 1, reason: null });
   });
 
   it("leaves missing detail empty, keeping only the request's own time and kind", () => {
@@ -120,6 +138,8 @@ describe("reusedRow", () => {
       busy_at_start: null,
       ran: null,
       steps: null,
+      repeats: 1,
+      reason: null,
     });
   });
 

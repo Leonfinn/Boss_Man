@@ -475,7 +475,7 @@ export const OWNER_FIELDS = {
   ],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
-    "Hold routine work at", "I have extra usage", "I have top-up credit", "Can trigger the hold",
+    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit", "Can trigger the hold",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",

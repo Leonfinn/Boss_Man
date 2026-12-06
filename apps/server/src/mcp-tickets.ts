@@ -23,7 +23,7 @@ import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_
 import { getHold, WRAP_UP } from "./services/maintenance.js";
 import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
-import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule } from "@boss-man/shared";
+import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule, settledFactRefusal } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
 import { NO_CHECK_COMMAND } from "./services/check-request.js";
 import { otherProducts, serverIsGoLive } from "./services/go-live-wait.js";
@@ -243,6 +243,9 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         checked = { id: target.id, text: criterionText(c) };
       }
       const acceptanceCriteria = criteriaGiven?.length || !checked ? criteriaGiven : [checked.text];
+      // BOS-3695: the settled-facts lint over the ticket's own words (title, body), not only owner cards and plans.
+      const settledText = settledFactRefusal([title, body], { how: "ticket" });
+      if (settledText) return fail(settledText);
       const waitsOn = [...new Set(typeof waitsOnGiven === "string" ? [waitsOnGiven] : (waitsOnGiven ?? []))];
       const badFix = fixesLive ? fixesLiveProblem(fixesLive) : null;
       if (badFix) return fail(badFix);
@@ -556,6 +559,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       const reviewWrite = await reviewTicketWriteRefusal(db, scope.companyId, ticketId, scope.agentId);
       if (reviewWrite) return fail(reviewWrite);
       if (project === undefined && featureId === undefined && parentTicketId === undefined && title === undefined && body === undefined && assignee === undefined && noCode === undefined && ownerSetup === undefined && urgent === undefined && !recurGiven && fixesLive === undefined && size === undefined && acceptanceCriteria === undefined && waitsOn === undefined && fixesMergeCheck === undefined && !planGiven) return fail("Nothing to change: give project, featureId, parentTicketId, title, body, assignee, noCode, ownerSetup, urgent, recurring, recurSchedule, recurPaused, fixesLive, size, fixesMergeCheck, acceptanceCriteria, waitsOn or ceoPlan.");
+      // BOS-3695: the settled-facts lint over a changed title or body (only what this call writes), before anything is written.
+      if (title !== undefined || body !== undefined) {
+        const settledText = settledFactRefusal([title, body], { how: "ticket" });
+        if (settledText) return fail(settledText);
+      }
       if (waitsOn !== undefined && !waitsOn.add?.length && !waitsOn.remove?.length && !waitsOn.addCards?.length) return fail("waitsOn needs add, addCards or remove: tickets (BOS-12 or id) or open card ids.");
       for (const cardId of waitsOn?.addCards ?? []) {
         const [card] = await db.select({ status: decisionsTable.status, kind: decisionsTable.kind }).from(decisionsTable).where(and(eq(decisionsTable.id, cardId), eq(decisionsTable.companyId, scope.companyId)));

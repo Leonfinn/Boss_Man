@@ -1,0 +1,366 @@
+// BOS-3701: a funding source the provider has refused for a usage limit is "used up" until its reset.
+//
+// On 4-5 Dec 721 runs started on one used-up Claude account and failed at once ("You've hit your weekly limit"), 35 to 58
+// an hour for 17 hours, because (1) wakes someone waits on (reviews, alerts, CEO replies) skip the "nearly used up" hold
+// by design (BOS-1943), (2) a refusal marked the account full for a made-up hour only (BOS-463), and (3) nobody read the
+// reset time out of the refusal itself. This file is the one rule for the hold that fixes it:
+//
+// - a run ending on a weekly, session or usage limit records the reset the provider gave on its funding source
+//   (`usedUpUntil`), or, when it gave none, the next 30-minute probe time;
+// - the scheduler holds every non-chat wake whose accounts (the agent's own, or its ranked Claude list) are all used up,
+//   with the reason "subscription used up: waiting for <account> to reset at HH:MM UTC", whatever the wake's class;
+// - when the reset passes, held wakes start spread over SPREAD_MS, not all at once; with no reset known, one wake per
+//   account is let through every PROBE_MS, and a clean run on the account ends the hold;
+// - one alert per account and used-up period per company names the account and the reset, and the stall and no-verdict
+//   sweeps put their line on that card, naming the account, instead of blaming the agent.
+//
+// Any funding source kind can be used up (Claude account, API key, Synthetic, Ollama): the hold reads only the refusal.
+import { dateFormat } from "@boss-man/shared";
+import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import type { Db } from "../db/client.js";
+import { activity, agents, decisions, fundingSources, runs } from "../db/schema.js";
+import { record } from "./activity.js";
+import type { AlertInput } from "./alert-ladder.js";
+import { accountOutage } from "./loop-guards.js";
+import { limitWindowKey } from "./limit-requeue.js";
+
+/** Every held wake's reason starts with this. It starts with "subscription " so every reader of usage holds (the Dashboard
+ * health line, the ticket banner, the stuck-wake watchdog's exemption, no-progress) counts it as one. */
+export const USED_UP_PREFIX = "subscription used up:";
+/** SQL LIKE pattern for a used-up hold: such wakes are looked at again on every pass, like the quota hold (BOS-449). */
+export const USED_UP_LIKE = `${USED_UP_PREFIX}%`;
+/** With no reset time from the provider, one wake per account tries again this often (never one per agent per minute). */
+export const PROBE_MS = 30 * 60_000;
+/** Held wakes start spread over this long after the reset, each at its own fixed offset. */
+export const SPREAD_MS = 10 * 60_000;
+/** A parsed reset further ahead than this is not believed: the longest provider window is a week. */
+const MAX_AHEAD_MS = 8 * 24 * 3_600_000;
+/** The activity row that says a company was told about one used-up period of one account. */
+export const USED_UP_ALERT_KIND = "account_used_up_alert";
+
+export const isUsedUpReason = (reason: string | null | undefined) => !!reason?.startsWith(USED_UP_PREFIX);
+
+type SourceHold = Pick<typeof fundingSources.$inferSelect, "usedUpUntil" | "usedUpSince" | "usedUpResetKnown">;
+
+/**
+ * The limit a run's error says the account has used up, or null. A login, key or credit problem is not one (no reset
+ * will clear it; the account card handles those), and nor is a short rate limit, which clears in seconds.
+ */
+export function usedUpLimit(text: string | null | undefined): { window: string } | null {
+  if (!text) return null;
+  const named = accountOutage(text.replace(/^error:\s*/i, ""));
+  if (!named?.window || named.auth || /rate limit/i.test(named.window)) return null;
+  return { window: named.window };
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** The zone's offset from UTC at an instant, in ms; throws on an unknown zone. */
+function zoneOffsetMs(instant: number, timeZone: string): number {
+  const parts = dateFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(instant));
+  const n = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+  return Date.UTC(n("year"), n("month") - 1, n("day"), n("hour") % 24, n("minute"), n("second")) - (instant - (instant % 1000));
+}
+
+/** A wall-clock time in a zone, as an instant. Two rounds settle the offset across a clock change. */
+function zonedTime(y: number, mo: number, d: number, h: number, mi: number, timeZone: string): number {
+  const wall = Date.UTC(y, mo, d, h, mi);
+  let at = wall - zoneOffsetMs(wall, timeZone);
+  at = wall - zoneOffsetMs(at, timeZone);
+  return at;
+}
+
+/**
+ * The reset time a limit refusal states, or null when it states none we can trust. Read forms, from the agent tools'
+ * own wording: "limit reached|1733500000" (epoch seconds), "resets in 3h 20m" / "try again in 45 minutes", and
+ * "resets Dec 6, 2pm (Europe/London)" / "resets 3pm" / "resets Oct 9 at 10:30am" / "resets 14:00 (UTC)". A time with
+ * no zone is read as UTC (the runner's clock). The result must lie after `at` and within 8 days of it.
+ */
+export function parseLimitReset(text: string, at: Date): Date | null {
+  const now = at.getTime();
+  const sane = (ms: number) => (Number.isFinite(ms) && ms > now && ms - now <= MAX_AHEAD_MS ? new Date(ms) : null);
+  const epoch = text.match(/\|(\d{10})\b/);
+  if (epoch) return sane(Number(epoch[1]) * 1000);
+  const rel = text.match(/(?:resets?|try again)\s+in\s+(?:(\d+)\s*(?:hours?|hrs?|h)\b)?\s*(?:(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
+  if (rel && (rel[1] || rel[2])) return sane(now + Number(rel[1] ?? 0) * 3_600_000 + Number(rel[2] ?? 0) * 60_000);
+  const abs = text.match(/resets?\s+(?:at\s+|on\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i);
+  if (!abs) return null;
+  const [, mon, day, year, hourText, minText, ampm, zoneText] = abs;
+  // "resets 14" says nothing: a bare number is a time only with am/pm or minutes.
+  if (!ampm && minText === undefined) return null;
+  let hour = Number(hourText);
+  if (ampm) {
+    if (hour < 1 || hour > 12) return null;
+    hour = (hour % 12) + (ampm.toLowerCase() === "pm" ? 12 : 0);
+  }
+  const minute = Number(minText ?? 0);
+  if (hour > 23 || minute > 59) return null;
+  const zone = zoneText?.trim() || "UTC";
+  try {
+    // Today's date where the reset is stated, for a time with no date.
+    const today = dateFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at).split("-").map(Number) as [number, number, number];
+    if (mon) {
+      const mo = MONTHS.indexOf(mon.toLowerCase());
+      if (mo < 0) return null;
+      const y = year ? Number(year) : today[0];
+      let ms = zonedTime(y, mo, Number(day), hour, minute, zone);
+      if (!year && ms <= now) ms = zonedTime(y + 1, mo, Number(day), hour, minute, zone);
+      return sane(ms);
+    }
+    let ms = zonedTime(today[0], today[1] - 1, today[2], hour, minute, zone);
+    if (ms <= now) ms = zonedTime(today[0], today[1] - 1, today[2] + 1, hour, minute, zone);
+    return sane(ms);
+  } catch {
+    return null; // an unknown zone name: no reset we can trust
+  }
+}
+
+/** A wake's own fixed place in the spread after a reset, so held wakes start one by one, not all at once. */
+export function spreadOffsetMs(wakeId: string): number {
+  let h = 0;
+  for (let i = 0; i < wakeId.length; i++) h = (h * 31 + wakeId.charCodeAt(i)) >>> 0;
+  return h % SPREAD_MS;
+}
+
+export type UsedUpView =
+  | { state: "free" }
+  /** Held until `until`; `resetAt` is the account's reset (the same, except during the spread after it). */
+  | { state: "held"; until: Date; resetAt: Date; known: boolean }
+  /** No reset known and the probe time has passed: one wake may try the account (claimProbe decides which). */
+  | { state: "probe" };
+
+/** Where a source's used-up hold stands at `t` for one wake (pass the wake to apply the spread after a reset). */
+export function usedUpView(s: SourceHold, t: Date, wake?: { id: string; statusReason: string | null }): UsedUpView {
+  const until = s.usedUpUntil;
+  if (!until) return { state: "free" };
+  if (t < until) return { state: "held", until, resetAt: until, known: s.usedUpResetKnown };
+  if (!s.usedUpResetKnown && s.usedUpSince) return { state: "probe" };
+  if (wake && isUsedUpReason(wake.statusReason)) {
+    const end = new Date(until.getTime() + spreadOffsetMs(wake.id));
+    if (t < end) return { state: "held", until: end, resetAt: until, known: true };
+  }
+  return { state: "free" };
+}
+
+/** "Sat 6 Dec 14:00 UTC": unambiguous wherever the reader is. */
+export function resetWords(d: Date): string {
+  const day = d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }).replace(",", "");
+  return `${day} ${d.toISOString().slice(11, 16)} UTC`;
+}
+
+/** The held wake's reason, shown on its ticket: "subscription used up: waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC". */
+export function usedUpReason(account: string, resetAt: Date, known: boolean): string {
+  return known ? `${USED_UP_PREFIX} waiting for ${account} to reset at ${resetWords(resetAt)}` : `${USED_UP_PREFIX} waiting for ${account} to reset (no reset time given; Boss Man tries one run on it at ${resetWords(resetAt)})`;
+}
+
+/**
+ * Records a limit refusal on the run's funding source, inside the run-end transaction. A refusal in the same period
+ * keeps the period's start (one alert per period) and never replaces a known reset with a probe time.
+ */
+export async function recordUsedUp(tx: Db, input: { fundingSourceId: string; text: string; at: Date }, lastRealReset?: (window: string) => Promise<Date | null>): Promise<{ until: Date; known: boolean; since: Date; newPeriod: boolean } | null> {
+  const limit = usedUpLimit(input.text);
+  if (!limit) return null;
+  const [src] = await tx.select().from(fundingSources).where(eq(fundingSources.id, input.fundingSourceId));
+  if (!src) return null;
+  const at = input.at;
+  const parsed = parseLimitReset(input.text, at) ?? (lastRealReset ? await lastRealReset(limit.window) : null);
+  const samePeriod = !!src.usedUpSince && !!src.usedUpUntil && (src.usedUpUntil > at || !src.usedUpResetKnown);
+  let until = parsed ?? new Date(at.getTime() + PROBE_MS);
+  let known = !!parsed;
+  if (!known && samePeriod && src.usedUpResetKnown && src.usedUpUntil! > at) {
+    until = src.usedUpUntil!;
+    known = true;
+  }
+  const since = samePeriod ? src.usedUpSince! : at;
+  await tx.update(fundingSources).set({ usedUpUntil: until, usedUpResetKnown: known, usedUpSince: since, usedUpWindow: limit.window }).where(eq(fundingSources.id, src.id));
+  return { until, known, since, newPeriod: !samePeriod };
+}
+
+/**
+ * A run on the source finished cleanly: the hold is over. Only a run started after the period began counts (one
+ * that was going all along proves nothing). The held wakes then start spread out from now.
+ */
+export async function endUsedUpOnCleanRun(tx: Db, run: { fundingSourceId: string | null; startedAt: Date }, at: Date): Promise<boolean> {
+  if (!run.fundingSourceId) return false;
+  const ended = await tx
+    .update(fundingSources)
+    .set({ usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null })
+    .where(and(eq(fundingSources.id, run.fundingSourceId), isNotNull(fundingSources.usedUpSince), lt(fundingSources.usedUpSince, run.startedAt)))
+    .returning({ id: fundingSources.id });
+  return ended.length > 0;
+}
+
+/**
+ * A quota reading from the account itself shows room in the window that was used up: the hold is over early. Only a
+ * reading of that same window counts (a 5-hour reading says nothing about the week), and never a refused one, so BOS-463's
+ * made-up "full" reading (status "rejected", utilization 1) can't end it.
+ */
+export async function endUsedUpOnReading(tx: Db, fundingSourceId: string, samples: Array<{ window: string; utilization: number; status?: string | null }>, at: Date): Promise<boolean> {
+  const [src] = await tx.select({ usedUpSince: fundingSources.usedUpSince, usedUpWindow: fundingSources.usedUpWindow }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+  if (!src?.usedUpSince || !src.usedUpWindow || at <= src.usedUpSince) return false;
+  const key = limitWindowKey(src.usedUpWindow.replace(/^the /, ""));
+  const same = samples.filter((s) => s.window === key);
+  if (!same.length || same.some((s) => s.utilization >= 1 || s.status === "rejected")) return false;
+  await tx.update(fundingSources).set({ usedUpUntil: at, usedUpResetKnown: true, usedUpSince: null }).where(eq(fundingSources.id, fundingSourceId));
+  return true;
+}
+
+/** Takes the probe for a source whose probe time has passed: true for exactly one caller, which moves the next probe on. */
+export async function claimProbe(db: Db, source: { id: string; usedUpUntil: Date | null }, t: Date): Promise<boolean> {
+  if (!source.usedUpUntil) return false;
+  const rows = await db
+    .update(fundingSources)
+    .set({ usedUpUntil: new Date(t.getTime() + PROBE_MS) })
+    .where(and(eq(fundingSources.id, source.id), eq(fundingSources.usedUpUntil, source.usedUpUntil), eq(fundingSources.usedUpResetKnown, false)))
+    .returning({ id: fundingSources.id });
+  return rows.length > 0;
+}
+
+type Source = typeof fundingSources.$inferSelect;
+
+/**
+ * The accounts a run of an agent paid from `source` may use: the owner's ranked Claude subscriptions that have a login
+ * (the first always), the same list the scheduler's quota pick uses (BOS-383), else the source alone.
+ */
+export async function accountsFor(db: Db, source: Source): Promise<Source[]> {
+  if (source.kind !== "subscription" || source.provider !== "anthropic" || source.fallbackRank == null) return [source];
+  const rows = await db.select().from(fundingSources).where(and(eq(fundingSources.kind, "subscription"), eq(fundingSources.provider, "anthropic"), isNotNull(fundingSources.fallbackRank)));
+  const pool = rows.sort((a, b) => (a.fallbackRank ?? 0) - (b.fallbackRank ?? 0)).filter((a, i) => i === 0 || a.secretId);
+  return pool.length ? pool : [source];
+}
+
+export type UsedUpHold = { source: Source; resetAt: Date; known: boolean };
+
+/** The used-up account that holds every account `accounts` could use, or null when one of them has room. */
+export function holdOf(accounts: Source[], t: Date): UsedUpHold | null {
+  let first: UsedUpHold | null = null;
+  for (const a of accounts) {
+    const v = usedUpView(a, t);
+    if (v.state === "free") return null;
+    const resetAt = v.state === "held" ? v.resetAt : (a.usedUpUntil ?? t);
+    const known = v.state === "held" && v.known;
+    if (!first || resetAt < first.resetAt) first = { source: a, resetAt, known };
+  }
+  return first;
+}
+
+export function accountUsedUp(
+  db: Db,
+  deps: {
+    now: () => Date;
+    alert: (input: AlertInput) => Promise<{ id: string } | null>;
+    /** Whether the company's CEO could run now (scheduler.ceoCanRun): the alert goes to the owner only when it can't. */
+    ceoCanRun?: (companyId: string) => Promise<boolean>;
+  },
+) {
+  /** The used-up account an agent's next run waits for, or null when it has an account with room. */
+  async function holdFor(agentId: string, t = deps.now()): Promise<UsedUpHold | null> {
+    // The agent's own setting is right here: it says where its NEXT run goes (served-account.ts).
+    const [a] = await db.select({ fundingSourceId: agents.fundingSourceId }).from(agents).where(eq(agents.id, agentId));
+    if (!a?.fundingSourceId) return null;
+    const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, a.fundingSourceId));
+    if (!source?.usedUpUntil && source?.fallbackRank == null) return null;
+    return source ? holdOf(await accountsFor(db, source), t) : null;
+  }
+
+  /** The company's agents whose runs wait on this account: paid from it (or its ranked list) with no account that has room. */
+  async function waitingAgents(companyId: string, sourceId: string, t: Date): Promise<number> {
+    const rows = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+    let n = 0;
+    for (const r of rows) {
+      const hold = await holdFor(r.id, t);
+      if (hold && (hold.source.id === sourceId || (await accountsFor(db, hold.source)).some((x) => x.id === sourceId))) n++;
+    }
+    return n;
+  }
+
+  function cardText(source: Source, hold: { until: Date; known: boolean }, waiting: number): string {
+    if (waiting === 0) {
+      const when0 = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}; no reset time given)`;
+      return `${source.name} is used up ${when0}. No agents are waiting: new runs go to an account in the owner's list that has room. Nothing needs doing.`;
+    }
+    const who = `${waiting} agent${waiting === 1 ? " is" : "s are"} waiting.`;
+    const when = hold.known ? `until ${resetWords(hold.until)}` : `(${source.usedUpWindow ?? "its usage limit"}), and it gave no reset time, so Boss Man tries one run on it every 30 minutes`;
+    return `${source.name} is used up ${when}. ${who} Their work is held, not failed, and starts by itself after the reset; nothing on the agents needs fixing. To keep work going sooner, move agents to an account with room on the Agents page.`;
+  }
+
+  async function alreadyTold(companyId: string, sourceId: string, since: Date): Promise<boolean> {
+    const [row] = await db
+      .select({ id: activity.id })
+      .from(activity)
+      .where(and(eq(activity.companyId, companyId), eq(activity.kind, USED_UP_ALERT_KIND), sql`${activity.detail}->>'fundingSourceId' = ${sourceId}`, sql`${activity.detail}->>'since' = ${since.toISOString()}`))
+      .limit(1);
+    return !!row;
+  }
+
+  async function raiseFor(companyId: string, source: Source, question: string, onCard?: "ceo" | "owner"): Promise<{ id: string } | null> {
+    // To the CEO; to the owner only when no account has room for the CEO itself. A line for an open card goes on that card.
+    const ceoCan = onCard ? onCard === "ceo" : deps.ceoCanRun ? await deps.ceoCanRun(companyId) : true;
+    // An answered card keeps its key (alert-kinds.ts groupBy); free it so a later period's raise isn't swallowed by it.
+    await db
+      .update(decisions)
+      .set({ dedupeKey: null })
+      .where(and(sql`${decisions.dedupeKey} in (${`used-up:${companyId}:${source.id}`}, ${`used-up-owner:${companyId}:${source.id}`})`, sql`${decisions.status} <> 'open'`));
+    return deps.alert({
+      companyId,
+      kind: ceoCan ? "account_used_up" : "account_used_up_owner",
+      from: ceoCan ? "ceo" : "owner",
+      why: ceoCan ? "a funding account is used up until its reset" : "a funding account is used up and the CEO can't run either",
+      question,
+      cause: { account: { fundingSourceId: source.id, name: source.name, window: source.usedUpWindow ?? undefined, resetsAt: source.usedUpResetKnown && source.usedUpUntil ? resetWords(source.usedUpUntil) : null }, usedUpSince: source.usedUpSince?.toISOString() },
+      clearWhen: [{ kind: "accountRanOk", fundingSourceId: source.id }],
+    });
+  }
+
+  return {
+    holdFor,
+
+    /**
+     * After a run ended: when it opened (or continued) a used-up period on its source, each company with agents waiting
+     * on that source gets one alert for the period, never one per run.
+     */
+    async afterRun(runId: string): Promise<number> {
+      const [run] = await db.select({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, outcome: runs.outcome }).from(runs).where(eq(runs.id, runId));
+      if (!run?.fundingSourceId || !usedUpLimit(run.outcome)) return 0;
+      const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+      if (!source?.usedUpSince || !source.usedUpUntil) return 0;
+      const t = deps.now();
+      const companies = new Set<string>([run.companyId]);
+      for (const r of await db.selectDistinct({ companyId: agents.companyId }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))) companies.add(r.companyId);
+      let raised = 0;
+      for (const companyId of companies) {
+        if (await alreadyTold(companyId, source.id, source.usedUpSince)) continue;
+        const waiting = await waitingAgents(companyId, source.id, t);
+        const question = cardText(source, { until: source.usedUpUntil, known: source.usedUpResetKnown }, waiting);
+        // Recorded first: two runs ending together must not both raise.
+        await record(db, { companyId, kind: USED_UP_ALERT_KIND, summary: question, detail: { fundingSourceId: source.id, since: source.usedUpSince.toISOString(), until: source.usedUpUntil.toISOString(), known: source.usedUpResetKnown, waiting }, at: t });
+        if (await raiseFor(companyId, source, question)) raised++;
+      }
+      return raised;
+    },
+
+    /**
+     * A stall or no-verdict sweep found work whose agent is held by a used-up account: its line goes on the account's card,
+     * naming the account, never the agent. Once per line; when the period's card was already answered, nothing new is raised.
+     */
+    async noteHeld(companyId: string, hold: UsedUpHold, line: string): Promise<void> {
+      const source = hold.source;
+      const [open] = await db
+        .select({ id: decisions.id, context: decisions.context })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->'ladder'->>'groupBy' in (${`used-up:${companyId}:${source.id}`}, ${`used-up-owner:${companyId}:${source.id}`})`))
+        .limit(1);
+      const items = ((open?.context as { items?: Array<{ question: string }> } | null)?.items ?? []).map((i) => i.question);
+      if (open && items.includes(line)) return;
+      if (!open && source.usedUpSince && (await alreadyTold(companyId, source.id, source.usedUpSince))) return;
+      if (!open && source.usedUpSince) await record(db, { companyId, kind: USED_UP_ALERT_KIND, summary: line, detail: { fundingSourceId: source.id, since: source.usedUpSince.toISOString(), until: hold.resetAt.toISOString(), known: hold.known } });
+      const onCard = open ? ((open.context as { decisionsKind?: string }).decisionsKind === "alert:account_used_up_owner" ? "owner" : "ceo") : undefined;
+      await raiseFor(companyId, source, line, onCard);
+    },
+  };
+}
+
+/** The words a held line uses for the account and its reset. */
+export function heldWords(hold: UsedUpHold): string {
+  return hold.known ? `${hold.source.name} is used up until ${resetWords(hold.resetAt)}` : `${hold.source.name} is used up (no reset time given; Boss Man tries it every 30 minutes)`;
+}

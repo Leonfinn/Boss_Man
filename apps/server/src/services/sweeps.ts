@@ -16,6 +16,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, decisions, engagementMessages, engagements, keyResults, milestones, notifications, objectives, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
 import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LET_CEO_DECIDE, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { accountUsedUp, heldWords } from "./account-used-up.js";
 import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
@@ -190,6 +191,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   const judgedRounds = new Set<string>();
 
   const ownerWait = ownerWaitWatch(db, (companyId, note) => tellCeo(companyId, note), now);
+  // BOS-3701: stalled reviews check the used-up account hold first and name the account.
+  const usedUp = accountUsedUp(db, { now, alert: opts.alert });
 
   async function withdraw(ids: string[]) {
     if (!ids.length) return;
@@ -700,6 +703,14 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (busy.has(agentId) && !standIn) continue;
         const [reviewer] = await db.select({ name: agents.name, paused: agents.paused, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, agentId));
         if (!reviewer || reviewer.paused || reviewer.retiredAt) continue;
+        // BOS-3701: checked first. A reviewer whose account is used up can't review until the reset: no chase wake (it
+        // would only be held), and the stall goes on the account's card naming the account, never the reviewer.
+        const usedUpHold = await usedUp.holdFor(agentId, t);
+        if (usedUpHold) {
+          await usedUp.noteHeld(ticket.companyId, usedUpHold, `"${ticket.title}": its ${r.kind} review waits because ${heldWords(usedUpHold)}.`);
+          done.add(agentId);
+          continue;
+        }
         // A run that ended after the request counts as the reviewer having looked; give it the usual
         // quiet time. A run that was cut off (interrupted, or lost by the server) never gave a verdict,
         // so it must not hold the re-wake back (DR-017, decision F).

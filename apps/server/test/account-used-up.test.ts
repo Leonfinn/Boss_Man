@@ -1,0 +1,283 @@
+// BOS-3701: a funding source the provider refused for a usage limit is "used up" until its reset. On 4-5 Dec 721 runs
+// started on one used-up Claude account and failed at once, and five "no verdict" alerts blamed the reviewers. These tests
+// replay that: after the first refusal no run starts on the account until the reset, one alert names the account and the
+// reset, held wakes start (spread out) at the reset, agents with an account that has room keep running, and the stall and
+// no-verdict sweeps name the account, not the agent.
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { and, eq, like, or } from "drizzle-orm";
+import type { RunnerCommand } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, failureSignatures, fundingSources, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { REVIEW_REASON } from "../src/services/scheduler.js";
+import { parseLimitReset, PROBE_MS, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView } from "../src/services/account-used-up.js";
+
+const START = new Date("2026-11-14T15:00:00Z"); // a Saturday
+const RESET = new Date("2026-11-16T15:00:00Z"); // Monday 15:00 UTC, as the refusal below states it
+const REFUSAL = "Claude Max: You've hit your weekly limit · resets Nov 16, 3pm (UTC)";
+const MIN = 60_000;
+const TOKEN = ["sk-ant-oat01", "MadeUpTestTokenNotReal0123456789abcdef"].join("-");
+
+describe("parseLimitReset: the reset time a refusal states", () => {
+  const at = new Date("2026-11-14T15:00:00Z");
+  it("reads a month, day and time, in the zone given (UTC when none is)", () => {
+    expect(parseLimitReset(REFUSAL, at)?.toISOString()).toBe(RESET.toISOString());
+    expect(parseLimitReset("You've hit your weekly limit · resets Nov 16, 3pm", at)?.toISOString()).toBe(RESET.toISOString());
+    // Europe/London is UTC+0 in December and UTC+1 in July.
+    expect(parseLimitReset("weekly limit · resets Dec 6, 2pm (Europe/London)", new Date("2026-12-05T12:00:00Z"))?.toISOString()).toBe("2026-12-06T14:00:00.000Z");
+    expect(parseLimitReset("weekly limit · resets Jul 6 at 2:30pm (Europe/London)", new Date("2026-07-05T12:00:00Z"))?.toISOString()).toBe("2026-07-06T13:30:00.000Z");
+  });
+  it("reads a time alone as the next one to come, a 24-hour time, an epoch and a relative time", () => {
+    expect(parseLimitReset("5-hour limit reached · resets 3pm", new Date("2026-11-14T16:00:00Z"))?.toISOString()).toBe("2026-11-15T15:00:00.000Z");
+    expect(parseLimitReset("session limit · resets 17:30 (UTC)", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
+    expect(parseLimitReset(`Claude AI usage limit reached|${at.getTime() / 1000 + 7200}`, at)?.toISOString()).toBe("2026-11-14T17:00:00.000Z");
+    expect(parseLimitReset("weekly usage limit reached, try again in 2h 30m", at)?.toISOString()).toBe("2026-11-14T17:30:00.000Z");
+  });
+  it("gives null rather than a guess", () => {
+    expect(parseLimitReset("You've hit your weekly limit · resets later", at)).toBeNull();
+    expect(parseLimitReset("weekly limit · resets 14", at)).toBeNull();
+    expect(parseLimitReset("weekly limit · resets 3pm (Mars/Olympus)", at)).toBeNull();
+    // More than 8 days ahead: no provider window is that long.
+    expect(parseLimitReset("weekly limit · resets Dec 30, 3pm", at)).toBeNull();
+    expect(parseLimitReset("You've hit your weekly limit", at)).toBeNull();
+  });
+});
+
+describe("usedUpLimit: which refusals use an account up", () => {
+  it("a weekly, 5-hour or usage limit does; a login, key, credit or short rate limit does not", () => {
+    expect(usedUpLimit("error: Claude Max: You've hit your weekly limit")).toEqual({ window: "the weekly limit" });
+    expect(usedUpLimit("error: 5-hour limit reached · resets 3pm")).toEqual({ window: "the 5-hour limit" });
+    expect(usedUpLimit("error: Ollama Cloud: weekly usage limit reached")).not.toBeNull();
+    expect(usedUpLimit("error: Rate limit exceeded, retry in 10s")).toBeNull();
+    expect(usedUpLimit("error: Invalid API key")).toBeNull();
+    expect(usedUpLimit("error: Your credit balance is too low")).toBeNull();
+    expect(usedUpLimit("error: tests failed")).toBeNull();
+    expect(usedUpLimit(null)).toBeNull();
+  });
+});
+
+describe("usedUpView: the hold, the spread after the reset and the probe", () => {
+  const held = { usedUpUntil: RESET, usedUpSince: START, usedUpResetKnown: true };
+  const wake = { id: "5b0f8a52-7a0e-4a3e-9d55-0c2b8f3f6a11", statusReason: `${USED_UP_PREFIX} waiting for Claude Max to reset at Mon 16 Nov 15:00 UTC` };
+  it("holds until the reset, then each held wake at its own place in a 10-minute spread; a new wake goes at once", () => {
+    expect(usedUpView(held, new Date(RESET.getTime() - MIN), wake)).toMatchObject({ state: "held", until: RESET });
+    const end = RESET.getTime() + spreadOffsetMs(wake.id);
+    if (end > RESET.getTime()) expect(usedUpView(held, RESET, wake)).toMatchObject({ state: "held", resetAt: RESET });
+    expect(usedUpView(held, new Date(end), wake)).toEqual({ state: "free" });
+    expect(usedUpView(held, RESET, { id: wake.id, statusReason: null })).toEqual({ state: "free" });
+  });
+  it("with no reset known, the probe time passing lets a probe through; never used up is free", () => {
+    expect(usedUpView({ ...held, usedUpResetKnown: false }, RESET)).toEqual({ state: "probe" });
+    expect(usedUpView({ usedUpUntil: null, usedUpSince: null, usedUpResetKnown: false }, RESET)).toEqual({ state: "free" });
+  });
+  it("spreads wakes across the 10 minutes", () => {
+    const offsets = ["a1", "b2", "c3", "d4", "e5", "f6"].map((x) => spreadOffsetMs(`0000000${x}-0000-4000-8000-000000000000`));
+    for (const o of offsets) expect(o >= 0 && o < SPREAD_MS).toBe(true);
+    expect(new Set(offsets).size).toBeGreaterThan(3);
+  });
+});
+
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+afterEach(async () => {
+  ctx?.release();
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+async function setup(opts: { secondAccount?: boolean } = {}) {
+  const { db, close } = await openPglite();
+  const clock = { t: new Date(START) };
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => new Date(clock.t) });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const commands: Extract<RunnerCommand, { type: "run.start" }>[] = [];
+  const release = built.runners.connect(reg.runnerId, (c) => {
+    if (c.type === "run.start") commands.push(c);
+    return true;
+  });
+  let seq = 0;
+  const endRun = (runId: string, error: string | null) => built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.t.toISOString(), event: { type: "run.ended", runId, stopReason: error ? null : "end_turn", error } });
+  const source = (await req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+  let second: { id: string } | null = null;
+  if (opts.secondAccount) {
+    // The owner's ranked list (BOS-383): Claude Max first, Claude Max 2 (with its own login) as the fallback.
+    const secretId = (await req("POST", "/api/secrets", { name: "Claude two", kind: "claude_oauth_token", value: TOKEN })).json().secret.id as string;
+    second = (await req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", secretId, fallbackRank: 2 })).json() as { id: string };
+    await db.update(fundingSources).set({ fallbackRank: 1 }).where(eq(fundingSources.id, source.id));
+  }
+  const hire = async (name: string) => (await req("POST", `/api/companies/${company.id}/agents`, { name })).json() as { id: string };
+  const rex = await hire("Rex");
+  const rod = await hire("Rod");
+  for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, a.id));
+  const tick = async () => {
+    await built.scheduler.slow();
+    return built.scheduler.tick();
+  };
+  const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, "%Claude Max%")));
+  return { ...built, db, close, req, company, ceo, rex, rod, source, second, commands, endRun, tick, clock, release, accountCards };
+}
+
+/** Polls until `check` returns true, with a deadline (no fixed sleep: GitHub's runners are several times slower). */
+async function waitUntil(what: string, check: () => Promise<boolean>, deadlineMs = 30_000) {
+  const end = Date.now() + deadlineMs;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+/** The CEO's review run starts and the account refuses it; waits for the account's card. */
+async function firstRefusal(c: NonNullable<typeof ctx>, error = REFUSAL) {
+  await c.scheduler.wake({ agentId: c.ceo.id, reason: REVIEW_REASON, note: "Review BOS-1" });
+  await c.tick();
+  const run = c.commands.at(-1)!;
+  await c.endRun(run.runId, error);
+  await waitUntil("the used-up account's card", async () => (await c.accountCards()).length === 1);
+  return run;
+}
+
+const heldUsedUp = (c: NonNullable<typeof ctx>) => c.db.select().from(wakes).where(and(eq(wakes.status, "deferred"), like(wakes.statusReason, `${USED_UP_PREFIX}%`)));
+
+describe("a used-up account (BOS-3701)", () => {
+  it("1. replaying 50 weekly-limit refusals: after the first no run starts on it until the reset, and one alert names the account and the reset", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c);
+    expect(c.commands).toHaveLength(1);
+    const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
+    expect(src).toMatchObject({ usedUpUntil: RESET, usedUpResetKnown: true, usedUpWindow: "the weekly limit" });
+
+    // 49 more runs that were already going on the account end on the same refusal, as on 4-5 Dec.
+    const team = [c.ceo, c.rex, c.rod];
+    for (let i = 0; i < 49; i++) {
+      const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: team[i % 3]!.id, fundingSourceId: c.source.id, startedAt: new Date(START.getTime() - MIN) }).returning();
+      await c.endRun(run!.id, REFUSAL);
+      await c.usedUp.afterRun(run!.id);
+    }
+    await waitUntil("all 50 refusals handled", async () => (await c.db.select().from(failureSignatures)).length === 50);
+
+    // And every kind of wake for the three agents, including reviews and alerts that skip the "nearly used up" hold.
+    for (const a of team) for (const reason of [REVIEW_REASON, "alert", "nudge"]) await c.scheduler.wake({ agentId: a.id, reason, note: `${reason} for ${a.id}` });
+    c.clock.t = new Date(START.getTime() + 2 * 3_600_000); // past BOS-463's made-up hour, still before the reset
+    await c.tick();
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    const held = await heldUsedUp(c);
+    expect(held.length).toBeGreaterThanOrEqual(3);
+    for (const w of held) {
+      expect(w.statusReason).toBe(`${USED_UP_PREFIX} waiting for Claude Max to reset at Mon 16 Nov 15:00 UTC`);
+      expect(w.notBefore?.toISOString()).toBe(RESET.toISOString());
+    }
+
+    // Exactly one alert names the account, and it says when it resets and how many agents wait.
+    const cards = await c.accountCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 3 agents are waiting.");
+    // The CEO is paid from the same account with nothing to fall back on, so no source has room for it: the owner gets it.
+    expect((cards[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_used_up_owner");
+    expect(cards[0]!.tier).toBe("owner");
+  });
+
+  it("2. a held wake starts at the reset, spread out, on the same account", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c);
+    for (const a of [c.ceo, c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(await heldUsedUp(c)).toHaveLength(3);
+
+    c.clock.t = new Date(RESET.getTime() - MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+
+    // At the reset each held wake takes its own place in the spread instead of all starting at once.
+    c.clock.t = new Date(RESET.getTime() + 1);
+    await c.tick();
+    const spread = (await heldUsedUp(c)).map((w) => w.notBefore!.getTime());
+    for (const at of spread) expect(at >= RESET.getTime() && at < RESET.getTime() + SPREAD_MS).toBe(true);
+
+    c.clock.t = new Date(RESET.getTime() + SPREAD_MS);
+    await c.tick();
+    expect(c.commands.length).toBeGreaterThan(1);
+    const [started] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
+    expect(started!.fundingSourceId).toBe(c.source.id);
+  });
+
+  it("2b. an agent whose ranked list has an account with room keeps running there", async () => {
+    const c = (ctx = await setup({ secondAccount: true }));
+    const first = await firstRefusal(c);
+    const [r1] = await c.db.select().from(runs).where(eq(runs.id, first.runId));
+    expect(r1!.fundingSourceId).toBe(c.source.id);
+    await c.scheduler.wake({ agentId: c.rex.id, reason: REVIEW_REASON, note: "Review BOS-2" });
+    await c.tick();
+    // Rex's review runs on Claude Max 2 (the CEO may also start, on the card, also on Claude Max 2).
+    const [r2] = await c.db.select().from(runs).where(eq(runs.agentId, c.rex.id));
+    expect(r2!.fundingSourceId).toBe(c.second!.id);
+    const after = await c.db.select().from(runs).where(and(eq(runs.fundingSourceId, c.source.id)));
+    expect(after).toHaveLength(1); // nothing else started on the used-up account
+    expect(await heldUsedUp(c)).toHaveLength(0);
+    // The CEO has room on Claude Max 2 too, so the one card goes to the CEO, not the owner.
+    const [card] = await c.accountCards();
+    expect((card!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_used_up");
+    expect(card!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. No agents are waiting");
+  });
+
+  it("2c. with no reset time given, one wake per account tries every 30 minutes, and a clean run ends the hold", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c, "Claude Max: You've hit your weekly limit");
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    expect((await heldUsedUp(c))[0]!.statusReason).toContain("no reset time given");
+
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(2); // the probe: one wake, not one per agent
+    const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
+    expect(src!.usedUpUntil!.getTime()).toBe(c.clock.t.getTime() + PROBE_MS);
+
+    // The probe works: the hold ends and the other wake starts within the spread (and after BOS-463's made-up "full"
+    // reading from the refusal expires, an hour after it, which still holds routine work until then).
+    await c.endRun(c.commands.at(-1)!.runId, null);
+    await waitUntil("the hold to end", async () => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!.usedUpSince === null);
+    c.clock.t = new Date(START.getTime() + 61 * MIN + SPREAD_MS);
+    await c.tick();
+    // The other two held wakes: the agent the probe didn't take, and the CEO's refused review, put back by BOS-1438.
+    expect(c.commands).toHaveLength(4);
+    expect(await heldUsedUp(c)).toHaveLength(0);
+  });
+
+  it("3. stall and no-verdict alerts for a reviewer held this way name the account, not the reviewer", async () => {
+    const c = (ctx = await setup());
+    await firstRefusal(c);
+    const project = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Site" })).json() as { id: string };
+    const t = (await c.req("POST", `/api/projects/${project.id}/tickets`, { title: "Needs review" })).json() as { id: string };
+    await c.db.update(tickets).set({ assigneeAgentId: c.rod.id, systemState: "review" }).where(eq(tickets.id, t.id));
+    c.clock.t = new Date(START.getTime() + 3 * 3_600_000);
+    const asked = new Date(c.clock.t.getTime() - 3 * 60 * MIN);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: c.rex.id, round: 1, createdAt: asked });
+    // Rex's review runs ended on the refusal, as the reviewers' did on 4-5 Dec, and he was woken about it 4 times.
+    for (const ago of [170, 130, 90, 50]) {
+      const [run] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.rex.id, fundingSourceId: c.source.id, startedAt: new Date(c.clock.t.getTime() - ago * MIN + MIN), endedAt: new Date(c.clock.t.getTime() - (ago - 1) * MIN), outcome: `error: ${REFUSAL}` }).returning();
+      await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.rex.id, reason: REVIEW_REASON, status: "launched", runId: run!.id, note: `- ${t.id} "Needs review": x`, createdAt: new Date(c.clock.t.getTime() - ago * MIN) });
+    }
+    await c.sweeps.run();
+
+    const blaming = await c.db.select().from(decisions).where(or(like(decisions.dedupeKey, "review-silent:%"), like(decisions.dedupeKey, "review-stall:%")));
+    expect(blaming).toHaveLength(0);
+    const cards = await c.accountCards();
+    expect(cards).toHaveLength(1);
+    const items =((cards[0]!.context as { items?: Array<{ question: string }> }).items ?? []).map((i) => i.question);
+    expect(items).toContain(`"Needs review": its code review waits because Claude Max is used up until Mon 16 Nov 15:00 UTC.`);
+    expect(JSON.stringify({ q: cards[0]!.question, items })).not.toContain("Rex");
+    // Said once, however often the sweep runs.
+    await c.sweeps.run();
+    const again = ((await c.accountCards())[0]!.context as { items?: Array<{ question: string }> }).items ?? [];
+    expect(again.filter((i) => i.question.includes("Needs review"))).toHaveLength(1);
+  });
+});
