@@ -39,7 +39,7 @@ If the network guard cannot start, Boss Man pauses the runner on purpose, with i
 2. Anywhere else, open **Settings → Server and runner → Runner**. Choose **Start runner** if it is stopped, or **Reconnect runner** if it is not. Reconnect gives the runner a new container, and work in progress carries on from where it stopped.
 3. Wait for it to say **Connected**.
 
-Do not use **Update runners** for this. That builds a new version of the runner, which takes longer and does not fix a stopped one.
+Do not use **Build and update runners** for this. That builds a new version of the runner, which takes longer and does not fix a stopped one.
 
 If the wizard lists a problem under **Not connected**, each problem has a **How to fix it** link. If it still will not connect, follow [The runner says Offline](/guides/troubleshooting#the-runner-says-offline-or-not-started-or-never-says-connected) in Troubleshooting, or tell the CEO in chat what the page says.
 
