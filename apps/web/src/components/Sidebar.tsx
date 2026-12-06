@@ -43,7 +43,7 @@ const BLOCKS: Entry[][] = [
         { id: "roadmap", label: "Roadmap", icon: Map },
         { id: "features", label: "Features", icon: Sparkles },
         { id: "feedback", label: "Feedback", icon: MessageCircle },
-        { id: "plan", label: "Plan", icon: ListChecks },
+        { id: "plan", label: "Dependencies", icon: ListChecks },
       ],
     },
     { id: "merge-queue", label: "Merge queue", icon: GitMerge },

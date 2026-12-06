@@ -11,7 +11,7 @@
 import { and, asc, eq, gt, inArray, isNotNull, lte } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, companies, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
+import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
 
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
@@ -84,6 +84,47 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
 }
 
 const outcomeWords = (t: Due) => (t.systemState === "done" ? (t.outcome === "cancelled" ? "was cancelled" : "is done") : `went to ${t.systemState}`);
+
+/** BOS-3690: the one option a report card offers. */
+export const REPORT_CARD_ACK = "Got it";
+
+/** The close a report card is deduped on: the time the ticket last changed state, so a second close of the same close adds no card. */
+const closeStamp = (t: typeof tickets.$inferSelect) => t.stateChangedAt.toISOString();
+
+/**
+ * BOS-3690 (cock-ups, 5 Dec): a report the owner asked for in chat finished, and they were told only in chat. The owner
+ * watches the Decisions queue for finished work, so a marked ticket that closes (done or cancelled) with no code of its
+ * own to merge, or with a wiki page to show, gets one plain "Got it" card naming the ticket, the page it wrote and any
+ * follow-ups. Boss Man raises it (no agent), owner-only, never urgent; one per close, deduped on the ticket and its
+ * close. The R52 chat wake is unchanged and does not wait on this. Returns the ids of the cards it raised.
+ */
+export async function raiseReportCard(db: Db, ticketId: string, now: Date = new Date()): Promise<string[]> {
+  const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+  if (!t?.reportInChatAt || t.systemState !== "done") return [];
+  const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
+  const due: Due = { ...t, ref: ticketRef(c?.prefix, t.number) ?? t.id.slice(0, 8) };
+  const pages = await db.select({ title: wikiPages.title, slug: wikiPages.slug }).from(wikiPages).where(and(eq(wikiPages.ticketId, t.id), eq(wikiPages.companyId, t.companyId), liveWikiPage)).limit(REPORTS_MAX);
+  // A code ticket with no page produced nothing the owner can read; its chat report stands. A noCode report always closes.
+  if (!t.noCode && !pages.length) return [];
+  const f = await factsOf(db, due);
+  const parts = [`${due.ref} "${t.title}" ${outcomeWords(due)}.`, ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []), ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : [])];
+  const [row] = await db
+    .insert(decisions)
+    .values({
+      companyId: t.companyId,
+      kind: "question",
+      question: parts.join(" "),
+      options: [REPORT_CARD_ACK],
+      recommendedOption: REPORT_CARD_ACK,
+      // Boss Man raises it itself: no raising agent, so no agent can answer it, and not a system card, so the CEO can't either.
+      tier: "owner",
+      dedupeKey: `report-ready:${t.id}:${closeStamp(t)}`,
+      context: { type: "report_ready", ticketId, ownerOnly: "owner_choice", ownerOnlyWhy: "the owner asked for this report and only they read the result", raisedAt: now.toISOString() },
+    })
+    .onConflictDoNothing()
+    .returning({ id: decisions.id });
+  return row ? [row.id] : [];
+}
 
 /** The chat prompt's section: what to report, and that the answer goes in this chat naming each reference. Empty when nothing is due. */
 export async function reportBackSection(db: Db, companyId: string, agentId: string, before: Date): Promise<string[]> {

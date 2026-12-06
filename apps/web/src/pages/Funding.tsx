@@ -6,6 +6,7 @@ import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
+import { NumberField, NumberFieldProblem, readNumber } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
@@ -78,6 +79,8 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
  * an unpriced provider's card reads as a bare $0.00 and a full bar, as if nothing was used. The owner banner names the
  * models; it is never a guess at a price. It applies to every provider, not only Ollama.
  */
+// The card's totals are run money; BOS-3377 shows its unpriced runs in the `UnpricedRuns` line just below them (the
+// models and their tokens), so the totals are never read as complete. The guard treats that line as this card's coverage.
 function UnpricedRuns({ s }: { s: FundingStatus }) {
   const u = s.unpricedRuns;
   if (!u || u.runs <= 0) return null;
@@ -326,12 +329,22 @@ function Trend({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
 
 /** The hold controls for a subscription: threshold, extra usage and which windows count (BOS-227). */
 function QuotaSettings({ s }: { s: FundingStatus }) {
-  const [holdAt, setHoldAt] = useState(Math.round((s.source.quotaHoldAt ?? 0.95) * 100));
+  // Kept as typed while editing (BOS-3679): the box never snaps, steps or refills on a keystroke. The server takes any
+  // whole percent from 80 to 100, checked on Save and said next to the box instead of silently replacing the value.
+  const [holdAtText, setHoldAtText] = useState(String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)));
+  const holdAt = Number(holdAtText);
+  const holdAtOk = holdAtText.trim() !== "" && Number.isInteger(holdAt) && holdAt >= 80 && holdAt <= 100;
+  const holdAtProblem = holdAtText.trim() === "" ? "Type a percentage from 80 to 100." : !Number.isInteger(holdAt) ? "Use a whole number from 80 to 100." : holdAt < 80 || holdAt > 100 ? "Use a whole number from 80 to 100." : null;
   const [overage, setOverage] = useState<"pause" | "urgent" | "all">(s.source.quotaOverage ?? "pause");
   const [off, setOff] = useState<string[]>(s.source.quotaDisabledWindows ?? []);
   const claude = s.source.provider === "anthropic";
   const synthetic = s.source.provider === "synthetic";
   const [rank, setRank] = useState<string>(s.source.fallbackRank ? String(s.source.fallbackRank) : "");
+  // Kept as typed and checked on Save (BOS-3679): empty means "keep this account out of the list", a whole number from
+  // 1 to 10 is a place in the order, and anything else is said next to the box instead of quietly saving as no rank.
+  const rankNum = readNumber(rank);
+  const rankOk = rank.trim() === "" || (rankNum !== undefined && Number.isInteger(rankNum) && rankNum >= 1 && rankNum <= 10);
+  const rankProblem = rank.trim() === "" || rankOk ? null : "Use a whole number from 1 to 10, or leave it empty to take this account out of the list.";
   const [secretId, setSecretId] = useState<string>(s.source.secretId ?? "");
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
   const [saved, setSaved] = useState(false);
@@ -339,8 +352,9 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
   const save = async () => {
     setError(null);
+    if (!holdAtOk || !rankOk) return;
     try {
-      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank ? Number(rank) : null, secretId: secretId || undefined } : {}) } });
+      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank.trim() === "" ? null : Math.round(rankNum as number), secretId: secretId || undefined } : {}) } });
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (err) {
@@ -353,11 +367,16 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
       <span style={{ fontWeight: 600, fontSize: 13 }}>When the subscription is nearly used up</span>
       {/* Each label sits above its control: side by side they crush the label and push the select out of the card. */}
       <label className="field-stack">
-        <span>Hold routine work at</span>
+        <span>Hold routine work at (80–100)</span>
         <span className="field-inline">
-          <input aria-label="Hold routine work at this percentage" type="number" min={80} max={100} value={holdAt} onChange={(e) => setHoldAt(Math.max(80, Math.min(100, Number(e.target.value) || 95)))} style={{ width: 96 }} />
+          <NumberField aria-label="Hold routine work at this percentage" value={holdAtText} onChange={setHoldAtText} style={{ width: 96 }} aria-invalid={holdAtProblem ? true : undefined} aria-describedby={holdAtProblem ? "hold-at-error" : undefined} />
           <span>%</span>
         </span>
+        {holdAtProblem && (
+          <span id="hold-at-error" role="alert" className="error" style={{ fontSize: 12 }}>
+            {holdAtProblem}
+          </span>
+        )}
       </label>
       {/* The same setting as Claude's extra usage (BOS-227): Synthetic spends paid top-up credit once the weekly allowance is used (BOS-934). */}
       <label className="field-stack">
@@ -409,7 +428,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span style={{ fontWeight: 600, fontSize: 13 }}>Switch between Claude accounts</span>
           <label className="field-stack">
             <span>Order (1 is used first; leave empty to keep this account out of the list)</span>
-            <input aria-label="Claude account order" type="number" min={1} max={10} value={rank} onChange={(e) => setRank(e.target.value)} style={{ width: 96 }} />
+            <NumberField aria-label="Claude account order" value={rank} onChange={setRank} style={{ width: 96 }} aria-invalid={rankProblem ? true : undefined} aria-describedby={rankProblem ? "claude-order-error" : undefined} />
+            <NumberFieldProblem id="claude-order-error" problem={rankProblem} />
           </label>
           <label className="field-stack">
             <span>Login for this account</span>
@@ -426,7 +446,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
         </div>
       )}
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <button type="button" className="btn" onClick={() => void save()}>
+        <button type="button" className="btn" onClick={() => void save()} disabled={!holdAtOk || !rankOk}>
           Save
         </button>
         {saved && <span className="muted" style={{ fontSize: 12 }}>Saved.</span>}
@@ -696,7 +716,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
       {(budgets.data?.length ?? 0) > 0 && (
         <section aria-labelledby="budget-limits-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
-            Spending limits
+            Caps for companies
           </h2>
           <div className="table-wrap">
             <table>

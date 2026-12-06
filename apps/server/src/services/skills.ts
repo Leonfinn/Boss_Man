@@ -326,19 +326,57 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   /**
    * BOS-3662: the guard and the download must see the same addresses. Each host is resolved once and kept for
    * 60 s; that same answer is what a connection may use, and only while every address in it is public.
+   * BOS-3610: a failed DNS lookup is not a private answer. The old guard read both as "isn't a public address", so
+   * one slow lookup among the hundreds a big skill makes refused a real public host. A lookup that fails is tried
+   * again (up to 3 times); one that still fails stays refused (fail closed), but says so.
    */
-  // shortcut: lost on restart, harmless because a fresh process just resolves each host again (BOS-3662).
+  type HostVerdict = { ok: true } | { ok: false; why: "private"; address: string } | { ok: false; why: "lookup"; code: string };
+  // Only an answer with every address public is kept, never a refusal or a failure, so a fixed DNS answer counts at once.
+  // shortcut: one entry per distinct public host a skill link or redirect named, cleared past 200 entries; lost on restart, harmless because a fresh process just resolves each host again (BOS-3662).
   const hostCache = new Map<string, { at: number; addrs: string[] }>();
   const HOST_TTL_MS = 60_000;
+  const LOOKUP_TRIES = 3;
+  const NO_RETRY = new Set(["ENOTFOUND", "ENODATA"]);
+  const codeOf = (e: unknown) => String((e as { code?: unknown }).code ?? (e instanceof Error ? e.message : "error")).slice(0, 40);
+
+  /** The host's addresses, from the 60 s answer if there is one; throws (with a `code`) when the lookup still fails after the tries. */
   async function publicAddresses(host: string): Promise<string[]> {
     const h = host.replace(/^\[|\]$/g, "");
     if (isIP(h)) return [h];
     if (!lookup) return [];
     const hit = hostCache.get(h);
     if (hit && Date.now() - hit.at < HOST_TTL_MS) return hit.addrs;
-    const addrs = await lookup(h);
-    hostCache.set(h, { at: Date.now(), addrs });
+    let addrs: string[];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        addrs = await lookup(h);
+        break;
+      } catch (e) {
+        if (attempt >= LOOKUP_TRIES || NO_RETRY.has(codeOf(e))) throw Object.assign(new Error(`lookup of ${h} failed`), { code: codeOf(e) });
+        await new Promise((r) => setTimeout(r, 200 * attempt));
+      }
+    }
+    if (addrs.length && !addrs.some(isPrivateAddress)) {
+      if (hostCache.size >= 200) hostCache.clear();
+      hostCache.set(h, { at: Date.now(), addrs });
+    }
     return addrs;
+  }
+
+  /** Loopback, private, link-local and other addresses a public skill link has no business on; names the first one found. */
+  async function checkHost(host: string): Promise<HostVerdict> {
+    // No lookup means a test injected its own fetch (no real DNS): the address check is skipped, as before.
+    if (!lookup && !isIP(host.replace(/^\[|\]$/g, ""))) return { ok: true };
+    let addrs: string[];
+    try {
+      addrs = await publicAddresses(host);
+    } catch (e) {
+      return { ok: false, why: "lookup", code: codeOf(e) };
+    }
+    // An empty answer is refused too: a host with no address has nothing to prove it public.
+    if (!addrs.length) return { ok: false, why: "private", address: "" };
+    const bad = addrs.find(isPrivateAddress);
+    return bad !== undefined ? { ok: false, why: "private", address: bad } : { ok: true };
   }
 
   /**
@@ -368,9 +406,12 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
-      // No lookup means a test injected its own fetch (no real DNS): the address check is skipped, as before.
-      const addrs = lookup ? await publicAddresses(u.hostname).catch(() => null) : null;
-      if (lookup && (!addrs || !addrs.length || addrs.some(isPrivateAddress))) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      const verdict = await checkHost(u.hostname);
+      if (!verdict.ok && verdict.why === "private") {
+        const literal = isIP(u.hostname.replace(/^\[|\]$/g, ""));
+        throw new SkillError(400, `${u.host} isn't a public address${literal || !verdict.address ? "" : ` (it resolves to ${verdict.address}, a private or reserved address; a DNS proxy that answers with made-up addresses can cause this)`}; skill links must point to the public internet.`);
+      }
+      if (!verdict.ok) throw new SkillError(502, NO_RETRY.has(verdict.code) ? `${u.host} has no address (${verdict.code}); check the link.` : `Couldn't look up ${u.host} (${verdict.code}), so it wasn't fetched. That is a DNS problem on this server, not the link; try again in a minute.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
       const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };

@@ -15,6 +15,8 @@ import { shrinkPicture } from "./picture-shrink.js";
 import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
+import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
+import { servedByKind } from "./served-account.js";
 
 export class AgentError extends Error {
   constructor(
@@ -199,7 +201,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
   async function validateModelConfig(companyId: string, input: { harness?: string; provider?: string; model?: string | null; fundingSourceId?: string | null }): Promise<AgentModelConfig> {
     const harness = input.harness?.trim() ?? "";
     const provider = input.provider?.trim() ?? "";
-    const model = input.model?.trim() ?? "";
+    let model = input.model?.trim() ?? "";
     const fundingSourceId = input.fundingSourceId?.trim() ?? "";
     if (!harness) throw new AgentError(422, `Choose a harness: ${HARNESSES.map((h) => `${h.label} (${h.value})`).join(", ")}. Call model_options to see the choices.`);
     if (!HARNESSES.some((h) => h.value === harness)) throw new AgentError(422, `There's no harness called ${harness}. Choose one of: ${HARNESSES.map((h) => `${h.label} (${h.value})`).join(", ")}.`);
@@ -225,7 +227,15 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       const offered = [...(catalog.runner[harness]?.models ?? []), ...(catalog.api.find((a) => a.fundingSourceId === fundingSourceId)?.models ?? [])].filter((m) => m.value !== "default");
       // Infinite mode is always a valid choice for OpenCode on a Synthetic plan (BOS-279), list or no list.
       const infiniteOk = harness === "opencode" && provider === "synthetic" && isInfiniteModel(model);
-      const known = infiniteOk || offered.some((m) => m.value === model) || (harness === "claude" && isClaudeModel(model));
+      const listed = (value: string) => offered.some((m) => m.value === value);
+      // An Ollama account is not judged by the runner's list (BOS-3716): that list names only the Ollama Cloud models
+      // (`ollama-cloud/…`); a model the account pulled itself (`qwen3:8b`, `ollama/…`) is never in it, and a source with
+      // no model list of its own must take a typed ID, as model_options says. Only an `ollama-cloud/…` name is checked.
+      // A bare name the list holds as an Ollama Cloud model ("mistral-large-4") is stored under that full name, the one
+      // OpenCode runs, so the owner can type what Ollama's own page calls it.
+      if (provider === "ollama" && harness === "opencode" && !model.includes("/") && !listed(model) && listed(`ollama-cloud/${model}`)) model = `ollama-cloud/${model}`;
+      const ollamaOwn = provider === "ollama" && !model.toLowerCase().startsWith("ollama-cloud/");
+      const known = infiniteOk || ollamaOwn || listed(model) || (harness === "claude" && isClaudeModel(model));
       if (offered.length && !known) throw new AgentError(422, `That model (${model}) isn't in the list for ${harnessLabel(harness)} on ${source.name}. Call model_options to see the valid models.`);
     }
     return { harness, provider, model, fundingSourceId, fundingSourceName: source.name };
@@ -237,6 +247,12 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
    */
   function offerInfinite(agentKind: string, models: ModelChoice[]) {
     return agentKind === "opencode" && !models.some((m) => isInfiniteModel(m.value)) ? [...models, INFINITE_MODEL_CHOICE] : models;
+  }
+
+  /** Said where a source has no model list (BOS-3716): the reason, and the one way forward, a typed model ID. */
+  function noListNote(provider: string, why: string) {
+    const typed = provider === "ollama" ? `Type the model ID: an Ollama Cloud model as ollama-cloud/<name>, or a model your own Ollama has pulled by its name.` : `Type the full model ID, starting with "synthetic/".`;
+    return `No model list for this ${providerLabel(provider)} source: the runner has sent ${why}. Use Refresh models on the Agents page to ask the runner again. ${typed}`;
   }
 
   /** Valid choices for the CEO, with the same names the Agents page shows, and what each agent runs on now. */
@@ -257,9 +273,9 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       .filter((s) => !apiIds.has(s.id) && (s.provider === "ollama" || s.provider === "synthetic"))
       .map((s) => {
         const models = (catalog.runner.opencode?.models ?? []).filter((m) => m.value !== "default" && !modelFitProblem("opencode", s.provider, m.value));
-        return { fundingSourceId: s.id, name: s.name, provider: s.provider, providerLabel: providerLabel(s.provider), models, error: null };
-      })
-      .filter((s) => s.models.length > 0);
+        // An empty list is said plainly, never an empty answer (BOS-3716): why, and that a typed ID still works.
+        return { fundingSourceId: s.id, name: s.name, provider: s.provider, providerLabel: providerLabel(s.provider), models, error: models.length ? null : noListNote(s.provider, catalog.runner.opencode ? "an empty OpenCode list" : "no OpenCode list yet") };
+      });
     return {
       current,
       harnesses: HARNESSES.map((h) => ({ value: h.value, label: h.label })),
@@ -762,6 +778,16 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .select({ total: sql<number>`count(*)::int`, posted: sql<number>`(count(*) filter (where ${paAnswers.outcome} = 'posted'))::int`, wrong: sql<number>`(count(*) filter (where ${paAnswers.verdict} = 'wrong'))::int` })
         .from(paAnswers)
         .where(eq(paAnswers.companyId, companyId));
+      // BOS-3381: how much of each agent's month money has a price, so the "this month" figure names unpriced runs
+      // instead of counting them as $0. One query for every agent's month window, split in code by the one rule.
+      // Subscription use isn't money (as the `money` total), so it is left out, or a plan run on an unpriced model
+      // would raise a false note beside a correct API figure.
+      const perAgentCostCheck = await db
+        .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .from(runs)
+        .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`))
+        .groupBy(runs.agentId, runs.costCheck, runs.model);
+      const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
       return rows
         .map(({ a, funding, fundingKind }) => {
           const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));
@@ -786,6 +812,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
               costMicros: Number(money.find((m) => m.agentId === a.id)?.micros ?? 0),
               runs: used.find((u) => u.agentId === a.id)?.runs ?? 0,
               tokens: Number(used.find((u) => u.agentId === a.id)?.tokens ?? 0),
+              // BOS-3381: how much of this agent's month money has a price, so the figure never shows an incomplete total.
+              costCoverage: coverageOf(a.id),
             },
           };
         })

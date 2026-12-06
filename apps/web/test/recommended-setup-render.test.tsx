@@ -59,7 +59,7 @@ const setup: RecommendedSetup = {
     item({ key: "job:feature-review", kind: "job", title: "Start the regular job: Feature review (every 48 hours)", what: "Starts a ticket that reopens itself on a schedule and is given to the Product Manager, and makes the wiki page \"Feature review log\".", canApply: false, blockedBy: "Needs a Product Manager first. Hire the starter team above." }),
     item({ key: "toggle:codeRules", kind: "toggle", title: "Starter rules: the code rules: recommended On", what: "Now Off. Starter rules cover scratch copies, branches, gate faults and checks. Apply sets it to On." }),
     item({ key: "rule:abc", kind: "rule", title: "Remove a company rule that built-in guidance now repeats", what: "Built-in guidance every agent reads already says this. Remove takes the line out of your company rules; Undo puts it back.", lines: ["In progress is only for work you are doing right now. If your ticket waits on another ticket, add a waits-on link.", "Built-in: In progress is only for work you are doing right now."] }),
-    item({ key: "toggle:mergeTrain", kind: "toggle", title: "Merge train and waiting for GitHub CI: recommended Off", what: "Now On. Apply sets it to Off.", status: "applied" }),
+    item({ key: "toggle:mergeTrain", kind: "toggle", title: "Merge approved work in order and wait for GitHub CI: recommended Off", what: "Now On. Apply sets it to Off.", status: "applied" }),
   ],
 };
 const none: RecommendedSetup = { purpose: "code", items: [] };

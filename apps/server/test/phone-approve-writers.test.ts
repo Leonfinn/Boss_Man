@@ -128,6 +128,7 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/watchdog.ts": { counts: { raise: 1 }, why: "the Scrum Master's raise_decision always blocks its ticket (ticketId, blocker)" },
   "src/services/agents.ts": { counts: { insert: 6 }, why: "kind approval: hire, model_change, instructions, team_plan, rename, standing_rules (CEO rules change)" },
   "src/services/alert-ladder.ts": { counts: { insert: 1 }, why: "tier ceo with a ladder key" },
+  "src/services/chat-report-back.ts": { counts: { insert: 1, question: 1 }, why: "raiseReportCard (BOS-3690): the report-ready card raised when an asked-for-in-chat ticket closes (kind question, tier owner, no raising agent, one \"Got it\" option, deduped on ticket and close; never phone-approved against the chat wake)" },
   "src/services/ci-identity-card.ts": { counts: { todo: 1 }, why: "the second-account token card (BOS-2285): an owner to-do (type owner_todo, steps, ownerMustDo, no raising agent), once per company" },
   "src/services/decisions.ts": {
     counts: { insert: 15, question: 11, todo: 2 },

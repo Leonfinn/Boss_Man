@@ -13,6 +13,8 @@
 //   (`guardedBy`); either way the entry's real banned example must be caught, and its answering function must exist.
 // - The card lint (checkAsk in apps/server/src/services/card-check.ts) refuses an agent's or the CEO's card that uses the
 //   banned wording of an entry with `cardLint: true`, quoting the owner's ruling back.
+// - BOS-3695: the ticket-text lint (settledFactRefusal, how: "ticket") refuses the same wording on create_ticket,
+//   update_ticket and ticket_reply, where the next wrong line is written. Entries opt in with `ticketLint: true`.
 // - scripts/check-guards.sh settled-facts (also in `all`) runs the guard in under a minute.
 //
 // Adding a ruling: one entry here, nothing else. Quote the owner exactly (≥ 20 characters) with the date and where they
@@ -44,6 +46,10 @@ export type SettledFact = {
   scan: SettledFactScan[];
   /** Refuse the banned wording on owner cards too (agent and CEO cards). */
   cardLint: boolean;
+  /** BOS-3695: refuse it on create_ticket, update_ticket and ticket_reply text too (title, body, reply). */
+  ticketLint?: boolean;
+  /** BOS-3695: single files the ruling names outside the `scan` folders, read as the reader sees them (e.g. README.md). */
+  alsoScan?: string[];
   /** Current text that matches a banned shape without its meaning: repo path, the text run, and why. */
   allowed: Array<{ file: string; text: string; why: string }>;
   /** An older guard that already scans for this ruling with its own allowed list; the generic scan skips this entry. */
@@ -147,6 +153,33 @@ export const SETTLED_FACTS: SettledFact[] = [
     cardLint: true,
     allowed: [],
   },
+  {
+    id: "promo-video-silent",
+    fact: "The promo video is silent (no sound, music or voice-over); say it is silent, or give its measured facts, and never call it one with sound.",
+    ownerWords: "there is no sound to the video?",
+    ruledOn: "2026-12-05",
+    source: "owner, 5 Dec on the cock-ups log (engineering/boss-man-cock-ups-from-4-dec-2026-evening), a repeat of 15 Nov (BOS-1457); the CEO wrote \"with sound\" in a ticket (BOS-3693), the 15 Nov answer says the video was always meant to be silent; BOS-3695 keeps it",
+    banned: [
+      // "promo video with sound", "full video with audio", "tour with music": the video named as having sound.
+      // "with subtitles" and "the silent video" do not match, so saying it is silent is never refused.
+      /\b(?:promo|video|tour|clip|film|mp4)\b[^.\n]{0,40}?\bwith (?:sound|audio|music|voice-?over)\b/i,
+      // "with sound" named first, then the video: "the video, with sound, …", "silent? no, with audio."
+      /\bwith (?:sound|audio|music|voice-?over)\b[^.\n]{0,40}?\b(?:promo|video|tour|clip|film|mp4)\b/i,
+    ],
+    bannedExample: { file: "README.md", text: "**Watch the full video with sound:**" },
+    answeredBy: { file: "scripts/media-facts.mjs", name: "mediaFacts" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    ticketLint: true,
+    alsoScan: ["README.md"],
+    allowed: [
+      {
+        file: "docs/28-browser-checks.md",
+        text: 'the README once said "with sound" about a video that had no audio track (BOS-1569)',
+        why: "this guide explains the ruling and quotes the old mistaken line as a cautionary example; it is not a claim about the video",
+      },
+    ],
+  },
 ];
 
 /** The entry with this id; throws on a typo so a caller can't silently read nothing. */
@@ -177,16 +210,21 @@ export function settledFactHits(text: string, which: (f: SettledFact) => boolean
 }
 
 /**
- * The card lint's refusal (BOS-3243) when owner card text uses wording the owner has ruled out, or null. Only entries
- * with `cardLint` are checked. Not overridable: the owner has already ruled.
+ * The rejection when owner card text (the default), or with `how: "ticket"` the title, body or reply of a ticket, uses
+ * wording the owner has ruled out, or null. Cards check entries with `cardLint` (BOS-3243); ticket text checks entries
+ * with `ticketLint` (BOS-3695). Not overridable: the owner has already ruled.
  */
-export function settledFactRefusal(texts: Array<string | null | undefined>): string | null {
+export function settledFactRefusal(texts: Array<string | null | undefined>, opts: { how?: "card" | "ticket" } = {}): string | null {
   const text = texts.filter(Boolean).join("\n");
   if (!text) return null;
-  const hits = settledFactHits(text, (f) => f.cardLint);
+  const ticket = opts.how === "ticket";
+  const hits = settledFactHits(text, (f) => (ticket ? f.ticketLint === true : f.cardLint));
   const seen = new Set<string>();
   const parts = hits
     .filter((h) => (seen.has(h.fact.id) ? false : (seen.add(h.fact.id), true)))
     .map((h) => `It says "${h.match}". The owner settled this on ${h.fact.ruledOn}: "${h.fact.ownerWords}". ${h.fact.fact} (settled fact ${h.fact.id}; the words come from ${h.fact.answeredBy.name})`);
-  return parts.length ? `This card uses wording the owner has ruled out. ${parts.join(" ")} Rewrite it and raise the card again.` : null;
+  if (!parts.length) return null;
+  return ticket
+    ? `This ticket text uses wording the owner has ruled out. ${parts.join(" ")} Reword it and make the call again.`
+    : `This card uses wording the owner has ruled out. ${parts.join(" ")} Rewrite it and raise the card again.`;
 }

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { stateWords, ticketStage } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
-import { api, type Company } from "../api";
+import { api, type Company, type PricedCoverage } from "../api";
+import { MoneyFigure } from "../components/MoneyFigure";
 import { usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Loader } from "../components/Loader";
@@ -110,7 +111,7 @@ const WAIT_LABEL: Record<WaitState, string> = {
   blocked: stateWords("blocked"),
   merging: "Merging",
 };
-type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[] };
+type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage };
 
 /** "45m", "3.5h", "2d"; a dash for no number. */
 export function span(ms: number | null) {
@@ -122,7 +123,6 @@ export function span(ms: number | null) {
   return `${Math.round(h / 24)}d`;
 }
 const pct = (n: number | null) => (n === null ? "–" : `${Math.round(n * 100)}%`);
-const dollars = (micros: number | null) => (micros === null ? "–" : `$${(micros / 1_000_000).toFixed(2)}`);
 const LEVER: Record<string, string> = { playbook: "Playbook", lesson: "Brief lesson", instructions: "Instructions", review_policy: "Review policy", watchdog: "Watchdog", model: "Model", thinking: "Thinking level" };
 const STATUS: Record<ChangeRow["status"], string> = { proposed: "Waiting for an answer", applied: "Applied", skipped: "Skipped", kept: "Kept", reverted: "Reverted" };
 const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
@@ -199,15 +199,15 @@ function StateWaitsSection({ w }: { w: StateWaits }) {
   );
 }
 
-function StatsCells({ s }: { s: Stats }) {
+function StatsCells({ s, coverage }: { s: Stats; coverage?: PricedCoverage }) {
   return (
     <>
       <td>{s.done}</td>
       <td>{pct(s.firstPassRate)}</td>
       <td>{s.meanRework === null ? "–" : s.meanRework.toFixed(1)}</td>
       <td>{span(s.medianCycleMs)}</td>
-      <td>{dollars(s.ownCostPerDoneMicros)}</td>
-      <td>{dollars(s.costPerDoneMicros)}</td>
+      <td>{s.ownCostPerDoneMicros === null ? "–" : <MoneyFigure micros={s.ownCostPerDoneMicros} coverage={coverage} />}</td>
+      <td>{s.costPerDoneMicros === null ? "–" : <MoneyFigure micros={s.costPerDoneMicros} coverage={coverage} />}</td>
       <td>{s.watchdogFlags}</td>
       <td>{pct(s.overrideShare)}</td>
     </>
@@ -221,12 +221,12 @@ const pc = (n: number | null) => (n === null ? "" : Math.round(n * 1000) / 10);
 const one = (n: number | null) => (n === null ? "" : Math.round(n * 10) / 10);
 
 const STATS_HEAD = ["Done", "Right first time (%)", "Rework rounds", "Time to finish (min)", "Own cost ($)", "Ticket cost ($)", "Watchdog flags", "Answers changed (%)"];
-const statsRow = (s: Stats) => [s.done, pc(s.firstPassRate), one(s.meanRework), mins(s.medianCycleMs), usd(s.ownCostPerDoneMicros), usd(s.costPerDoneMicros), s.watchdogFlags, pc(s.overrideShare)];
+const statsCsvRow = (s: Stats) => [s.done, pc(s.firstPassRate), one(s.meanRework), mins(s.medianCycleMs), usd(s.ownCostPerDoneMicros), usd(s.costPerDoneMicros), s.watchdogFlags, pc(s.overrideShare)];
 
 export function rolesCsv(d: Scorecard, showAgents: boolean): string {
   return showAgents
-    ? buildCsv(["Agent", "Role", ...STATS_HEAD], d.byAgent.map((a) => [a.name, label(a.role), ...statsRow(a)]))
-    : buildCsv(["Role", "Agents", ...STATS_HEAD], d.byRole.map((r) => [label(r.role), r.agents, ...statsRow(r)]));
+    ? buildCsv(["Agent", "Role", ...STATS_HEAD], d.byAgent.map((a) => [a.name, label(a.role), ...statsCsvRow(a)]))
+    : buildCsv(["Role", "Agents", ...STATS_HEAD], d.byRole.map((r) => [label(r.role), r.agents, ...statsCsvRow(r)]));
 }
 
 export function handoffsCsv(d: Scorecard): string {
@@ -428,7 +428,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
                         <td>{pct(w.firstPassRate)}</td>
                         <td>{w.meanRework === null ? "–" : w.meanRework.toFixed(1)}</td>
                         <td>{span(w.medianCycleMs)}</td>
-                        <td>{dollars(w.costPerDoneMicros)}</td>
+                        <td>{w.costPerDoneMicros === null ? "–" : <MoneyFigure micros={w.costPerDoneMicros} coverage={d.pricedCoverage} />}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -467,7 +467,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
                               <td>
                                 {a.name} <small className="muted">{a.title ?? label(a.role)}</small>
                               </td>
-                              <StatsCells s={a} />
+                              <StatsCells s={a} coverage={d.pricedCoverage} />
                             </tr>
                           ))
                         : d.byRole.map((r) => (
@@ -475,7 +475,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
                               <td>
                                 {label(r.role)} <small className="muted">{r.agents} {r.agents === 1 ? "agent" : "agents"}</small>
                               </td>
-                              <StatsCells s={r} />
+                              <StatsCells s={r} coverage={d.pricedCoverage} />
                             </tr>
                           ))}
                     </tbody>
@@ -620,7 +620,7 @@ export function Workflow({ company }: { company: Company | undefined }) {
                         <td>{r.done}</td>
                         <td>{span(r.p50CycleMs)}</td>
                         <td>{span(r.p85CycleMs)}</td>
-                        <td>{dollars(r.meanCostMicros)}</td>
+                        <td>{r.meanCostMicros === null ? "–" : <MoneyFigure micros={r.meanCostMicros} coverage={d.pricedCoverage} />}</td>
                         <td>{r.meanRework === null ? "–" : r.meanRework.toFixed(1)}</td>
                       </tr>
                     ))}

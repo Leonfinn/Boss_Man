@@ -176,7 +176,7 @@ export function AlertDestinations() {
       <h2 id="alert-destinations-h" style={{ fontSize: 17, fontWeight: 600 }}>
         Other places to send alerts
       </h2>
-      <MoreAbout lead="Send alerts to Slack, Discord or any web address that takes a webhook. Off until you add one.">
+      <MoreAbout section="Other places to send alerts" lead="Send alerts to Slack, Discord or any web address that takes a webhook. Off until you add one.">
         <li>The address is kept like a password: after you save it, only its last 4 characters show.</li>
         <li>It must start with https://. An address on your own network is refused unless you tick the box.</li>
         <li>A send that fails is tried once more a minute later. After 3 days of failures in a row the place switches itself off and Boss Man tells you once.</li>

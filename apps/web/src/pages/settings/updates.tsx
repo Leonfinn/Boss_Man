@@ -221,6 +221,18 @@ export function trialRunnerLine(ru: SelfDeployView["runnerUpdate"], pressBlocked
     : "No runner update needed: the runners were already built from a version that has everything this one runs.";
 }
 
+/**
+ * BOS-3720: the "Update ready" panel's runner sentence. The card offers "Deploy, then update runners after the trial"
+ * first and recommends it whenever the one rule says needed or can't tell; this says the same in the server's own words,
+ * so the panel and the card can't disagree. Not needed says so plainly; no answer says nothing.
+ */
+export function runnerReadyLine(ru: SelfDeployView["runnerUpdate"]): string {
+  if (!ru) return "";
+  if (ru.state === "not_needed") return " Runners don't need updating for this one.";
+  // Same words as the card's own answer (DEPLOY_AND_RUNNERS in the server's decisions.ts).
+  return ` ${ru.words} Choose "Deploy, then update runners after the trial" on the card to have it start by itself once the trial ends.`;
+}
+
 /** BOS-2672: the reply to a Build and update runners press that was queued. The status box says when it starts, once. */
 export const RUNNER_QUEUED_REPLY = "Runner update queued; the status above says when it starts.";
 /** BOS-2859: the reply to a press that went ahead now. The press is the approval (no card); the status box shows its progress. */
@@ -262,8 +274,8 @@ export function ago(iso: string, now: number): string {
 
 /** The host's failure messages in plain words (BOS-1214). The raw text always stays under "What the host said". */
 export const PLAIN_REASONS: { match: RegExp; reason: string }[] = [
-  { match: /smoke test .*failed/i, reason: "the new version failed its first check (the setup page didn't answer)" },
-  { match: /did not come up as a standby/i, reason: "the new version didn't start in time" },
+  { match: /smoke test .*failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
+  { match: /did not come up as a standby/i, reason: "the update didn't start in time" },
   { match: /migration (?:failed|stopped)|The migration failed/i, reason: "the database update failed and was undone; your data is unchanged" },
   { match: /^Rejected: the request file/i, reason: "the request was damaged and refused; nothing changed" },
   { match: /^Rolled back to /i, reason: "a check failed during the trial, so Boss Man switched back" },
@@ -493,7 +505,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     return {
       tone: "blue",
       tag: "In trial",
-      say: `The new version is live and on trial until ${atTime(view.trial.endsAt)}, ${inAbout(view.trial.endsAt, now)}.`,
+      say: `The update is live and on trial until ${atTime(view.trial.endsAt)}, ${inAbout(view.trial.endsAt, now)}.`,
       // BOS-3079: the trial's end is said once, in `say`. The wait's line (BOS-420) is the standby window ending at the same
       // time, so it is not shown again here; only what is held back meanwhile is added, once.
       more: `Boss Man watches it and switches back by itself if a check fails. You don't need to do anything.${w ? " Meanwhile new merge checks wait and fewer runs start." : ""}`,
@@ -504,7 +516,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     };
   }
   if (w)
-    return { tone: "blue", tag: "In trial", say: "The new version is live and its standby window is running.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
+    return { tone: "blue", tag: "In trial", say: "The update is live and its standby window is running.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
 
   // 6. Update ready.
   if (offered) {
@@ -518,7 +530,9 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
       tone: "blue",
       tag: "Update ready",
       say: n > 0 ? `A server update with ${plural(n, "change", "changes")} is ready.` : "A server update is ready.",
-      more: `Pages keep working while it goes in, about 5 minutes. A 15-minute trial follows; if a check fails, Boss Man switches back by itself.${view.available?.runnerChanged ? " This one also needs a runner update: after it goes in, press Build and update runners under Other actions." : ""}`,
+      // BOS-3720: the panel says the runner answer in the server's own words (runnerUpdateNeed), the same answer the
+      // card offers the combined action for, never "may also need". Needed or can't tell: point at the combined answer.
+      more: `Pages keep working while it goes in, about 5 minutes. A 15-minute trial follows; if a check fails, Boss Man switches back by itself.${runnerReadyLine(view.runnerUpdate ?? null)}`,
       next: when_ || null,
       primary: waitOnHold ? null : { id: "review-deploy", label: "Review and deploy", blue: true, disabled: rateLimited, hint: when_ || undefined },
       normal: waitOnHold ? [{ id: "review-deploy-normal", label: "Review and deploy anyway" }, ...queueNormal] : queueNormal,
