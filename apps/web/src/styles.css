@@ -190,6 +190,8 @@ p { margin: 0; }
 .tag.red { --dot: var(--red-ink); background: var(--red-soft); color: var(--red-ink); }
 .tag.amber { --dot: var(--amber-ink); background: var(--amber-soft); color: var(--amber-ink); }
 .tag.green { --dot: var(--green-ink); background: var(--green-soft); color: var(--green-ink); }
+/* BOS-3630: a tag that is a link (the Watchdog health pill) is a tap target, so it is at least 24 px tall. */
+.tag[href] { min-height: 24px; }
 .state { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 40px 16px; }
 .state img { max-height: 240px; max-width: 100%; }
 .state h2 { font-size: 20px; font-weight: 600; }
@@ -2161,6 +2163,8 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .shortcuts-tip-text { margin: 0; font-size: 14px; }
 .shortcuts-tip-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .shortcuts-tip-actions .btn { min-height: 40px; }
+/* BOS-3630: the tip's "Got it" is a tap target too; 23 px tall was under the 24 px minimum. */
+.shortcuts-tip-actions .linkish { min-height: 24px; display: inline-flex; align-items: center; }
 /* BOS-2330: the card j/k moved to. Inside the outline, as a lane's scroll box would clip one drawn outside. */
 [data-shortcut-card]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .search-snippet { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
