@@ -2,7 +2,7 @@
 // compared by role, harness and model. The harness reports it as the first context "used" figure;
 // later figures keep contextUsed fresh but must not overwrite the first one.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
@@ -36,7 +36,6 @@ describe("first model call size", () => {
     built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
     let seq = 0;
     const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: clock.toISOString(), event });
-    const settle = () => new Promise((r) => setTimeout(r, 50));
 
     await db.delete(wakes);
     const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "A task for the engineer" })).json();
@@ -47,9 +46,17 @@ describe("first model call size", () => {
 
     await emit({ type: "run.started", runId: start.runId, agentId: worker.id, acpSessionId: "s1", model: "some-model", resumed: false });
     // The harness's first context report is the first model call's input size; the second is a later turn.
+    // run.context is applied asynchronously, so wait for each one to land before sending the next.
     await emit({ type: "run.context", runId: start.runId, used: 40_707, size: 200_000 });
+    await vi.waitFor(async () => {
+      const [row] = await db.select({ first: runs.firstCallInputTokens }).from(runs).where(eq(runs.id, start.runId));
+      expect(row?.first).toBe(40_707);
+    });
     await emit({ type: "run.context", runId: start.runId, used: 52_000, size: 200_000 });
-    await settle();
+    await vi.waitFor(async () => {
+      const [row] = await db.select({ used: runs.contextUsed }).from(runs).where(eq(runs.id, start.runId));
+      expect(row?.used).toBe(52_000);
+    });
 
     const [run] = await db.select().from(runs).where(eq(runs.id, start.runId));
     expect(run?.firstCallInputTokens).toBe(40_707);
