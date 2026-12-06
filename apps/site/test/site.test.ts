@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -265,6 +265,35 @@ describe("build", () => {
     // The built page's <title> and <h1> show no quote marks, whichever page used quoted front matter.
     expect(read("boss-man-vs-paperclip.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
     expect(read("guides/what-agents-cost.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+  });
+
+  it("fails the build for a ticket number in a guide or a page, naming the file and the number (BOS-3793)", () => {
+    const src = path.join(tmp, "ticket-src");
+    const out = path.join(tmp, "ticket-out");
+    const guide = (body: string) =>
+      writeFileSync(path.join(src, "guides", "add-ons.md"), `---\ntitle: Add-ons\ndescription: Add-ons\ngroup: Start here\norder: 1\nlead: Add-ons.\npath: /guides/add-ons\n---\n${body}\n`);
+    cpSync(path.join(__dirname, "..", "src", "pages"), path.join(src, "pages"), { recursive: true });
+    cpSync(path.join(__dirname, "..", "src", "guides", "_shared"), path.join(src, "guides", "_shared"), { recursive: true });
+
+    guide("The release files are being worked on (BOS-2913).");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/add-ons\.md: "BOS-2913" looks like a ticket number/);
+
+    // The include a guide pulls in is checked too.
+    writeFileSync(path.join(src, "guides", "_shared", "block.md"), "See BOS-12 for the fix.\n");
+    guide("{{> block}}");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/"BOS-12" looks like a ticket number/);
+
+    // A page's body is checked, but an HTML comment in it is not.
+    guide("Plain words only.");
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<p>See BOS-7.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/owned\.html: "BOS-7" looks like a ticket number/);
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<!-- approved on BOS-1080 -->\n<p>Plain words.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).not.toThrow();
+
+    // The real site's CSS carries ticket numbers in its comments and is never checked.
+    expect(readFileSync(path.join(__dirname, "..", "src", "styles.css"), "utf8")).toMatch(/BOS-\d+/);
+    expect(() => build({ outDir: dist, siteUrl: "", portalUrl: "" })).not.toThrow();
+    rmSync(src, { recursive: true, force: true });
   });
 });
 

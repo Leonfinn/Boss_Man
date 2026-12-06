@@ -13,6 +13,15 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export { escapeHtml };
 
+/**
+ * No ticket number reaches a guide or page: the site is for users, in plain words, as on the What's new page. The check
+ * runs on the text outside HTML comments (which GitHub readers keep, like the note in about.html) and never on the CSS file.
+ */
+export function refuseTicketNumbers(text, name) {
+  const ticket = /\bBOS-\d+\b/i.exec(text.replace(/<!--[\s\S]*?-->/g, ""));
+  if (ticket) throw new Error(`${name}: "${ticket[0]}" looks like a ticket number; describe the change in plain words instead`);
+}
+
 /** Splits a page into its `---` front matter (key: value lines) and its body. */
 export function parsePage(text, name, required = ["title", "description", "path"]) {
   const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
@@ -27,6 +36,7 @@ export function parsePage(text, name, required = ["title", "description", "path"
   for (const key of required) {
     if (!meta[key]) throw new Error(`${name}: front matter needs "${key}"`);
   }
+  refuseTicketNumbers(m[1] + "\n" + m[2], name);
   return { meta, body: m[2] };
 }
 
