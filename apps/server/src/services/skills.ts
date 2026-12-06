@@ -140,9 +140,10 @@ export function cleanPath(p: string) {
  * Checks a folder's files and finds its SKILL.md. Files may sit under one top folder (as a
  * zip or a dropped folder gives them); that folder becomes the default name.
  */
-export function normalise(files: SkillFile[]): { files: SkillFile[]; folder: string | null; bytes: number } {
+export function normalise(files: SkillFile[], opts: { skipSizeLimits?: boolean } = {}): { files: SkillFile[]; folder: string | null; bytes: number } {
   if (!files.length) throw new SkillError(400, "There are no files.");
-  if (files.length > LIMITS.files) throw new SkillError(400, `A skill can have at most ${LIMITS.files} files.`);
+  // `skipSizeLimits`: the caller checks the count and the size itself, together with its own limits, so a refusal names every limit broken (BOS-3827).
+  if (!opts.skipSizeLimits && files.length > LIMITS.files) throw new SkillError(400, `A skill can have at most ${LIMITS.files} files.`);
   const clean = files.map((f) => {
     const path = cleanPath(f.path);
     if (!path) throw new SkillError(400, `"${f.path}" isn't a path inside the skill's folder.`);
@@ -167,7 +168,7 @@ export function normalise(files: SkillFile[]): { files: SkillFile[]; folder: str
     seen.add(key);
   }
   const bytes = clean.reduce((n, f) => n + unb64(f.content).length, 0);
-  if (bytes > LIMITS.bytes) throw new SkillError(400, `A skill can be at most ${LIMITS.bytes / 1024 / 1024} MB.`);
+  if (!opts.skipSizeLimits && bytes > LIMITS.bytes) throw new SkillError(400, `A skill can be at most ${LIMITS.bytes / 1024 / 1024} MB.`);
   clean.sort((a, b) => (a.path === "SKILL.md" ? -1 : b.path === "SKILL.md" ? 1 : a.path.localeCompare(b.path)));
   return { files: clean, folder, bytes };
 }

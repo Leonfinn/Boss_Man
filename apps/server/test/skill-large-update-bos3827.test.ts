@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, skills, tickets } from "../src/db/schema.js";
+import { decisions, skillProposals, skills, tickets } from "../src/db/schema.js";
 import { SKILL_ADD } from "../src/services/decisions.js";
 import { skillDelta } from "../src/services/skill-files.js";
 import { hashFiles, reviewBody } from "../src/services/skill-proposals.js";
@@ -128,8 +128,7 @@ describe("BOS-3827: a big installed skill is updated by what changed", () => {
 
     await review(c, p);
     const [card] = (await c.db.select().from(decisions).where(eq(decisions.kind, "skill"))).filter((d) => d.status === "open");
-    expect(card!.question).toContain("Files read in full by the review: 49 added and 33 changed");
-    expect(card!.question).toContain("254 files are the same as what you have installed.");
+    expect(card!.question).toContain("Compared with what you have installed: 49 files added, 33 changed, 0 removed, 254 the same. The review read the 82 added and changed files (");
   });
 
   it("the owner's card does not carry the unchanged files' text; the reviewer's tool reads any of them, and a file over one page in two pages", async () => {
@@ -213,6 +212,74 @@ describe("BOS-3827: the limits count what a reviewer has to read", () => {
     repo.files = small({ "tidy/keep.md": "k".repeat(900_000), "tidy/notes.md": "x".repeat(1_900_000) });
     const p = await c.svc.proposeRefresh(c.company.id, s!.id);
     expect(p).toMatchObject({ status: "in_review" });
+  });
+
+  it("a removed file and a moved file are changes: the task names the removed paths and the card counts them", async () => {
+    const c = (ctx = await setup());
+    repo.commit = "a".repeat(40);
+    repo.files = small({ "tidy/gone.md": "g", "tidy/moved.md": "m" });
+    const [s] = (await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "link", url: link })).json() as Array<{ id: string }>;
+    repo.commit = "b".repeat(40);
+    repo.files = small({ "tidy/elsewhere/moved.md": "m" });
+    const p = (await c.svc.proposeRefresh(c.company.id, s!.id))!;
+    const body = await reviewTicketBody(c, p.reviewTicketId);
+    expect(body).toContain("Changes from the installed copy: 1 added, 0 changed, 2 removed, 2 unchanged.");
+    expect(body).toMatch(/## Removed: in the installed copy, not in this version \(2\)[^\n]*\n\n- gone\.md\n- moved\.md/);
+    await review(c, p);
+    const [card] = (await c.db.select().from(decisions).where(eq(decisions.kind, "skill"))).filter((d) => d.status === "open");
+    expect(card!.question).toContain("1 files added, 0 changed, 2 removed, 2 the same");
+  });
+
+  it("a refusal names every limit the proposal breaks, for a draft (first install) and for an update", async () => {
+    const c = (ctx = await setup());
+    // 1,001 files of 17,000 bytes: too many files, over the library's 16 MB, and over 1 MB for a reviewer: all three in one message.
+    const many = Array.from({ length: 1001 }, (_, i) => f(`notes/n-${i}.md`, "n".repeat(17_000)));
+    const first = await propose(c, [f("SKILL.md", md("Steps.")), ...many]).catch((e: Error) => e);
+    expect(first).toBeInstanceOf(Error);
+    expect((first as Error).message).toMatch(/1002 files, and a skill can have at most 1000/);
+    expect((first as Error).message).toMatch(/the library holds at most 16 MB/);
+    expect((first as Error).message).toMatch(/a new skill is over 1 MB in all .* too big for a reviewer to read in full/);
+
+    // The same files as an update of an installed skill: the count, the library's 16 MB and the 2 MB of changes, again all at once.
+    repo.commit = "a".repeat(40);
+    repo.files = small();
+    const [s] = (await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "link", url: link })).json() as Array<{ id: string }>;
+    expect(s).toBeTruthy();
+    const update = await propose(c, [f("SKILL.md", md("Steps.")), f("notes.md", "n"), ...many]).catch((e: Error) => e);
+    expect(update).toBeInstanceOf(Error);
+    expect((update as Error).message).toMatch(/1003 files, and a skill can have at most 1000/);
+    expect((update as Error).message).toMatch(/the library holds at most 16 MB/);
+    expect((update as Error).message).toMatch(/this update adds or changes \d+ bytes of files \(1001 added, 0 changed\), over the 2 MB a reviewer can read in full/);
+    expect((update as Error).message).not.toMatch(/a new skill is over/);
+  });
+
+  // A link's count (1,000) and the library's 16 MB are checked before anything is downloaded (readGitHub), so a huge link stops early with its own sentence.
+  it("a link proposal: one file over 200,000 bytes and more than 200 files are fine; over 1 MB in all, and over 1000 files, are refused", async () => {
+    const c = (ctx = await setup());
+    repo.commit = "d".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/big.md": "b".repeat(250_000), ...Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`tidy/n-${i}.md`, "n"])) };
+    const ok = await c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: link, why: "x", agentIds: [c.worker.id] });
+    expect(ok.files).toHaveLength(252);
+    expect(ok.status).toBe("in_review");
+    await c.db.update(skillProposals).set({ status: "rejected" }).where(eq(skillProposals.id, ok.id));
+    repo.commit = "e".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/a.md": "a".repeat(600_000), "tidy/b.md": "b".repeat(600_000) };
+    await expect(c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: link, why: "x", agentIds: [c.worker.id] })).rejects.toThrow(/a new skill is over 1 MB in all/);
+    repo.commit = "f".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), ...Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`tidy/n-${i}.md`, "n"])) };
+    await expect(c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: link, why: "x", agentIds: [c.worker.id] })).rejects.toThrow(/has 1001 files; a skill can have at most 1000/);
+  });
+
+  it("a draft through the tool keeps its own limit of 200 files in one call", async () => {
+    const c = (ctx = await setup());
+    const asCeo = await c.mcp(c.ceo.id);
+    const files = [{ path: "SKILL.md", content: md("Steps.") }, ...Array.from({ length: 200 }, (_, i) => ({ path: `n-${i}.md`, content: "n" }))];
+    const r = await asCeo.callTool({ name: "skills", arguments: { action: "propose", name: "tidy", why: "x", agents: ["Engineer"], files } }).catch((e: Error) => ({ isError: true, content: [{ text: e.message }] }));
+    expect((r as { isError?: boolean }).isError).toBe(true);
+    expect(JSON.stringify(r)).toMatch(/200/);
+    // One file under the cap: through the tool it is accepted, with one file over 200,000 bytes in it.
+    const ok = (await asCeo.callTool({ name: "skills", arguments: { action: "propose", name: "tidy", why: "x", agents: ["Engineer"], files: [files[0]!, { path: "big.md", content: "z".repeat(250_000) }] } })) as { isError?: boolean };
+    expect(ok.isError).toBeFalsy();
   });
 
   it("the server decides what is unchanged: same path and same bytes only", () => {

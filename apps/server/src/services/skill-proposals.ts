@@ -10,7 +10,7 @@ import { record } from "./activity.js";
 import { byLoad, securityReviewers } from "./review-policy.js";
 import { SKILL_ADD, SKILL_CONDITIONS, SKILL_OVERRIDE, SKILL_REJECT } from "./decisions.js";
 import { hashFiles, scriptFilesOf, sha256, skillChangeEntry, skillDelta, skillSide, unreadableFile } from "./skill-files.js";
-import { normalise, parseSkillMd, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
+import { LIMITS, normalise, parseSkillMd, skillName, skillNameOf, SkillError, type SkillFile, type skillsService } from "./skills.js";
 
 type SkillsSvc = ReturnType<typeof skillsService>;
 type Proposal = typeof skillProposals.$inferSelect;
@@ -91,6 +91,7 @@ export function reviewBody(p: Pick<Proposal, "id" | "name" | "source" | "sourceU
     "## Files",
     ...shown,
     ...(notShown.length ? ["", "## Not shown here (over the size cap for one review). Read them with the skills tool, action proposal_file; they are part of the bundle hash.", ...notShown.map((n) => `- ${n}`)] : []),
+    ...(delta?.removed.length ? ["", `## Removed: in the installed copy, not in this version (${delta.removed.length}). A removed file is a change too: say whether the skill still works without it.`, delta.removed.slice(0, 200).map((path) => `- ${path}`).join("\n") + (delta.removed.length > 200 ? `\n- … and ${delta.removed.length - 200} more` : "")] : []),
     ...(same.size ? ["", "## Same as the installed copy (not repeated here). Read any with the skills tool, action proposal_file; they are part of the bundle hash.", [...same].map((path) => `- ${path} (${delta!.sizes[path]} bytes, sha256 ${p.fileHashes[path]})`).join("\n")] : []),
   ].join("\n\n");
 }
@@ -262,7 +263,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       let pinnedRef: string | null = null;
       let name: string;
       if (input.source !== "link") {
-        files = normalise(input.files).files;
+        files = normalise(input.files, { skipSizeLimits: true }).files;
         const md = parseSkillMd(Buffer.from(files[0]!.content, "base64").toString("utf8"));
         name = skillName(input.name ?? md.name ?? "");
         if (!md.description) throw new SkillError(400, "SKILL.md needs a description saying what the skill does and when to use it.");
@@ -274,7 +275,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         if (gh) {
           const picked = input.skill ? gh.found.filter((f) => skillNameOf(f) === skillName(input.skill!)) : gh.found;
           if (picked.length !== 1) throw new SkillError(400, picked.length ? `That link holds ${picked.length} skills; propose one at a time, naming it (${picked.map(skillNameOf).join(", ")}).` : `No skill called ${input.skill} at that link.`);
-          files = normalise(picked[0]!.files).files;
+          files = normalise(picked[0]!.files, { skipSizeLimits: true }).files;
           name = skillNameOf({ folder: picked[0]!.folder, files });
           sourceUrl = picked[0]!.url;
           pinnedRef = gh.commit;
@@ -298,8 +299,13 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       const baseline = had ? hashFiles(had.files).fileHashes : null;
       const delta = skillDelta(files, fileHashes, baseline);
       const totalBytes = delta.newBytes + delta.unchangedBytes;
-      if (!baseline && totalBytes > MAX_TOTAL_BYTES) throw new SkillError(400, `The skill is over ${MAX_TOTAL_BYTES / 1_000_000} MB in all, too big for a reviewer to read in full.`);
-      if (baseline && delta.newBytes > MAX_UPDATE_BYTES) throw new SkillError(400, `This update adds or changes ${delta.newBytes} bytes of files (${delta.added.length} added, ${delta.changed.length} changed), over the ${MAX_UPDATE_BYTES / 1_000_000} MB a reviewer can read in full. Files that are the same as the installed copy are not counted.`);
+      // Every limit the proposal breaks is named in one refusal, not only the first (BOS-3827).
+      const broken: string[] = [];
+      if (files.length > LIMITS.files) broken.push(`it has ${files.length} files, and a skill can have at most ${LIMITS.files}`);
+      if (totalBytes > LIMITS.bytes) broken.push(`it is ${totalBytes} bytes in all, and the library holds at most ${LIMITS.bytes / 1024 / 1024} MB for one skill`);
+      if (!baseline && totalBytes > MAX_TOTAL_BYTES) broken.push(`a new skill is over ${MAX_TOTAL_BYTES / 1_000_000} MB in all (${totalBytes} bytes), too big for a reviewer to read in full`);
+      if (baseline && delta.newBytes > MAX_UPDATE_BYTES) broken.push(`this update adds or changes ${delta.newBytes} bytes of files (${delta.added.length} added, ${delta.changed.length} changed), over the ${MAX_UPDATE_BYTES / 1_000_000} MB a reviewer can read in full; files that are the same as the installed copy are not counted`);
+      if (broken.length) throw new SkillError(400, `This skill can't be proposed: ${broken.join("; and ")}.`);
       if (had && hashFiles(had.files).bundleHash === bundleHash) throw new SkillError(409, `${name} is already in the library with these exact files.`);
       const scripts = scriptFilesOf(files);
       const hasScripts = scripts.length > 0;
@@ -452,7 +458,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       // An update says how much of it was reviewed and how much is what you already have (BOS-3827).
       const base = await baselineOf(p);
       const change = base ? skillDelta(p.files, p.fileHashes, base) : null;
-      const covered = change ? ` Files read in full by the review: ${change.added.length} added and ${change.changed.length} changed (${change.newBytes} bytes). ${change.unchanged.length} files are the same as what you have installed.` : "";
+      const covered = change ? ` Compared with what you have installed: ${change.added.length} files added, ${change.changed.length} changed, ${change.removed.length} removed, ${change.unchanged.length} the same. The review read the ${change.added.length + change.changed.length} added and changed files (${change.newBytes} bytes) in full.` : "";
       const question = `${advise ? `WARNING, ${reviewer} advises against this. ` : ""}${conditional ? `${reviewer[0]!.toUpperCase()}${reviewer.slice(1)}'s recommendation has conditions; adding it means you accept them. ` : ""}${who} wants to ${p.replacesSkillId ? "update the skill" : "add the skill"} "${p.name}" (${source}) for ${names.map((n) => n.name).join(", ") || "no one yet"}. Why (the proposer's words, not checked): ${p.why} ${review}${covered}`;
       // One transaction: a crash can no longer leave the owner's card open while the proposal still
       // says `in_review`, or the proposal `awaiting_owner` with no card at all.
