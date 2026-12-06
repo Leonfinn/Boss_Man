@@ -37,7 +37,7 @@ export function ProjectLimitForm({ project }: { project: Project }) {
   return (
     <form onSubmit={submit} style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end", marginTop: 12 }}>
       <div className="field">
-        <label htmlFor={`limit-usd-${project.id}`}>Spending limit per month (USD)</label>
+        <label htmlFor={`limit-usd-${project.id}`}>Cap per month (USD)</label>
         <input id={`limit-usd-${project.id}`} type="number" min="0" step="0.01" required value={usdLimit} onChange={(e) => setUsdLimit(e.target.value)} />
       </div>
       <div className="field">
