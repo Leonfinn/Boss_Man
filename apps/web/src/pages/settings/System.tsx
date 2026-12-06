@@ -886,7 +886,7 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man switches a company's runner to a new version, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
@@ -929,18 +929,22 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         defaults: { instance: number; company: number; background: number };
         // BOS-1634: absent from an older server.
         inForce?: { allCompanies: LimitInForce; background: LimitInForce; mergeChecks: { paused: boolean; because: string | null; since: string | null; until: string | null } };
+        // BOS-3703: absent from an older server.
+        ceoBatch?: { minutes: number; default: number; max: number };
       }>("/api/run-limits", { signal }),
     30_000,
     "run-limits",
   );
   const act = useAction();
-  const [edit, setEdit] = useState<{ instance: string; company: string; background: string } | null>(null);
+  const [edit, setEdit] = useState<{ instance: string; company: string; background: string; batch: string } | null>(null);
   const [saved, setSaved] = useState(false);
   const d = view.data;
   if (!d) return null;
-  const v = edit ?? { instance: String(d.instance), company: String(d.company), background: String(d.background) };
-  const [i, c, g] = [Number(v.instance), Number(v.company), Number(v.background)];
-  const valid = Number.isInteger(i) && i >= 1 && i <= 32 && Number.isInteger(c) && c >= 1 && c <= 16 && c <= i && Number.isInteger(g) && g >= 0 && g <= 16;
+  const v = edit ?? { instance: String(d.instance), company: String(d.company), background: String(d.background), batch: String(d.ceoBatch?.minutes ?? 5) };
+  const [i, c, g, b] = [Number(v.instance), Number(v.company), Number(v.background), Number(v.batch)];
+  const batchMax = d.ceoBatch?.max ?? 30;
+  const valid = Number.isInteger(i) && i >= 1 && i <= 32 && Number.isInteger(c) && c >= 1 && c <= 16 && c <= i && Number.isInteger(g) && g >= 0 && g <= 16 && v.batch.trim() !== "" && Number.isInteger(b) && b >= 0 && b <= batchMax;
+  const batchChanged = !!d.ceoBatch && v.batch !== String(d.ceoBatch.minutes);
   return (
     <Section id="run-limits-h" title="Agents at once">
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -969,6 +973,15 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
           Agents on Synthetic's Infinite mode ("free, slow" models) get their own slots (default {d.defaults.background}), separate from the two numbers above. They don't spend your Synthetic plan's credits, so they never wait for the quota; keeping them on their own small number means a slow free run can't take a normal slot or hold up paid work. 0 stops background runs starting.
         </p>
       </div>
+      {d.ceoBatch ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <label htmlFor="limit-ceo-batch">Gather colleagues' notes for the CEO for (0 to 30 minutes)</label>
+          <input id="limit-ceo-batch" type="number" min={0} max={batchMax} value={v.batch} onChange={(e) => setEdit({ ...v, batch: e.target.value })} style={{ width: 80 }} />
+          <p className="muted" data-testid="ceo-batch-help" style={{ fontSize: 14 }}>
+            Colleagues' notes to the CEO (nudges, check results, state changes) wait this many minutes (default {d.ceoBatch.default}) and the CEO reads them together in one run, grouped by ticket, instead of starting a run for each. Your messages, urgent tickets, permission requests, plans and alerts still reach the CEO at once. Higher: fewer CEO runs and less spend, but a colleague may wait that long longer for the CEO. 0 starts a run for every note, as before. A run that is already going finishes first; the gathered notes start when it ends.
+          </p>
+        </div>
+      ) : null}
       {d.inForce?.mergeChecks.paused && d.inForce.mergeChecks.because ? (
         <p role="status" data-testid="run-limits-merge-checks" style={{ fontSize: 14 }}>
           New merge checks wait too, because {d.inForce.mergeChecks.because}; they start by themselves once it is done. Quick checks on a separate check worker keep going; on the company's own runner they wait too.
@@ -979,13 +992,14 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
       </p>
       <div>
         <SaveButton
-          dirty={!!edit && (v.instance !== String(d.instance) || v.company !== String(d.company) || v.background !== String(d.background))}
+          dirty={!!edit && (v.instance !== String(d.instance) || v.company !== String(d.company) || v.background !== String(d.background) || batchChanged)}
           saved={saved}
           busy={act.busy}
           disabled={!valid}
           onClick={() =>
             void act.run(async () => {
               await api("/api/run-limits", { method: "PUT", body: { instance: i, company: c, background: g } });
+              if (batchChanged) await api("/api/ceo-batch", { method: "PUT", body: { minutes: b } });
               setEdit(null);
               setSaved(true);
               view.reload();
@@ -1215,7 +1229,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         {d.runnerPolicy && (
           <>
             <p style={{ fontSize: 14, margin: 0 }} data-testid="check-runner-split">
-              Company runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
+              Runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
             </p>
             <SlotSplitFields value={v.policy} onChange={(policy) => setEdit({ ...v, policy })} slots={Number.isInteger(n) && n >= 1 ? n : 1} idPrefix="check-runner" />
           </>

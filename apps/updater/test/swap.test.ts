@@ -249,7 +249,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     const s = await setup();
     s.daemon.execExit = 1;
     await runMove(s.deps, ins());
-    told(s, "backup_failed", /backup failed/);
+    told(s, "backup_failed", /Check the disk has free space, then try again/);
     liveUntouched(s);
     expect(s.daemon.names()).toEqual(["server-blue"]);
     expect(s.daemon.calls.some((c) => c.path.includes("migrate"))).toBe(false);
@@ -278,7 +278,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     const s = await setup();
     s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR1" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
-    told(s, "handover_failed", /current version leads again/);
+    told(s, "handover_failed", /old version carries on/);
     liveUntouched(s);
     expect(s.daemon.names()).toEqual(["server-blue"]);
   });
@@ -287,9 +287,33 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     const s = await setup();
     s.daemon.failCall = (c) => (c.path === "/containers/server-green/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
-    told(s, "handover_failed", /take over/);
+    told(s, "handover_failed", /could not be told to start serving/);
     liveUntouched(s);
     expect(s.daemon.signals).toContain("server-blue SIGUSR2");
+  });
+
+  test("going back also fails after the switch: the message names the command and the container, and the guide by title", async () => {
+    const s = await setup();
+    // The new colour answers as leader once, so the flip goes ahead; then the live alias never answers again and the old
+    // colour (server-blue) can't be promoted, so switchBack() returns false.
+    const green = s.daemon.find("server-green");
+    void green;
+    let flipped = false;
+    const probe = s.daemon.probe;
+    s.deps.probe = async (host) => {
+      if (host === "server-live" && s.daemon.holder("server-live")?.name === "server-green") flipped = true;
+      if (flipped && host === "server-live") return null;
+      return probe(host);
+    };
+    s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    await runMove(s.deps, ins());
+    const st = s.state.get();
+    expect(st.stage).toBe("rolled-back");
+    const text = st.report?.text ?? "";
+    expect(text).toMatch(/docker start server-blue/);
+    expect(text).toMatch(/29 — Tune and troubleshoot/);
+    expect(text).toMatch(/Settings → Updates/);
+    expect(text).not.toMatch(/update notes|by hand|standby|step down/);
   });
 
   test("the pack is not ready: nothing on a colour or the network is touched (test 4's order)", async () => {
@@ -304,7 +328,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     const s = await setup();
     s.daemon.find("server-blue")!.healthy = false;
     await runMove(s.deps, ins());
-    told(s, "live_unhealthy", /not healthy/);
+    told(s, "live_unhealthy", /isn't answering normally/);
     expect(s.daemon.calls.some((c) => c.path.includes("exec"))).toBe(false);
   });
 

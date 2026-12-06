@@ -13,6 +13,7 @@ import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoA
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
 import { activeWaits, WAIT_RULES } from "../src/services/update-waits.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -98,8 +99,8 @@ async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?
     drainReconnectMs: opts.reconnectMs,
     drainSettleMs: opts.settleMs,
   });
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // Owner and session rows without POST /api/setup's scrypt hash (about 80 ms a test); no test here logs in with a password.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
 
   const commands: Array<Extract<RunnerCommand, { type: "run.start" }> & { company: string }> = [];
