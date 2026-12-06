@@ -151,7 +151,7 @@ export const TOGGLE_INFO: Record<PurposeToggle, { label: string; help: string }>
   homelabSkills: { label: "Homelab starter skills", help: "Starter skills for change control, inventory and monitoring." },
   infraReviewOffered: { label: "Infra and adversarial reviews on high-risk work", help: "These reviews are offered once a reviewer is hired." },
   decisionRecords: { label: "Decision records in the wiki", help: "Keeps company decisions as wiki pages." },
-  mergeTrain: { label: "Merge train and waiting for GitHub CI", help: "Approved work joins a merge train and waits for GitHub CI." },
+  mergeTrain: { label: "Merge approved work in order and wait for GitHub CI", help: "Approved work merges in the order it was approved and waits for GitHub CI." },
 };
 
 /**

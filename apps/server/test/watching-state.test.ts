@@ -146,6 +146,19 @@ describe("DR-080: the owner's moves follow the same rule", () => {
     // A real wait is still the owner's call.
     expect((await c.req(`/api/tickets/${plain.id}/state`, { state: "blocked" })).statusCode).toBe(200);
   });
+
+  it("the refusal of Blocked from the board is today's sentence with no decision number (BOS-3646)", async () => {
+    const c = await setup();
+    const watching = await c.merged({ systemState: "watching" });
+    const plain = await c.ticket({ systemState: "in_progress" });
+    const toBlocked = await c.req(`/api/tickets/${watching.id}/state`, { state: "blocked" });
+    expect(toBlocked.statusCode).toBe(422);
+    expect(toBlocked.body).toContain("This ticket has merged (or the build it checks has), so it goes in Watching, not Blocked: Boss Man closes it when its after-merge checks are reported, or at the watch end.");
+    expect(toBlocked.body).not.toMatch(/DR-\d+|BOS-\d+/);
+    const toWatching = await c.req(`/api/tickets/${plain.id}/state`, { state: "watching" });
+    expect(toWatching.body).toContain("Watching is only for merged work with after-merge checks still to report, or a check of a merged build; this ticket is neither.");
+    expect(toWatching.body).not.toMatch(/DR-\d+|BOS-\d+/);
+  });
 });
 
 describe("DR-080: Watching empties by itself", () => {
