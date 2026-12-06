@@ -37,6 +37,7 @@ export function agentSettingReads(text: string): number {
  * and why the agent's setting is the right thing there. Not a run-usage query: say so in the why.
  */
 const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
+  "services/account-used-up.ts": { reads: 2, why: "BOS-3701: which agents' NEXT runs wait on a used-up account (the hold, and the companies its card goes to); no run is counted by it" },
   "app.ts": { reads: 1, why: "the held-ticket banner names the account the assignee will be paid from; no run is counted by it" },
   "services/agents.ts": { reads: 2, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account" },
   "services/company-settings-read.ts": { reads: 1, why: "the CEO's Settings read lists which agents each funding source is set to pay for; a saved setting, no run is counted by it" },

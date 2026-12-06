@@ -386,7 +386,7 @@ function SettingsForm() {
 
       <div className="field" style={{ maxWidth: 260 }}>
         <label htmlFor="agent-cap">Per agent, per hour, before the rest become notes</label>
-        <input id="agent-cap" type="number" min={1} max={100} required value={form.cap} onChange={(e) => set({ cap: Number(e.target.value) })} />
+        <input id="agent-cap" type="number" min={1} max={100} required value={form.cap} onChange={(e) => set({ cap: e.target.value === "" ? ("" as unknown as number) : Number(e.target.value) })} />
       </div>
 
       <fieldset style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 10 }}>

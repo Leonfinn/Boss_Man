@@ -83,6 +83,10 @@ const api = urlStub({
   "/api/companies/c1/runner": { registered: false },
   // Funding, Tools, Updates, Limits, Email, This host, Server.
   "/api/secrets": [],
+  // BOS-3758: the bare #/secrets lands on Secrets, which renders Credentials; its 30 s grants poll fired only sometimes
+  // before the walk ended and failed the test under load. With no grants, no stored-secret row opens, so this and
+  // "/api/secrets" are all that page asks for.
+  "/api/companies/c1/grants": [],
   "/api/companies/c1/mcp-servers": [],
   "/api/companies/c1/deploy-targets": [],
   "/api/companies/c1/penpot": { configured: false, url: null, urlHint: null, guardAddress: null, guardTrustsPrivate: false, token: unset, email: unset, password: unset, agentIds: [], exportAgentIds: [] },
@@ -363,6 +367,18 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
         await page.goto(`${base}/#/${from}`);
         await page.waitForFunction((t: string) => location.hash === `#/${t}`, to, { timeout: waitMs() }).catch(() => undefined);
         expect(await page.evaluate(() => location.hash), `${from} lands on ${to}`).toBe(`#/${to}`);
+        // BOS-3758: prove the landing page drew, and give its own polls time to fire, before the miss check below.
+        // A page's requests start when it mounts (long after the hash changed), so a read straight after goto can
+        // beat them; the old test never checked for misses at all, so a missing stub (Secrets' grants poll) only
+        // failed on a slower machine and only once the page had drawn. Waiting for the page's own heading — the
+        // Settings menu says "Settings", a page says its own name — and then a frame lets those requests reach the
+        // server, which records every request and every miss as it answers.
+        await page
+          .waitForFunction(() => [...document.querySelectorAll("h1")].some((h) => (h.textContent ?? "").trim().length > 0), undefined, { timeout: waitMs() })
+          .catch(() => undefined);
+        await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => setTimeout(r, 0))));
+        // A request this stub has no answer for fails here, whatever page it landed on, named.
+        expect(api.takeMisses(), `${from} lands on ${to}: requests with no stub`).toEqual([]);
       }
       await page.close();
     } finally {

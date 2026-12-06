@@ -18,7 +18,8 @@
 # first, checks both answer and share no container name or pack volume, removes the second by its install label, and checks the first
 # and its runner are untouched.
 # SC2015: ok and bad only print and set a flag, so "test && ok || bad" cannot run both. SC2317: cleanup runs from the EXIT trap.
-# shellcheck disable=SC2015,SC2317
+# SC2119/SC2120: inst passes its arguments on to the install script, and is called with none (the defaults) and with some.
+# shellcheck disable=SC2015,SC2317,SC2119,SC2120
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 fail=0
@@ -84,6 +85,22 @@ if grep -v '^[[:space:]]*#' docker-compose.images.yml | grep -Eq '\b(openssl|sud
 echo "$cfg" | jq -e '.services.backup.volumes | map(.source) | contains(["backups"])' >/dev/null && ok "the backup service writes to the backups volume" || bad "backup service volume"
 echo "$cfg" | jq -r '.services.backup.command[0]' | grep -q 'daily_backup_last' && ok "the backup service records daily_backup_last" || bad "backup service does not record daily_backup_last"
 echo "$cfg" | jq -r '.services.backup.command[0]' | sed 's/\$\$/$/g' | bash -n && ok "the backup loop is valid shell" || bad "backup loop has a shell syntax error"
+# BOS-3794: when the dump fails, the failure row says what to check and that Boss Man tries again in 15 minutes (the same words as
+# scripts/daily-backup.sh). Run the real loop once with a pg_dump that fails, a psql that logs the SQL, and a sleep that ends the
+# loop (it kills its parent, the loop's shell), so the check waits for nothing.
+bk="$T/backup-fail"; mkdir -p "$bk/bin" "$bk/data"
+# shellcheck disable=SC2016 # the fake commands are written out as text, so their variables must not expand here
+printf '#!/bin/sh\necho boom >&2\nexit 1\n' > "$bk/bin/pg_dump"
+# shellcheck disable=SC2016 # same reason
+printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -c ] && { echo "$2" >> "$BK_SQL"; break; }; shift; done\n' > "$bk/bin/psql"
+# shellcheck disable=SC2016 # same reason
+printf '#!/bin/sh\nkill -TERM "$PPID"\n' > "$bk/bin/sleep"
+chmod +x "$bk/bin/pg_dump" "$bk/bin/psql" "$bk/bin/sleep"
+: > "$bk/sql"
+echo "$cfg" | jq -r '.services.backup.command[0]' | sed -e 's/\$\$/$/g' -e "s#D=/backups#D=$bk/data#" > "$bk/loop.sh"
+BK_SQL="$bk/sql" PATH="$bk/bin:$PATH" BOSSMAN_BACKUP_KEEP=3 PGHOST=x bash "$bk/loop.sh" > "$bk/out" 2>&1 || true
+want='"message":"The database dump failed or was empty. Check that the database is running and that the disk has free space. Boss Man tries again in 15 minutes."'
+if grep -qF -- "$want" "$bk/sql" && grep -qF 'FAILED: The database dump failed or was empty. Check that the database is running' "$bk/out"; then ok "a failed dump says to check the database and the disk, and that Boss Man tries again in 15 minutes"; else bad "a failed dump gives no next step: $(tr '\n' ' ' < "$bk/out") / $(tr '\n' ' ' < "$bk/sql")"; fi
 [ -f docs/35-install-from-images.md ] && ok "the install guide exists" || bad "docs/35-install-from-images.md is missing"
 # BOS-2803: the guide's removal steps, in order (the real half's cleanup runs the same commands for its own project).
 # BOS-2851: the runners and guards are found by the install label; for older unlabelled ones (made before BOS-2803) the guide lists
@@ -294,26 +311,37 @@ trap cleanup EXIT
 
 dc pull -q || { bad "pull by digest"; exit 1; }
 ok "images pulled by digest ($(uname -m))"
-dc run --rm setup > "$T/setup1.log" 2>&1 || { cat "$T/setup1.log"; bad "setup, first run"; exit 1; }
-grep -q 'Created master.key' "$T/setup1.log" && ok "setup created the keys" || bad "setup output: $(cat "$T/setup1.log")"
+# BOS-3669: the install is the one script the guide's pasted command runs (scripts/install-images.sh), not the manual steps. The two
+# release files come from a folder instead of a download (BOSSMAN_INSTALL_FILES: this test's release.json has no GitHub release);
+# the script makes the keys, adds the address, starts the stack and waits for /api/health itself, with a deadline (a cold
+# pull-and-migrate can take minutes on a slow runner). The compose project is the test's own (COMPOSE_PROJECT_NAME).
+mkdir -p "$T/files" "$T/install"
+cp docker-compose.images.yml "$T/files/docker-compose.images.yml"
+cp "$T/run.env" "$T/files/images.env"
+inst() { COMPOSE_PROJECT_NAME="$P" BOSSMAN_INSTALL_FILES="$T/files" BOSSMAN_INSTALL_WAIT="${INSTALL_WAIT_SECONDS:-300}" bash scripts/install-images.sh --dir "$T/install" --host 127.0.0.1 "$@"; }
+if ! inst > "$T/inst1.log" 2>&1; then
+  cat "$T/inst1.log"
+  docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';'; echo
+  for c in "${P}-updater" "$NL" "${P}-server-blue"; do echo "--- $c"; docker logs --tail 12 "$c" 2>&1 | cut -c1-260; done
+  bad "install-images.sh, first run"; exit 1
+fi
+ok "install-images.sh installed and the server answers /api/health"
+grep -q 'made the keys' "$T/inst1.log" && ok "the script made the keys" || bad "the script did not say it made the keys: $(tr '\n' ';' < "$T/inst1.log" | cut -c1-500)"
+grep -qxF 'BOSSMAN_BIND=127.0.0.1' "$T/install/images.env" && ok "the script wrote the address into images.env" || bad "images.env lacks BOSSMAN_BIND"
 # Read the files as uid 1000, the server's user (root without capabilities cannot read them), and compare only a hash.
 limg="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-launcher@$(grep '^BOSSMAN_LAUNCHER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 sums() { docker run --rm --network none --user 1000:1000 -v "${P}_config:/c:ro" -v "${P}_db-secret:/d:ro" --entrypoint sh "$limg" -c 'cat /c/master.key /d/db_password' | sha256sum; }
 sum1="$(sums)"
 [ "$sum1" != "$(printf '' | sha256sum)" ] && ok "uid 1000 can read both key files" || bad "uid 1000 cannot read the key files"
-dc run --rm setup > "$T/setup2.log" 2>&1 || { cat "$T/setup2.log"; bad "setup, second run"; exit 1; }
+# A second run on the live install changes nothing and says what it kept (the old second `setup` run).
+cp "$T/install/images.env" "$T/images.env.before"
+inst > "$T/inst2.log" 2>&1 || { cat "$T/inst2.log"; bad "install-images.sh, second run"; exit 1; }
 sum2="$(sums)"
-grep -q 'Created' "$T/setup2.log" && bad "the second setup created something" || ok "the second setup run changed nothing"
+grep -q 'made the keys' "$T/inst2.log" && bad "the second run made keys" || ok "the second run made no keys"
+grep -q 'kept as it was' "$T/inst2.log" && ok "the second run said what it kept" || bad "the second run did not say what it kept: $(tr '\n' ';' < "$T/inst2.log" | cut -c1-500)"
+cmp -s "$T/images.env.before" "$T/install/images.env" && ok "images.env is the same after the second run" || bad "images.env changed on the second run"
 [ "$sum1" = "$sum2" ] && ok "key files are identical after the second run" || bad "key files changed"
-
-dc up -d || { dc logs --tail 40; bad "up"; exit 1; }
-# Wait for the event (the server answering), with a deadline: a cold pull-and-migrate can take minutes on a slow runner.
-deadline=$((SECONDS + ${INSTALL_WAIT_SECONDS:-300}))
-until curl -fsS "http://127.0.0.1:${INSTALL_HOST_PORT:-31100}/api/health" >/dev/null 2>&1; do
-  [ "$SECONDS" -lt "$deadline" ] || { docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';'; echo; for c in "${P}-updater" "$NL" "${P}-server-blue"; do echo "--- $c"; docker logs --tail 12 "$c" 2>&1 | cut -c1-260; done; bad "the server did not answer /api/health in time"; exit 1; }
-  sleep 3
-done
-ok "the server answers /api/health"
+curl -fsS "http://127.0.0.1:${INSTALL_HOST_PORT:-31100}/api/health" >/dev/null && ok "the server answers /api/health" || bad "the server stopped answering after the second run"
 # BOS-1488: the time from this script's first command (SECONDS counts from its start) to /api/health answering. The Install
 # test workflow reads it for the release's result; nothing else needs it.
 [ -z "${INSTALL_SECONDS_FILE:-}" ] || echo "$SECONDS" > "$INSTALL_SECONDS_FILE"

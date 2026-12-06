@@ -2,7 +2,7 @@
 // merge-attempt.ts unchanged. landOnce calls it once, straight after its setup, with the service as `this`, the shared
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
-import { and, eq, gt, ne } from "drizzle-orm";
+import { and, eq, gt, inArray, ne } from "drizzle-orm";
 import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
@@ -14,7 +14,7 @@ import { CHECK_AGAIN } from "./decisions.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
-import { touchesScope } from "./review-holds.js";
+import { mergeHolds, touchesScope } from "./review-holds.js";
 import { knownRedOnly, mainCiFailures, namedFiles, type BranchFailure, type OpenFailure } from "./main-ci.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, checkWaitedForLock, ciBounceRecord, FLAKE_RERUN_MAX_MS, HANDED_OVER_WHY, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_WAIT_MS, ReviewError, type InfraCause, type LandOnceResult } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -380,8 +380,35 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI ${what}, again on the retry. The merge gave up, its place in line is free and the approvals are kept; the merge card is with the CEO first.` });
     return { outcome: "check_stuck", delivered: null, detail };
   };
+  /**
+   * BOS-3747: GitHub CI ended the attempt and its verdict took the ticket out of the merge line (sent back, or held on a card,
+   * a hold or a link): its merge check can't be reused by a later attempt, so it is stopped now. Before, the job ran on (it is
+   * left running for a pass to reuse), and on 5 Dec BOS-3678's held a check slot for 5 minutes after the ticket had left.
+   * A verdict that keeps it in the line unheld (a retry after GitHub gave up, a superseded run) leaves the job alone.
+   */
+  const stopJobIfLeft = async () => {
+    // A copy that handed over leaves the job to the server now in charge, which adopts it.
+    if (!deps.cancelCheck || (deps.isLeader && !deps.isLeader())) return;
+    try {
+      if ((await inReview()) && (await mergeHolds(db, ticketId)).length === 0) return;
+      const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+      for (const j of live) await deps.cancelCheck(j.id, "GitHub CI ended the merge attempt and the ticket left the merge line, so its merge check was stopped.").catch(() => undefined);
+    } catch {
+      // Best effort: a job left running still ends by itself, as before.
+    }
+  };
   // What a CI wait means for this attempt: null carries on to the merge, anything else ends it.
   const ciVerdict = async (o: CiOutcome, prep: { commit: string; tree: string }): Promise<LandOnceResult | null> => {
+    try {
+      const v = await ciVerdictOf(o, prep);
+      if (v) await stopJobIfLeft();
+      return v;
+    } catch (err) {
+      await stopJobIfLeft();
+      throw err;
+    }
+  };
+  const ciVerdictOf = async (o: CiOutcome, prep: { commit: string; tree: string }): Promise<LandOnceResult | null> => {
     // BOS-1752: a copy that handed over acts on no CI result: the server now in charge published its own merge commit and
     // reads CI on that. Before this, a standby sent tickets back, raised cards or retried on a run the new leader replaced.
     if (deps.isLeader && !deps.isLeader()) return { outcome: "check_stuck", delivered: null, detail: { note: "Handed over while GitHub CI ran; the server now in charge carries on with the merge." } };
@@ -474,8 +501,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           : "- the workflow failed before any job ran; open the commit's checks on GitHub";
         // As for the gate's own check (checkFailed, BOS-1173): a merge-check fix marked, or a waits-on link added, while
         // CI ran means the failure is main's until that fix is in force (BOS-1643). The throw ends the attempt held, the
-        // way checkFailed's does: ciVerdict is awaited inside alongsideCi, so it reaches the landing.
-        const waiting = await holdForWaits(ticketId);
+        // way checkFailed's does: ciVerdict is awaited inside alongsideCi, so it reaches the landing. BOS-3747: a same-file
+        // ordering link (the overlap hold's) doesn't hold it: the failure is the branch's, so it goes back.
+        const waiting = await holdForWaits(ticketId, { afterFailure: true });
         if (waiting) throw waiting;
         // BOS-3247: the same GitHub job and step failing on other tickets (and not changed by this branch) is one fault for the
         // infra engineer; this ticket is held on it instead of going back. The first failed job names it; a main-CI failure with

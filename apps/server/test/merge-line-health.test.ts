@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { companies } from "../src/db/schema.js";
@@ -107,7 +109,7 @@ describe("mergeLineHealth", () => {
     const line = mergeLineHealth(input({ waiting: queue(3), recent: [merged(100, 1)] }), { now: NOW });
     expect(line).toMatchObject({ state: "stuck", cause: "no_landing", title: "Nothing has merged for 1 h 40 min", others: 2 });
     // BOS-3243 (settled fact who-is-acting): it says what fixes it, and never claims "the CEO looks at" with no run behind it.
-    expect((line as { fix: string }).fix).toBe("Get the line moving again: check its seats, running checks, runner and the landing turn's holder.");
+    expect((line as { fix: string }).fix).toBe("Get the line moving again: check its places, running checks, runner and the ticket that holds the landing turn.");
   });
 
   it("a ticket approved just now after a quiet night is healthy, not stuck", () => {
@@ -128,6 +130,22 @@ describe("mergeLineHealth", () => {
     const base = input({ waiting: [row({ minutes: 20, stuck: false })], recent: [merged(5, 1)] });
     expect(mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 2 * 60_000 })).toEqual({ state: "healthy" });
     expect(mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 })).toMatchObject({ state: "stuck", cause: "empty_seat" });
+  });
+
+  it("an empty place says 'place in the merge line', never 'merge-train seat' (BOS-3650)", () => {
+    const base = input({ waiting: [row({ minutes: 20, stuck: false })], recent: [merged(5, 1)] });
+    const line = mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 }) as { title: string; reason: string; fix: string };
+    expect(line.title).toMatch(/^A place in the merge line has been empty for /);
+    expect(line.reason).toMatch(/while a place sits unused$/);
+    expect(line.fix).toBe("The CEO sends back or moves the ticket that is in the way, so the place fills.");
+  });
+
+  it("the owner-facing strings of merge-line-health.ts never say 'seat' or 'train'", () => {
+    const src = readFileSync(fileURLToPath(new URL("../src/services/merge-line-health.ts", import.meta.url)), "utf8");
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/(^|[^:"'`])\/\/[^\n"'`]*$/gm, "$1");
+    const strings = [...code.matchAll(/"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g)].map((m) => m[1] ?? m[2] ?? "").filter((s) => /\s/.test(s));
+    expect(strings.length).toBeGreaterThan(10); // the scan really finds the words
+    expect(strings.filter((s) => /\b(seats?|trains?)\b/i.test(s))).toEqual([]);
   });
 
   it("owner-turn, card-held and agent-turn rows are never this line's stuck or slow", () => {

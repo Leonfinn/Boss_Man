@@ -361,7 +361,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     const why = v.timedOut ? "timed out" : `exited with code ${v.exitCode}`;
     // A fix to the merge check was marked, or a waits-on link added, while this check ran (BOS-1173): the failure
     // is the gate's until that fix is in force, so the ticket stays approved and held, not sent back or counted.
-    const waiting = await holdForWaits(ticketId);
+    // BOS-3747: a same-file ordering link (the overlap hold's) doesn't: it says nothing about the failure.
+    const waiting = await holdForWaits(ticketId, { afterFailure: true });
     if (waiting) throw waiting;
     // BOS-3247: the same failing line on other tickets whose branches don't touch what it names is one fault for the infra
     // engineer, not this author's to chase: hold the ticket on it (tried again when it closes) instead of sending it back.

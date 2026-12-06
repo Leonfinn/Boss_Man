@@ -71,6 +71,8 @@ export type AlertCause = {
    * last (BOS-1425), so the folded card always names the current reset time.
    */
   account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; resetsAt?: string | null };
+  /** BOS-3701: when the account's used-up period began; one card per account and period. */
+  usedUpSince?: string;
   /** The agent ids the card names, for a grouped card's text and its clean-run closer. */
   agents?: Array<string | null | undefined>;
   /** The run a stalled/self/heartbeat alert is about, when its key doesn't carry it. */
@@ -200,6 +202,23 @@ export const ALERT_KINDS = {
       if (src === "company") return c.account.auth ? ranOk(c) : [];
       return c.account.auth ? [{ kind: "accountRanOk", fundingSourceId: src }] : [{ kind: "limitReset", fundingSourceId: src }];
     },
+  },
+  // account-used-up.ts afterRun and noteHeld (BOS-3701): the provider refused a run for a usage limit, so the account's
+  // agents wait for its reset. One raise per company, account and used-up period (account-used-up.ts records each), and
+  // a later period folds into the account's card while it is still open; the stall and no-verdict sweeps add
+  // their line to it, naming the account (no title: the heading stays the first raise's "<account> is used up until <time>.
+  // N agents are waiting."). It goes to the CEO; the `_owner` row below is used instead when the CEO can't run.
+  // It closes on a clean run on the account.
+  account_used_up: {
+    topRung: "ceo",
+    groupBy: (c) => (c.companyId && c.account ? `used-up:${c.companyId}:${c.account.fundingSourceId}` : null),
+    clearWhen: (c) => (c.account ? [{ kind: "accountRanOk", fundingSourceId: c.account.fundingSourceId }] : []),
+  },
+  account_used_up_owner: {
+    topRung: "owner",
+    startsWithOwner: "no funding source has room for the CEO either, so the CEO can't take the card (BOS-3701)",
+    groupBy: (c) => (c.companyId && c.account ? `used-up-owner:${c.companyId}:${c.account.fundingSourceId}` : null),
+    clearWhen: (c) => (c.account ? [{ kind: "accountRanOk", fundingSourceId: c.account.fundingSourceId }] : []),
   },
   // loop-guards.ts reviewRound(): a review round that keeps coming back.
   review_loop: {

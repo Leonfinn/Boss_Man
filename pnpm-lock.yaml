@@ -13,7 +13,7 @@ overrides:
   glob@<14.0.6: 14.0.6
   minimatch@<11.0.1: 11.0.1
   esbuild@<0.25.0: 0.25.12
-  cross-spawn@<7.1.0: 7.1.0
+  cross-spawn@<7.1.1: 7.1.1
 
 importers:
 
@@ -122,6 +122,9 @@ importers:
       tsx:
         specifier: 4.23.15
         version: 4.23.15
+      undici:
+        specifier: 8.12.2
+        version: 8.12.2
       ws:
         specifier: 8.23.0
         version: 8.23.0
@@ -1288,8 +1291,8 @@ packages:
     resolution: {integrity: sha512-tJtZBBHA6vjIAaF6EnIaq6laBBP9aq/Y3ouVJjEfoHbRBcHBAHYcMh/w8LDrk2PvIMMq8gmopa5D4V8RmbrxGw==}
     engines: {node: '>= 0.10'}
 
-  cross-spawn@7.1.0:
-    resolution: {integrity: sha512-/PHUIV1x/hZLpJN8KmyV2aYkT8pll4RjQ59TmhwkL/9B4HdOtlBQ2pos6iB2cfVRzpGHk3HXlRa8sdVYrPjIYw==}
+  cross-spawn@7.1.1:
+    resolution: {integrity: sha512-5C1f5EJPk6MZcJQRmWrfv8T5Vo+9H/OIZTOJdrTAZlmQDeMdmZxMQD6IHJMkvmF253SajbDvJ8UHJy3xjj9tyA==}
     engines: {node: '>= 8'}
 
   css-tree@3.2.1:
@@ -2723,7 +2726,7 @@ snapshots:
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       '@openai/codex': 0.160.1
-      cross-spawn: 7.1.0
+      cross-spawn: 7.1.1
       diff: 9.0.0
       open: 11.0.4
       vscode-jsonrpc: 9.0.3
@@ -3063,7 +3066,7 @@ snapshots:
       ajv-formats: 3.0.1(ajv@8.20.0)
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.1.0
+      cross-spawn: 7.1.1
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       express: 5.3.0
@@ -3505,7 +3508,7 @@ snapshots:
       object-assign: 4.1.1
       vary: 1.1.2
 
-  cross-spawn@7.1.0:
+  cross-spawn@7.1.1:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0

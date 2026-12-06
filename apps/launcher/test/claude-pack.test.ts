@@ -2,11 +2,11 @@
 // runner mounts the pack volume read-only, the installer mounts it read-write, and a failed install still
 // lets the runner start (Claude absent, OpenCode and Codex keep working), never blocks it.
 import { describe, expect, it } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
-import { ensurePack, packContainerName, packInstallerSpec, packVolume } from "../src/claude-pack.js";
+import { clearPackFault, ensurePack, ensurePackResult, PACK_FAULT_FILE, packContainerName, readPackFault, writePackFault, packInstallerSpec, packVolume } from "../src/claude-pack.js";
 import { launcher } from "../src/launcher.js";
 import { containerSpec, netguardSpec, type LauncherConfig } from "../src/spec.js";
 
@@ -153,6 +153,44 @@ describe("ensurePack", () => {
     const logs: string[] = [];
     expect(await ensurePack(fake.docker, config(), "app-co", (m) => logs.push(m))).toBe(false);
     expect(logs.join("\n")).toMatch(/exited 1/);
+  });
+
+  it("BOS-3777: says why in plain words: an error exit, a start that failed, a timeout; and shares the reason with a company that waited", async () => {
+    const stopped = fakeDocker(2);
+    expect(await ensurePackResult(stopped.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install stopped with an error" });
+    const noStart = fakeDocker(0);
+    noStart.docker.create = async () => {
+      throw new Error("no such image: boss-man-runner:current");
+    };
+    const lines: string[] = [];
+    const bad = await ensurePackResult(noStart.docker, config(), "app-co", (m) => lines.push(m));
+    expect(bad).toEqual({ ok: false, reason: "the installer couldn't start" });
+    // The owner's words carry none of Docker's: the technical line stays in the log.
+    expect(JSON.stringify(bad)).not.toMatch(/no such image/);
+    expect(lines.join("\n")).toMatch(/no such image/);
+    const late = fakeDocker(0);
+    late.docker.wait = async () => ({ stopped: false, exitCode: null });
+    expect(await ensurePackResult(late.docker, config(), "app-co", () => {})).toEqual({ ok: false, reason: "the install didn't finish in 15 minutes" });
+    const ok = fakeDocker(0);
+    expect(await ensurePackResult(ok.docker, config(), "app-co", () => {})).toEqual({ ok: true });
+    // Two companies starting together share one install, so the second gets the first's reason too.
+    const shared = fakeDocker(1);
+    const cfg = config();
+    const [a, b] = await Promise.all([ensurePackResult(shared.docker, cfg, "app-co", () => {}), ensurePackResult(shared.docker, cfg, "other-co", () => {})]);
+    expect(a).toEqual({ ok: false, reason: "the install stopped with an error" });
+    expect(b).toEqual(a);
+  });
+
+  it("BOS-3777: the fault note is written, read back, cleared, and a bad file reads as none", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-cfault-"));
+    expect(readPackFault(dir)).toBeNull();
+    writePackFault(dir, "the install stopped with an error", new Date("2026-12-06T07:00:00Z"));
+    expect(readPackFault(dir)).toEqual({ reason: "the install stopped with an error", since: "2026-12-06T07:00:00.000Z" });
+    clearPackFault(dir);
+    expect(readPackFault(dir)).toBeNull();
+    clearPackFault(dir); // twice is fine
+    writeFileSync(path.join(dir, PACK_FAULT_FILE), "{");
+    expect(readPackFault(dir)).toBeNull();
   });
 
   it("removes a leftover installer from a crash before making a new one", async () => {

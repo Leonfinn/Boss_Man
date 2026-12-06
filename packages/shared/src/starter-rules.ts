@@ -2,13 +2,14 @@
 // guidance every agent reads, like the four built-in rules (built-in-rules.ts). They are not the company's own
 // standing rules, so they don't use its 6,000-character rules box and the owner doesn't have to write them.
 // Generic wording only: no company, agent, ticket-number or script names, so they hold for any company and repo.
+import { HOW_TO_RUN_CHECK, HOW_TO_WAIT } from "./agent-howto.js";
 import { BUILT_IN_RULES } from "./built-in-rules.js";
 import { DEFAULT_TOGGLES, type PurposeToggles } from "./purpose.js";
 
 /** For every company: stopgaps, waiting, owner steps outside the product, outside services, finishing first. */
 export const STARTER_RULES_ALL: readonly string[] = [
   "- A stopgap (a temporary fix, a workaround, a manual step standing in for the real fix) is never harmless to call. Say it is a stopgap on the ticket, and put \"remove the stopgap\" in the owner steps of the real fix so it is not forgotten.",
-  "- In progress is only for work you are doing right now. If your ticket waits on another ticket, add a waits-on link and move it to Blocked; if it waits on a date or an outside event, use Blocked with a date or schedule a check. Never sit in In progress waiting.",
+  `- In progress is only for work you are doing right now. ${HOW_TO_WAIT}`,
   "- A step you give the owner on something outside this product (a third-party website, a host tool, an image) must say \"confirmed on <kind of host>, <date>\" if you saw it work there, or \"not yet confirmed\" if you did not. Never word it as if you had checked it.",
   "- When you send something to an outside service (a push notice, an email, a sitemap, a webhook), its reply (204, accepted, pending) proves it received the request, not that it worked. Close the work only on a reading of the result; until then keep the ticket Blocked with a scheduled check.",
   "- Finish before you start: keep at most 2 tickets in progress at once, and finish or hand over what you hold before you take up more.",
@@ -19,7 +20,7 @@ export const STARTER_RULES_CODE: readonly string[] = [
   "- Scratch copies of a repository: make a plain clone (git clone --shared <your checkout> /tmp/<a name that includes your own>) and delete it when you are done. Never use git worktree add: it breaks a repository that several agents share.",
   "- Branches: start from the project's main branch, never from another ticket's branch. Once a change is approved, do not merge main in or rebase unless the merge gate reports a clash, because a new head resets the reviews. If main itself is failing, tell the CEO.",
   "- Gate faults: if the merge check or CI fails in tests your branch does not touch, leave your branch as it is and move the ticket back to review so the CEO can retry. Do not chase another change's failure.",
-  "- Checks: before you move a ticket to review, run the project's typecheck and the tests you added or changed (named by path, not the whole suite), fix what you broke, and say in your note what you ran and what passed. Then move to review and end the run; do not wait in In progress.",
+  `- Checks: ${HOW_TO_RUN_CHECK}`,
 ];
 
 /**
