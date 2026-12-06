@@ -704,7 +704,8 @@ describe("BOS-89 blockers", () => {
     // The CEO's and reviewer's code reaches the library only through save (called by the install step).
     const proposals = readFileSync(join(dir, "services/skill-proposals.ts"), "utf8");
     const mcp = readFileSync(join(dir, "mcp.ts"), "utf8");
-    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give"].includes(m!))).toEqual([]);
+    // removalPlan (BOS-3819) only reads: it lists what the owner would be asked about; the removal runs on the owner's press (decisions.ts).
+    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give", "removalPlan"].includes(m!))).toEqual([]);
     expect([...mcp.matchAll(/\bskills\.(write|upload|fromLink|copyFrom|remove|save|setHolders|refresh\w*)\(/g)]).toEqual([]);
   });
 });
