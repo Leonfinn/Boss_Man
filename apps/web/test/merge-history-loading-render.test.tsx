@@ -43,7 +43,7 @@ async function open(width: number, height: number, touch: boolean): Promise<Page
     const days = Number(new URL(route.request().url()).searchParams.get("days") ?? 14);
     if (days !== 30) return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(history(days)) });
     return (async () => {
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 1500)); // test-lines-ok: this delay IS the loading state under test, not a wait for a result
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(history(30)) }).catch(() => {});
     })();
   });
@@ -99,8 +99,11 @@ describe.skipIf(!browser || !server)("merge history controls while the figures l
         // Focus and press "30 days" with the keyboard, as the person would.
         await page.getByRole("button", { name: "30 days" }).focus();
         await page.keyboard.press("Enter");
-        // A brief moment for the pending state to paint; the answer is held 1.5 s.
-        await page.waitForTimeout(150);
+        // Wait for the pending state to paint (the 30-day answer is held 1.5 s, so the status is up while we read).
+        await page.waitForFunction(() => {
+          const s = document.querySelector('[role="status"]') as HTMLElement | null;
+          return !!document.querySelector("table td a") && !!s && /Updating to the last 30 days/.test(s.innerText);
+        }, undefined, { timeout: 15_000 });
         const got = await page.evaluate(read);
 
         expect(got.buttons.map((b: { text: string }) => b.text)).toEqual(["7 days", "14 days", "30 days"]);
