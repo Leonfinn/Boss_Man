@@ -12,6 +12,7 @@ const job = (over: Partial<Parameters<typeof jobRow>[0]> = {}) => ({
   ticketId: "t-1",
   kind: "pre_review",
   scope: "quick",
+  tree: "tree-abc",
   state: "passed",
   queuedAt: queued,
   startedAt: started,
@@ -38,6 +39,7 @@ describe("jobRow", () => {
       ticket_id: "t-1",
       kind: "pre_review",
       scope: "quick",
+      tree: "tree-abc",
       queued: "2026-11-09T00:00:00.000Z",
       started: "2026-11-09T00:04:00.000Z",
       finished: "2026-11-09T00:07:00.000Z",
@@ -50,6 +52,13 @@ describe("jobRow", () => {
       repeats: 0,
       reason: null,
     });
+  });
+
+  it("keeps the tree hash the job checked, and leaves it empty when unknown (BOS-3750)", () => {
+    expect(jobRow(job({ tree: "tree-abc" })).tree).toBe("tree-abc");
+    expect(jobRow(job({ tree: null })).tree).toBeNull();
+    expect(jobRow(job({ tree: undefined })).tree).toBeNull();
+    expect(reusedRow({ ticketId: "t-1", at: queued, detail: {} }).tree).toBeNull();
   });
 
   it("counts repeats and keeps a reason only on a cancelled or stuck job (BOS-3710)", () => {
@@ -103,6 +112,7 @@ describe("reusedRow", () => {
       ticket_id: "t-2",
       kind: "pre_review",
       scope: "quick",
+      tree: null,
       queued: "2026-11-09T00:03:00.000Z",
       started: null,
       finished: null,
@@ -129,6 +139,7 @@ describe("reusedRow", () => {
       ticket_id: null,
       kind: "pre_review",
       scope: null,
+      tree: null,
       queued: "1970-01-01T00:00:00.000Z",
       started: null,
       finished: null,
