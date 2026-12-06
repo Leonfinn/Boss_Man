@@ -157,7 +157,7 @@ export type WakeKindRow = {
  */
 export async function wakeModelOverview(db: Db, companyId: string, from: Date, to: Date): Promise<WakeKindRow[]> {
   const [setting, summary] = await Promise.all([readWakeModelSetting(db, companyId), wakeSummary(db, companyId, from, to)]);
-  const agg = new Map<string, { runs: number; lookOnly: number; read: number; costMicros: number }>();
+  const agg = new Map<string, { runs: number; lookOnly: number; read: number; costMicros: number }>(); // not state: a local of this function, rebuilt on every call
   for (const line of summary) {
     const a = agg.get(line.reason) ?? { runs: 0, lookOnly: 0, read: 0, costMicros: 0 };
     a.runs += line.runs;

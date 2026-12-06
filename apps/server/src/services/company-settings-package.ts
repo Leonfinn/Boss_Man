@@ -21,6 +21,7 @@ export const CARRIED_SETTING_KEYS = {
 export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   weekly_summary: "the owner's email address is personal data, and the mail server is set up per server",
   models: "the model lists a runner observed belong to that server's runner",
+  wake_model: "a cheaper model per wake kind names the funding sources and models this server offers, so the choice is remade here in Settings (BOS-3726)",
   "team-scope": "notes queued for the CEO's next run on this server",
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
