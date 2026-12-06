@@ -201,6 +201,14 @@ const UPDATE_RUNNER = "Update the runner: Settings → Server and runner → Upd
 export const couldNotStartAgent = (kind: string, why: string) =>
   withDetails(`The agent's program (${agentProgram(kind)}) couldn't be started on this runner, so the run didn't start. ${UPDATE_RUNNER}`, `${kind === "claude" ? "claude-code-acp" : kind}: ${why}.`);
 
+/**
+ * A session's error as the run's reason. Only the bare connection loss is reworded: any other error (a provider's refusal,
+ * a usage limit) is read by the server as it is. The raw words stay under Details, where the server's retry still finds
+ * "connection closed".
+ */
+export const sessionError = (kind: string, message: string) =>
+  /^ACP connection closed$/.test(message) ? withDetails(`${agentProgram(kind)}, the program the agent runs in, stopped unexpectedly before the run finished.`, message) : message;
+
 /** Why a run couldn't load the company's keys (R2 of the plain-words sweep): the server's answer, in plain words. */
 export function secretsLoadError(err: unknown): string {
   const raw = String(err);
@@ -1729,11 +1737,7 @@ export class SessionManager {
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      const message = String((err as Error)?.message ?? err);
-      // Only the bare connection loss is reworded: any other error (a provider's refusal, a usage limit) is read by the
-      // server as it is. The raw words stay under Details, where the server's retry still finds "connection closed".
-      if (this.runs.has(cmd.runId))
-        finish(null, /^ACP connection closed$/.test(message) ? withDetails(`${agentProgram(cmd.agentKind)}, the program the agent runs in, stopped unexpectedly before the run finished.`, message) : message);
+      if (this.runs.has(cmd.runId)) finish(null, sessionError(cmd.agentKind, String((err as Error)?.message ?? err)));
     }
   }
 }

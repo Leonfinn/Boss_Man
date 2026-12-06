@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PlainGitError } from "../src/git-config-guard.js";
-import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, SessionManager, withDetails, writeSkills } from "../src/session-manager.js";
+import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, sessionError, SessionManager, withDetails, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 /** Words the sweep found in owner-facing runner reasons; none may come before a plain sentence (criterion 2). */
@@ -47,6 +47,14 @@ describe("R6: the agent's program couldn't start", () => {
     );
     expect(text).not.toMatch(/^Couldn't start claude-code-acp/);
     expect(plainPart(text)).not.toMatch(JARGON);
+  });
+
+  it("a lost connection to the agent says the program stopped; other errors pass through untouched", () => {
+    const text = sessionError("claude", "ACP connection closed");
+    expect(text).toBe("Claude Code, the program the agent runs in, stopped unexpectedly before the run finished. Details: ACP connection closed");
+    expect(plainPart(text)).not.toMatch(JARGON);
+    // A provider's own refusal is read by the server word for word (usage limits, sign-in): never reworded.
+    expect(sessionError("claude", "You've hit your 5-hour limit")).toBe("You've hit your 5-hour limit");
   });
 
   it("keeps the error code where the check retry looks for it (EAGAIN)", () => {
