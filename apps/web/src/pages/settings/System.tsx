@@ -10,6 +10,7 @@ import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
 import type { Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
+import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
 import { DraftTextarea } from "../../components/DraftTextarea";
 import { SaveButton } from "../../components/SaveButton";
@@ -1387,7 +1388,7 @@ export function MergeCarrySetting() {
           <strong>Landing turn</strong>{" "}
           <span className="muted">A change rebuilt twice because main moved gets a turn: other changes wait to land for up to this many minutes. 0 turns it off.</span>
         </span>
-        <input type="number" min={0} max={240} step={5} value={shown} style={{ width: 80 }} disabled={act.busy} onChange={(e) => setMinutes(e.target.value)} aria-label="Landing turn in minutes" />
+        <NumberField aria-label="Landing turn in minutes" value={shown} style={{ width: 80 }} disabled={act.busy} onChange={setMinutes} />
         <SaveButton
           dirty={shown !== String(d.turnMinutes)}
           ariaLabel="Save landing turn"
