@@ -119,7 +119,7 @@ freshhash="$(sha256sum "$fresh")"; freshhash="${freshhash%% *}"
 if cmp -s "$fresh" "$DEST"; then
   echo "install-deployer: the deployer copy is already current."
 elif [[ -n $failed && $failed == "$freshhash" ]]; then
-  echo "install-deployer: scripts/host-deployer.sh${COMMIT:+ at ${COMMIT:0:8}} is the copy that failed and was put back (hash ${failed:0:12}); skipping it until it changes."
+  echo "install-deployer: the host's update program${COMMIT:+ at ${COMMIT:0:8}} failed on its first runs and the old one was put back. It will not be tried again until it changes."
 else
   bash -n "$fresh" || { echo "install-deployer: scripts/host-deployer.sh does not parse; the old copy is kept." >&2; exit 1; }
   if ((DRY)); then echo "[dry-run] would replace $DEST with scripts/host-deployer.sh${COMMIT:+ at ${COMMIT:0:8}} (old copy kept as $DEST.prev)"
