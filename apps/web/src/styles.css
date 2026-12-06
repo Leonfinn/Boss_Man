@@ -62,6 +62,13 @@ button { cursor: pointer; }
 :where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="image"], [type="hidden"]), select, textarea):focus-visible {
   outline: 2px solid var(--accent-dark); outline-offset: 1px; border-color: var(--accent-dark);
 }
+/* BOS-3843: in WebKit (Safari's engine) a date box's focus sits on its inner segment, so the field itself never
+   matches :focus-visible and the ring rule above is skipped; the same ring is drawn through :focus-within so
+   tabbing to a date box shows where the keyboard is. Chromium and Firefox already match :focus-visible, and this
+   paints the same two values there, so they look unchanged. */
+:where(input[type="date"]):focus-within {
+  outline: 2px solid var(--accent-dark); outline-offset: 1px; border-color: var(--accent-dark);
+}
 h1, h2, h3 { margin: 0; color: var(--head); }
 p { margin: 0; }
 
