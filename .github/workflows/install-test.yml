@@ -95,9 +95,12 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "Version '$VERSION' is not like 0.1.0-beta.1."; exit 1; }
           mkdir -p "$RUNNER_TEMP/release"
           gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release" \
-            --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*'
+            --pattern 'release.json*' --pattern 'images.env*' --pattern 'docker-compose.images.yml*' --pattern 'install-images.sh*'
           cd "$RUNNER_TEMP/release"
-          for f in release.json images.env docker-compose.images.yml; do
+          # BOS-3669: the one-command install script is a release file from the release that added it; an older release has none.
+          files=(release.json images.env docker-compose.images.yml)
+          [ ! -e install-images.sh ] || files+=(install-images.sh)
+          for f in "${files[@]}"; do
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
@@ -109,6 +112,9 @@ jobs:
           set -euo pipefail
           # The test reads the signed compose file from the release, not the one in this checkout, so it tests what people download.
           cp "$RUNNER_TEMP/release/docker-compose.images.yml" docker-compose.images.yml
+          # BOS-3669: the install itself is the release's own signed install-images.sh, the one the guide's pasted command runs (a
+          # release made before it existed has none, and the test then uses the checkout's copy of the script).
+          if [ -e "$RUNNER_TEMP/release/install-images.sh" ]; then cp "$RUNNER_TEMP/release/install-images.sh" scripts/install-images.sh; fi
           # The script writes the seconds from its first command to /api/health answering into this file (BOS-1488).
           INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" INSTALL_RELEASE_JSON="$RUNNER_TEMP/release/release.json" scripts/install-images.test.sh
       - name: Write this machine's result (runs even when the install failed, and a failure never reads as a pass)

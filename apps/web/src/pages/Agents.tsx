@@ -132,7 +132,7 @@ function ModelPicker({ id, value, onChange, agentKind, fundingSourceId, lists, r
               Choose from the list
             </button>
           ) : (
-            `No list yet: the runner reports ${agentKind}'s models when it connects with a credential, or on request.`
+            `No list yet: the runner reports ${agentKind}'s models when it connects with a credential, or on request. You can type the model ID${agentKind === "opencode" ? " (an Ollama Cloud model is ollama-cloud/<name>)" : ""}.`
           )}
           {refreshButton}
         </small>

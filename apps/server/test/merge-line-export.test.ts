@@ -134,17 +134,22 @@ describe("merge_line_records", () => {
     const t = ctx.mine.ticket.id;
     expect(out.rows).toEqual([
       // ran_on (BOS-1435): where a started job ran; null for one that never started and for a reused request.
-      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null, ran_on: "company runner", busy_at_start: 3, ran: "quick+full", steps: "typecheck=90 related_tests=120" },
-      { ticket_id: t, kind: "merge", scope: "full", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null, ran_on: null, busy_at_start: null, ran: null, steps: null },
-      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed", ran_on: null, busy_at_start: null, ran: null, steps: null },
+      // repeats (BOS-3710): how many earlier passes of the same ticket this job came after; the first is 0. reason: why a
+      // cancelled or stuck job ended, empty otherwise. A reused request is a repeat whose reason says it never ran.
+      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null, ran_on: "company runner", busy_at_start: 3, ran: "quick+full", steps: "typecheck=90 related_tests=120", repeats: 0, reason: null },
+      { ticket_id: t, kind: "merge", scope: "full", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null, ran_on: null, busy_at_start: null, ran: null, steps: null, repeats: 0, reason: null },
+      { ticket_id: t, kind: "pre_review", scope: "quick", queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed", ran_on: null, busy_at_start: null, ran: null, steps: null, repeats: 1, reason: "Answered by an earlier pass on the same code, so it never ran." },
     ]);
     const cut = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs", limit: 2 }))) as { note: string; rows: unknown[] };
     expect(cut.rows).toHaveLength(2);
     expect(cut.note).toContain("since=2026-11-09T00:02:00.000Z");
     const all = textOf(await call(c, { since: "2026-11-01T00:00:00Z", until: "2026-11-09T00:01:00Z", what: "check_jobs", format: "csv" }));
-    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,queued,started,finished,outcome,reused,ran_on,busy_at_start,ran,steps");
+    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,queued,started,finished,outcome,reused,ran_on,busy_at_start,ran,steps,repeats,reason");
     expect(all.split("\n")).toHaveLength(4);
     for (const leak of ["secret", "Other Co"]) expect(all).not.toContain(leak);
+    // BOS-3710: repeats count a job after the ticket's earlier pass, and a reused request's reason says it never ran.
+    const exportRun = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs" }))) as { rows: Array<Record<string, unknown>> };
+    expect(exportRun.rows.map((r) => [r.repeats, r.reason])).toEqual([[0, null], [0, null], [1, "Answered by an earlier pass on the same code, so it never ran."]]);
     await c.close();
   });
 
