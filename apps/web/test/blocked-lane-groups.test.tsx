@@ -155,6 +155,6 @@ describe("Blocked lane groups (BOS-3106)", () => {
     const strip = await screen.findByTestId("work-stands");
     expect(within(strip).getByTestId("standing-blocked").textContent).toContain("5 blocked");
     expect(within(strip).getByTestId("standing-parkedUntil").textContent).toContain("2 parked until a date");
-    expect(document.body.textContent).toContain("5 blocked, 2 merged, waiting for a live check, 2 parked until a date");
+    expect(document.body.textContent).toContain("5 blocked, 2 merged, waiting for the after-merge check, 2 parked until a date");
   });
 });
