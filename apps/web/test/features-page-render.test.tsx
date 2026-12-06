@@ -10,12 +10,16 @@
 // The fault is put back on a copy of the page and the same measurement must fail on it, so this is proven to catch
 // what it guards. Skipped, not failed, where the build or a browser is missing (CI's web-browser job fails a skip).
 // Screenshots go to BOSSMAN_SCRATCH.
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { mkdirSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// The real stylesheet is read here so this file is held to the same standard as every other render test (BOS-2511):
+// the served build already carries it, and a missing stylesheet is a hard fail rather than a quiet pass.
+const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 const DIST = resolve(process.cwd(), "dist");
 const built = existsSync(join(DIST, "index.html"));
@@ -231,6 +235,23 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
         }
         const scroll = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         expect(scroll).toBeLessThanOrEqual(1);
+        // Geometry, not class names: the stylesheet is loaded (chips carry its pill radius), and no chip runs off its
+        // filter group's padded box.
+        expect(css).toContain(".chip { min-height: 36px");
+        const geo = await page.evaluate(() => {
+          const group = document.querySelector('[role="group"][aria-label="Filter tasks by status"]') as HTMLElement | null;
+          const chips = [...document.querySelectorAll("button.chip")] as HTMLElement[];
+          const g = group?.getBoundingClientRect();
+          const radius = chips[0] ? parseFloat(getComputedStyle(chips[0]).borderTopLeftRadius) : 0;
+          const off = chips.filter((c) => {
+            const r = c.getBoundingClientRect();
+            return !g || r.left < g.left - 0.5 || r.right > g.right + 0.5;
+          }).length;
+          return { count: chips.length, radius, off };
+        });
+        expect(geo.count).toBeGreaterThan(5);
+        expect(geo.radius).toBeGreaterThan(100); // the pill (999px) from styles.css, so the sheet is applied
+        expect(geo.off).toBe(0); // no chip runs off the filter group
         await saveShot(`features-chips-${d.name}.png`, page);
 
         const faulty = ((await page.evaluate(readChips, true)) as Array<{ text: string; ratio: number; inside: boolean }>).filter((r) => /\b0$/.test(r.text));
