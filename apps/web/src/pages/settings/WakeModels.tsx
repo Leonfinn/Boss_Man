@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { modelFitProblem } from "@boss-man/shared";
 import { api, usd, type Company } from "../../api";
+import { LoadError } from "../../components/LoadError";
 import { usePoll } from "../../hooks";
 import { Section } from "./shared";
 
@@ -130,12 +131,20 @@ function KindRowView({ company, row, pairs, onSaved }: { company: Company; row: 
 
 export function WakeModels({ company }: { company: Company }) {
   const cur = usePoll((signal) => api<WakeModelsView>(`/api/companies/${company.id}/wake-models`, { signal }), 60_000, `wake-models-${company.id}`);
+  // Only a real view paints the table: an unexpected shape (an empty or old answer) must not throw and take the page down.
+  const view = cur.data && Array.isArray(cur.data.kinds) ? cur.data : null;
   return (
     <Section id="wake-models-h" title="A cheaper model for look-only wakes">
       <p className="muted" style={{ fontSize: 14 }}>
         Off by default: every wake runs on the agent's own model. Here you can pick a cheaper model for a kind of wake that mostly only looks and routes (reads state, replies, nudges, moves a ticket). If that cheaper run turns out to do real work on a ticket, the next run on that ticket goes back to the agent's own model. The share and cost are the last 7 days' runs. Only models a funding source you have can pay for are offered.
       </p>
-      {!cur.data ? <p className="muted" style={{ fontSize: 14 }}>Loading…</p> : <WakeModelsTable company={company} view={cur.data} />}
+      {view ? (
+        <WakeModelsTable company={company} view={view} />
+      ) : cur.error ? (
+        <LoadError what="the cheaper model setting" message={cur.error.message} onRetry={cur.reload} />
+      ) : (
+        <p className="muted" style={{ fontSize: 14 }}>Loading…</p>
+      )}
     </Section>
   );
 }
