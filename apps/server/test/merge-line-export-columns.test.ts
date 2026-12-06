@@ -62,6 +62,7 @@ describe("CHECK_JOB_COLUMNS", () => {
       "ticket_id",
       "kind",
       "scope",
+      "tree",
       "queued",
       "started",
       "finished",

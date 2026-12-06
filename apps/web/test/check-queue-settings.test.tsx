@@ -112,4 +112,18 @@ describe("Checks in Settings", () => {
     expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("11 GB memory limit");
     expect(screen.queryByTestId("runner-memory-line")).toBeNull();
   });
+
+  it("BOS-3697: the per-check stop is only for Boss Man's own check script, and points to the memory settings", async () => {
+    const runner = { slots: 1, memoryBytes: 11 * 1024 ** 3, perCheckBytes: 6912 * 1024 ** 2, reason: null, pending: 0, applying: false, runnerCount: 1 };
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner })));
+    render(<CheckQueueSetting />);
+    const line = await screen.findByTestId("check-runner-limit");
+    expect(line.textContent).toContain("Boss Man's own check script");
+    expect(line.textContent).toContain("6.8 GB");
+    expect(line.textContent).toContain("A check command you choose for your own project is not stopped at that figure");
+    expect(line.textContent).toContain("until the runner's whole limit is reached");
+    expect(line.textContent).toContain("Checks at once");
+    expect(line.textContent).toContain("Memory limit per check");
+    expect(line.textContent).not.toContain("each single check is stopped");
+  });
 });

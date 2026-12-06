@@ -9,7 +9,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { costEvents, decisions, runs, tickets, wakes } from "../src/db/schema.js";
-import { passesForTicket, reasonsOfClass, WAKE_CLASS, wakeClass } from "../src/services/wake-classes.js";
+import { CEO_WAKE_TREATMENT, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, WAKE_CLASS, wakeClass } from "../src/services/wake-classes.js";
 import type { Limits } from "../src/services/scheduler.js";
 import { HELD_COMPANY } from "../src/services/fair-share.js";
 import { NOT_WAKE_CODES, wakeReasonsIn } from "../src/services/guard-scan.js";
@@ -47,8 +47,8 @@ describe("wake classes: the table", () => {
   const NOT_WAKE_REASONS = new Set([
     "runner offline",
     // DR-080 (BOS-3108, watching-state.ts): history lines of Boss Man's own state moves, not a wake's reason.
-    "Boss Man: merged and watching (DR-080)",
-    "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close (DR-080)",
+    "Boss Man: merged and watching",
+    "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close",
     // Meaning search's "no result" reasons (ticket-meaning.ts), not a wake's reason.
     "off",
     "the provider sent no vector",
@@ -224,7 +224,9 @@ describe("wake classes: a held agent wake gains rank until it gets a slot (BOS-5
     await ctx!.db.update(tickets).set({ assigneeAgentId: checker.id, systemState: "in_progress" }).where(eq(tickets.id, t1.id));
     // The one slot is taken, so everything below is held "at a concurrency limit".
     const [live] = await ctx!.db.insert(runs).values({ companyId: ctx!.company.id, agentId: busy.id, lastEventAt: new Date() }).returning();
-    const engagement = await ctx!.scheduler.wake({ agentId: ctx!.ceo.id, reason: "engagement", note: "Engagement 443477d4: the server is back." });
+    // A colleague's, not the CEO's: since BOS-3703 an engagement wake for the CEO waits in the CEO's batch instead.
+    const liaison = await ctx!.agent("Liaison");
+    const engagement = await ctx!.scheduler.wake({ agentId: liaison.id, reason: "engagement", note: "Engagement 443477d4: the server is back." });
     const check = await ctx!.scheduler.notify(checker.id, { ticketId: t1.id, reason: "check due", note: "Check due (1 of 5)" });
     const watch = await ctx!.scheduler.wake({ agentId: watcher.id, reason: "missed work", note: "fresh" });
     await ctx!.db.update(wakes).set({ createdAt: ago(18 * HOUR) }).where(eq(wakes.id, engagement.id));
@@ -237,7 +239,7 @@ describe("wake classes: a held agent wake gains rank until it gets a slot (BOS-5
     // The slot frees: the engagement goes first, and the scheduled wakes wait their turn.
     await ctx!.db.update(runs).set({ endedAt: new Date(), outcome: "end_turn" }).where(eq(runs.id, live!.id));
     await ctx!.scheduler.tick();
-    expect(ctx!.commands.map((c) => c.agentId)).toEqual([ctx!.ceo.id]);
+    expect(ctx!.commands.map((c) => c.agentId)).toEqual([liaison.id]);
     const left = await ctx!.db.select().from(wakes).where(eq(wakes.status, "queued"));
     expect(left.map((w) => w.id).sort()).toEqual([check.id, watch.id].sort());
   });
@@ -458,5 +460,42 @@ describe("wake classes: reasonsOfClass", () => {
 
   it("gives an unknown class no reasons", () => {
     expect(reasonsOfClass("not-a-class" as never)).toEqual([]);
+  });
+});
+
+describe("wake classes: what the CEO gets at once and what waits in its batch (BOS-3703)", () => {
+  const facts = { priority: 2, highPriority: 3, urgentTicket: false, replyLane: false, resume: false, marked: false };
+
+  it("places every wake reason, and only wake reasons, in the CEO treatment table", () => {
+    expect(Object.keys(CEO_WAKE_TREATMENT).sort()).toEqual(Object.keys(WAKE_CLASS).sort());
+  });
+
+  it("batches colleagues' notes and state changes, and nothing someone is waiting on or a clock", () => {
+    const batched = Object.keys(CEO_WAKE_TREATMENT).filter((r) => ceoBatchable({ ...facts, reason: r }));
+    expect(batched.sort()).toEqual(
+      ["after-merge check reported", "check ticket assigned", "check_result", "chased", "ci passed", "engagement", "event arrived", "event check ending", "feedback", "note request", "nudge", "setup steps corrected", "skill decided", "watched check failed"].sort(),
+    );
+    // The reasons a person, a card or the ladder waits on never wait in the batch.
+    for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
+  });
+
+  it("never batches a wake of high priority, on an urgent ticket, in the reply lane or resuming a run", () => {
+    expect(ceoBatchable({ ...facts, reason: "nudge" })).toBe(true);
+    expect(ceoBatchable({ ...facts, reason: "nudge", priority: 3 })).toBe(false);
+    expect(ceoBatchable({ ...facts, reason: "nudge", urgentTicket: true })).toBe(false);
+    expect(ceoBatchable({ ...facts, reason: "nudge", replyLane: true })).toBe(false);
+    expect(ceoBatchable({ ...facts, reason: "nudge", resume: true })).toBe(false);
+  });
+
+  it("batches a card wake only when the caller marks it (a lesson card)", () => {
+    expect(ceoBatchable({ ...facts, reason: "decision" })).toBe(false);
+    expect(ceoBatchable({ ...facts, reason: "decision", marked: true })).toBe(true);
+    expect(ceoBatchable({ ...facts, reason: "decision", marked: true, replyLane: true })).toBe(false);
+    expect(ceoBatchable({ ...facts, reason: "unknown reason nobody placed", marked: true })).toBe(false);
+  });
+
+  it("holds the batch for an update like routine replies, and never drops it", () => {
+    expect(duringUpdate("ceo batch")).toBe("held");
+    expect(WAKE_CLASS["ceo batch"]).toBe("waiting");
   });
 });
