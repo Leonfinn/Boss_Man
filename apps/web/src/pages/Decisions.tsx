@@ -511,6 +511,11 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
     const models = listed.data?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
     return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(models.length ? { models } : {}) };
   });
+  // The models to suggest while typing (BOS-3716): the harness's list from the runner, narrowed to what the chosen
+  // provider's account can run (an Ollama account gets the Ollama Cloud models), plus the source's own API list.
+  const apiModels = listed.data?.api?.find((a) => a.fundingSourceId === form.fundingSourceId)?.models ?? [];
+  const suggestions = [...((listed.data?.runner as ModelLists["runner"] | undefined)?.[form.harness]?.models ?? []), ...apiModels]
+    .filter((m, i, all) => m.value !== "default" && all.findIndex((x) => x.value === m.value) === i && !modelFitProblem(form.harness, form.provider, m.value));
   const nowFits = fitsFundingSources(form.harness, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = fits.find((s) => s.id === before.fundingSourceId) ?? null;
@@ -589,7 +594,20 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-model-${d.id}`}>Model</label>
-              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              <input id={`mc-model-${d.id}`} className="mono" required list={suggestions.length ? `mc-models-${d.id}` : undefined} value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              {suggestions.length > 0 && (
+                <datalist id={`mc-models-${d.id}`}>
+                  {suggestions.map((m) => (
+                    <option key={m.value} value={m.value}>{m.name === m.value ? undefined : m.name}</option>
+                  ))}
+                </datalist>
+              )}
+              {/* BOS-3716: never a silent empty list: say why none shows and that a typed ID works. */}
+              {!suggestions.length && (
+                <small className="muted" role="status">
+                  {listed.data ? "No model list yet for this setup: the runner has not reported one." : "Looking for the model list…"} Type the model ID{form.provider === "ollama" ? ", for an Ollama Cloud model as ollama-cloud/<name>" : ""}.
+                </small>
+              )}
             </div>
             <div className="field">
               <label htmlFor={`mc-funding-${d.id}`}>Paid from</label>
