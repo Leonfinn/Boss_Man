@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { OWNER_TERMS } from "@boss-man/shared";
 
 const src = fileURLToPath(new URL("../src", import.meta.url));
 const ticket = readFileSync(join(src, "pages/Ticket.tsx"), "utf8");
@@ -31,5 +32,8 @@ describe("Ticket page: changes and saved turns in plain words (BOS-3649)", () =>
     const ticketCheckpoint = /checkpoint \{\w+\.turn\.number\}/.test(ticket);
     const transcriptCheckpoint = transcript.includes("Checkpoint ${");
     expect(ticketCheckpoint).toBe(transcriptCheckpoint);
+    if (ticketCheckpoint) {
+      expect(OWNER_TERMS.map((t) => t.id)).toContain("checkpoint");
+    }
   });
 });

@@ -184,6 +184,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bharness(es)?\b/i,
   },
   {
+    // BOS-3649: a saved point in an agent's run, shown as "Checkpoint" on the ticket page and the run transcript.
+    id: "checkpoint",
+    term: "Checkpoint",
+    meaning: "A saved point in an agent's run: the work that had changed when one of its turns finished, kept so you can see what each turn did.",
+    pattern: /\bcheckpoints?\b/i,
+  },
+  {
     // BOS-3649: the Merge queue's one-at-a-time turn for a change, shown as "Landing turn" on Settings → Checks.
     id: "landing-turn",
     term: "Landing turn",
