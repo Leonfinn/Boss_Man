@@ -17,6 +17,37 @@ export function hashFiles(files: SkillFile[]) {
   return { fileHashes, bundleHash };
 }
 
+/**
+ * What an update changes against the installed copy, file by file (BOS-3827). `before` is the installed copy's
+ * path→sha256 map (null for a first install: every file is then new). A file is unchanged only when its path and its
+ * bytes are both the installed ones; a moved file is added, a one-byte difference is changed. The sizes count the bytes
+ * a reviewer has to read (added + changed) and the bytes they can rely on being the installed ones (unchanged).
+ */
+export function skillDelta(files: SkillFile[], fileHashes: Record<string, string>, before: Record<string, string> | null) {
+  const added: string[] = [];
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  const sizes: Record<string, number> = {};
+  let newBytes = 0;
+  let unchangedBytes = 0;
+  for (const f of files) {
+    const size = Buffer.from(f.content, "base64").length;
+    sizes[f.path] = size;
+    if (!before || !(f.path in before)) {
+      added.push(f.path);
+      newBytes += size;
+    } else if (before[f.path] !== fileHashes[f.path]) {
+      changed.push(f.path);
+      newBytes += size;
+    } else {
+      unchanged.push(f.path);
+      unchangedBytes += size;
+    }
+  }
+  const removed = before ? Object.keys(before).filter((k) => !(k in fileHashes)) : [];
+  return { added, changed, unchanged, removed, sizes, newBytes, unchangedBytes };
+}
+
 /** One side of a change to a skill, as the change log shows it. */
 export type SkillSide = { name: string; description: string; bundleHash: string; skillMd: string; paths: string[] };
 
