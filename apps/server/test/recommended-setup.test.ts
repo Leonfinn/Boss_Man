@@ -118,28 +118,23 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect(lessonsFrom(await body())).toEqual(["Check the migration number first."]);
   });
 
-  it("starts a starter job only on Apply, and Undo cancels it and frees it to start again", async () => {
+  it("lists only jobs a purpose's roles can run but that were not started for it, and the CEO's jobs start when the purpose is picked", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Jobs Co");
-    // The project is added while the company still has no purpose, so nothing auto-starts yet; the checklist is what
-    // starts a job (BOS-3864: the job rows themselves list only once a purpose is chosen).
+    // BOS-3864: the rest of the list appears only once a purpose is chosen. BOS-3264 then starts the jobs the roles on
+    // the team can do (the CEO's two), so they are not offered as Apply rows; the Product Manager's jobs are listed as
+    // blocked until one is hired, and hiring one starts them (BOS-3264), so a job is never started by the list itself.
     await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.list(co.id)).some((i) => i.kind === "job")).toBe(false);
     await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     const pm = (await c.list(co.id)).find((i) => i.key === "job:feature-review")!;
     expect(pm.canApply).toBe(false);
     expect(pm.blockedBy).toContain("Product Manager");
-    const row = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
-    expect(row.canApply).toBe(true);
-    expect((await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).some((t) => t.title === "Monthly spend check")).toBe(false);
-    expect((await c.apply(co.id, row.key)).statusCode).toBe(200);
+    // The CEO's jobs were started by the purpose (BOS-3264), with their schedules, and are not offered for another Apply.
+    expect((await c.list(co.id)).some((i) => i.key === "job:spend-check")).toBe(false);
     const made = (await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).filter((t) => t.title === "Monthly spend check");
     expect(made.length).toBe(1);
     expect(made[0]!.recurSchedule).not.toBeNull();
-    expect((await c.undo(co.id, row.key)).statusCode).toBe(200);
-    const after = (await c.db.select().from(tickets).where(eq(tickets.id, made[0]!.id)))[0]!;
-    expect(after.recurSchedule).toBeNull();
-    expect(after.systemState).toBe("done");
-    expect((await c.list(co.id)).find((i) => i.key === row.key)!.status).toBe("todo");
   });
 
   it("lists a purpose toggle that differs from its preset and sets it back on Apply, then restores it on Undo", async () => {

@@ -194,7 +194,8 @@ describe("Sidebar: new company", () => {
   it("shows the four purposes on the create form and passes the picked one with the name (BOS-3864)", async () => {
     const create = vi.fn(async (_n: string, _p?: string) => {});
     show(create, () => {
-      for (const label of ["Code on git", "Documents and wiki", "Homelab and operations", "Media (preview)"]) expect(screen.getByRole("radio", { name: new RegExp(label) })).toBeTruthy();
+      const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      for (const label of ["Code on git", "Documents and wiki", "Homelab and operations", "Media (preview)"]) expect(screen.getByRole("radio", { name: new RegExp(escape(label)) })).toBeTruthy();
       fireEvent.click(screen.getByRole("radio", { name: /Documents and wiki/ }));
     });
     fireEvent.click(screen.getByRole("button", { name: "Create company" }));
