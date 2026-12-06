@@ -112,6 +112,8 @@ export const OWNER_CONTROLS = {
     "Release hold", "Cancel hold and review again", "Removing",
     "Approve and open a pull request", "Approve and merge", "Request changes", "Run now", "Description", "Edit",
     "Save description", "Refresh all changes", "All changes", "Refresh the last turn", "The last turn", "Try merging now",
+    // BOS-3542: stops a merge attempt that waits too long, so its place in line is free (the task stays approved).
+    "Stop this merge",
     "Show", "Hide", "Block", "Save", "Check now", "Clear", "Schedule a check",
     "Make Priority 1", "Priority 1 is on", "Edit steps and lines", "Save steps", "Discard draft",
     // A text field someone else changed was refused: the owner's draft stays and this brings in the latest (BOS-905).
@@ -151,7 +153,7 @@ export const OWNER_CONTROLS = {
   // The Merge queue page's two views (BOS-1174).
   // Below three recently finished checks, "Show N more" opens the rest (BOS-1239).
   // BOS-2473: Merge history's CSV of the rows shown.
-  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Download CSV"],
+  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV"],
   Roadmap: [
     "Save", "Delete", "Add a milestone", "Add", "Cancel", "Mark done", "Remove", "Reopen", "Add objective", "Milestones", "Change", "Download CSV",
     // BOS-2581: the "CEO manages at risk" switch on a milestone, and for all of a company's milestones.
@@ -198,7 +200,8 @@ export const OWNER_CONTROLS = {
     "History", "Retire", "Refresh", "Refreshing", "Clear search", "Download CSV",
   ],
   Skills: [
-    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Delete", "Save", "Cancel", "Remove pack",
+    // "Remove" is the button on one skill nobody has (BOS-3616); it was "Delete". Path: Skills → (the skill) → Remove.
+    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Remove", "Save", "Cancel", "Remove pack",
     "Add a skill", "Discard draft", "Download CSV",
   ],
   "Scrum Master": ["Undo", "Undoing", "Scrum Master", "Show all …", "Download CSV"],
@@ -422,7 +425,7 @@ export const OWNER_FIELDS = {
     // Settings → Checks: the merge train switch (BOS-1366).
     "Merge approved work in the order it was approved",
     // Settings → Checks: how long a background-lane merge gives way to ordinary ones (BOS-1803).
-    "Background lane gives way for (minutes, 0 to",
+    "Background checks give way for (minutes, 0 to",
     // Settings → Checks: carry a passed merge across file-disjoint main moves, and the landing turn (BOS-1762).
     "Land passed merges when main moved elsewhere", "Landing turn",
     // Settings → Checks: rebuild a waiting merge on a moved main while it waits (merge_retarget; BOS-1344/1820/1821, BOS-1900).
@@ -472,7 +475,7 @@ export const OWNER_FIELDS = {
   ],
   Funding: [
     // "I have top-up credit" is the same setting on a Synthetic plan's card (BOS-934).
-    "Hold routine work at", "I have extra usage", "I have top-up credit", "Can trigger the hold",
+    "Hold routine work at (80–100)", "I have extra usage", "I have top-up credit", "Can trigger the hold",
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",

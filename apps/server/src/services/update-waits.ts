@@ -43,6 +43,11 @@ export type WaitRule = {
   waitsFor: WorkClass[];
   /** What the wait's hold stops from starting. Always a superset of `waitsFor` (rule a). */
   blocks: WorkClass[];
+  /**
+   * BOS-3654: with "quick-check-runner" in `blocks`, how many quick checks may still run at once on the company runner
+   * under this hold (none when left out). Only for a kind that waits for no quick check, so they never stretch its wait.
+   */
+  runnerQuick?: number;
   /** Minutes after `since` when the CEO is woken (rule d). */
   expectedMin: number;
   /** Minutes after `since` when the wait ends by itself (rule b). */
@@ -61,7 +66,11 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "server-behind-runner": { forUpdate: "server", waitsFor: ["agent-run", ...ALL_CHECKS, "merge-landing"], blocks: ["agent-run", ...ALL_CHECKS, "quick-check-worker", "merge-landing"], expectedMin: 30, endMin: 70, atEnd: "go-ahead", words: "the runner update that goes first" },
   "server-host-memory": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 30, endMin: 60, atEnd: "give-up", words: "the host to have enough free memory" },
   "server-build": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the host to build and switch to the new server" },
-  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the standby window of the new server to end" },
+  // BOS-3654: the update is live, so its wait no longer counts checks and the window ends at its own time. One quick check at
+  // a time may run on the company runner: on 4 Dec the window held 3 idle slots 17:28-17:43 with 18 quick checks queued.
+  // Not in "server-quiet" (a quick check there, 1 to 18 min on 4 Dec, delays the update and the whole hold with it) nor
+  // "server-build" (the build needs the memory, BOS-420). Merges and full checks stay parked (they outlast the window).
+  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], runnerQuick: 1, expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the standby window of the new server to end" },
   "server-handover": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the runner update to start" },
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
@@ -146,6 +155,7 @@ export function ruleProblems(kind: WaitKind, rule: WaitRule = WAIT_RULES[kind]):
   if (!Number.isFinite(rule.endMin) || rule.endMin <= 0) out.push(`${kind} has no end of its own`);
   if (!(rule.expectedMin < rule.endMin)) out.push(`${kind} wakes the CEO at ${rule.expectedMin} min, which is not before its end at ${rule.endMin} min`);
   if (!rule.words.trim()) out.push(`${kind} has no words for the screen`);
+  if (rule.runnerQuick && rule.waitsFor.includes("quick-check-runner")) out.push(`${kind} lets quick checks start on the company runner but waits for them to finish`);
   return out;
 }
 

@@ -12,6 +12,7 @@ import {
   cardRow,
   exportRow,
   jobRow,
+  repeatsFor,
   reusedRow,
 } from "../src/mcp-merge-line.js";
 
@@ -70,6 +71,8 @@ describe("CHECK_JOB_COLUMNS", () => {
       "busy_at_start",
       "ran",
       "steps",
+      "repeats",
+      "reason",
     ]);
     expect(new Set(CHECK_JOB_COLUMNS).size).toBe(CHECK_JOB_COLUMNS.length);
   });
@@ -87,6 +90,20 @@ describe("CHECK_JOB_COLUMNS", () => {
     const reused = reusedRow({ ticketId: "t-1", at, detail: { scope: "quick", outcome: "passed", reused: "passed" } });
     expect(Object.keys(job)).toEqual([...CHECK_JOB_COLUMNS]);
     expect(Object.keys(reused)).toEqual([...CHECK_JOB_COLUMNS]);
+  });
+
+  it("jobRow carries a reason only for a cancelled or stuck job, and repeatsFor counts earlier passes per ticket (BOS-3710)", () => {
+    const row = (state: string, reason: string | null) => jobRow({ ticketId: "t-1", kind: "pre_review", scope: "quick", state, queuedAt: at, startedAt: null, endedAt: null, reason });
+    expect(row("cancelled", "The ticket left review, so its merge check was stopped.").reason).toBe("The ticket left review, so its merge check was stopped.");
+    expect(row("stuck", "No output for 20 minutes while running.").reason).toBe("No output for 20 minutes while running.");
+    expect(row("passed", "leftover")).toMatchObject({ reason: null });
+    expect(row("failed", "exit 1")).toMatchObject({ reason: null });
+
+    const t = (min: number) => new Date(at.getTime() + min * 60_000);
+    const job = (id: string, ticketId: string, state: string, queuedAt: Date) => ({ id, ticketId, kind: "pre_review", state, queuedAt });
+    const counts = repeatsFor([job("a", "t-1", "passed", t(0)), job("b", "t-1", "failed", t(10)), job("c", "t-1", "passed", t(20)), job("d", "t-2", "passed", t(5)), job("e", "t-1", "passed", t(30))]);
+    // t-1: a first (0), b after one pass (1), c after one (1), e after two (2); t-2: d is its ticket's first (0).
+    expect([counts.get("a"), counts.get("b"), counts.get("c"), counts.get("d"), counts.get("e")]).toEqual([0, 1, 1, 0, 2]);
   });
 });
 

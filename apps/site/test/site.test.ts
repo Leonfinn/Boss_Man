@@ -69,6 +69,29 @@ describe("build", () => {
     expect(read("guides/index.html")).toContain('href="/guides/install-on-truenas"');
   });
 
+  it("shows the promo video near the top: the loop is out of sight until someone asks, and it ships its files (BOS-3693)", () => {
+    const html = read("index.html");
+    const hero = html.slice(html.indexOf('<section class="hero dark">'), html.indexOf("<!-- 2. The board -->"));
+    // The loop plays muted by itself, inline on a phone, and stops being drawn when the full video is shown.
+    expect(hero).toMatch(/<video class="promo-loop"[^>]* autoplay muted loop playsinline preload="metadata"/);
+    expect(hero).toMatch(/<video class="promo-full"[^>]* controls [^>]*preload="none"/);
+    // A browser that prefers less motion gets the still and its play button, never an autoplaying animation.
+    expect(hero).toContain('<img class="promo-still" src="/img/promo-poster.jpg"');
+    expect(hero).toContain('<script src="/promo.js" defer></script>');
+    expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
+    // "Watch the full video" is a real control on the site, not a link to GitHub, and it does not claim sound: the
+    // promo video has no audio track.
+    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 3 seconds)</button>');
+    expect(hero).not.toMatch(/with sound/i);
+    expect(hero).not.toMatch(/github\.com/);
+    for (const f of ["img/promo-loop.mp4", "img/promo-full.mp4", "img/promo-poster.jpg", "promo.js"]) expect(existsSync(path.join(dist, f)), f).toBe(true);
+    // The loop is much smaller than the GIF it was made from, so the home page stays light on a phone.
+    const loop = readFileSync(path.join(dist, "img/promo-loop.mp4")).length;
+    const gif = readFileSync(path.join(__dirname, "..", "..", "..", "docs/promo/boss-man-promo-loop.gif")).length;
+    expect(loop).toBeLessThan(200_000);
+    expect(loop * 4).toBeLessThan(gif);
+  });
+
   it("builds 'How the work goes' as three time cards in order busy, done, setup, then the away strip", () => {
     const html = read("index.html");
     const section = html.slice(html.indexOf("Give it five minutes or an afternoon"), html.indexOf("Reviews, permissions, models"));
@@ -98,6 +121,22 @@ describe("build", () => {
       if (m[2]) expect(page, `${m[0]} has no target`).toContain(`id="${m[2]}"`);
     }
     for (const m of read("guides/troubleshooting.html").matchAll(/>From: <a href="(\/guides\/[a-z0-9-]+)/g)) expect(existsSync(path.join(dist, `${m[1].slice(1)}.html`))).toBe(true);
+  });
+
+  it("builds the Boss Man vs Paperclip page with its dated table, and links it from the FAQ and the Paperclip guide (BOS-3605)", () => {
+    const html = read("boss-man-vs-paperclip.html");
+    expect(html).toContain("<h1>Boss Man vs Paperclip: self-hosted AI agent tools compared</h1>");
+    expect(html).toContain("<strong>Checked on 4 December 2026</strong>");
+    expect(html).toContain('<div class="g-table" tabindex="0"');
+    // Every Paperclip row links to a Paperclip source: the table's Paperclip column and the "ahead" links.
+    expect(html).toMatch(/href="https:\/\/paperclip\.ing\/"/);
+    expect(html).toMatch(/href="https:\/\/docs\.paperclip\.ing\/reference\/adapters\/overview\/"/);
+    expect(read("faq.html")).toContain('<a href="/boss-man-vs-paperclip">Boss Man vs Paperclip</a>');
+    expect(read("guides/move-from-paperclip.html")).toContain('<a href="/boss-man-vs-paperclip">Boss Man vs Paperclip</a>');
+    // In the Questions group, after the FAQ (order 15), not replacing it.
+    const cards = read("guides/index.html");
+    const list = cards.slice(cards.indexOf('class="g-cards"'));
+    expect(list.indexOf('href="/boss-man-vs-paperclip"')).toBeGreaterThan(list.indexOf('href="/faq"'));
   });
 
   it("sends the old page addresses to their new homes", () => {
@@ -205,6 +244,16 @@ describe("build", () => {
   it("fails on an unknown placeholder or a page without a description", () => {
     expect(() => fill("{{nope}}", { repo: "x" }, "t.html")).toThrow(/unknown placeholder/);
     expect(() => parsePage("---\ntitle: A\npath: /a\n---\n<h1>A</h1>", "a.html")).toThrow(/description/);
+  });
+
+  it("strips matching quotes around a front-matter value, so a title with a colon keeps its words and not the quotes (BOS-3605)", () => {
+    const { meta } = parsePage('---\ntitle: "A title: with a colon"\nnavTitle: \'Single\'\ndescription: plain\npath: /x\n---\n', "x.md");
+    expect(meta.title).toBe("A title: with a colon");
+    expect(meta.navTitle).toBe("Single");
+    expect(meta.description).toBe("plain"); // unquoted values are left alone
+    // The built page's <title> and <h1> show no quote marks, whichever page used quoted front matter.
+    expect(read("boss-man-vs-paperclip.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+    expect(read("guides/what-agents-cost.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
   });
 });
 

@@ -552,6 +552,11 @@ export class SessionManager {
     return [...this.runs.values()].flatMap((r) => (r.child.pid ? [r.child.pid] : []));
   }
 
+  /** Process group id -> run id of the active runs (BOS-3509: the CPU sampler adds up each group). */
+  runGroups(): Map<number, string> {
+    return new Map([...this.runs.entries()].flatMap(([runId, r]) => (r.child.pid ? [[r.child.pid, runId] as [number, string]] : [])));
+  }
+
   /** Ends every run's process group, e.g. when the runner shuts down. */
   shutdown() {
     for (const run of this.runs.values()) killGroup(run.child, 2000);

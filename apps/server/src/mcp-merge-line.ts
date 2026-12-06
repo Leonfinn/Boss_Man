@@ -31,7 +31,9 @@ export const MERGE_LINE_COLUMNS = ["ticket_id", "at", "event", "hold", "heldMs",
  * (whether the full check ran after the quick one, read from the output); steps = "name=seconds" pairs separated by spaces,
  * in order (kept 14 days, then empty). All empty for a job from before or a reused row.
  */
-export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps"] as const;
+// BOS-3710: reason = why a cancelled or stuck job ended (empty otherwise; never a command's output), and repeats = how many
+// earlier pre-review passes of the same ticket this job came after (0 for the first). Both are read here, not stored per job.
+export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps", "repeats", "reason"] as const;
 /**
  * BOS-2763: what "cards" exports, one row per merge or check card (decisions with context.type "check_stuck", raised by
  * raiseMergeStuck and raiseCheckStuck), so a card-routing check (BOS-1875) can be repeated from the export. Read from the
@@ -43,6 +45,20 @@ export const CARD_COLUMNS = ["card_id", "ticket_id", "card", "raised", "first_ru
 type Cell = string | number | boolean | null;
 type Row = Record<(typeof MERGE_LINE_COLUMNS)[number], Cell>;
 type JobRow = Record<(typeof CHECK_JOB_COLUMNS)[number], string | number | null>;
+/** BOS-3710: how many earlier pre-review passes of the same ticket a pre-review job comes after (its repeats), keyed by job id. */
+export type RepeatCounts = Map<string, number>;
+/** Earlier passed pre-review jobs of one ticket, oldest first: `count(jobId)` is how many came before it (0 for the first). */
+export function repeatsFor(jobs: Array<{ id: string; ticketId: string; kind: string; state: string; queuedAt: Date }>): RepeatCounts {
+  // shortcut: these Maps live only for this one call, so they are never shared between requests.
+  const seen = new Map<string, number>();
+  const out: RepeatCounts = new Map();
+  const ordered = jobs.filter((j) => j.kind === "pre_review").sort((a, b) => a.queuedAt.getTime() - b.queuedAt.getTime());
+  for (const j of ordered) {
+    out.set(j.id, seen.get(j.ticketId) ?? 0);
+    if (j.state === "passed") seen.set(j.ticketId, (seen.get(j.ticketId) ?? 0) + 1);
+  }
+  return out;
+}
 type CardRow = Record<(typeof CARD_COLUMNS)[number], string | number | null>;
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
@@ -72,7 +88,7 @@ export function exportRow(r: { ticketId: string | null; at: Date; detail: Record
 }
 
 /** A check job: queued/started/finished are its own times; outcome is its state (queued, running, passed, failed, stuck, cancelled). */
-export function jobRow(j: { ticketId: string; kind: string; scope: string; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null }): JobRow {
+export function jobRow(j: { ticketId: string; kind: string; scope: string; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null; reason?: string | null }, repeats = 0): JobRow {
   const ranOn = !j.startedAt ? null : j.workerId ? (j.worker ?? "a check worker") : "company runner";
   let steps: string | null = null;
   try {
@@ -81,13 +97,17 @@ export function jobRow(j: { ticketId: string; kind: string; scope: string; state
   } catch {
     steps = null;
   }
-  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps };
+  // BOS-3710: only a cancelled or stuck job carries a reason; a passed or failed one leaves it empty (its first failing line is the log's job).
+  const why = j.state === "cancelled" || j.state === "stuck" ? (j.reason?.trim() || null) : null;
+  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps, repeats, reason: why };
 }
 
 /** A reused request: queued is when it was asked; it never waits or runs; reused is "passed" or "live"; outcome is the answering job's state then. */
-export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }): JobRow {
+export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }, repeats = 1): JobRow {
   const d = r.detail ?? {};
-  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null };
+  // A reused request is itself a repeat: it was answered by a pass an earlier job ran, so its reason says which.
+  const why = str(d.reused) === "passed" ? "Answered by an earlier pass on the same code, so it never ran." : str(d.reused) === "live" ? "Answered by a check of the same code already in line, so it never ran." : null;
+  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats, reason: why };
 }
 
 /**
@@ -184,14 +204,20 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
       }
       if (what === "check_jobs") {
         const jobs = await db
-          .select({ ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull })
+          .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull, reason: checkJobs.reason })
           .from(checkJobs)
           .leftJoin(checkWorkers, eq(checkWorkers.id, checkJobs.workerId))
           .where(and(eq(checkJobs.companyId, scope.companyId), gte(checkJobs.queuedAt, from), to ? lt(checkJobs.queuedAt, to) : undefined))
           .orderBy(asc(checkJobs.queuedAt), asc(checkJobs.id))
           .limit(max + 1);
         // Each source is fetched up to max + 1, so the first max of the merged, time-sorted list are exact. ISO strings sort as times.
-        const found = [...jobs.map(jobRow), ...(await activityRows(CHECK_REUSED_KIND)).map(reusedRow)].sort((a, b) => (a.queued! < b.queued! ? -1 : a.queued! > b.queued! ? 1 : 0));
+        const reused = await activityRows(CHECK_REUSED_KIND);
+        // BOS-3710: repeats per ticket, from the same rows (earlier passed pre-review jobs of that ticket).
+        const repeats = repeatsFor(jobs);
+        const found = [
+          ...jobs.map((j) => jobRow(j, repeats.get(j.id) ?? 0)),
+          ...reused.map((r) => reusedRow(r, 1)),
+        ].sort((a, b) => (a.queued! < b.queued! ? -1 : a.queued! > b.queued! ? 1 : 0));
         const cut = found.length > max;
         const rows = found.slice(0, max);
         const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.queued}.` : `${rows.length} rows.`;
