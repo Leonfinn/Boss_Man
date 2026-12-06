@@ -1,4 +1,5 @@
-// BOS-3867: a check never uses more CPU threads than its share, whatever the host's CPU setup is.
+// BOS-3867: a check's tools keep to its share of CPU threads, whatever the host's CPU setup is. This is a lane that stops
+// normal tools going wider, not a hard cap: only the compose file's `cpus:` line is a hard cap on the whole container.
 //
 // Why: BOS-674 caps the number of test WORKERS per check (BOSSMAN_CHECK_THREADS), but one test worker is not one thread. A
 // vitest worker that drives a browser kept 12 Chromium processes and 239 threads alive and used 1.4 cores at its peak
@@ -9,8 +10,9 @@
 // What this does: each check job gets its own "lane", a fixed set of CPUs taken from the CPUs this container may already
 // use, and its process (with every child, including setsid ones) is started under `taskset -c <lane>`. CPU affinity is
 // inherited by every descendant and is what nproc, os.availableParallelism(), Chromium and git read, so the job's tools size
-// themselves to the lane and the job cannot use more. N lanes of T CPUs never use more than N x T threads in total. It needs
-// no capability and no change to the owner's compose file: it works the same on TrueNAS, a Proxmox VM or LXC and plain Linux.
+// themselves to the lane and the scheduler keeps them on it. N lanes of T CPUs hold N x T threads in total; a program that
+// deliberately widens its own affinity (nothing in a check does) could still leave the lane, which is why `cpus:` stays the
+// only hard cap. It needs no capability and no change to the owner's compose file: it works the same on TrueNAS, a Proxmox VM or LXC and plain Linux.
 // Lanes are taken from the TOP of the allowed CPUs (the last N x T), so the low-numbered CPUs, where a host's own work tends
 // to land, stay free; that is what the wiki plan's cpuset "8-15" did by hand.
 import { execFileSync } from "node:child_process";

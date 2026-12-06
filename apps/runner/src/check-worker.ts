@@ -67,7 +67,7 @@ export async function startCheckWorker(env: NodeJS.ProcessEnv = process.env) {
   Object.assign(env, storeEnv(storeDir));
   const workspaces = new Workspaces(workspacesRoot, env, coordDir, gateStore, { level: sandbox.level, pnpmStore: storeDir });
   workspaces.fenceCloneGit = sandbox.level !== "unavailable";
-  // BOS-3867: N checks of T threads never use more than N x T CPUs, on any Docker host and with any compose file.
+  // BOS-3867: each check runs in its own lane of T CPUs, so N checks of T threads keep to N x T CPUs for normal tools, on any Docker host and with any compose file (only `cpus:` is a hard cap).
   workspaces.cpuLanes = CpuLanes.create({ slots: checkSlots || 1, env, log });
   log(`agent fence: ${sandbox.level}; check slots: ${checkSlots}`);
   // BOS-2217: told to the server in hello, so the Checks panel can warn when the owner's settings need more than this.

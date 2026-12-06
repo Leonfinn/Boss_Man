@@ -90,12 +90,9 @@ Every worker image can already run the full merge check: it carries the same bro
 
 Two guards keep the image able to do this: a test (`apps/runner/test/addons.test.ts`) fails if the Dockerfile stops adding the browsers to a worker build or CI stops running the whole suite in it, and the `check-worker-image` CI job runs the project's typecheck and tests inside the built worker image with `BOSSMAN_REQUIRE_BROWSER=1`, so a missing browser fails instead of being skipped.
 
-## Per-host notes
+## CPU: how a worker stays within its share (BOS-3867)
 
-### Plain Linux (VM or bare metal)
-### CPU: how a worker stays within its share (BOS-3867)
-
-A worker set to **N checks of T threads** uses at most **N × T CPU threads**, on any Docker host (TrueNAS, a Proxmox VM or LXC, plain Linux), with the compose file as it ships. T is the worker's **Test threads per check** when you set it, otherwise the usable CPUs divided by N, at most 4 and at least 1 (a `cpus:` quota counts as the usable CPUs).
+A worker set to **N checks of T threads** keeps its checks to **N × T CPU threads**, on any Docker host (TrueNAS, a Proxmox VM or LXC, plain Linux), with the compose file as it ships. This is a lane that stops normal tools going wider, not a hard cap: only the compose file's `cpus:` line is a hard cap on the whole container. T is the worker's **Test threads per check** when you set it, otherwise the usable CPUs divided by N, at most 4 and at least 1 (a `cpus:` quota counts as the usable CPUs).
 
 **Why this needed doing.** "4 threads per check" used to be a cap on the number of *test workers* (BOS-674), not on threads: one test worker that drives a browser kept 12 Chromium processes and 239 threads alive and used about 1.4 cores at its peak (measured 6 Dec 2026), and git, pnpm and Node size their own pools from the CPUs they can see. A worker whose container had no `cpuset` and no `cpus` (the shipped file has both off) showed every CPU of the machine to every check, and nothing stopped 2 checks using more than 8 threads. One owner's TrueNAS box (16 threads) read 7.3 cores for 2 checks at one moment (6 Dec 2026, 18:37 UTC), with a separate app on the same box using another 4.
 
@@ -103,10 +100,13 @@ A worker set to **N checks of T threads** uses at most **N × T CPU threads**, o
 
 **Does it survive updates?** Yes, and nothing is repeated. The lanes are part of the worker image: the first redeploy after the runner update that carries them (the same Redeploy that follows any runner update) turns them on, and every later update keeps them. Nothing in your file changes.
 
-**Check that it holds, on any host** (read-only, while checks run): `docker logs <the worker's container name> 2>&1 | grep "cpu lane"` shows each check's CPUs, and `docker top <the worker's container name> -eo pid,psr,pcpu,comm` lists, for each process, the CPU number it ran on (`psr`): all numbers must be inside the lanes. `docker stats --no-stream` shows the container's total, which stays at or under N × T × 100%. Anything else busy on the machine shows in the host's own `top`; the worker does not account for it.
+**Check that it holds, on any host** (read-only, while checks run): `docker logs <the worker's container name> 2>&1 | grep "cpu lane"` shows each check's CPUs, and `docker top <the worker's container name> -eo pid,psr,pcpu,comm` lists, for each process, the CPU number it ran on (`psr`): all numbers must be inside the lanes. `docker stats --no-stream` shows the container's total, which should stay at or under N × T × 100% (a program that deliberately widens its own CPU set could go past it; nothing in a check does, and `cpus:` is the only hard stop). Anything else busy on the machine shows in the host's own `top`; the worker does not account for it.
 
-**What the worker cannot do:** it keeps its own checks to N × T threads. It does not reduce what other apps on the same machine use (on the box measured above a separate app used about 4 cores), so size N × T for what is left, not for the whole machine.
+**What the worker cannot do:** it keeps its own checks' tools to N × T threads (a lane, not a hard cap). It does not reduce what other apps on the same machine use (on the box measured above a separate app used about 4 cores), so size N × T for what is left, not for the whole machine.
 
+## Per-host notes
+
+### Plain Linux (VM or bare metal)
 Install Docker Engine and the compose plugin from Docker's own repository, then follow "Add a worker". Landlock needs kernel 5.13 or newer (`uname -r`).
 
 ### Proxmox (VM or LXC)

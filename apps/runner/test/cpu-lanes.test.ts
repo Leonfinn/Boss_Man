@@ -1,4 +1,4 @@
-// BOS-3867: each queued check runs in its own lane of CPUs, so N checks of T threads never use more than N x T.
+// BOS-3867: each queued check runs in its own lane of CPUs, so N checks of T threads keep to N x T (a lane for normal tools, not a hard cap).
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
