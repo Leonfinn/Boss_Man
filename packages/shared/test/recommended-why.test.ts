@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanRecommendedWhy, RECOMMENDED_WHY_MAX, recommendedMissingFromOptions, recommendedWhyLine, taggedRecommendation } from "../src/recommended-why";
+import { cleanRecommendedWhy, RECOMMENDED_WHY_MAX, recommendedMissingFromOptions, recommendedWhyLine, taggedRecommendation } from "../src/recommended-why.js";
 
 // BOS-3849: the one place that decides which button is "Recommended" and how its Why line reads, for the Decisions page,
 // the Dashboard's short line, the phone's Approve message and the agents' lists.
