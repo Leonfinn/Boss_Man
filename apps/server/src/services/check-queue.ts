@@ -2,8 +2,8 @@
 // and what happened to every job. The runner runs the jobs; nothing here touches a lock file or a process.
 //
 // Rules the tests pin down:
-//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then seated merge
-//    train members (on machines with two or more slots), then the "with the merges" group (every merge job, and any pre-review
+//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then (on machines
+//    with two or more slots) pre-review jobs that have waited QUICK_STARVE_MS, then seated merge train members, then the "with the merges" group (every merge job, and any pre-review
 //    job, quick or full, that has waited QUICK_AGE_MS, is urgent or was moved to front), then the other pre-review jobs; inside
 //    a group, moved to front first, then tier (urgent, ordinary, background lane until it ages), then oldest. A merge does not
 //    simply go before every quick check, and a slot is kept for a waiting quick check (`admits`);
@@ -18,8 +18,8 @@ import { record } from "./activity.js";
 import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { blocksClass } from "./update-waits.js";
-import { agedTier, retierWaiting, setTrainLaneAge, trainView } from "./merge-train.js";
+import { WAIT_RULES, blocksClass } from "./update-waits.js";
+import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
 
@@ -29,6 +29,8 @@ export const isGateRerun = (j: Pick<CheckJob, "kind" | "command">) => j.kind ===
 export const CHECK_SLOTS_KEY = "check_slots";
 /** The merge train switch (BOS-1366): approved tickets land in order, each checked on main plus the ones ahead. Off by default. */
 export const MERGE_TRAIN_KEY = "merge_train";
+/** BOS-3859: optional override of how many seated train members may be unproven at once (default TRAIN_UNPROVEN_CAP). */
+export const MERGE_TRAIN_UNPROVEN_CAP_KEY = "merge_train_unproven_cap";
 /**
  * BOS-1503: the old "legacy or server" switch. The server queue is the only mode now and nothing reads this row; a migration
  * sets it to "server" so a previous server version switched back in by blue/green still runs the queue. Tests seed it.
@@ -55,10 +57,22 @@ export type CheckJob = typeof checkJobs.$inferSelect;
 
 const LIVE = ["queued", "running"] as const;
 const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
-/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (2 to 5 minutes). */
+/** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (a median of about 11 minutes, QUICK_CHECK_MEDIAN_MINUTES in shared). */
 const isLong = (j: Pick<CheckJob, "kind" | "scope">) => j.kind === "merge" || j.scope === "full";
 /** DR-056: a quick check that has waited this long is served in queue-time order with the merges. */
 export const QUICK_AGE_MS = 10 * 60_000;
+/**
+ * BOS-3743: the longest a pre-review check lets the merge line's seated members go first (BOS-1511). Past it, it ranks above
+ * them, so the next slot that frees on any machine is its. Without it, 5 Dec 18:00-20:30, the runner's 3 slots ran only
+ * merges and quick checks shared one worker slot: 18 waited, the oldest 248 minutes. 60 minutes keeps BOS-1511's case (quick
+ * checks 35-45 minutes old while the train waited, 14 Nov) and bounds a quick check's wait to about this plus one slot freeing.
+ */
+export const QUICK_STARVE_MS = 60 * 60_000;
+/**
+ * BOS-3743: the longest wait the line promises a pre-review check: QUICK_STARVE_MS, then up to 30 minutes for a slot to free
+ * (merge checks run 40-65 minutes; with several slots one frees far sooner). Past it the ledger raises quick-check-overdue.
+ */
+export const QUICK_CEILING_MIN = 90;
 
 export type EnqueueInput = {
   companyId: string;
@@ -386,6 +400,8 @@ export function checkQueue(db: Db) {
     // seated members rank above the aged-quick group. Quick checks still get a slot: claimOn passes trainFirst only for a
     // machine with two or more slots, where the slots−1 long-job reserve keeps one for them. On a one-slot machine the
     // train would otherwise take the only slot for as long as it has members, so there the DR-056 order stands.
+    // BOS-3743: only for QUICK_STARVE_MS. A pre-review check that has waited that long ranks above the seated members again.
+    const lift = (j: CheckJob) => (j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS ? 2 : seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
@@ -442,7 +458,7 @@ export function checkQueue(db: Db) {
           Number(b.fixesMain) - Number(a.fixesMain) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
-          (trainFirst ? Number(seatOf.has(b.id)) - Number(seatOf.has(a.id)) : 0) ||
+          (trainFirst ? lift(b) - lift(a) : 0) ||
           Number(withMerges(b)) - Number(withMerges(a)) ||
           kb.front - ka.front ||
           ka.tier - kb.tier ||
@@ -568,14 +584,19 @@ export function checkQueue(db: Db) {
     // BOS-1748: the hold parks the company runner and every merge check, but a separate check worker still takes quick
     // pre-review checks. The update waits only on merge checks and agent runs (deploy-wait counts nothing on a worker), a
     // worker holds no secrets and does no merges, and a quick check cut off by the restart goes back in line (requeueWorker
-    // when its socket drops) and costs 2 to 5 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
-    const held = (await softHold(db, now)).on;
+    // when its socket drops) and costs about 11 minutes. Holding them back gained nothing and left the worker idle for up to 3 hours.
+    const soft = await softHold(db, now);
+    const held = soft.on;
     const worker = isWorker(machine) ? machine.workerId : null;
     const policy = opts.policy ?? DEFAULT_SLOT_POLICY;
     const no = (declined: CheckDecline | null): ClaimResult => ({ jobs: [], declined: opts.dedicatedOnly ? null : declined });
     const ofCompany = (await servable(now, limit >= 2)).filter((j) => !companyId || j.companyId === companyId);
+    // BOS-3654: in the update's standby window (the update is live) the company runner may still run `runnerQuick` quick
+    // checks at once; every other phase parks it. A runner update queued behind the window holds the runner on its own
+    // (BOS-2786's wrap-up, read by the dispatcher), so these never stretch a runner drain either.
+    const runnerQuick = soft.on && !worker && soft.phase === "window" ? (WAIT_RULES["server-window"].runnerQuick ?? 0) : 0;
     // BOS-2058: what the hold stops is the table's `blocks` for the server wait, the same list its quiet test counts.
-    if (held && (!worker || blocksClass("server-quiet", "quick-check-worker"))) return no(ofCompany[0] ? declineOf(ofCompany[0], "update_hold", "new checks are paused for a server update", true) : null);
+    if (held && !runnerQuick && (!worker || blocksClass("server-quiet", "quick-check-worker"))) return no(ofCompany[0] ? declineOf(ofCompany[0], "update_hold", "new checks are paused for a server update", true) : null);
     // BOS-1436: `skip` leaves out jobs this machine couldn't get the code for, so they go elsewhere instead of looping.
     // BOS-2108: `quickOnly` is the runner drain's rule for a worker (the dispatcher reads it from WAIT_RULES): quick checks only.
     const longHeld = held || !!opts.quickOnly;
@@ -595,7 +616,7 @@ export function checkQueue(db: Db) {
     return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"check_jobs_claim"}))`);
     // BOS-1264: with two or more slots, merge checks (15 minutes) may not take the last slot while a quick pre-review check
-    // (2 to 5 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
+    // (about 11 minutes) waits, or a full line of merges keeps every developer waiting 30 to 60 minutes. Merges that fix main are exempt.
     // DR-056: long jobs (merge or full scope) count against the reserve; only a quick-scope job may use the reserved slot.
     // BOS-1435: the reserve is per machine, with that machine's own limit. BOS-1602: `admits` holds both rules, and the
     // owner's per-machine split (what it takes, slots kept for merges); with nothing set it is the rule above, unchanged.
@@ -604,12 +625,15 @@ export function checkQueue(db: Db) {
     // concurrent claim can use it up between this read and the update below. Their use does not change while this machine claims.
     const use = await useOn(tx as unknown as Db, onMachine);
     if (use.merge + use.check >= limit) return { jobs: [], declined: null };
+    // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
+    const windowRoom = runnerQuick ? runnerQuick - (use.check - use.longCheck) : Infinity;
+    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's standby window", true));
     const quickWaits = candidates.some((j) => !isLong(j));
     let otherQuickRoom = 0;
     if (quickWaits) for (const o of opts.others ?? []) otherQuickRoom += quickRoom(o.limit, o.policy, await useOn(tx as unknown as Db, machineCond(o.workerId, companyId)), o.quickOnly);
     const claimed: CheckJob[] = [];
     for (const j of candidates) {
-      if (use.merge + use.check >= limit) break;
+      if (use.merge + use.check >= limit || claimed.length >= windowRoom) break;
       if (!admits(limit, policy, use, j, { quickWaits, dedicatedOnly: opts.dedicatedOnly, otherQuickRoom })) continue;
       // Guarded on state so two callers can't both start the same job.
       const [row] = await tx
@@ -955,6 +979,17 @@ export function checkQueue(db: Db) {
     await db.insert(settings).values({ key: MERGE_TRAIN_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
   }
 
+  /**
+   * BOS-3859: how many seated train members may be unproven at once (see TRAIN_UNPROVEN_CAP). Read at each landing. The default
+   * holds unless a whole number from 1 to 20 is set under MERGE_TRAIN_UNPROVEN_CAP_KEY; there is no screen for it, a value at or
+   * above the check slots gives the train as it was before BOS-3859.
+   */
+  async function trainUnprovenCap(): Promise<number> {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_TRAIN_UNPROVEN_CAP_KEY));
+    const n = Number(row?.value);
+    return Number.isInteger(n) && n >= 1 && n <= 20 ? n : TRAIN_UNPROVEN_CAP;
+  }
+
   /** BOS-1803: minutes a background-lane wait yields to newer ordinary work (0 = always yields). */
   const laneAge = () => laneAgeMinutes(db);
   async function setLaneAge(minutes: number): Promise<void> {
@@ -966,5 +1001,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

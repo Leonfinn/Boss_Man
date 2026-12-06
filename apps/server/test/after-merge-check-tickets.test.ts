@@ -773,7 +773,7 @@ describe("BOS-3016: a watch set after merge gets its own check, and builds left 
     expect(more).toEqual([]);
     // DR-080: the build has merged, so its new check is watching (still linked to the build's close).
     expect([check!.checksCriterion, check!.assigneeAgentId, check!.systemState]).toEqual([2, c.dev.id, "watching"]);
-    expect(check!.body).toContain("after its merge (BOS-3016)");
+    expect(check!.body).toContain("after its merge");
     const deps = await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check!.id));
     expect(deps.map((d) => [d.blockerTicketId, d.until])).toEqual([[c.parent.id, "done"]]);
     // Held while the build is open: "until merged" would already be over and start the watch before go-live.

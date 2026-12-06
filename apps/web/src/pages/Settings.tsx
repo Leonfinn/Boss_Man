@@ -50,7 +50,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
   {
     label: "Money and access",
     items: [
-      { id: "funding", label: "Funding", hint: "Accounts agents run on, and budgets", help: "The subscriptions and API accounts agents run on, so their cost and quota are tracked, and each project's budget." },
+      { id: "funding", label: "Funding", hint: "Accounts agents run on, and caps", help: "The subscriptions and API accounts agents run on, so their cost and quota are tracked, and each project's caps." },
       { id: "secrets", label: "Secrets", hint: "Keys and tokens, and who gets them", help: "Every stored credential, who gets it, and when it was used." },
       { id: "account", label: "Account", hint: "Your password, and signing out other devices", help: "Change your password, and sign out every other device that is logged in.", allCompanies: true },
       { id: "notifications", label: "Notifications", hint: "How you're told, phone setup, alert destinations", help: "How Boss Man tells you: quiet hours, your phone, where alerts go, and the recent phone pushes. The feed itself is on the Notifications page.", allCompanies: true },
