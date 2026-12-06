@@ -200,7 +200,8 @@ export const OWNER_CONTROLS = {
     "History", "Retire", "Refresh", "Refreshing", "Clear search", "Download CSV",
   ],
   Skills: [
-    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Delete", "Save", "Cancel", "Remove pack",
+    // "Remove" is the button on one skill nobody has (BOS-3616); it was "Delete". Path: Skills → (the skill) → Remove.
+    "Add", "Adding", "Search", "Added", "Add to …", "Edit", "Check for updates", "Remove", "Save", "Cancel", "Remove pack",
     "Add a skill", "Discard draft", "Download CSV",
   ],
   "Scrum Master": ["Undo", "Undoing", "Scrum Master", "Show all …", "Download CSV"],
@@ -424,7 +425,7 @@ export const OWNER_FIELDS = {
     // Settings → Checks: the merge train switch (BOS-1366).
     "Merge approved work in the order it was approved",
     // Settings → Checks: how long a background-lane merge gives way to ordinary ones (BOS-1803).
-    "Background lane gives way for (minutes, 0 to",
+    "Background checks give way for (minutes, 0 to",
     // Settings → Checks: carry a passed merge across file-disjoint main moves, and the landing turn (BOS-1762).
     "Land passed merges when main moved elsewhere", "Landing turn",
     // Settings → Checks: rebuild a waiting merge on a moved main while it waits (merge_retarget; BOS-1344/1820/1821, BOS-1900).

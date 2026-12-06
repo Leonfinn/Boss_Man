@@ -59,9 +59,9 @@ export async function laneAgeMinutes(db: Db): Promise<number> {
  */
 export function laneWords(tier: number, waitedMs: number, ageMs: number): string | null {
   if (tier !== 2) return null;
-  if (ageMs <= 0) return "background lane: newer ordinary work goes first";
-  if (waitedMs >= ageMs) return `background lane, waited over ${spanWords(ageMs)}, so now in line by when it joined`;
-  return `background lane: newer ordinary work goes first for up to ${spanWords(ageMs - waitedMs)} more`;
+  if (ageMs <= 0) return "background work: newer ordinary work goes first";
+  if (waitedMs >= ageMs) return `background work, waited over ${spanWords(ageMs)}, so now in line by when it joined`;
+  return `background work: newer ordinary work goes first for up to ${spanWords(ageMs - waitedMs)} more`;
 }
 
 function spanWords(ms: number): string {

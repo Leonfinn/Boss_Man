@@ -5,6 +5,8 @@
 // Format: https://code.claude.com/docs/en/skills and https://agentskills.io.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
+import { parse as parseYaml } from "yaml";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
@@ -58,24 +60,50 @@ export function parseSkillMd(text: string): { name: string | null; description: 
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text.replace(/^﻿/, ""));
   // Without frontmatter, Claude Code takes the first non-empty line as the description.
   if (!m) return { name: null, description: text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"))?.trim() ?? null, body: text };
-  const fields: Record<string, string> = {};
-  const lines = m[1]!.split(/\r?\n/);
+  const fields = frontmatterFields(m[1]!);
+  const first = m[2]!.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"));
+  return { name: fields.name || null, description: fields.description || first?.trim() || null, body: m[2]! };
+}
+
+/**
+ * The name and description fields of a frontmatter block, as one line of text each (BOS-3616). A real YAML read
+ * first, so folded (">") and literal ("|") blocks, with their chomping and indent marks, quotes and comments, read
+ * the way every other YAML reader reads them. Skills in the wild are often not valid YAML (an unquoted
+ * `description: Use when: ...`), and Claude Code still loads them, so a line reader fills in what YAML refused.
+ */
+function frontmatterFields(src: string): { name?: string; description?: string } {
+  const out: Record<string, string> = {};
+  const one = (v: string) => v.replace(/\s+/g, " ").trim();
+  const lines = src.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(lines[i]!);
+    const kv = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(lines[i]!);
     if (!kv) continue;
     let value = kv[2]!.trim();
-    // A folded or literal block (">" or "|") continues on the indented lines below.
-    if (/^[>|][+-]?$/.test(value)) {
+    if (/^[>|](?:[+-]?\d?|\d[+-])[ \t]*(?:#.*)?$/.test(value)) {
+      // A folded or literal block continues on the indented (or blank) lines below.
       const block: string[] = [];
-      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1] === "")) block.push(lines[++i]!.trim());
-      value = value.startsWith(">") ? block.join(" ").replace(/\s+/g, " ").trim() : block.join("\n").trim();
+      while (i + 1 < lines.length && (/^[ \t]+\S/.test(lines[i + 1]!) || !lines[i + 1]!.trim())) block.push(lines[++i]!.trim());
+      value = block.join(" ");
     } else if (/^(["']).*\1$/.test(value)) {
-      value = value.slice(1, -1);
+      value = value.startsWith("'") ? value.slice(1, -1).replace(/''/g, "'") : value.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    } else {
+      // A plain value goes on over the indented lines below it.
+      while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1]!)) value += ` ${lines[++i]!.trim()}`;
     }
-    fields[kv[1]!] = value;
+    out[kv[1]!] = one(value);
   }
-  const first = m[2]!.split(/\r?\n/).find((l) => l.trim() && !l.startsWith("#"));
-  return { name: fields.name ?? null, description: fields.description ?? first?.trim() ?? null, body: m[2]! };
+  try {
+    const y = parseYaml(src, { maxAliasCount: 10, logLevel: "silent" }) as unknown;
+    if (y && typeof y === "object" && !Array.isArray(y)) {
+      for (const k of ["name", "description"]) {
+        const v = (y as Record<string, unknown>)[k];
+        if (typeof v === "string" && one(v)) out[k] = one(v);
+      }
+    }
+  } catch {
+    // Not valid YAML: the line reader's answer stands.
+  }
+  return out;
 }
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
@@ -157,6 +185,30 @@ export function parseGitHub(url: string): { owner: string; repo: string; ref: st
 export const skillNameOf = (f: { folder: string; files: SkillFile[] }) => skillName(parseSkillMd(Buffer.from(f.files.find((x) => x.path === "SKILL.md")!.content, "base64").toString("utf8")).name ?? f.folder);
 
 const realLookup = async (host: string) => (await dnsLookup(host, { all: true })).map((a) => a.address);
+
+/** A lookup as undici's connector calls it: every address, or an error and none. */
+export type ConnectLookup = (name: string, opts: unknown, cb: (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void) => void;
+
+/**
+ * BOS-3662: the connect lookup a skill download uses. It answers only with the addresses the guard already
+ * checked (`addresses`), never a fresh DNS answer, and refuses the connection if any of them is private — so
+ * a host that answers public then private can't send the download to the second address.
+ */
+export function guardLookup(host: string, addresses: () => Promise<string[]>): ConnectLookup {
+  return (_name, _opts, cb) => {
+    void addresses().then(
+      (addrs) => {
+        const family = (a: string) => (isIP(a) === 6 ? 6 : 4);
+        if (!addrs.length || addrs.some(isPrivateAddress)) {
+          cb(Object.assign(new Error(`${host.replace(/^\[|\]$/g, "")} isn't a public address`), { code: "ENOTFOUND" }), []);
+          return;
+        }
+        cb(null, addrs.map((address) => ({ address, family: family(address) })));
+      },
+      (err) => cb(err as NodeJS.ErrnoException, []),
+    );
+  };
+}
 
 /** The only hosts the company's git token is ever sent to (BOS-1891), matched exactly per request, so a redirect elsewhere goes without it. */
 const TOKEN_HOSTS = new Set(["github.com", "api.github.com", "raw.githubusercontent.com"]);
@@ -262,8 +314,6 @@ export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: st
 }
 
 export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
-  const get = deps.fetch ?? fetch;
-
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -273,26 +323,65 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
 
-  /** True for loopback, private, link-local and other addresses a public skill link has no business on. */
-  async function privateHost(host: string) {
+  /**
+   * BOS-3662: the guard and the download must see the same addresses. Each host is resolved once and kept for
+   * 60 s; that same answer is what a connection may use, and only while every address in it is public.
+   */
+  // shortcut: lost on restart, harmless because a fresh process just resolves each host again (BOS-3662).
+  const hostCache = new Map<string, { at: number; addrs: string[] }>();
+  const HOST_TTL_MS = 60_000;
+  async function publicAddresses(host: string): Promise<string[]> {
     const h = host.replace(/^\[|\]$/g, "");
-    const addrs = isIP(h) ? [h] : lookup ? await lookup(h) : [];
-    return addrs.some(isPrivateAddress);
+    if (isIP(h)) return [h];
+    if (!lookup) return [];
+    const hit = hostCache.get(h);
+    if (hit && Date.now() - hit.at < HOST_TTL_MS) return hit.addrs;
+    const addrs = await lookup(h);
+    hostCache.set(h, { at: Date.now(), addrs });
+    return addrs;
+  }
+
+  /**
+   * The dispatcher a download uses: its connect lookup answers only from the addresses the guard checked, and
+   * refuses the connection when any of them is private, so a second DNS answer can't steer it elsewhere.
+   */
+  function guardDispatcher(host: string) {
+    const h = host.replace(/^\[|\]$/g, "");
+    return new Agent({ connect: { lookup: guardLookup(h, () => publicAddresses(h)) } as unknown as Record<string, unknown> });
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
   async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
+    // Without an injected fetch, downloads go through undici so the connection is pinned to the checked address.
+    const doFetch = deps.fetch ?? (undiciFetch as unknown as typeof fetch);
+    const agents: Agent[] = [];
+    try {
+      return await fetchHops(url, as, maxBytes, auth, doFetch, agents);
+    } finally {
+      for (const a of agents) await a.close().catch(() => {});
+    }
+  }
+
+  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[]): Promise<unknown> {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
-      if (await privateHost(u.hostname).catch(() => true)) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      // No lookup means a test injected its own fetch (no real DNS): the address check is skipped, as before.
+      const addrs = lookup ? await publicAddresses(u.hostname).catch(() => null) : null;
+      if (lookup && (!addrs || !addrs.length || addrs.some(isPrivateAddress))) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
       const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+      // The connection may only use the addresses checked above, even if DNS answers again.
+      let dispatcher: Agent | undefined;
+      if (!deps.fetch) {
+        dispatcher = guardDispatcher(u.hostname);
+        agents.push(dispatcher);
+      }
       try {
-        res = await get(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual" });
+        res = await doFetch(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       } catch {
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }
@@ -610,11 +699,27 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.
 
+    /**
+     * Takes a skill out of the library (BOS-3616). Refused while any working agent has it: the owner takes it from them
+     * first, so no agent loses a skill by a click on the library row. The check and the delete are one statement, so an
+     * agent given the skill a moment earlier is not missed. A retired agent no longer works and does not hold it back.
+     */
     async remove(companyId: string, id: string) {
-      const [s] = await db.select({ source: skills.source }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
+      const [s] = await db.select({ name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
-      await db.delete(skills).where(eq(skills.id, id));
+      const gone = await db
+        .delete(skills)
+        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${agents.retiredAt} is null)`))
+        .returning({ id: skills.id });
+      if (!gone.length) {
+        const held = await db.select({ name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), isNull(agents.retiredAt))).orderBy(asc(agents.name));
+        // Deleted by someone else between the two reads: nothing is left to remove.
+        if (!held.length) throw new SkillError(404, "No such skill.");
+        const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");
+        throw new SkillError(409, `${s.name} can't be removed yet: ${names} still ${held.length === 1 ? "has" : "have"} it. Open the skill, untick ${held.length === 1 ? "that agent" : "those agents"} under "Who has it", save, then remove it.`);
+      }
+      return { name: s.name, source: s.source, pack: s.pack };
     },
 
     /** Sets exactly which agents of the company have a skill. */

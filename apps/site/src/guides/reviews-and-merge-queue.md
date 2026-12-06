@@ -77,7 +77,7 @@ Each row in Waiting to merge has one state word:
 
 The row then says what is happening and who is acting. If a card holds the work, the row names the card and who raised it, with a link to open it.
 
-Work from background agents (an agent whose job title includes "Background", such as a Background Developer) lets newer ordinary work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background lane gives way for**, in the **Checks** box under **Settings > Server and runner > Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
+Work from background agents (an agent whose job title includes "Background", such as a Background Developer) lets newer ordinary work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings > Server and runner > Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
 
 ### The landing turn
 
@@ -126,7 +126,7 @@ If a check slot is free but a queued check is not taking it, the tab says **Idle
 
 The line at the top says how many check slots are busy, for example "1 of 4 check slots busy, shared with merge checks". Quick checks and merge checks take turns on the same slots. You set the number under **Settings > Server and runner > Limits and checks**, in **Checks at once**. The tab is read-only.
 
-The full list needs **Boss Man runs them** under **Who runs the checks** in the same place. With **Each agent runs its own**, the tab shows only the checks Boss Man already knows about.
+How checks use your machine's memory and processor, and how to add a second machine for them, is in [Using checks and check workers](/guides/checks-and-check-workers#how-much-machine-power-checks-need).
 
 ## When the check fails
 

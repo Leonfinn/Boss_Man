@@ -3,6 +3,9 @@ import { usePoll } from "../hooks";
 import { when } from "../pages/Runs";
 import { Loader } from "./Loader";
 import { LoadError } from "./LoadError";
+import { CHECK_WHAT, checkResultWords } from "../check-words";
+
+export { CHECK_WHAT };
 
 export type TicketCheck = {
   id: string;
@@ -24,7 +27,6 @@ export function checkLength(c: Pick<TicketCheck, "startedAt" | "endedAt">, now =
   return m < 60 ? `${m} min ${secs % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-export const CHECK_WHAT = { quick: "Quick check", full: "Full check", merge: "Merge check" } as const;
 const SHOWN = 10;
 
 // data-label: on a phone each row stacks as label/value lines (.stack-table in styles.css, BOS-3137).
@@ -34,7 +36,7 @@ function Row({ c }: { c: TicketCheck }) {
     <tr data-testid="ticket-check-row">
       <td data-label="When">{when(c.endedAt ?? c.startedAt ?? c.queuedAt)}</td>
       <td data-label="What">{CHECK_WHAT[c.what] ?? c.what}</td>
-      <td data-label="Result">{c.state}</td>
+      <td data-label="Result">{checkResultWords(c.state)}</td>
       <td data-label="How long" className={length ? undefined : "stack-empty"}>{length}</td>
       <td data-label="Where it ran" className={c.machine ? undefined : "stack-empty"}>{c.machine ?? ""}</td>
       <td data-label="First failing line" className={c.firstLine ? undefined : "stack-empty"} style={{ overflowWrap: "anywhere" }}>

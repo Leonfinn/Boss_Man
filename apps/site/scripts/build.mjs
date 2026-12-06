@@ -546,6 +546,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
   cpSync(publicDir, outDir, { recursive: true });
   cpSync(path.join(srcDir, "styles.css"), path.join(outDir, "styles.css"));
   cpSync(path.join(srcDir, "menu.js"), path.join(outDir, "menu.js"));
+  cpSync(path.join(srcDir, "promo.js"), path.join(outDir, "promo.js"));
 
   const paths = [];
   const sources = {}; // page path -> source files it is built from, for its sitemap date

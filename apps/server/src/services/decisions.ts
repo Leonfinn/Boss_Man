@@ -6,6 +6,7 @@ import { createPermissionLog, type PermissionLog } from "./permission-log.js";
 import { leaveClosedNotice, leaveWithdrawnNotice, parseReplacedBy, reachedOwner, recheckBackBy as backByAt, recheckLine, switchedBackNotice, withdrawnNotice, type ClosedNotice, type ReplacedBy } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
+import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
@@ -4046,10 +4047,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         delivered = send(ctx.runnerId, { type: "permission.decide", runId: ctx.runId, requestId: ctx.requestId, verdict: allowed ? "allow" : "deny" });
         const [asked] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, ctx.runId));
         permLog.answer({ companyId: d.companyId, runId: ctx.runId, agentId: asked?.agentId ?? null, ticketId: asked?.ticketId ?? null, decisionId: id, answeredBy: extra.settledByJudge ? "judge" : extra.settledBy ? "ceo" : "owner", answer });
+        // BOS-3688: a connected runner takes the verdict ("delivered") even when the run it names has ended and nothing waits
+        // for it, so a plan card's run having ended is read from the run, never from the send. Without this the assignee's own
+        // plan card, answered after its run ended, queued no wake and the ticket sat Ready until the missed-work sweep.
+        if (ctx.plan && permRun?.endedAt) planRunEnded = true;
         if (!delivered && permRun?.endedAt) {
           // The agent has finished, so there is nothing to deliver to: record that and don't alarm the owner (BOS-342).
           await db.update(decisions).set({ context: mergeContext({ ...(repeatsNow ? { repeats: repeatsNow } : {}), delivered: "run_ended" }) }).where(eq(decisions.id, id));
-          planRunEnded = !!ctx.plan;
         } else if (!delivered) {
           // Never fail silently (R22): flag it, and re-send when the runner reconnects.
           await db.update(decisions).set({ context: mergeContext({ repeats: repeatsNow, delivered: false }) }).where(eq(decisions.id, id));
@@ -4319,6 +4323,17 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             if (st.systemState === "done" || st.mergeCommit) skipWake = true;
             else onTicket = st;
           } else if (ctx.type === "stalled_run") skipWake = true;
+          // BOS-3631: a wake with no ticket opens a run with no checkout, which can build nothing. A card linked to no
+          // ticket whose text, answer or note names an open ticket the raiser holds ("Wake me on BOS-3516 as a ticket
+          // run") wakes the raiser on that ticket. Boss Man's own alert about an agent (its ladder names a kind, e.g.
+          // "running without a ticket") never wakes it with no ticket: failing a named ticket it goes to the agent's
+          // in-progress ticket, else nobody is woken. An agent's own question that names no ticket of theirs wakes as before.
+          const alertKind = (ctx as { ladder?: { kind?: string } }).ladder?.kind;
+          if (!onTicket && !skipWake) {
+            const held = await heldTicketForAnswer(db, { companyId: d.companyId, agentId: d.raisedByAgentId, text: `${d.question}\n${answer}\n${extra.note ?? ""}`, inProgress: !!alertKind });
+            if (held) onTicket = held;
+            else if (alertKind) skipWake = true;
+          }
         }
         if (skipWake) return { id, answer, delivered, endedHere };
         // BOS-2555: a card that asked the owner for information (a log, a screenshot, a value) must come back to them with
@@ -4367,7 +4382,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         try {
           const [pt] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, merged: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ctx.ticketId));
           const woken = unblocked.some((u) => u.id === ctx.ticketId && u.assigneeAgentId && u.assigneeAgentId !== d.raisedByAgentId);
-          if (pt?.assignee && !woken && pt.state !== "done" && !pt.merged) {
+          // BOS-3688: a ticket another open card still holds stays Blocked; that card's answer releases it and wakes the assignee then.
+          if (pt?.assignee && !woken && pt.state !== "done" && pt.state !== "blocked" && !pt.merged) {
             const who = extra.by === "ceo" ? "The CEO settled" : "The owner answered";
             const approved = answer === ALLOW || answer === APPROVE_PLAN;
             await wake({
