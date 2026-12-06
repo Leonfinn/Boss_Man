@@ -114,7 +114,7 @@ describe("the CEO builds the team (R62)", () => {
 
     // A model list the runner reported is enforced for a real model ID.
     await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: "ollama/qwen3:8b", name: "Qwen3" }, { value: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", name: "DeepSeek V4.1 Flash" }], observedAt: new Date().toISOString() } });
-    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama/unknown" }) }))).toContain("isn't in the list");
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama-cloud/unknown" }) }))).toContain("isn't in the list");
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "D", harness: "opencode", provider: "ollama", fundingSourceId: ollama.id, model: "ollama/qwen3:8b" }) }))).toMatch(/waiting for the owner's approval/);
 
     // A Synthetic plan pays for an OpenCode agent on a Synthetic model.
@@ -125,6 +125,94 @@ describe("the CEO builds the team (R62)", () => {
     // A real move: a Claude agent hired onto Claude Max 2 instead of Claude Max.
     const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     expect(textOf(await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "G", fundingSourceId: claude2.id }) }))).toMatch(/waiting for the owner's approval/);
+    await client.close();
+  });
+
+  it("accepts an Ollama Cloud model on the Ollama account, never on OpenRouter (BOS-3526)", async () => {
+    // The live shape of the bug: Freddy runs OpenCode on ollama-cloud/mistral-large-4, the company has an
+    // Ollama plan and OpenRouter, and neither has a readable API model list. The form showed, and saved,
+    // "paid from OpenRouter, the only source"; and propose_model_change with the Ollama provider was refused.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    const openrouter = (await c.req("POST", "/api/funding-sources", { name: "OpenRouter", kind: "api_payg", provider: "openrouter" })).json() as { id: string };
+    const model = "ollama-cloud/mistral-large-4";
+    // The runner names Ollama Cloud that way, so its reported list has the model the owner picked.
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: model, name: "Mistral Large 4" }], observedAt: new Date().toISOString() } });
+
+    const change = { agent: "Engineer", harness: "opencode", provider: "ollama", model, fundingSourceId: ollama.id, reason: "Move Freddy back to Ollama Cloud." };
+    expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
+    const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
+    expect(d!.question).toContain("Model: ollama-cloud/mistral-large-4 · Paid from: Ollama Cloud");
+
+    // Without a named source, the hire derives the Ollama account, never OpenRouter.
+    expect(textOf(await client.callTool({ name: "propose_hire", arguments: { ...setupArgs(c, { name: "Ollama Dev" }), harness: "opencode", provider: "ollama", model, fundingSourceId: undefined } }))).toMatch(/waiting for the owner's approval/);
+    const hired = (await c.db.select().from(decisions)).filter((x) => x.kind === "approval" && x.question.includes("Ollama Dev"))[0]!;
+    expect(hired.question).toContain("Paid from: Ollama Cloud");
+
+    // The wrong pairing is still refused: OpenRouter can't run an Ollama Cloud model.
+    const wrong = await client.callTool({ name: "propose_model_change", arguments: { ...change, fundingSourceId: openrouter.id } });
+    expect(textOf(wrong)).toContain("pays with OpenRouter, not Ollama");
+
+    // model_options for the Ollama source lists the Ollama Cloud models the runner offers (BOS-3526).
+    const opts = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: { paidFrom: ollama.id } })));
+    const listed = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === ollama.id);
+    expect(listed?.models.map((m) => m.value)).toContain(model);
+    // OpenRouter, whose list isn't read, is not given the Ollama Cloud model by name.
+    const orOpts = (opts.models.byFundingSource as Array<{ fundingSourceId: string; models: Array<{ value: string }> }>).find((m) => m.fundingSourceId === openrouter.id);
+    expect(orOpts?.models.map((m) => m.value) ?? []).not.toContain(model);
+    await client.close();
+  });
+
+  it("takes a typed Ollama model the runner's list can't name, and says plainly when there is no list (BOS-3716)", async () => {
+    // The owner's 5 Dec card: "the model list doesn't populate", and "mistral-large-4" was refused as not in the list
+    // although the runner lists ollama-cloud/mistral-large-4 and the tool's own note says a valid ID can be typed.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const ollama = (await c.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    const byFunding = async () => (JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: { paidFrom: ollama.id } }))).models.byFundingSource as Array<{ fundingSourceId: string; models: unknown[]; error: string | null }>).find((m) => m.fundingSourceId === ollama.id);
+
+    // No runner list at all: the entry is there, empty, with the reason and the typed-ID way forward (never a bare []).
+    const none = await byFunding();
+    expect(none?.models).toEqual([]);
+    expect(none?.error).toContain("Type the model ID");
+    expect(none?.error).toContain("ollama-cloud/<name>");
+    // With no list to judge by, a typed ID is accepted.
+    const change = (model: string) => ({ agent: "Engineer", harness: "opencode", provider: "ollama", model, fundingSourceId: ollama.id, reason: "Owner asked for this model." });
+    // One open card per agent: each proposal below starts from a clean board and reads the card it made.
+    const propose = async (model: string) => {
+      await c.db.delete(decisions);
+      const said = textOf(await client.callTool({ name: "propose_model_change", arguments: change(model) }));
+      return { said, question: (await c.db.select().from(decisions)).map((x) => x.question)[0] ?? "" };
+    };
+    expect((await propose("mistral-large-4")).said).toMatch(/waiting for the owner/);
+
+    // A list that holds only the Ollama Cloud names.
+    await c.db.insert(settings).values({ key: `models:${c.company.id}:opencode`, value: { models: [{ value: "ollama-cloud/mistral-large-4", name: "Mistral Large 4" }, { value: "openrouter/some/model", name: "Other" }], observedAt: new Date().toISOString() } });
+    expect((await byFunding())?.error).toBeNull();
+    // A bare cloud name is stored under the full one OpenCode runs.
+    const bare = await propose("mistral-large-4");
+    expect(bare.said).toMatch(/waiting for the owner/);
+    expect(bare.question).toContain("Model: ollama-cloud/mistral-large-4 · Paid from: Ollama Cloud");
+    // A model the account pulled itself is not in a cloud list, and is taken as typed.
+    expect((await propose("qwen3:8b")).question).toContain("Model: qwen3:8b");
+    expect((await propose("ollama/qwen3:8b")).question).toContain("Model: ollama/qwen3:8b");
+    // An Ollama Cloud name the list doesn't hold is still refused, as a typo.
+    expect((await propose("ollama-cloud/mistral-large-44")).said).toContain("isn't in the list");
+    await client.close();
+  });
+
+  it("accepts a bare OpenAI model on an OpenAI account, never as Ollama's (BOS-3526)", async () => {
+    // The review regression: modelProvider claimed every bare name for Ollama, so gpt-5 on an OpenAI account was
+    // refused as "Ollama's model" by propose_hire, propose_model_change and the owner's save. A bare OpenAI name
+    // is the OpenAI account's by its own list, and Ollama's only when an Ollama account pulls it.
+    const c = (ctx = await setup());
+    const client = await c.mcp(c.ceo.id);
+    const openai = (await c.req("POST", "/api/funding-sources", { name: "OpenAI", kind: "subscription", provider: "openai" })).json() as { id: string };
+    const hired = await client.callTool({ name: "propose_hire", arguments: setupArgs(c, { name: "Codex Dev", harness: "codex", provider: "openai", model: "gpt-5", fundingSourceId: openai.id }) });
+    expect(textOf(hired)).toMatch(/waiting for the owner's approval/);
+    const change = await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", harness: "codex", provider: "openai", model: "o3", fundingSourceId: openai.id, reason: "Move to o3 on the OpenAI plan." } });
+    expect(textOf(change)).toMatch(/waiting for the owner/);
     await client.close();
   });
 

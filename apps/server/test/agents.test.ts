@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
+import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -145,6 +146,16 @@ describe("the Agents tab (R62)", () => {
     const e = list.find((a) => a.name === "Engineer")!;
     expect(e).toMatchObject({ status: "working", current: { ticketId: t.id }, openTickets: 1, month: { runs: 1, tokens: 1500, costMicros: 0 } });
     expect(list.find((a) => a.name === "Wiki Maintainer")).toMatchObject({ status: "paused" });
+    // BOS-3381 review: the month coverage counts the same runs as costMicros, so a subscription run on an unpriced model
+    // (not money, as the month total leaves it out) is not named, while an unpriced money run is.
+    const [api] = await c.db.insert(fundingSources).values({ name: "API", kind: "api_credit", provider: "anthropic" }).returning();
+    const [sub] = await c.db.insert(fundingSources).values({ name: "Synth", kind: "subscription", provider: "synthetic" }).returning();
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: api!.id, model: "brand-new-model", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: sub!.id, model: "synthetic-x", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    const withCov = (await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ name: string; month: { costCoverage: { unpricedRuns: number; unpricedModels: string[] } } }>;
+    const eng2 = withCov.find((a) => a.name === "Engineer")!;
+    expect(eng2.month.costCoverage.unpricedRuns).toBe(1);
+    expect(eng2.month.costCoverage.unpricedModels).toEqual(["brand-new-model"]);
   });
 
   it("keeps every change with its diff, and undoes one unless it has changed again", async () => {
@@ -192,6 +203,34 @@ describe("the Agents tab (R62)", () => {
     expect(r.statusCode).toBe(422);
     expect(r.json().message).toContain("Settings → Funding");
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", fundingSourceId: synthetic!.id });
+  });
+
+  it("refuses a save that would store a model its account can't serve (BOS-3526)", async () => {
+    // Before this, the owner's save skipped the shared rule, so a bad pairing could be stored: Freddy's
+    // ollama-cloud/mistral-large-4 on OpenRouter. Now the save checks the same rule as the CEO's tools.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [openrouter] = await c.db.insert(fundingSources).values({ name: "OpenRouter", kind: "api_payg", provider: "openrouter" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: openrouter!.id });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().message).toContain("Ollama");
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" }).returning();
+    // The right account saves fine.
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "ollama-cloud/mistral-large-4", fundingSourceId: ollama!.id });
+    // A Claude model is not refused on a gateway: the gateway may proxy it, so its own list decides.
+    const [gw] = await c.db.insert(fundingSources).values({ name: "Gateway", kind: "api_payg", provider: "gateway" }).returning();
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "anthropic/claude-sonnet-4", fundingSourceId: gw!.id, confirmFunding: true })).statusCode).toBe(200);
+  });
+
+  it("saves a bare OpenAI model on an OpenAI account (BOS-3526)", async () => {
+    // The review regression: the save path claimed gpt-5 for Ollama, so this working pairing was refused.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Codex Dev", template: "engineer" })).json() as { id: string };
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+    expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
   });
 
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {

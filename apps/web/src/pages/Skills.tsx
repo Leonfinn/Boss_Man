@@ -323,11 +323,12 @@ function SkillView({ company, id, onChanged, onClose }: { company: Company; id: 
               type="button"
               className="btn"
               onClick={() => {
-                if (!window.confirm(`Delete ${s.name}? Agents that have it lose it.`)) return;
+                // Only a skill nobody has can go (BOS-3616). One that is held skips the confirm: the server refuses and says who has it.
+                if (!s.agents.length && !window.confirm(`Remove ${s.name} from the library? Nobody has it. This can't be undone.`)) return;
                 void api(`/api/companies/${company.id}/skills/${id}`, { method: "DELETE" }).then(() => (onChanged(), onClose()), (err: Error) => setNote({ ok: false, text: err.message }));
               }}
             >
-              Delete
+              Remove
             </button>
           )}
         </div>

@@ -4,27 +4,29 @@
  * theirs without touching this file. Types only come from the ledger (a type import is erased, so there is no import cycle).
  *
  * Two shapes of kind:
- *  - deadline kinds (seat-no-check, check-over-limit, no-landing): a row in `expectations` written from stored facts
+ *  - deadline kinds (seat-no-check, passed-not-landed, check-over-limit, no-landing): a row in `expectations` written from stored facts
  *    (stuck-line-reconcile.ts), checked at its due time by `met`;
  *  - event kinds (queue-growing, shared-check-failure, main-red and the five folded alarms): raised at once through the
  *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
  *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
  */
-import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince } from "./merge-line.js";
+import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
 
 export const LINE_KINDS = [
   "seat-no-check",
+  "passed-not-landed",
   "check-over-limit",
   "no-landing",
   "queue-growing",
+  "quick-check-overdue",
   "shared-check-failure",
   "main-red",
   "merge-failures",
@@ -43,8 +45,66 @@ export const SEAT_NO_CHECK_MIN = 3;
 export const OVER_LIMIT_GRACE_MIN = 10;
 export const NO_LANDING_MIN = 45;
 export const SIGNED_OFF_HELD_MIN = 120;
+/** BOS-3676: a seat lands at once on its last pass (the merge check's, or GitHub CI's when the landing waits for it). */
+export const PASSED_NOT_LANDED_MIN = 10;
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
+
+/**
+ * BOS-3676: the ticket's newest finished merge check, and how GitHub CI ended for it when its landing waited for CI (the wait's
+ * end row, or `ci_covered` when a ticket behind it in the train passed for it). `ci` is null when no wait ended since the check
+ * started: CI was not needed, or not yet asked. Read from stored rows only.
+ */
+export type LastMergeCheck = { state: string; endedAt: Date; ci: { at: Date; outcome: string } | null };
+export async function lastMergeCheck(db: Db, ticketId: string): Promise<LastMergeCheck | null> {
+  const [j] = await db
+    .select({ state: checkJobs.state, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), isNotNull(checkJobs.endedAt)))
+    .orderBy(desc(checkJobs.endedAt))
+    .limit(1);
+  if (!j?.endedAt) return null;
+  const [w] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_ended", "ci_covered"]), gte(activity.at, j.startedAt ?? j.endedAt)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  const d = (w?.detail ?? {}) as { event?: string; outcome?: string };
+  return { state: j.state, endedAt: j.endedAt, ci: w ? { at: w.at, outcome: d.event === "ci_covered" ? "passed" : (d.outcome ?? "unknown") } : null };
+}
+
+/** BOS-3676: when the project's newest merge check ended (any ticket), or null if none has. */
+export async function lastProjectCheckEnd(db: Db, projectId: string): Promise<Date | null> {
+  const [j] = await db
+    .select({ endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), isNotNull(checkJobs.endedAt)))
+    .orderBy(desc(checkJobs.endedAt))
+    .limit(1);
+  return j?.endedAt ?? null;
+}
+
+/**
+ * When a check passed and its GitHub CI passed or was not needed: the moment it should have landed. Null otherwise. That is the
+ * later of its last pass and the end of the project's last merge check (`lineFreeAt`): a passed seat waits its turn behind a
+ * check ahead (BOS-3674's `passedCheckWaitingToLand`), so only once nothing ahead is working does its own clock run.
+ */
+export function landingDueFrom(c: LastMergeCheck | null, lineFreeAt: Date | null = null): Date | null {
+  if (!c || c.state !== "passed") return null;
+  if (c.ci && c.ci.outcome !== "passed") return null;
+  return new Date(Math.max(c.endedAt.getTime(), c.ci?.at.getTime() ?? 0, lineFreeAt?.getTime() ?? 0));
+}
+
+const CHECK_OUTCOME: Record<string, string> = { passed: "passed", failed: "failed", stuck: "got stuck", cancelled: "was cancelled" };
+/** "its merge check passed at 15:47 UTC and GitHub CI passed at 15:29 UTC" (the true outcome of each, never "no check"). */
+function lastCheckWords(c: LastMergeCheck): string {
+  const ci = c.ci ? ` and GitHub CI ${c.ci.outcome === "passed" ? "passed" : `ended (${c.ci.outcome})`} at ${hhmm(c.ci.at)}` : "";
+  return `its last merge check ${CHECK_OUTCOME[c.state] ?? `ended (${c.state})`} at ${hhmm(c.endedAt)}${ci}`;
+}
+
+/** Merge-line rows that are part of the pass itself, so they don't count as the seat moving on after it. */
+const PASS_EVENTS = ["check_ended", "ci_wait_ended", "ci_covered"];
 const stray = "this kind of fault closes by its own condition, not by a deadline";
 
 type Ref = Record<string, unknown>;
@@ -109,6 +169,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // and writes nothing more until the wait ends (BOS-3518): an open wait is progress, not a seat with no check. Once it ends
       // without a merge or a new check, this row's clock applies again.
       if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
+      // BOS-3674: its own check passed and a merge check ahead of it is still working: it waits its turn to land.
+      if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "its check passed and it waits to land behind a running check";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db
@@ -122,7 +184,57 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     blocksOwner: async () => false,
     faultKey: (row) => `seat-no-check:${row.subject}`,
     async words(db, row) {
-      return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and no merge check has started for it (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
+      // BOS-3676: a check that ended before the row is named with its true outcome; "no merge check has started" only when none ran.
+      const last = await lastMergeCheck(db, row.subject);
+      const what = last && last.endedAt.getTime() <= row.startedAt.getTime() ? `no merge check is queued or running for it; ${lastCheckWords(last)}` : "no merge check has started for it";
+      return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and ${what} (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
+    },
+    clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
+    ticketOf: async (_db, row) => row.subject,
+  },
+
+  // BOS-3676: a seat whose merge check passed, and whose GitHub CI passed or was not needed, and which has not landed 10 minutes
+  // on (5 Dec: BOS-3635 and BOS-3653 sat like this while seat-no-check said no check had started). Its own kind so the words say
+  // what happened. Started by the reconcile from the seat's stored rows; the clock starts at the last pass, so it holds over a restart.
+  "passed-not-landed": {
+    dueAfterMin: PASSED_NOT_LANDED_MIN,
+    actByMin: 30,
+    source: "table",
+    async met(db, row, { now }) {
+      const [t] = await db.select().from(tickets).where(eq(tickets.id, row.subject));
+      if (!t) return "the ticket is gone";
+      if (t.mergedAt || t.mergeCommit) return "the ticket has merged";
+      if (t.systemState !== "review") return `the ticket left review (${t.systemState})`;
+      const paused = await lineIsPaused(db, t.projectId, now);
+      if (paused) return paused;
+      const [job] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "merge"), or(inArray(checkJobs.state, ["queued", "running"]), gt(checkJobs.queuedAt, row.startedAt))))
+        .limit(1);
+      if (job) return "a new merge check is queued or ran for it";
+      if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
+      // BOS-3674: a check ahead started after this row and is still working: the seat waits its turn. The reconcile starts a new
+      // row clocked from that check's end.
+      if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "it waits to land behind a running check";
+      // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
+      const [moved] = await db
+        .select({ id: activity.id })
+        .from(activity)
+        .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gt(activity.at, row.startedAt), notInArray(sql`${activity.detail}->>'event'`, PASS_EVENTS)))
+        .limit(1);
+      return moved ? "the ticket moved in the merge line since" : null;
+    },
+    fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
+    blocksOwner: async () => false,
+    faultKey: (row) => `passed-not-landed:${row.subject}`,
+    async words(db, row) {
+      const last = await lastMergeCheck(db, row.subject);
+      const passed = last ? `passed its merge check at ${hhmm(last.endedAt)}${last.ci ? ` and GitHub CI at ${hhmm(last.ci.at)}` : ""}` : `passed its merge check by ${hhmm(row.startedAt)}`;
+      const lastPass = last ? Math.max(last.endedAt.getTime(), last.ci?.at.getTime() ?? 0) : row.startedAt.getTime();
+      // The clock started later than the pass when it waited behind a check ahead: say when that check ended.
+      const ahead = row.startedAt.getTime() > lastPass ? `, the merge check ahead of it ended at ${hhmm(row.startedAt)}` : "";
+      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed seat should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge line and server_status mergeTrain before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -209,6 +321,16 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       return w?.waitKind && w.since ? { kind: "updateWaitGone", waitKind: w.waitKind, since: w.since } : { kind: "queueGrowthOver", companyId: row.companyId };
     },
   },
+
+  // BOS-3743: a pre-review check has waited past QUICK_CEILING_MIN, the longest wait the line promises. One card per company,
+  // naming the oldest such check and its minutes; it closes when that check starts (a later overdue one raises the next card).
+  "quick-check-overdue": eventRule({
+    actByMin: 30,
+    fixer: "infra",
+    key: (row) => `quick-check-overdue:${row.companyId}`,
+    clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
+    fallback: "A quick check has waited past the longest wait the check line promises.",
+  }),
 
   // Section 4 A and section 10 row 2: the same failing check line on 2 or more tickets in 2 hours, none of whose branches
   // changed the failing file (check-failure-key.ts decides). One fault to the infra engineer; the tickets are held on it.

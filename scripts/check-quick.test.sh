@@ -190,6 +190,13 @@ if command -v flock >/dev/null; then
     fail "slot holder never took the lock"
   }
   release_slot() { kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true; holder=""; }
+  # start_cq: run check-quick in the background ($cq). The output file is emptied here, in this shell, before the launch:
+  # if the background subshell did the emptying, a loaded machine could run wait_for_slot_wait first and read the "waiting"
+  # line left by an earlier case's run, then look for a check-all process that has not started yet (BOS-3655).
+  start_cq() {
+    : >"$t/out"
+    (cd "$repo" && ./scripts/check-quick.sh >>"$t/out" 2>&1) & cq=$!
+  }
   # wait_for_slot_wait: up to 60 s for the background check-quick ($cq) to say it is queued.
   wait_for_slot_wait() {
     local _; for _ in $(seq 1 600); do
@@ -202,7 +209,7 @@ if command -v flock >/dev/null; then
   g checkout -q -B slot origin/main; commit apps/web/src/s.ts
   : >"$LOG"
   hold_slot
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "queued run"
   ! grep -q typecheck "$LOG" || fail "typecheck ran without the slot: $(cat "$LOG")"
   release_slot
@@ -229,10 +236,19 @@ if command -v flock >/dev/null; then
   # check-all killed by a signal while it waits: a FAIL line names the signal (it used to be a bare "check-quick: FAILED").
   hold_slot
   : >"$LOG"
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "signalled run"
-  mapfile -t pids < <(pgrep -f "$repo/scripts/check-all.sh" || true)
-  [ "${#pids[@]}" -gt 0 ] || fail "no check-all process to signal: $(cat "$t/out")"
+  # The "waiting" line comes from the queued check-all, so it is up; still poll (up to 60 s) instead of reading the process
+  # list once, and never signal an empty list.
+  pids=()
+  for _ in $(seq 1 600); do
+    mapfile -t pids < <(pgrep -f "$repo/scripts/check-all.sh" || true)
+    [ "${#pids[@]}" -eq 0 ] || break
+    # test-lines-ok: kill -0 only asks whether check-quick is still running; its "No such process" is the answer, not a lost error
+    kill -0 "$cq" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ "${#pids[@]}" -gt 0 ] || fail "no check-all process to signal within 60 s: $(cat "$t/out")"
   kill -TERM "${pids[@]}"
   rc=0; wait "$cq" || rc=$?
   release_slot
@@ -667,7 +683,7 @@ notlogged "pnpm install" "full check next"
 if command -v flock >/dev/null; then
   : >"$LOG"
   hold_slot
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "install before the slot"
   logged "$inst" "install before the slot"
   notlogged "typecheck" "install before the slot"

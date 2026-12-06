@@ -529,7 +529,7 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
 
   return (
     <section className="card activity" aria-labelledby="activity-h" onKeyDown={onSectionKey}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <div className="activity-head">
         <h2 id="activity-h">Activity</h2>
         <button type="button" className="btn" aria-expanded={findOpen} onClick={() => (findOpen ? closeFind() : setFindOpen(true))} title="Find in this conversation (Ctrl+F)">
           Find

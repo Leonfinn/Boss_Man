@@ -16,7 +16,8 @@ has "ip daddr 172.20.0.9 tcp dport 8080 accept"
 has "ip daddr 192.168.1.20 tcp dport 11235 accept"
 has "ip daddr 192.168.1.1 udp dport 53 accept"
 has "ip6 daddr fd00::53 tcp dport 53 accept"
-grep -q "ignoring 'oops;'" "$tmp/err" || fail "a bad EXTRA entry should be ignored with a message"
+grep -qF "network guard: skipped 'oops;' in the allowed addresses because it isn't written as host:port (for example example.com:443)." "$tmp/err" || fail "a bad EXTRA entry should be skipped with a reason and the right shape"
+if grep -q 'ignoring' "$tmp/err"; then fail "the old 'ignoring' wording is back"; fi
 if grep -qE 'oops|not a host|bad:port' <<<"$rules"; then fail "a bad entry reached the ruleset"; fi
 
 # A connection opened before the guard loaded must not be kept: no ct-state accept, and every accept comes before the rejects.
@@ -57,7 +58,7 @@ rr="$(PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE="$t
 # The public address is opened, the private one it re-pointed to is dropped.
 grep -qF 'ip daddr 93.184.216.34 tcp dport 5432 accept' <<<"$rr" || fail "the public address should still open"
 if grep -qF 'ip daddr 172.18.0.2 tcp dport 5432 accept' <<<"$rr"; then fail "a re-pointed private address reached the ruleset"; fi
-grep -qF 'dropping private address 172.18.0.2 for re-point.example.org:5432' "$tmp/repoint-err" || fail "the dropped private address should be logged"
+grep -qF "network guard: re-point.example.org:5432 points to a private-network address (172.18.0.2), so agents can't reach it. If that is intended, add it to the allowed addresses (BOSSMAN_NETGUARD_ALLOW)." "$tmp/repoint-err" || fail "the dropped private address should be logged with a reason and the next step"
 # A trusted (marked) entry keeps its private address; so does a private IP literal, which can't be re-pointed.
 grep -qF 'ip daddr 172.18.0.2 tcp dport 8080 accept' <<<"$rr" || fail "a trusted entry should keep its private address"
 grep -qF 'ip daddr 10.9.8.7 tcp dport 9000 accept' <<<"$rr" || fail "a private IP literal should open"
@@ -95,8 +96,12 @@ grep -qF "daddr ::ffff:8.8.8.8 tcp dport 1 accept" <<<"$cr" || fail "a dotted ma
 printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/nft"; chmod +x "$tmp/bin/nft"
 rc=0; PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" NETGUARD_PROBE_CMD=false sh netguard.sh >/dev/null 2>&1 || rc=$?
 [[ $rc == 3 ]] || fail "a failing probe should exit 3, got $rc"
-rc=0; PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" NETGUARD_PROBE_CMD=true sh netguard.sh >/dev/null 2>&1 || rc=$?
+rc=0; PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" NETGUARD_PROBE_CMD=false sh netguard.sh >/dev/null 2>"$tmp/probe-err" || true
+grep -qF "network guard: this machine can't load the firewall it needs (nftables), so the guard stopped. Agents can't be kept off your home network here." "$tmp/probe-err" || fail "exit 3 should say why and what it means"
+rc=0; PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE=/nonexistent NETGUARD_DNS="" NETGUARD_PROBE_CMD=true sh netguard.sh >/dev/null 2>"$tmp/refused-err" || rc=$?
 [[ $rc == 4 ]] || fail "refused rules with a working probe should exit 4, got $rc"
+grep -qF "network guard: the machine refused the firewall rules, so the guard stopped and the runner stays paused." "$tmp/refused-err" || fail "exit 4 should say why and what it means"
+if grep -qE 'nf_tables|rules were refused' "$tmp/probe-err" "$tmp/refused-err"; then fail "the old wording is back"; fi
 
 # BOS-576: the hold table blocks every private range and accepts only loopback; it needs no NETGUARD_ALLOW and no lookups.
 hold="$(NETGUARD_ALLOW='' sh netguard.sh --print-hold)"
@@ -106,9 +111,9 @@ grep -q '10.0.0.0/8' <<<"$hold" || fail "the hold table should block the private
 grep -q 'fc00::/7' <<<"$hold" || fail "the hold table should block the private IPv6 ranges"
 
 # The hold table loads first, then the full rules; a USR1 makes it look again at once instead of after NETGUARD_EVERY.
-printf '#!/bin/sh\n{ cat; echo "--- end of apply"; } >>"%s/applied"\n' "$tmp" >"$tmp/bin/nft"
+printf '#!/bin/sh\n[ ! -e "%s/nft-fail" ] || exit 1\n{ cat; echo "--- end of apply"; } >>"%s/applied"\n' "$tmp" "$tmp" >"$tmp/bin/nft"
 printf '10.9.9.9:1\n' >"$tmp/allow2"
-PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE="$tmp/allow2" NETGUARD_DNS="" NETGUARD_PROBE_CMD=true NETGUARD_EVERY=300 sh netguard.sh >/dev/null 2>&1 &
+PATH="$tmp/bin:$PATH" NETGUARD_ALLOW=10.1.2.3:3100 NETGUARD_ALLOW_FILE="$tmp/allow2" NETGUARD_DNS="" NETGUARD_PROBE_CMD=true NETGUARD_EVERY=300 sh netguard.sh >"$tmp/guard.log" 2>&1 &
 guard=$!
 applied() { grep -c '^--- end of apply' "$tmp/applied" 2>/dev/null || true; }
 for _ in $(seq 50); do [[ "$(applied)" == 2 ]] && break; sleep 0.1; done
@@ -120,6 +125,14 @@ kill -USR1 "$guard"
 for _ in $(seq 50); do [[ "$(applied)" == 3 ]] && break; sleep 0.1; done
 [[ "$(applied)" == 3 ]] || { kill "$guard"; fail "a USR1 should make the guard apply the changed rules at once"; }
 grep -q 'ip daddr 10.8.8.8 tcp dport 2 accept' "$tmp/applied" || { kill "$guard"; fail "the new allow entry is missing after USR1"; }
+# A later change that nft refuses keeps the old rules and says why and what to do (the loop waits for the log line, with a deadline).
+touch "$tmp/nft-fail"
+printf '10.9.9.9:1\n10.8.8.8:2\n10.7.7.7:3\n' >"$tmp/allow2"
+kill -USR1 "$guard"
+kept="network guard: couldn't apply the changed rules, so the previous rules stay in place. Check the allowed addresses (BOSSMAN_NETGUARD_ALLOW) for a typo; the guard tries again on its next cycle."
+for _ in $(seq 50); do grep -qF "$kept" "$tmp/guard.log" && break; sleep 0.1; done
+grep -qF "$kept" "$tmp/guard.log" || { kill "$guard"; fail "a refused change should say the old rules stay and what to check"; }
+if grep -q 'could not apply' "$tmp/guard.log"; then kill "$guard"; fail "the old 'could not apply' wording is back"; fi
 kill "$guard"
 wait "$guard" || true
 echo "netguard.test.sh: ok"

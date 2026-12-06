@@ -36,6 +36,7 @@ import { GitConfigGuard } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
 import { carryVerdict, nameList } from "./merge-carry.js";
+import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
 import { checkSignoffCovers, type SignoffCover } from "./signoff-covers.js";
 
 const run = promisify(execFile);
@@ -1821,6 +1822,7 @@ export class Workspaces {
         stdio: ["ignore", "pipe", "pipe"],
         env,
       });
+      trackCheckGroup(child.pid, path.basename(dir)); // BOS-3509: the CPU sampler adds up this check's process group
       const killGroup = (signal: NodeJS.Signals) => {
         try {
           if (child.pid) process.kill(-child.pid, signal);
@@ -1887,6 +1889,7 @@ export class Workspaces {
       const finish = (exitCode: number | null) => {
         if (finished) return;
         finished = true;
+        untrackCheckGroup(child.pid);
         clearTimeout(timer);
         clearTimeout(hardKill);
         killGroup("SIGKILL"); // strays left behind by a check that has already exited

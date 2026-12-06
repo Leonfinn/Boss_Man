@@ -36,11 +36,11 @@ export function RecommendedRows({ setup, busy, working, onPress }: { setup: Setu
           Choose a purpose
         </a>
       ) : i.status === "todo" ? (
-        <button type="button" className="btn primary" disabled={busy || !i.canApply} onClick={() => onPress(i, "apply")}>
+        <button type="button" className="btn primary" disabled={busy || !i.canApply} aria-label={`${working === i.key ? "Working" : applyLabel(i)}: ${i.title}`} onClick={() => onPress(i, "apply")}>
           {working === i.key ? "Working" : applyLabel(i)}
         </button>
       ) : (
-        <button type="button" className="btn" disabled={busy} onClick={() => onPress(i, "undo")}>
+        <button type="button" className="btn" disabled={busy} aria-label={`${working === i.key ? "Working" : undoLabel(i)}: ${i.title}`} onClick={() => onPress(i, "undo")}>
           {working === i.key ? "Working" : undoLabel(i)}
         </button>
       )}

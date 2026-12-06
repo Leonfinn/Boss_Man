@@ -11,6 +11,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { decisionsService } from "../src/services/decisions.js";
 import { answerHoldsAsFact, ownerActed, STALE_REASON } from "../src/services/stale-requests.js";
 import { workService } from "../src/services/work.js";
+import { namedTickets } from "../src/services/answer-held-ticket.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -511,6 +512,92 @@ describe("alert answers wake on the alert's ticket (BOS-1120)", () => {
     await c.decisions.answer(d.id, "Got it");
     const rows = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, "decision answered")));
     expect(rows).toHaveLength(0);
+  });
+});
+
+// BOS-3631: the "running without a ticket" alert is raised in the running agent's name with no ticket. Its answer
+// woke the agent again with no ticket (a run with no checkout that held a slot for 21 minutes).
+describe("an answer to a no-ticket alert never wakes with no ticket (BOS-3631)", () => {
+  const ticketlessAlert = async (c: Awaited<ReturnType<typeof setup>>) =>
+    (
+      await c.db
+        .insert(decisions)
+        .values({
+          companyId: c.company.id,
+          kind: "question",
+          question: 'Engineer has been running for 10 min without a ticket ("Your answer to its question").',
+          options: ["Got it"],
+          recommendedOption: "Got it",
+          tier: "ceo",
+          dedupeKey: `ticketless:${randomUUID()}`,
+          raisedByAgentId: c.worker.id,
+          context: { type: "question", ladder: { rung: "ceo", since: new Date().toISOString(), ticketId: null, kind: "ticketless_run", about: [c.worker.id], hops: [] } },
+        })
+        .returning()
+    )[0]!;
+  const answerWakes = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, "decision answered")));
+
+  it("wakes the agent on its in-progress ticket", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Tests for helpers", c.worker.id);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, t.id));
+    const d = await ticketlessAlert(c);
+    await c.decisions.answer(d.id, "Got it", { note: "Carry on with your ticket." });
+    const rows = await answerWakes(c);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.ticketId).toBe(t.id);
+  });
+
+  it("prefers the open ticket the answer names, when the agent holds it", async () => {
+    const c = (ctx = await setup());
+    const busy = await c.ticket("Other work", c.worker.id);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, busy.id));
+    const named = await c.ticket("The one meant", c.worker.id);
+    const [row] = await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, named.id));
+    const d = await ticketlessAlert(c);
+    await c.decisions.answer(d.id, "Got it", { note: `Attach to T-${row!.number} and build it.` });
+    const rows = await answerWakes(c);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.ticketId).toBe(named.id);
+  });
+
+  it("starts no run when the agent holds no open ticket, even one the answer names", async () => {
+    const c = (ctx = await setup());
+    const done = await c.ticket("Finished", c.worker.id);
+    await c.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, done.id));
+    const [row] = await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, done.id));
+    const d = await ticketlessAlert(c);
+    await c.decisions.answer(d.id, "Got it", { note: `It was on T-${row!.number}.` });
+    expect(await answerWakes(c)).toHaveLength(0);
+  });
+
+  it("wakes an agent's own unlinked question on the held ticket its text names", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Rows 208-210", c.worker.id);
+    await c.db.update(tickets).set({ systemState: "ready" }).where(eq(tickets.id, t.id));
+    const [row] = await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, t.id));
+    const d = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: `T-${row!.number} is ready now. How should I start it?`, options: [`Wake me on T-${row!.number} as a ticket run`, "Hand it on"], recommended: `Wake me on T-${row!.number} as a ticket run`, triedFirst: "Checked its prerequisite merged" });
+    await c.decisions.answer(d.id, `Wake me on T-${row!.number} as a ticket run`);
+    const rows = await answerWakes(c);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.ticketId).toBe(t.id);
+  });
+
+  it("still wakes an agent's own no-ticket question with no ticket (not a Boss Man alert)", async () => {
+    const c = (ctx = await setup());
+    const d = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Which wiki folder should the research go in?", options: ["Research", "Engineering"], recommended: "Research", triedFirst: "Read the wiki index" });
+    await c.decisions.answer(d.id, "Research");
+    const rows = await answerWakes(c);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.ticketId).toBeNull();
+  });
+});
+
+describe("namedTickets (BOS-3631)", () => {
+  it("reads ticket refs and ids, and does not read a uuid's groups as refs", () => {
+    expect(namedTickets("Attach to BOS-3516, not hol-2.")).toEqual({ numbers: [3516, 2], ids: [] });
+    expect(namedTickets("ticket 4bb8cb83-7cf0-4405-b015-7e57910f78f9")).toEqual({ numbers: [], ids: ["4bb8cb83-7cf0-4405-b015-7e57910f78f9"] });
+    expect(namedTickets("Got it")).toEqual({ numbers: [], ids: [] });
   });
 });
 

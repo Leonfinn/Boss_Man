@@ -51,7 +51,9 @@ describe.skipIf(!browser || !server)("chat on a phone while an update waits (BOS
             banners: banners.length,
             bannerHeight: h(".update-banner"),
             linkHeight: link?.getBoundingClientRect().height ?? 0,
-            heading: !!document.querySelector(".chat-page > .page-head") && getComputedStyle(document.querySelector(".chat-page > .page-head")!).display !== "none",
+            // BOS-3629: the page heading takes no visual room on a phone but its h1 stays in the tree, so it is
+            // clipped to about a pixel (sr-only) rather than display:none. Either way it must not take height.
+            heading: (() => { const el = document.querySelector(".chat-page > .page-head") as HTMLElement | null; return !!el && el.getBoundingClientRect().height > 2; })(),
             findShown: getComputedStyle(document.querySelector(".chat-find")!).display !== "none",
             toggleShown: getComputedStyle(document.querySelector(".chat-find-toggle")!).display !== "none",
             log: h(".chat-log"),

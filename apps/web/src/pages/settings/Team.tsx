@@ -580,7 +580,7 @@ export function CeoApprovals({ company }: { company: Company }) {
             </option>
           ))}
         </select>
-        <MoreAbout lead="Choose whether the CEO's changes to an agent's instructions wait for you.">
+        <MoreAbout section="What the CEO can do without asking" lead="Choose whether the CEO's changes to an agent's instructions wait for you.">
           <li>Hires and model changes always wait for you, whichever you choose. Each one is a card in Decisions showing four fields: harness, provider, model and paid from. You can approve, edit or reject it.</li>
           <li>If instructions apply at once, you get a note each time the CEO changes them. You can see the change, or undo it, in Agents → the agent → History.</li>
           <li>Any other change is not held for you either: you're told about it, and you can undo it from the agent's history.</li>

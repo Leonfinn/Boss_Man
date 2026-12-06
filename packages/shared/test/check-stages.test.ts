@@ -8,7 +8,31 @@ describe("createStageTracker (BOS-1923)", () => {
     t.feed("ck\ncheck-all: slot taken, running the checks\n", 20_000);
     t.feed("FAIL  typecheck (exit 2)\n      FAIL  test/a.test.ts\n", 50_000);
     t.feed("\u001b[32mPASS\u001b[0m  related tests\ncheck-all: step in-memory-state took 7s (exit 0, at 10:00:00 UTC)\n", 110_000);
-    expect(t.result()).toEqual({ full: true, stages: [{ name: "merge check", seconds: 20 }, { name: "typecheck", seconds: 30 }, { name: "related tests", seconds: 60 }, { name: "in-memory-state", seconds: 7 }] });
+    expect(t.result()).toEqual({ full: true, stages: [{ name: "merge check", seconds: 20 }, { name: "runner slot wait", seconds: 0 }, { name: "typecheck", seconds: 30 }, { name: "related tests", seconds: 60 }, { name: "in-memory-state", seconds: 7 }] });
+  });
+
+  // BOS-3814: a queued job is wrapped in check-slot.sh, so its wait comes first; that time and the squeeze were in no stage.
+  it("records the runner slot wait (first one only) and the squeeze as stages", () => {
+    const t = createStageTracker(1_000);
+    t.feed("check-all: waiting for a free check slot (place 2 of 3, 3 run at once); about 9 min to go\n", 31_000);
+    t.feed("check-all: slot taken, running the checks\n", 641_000);
+    t.feed("PASS  merge check\n", 650_000);
+    t.feed("check-all: slot taken, running the checks\n", 660_000); // a nested one: no second wait
+    t.feed("PASS  related tests\n", 700_000);
+    t.feed("SQUEEZE  ok  test/a.test.ts\ncheck-quick: squeeze (report only): 1 of 1 test files run on a slow CPU, 0 failed\n", 1_100_000);
+    expect(t.result().stages).toEqual([
+      { name: "runner slot wait", seconds: 640 },
+      { name: "merge check", seconds: 9 },
+      { name: "related tests", seconds: 40 },
+      { name: "squeeze report", seconds: 400 },
+    ]);
+  });
+
+  it("the no-lock line (the server holds the slots) follows setup, not a wait: no slot stage", () => {
+    const t = createStageTracker(0);
+    t.feed("check-all: slot taken, running the checks (the server holds the slots; no lock files)\n", 90_000);
+    t.feed("PASS  typecheck\n", 100_000);
+    expect(t.result().stages).toEqual([{ name: "typecheck", seconds: 10 }]);
   });
 
   it("a quick-only run is not full, and the list is capped", () => {

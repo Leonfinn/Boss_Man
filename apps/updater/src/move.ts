@@ -12,7 +12,7 @@ import { ADDONS_IMAGE, compareVersions, REQUIRED_IMAGE_NAMES, type Instruction }
 import { NEXT_SUFFIX, selfUpdate, type HandoverGate } from "./selfupdate.js";
 import { checkLayout, frontAlias, LAYOUT, otherColour } from "./spec.js";
 import type { StateStore } from "./state.js";
-import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
+import { type Colours, colourRef, colourRefOf, digestOf, findColours, flipAlias, isSwap, liveColour, PLAIN_MESSAGES, pruneAfterSwap, releaseOf, removeNewColour, soakAndFinish, switchBack, waitReady, runSwap, type Clock, type Probe, type SwapDeps } from "./swap.js";
 
 export type MoveDeps = {
   cfg: Config;
@@ -60,8 +60,8 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
     }
     const release = await getVerifiedRelease(cfg, ins.version, deps.release);
     const server = release.images["boss-man-server"];
-    if (!server || server.digest !== ins.serverDigest) throw new UpdaterError("not_published", "The server image named in the request is not the one this signed release publishes, so the move was refused.");
-    if (release.missing.length > 0) throw new UpdaterError("incomplete_release", `This release does not list every image the updater needs (missing: ${release.missing.join(", ")}), so the move was refused.`);
+    if (!server || server.digest !== ins.serverDigest) throw new UpdaterError("not_published", PLAIN_MESSAGES.releaseChanged);
+    if (release.missing.length > 0) throw new UpdaterError("incomplete_release", PLAIN_MESSAGES.incompleteRelease);
     if (!restore) {
       state.update({ stage: "pulling" });
       for (const name of REQUIRED_IMAGE_NAMES) {
@@ -76,7 +76,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
       let addonsNote: string | null = null;
       if (ins.runnerAddons) {
         const addons = release.images[ADDONS_IMAGE];
-        if (!addons) addonsNote = "Runner add-ons are on, but this release has no runner image with them, so the runners use the plain image without the browser tools. They switch over by themselves at the first release that has one.";
+        if (!addons) addonsNote = PLAIN_MESSAGES.plainRunnersNoAddons;
         else {
           try {
             await pullByDigest(docker, cfg.registry, ADDONS_IMAGE, addons.digest, { arch: cfg.arch, ...deps.pull });
@@ -102,7 +102,7 @@ export async function runMove(deps: MoveDeps, ins: Instruction): Promise<void> {
       await installPack(docker, cfg, imageRef(cfg.registry, runner.name, runner.digest), release.packHash, { timeoutMs: cfg.packTimeoutMs, ...deps.pack });
     }
     if (!isSwap(deps)) {
-      state.update({ stage: "ready-to-swap", report: { level: "info", text: `Release ${ins.version} is verified, downloaded and its Claude pack is installed. It is ready to switch to.`, at: new Date().toISOString(), acknowledged: false } });
+      state.update({ stage: "ready-to-swap", report: { level: "info", text: PLAIN_MESSAGES.readyToSwitch(ins.version), at: new Date().toISOString(), acknowledged: false } });
       return;
     }
     state.update({ restore });
@@ -172,7 +172,8 @@ export async function recover(deps: MoveDeps): Promise<Promise<void> | null> {
       return soakAndFinish(d, live, idle, commit!, s.version ?? "the new version").then(() => undefined);
     }
     const back = await switchBack(d, live, idle);
-    state.finish("rolled-back", back ? "The updater was restarted while switching, and the new version was not answering, so the previous version leads again. Nothing is needed from you." : "The updater was restarted while switching and going back failed. Start the previous server container by hand (see the update notes).", "problem");
+    const liveName = await colourRefOf(d, live);
+    state.finish("rolled-back", back ? "The updater was restarted while switching, and the new version was not answering, so the previous version is serving again. Nothing is needed from you." : `The updater was restarted while switching and going back failed. ${PLAIN_MESSAGES.goingBackFailed(liveName)}`, "problem");
     return null;
   }
   if (s.stage === "soaking") return soakAndFinish(d, live, idle, commit ?? "", s.version ?? "the new version").then(() => undefined);
