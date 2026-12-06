@@ -16,7 +16,7 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
-  evaluate: <T>(fn: () => string) => Promise<T>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
   screenshot: (opts: { path: string }) => Promise<unknown>;
   close: () => Promise<void>;
 };
