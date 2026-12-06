@@ -28,13 +28,13 @@ A Proxmox backup of the VM is a useful extra safety net. It does not replace Bos
 
 Not yet confirmed on a real Proxmox host (5 Dec 2026): the one command is tested against a fake Docker only. In a Debian or Ubuntu container with Docker installed, paste the one command from [docs/35-install-from-images.md](35-install-from-images.md). It notices the LXC container (`systemd-detect-virt --container` says `lxc`) and:
 - **Docker needs two Proxmox settings.** Select the container, open Options → Features, tick **Nesting** and **keyctl**, then stop and start the container. The command tries one throwaway container (`hello-world`) before it asks or makes anything; if Docker cannot start it, the command stops with one sentence naming those settings and has written nothing: run it again after the change. It says so only when Docker's own message is a refusal to start, not a failed download.
-- **No agent runs without the network guard.** A new install gets `BOSSMAN_NETGUARD=enforce` in `images.env`. If the container cannot load nftables rules, runners then do not start, and the launcher says why (Settings → Server and runner → Runner). The alternative, `BOSSMAN_NETGUARD=auto`, runs agents with no guard, where they can reach your home network: change the line only if you accept that, then run the start command again. Whether nftables works inside a nested container depends on the Proxmox host's kernel modules: not yet confirmed either way.
+- **No agent runs without the network guard.** A new install gets `BOSSMAN_NETGUARD=enforce` in `images.env`. If the container cannot load nftables rules, runners then do not start, and the launcher says why (Settings → Server and runner → Runner). The alternative, `BOSSMAN_NETGUARD=auto`, starts runners even when the guard cannot load; the server still holds agent runs until you press "Run agents without the network guard", and after that they can reach your home network. Change the line only if you accept that, then run the start command again. Use an unprivileged container (the Proxmox default), not a privileged one. Whether nftables works inside a nested container depends on the Proxmox host's kernel modules: not yet confirmed either way.
 
 Also prove these before you rely on it (the command does not check them):
 - `docker run --rm hello-world` works inside the container;
 - a working Docker storage driver on the backing store;
 - user ID mapping that lets bind mounts owned by user ID 1000 work;
-- what the network guard reports: Settings → Server and runner → This server → **Network guard**. If it says unavailable and you set `auto`, runners can reach your home network.
+- what the network guard reports: Settings → Server and runner → This server → **Network guard**. If it says unavailable and you set `auto`, agent runs wait until you press "Run agents without the network guard"; after that, runners can reach your home network.
 
 Tailscale (for HTTPS and phone notifications) needs nothing extra in either a VM or an LXC: Boss Man runs it in userspace mode, so no `/dev/net/tun` is needed.
 
