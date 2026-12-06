@@ -13,13 +13,22 @@ import { tickets, wakes } from "../src/db/schema.js";
 import { RUNNER_OFFLINE } from "../src/services/chat.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
+/**
+ * The most statements one queue pass may send with any number of waiting wakes that are already marked (no status to
+ * write): the queue read, the hold, runs, limits, budgets, paused flags, fence rows, and the four reads of the wakes'
+ * agents, companies, runners and tickets. Old code sent about 9 more per waiting wake (agent three times, ticket state
+ * twice, caps, urgent, company, runner): 66 statements for 6 wakes, 552 for 60. This branch sends 16 for 10 or 100; the
+ * bound leaves room for a few new per-pass reads, not per-wake ones.
+ */
+const PASS_BOUND = 30;
+
 let close: (() => Promise<void>) | null = null;
 afterEach(async () => {
   await close?.();
   close = null;
 });
 
-async function setup(limits: Record<string, number> = {}) {
+async function setup(opts: { tickOnWake?: boolean; limits?: Record<string, number> } = {}) {
   const { db, close: closeDb } = await openPglite();
   // Count every statement the app sends to the database.
   const client = (db as unknown as { $client: { query: (...a: unknown[]) => Promise<unknown> } }).$client;
@@ -29,7 +38,7 @@ async function setup(limits: Record<string, number> = {}) {
     counter.n++;
     return query(...a);
   };
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, ...limits }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: opts.tickOnWake ?? false, limits: { quickBatchMs: 0, ...opts.limits }, workspaceRoot: "/ws" });
   close = async () => {
     await built.app.close();
     await closeDb();
@@ -41,38 +50,64 @@ async function setup(limits: Record<string, number> = {}) {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const workers: string[] = [];
   for (let i = 0; i < 12; i++) workers.push(((await req("POST", `/api/companies/${company.id}/agents`, { name: `Worker ${i}` })).json() as { id: string }).id);
+  // Nothing from the setup is left waiting.
+  await built.scheduler.settled();
+  await db.update(wakes).set({ status: "dropped", statusReason: "test setup" });
   let made = 0;
-  /** Queues one "assigned" wake per new ticket, spread over the workers. */
+  /** n ready tickets spread over the workers, each with one "assigned" wake queued through notify(), one after another. */
   const assign = async (n: number) => {
-    for (let i = 0; i < n; i++, made++) await req("POST", `/api/projects/${project.id}/tickets`, { title: `Ticket ${made}`, assigneeAgentId: workers[made % workers.length] });
+    const rows = Array.from({ length: n }, (_, i) => ({ companyId: company.id, projectId: project.id, title: `Ticket ${made + i}`, assigneeAgentId: workers[(made + i) % workers.length]!, systemState: "ready" as const }));
+    const ids = (await db.insert(tickets).values(rows).returning({ id: tickets.id, agentId: tickets.assigneeAgentId })).map((t) => ({ id: t.id, agentId: t.agentId! }));
+    made += n;
+    for (const t of ids) await built.scheduler.notify(t.agentId, { ticketId: t.id, reason: "assigned" });
   };
-  /** Statements one call of fn sends. */
+  /** Statements sent while fn runs. */
   const count = async (fn: () => Promise<unknown>) => {
     const before = counter.n;
     await fn();
     return counter.n - before;
   };
-  return { ...built, db, req, company, project, reg, workers, assign, count };
+  const offline = async () => (await db.select().from(wakes)).filter((w) => w.status === "queued" && w.statusReason === RUNNER_OFFLINE);
+  return { ...built, db, req, company, project, reg, workers, assign, count, offline };
 }
 
 describe("scheduler: a burst of wakes (BOS-3815)", () => {
-  it("a pass's reads do not grow with the number of waiting wakes", async () => {
-    const ctx = await setup();
-    await ctx.assign(6);
-    await ctx.scheduler.tickOnce(); // marks each wake "runner offline"; the next pass writes nothing
-    const few = await ctx.count(() => ctx.scheduler.tickOnce());
-    await ctx.assign(54);
-    await ctx.scheduler.tickOnce();
-    const many = await ctx.count(() => ctx.scheduler.tickOnce());
-    const waiting = (await ctx.db.select().from(wakes)).filter((w) => w.status === "queued" && w.statusReason === RUNNER_OFFLINE);
-    expect(waiting).toHaveLength(60);
-    // Old code read about 9 rows per waiting wake (agent twice in the pass and once in launch, ticket state twice, caps,
-    // urgent, company, runner): 66 statements for 6 wakes, 552 for 60. Now the facts are read once per pass, whatever the
-    // number of wakes.
-    expect(many - few, `6 wakes: ${few} statements, 60 wakes: ${many}`).toBeLessThanOrEqual(5);
+  it("wakes queued one after another through notify cost statements in proportion to their number, not its square", async () => {
+    // Each notify() starts a pass (tickOnWake), as a sweep's wakes do on the live server. The count is everything the
+    // burst sends until the last pass ends: the passes plus notify()'s own few writes per wake, which are linear anyway.
+    const burst = async (n: number) => {
+      const ctx = await setup({ tickOnWake: true });
+      const statements = await ctx.count(async () => {
+        await ctx.assign(n);
+        await ctx.scheduler.settled();
+      });
+      expect(await ctx.offline()).toHaveLength(n);
+      await close?.();
+      close = null;
+      return statements;
+    };
+    const hundred = await burst(100);
+    const twoHundred = await burst(200);
+    console.log(`BOS-3815 burst through notify: 100 wakes ${hundred} statements, 200 wakes ${twoHundred}`);
+    // Linear cost doubles; old code, one pass per wake over every waiting wake, about quadruples.
+    expect(twoHundred / hundred, `100 wakes: ${hundred} statements, 200 wakes: ${twoHundred}`).toBeLessThanOrEqual(2.5);
   });
 
-  it("tick() calls made while a pass is busy merge into one more pass, which still sees every wake", async () => {
+  it(`one pass over 100 waiting wakes sends at most ${PASS_BOUND} statements, as many as over 10`, async () => {
+    const ctx = await setup();
+    await ctx.assign(10);
+    await ctx.scheduler.tickOnce(); // marks each wake "runner offline"; the next pass has nothing to write
+    const ten = await ctx.count(() => ctx.scheduler.tickOnce());
+    await ctx.assign(90);
+    await ctx.scheduler.tickOnce();
+    const hundred = await ctx.count(() => ctx.scheduler.tickOnce());
+    expect(await ctx.offline()).toHaveLength(100);
+    console.log(`BOS-3815 one pass: 10 waiting wakes ${ten} statements, 100 waiting wakes ${hundred}`);
+    expect(hundred, `10 wakes: ${ten} statements, 100 wakes: ${hundred}`).toBeLessThanOrEqual(PASS_BOUND);
+    expect(hundred).toBe(ten);
+  });
+
+  it("tick() calls made while a pass runs lead to one more pass, which still sees every wake", async () => {
     const ctx = await setup();
     await ctx.assign(12);
     let passes = 0;
@@ -95,8 +130,7 @@ describe("scheduler: a burst of wakes (BOS-3815)", () => {
     open();
     await Promise.all([first, ...calls]);
     expect(passes).toBe(2);
-    const offline = (await ctx.db.select().from(wakes)).filter((w) => w.status === "queued" && w.statusReason === RUNNER_OFFLINE);
-    expect(offline).toHaveLength(13);
+    expect(await ctx.offline()).toHaveLength(13);
     // Once those are done, a new call gets a pass of its own.
     await ctx.scheduler.tick();
     expect(passes).toBe(3);
@@ -104,7 +138,7 @@ describe("scheduler: a burst of wakes (BOS-3815)", () => {
 
   it("with the runner connected, a burst still starts exactly what the limits allow and moves those tickets", async () => {
     // Two company slots (with more than two, one is kept free for a card, DR-002).
-    const ctx = await setup({ company: 2, total: 10 });
+    const ctx = await setup({ limits: { company: 2, total: 10 } });
     const started: string[] = [];
     const release = ctx.runners.connect(ctx.reg.runnerId, (c) => {
       if (c.type === "run.start") started.push(c.runId);
@@ -115,7 +149,7 @@ describe("scheduler: a burst of wakes (BOS-3815)", () => {
       const result = await ctx.scheduler.tickOnce();
       expect(result.launched).toBe(2);
       expect(started).toHaveLength(2);
-      const all = await ctx.db.select().from(wakes);
+      const all = (await ctx.db.select().from(wakes)).filter((w) => w.statusReason !== "test setup");
       const launched = all.filter((w) => w.status === "launched");
       // One run per agent, each on its own ticket, and each of those tickets started.
       expect(new Set(launched.map((w) => w.agentId)).size).toBe(2);

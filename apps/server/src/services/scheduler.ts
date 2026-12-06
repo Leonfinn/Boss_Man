@@ -350,14 +350,23 @@ export function schedulerService(
 ) {
   const limits = { ...DEFAULT_LIMITS, ...deps.limits };
   let lane: Promise<unknown> = Promise.resolve();
-  // BOS-3815: the queue pass that is waiting in the lane and has not started yet, which a new tick() joins. Lost on restart,
-  // harmless because it only merges calls in this process; the 5-second timer starts a fresh pass after a restart.
+  // BOS-3815: the queue pass waiting behind a busy lane, not started yet, which a new tick() joins; and how many passes
+  // (queue or slow) are in the lane now. Lost on restart, harmless because they only merge calls in this process; the
+  // 5-second timer starts a fresh pass after a restart.
   let queuedPass: Promise<TickResult> | null = null;
+  let lanePasses = 0;
   // lost on restart, harmless because it only carries wake ids from a pass's hold check to that same pass's launch()
   // calls (BOS-2088): tickOnce clears it at its start, and a wake not launched in that pass is checked again next pass.
   const passedHold = new Set<string>();
   // BOS-1955: a pass that never ends is named in the log (kind and how long) every minute, and the drain can say which one.
   const laneWatch = createLaneWatch({ log: (m) => deps.log?.(m) });
+  /** Runs one pass on the lane, after every pass already in it, counted while it waits or runs (BOS-3815). */
+  const inLane = <T>(fn: () => Promise<T>): Promise<T> => {
+    lanePasses++;
+    const pass = lane.then(fn).finally(() => lanePasses--);
+    lane = pass.catch(() => undefined);
+    return pass;
+  };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
 
@@ -2066,19 +2075,21 @@ export function schedulerService(
      * One scheduling pass. Safe to call often: passes run one at a time, so two triggers
      * (the timer, a run ending, the API) can't both pass the same concurrency check.
      *
-     * BOS-3815: calls merge. While one pass runs, at most one more waits in the lane, and every later call joins that
-     * waiting pass (and gets its result). A pass reads the wake queue when it starts, so it sees every wake made before
-     * the call that joined it. Before this, a sweep that queued 96 wakes chained 96 full passes behind each other.
+     * BOS-3815: calls merge. While a pass is in the lane, at most one more queue pass waits behind it, and every later call
+     * joins that waiting pass (and gets its result). A pass reads the wake queue when it starts, so it sees every wake made
+     * before the call that joined it. A call on an idle lane gets a pass of its own, which starts at once and is never
+     * joined: a call right after it may come after that pass has read the queue. Before this, a sweep that queued 96 wakes
+     * chained 96 full passes behind each other.
      */
     tick(): Promise<TickResult> {
       if (queuedPass) return queuedPass;
-      const pass: Promise<TickResult> = lane.then(() => {
+      const behindAnother = lanePasses > 0;
+      const pass: Promise<TickResult> = inLane(() => {
         // Started: a call from now on needs a pass of its own after this one.
         if (queuedPass === pass) queuedPass = null;
         return laneWatch.run("queue", () => this.tickOnce());
       });
-      queuedPass = pass;
-      lane = pass.catch(() => undefined);
+      if (behindAnother) queuedPass = pass;
       return pass;
     },
 
@@ -2089,7 +2100,7 @@ export function schedulerService(
      * slow pass is never half-done when a queue pass starts.
      */
     slow() {
-      const pass = lane.then(() => laneWatch.run("slow checks", async () => {
+      return inLane(() => laneWatch.run("slow checks", async () => {
         if (await globallyPaused()) return;
         await watchDue();
         await eventWaitsPass(db, now(), (agentId, input) => self.notify(agentId, input));
@@ -2097,8 +2108,6 @@ export function schedulerService(
         await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
-      lane = pass.catch(() => undefined);
-      return pass;
     },
 
     /** Resolves once no scheduling pass is mid-flight (the drain uses it before counting runs). */
