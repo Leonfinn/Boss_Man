@@ -10,7 +10,7 @@ import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
-import { OVER_LIMIT_GRACE_MIN, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
+import { OVER_LIMIT_GRACE_MIN, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 
 export type LineApi = {
@@ -63,8 +63,24 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.
     // A seat whose own check has passed and which waits to land behind a check still running ahead is not one with no check
-    // (BOS-3674); the running check has its own limit (check-over-limit).
-    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId)) || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    // (BOS-3674); the running check has its own limit (check-over-limit). Neither is it a passed seat that failed to land.
+    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId))) continue;
+    // BOS-3676: a seat whose check passed (and whose CI passed or was not needed) is not a seat with no check: it waits to land,
+    // and gets its own kind. Its clock starts at the later of its last pass and the end of the project's last merge check, so a
+    // wait behind a slow check ahead (5 Dec: 80 minutes) is not a fault; only a line with nothing ahead to explain it is. Once
+    // that episode is met (the seat moved on) and the seat still sits with no check, seat-no-check applies again, with words
+    // that name the passed check.
+    const landingDue = landingDueFrom(await lastMergeCheck(db, s.ticketId), await lastProjectCheckEnd(db, s.projectId));
+    if (landingDue) {
+      if (await openEpisode(db, s.companyId, "passed-not-landed", s.ticketId)) continue;
+      const [had] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "passed-not-landed"), eq(expectations.subject, s.ticketId), eq(expectations.startedAt, landingDue))).limit(1);
+      if (!had) {
+        await api.start({ companyId: s.companyId, kind: "passed-not-landed", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: landingDue });
+        started++;
+        continue;
+      }
+    }
+    if (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId)) continue;
     await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
     started++;
   }
