@@ -44,8 +44,8 @@ function stub() {
   });
 }
 
-/** What the browser does after Enter on a button: the click that creates the form, and then focus moving from the
- * removed button to the body (the walk's fault, modelled so the code under test has to correct it). */
+/** What the browser does after Enter on a button that opens a form: the click that swaps it for the form, and then
+ * focus moving from the removed button to the body (the walk's fault, modelled so the code under test has to correct it). */
 const pressEnter = (button: HTMLElement) => {
   button.focus();
   fireEvent.keyDown(button, { key: "Enter", code: "Enter" });
@@ -64,11 +64,11 @@ describe("Features page: forms take focus on their first field (BOS-3802)", () =
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  it("Enter on Create task focuses the new task's first field", async () => {
+  it("the Create task form's first field takes focus when it opens, not the top of the page", async () => {
     stub();
     render(<Features companies={[company]} companyId="c1" featureId="f1" go={() => {}} />);
-    const create = await screen.findByRole("button", { name: "Create task" });
-    pressEnter(create);
+    // Create task is a submit button inside the form it describes, so it does not swap itself for a form. The form's
+    // first field must still take focus once the projects it offers have replied, not leave the user at the top.
     const box = await screen.findByRole("textbox", { name: "New task" });
     await waitFor(() => expect(document.activeElement).toBe(box));
     expect(document.activeElement).not.toBe(document.body);
