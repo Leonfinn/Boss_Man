@@ -1818,14 +1818,14 @@ export class Workspaces {
       // the shared one: the fenced check may write its store, and the unfenced gate must never install from one it could write.
       if (fence && !job && this.checkFence) ({ env, launch, tmp } = this.fenceCheck(fenceProject, dir, env, launch));
       const fenced = fence ? { fenced: tmp !== null } : {};
-      let noCore = withoutCoreDumps(launch);
       // BOS-3867: a server-queued job runs in its own lane of CPUs (check workers), so it and every process it starts can
       // use no more than that lane, and BOSSMAN_CHECK_THREADS (what vitest, tsc and the web build size themselves to) is the lane's width.
       const lane = job && this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
       if (lane) {
         env = { ...env, BOSSMAN_CHECK_THREADS: String(lane.threads) };
-        noCore = withCpuLane(noCore, lane.cpus);
+        launch = withCpuLane(launch, lane.cpus);
       }
+      const noCore = withoutCoreDumps(launch);
       const child = spawn(noCore.bin, noCore.args, {
         cwd: dir,
         detached: true,
