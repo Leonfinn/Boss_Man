@@ -203,12 +203,16 @@ describe.skipIf(!built || !browser)("Features page in a real browser (BOS-3802)"
     it.skipIf(d.name === "phone-390")(`${d.name}: the Demand bar is a named image`, async () => {
       const page = await open("#/features/c1", d.viewport, { hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
-        const bar = page.getByRole("img", { name: "Demand 3" });
-        await expect(bar.count()).resolves.toBeGreaterThanOrEqual(1);
-        // A plain span with an aria-label (the fault) is refused by axe; the fix gives it a role.
-        const named = await bar.first().evaluate((el: HTMLElement) => ({ role: el.getAttribute("role"), label: el.getAttribute("aria-label") }));
-        expect(named.role).toBe("img");
-        expect(named.label).toBe("Demand 3");
+        // Wait for the row itself (the list's poll resolves after mount), then for the bar it draws.
+        await page.getByRole("link", { name: "Dark mode" }).waitFor({ state: "visible", timeout: 15_000 });
+        await page.waitForFunction(() => !!document.querySelector('.bar[role="img"][aria-label="Demand 3"]'), undefined, { timeout: 15_000 });
+        const named = await page.evaluate(() => {
+          const el = document.querySelector('.bar[role="img"]') as HTMLElement | null;
+          return el ? { role: el.getAttribute("role"), label: el.getAttribute("aria-label") } : null;
+        });
+        expect(named).not.toBeNull();
+        expect(named!.role).toBe("img");
+        expect(named!.label).toBe("Demand 3");
         await saveShot(`features-bar-${d.name}.png`, page);
       } finally {
         await page.close();
