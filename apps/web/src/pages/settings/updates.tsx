@@ -274,8 +274,8 @@ export function ago(iso: string, now: number): string {
 
 /** The host's failure messages in plain words (BOS-1214). The raw text always stays under "What the host said". */
 export const PLAIN_REASONS: { match: RegExp; reason: string }[] = [
-  { match: /smoke test .*failed/i, reason: "the new version failed its first check (the setup page didn't answer)" },
-  { match: /did not come up as a standby/i, reason: "the new version didn't start in time" },
+  { match: /smoke test .*failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
+  { match: /did not come up as a standby/i, reason: "the update didn't start in time" },
   { match: /migration (?:failed|stopped)|The migration failed/i, reason: "the database update failed and was undone; your data is unchanged" },
   { match: /^Rejected: the request file/i, reason: "the request was damaged and refused; nothing changed" },
   { match: /^Rolled back to /i, reason: "a check failed during the trial, so Boss Man switched back" },
@@ -505,7 +505,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     return {
       tone: "blue",
       tag: "In trial",
-      say: `The new version is live and on trial until ${atTime(view.trial.endsAt)}, ${inAbout(view.trial.endsAt, now)}.`,
+      say: `The update is live and on trial until ${atTime(view.trial.endsAt)}, ${inAbout(view.trial.endsAt, now)}.`,
       // BOS-3079: the trial's end is said once, in `say`. The wait's line (BOS-420) is the standby window ending at the same
       // time, so it is not shown again here; only what is held back meanwhile is added, once.
       more: `Boss Man watches it and switches back by itself if a check fails. You don't need to do anything.${w ? " Meanwhile new merge checks wait and fewer runs start." : ""}`,
@@ -516,7 +516,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     };
   }
   if (w)
-    return { tone: "blue", tag: "In trial", say: "The new version is live and on trial.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
+    return { tone: "blue", tag: "In trial", say: "The update is live and its trial is running.", more: waitLine(w), next: null, primary: null, normal: [{ id: "cancel-wait", label: waitCancelLabel(w) }, ...queueNormal] };
 
   // 6. Update ready.
   if (offered) {
