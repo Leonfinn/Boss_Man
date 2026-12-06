@@ -6,7 +6,7 @@ import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
-import { probeGuardWhenReady } from "./guard-probe.js";
+import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
 import { platformReport } from "./platform.js";
 import { applyCheckSlots, checkQueueDirs, pnpmStoreDir, pruneStores, runnerFence, sandboxSelfTest } from "./fence.js";
 import { harnessVersions } from "./harness-versions.js";
@@ -188,9 +188,11 @@ const reportGuard = async () => {
   guardProbing = true;
   try {
     sandbox.guard = await probeGuardWhenReady();
-    log(`network guard: ${sandbox.guard.state} (${sandbox.guard.reason}, ${sandbox.guard.ms} ms)`);
+    // The raw error code belongs here, in the container log, not in the reason the owner reads.
+    log(`network guard: ${sandbox.guard.state} (${sandbox.guard.reason}, ${sandbox.guard.errno ? `error ${sandbox.guard.errno}, ` : ""}${sandbox.guard.ms} ms)`);
   } catch (err) {
-    sandbox.guard = { state: "absent", reason: `probe failed: ${(err as Error).message}`.slice(0, 200), errno: null, ms: 0 };
+    log(`network guard probe failed: ${(err as Error).message}`.slice(0, 300));
+    sandbox.guard = { state: "absent", reason: GUARD_REASONS.couldNotRun, errno: null, ms: 0 };
   }
   guardProbing = false;
   connection.emit({ type: "runner.sandbox", report: sandbox });
