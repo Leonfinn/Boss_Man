@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLaneBreakdown, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -1075,6 +1075,16 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const lanes = yourReviewFirst(laneList);
   const heldCount = lanes.find((l) => l.held)?.tickets.length ?? 0;
   const shownTotal = lanes.reduce((n, l) => n + l.tickets.filter(passes).length, 0);
+  // BOS-3472: "Show N tasks" agrees with the lane headings (TOTALS_CARDS "board-lanes"). The Done heading shows the server's
+  // count of every done task when nothing is filtered out, though only the newest are loaded: those not loaded are a part
+  // of their own, where main's "Show N" counted the loaded ones only. CSV and the empty check still use the loaded rows.
+  const doneLane = lanes.find((l) => l.col.systemState === "done");
+  const doneShown = doneLane ? doneLane.tickets.filter(passes).length : 0;
+  const doneNotLoaded = doneLane && !words.length && doneShown === doneLane.tickets.length && board.data?.doneTotal != null ? Math.max(0, board.data.doneTotal - doneShown) : 0;
+  const laneTotals = boardLaneBreakdown(
+    lanes.map((l, i) => ({ key: `${i}`, label: l.col.name, count: l.tickets.filter(passes).length })),
+    doneNotLoaded,
+  );
   const downloadCsv = () => {
     const seen = new Set<string>();
     const rows = lanes.flatMap((l) =>
@@ -1397,7 +1407,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
               agents={company?.agents ?? []}
               features={featureList}
               workingCount={board.data?.workingAgents}
-              shownCount={board.data ? shownTotal : undefined}
+              shownCount={board.data ? laneTotals.total : undefined}
               anyOn={filterCount > 0}
               onClear={clearFilters}
               onClose={closeFilter}

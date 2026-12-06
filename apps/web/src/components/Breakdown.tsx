@@ -1,5 +1,46 @@
 import type { CSSProperties, ReactNode } from "react";
-import type { Breakdown as BreakdownData } from "@boss-man/shared";
+import { leftoverLine, mostlyNotItemisedText, OVERLAP_NOTE, type Breakdown as BreakdownData } from "@boss-man/shared";
+
+/**
+ * BOS-3472: the closing line of a totals card that keeps its own rows (a list, a table row, a one-line summary) instead of
+ * the full `<Breakdown>` table: "Not itemised" for what the parts don't cover, "Overlap" when they come to more than the
+ * total, and "Most of this is not itemised" when the leftover is over a quarter. Nothing when the parts cover the total.
+ * The figures come from `breakdown()` (via the card's TOTALS_CARDS builder), so the line can't disagree with the sum.
+ * Test ids: `<id>-remainder` or `<id>-overlap`, `<id>-mostly`.
+ */
+export function LeftoverLine({ id, breakdown: b, format, as = "span", trailingCells = 0 }: { id: string; breakdown: BreakdownData; format: (n: number) => string; as?: "li" | "tr" | "span"; trailingCells?: number }) {
+  const l = leftoverLine(b);
+  if (!l) return null;
+  const small = { fontSize: 12 };
+  const extra = (
+    <>
+      {l.note ? <div className="muted" style={small}>{l.note}</div> : null}
+      {l.mostly ? <div className="muted" style={small} data-testid={`${id}-mostly`}>{mostlyNotItemisedText(b, format)}</div> : null}
+    </>
+  );
+  const testid = `${id}-${l.kind}`;
+  if (as === "li")
+    return (
+      <li data-testid={testid}>
+        <span>{l.label}{extra}</span>
+        <span className="mono nowrap" data-testid={`${testid}-value`}>{format(l.value)}</span>
+      </li>
+    );
+  if (as === "tr")
+    return (
+      <tr data-testid={testid}>
+        <td>{l.label}{extra}</td>
+        <td className="mono" style={{ textAlign: "right" }} data-testid={`${testid}-value`}>{format(l.value)}</td>
+        {Array.from({ length: trailingCells }, (_, i) => <td key={i} />)}
+      </tr>
+    );
+  return (
+    <span data-testid={testid}>
+      {" · "}{l.label} <span data-testid={`${testid}-value`}>{format(l.value)}</span>
+      {l.mostly ? <span data-testid={`${id}-mostly`}> ({mostlyNotItemisedText(b, format)})</span> : null}
+    </span>
+  );
+}
 
 /**
  * BOS-3455: one way to show a total and the parts it is made of. The parts, then a last line for whatever they do not cover
@@ -57,13 +98,13 @@ export function Breakdown({
           </div>
         ))}
         {b.overlap > 0
-          ? line(`${id}-overlap`, <>Overlap{note("The parts above come to more than the total. They were read at different times, or two of them count the same files.")}</>, format(b.overlap), { paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" })
+          ? line(`${id}-overlap`, <>Overlap{note(OVERLAP_NOTE)}</>, format(b.overlap), { paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" })
           : line(`${id}-remainder`, <>{b.remainderLabel}{note(remainderNote)}</>, format(b.remainder), { paddingTop: 2, paddingBottom: 2, borderBottom: "1px solid var(--line)" })}
         {line(`${id}-total`, totalLabel, format(b.total), { fontWeight: 600, borderTop: "1px solid currentColor", paddingTop: 2 })}
       </div>
       {b.mostlyNotItemised && b.overlap === 0 && (
         <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid={`${id}-mostly`}>
-          Most of this is not itemised: {format(b.remainder)} of {format(b.total)} is not broken down above.
+          {mostlyNotItemisedText(b, format)}
         </p>
       )}
       {b.apart.length > 0 && (

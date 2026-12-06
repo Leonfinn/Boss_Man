@@ -1,7 +1,8 @@
 // The home screen (R74): what the company's agents are doing, the headline numbers, the last
 // 14 days at a glance, and what happened recently.
 import { useEffect, useState } from "react";
-import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm } from "@boss-man/shared";
+import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, dashboardTokensBreakdown, ownerTerm } from "@boss-man/shared";
+import { LeftoverLine } from "../components/Breakdown";
 import { setCompanyPause } from "./settings/Team";
 import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText } from "../components/MoneyFigure";
@@ -19,7 +20,7 @@ import { MergesStuckBanner, brakeOffSummary, pausedSummary, slowSummary, stuckSu
 import { RunLabelLink } from "./Runs";
 import { StartBlockBar, useStartBlock } from "../components/StartBlock";
 import { ImportChecklist } from "../components/ImportChecklist";
-import { tokenBreakdown, tokenTotal } from "../tokens";
+import { tokenBreakdown } from "../tokens";
 
 type Result = "running" | "succeeded" | "failed" | "other";
 type AgentCard = {
@@ -202,7 +203,9 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   if (!d) return <Loader label="Loading the dashboard" />;
   const s = d.stats;
   const t = s.monthSubscriptionTokens;
-  const tokens = tokenTotal(t);
+  // BOS-3472: the card's TOTALS_CARDS builder; the total is the four kinds, so its leftover line only shows if that ever changes.
+  const tokenCard = dashboardTokensBreakdown(t);
+  const tokens = tokenCard.total;
   // While the company is paused nothing moves, so a stuck-merges banner would only be noise.
   const stuck = merges.data && !company.paused ? stuckSummary(merges.data) : null;
   const slow = merges.data && !company.paused ? slowSummary(merges.data) : null;
@@ -307,6 +310,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
                 ]
                   .filter(Boolean)
                   .join(" · ")}
+                <LeftoverLine id="dashboard-tokens" breakdown={tokenCard} format={compact} />
               </small>
               {tokens > 0 && (t.cacheRead || t.cacheWrite) ? (
                 <small className="muted">{ownerTerm("cached-read")?.meaning} {ownerTerm("cached-write")?.meaning}</small>

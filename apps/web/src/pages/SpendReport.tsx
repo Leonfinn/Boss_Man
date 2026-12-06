@@ -10,7 +10,8 @@ import { LoadError } from "../components/LoadError";
 import { usePoll } from "../hooks";
 import { buildCsv, download } from "../csv";
 import { away } from "../server-watch";
-import { RECONCILE_BAND } from "@boss-man/shared";
+import { RECONCILE_BAND, spendTableBreakdown } from "@boss-man/shared";
+import { LeftoverLine } from "../components/Breakdown";
 
 export type SpendRow = {
   date: string;
@@ -285,6 +286,8 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
               {prev ? <td className="mono" style={{ textAlign: "right" }}>{changeText(t.micros, t.before)}</td> : null}
             </tr>
           ))}
+          {/* BOS-3472: the rows against the report's total through the card's TOTALS_CARDS builder: a gap is its own line. */}
+          <LeftoverLine id="spend-table" breakdown={spendTableBreakdown(totals, data.totalMicros)} format={usd} as="tr" trailingCells={prev ? 3 : 1} />
           <tr>
             <th scope="row">Total</th>
             <td className="mono" style={{ textAlign: "right", fontWeight: 600 }}><MoneyFigure micros={data.totalMicros} coverage={data.pricedCoverage} /></td>

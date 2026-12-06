@@ -7,11 +7,12 @@
 # and the "someone is on it" wording lint (R60). `all` runs every guard (under a minute), so an author runs it before review.
 # BOS-3243 adds settled-facts: one guard per owner ruling on wording in packages/shared/src/settled-facts.ts.
 # BOS-3390 adds served-account: no run-usage query reads the agent's set account (it must read the run's own, services/served-account.ts).
-# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts>
+# BOS-3472 adds totals-cards: a page showing a total and its parts draws them through <Breakdown> or is in TOTALS_CARDS.
+# Usage: scripts/check-guards.sh <all|wake-classes|owner-controls|screen-inventory|update-waits|served-account|test-lines|owner-figures|claim-wording|settled-facts|totals-cards>
 # On failure it prints the file to edit and what to add, after the test's own output (whose "add to ..." lines are the exact edits).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts"
+guards="wake-classes owner-controls screen-inventory update-waits served-account test-lines owner-figures claim-wording settled-facts totals-cards"
 guard="${1:-}"
 if [ "$guard" = all ]; then
   # Every guard runs even after one fails, so one pass shows every list to fix; the exit is 1 if any failed.
@@ -36,6 +37,7 @@ case "$guard" in
   owner-figures) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R43, BOS-2583)" ;;
   claim-wording) pkg=@boss-man/shared file=test/owner-figures-wording.test.ts filter="(R60, BOS-2737)" ;;
   settled-facts) pkg=@boss-man/shared file=test/settled-facts.test.ts ;;
+  totals-cards) pkg=@boss-man/web file=test/totals-cards-guard.test.ts ;;
   *) echo "usage: scripts/check-guards.sh all|${guards// /|}" >&2; exit 2 ;;
 esac
 rc=0
@@ -95,5 +97,9 @@ case "$guard" in
     echo "guard: a screen, card text or guide uses wording the owner has ruled out (the failing block names the settled fact and quotes the ruling)." >&2
     echo "       Word the line with the function the failure names; if the line does not carry the banned meaning, add it to that fact's" >&2
     echo "       allowed list in packages/shared/src/settled-facts.ts with why. A stale allowed entry above: remove it." >&2 ;;
+  totals-cards)
+    echo "guard: a page shows a total and its parts without <Breakdown>/<LeftoverLine> and is not in TOTALS_CARDS (BOS-3472)." >&2
+    echo "       The failure above prints the line to add to TOTALS_CARDS in packages/shared/src/totals-cards.ts, or, for figures" >&2
+    echo "       shown side by side, to NOT_A_TOTALS_CARD in apps/web/test/totals-cards-guard.test.ts with why." >&2 ;;
 esac
 exit "$rc"
