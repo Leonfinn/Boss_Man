@@ -999,7 +999,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           }));
         }
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
+          .select({ id: runsTable.id, agent: agents.name, role: agents.role, harness: agents.agentKind, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, firstCallInputTokens: runsTable.firstCallInputTokens, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
