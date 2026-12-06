@@ -389,7 +389,7 @@ describe("a coding tool that won't start", () => {
     const ended = events.filter((e) => e.type === "run.ended");
     expect(ended).toHaveLength(1);
     expect(ended[0]).toMatchObject({ runId, stopReason: null });
-    expect(String((ended[0] as { error: string }).error)).toMatch(/couldn't start claude.*not found/i);
+    expect(String((ended[0] as { error: string }).error)).toMatch(/^The agent's program \(Claude Code\) couldn't be started on this runner\b.*Details: .*not found/);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({ runs: [] });
 
     // The runner stayed up: the same manager starts a second run with the fake harness, and it gets as far as a session.

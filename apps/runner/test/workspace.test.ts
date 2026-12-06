@@ -84,7 +84,7 @@ describe("git workspaces (R38)", () => {
     renameSync(goodGit, `${goodGit}-aside`);
     writeFileSync(goodGit, `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
     await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
-    expect((await ws.housekeeping()).releaseFailures).toEqual([{ ticketId: ids.a, reason: expect.stringContaining("old-style worktree copy") }]);
+    expect((await ws.housekeeping()).releaseFailures).toEqual([{ ticketId: ids.a, reason: expect.stringMatching(/^This ticket's working copy is from an older version of Boss Man/) }]);
     rmSync(goodGit);
     renameSync(`${goodGit}-aside`, goodGit);
     await ws.release(spec);
