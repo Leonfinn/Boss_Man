@@ -176,6 +176,7 @@ const onSystemLadder = sql`not ${notOnSystemLadder}`;
 
 /** BOS-3752: the tickets among `ids` that an overlap hold (overlap-hold.ts) made wait on one of `blockers`. Read from the hold's own rows. */
 async function overlapHeldBehind(db: Db, ids: string[], blockers: string[]): Promise<Set<string>> {
+  // not state: a local filled and returned within this call.
   const out = new Set<string>();
   for (const id of ids) {
     const held = await overlapHoldBlockers(db, id);
