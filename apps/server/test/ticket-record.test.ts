@@ -144,3 +144,35 @@ describe("ticket state history (BOS-2419)", () => {
     expect((await ctx.req("GET", `/api/tickets/${crypto.randomUUID()}/state-history`)).statusCode).toBe(404);
   });
 });
+
+describe("ticket record: a slow runner diff (BOS-3727)", () => {
+  // The route in isolation, with a runner diff we control. The owner group adds only auth.
+  async function route(changedPaths: (id: string) => Promise<string[] | null>) {
+    const { default: Fastify } = await import("fastify");
+    const { ticketRecordRoutes } = await import("../src/routes/ticket-record.js");
+    const app = Fastify();
+    ticketRecordRoutes(app, ctx.db, { changedPaths, liveDiffMs: 30 });
+    return app;
+  }
+  const filesChanged = async (app: Awaited<ReturnType<typeof route>>) => ((await app.inject({ method: "GET", url: `/api/tickets/${ctx.ticketId}/record` })).json() as { filesChanged: number | null }).filesChanged;
+
+  it("answers from the recorded files when the runner's diff never comes back", async () => {
+    await ctx.db.update(tickets).set({ diffFiles: ["a.ts", "b.ts", "c.ts"] }).where(eq(tickets.id, ctx.ticketId));
+    const app = await route(() => new Promise<string[]>(() => {}));
+    expect(await filesChanged(app)).toBe(3);
+    await app.close();
+  });
+
+  it("answers with no count, not an error, when the runner fails and nothing was recorded", async () => {
+    const app = await route(() => Promise.reject(new Error("runner busy")));
+    expect(await filesChanged(app)).toBeNull();
+    await app.close();
+  });
+
+  it("prefers the live files when the runner answers in time", async () => {
+    await ctx.db.update(tickets).set({ diffFiles: ["old.ts"] }).where(eq(tickets.id, ctx.ticketId));
+    const app = await route(async () => ["a.ts", "b.ts"]);
+    expect(await filesChanged(app)).toBe(2);
+    await app.close();
+  });
+});
