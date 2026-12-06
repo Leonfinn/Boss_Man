@@ -1,0 +1,1 @@
+ALTER TABLE "wakes" ADD COLUMN "batch_items" jsonb;

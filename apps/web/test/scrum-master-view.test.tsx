@@ -84,6 +84,24 @@ describe("a failed load says so, with Retry (BOS-2249)", () => {
     expect(await screen.findByText(/couldn't load its state/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
+
+  // BOS-3805 (WCAG 2.5.3 Label in Name): an aria-label of "Watchdog health" replaced the words on screen, so someone saying
+  // "Watchdog last check…" with voice control missed the link. With no aria-label the name is the visible text.
+  it("the health link's spoken name is its visible text, with no aria-label over it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ...on, lastSweepAt: new Date().toISOString() }), { status: 200, headers: { "content-type": "application/json" } })));
+    render(<WatchdogHealth companyId="c1" />);
+    const link = await screen.findByRole("link", { name: /^Watchdog: last check just now/ });
+    expect(link.hasAttribute("aria-label")).toBe(false);
+    expect(link.textContent).toMatch(/^Watchdog: last check just now/);
+  });
+
+  it("the error tag has no aria-label over its visible words either", async () => {
+    failing();
+    render(<WatchdogHealth companyId="c1" />);
+    const tag = await screen.findByRole("alert");
+    expect(tag.hasAttribute("aria-label")).toBe(false);
+    expect(tag.textContent).toMatch(/^Watchdog: couldn't load its state/);
+  });
 });
 
 describe("Open now and the timeline (BOS-199)", () => {

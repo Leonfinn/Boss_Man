@@ -97,7 +97,7 @@ export function dailyBackupService(db: Db, deps: DailyBackupDeps) {
       const companyId = await deps.homeCompany();
       if (!companyId) return { raised: false };
       const age = s.lastAt ? `The newest automatic backup was saved ${Math.floor((t.getTime() - Date.parse(s.lastAt)) / 3_600_000)} hours ago.` : "No automatic backup has been saved yet.";
-      const why = s.failed ? `The last attempt failed: ${s.failed.message}.` : "The backup service may not be running.";
+      const why = s.failed ? `The last attempt failed: ${s.failed.message}${/[.!?]$/.test(s.failed.message) ? "" : "."}` : "The backup service may not be running.";
       const question = [
         `Boss Man's daily database backup is overdue. ${age} ${why}`,
         backupSteps(await deps.composeCmd?.().catch(() => null) ?? null, deps.imageInstall?.() ?? false),

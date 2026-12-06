@@ -4,6 +4,7 @@
 // waits on the owner is refused without a card (mcp-tickets.ts), and this hourly sweep tells the CEO about older
 // notes that slipped through (written before the rule, or left behind when a card was withdrawn or expired).
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { BLOCKED_DATE_MAX_DAYS, BLOCKED_UNTIL_MAX_DAYS } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, ticketDependencies, tickets } from "../db/schema.js";
 import { openBlockers, openCardIds } from "./ticket-links.js";
@@ -55,7 +56,7 @@ export function waitsForNote(note: string | null | undefined): boolean {
 
 /** The refusal when a note says the ticket waits for something and nothing links it to what settles it. */
 export const WAIT_LINK_REFUSAL =
-  "Not saved. This note says the ticket waits for something, but nothing links it to what settles that, so nothing would ever wake it when it happens. Link it one way, then set the state again: (1) a ticket it waits on: update_ticket waitsOn add (it wakes you when that ticket merges or is done); (2) a card the owner answers: raise_decision with blocksTicketId, or, if a card about it is already open on another ticket, update_ticket waitsOn addCards with that card's id (do not raise a second card); (3) an engagement with another company; (4) a date: blocked_until with blocked_reason (within 30 days); Backlog takes it too, and the ticket stays in Backlog and its assignee (or the CEO) is woken when the date passes (BOS-2997). If you can't name any of these, the ticket isn't waiting: say what you need and who has to give it.";
+  `Not saved. This note says the ticket waits for something, but nothing links it to what settles that, so nothing would ever wake it when it happens. Link it one way, then set the state again: (1) a ticket it waits on: update_ticket waitsOn add (it wakes you when that ticket merges or is done); (2) a card the owner answers: raise_decision with blocksTicketId, or, if a card about it is already open on another ticket, update_ticket waitsOn addCards with that card's id (do not raise a second card); (3) an engagement with another company; (4) a date: blocked_until with blocked_reason, at most ${BLOCKED_DATE_MAX_DAYS} days ahead on Blocked; Backlog takes it too, up to ${BLOCKED_UNTIL_MAX_DAYS} days ahead, and the ticket stays in Backlog and its assignee (or the CEO) is woken when the date passes (BOS-2997). If you can't name any of these, the ticket isn't waiting: say what you need and who has to give it.`;
 
 const NOT_ABOUT = new Set(["waits", "waiting", "wait", "until", "once", "when", "that", "this", "with", "from", "have", "will", "ticket", "owner", "then", "than", "there", "their", "about", "after", "before", "date", "parked", "hold", "held", "blocked", "paused", "keep", "drop", "needs", "need", "done", "work", "going"]);
 const contentWords = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length > 3 && !NOT_ABOUT.has(w)));

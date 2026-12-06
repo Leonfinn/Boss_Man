@@ -62,7 +62,7 @@ const groups = groupBlocked(tickets, NOW, ref);
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main" style="padding:16px">${renderToStaticMarkup(
   <>
-    <WorkStands counts={{ inProgress: 3, nextUp: 1, beingChecked: 0, watching: 2, waitingGoLive: 1, blocked: 4, parkedUntil: 2 }} hrefFor="#/board" />
+    <WorkStands working={0} counts={{ inProgress: 3, nextUp: 1, beingChecked: 0, watching: 2, waitingGoLive: 1, blocked: 4, parkedUntil: 2 }} hrefFor="#/board" />
     <div className="board">
       <section className="lane" aria-label="Blocked">
         <header className="lane-head">

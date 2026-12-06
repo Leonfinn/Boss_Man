@@ -105,6 +105,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub's CI jobs failed on your branch merged with main (${merge}) in ${o.jobs.join(", ")}, which also fails on main.` };
       case "timeout":
         return { passed: false, text: `GitHub CI was still running after ${Math.round(timing.ceilingMs / 60_000)} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}. Ask again with request_check later, or tell the CEO.` };
+      case "not_found":
+        return { passed: false, text: `GitHub could not find the pushed branch to read its CI runs (${o.message}). Ask again with request_check; if it keeps happening, tell the CEO.` };
       case "refused":
         return { passed: false, text: `Boss Man can't read GitHub's CI runs for this project (${o.message}). That is the git token's access, not your code: tell the CEO, or mark the job not applicable with a reason if it truly doesn't apply.` };
       case "error":

@@ -5,9 +5,10 @@ import { describe, expect, it } from "vitest";
 import { BANNER_FAULT_KINDS } from "../src/services/line-faults.js";
 
 describe("BANNER_FAULT_KINDS", () => {
-  it("lists the six merge-line fault kinds in order (row 181)", () => {
+  it("lists the seven merge-line fault kinds in order (row 181; passed-not-landed, BOS-3676)", () => {
     expect(BANNER_FAULT_KINDS).toEqual([
       "seat-no-check",
+      "passed-not-landed",
       "check-over-limit",
       "no-landing",
       "merge-line-stalled",
@@ -17,7 +18,7 @@ describe("BANNER_FAULT_KINDS", () => {
   });
 
   it("has no duplicates and no blank entries", () => {
-    expect(BANNER_FAULT_KINDS.length).toBe(6);
+    expect(BANNER_FAULT_KINDS.length).toBe(7);
     expect(new Set(BANNER_FAULT_KINDS).size).toBe(BANNER_FAULT_KINDS.length);
     for (const kind of BANNER_FAULT_KINDS) expect(kind.trim()).not.toBe("");
   });

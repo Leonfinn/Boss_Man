@@ -81,9 +81,9 @@ const html = (b: typeof breakdown | null) => `<!doctype html><html><head><meta c
 const read = () => {
   const line = document.querySelector('[data-testid="health-breakdown"]') as HTMLElement | null;
   const card = document.querySelector('[data-testid="card"]') as HTMLElement;
-  const table = line?.querySelector("table") as HTMLElement | null;
+  const table = line?.querySelector('[role="table"]') as HTMLElement | null;
   const gbOf = (id: string) => {
-    const cell = document.querySelector(`[data-testid="${id}"] td:nth-child(2)`)?.textContent ?? "";
+    const cell = document.querySelector(`[data-testid="${id}"] [role="cell"]:nth-child(2)`)?.textContent ?? "";
     return Number(cell.replace(/ GB.*/, ""));
   };
   return {

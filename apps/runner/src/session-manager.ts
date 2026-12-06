@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -68,6 +68,8 @@ export type SessionManagerOptions = {
   baseEnv?: NodeJS.ProcessEnv;
   /** How long a permission request waits for a verdict before it is refused. */
   permissionTimeoutMs?: number;
+  /** Test tuning for a message sent atNextStep (BOS-3731): how long it waits for open tool calls (default 2 minutes) and how often it looks (default 1 s). */
+  atNextStep?: { waitMs?: number; pollMs?: number };
   /** Override adapter executables, e.g. in tests. */
   adapterBins?: Partial<Record<string, string>>;
   /** Where active runs are recorded, so a restart can report them as interrupted (R42). */
@@ -378,7 +380,14 @@ type RunState = {
    * Set only when the agent advertises steering and its session is open. "queue" means it wasn't injected.
    */
   steer?: (text: string) => Promise<"injected" | "queue">;
+  /** BOS-3731: the tool calls the agent has started and not finished (by call id); a message sent atNextStep waits for this to be empty. */
+  openCalls: Set<string>;
+  /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
+  nextStepPoll?: ReturnType<typeof setInterval>;
 };
+
+/** BOS-3731: how long an atNextStep message waits for the agent's open tool calls to end before the turn is cancelled anyway. */
+export const AT_NEXT_STEP_WAIT_MS = 120_000;
 
 /** Stops an adapter and everything it started; escalates to SIGKILL if the group lingers. */
 export function killGroup(child: ChildProcess, graceMs = 5000) {
@@ -550,6 +559,11 @@ export class SessionManager {
   /** Process group ids of active runs, one per adapter. */
   processGroups(): number[] {
     return [...this.runs.values()].flatMap((r) => (r.child.pid ? [r.child.pid] : []));
+  }
+
+  /** Process group id -> run id of the active runs (BOS-3509: the CPU sampler adds up each group). */
+  runGroups(): Map<number, string> {
+    return new Map([...this.runs.entries()].flatMap(([runId, r]) => (r.child.pid ? [[r.child.pid, runId] as [number, string]] : [])));
   }
 
   /** Ends every run's process group, e.g. when the runner shuts down. */
@@ -898,9 +912,38 @@ export class SessionManager {
         }
         run.queued.push(command.text);
         if (command.interrupt) run.cancel();
+        else if (command.atNextStep && !steer) this.cancelAtNextStep(command.runId, run);
         return;
       }
     }
+  }
+
+  /**
+   * BOS-3731: a message queued for an agent that can't be steered (OpenCode) is read only when its turn ends, and for
+   * OpenCode one turn is the whole job. So once no tool call is open (or after 2 minutes, with no permission card
+   * waiting on an answer) the turn is cancelled once; the queued text then runs as the next turn of the same session,
+   * so the agent still commits, writes its state note and ends. A second message while one waits rides the same cancel.
+   */
+  private cancelAtNextStep(runId: string, run: RunState) {
+    if (run.nextStepPoll) return;
+    const deadline = Date.now() + (this.opts.atNextStep?.waitMs ?? AT_NEXT_STEP_WAIT_MS);
+    const stop = () => {
+      if (run.nextStepPoll) clearInterval(run.nextStepPoll);
+      run.nextStepPoll = undefined;
+    };
+    const look = () => {
+      // The run ended, or the turn ended on its own and the loop took the text: nothing left to cancel.
+      if (this.runs.get(runId) !== run || !run.queued.length) return stop();
+      if (run.openCalls.size > 0 && Date.now() < deadline) return;
+      // An open permission card is the owner's or the CEO's to answer; cancelling would drop it.
+      if (run.pendingPermissions.size > 0) return;
+      stop();
+      this.opts.log?.(`run ${runId}: cancelling the turn so a message waiting for the agent's next step is delivered (${run.openCalls.size} tool call(s) still open)`);
+      run.cancel();
+    };
+    run.nextStepPoll = setInterval(look, this.opts.atNextStep?.pollMs ?? 1000);
+    run.nextStepPoll.unref?.();
+    look();
   }
 
   private launchEnv(cmd: StartCommand, secrets: Record<string, string>): NodeJS.ProcessEnv {
@@ -1254,7 +1297,7 @@ export class SessionManager {
       stderr = (stderr + String(d)).slice(-4000);
     });
 
-    const state: RunState = { child, agentKind: cmd.agentKind, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [] };
+    const state: RunState = { child, agentKind: cmd.agentKind, sessionId: null, cancel: () => {}, pendingPermissions: new Map(), queued: [], openCalls: new Set() };
     const toolCalls = new Map<string, { rawInput: unknown; text: string }>();
     this.runs.set(cmd.runId, state);
     this.saveState();
@@ -1316,6 +1359,11 @@ export class SessionManager {
         case "tool_call_update": {
           // Remembered for a permission request about the same call; bounded per run.
           const id = u.toolCallId as string | undefined;
+          // BOS-3731: a call is open from its first update until one says completed or failed (ACP's default status is pending).
+          if (id) {
+            if (u.status === "completed" || u.status === "failed") state.openCalls.delete(id);
+            else if (u.status === "pending" || u.status === "in_progress" || (u.sessionUpdate === "tool_call" && u.status == null)) state.openCalls.add(id);
+          }
           if (id) {
             const prev = toolCalls.get(id) ?? { rawInput: null, text: "" };
             const text = textOf(u.content as ToolCallContent[] | undefined);
@@ -1434,6 +1482,8 @@ export class SessionManager {
       if (!this.runs.has(cmd.runId)) return;
       this.runs.delete(cmd.runId);
       this.saveState();
+      if (state.nextStepPoll) clearInterval(state.nextStepPoll);
+      state.nextStepPoll = undefined;
       for (const settle of state.pendingPermissions.values()) settle("deny");
       if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
       emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
@@ -1458,7 +1508,7 @@ export class SessionManager {
         finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${code === 127 ? "not found" : "not allowed to run"}.`);
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, `The agent process exited (code ${code}). ${stderrTail(stderr)}`.trim());
+      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
     });
 
     try {
@@ -1593,6 +1643,7 @@ export class SessionManager {
         };
       }
 
+      const canSteer = !!state.steer;
       let model = cmd.model;
       // Setting an option answers with the session's options again; the thinking levels on offer depend on the model.
       let options = session.configOptions;
@@ -1631,7 +1682,7 @@ export class SessionManager {
         this.reportedModels.set(cmd.agentKind, seen);
         emit({ type: "runner.models", agentKind: cmd.agentKind, models: choices });
       }
-      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, ...(fenced === undefined ? {} : { fenced }) });
+      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }) });
 
       // A session that couldn't be reopened gets the full prompt, so it doesn't miss what the old one knew.
       const first = !session.resumed && cmd.resumeSessionId && cmd.freshPrompt ? cmd.freshPrompt : cmd.prompt;
@@ -1647,7 +1698,15 @@ export class SessionManager {
         }
       };
       await checkpoint("before the run");
+      // BOS-3731: when a turn ends, no call of it is open and a cancel still waiting for it has nothing left to cancel
+      // (it would otherwise land on the next turn, the one that carries the queued message).
+      const turnEnded = () => {
+        state.openCalls.clear();
+        if (state.nextStepPoll) clearInterval(state.nextStepPoll);
+        state.nextStepPoll = undefined;
+      };
       let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: first }] });
+      turnEnded();
       countTokens(result);
       await checkpoint("after a turn");
       // Messages that arrived during the turn continue the same session (R37).
@@ -1657,6 +1716,7 @@ export class SessionManager {
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: text.slice(0, 4000), fullLength: text.length } });
         result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
+        turnEnded();
         countTokens(result);
         await checkpoint("after a turn");
       }

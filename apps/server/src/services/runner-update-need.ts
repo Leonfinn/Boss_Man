@@ -33,13 +33,21 @@ function unknown(image: string | null, live: string | null, key: string, reason:
  * Whether this company's runners need rebuilding for the version its server runs; null when it has no runner (nothing
  * to update). The live commit is the one release-log recorded; `liveFallback` (the host's deployed commit) is used only
  * when none is recorded yet.
+ *
+ * `until` (BOS-3720) asks the same question for a version that is not live yet: the Deploy card passes the commit this
+ * deploy would go to, so the card and the "Update the runners" card that follows both read this one rule for the range
+ * they are about, instead of the host's separate runnerChanged and this rule disagreeing. The answer then says what the
+ * runners will need once `until` is live; `live` in it is that commit, since it is the version the owner is deciding on.
  */
-export async function runnerUpdateNeed(db: Db, companyId: string, opts: { liveFallback?: string | null } = {}): Promise<RunnerNeed | null> {
+export async function runnerUpdateNeed(db: Db, companyId: string, opts: { liveFallback?: string | null; until?: string | null } = {}): Promise<RunnerNeed | null> {
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
   if (!runner) return null;
   const image = await runnerImageCommit(db, companyId);
   const fallback = isSha(opts.liveFallback) ? opts.liveFallback.toLowerCase() : null;
-  const live = (await liveServerCommit(db, companyId)) ?? fallback;
+  const proposed = isSha(opts.until) ? opts.until.toLowerCase() : null;
+  const live = proposed ?? (await liveServerCommit(db, companyId)) ?? fallback;
+  // BOS-3720: for a version that isn't live yet (the Deploy card's question), say "will run", not "runs".
+  const verb = proposed ? "will run" : "runs";
   if (!image) {
     return unknown(null, live, "image-unrecorded", "the runners haven't said which version their image was built from", "Press Build and update runners once: a rebuilt image reports its version, and this line then answers by itself.");
   }
@@ -47,21 +55,21 @@ export async function runnerUpdateNeed(db: Db, companyId: string, opts: { liveFa
     return unknown(image, null, "live-unrecorded", "Boss Man hasn't recorded which version the server runs yet", "It records it within a few minutes of the server starting; if this stays, the host deployer isn't reporting (Settings → Server and runner → This server).");
   }
   if (image === live) {
-    return { state: "not_needed", image, live, tickets: [], words: `Runners are up to date: they were built from the version the server runs (${short(live)}).` };
+    return { state: "not_needed", image, live, tickets: [], words: `Runners are up to date: they were built from the version the server ${verb} (${short(live)}).` };
   }
   const merges = await companyMerges(db, companyId);
   const order = [...new Set(merges.map((m) => m.commit))];
   const at = order.indexOf(live);
   const built = order.indexOf(image);
   if (at < 0) {
-    return unknown(image, live, `live-unplaced:${live}`, `the server runs ${short(live)}, which isn't a merge Boss Man recorded, so it can't list the changes since the runners were built from ${short(image)}`, "The CEO has been asked to record that merge; once it is recorded this line answers by itself.");
+    return unknown(image, live, `live-unplaced:${live}`, `the server ${verb} ${short(live)}, which isn't a merge Boss Man recorded, so it can't list the changes since the runners were built from ${short(image)}`, "The CEO has been asked to record that merge; once it is recorded this line answers by itself.");
   }
   if (built < 0) {
     return unknown(image, live, `image-unplaced:${image}`, `the runners were built from ${short(image)}, which isn't a merge Boss Man recorded`, "Pressing Build and update runners rebuilds them from the version the server runs, which clears this.");
   }
   // Built from the live merge or a later one: the image has everything the server runs.
   if (built >= at) {
-    return { state: "not_needed", image, live, tickets: [], words: `Runners are up to date: they were built from ${short(image)}, which has everything the server runs (${short(live)}).` };
+    return { state: "not_needed", image, live, tickets: [], words: `Runners are up to date: they were built from ${short(image)}, which has everything the server ${verb} (${short(live)}).` };
   }
   const since = new Set(order.slice(built + 1, at + 1));
   // Every merge in the range, a ticket's earlier merges too (BOS-2653): a runner change in a ticket's first merge counts
@@ -86,7 +94,7 @@ export async function runnerUpdateNeed(db: Db, companyId: string, opts: { liveFa
   const name = (r: (typeof merged)[number]) => ticketRef(r.prefix, r.number) ?? `"${r.title.slice(0, 60)}"`;
   const touching = merged.filter((r) => r.touchesRunner === true).map(name);
   if (touching.length) {
-    return { state: "needed", image, live, tickets: touching, words: `Runner update needed: ${list(touching)} ${touching.length === 1 ? "changes" : "change"} what the runners are built from (they were built from ${short(image)}; the server runs ${short(live)}).` };
+    return { state: "needed", image, live, tickets: touching, words: `Runner update needed: ${list(touching)} ${touching.length === 1 ? "changes" : "change"} what the runners are built from (they were built from ${short(image)}; the server ${verb} ${short(live)}).` };
   }
   // touchesRunner is null only for a merge from before it was recorded: its files are unknown, so it can't count as server-only.
   const unrecorded = merged.filter((r) => r.touchesRunner !== false).map(name);

@@ -13,6 +13,8 @@ import { recordRestart, type HelloRestart, type LastRestart } from "./runner-res
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
+import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
 const MAX_APPLY_ATTEMPTS = 3;
@@ -94,7 +96,16 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
       })
       .where(eq(runs.id, runId))
-      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome });
+      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
+    // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
+    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
+    // on it ends the hold. Any funding source kind.
+    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
+      const sourceId = ended.fundingSourceId;
+      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
+    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+    }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.

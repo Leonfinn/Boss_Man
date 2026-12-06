@@ -186,9 +186,9 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
     return {
       state: "stuck",
       cause: "empty_seat",
-      title: `A merge-train seat has been empty for ${waitedText(Math.round((nowMs - opts.emptySeatSince) / 60_000))}`,
-      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a seat sits unused`,
-      fix: "The CEO sends back or moves the ticket that is in the way, so the seat fills.",
+      title: `A place in the merge line has been empty for ${waitedText(Math.round((nowMs - opts.emptySeatSince) / 60_000))}`,
+      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a place sits unused`,
+      fix: "The CEO sends back or moves the ticket that is in the way, so the place fills.",
       others: mergeable.length - 1,
     };
   }
@@ -206,7 +206,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       title: sinceLandingMin === null ? `Nothing has merged lately, with ${figureText("mergeQueue.forBossMan", stalled)}` : `Nothing has merged for ${waitedText(sinceLandingMin)}`,
       reason: `${figureText("mergeQueue.forBossMan", stalled)}, and none has landed in that time${running.length ? "; the running check is not finishing" : "; no check is running"}${turnWaiting.length ? `; ${turnWaiting.length} wait${turnWaiting.length === 1 ? "s" : ""} for another ticket's landing turn` : ""}`,
       // BOS-3243 (settled fact who-is-acting): says what fixes it, never a fixed "the CEO looks at", which no run backs.
-      fix: "Get the line moving again: check its seats, running checks, runner and the landing turn's holder.",
+      fix: "Get the line moving again: check its places, running checks, runner and the ticket that holds the landing turn.",
       others: stalled - 1,
     };
   }

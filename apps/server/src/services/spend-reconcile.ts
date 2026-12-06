@@ -94,6 +94,12 @@ function finishAgent(g: Group): ReconcileAgent {
  * A run with no list price is counted in `recorded` and named as unpriced, never priced, so a missing price can't
  * look like an excess. Months are summed from the runs' own tokens, not from each cost row, so a cost written twice
  * on one run is visible as an excess (the shape BOS-3205 could not test).
+ *
+ * BOS-3381: this keeps its own bill-vs-list-price rule rather than the display rule `pricedCoverage`. Its "unpriced"
+ * means "a bill disagrees with what we can price", a different question from "was this run priced for display": the
+ * display rule only counts a run marked `skipped:no_list_price`, so a run that recorded cost but has no stored check
+ * (null: older, or the check hasn't run) would look out of band, raise a card every sweep and slow the passes until
+ * the hot-path test timed out. `pricedCoverage` is for what the screens show, not for alerting on bills.
  */
 export async function reconcileMonths(db: Db, companyId: string, opts: { since: Date; until?: Date }): Promise<ReconcileMonth[]> {
   const until = opts.until ?? new Date();

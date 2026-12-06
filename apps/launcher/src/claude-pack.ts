@@ -3,6 +3,8 @@
 // it ready. The runner then mounts that volume read-only. If the installer fails (no internet, npm down), the
 // runner still starts and reports Claude absent: OpenCode and Codex keep working. Nothing here is a bypass:
 // the installer holds no extra capability and mounts no company data, only the shared pack volume.
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { type Docker } from "./docker.js";
 import { CLAUDE_PACK_TARGET, LOG_CONFIG, claudePackVolume, claudePackVolumeOf, installLabels, runnerImage, type LauncherConfig } from "./spec.js";
 
@@ -57,12 +59,46 @@ export function packInstallerSpec(cfg: LauncherConfig, slug: string) {
 }
 
 /**
+ * BOS-3777: a failed install is remembered in a small file in the company's folder (beside the runner's token, not in a
+ * folder the runner mounts), so the launcher can tell the server on its runner list, and a launcher restart doesn't forget it.
+ * It is removed when an install works and when the runner is removed.
+ */
+export const PACK_FAULT_FILE = "claude-pack-fault.json";
+export type PackFault = { reason: string; since: string };
+
+export function writePackFault(companyFolder: string, reason: string, now: Date = new Date()): void {
+  const file = path.join(companyFolder, PACK_FAULT_FILE);
+  writeFileSync(`${file}.tmp`, JSON.stringify({ reason, since: now.toISOString() } satisfies PackFault), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+
+export function clearPackFault(companyFolder: string): void {
+  rmSync(path.join(companyFolder, PACK_FAULT_FILE), { force: true });
+}
+
+/** The remembered failure, or null for none (also for a file that can't be read or isn't ours: no line is better than a wrong one). */
+export function readPackFault(companyFolder: string): PackFault | null {
+  try {
+    const v = JSON.parse(readFileSync(path.join(companyFolder, PACK_FAULT_FILE), "utf8")) as Partial<PackFault>;
+    return typeof v.reason === "string" && v.reason && typeof v.since === "string" ? { reason: v.reason.slice(0, 200), since: v.since } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The install in flight per stack, so all companies on one host share ONE install of the shared pack
  * volume (BOS-972, Dougal/Freddy): two installer containers writing the same content-addressed folder
  * would wipe each other's half-done `npm ci` and can delete a finished pack a runner has mounted. The
  * second caller waits for the first and shares its result instead of starting another install.
  */
-const installs = new Map<string, Promise<boolean>>();
+const installs = new Map<string, Promise<PackResult>>();
+
+/**
+ * BOS-3777: what an install came to. A failure carries a few plain words for the owner's Settings page (why Claude Code
+ * isn't there), not Docker's words; the technical line stays in the launcher's log.
+ */
+export type PackResult = { ok: true } | { ok: false; reason: string };
 
 /**
  * Runs the installer to make the pack ready, if it isn't already (the installer exits 0 at once for a ready
@@ -72,7 +108,12 @@ const installs = new Map<string, Promise<boolean>>();
  *
  * Serialised per stack: one install at a time for the shared volume, however many companies start together.
  */
-export function ensurePack(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void = () => {}): Promise<boolean> {
+export async function ensurePack(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void = () => {}): Promise<boolean> {
+  return (await ensurePackResult(docker, cfg, slug, log)).ok;
+}
+
+/** The same install, with the plain reason when it failed (BOS-3777). Companies that share an install share its result. */
+export function ensurePackResult(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void = () => {}): Promise<PackResult> {
   const key = cfg.stack ?? "";
   const busy = installs.get(key);
   if (busy) return busy;
@@ -81,7 +122,7 @@ export function ensurePack(docker: Docker, cfg: LauncherConfig, slug: string, lo
   return run;
 }
 
-async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void): Promise<boolean> {
+async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, log: (msg: string) => void): Promise<PackResult> {
   const name = packContainerName(slug, cfg.stack);
   // A leftover installer from a crash would clash on the name: remove it first (it holds nothing worth keeping).
   const old = await docker.inspect(name).catch(() => null);
@@ -94,23 +135,23 @@ async function installPack(docker: Docker, cfg: LauncherConfig, slug: string, lo
     id = await docker.create(name, packInstallerSpec(cfg, slug));
   } catch (err) {
     log(`the Claude pack installer couldn't start for ${slug}: ${String((err as Error)?.message ?? err)}`);
-    return false;
+    return { ok: false, reason: "the installer couldn't start" };
   }
   try {
     await docker.start(id);
     const { stopped, exitCode } = await docker.wait(id, PACK_INSTALL_TIMEOUT_MS);
     if (!stopped) {
       log(`the Claude pack installer for ${slug} didn't finish in ${Math.round(PACK_INSTALL_TIMEOUT_MS / 60_000)} minutes; Claude will be absent until it can.`);
-      return false;
+      return { ok: false, reason: `the install didn't finish in ${Math.round(PACK_INSTALL_TIMEOUT_MS / 60_000)} minutes` };
     }
     if (exitCode !== 0) {
       log(`the Claude pack installer for ${slug} exited ${exitCode ?? "unknown"}; Claude will be absent until it can install (see \`docker logs ${name}\`).`);
-      return false;
+      return { ok: false, reason: "the install stopped with an error" };
     }
-    return true;
+    return { ok: true };
   } catch (err) {
     log(`the Claude pack installer for ${slug} failed: ${String((err as Error)?.message ?? err)}`);
-    return false;
+    return { ok: false, reason: "the install failed" };
   } finally {
     // The one-shot container's job is done; its exit code is already read. Removal never fails the runner.
     await docker.remove(id).catch(() => undefined);
