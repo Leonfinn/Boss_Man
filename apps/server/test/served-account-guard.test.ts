@@ -44,7 +44,7 @@ const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
   "services/dashboard.ts": { reads: 2, why: "a held wake names the account its agent waits on; the team list shows each agent's own setting; no run is counted by it" },
   "services/funding.ts": { reads: 5, why: "agents paid from this account (names, counts), and the 'not recorded' / 'no price known' lines: both name the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
-  "services/scheduler.ts": { reads: 2, why: "choosing the account for the NEXT run: infinite-model sources, and the CEO's own setting" },
+  "services/scheduler.ts": { reads: 3, why: "choosing the account for the NEXT run: infinite-model sources, the CEO's own setting, and which Google model groups the agents set on a Google source will use (BOS-3379 per-group hold)" },
   "services/setup.ts": { reads: 3, why: "the setup checklist and first-run steps read the account agents are set to; no run involved" },
   "services/watchdog.ts": { reads: 1, why: "a stuck wake names the account its agent is set to wait on; no run is counted by it" },
 };
