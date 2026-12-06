@@ -57,7 +57,8 @@ export async function afterMergeWatchOn(db: Db, ticketId: string): Promise<strin
   return hits.length ? (watchPhrase(criterionText(criteria[hits[0]!]!)) ?? "a watch") : null;
 }
 
-export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null };
+/** `number` is the blocker ticket's number (tickets only), so a note can name it by reference (BOS-3663). */
+export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: string | null; number?: number | null };
 
 /**
  * What still holds a ticket (BOS-1458): the one answer for starting it, blocking it, waking an urgent one
@@ -66,7 +67,7 @@ export type OpenBlocker = { kind: "ticket" | "engagement" | "decision"; title: s
  */
 export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocker[]> {
   const deps = await db
-    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
+    .select({ blockerId: ticketDependencies.blockerTicketId, mergedAt: tickets.mergedAt, ticketState: tickets.systemState, ticketTitle: tickets.title, ticketNumber: tickets.number, mergeCommit: tickets.mergeCommit, until: ticketDependencies.until, engagementStatus: engagements.status, decisionStatus: decisions.status })
     .from(ticketDependencies)
     .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .leftJoin(engagements, eq(engagements.id, ticketDependencies.blockerEngagementId))
@@ -74,11 +75,11 @@ export async function openBlockers(db: Db, ticketId: string): Promise<OpenBlocke
     .where(eq(ticketDependencies.blockedTicketId, ticketId));
   const open: OpenBlocker[] = [];
   for (const d of deps) {
-    if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle });
+    if (d.ticketState && !ticketBlockerFinished(d)) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber });
     // BOS-3414: a blocker that merged once, was reopened and approved again has not made the merge a same-file hold waits
     // for: its stored merge commit is the old one. The hold (overlap-hold.ts) and this lift read the same line, so a held
     // ticket is not released, re-opened for review and held again every minute while the blocker sits in the train.
-    else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle });
+    else if (d.ticketState && d.ticketState !== "done" && d.until === "merged" && d.blockerId && (await remergePending(db, d.blockerId, d.mergedAt))) open.push({ kind: "ticket", title: d.ticketTitle, number: d.ticketNumber });
     else if (d.engagementStatus && d.engagementStatus !== "signed_off") open.push({ kind: "engagement", title: null });
     else if (d.decisionStatus === "open") open.push({ kind: "decision", title: null });
   }

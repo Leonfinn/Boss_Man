@@ -72,6 +72,17 @@ describe("the quota hold on a ticket (BOS-253, BOS-471)", () => {
     expect(screen.queryByText(/held by other work/)).toBeNull();
   });
 
+  it("a used-up account (BOS-3701): says the agent waits for the account's reset, held and not failed", async () => {
+    stub(
+      { ...base, systemState: "ready", quotaHeldUntil: resets, quotaHeldReason: "subscription used up: waiting for Claude Max to reset at Sat 7 Nov 14:00 UTC", quotaHeldSource: "Claude Max", quotaHeldAgent: false },
+      [],
+    );
+    render(<Ticket id="t1" companies={[company]} />);
+    expect(await screen.findByText("Penfold is waiting for Claude Max to reset at Sat 7 Nov 14:00 UTC.")).toBeTruthy();
+    expect(screen.getByText(/this work is held, not failed, and starts by itself after the reset/)).toBeTruthy();
+    expect(screen.queryByText(/nearly used up/)).toBeNull();
+  });
+
   it("says which ticket holds the agent only when one really does", async () => {
     stub(
       {

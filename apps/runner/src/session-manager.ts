@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
@@ -550,6 +550,11 @@ export class SessionManager {
   /** Process group ids of active runs, one per adapter. */
   processGroups(): number[] {
     return [...this.runs.values()].flatMap((r) => (r.child.pid ? [r.child.pid] : []));
+  }
+
+  /** Process group id -> run id of the active runs (BOS-3509: the CPU sampler adds up each group). */
+  runGroups(): Map<number, string> {
+    return new Map([...this.runs.entries()].flatMap(([runId, r]) => (r.child.pid ? [[r.child.pid, runId] as [number, string]] : [])));
   }
 
   /** Ends every run's process group, e.g. when the runner shuts down. */
@@ -1458,7 +1463,7 @@ export class SessionManager {
         finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${code === 127 ? "not found" : "not allowed to run"}.`);
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, `The agent process exited (code ${code}). ${stderrTail(stderr)}`.trim());
+      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
     });
 
     try {
