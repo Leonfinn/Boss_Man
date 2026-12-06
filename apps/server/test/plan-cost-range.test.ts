@@ -71,6 +71,18 @@ describe("planCostRange", () => {
     expect(planCostRangeLine(r)).toBe("Similar work cost about $2 to $5");
   });
 
+  it("matches the acceptance example: $1, $2, $4 and $10 finished tickets of the size", async () => {
+    const s = await setup();
+    await s.finished({ size: 3, costs: [1_000_000] });
+    await s.finished({ size: 3, costs: [2_000_000] });
+    await s.finished({ size: 3, costs: [4_000_000] });
+    await s.finished({ size: 3, costs: [10_000_000] });
+    const r = await planCostRange(db(), s.company.id, 3, NOW);
+    // Linear-interpolated percentile over [1, 2, 4, 10]: p25 = 1.75, p75 = 5.5, shown rounded to "$2 to $6".
+    expect(r).toEqual({ lowMicros: 1_750_000, highMicros: 5_500_000 });
+    expect(planCostRangeLine(r)).toBe("Similar work cost about $2 to $6");
+  });
+
   it("leaves out cancelled tickets, tickets outside 30 days, other companies and other sizes", async () => {
     const s = await setup();
     await s.finished({ size: 3, costs: [1_000_000] });
