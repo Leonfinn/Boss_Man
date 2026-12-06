@@ -137,6 +137,18 @@ describe("daily backup alert", () => {
     expect(String(raised[0]!.question)).toContain("The last attempt failed: The database dump failed.");
   });
 
+  it("a failure reason that already ends with a full stop (the script's next step) gets no second one", async () => {
+    const raised: Array<Record<string, unknown>> = [];
+    const message = "The database dump failed. Check that the database is running and that the disk has free space. Boss Man tries again in 15 minutes.";
+    await put(LAST_KEY, { at: T0.toISOString(), file: "f", bytes: 1 });
+    await put(FAILED_KEY, { at: hours(30).toISOString(), message });
+    await service(() => hours(40), raised).check();
+    expect(raised).toHaveLength(1);
+    const q = String(raised[0]!.question);
+    expect(q).toContain(`The last attempt failed: ${message}`);
+    expect(q).not.toContain("15 minutes..");
+  });
+
   it("the card closes by itself once a new backup is recorded, and a new overdue spell can raise again", async () => {
     await put(LAST_KEY, { at: T0.toISOString(), file: "f", bytes: 1 });
     expect(await backupFreshReason(db, hours(40))).toBeNull();

@@ -9,7 +9,7 @@ cat >"$t/bin/docker" <<'FAKE'
 echo "docker $*" >>"$FAKE_LOG"
 case "$1" in
   ps) [[ ${FAKE_RUNNING:-1} == 1 ]] && echo cid123 || true ;;
-  exec) [[ ${2:-} == -* ]] && { echo "unknown flag $2" >&2; exit 125; }; echo "-- dump" ;;
+  exec) [[ ${2:-} == -* ]] && { echo "unknown flag $2" >&2; exit 125; }; [[ ${FAKE_EXEC_FAIL:-} == 1 ]] && exit 1; echo "-- dump" ;;
   volume) exit 0 ;;
   inspect) echo postgres:15 ;;
   run) tar -C "$FAKE_VOL" -czf - . ;;
@@ -55,4 +55,11 @@ touch -d '1 day ago' "$t/backups/penpot-2000-01-03-0000.tar"
 "$here/backup-penpot.sh" >/dev/null
 [[ ! -e $t/backups/penpot-2000-01-01-0000.tar && ! -e $t/backups/penpot-2000-01-02-0000.tar ]] || fail "old archives kept"
 [[ -e $t/backups/bossman-old.sql.gz ]] || fail "deleted a Boss Man backup"
+# A failed dump says what to check and what to do next, and saves nothing.
+rm -f "$t"/backups/penpot-*.tar
+rc=0; out="$(FAKE_EXEC_FAIL=1 FAKE_STAMP=2030-01-02-0000 "$here/backup-penpot.sh" 2>&1)" || rc=$?
+[[ $rc -ne 0 ]] || fail "a failed dump exited 0"
+[[ $out == *"The database dump failed. Nothing was saved. Check that Penpot is running and that the disk has free space, then run this again."* ]] || fail "no next step on a failed dump: $out"
+[[ -z $(find "$t/backups" -name 'penpot-*.tar*') ]] || fail "a failed dump left a file"
+
 echo "backup-penpot.test.sh: ok"
