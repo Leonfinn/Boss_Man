@@ -1,5 +1,5 @@
 {
-  "id": "235aaf76-a677-452e-918d-a46c3bee00ff",
+  "id": "a4525c95-9146-4ac4-bfce-f99c6728bd56",
   "prevId": "7bc41664-eeb1-4f78-8e02-d8b54cd72c7b",
   "version": "7",
   "dialect": "postgresql",
@@ -2504,31 +2504,6 @@
         "import_checklist_dismissed_at": {
           "name": "import_checklist_dismissed_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_until": {
-          "name": "used_up_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_since": {
-          "name": "used_up_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "used_up_reset_known": {
-          "name": "used_up_reset_known",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "used_up_window": {
-          "name": "used_up_window",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -13745,6 +13720,12 @@
         "launched_at": {
           "name": "launched_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_items": {
+          "name": "batch_items",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }

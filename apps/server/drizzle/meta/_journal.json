@@ -1545,8 +1545,15 @@
     {
       "idx": 239,
       "version": "7",
-      "when": 1796515940816,
-      "tag": "0239_company_default_used_up",
+      "when": 1796511848896,
+      "tag": "0239_ceo_batch_items",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1796577472842,
+      "tag": "0240_company_default_used_up",
       "breakpoints": true
     }
   ]

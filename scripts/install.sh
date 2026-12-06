@@ -137,7 +137,7 @@ url="http://$probe:$port/api/health"
 deadline=$((SECONDS + ${BOSSMAN_INSTALL_WAIT:-300}))
 until curl -fsS "$url" >/dev/null 2>&1; do
   if [ "$SECONDS" -ge "$deadline" ]; then
-    die "the server did not answer at $url in time. Run 'docker compose ps' and 'docker compose logs server' in $repo, and see docs/29-tune-and-troubleshoot.md. Running this script again is safe."
+    die "the server did not answer at $url in time. In $repo, 'docker compose ps' shows what is not running and 'docker compose logs server' shows why. The guide \"Tune and troubleshoot\" lists the usual fixes. Running this script again is safe."
   fi
   sleep 3
 done

@@ -39,7 +39,7 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
   bad="$(unreadable_tracked "$dir")"
   [[ -n $bad ]] || return 0
   n="$(grep -c '' <<<"$bad")"
-  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts (a root shell with umask 077 does this to every file git writes). First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
+  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts. First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
     "$n" "$dir" "$((n < 10 ? n : 10))" "$(head -n 10 <<<"$bad" | sed 's/^/  /')" "$dir"
 }
 # END readable-check
@@ -66,7 +66,7 @@ if [[ -f $soakfile && ! -L $soakfile ]]; then
     left=$(((soak_deadline - $(date +%s) + 59) / 60))
     ((left > 0)) || left=1
     when="$(date -d "@$soak_deadline" '+%F %H:%M %Z' 2>/dev/null || echo "epoch $soak_deadline")"
-    die "an update's trial window is running until $when. The deployer would switch your rebuild back to the old version. Nothing was changed (no backup, no build). Wait until it ends (about $left min; $soakfile goes away), then run this again."
+    die "an update is still in its trial period, until $when. Boss Man would switch your rebuild back to the old version. Nothing was changed (no backup, no build). Wait until the trial ends (about $left min), then run this again."
   fi
 fi
 
@@ -74,14 +74,14 @@ fi
 colour="${1:-}"
 if [[ -z $colour ]]; then
   include="$D/proxy/active.caddy"
-  [[ -f $include && ! -L $include ]] || die "can't find which colour is live ($include). Name it: scripts/rebuild-live.sh blue|green"
+  [[ -f $include && ! -L $include ]] || die "can't find which copy of the server is live ($include). Name it: scripts/rebuild-live.sh blue (or scripts/rebuild-live.sh green)"
   colour="$(sed -n 's/^[[:space:]]*reverse_proxy server-\(blue\|green\)\(-front\)\{0,1\}:.*/\1/p' "$include" | head -1)"
 fi
-[[ $colour == blue || $colour == green ]] || die "the colour must be blue or green, not '$colour'."
+[[ $colour == blue || $colour == green ]] || die "the copy of the server must be named blue or green, not '$colour'."
 commit="$(git rev-parse HEAD)"
 problem="$(readable_problem .)"
 [[ -z $problem ]] || die "$problem"$'\nNothing was changed (no backup, no build).'
-echo "Rebuilding the live colour, $colour, at commit ${commit:0:7}."
+echo "Rebuilding the live copy of the server, $colour, at commit ${commit:0:7}."
 
 step "1/5 Back up the database"
 backup="$BACKUP_DIR/rebuild-$(date +%F-%H%M).sql.gz"
@@ -104,7 +104,7 @@ BOSSMAN_MIGRATE_TAG="$colour" docker compose run --rm --no-deps migrate || die "
 step "4/5 Restart server-$colour"
 docker compose up -d --no-deps --force-recreate "server-$colour" || die "the restart failed. Backup: $backup"
 
-step "5/5 Tell it to take charge and wait until it leads at ${commit:0:7}"
+step "5/5 Tell it to take charge and wait until it is in charge at ${commit:0:7}"
 # The host (TrueNAS) has no node, jq or python, so /api/ready is read inside the container, which prints "ok role commit"
 # (or nothing while the server isn't answering). Green starts as a standby and only contests the leader lock after
 # SIGUSR2; blue contests anyway, so the signal is harmless there. A signal sent before the server is listening is lost
@@ -117,18 +117,24 @@ while :; do
   read -r ok role got <<<"$answer" || true
   if [[ -n $role ]]; then last_role="$role"; fi
   if [[ $ok == true && $role == leader && $got == "$commit" ]]; then
-    echo "server-$colour leads at ${commit:0:7}. Done. Backup: $backup"
+    echo "server-$colour is in charge at ${commit:0:7}. Done. Backup: $backup"
     timeout 300 bash scripts/prune-images.sh || true # BOS-2925: the swap is finished; drop old untagged images
     exit 0
   fi
   if [[ $role == standby ]] && { ((sent < 0)) || ((SECONDS - sent >= 30)); }; then
-    echo "server-$colour is a standby; telling it to take charge."
+    echo "server-$colour is waiting; telling it to take charge."
     docker compose kill -s SIGUSR2 "server-$colour" >/dev/null 2>&1 || true; sent=$SECONDS
   fi
   ((SECONDS < end)) || break
   sleep "$POLL_SECONDS"
 done
-echo "Last answer from /api/ready: ${answer:-none}"
+case $last_role in standby) last_role="waiting" ;; leader) last_role="in charge" ;; esac # the server's own words, in plain ones
+if [[ -n $answer ]]; then
+  last_state="$role"; case $role in standby) last_state="waiting" ;; leader) last_state="in charge" ;; esac
+  echo "Last answer from the server's readiness check: ready: $ok, state: $last_state, commit: $got"
+else
+  echo "Last answer from the server's readiness check: none"
+fi
 docker compose logs --tail 200 "server-$colour" 2>&1 | grep LEADER | tail -5 || true
 logtail="$(docker compose logs --no-color --tail 20 "server-$colour" 2>&1 | cut -c1-300 || true)"
-die "server-$colour didn't become leader at ${commit:0:7} within ${WAIT_SECONDS}s. Last role seen: $last_role. To tell it to take charge by hand: docker compose kill -s SIGUSR2 server-$colour. If another colour is running, it may hold the lock: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"
+die "server-$colour didn't take charge at ${commit:0:7} within ${WAIT_SECONDS}s. Last state seen: $last_role. To tell it to take charge by hand: docker compose kill -s SIGUSR2 server-$colour. If the other copy of the server is running, it may still be in charge: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"

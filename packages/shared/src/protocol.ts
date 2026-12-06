@@ -739,6 +739,17 @@ export const FENCE_OFF_CONSEQUENCE = "With the fence Off, agents can read the ru
  */
 export const FENCE_UNAVAILABLE_ERROR =
   "This run was asked to run inside the agent fence, but this runner can't fence agents, so it didn't start: unfenced, an agent could read the runner's key and this company's git login. It runs again once the host can fence, or after the owner chooses Off (Settings → Permissions → Agent fence).";
+/**
+ * How the runner's run-end error starts when the agent process died (BOS-3741): `The agent process exited (code N). <stderr tail>`.
+ * Everything after it is the process's stderr, text the agent's own session may be able to write, so the server never takes
+ * a reset time or a funding-account hold length from it. The server tells this form by this prefix, so the runner and the
+ * server share one text (and runners already deployed keep working: the words are the same).
+ */
+export const AGENT_PROCESS_EXITED_PREFIX = "The agent process exited (code ";
+/** The error a runner reports for a dead agent process: the prefix, the exit code, then the stderr tail. */
+export const agentProcessExitedError = (code: number | null, stderrTail: string) => `${AGENT_PROCESS_EXITED_PREFIX}${code}). ${stderrTail}`.trim();
+/** True for a run-end error (with or without the server's leading "error: ") that is the dead-process form, whose tail is stderr. */
+export const isAgentProcessExitedError = (text: string | null | undefined) => !!text && text.replace(/^error:\s*/i, "").startsWith(AGENT_PROCESS_EXITED_PREFIX);
 /** Flip once BOS-323 is merged and its test shows the git gap closed. */
 export const FENCE_ENFORCE_AVAILABLE = false;
 /** Tool output a fenced agent gets when the kernel refuses it (Landlock gives EACCES or EPERM, nothing else). */
