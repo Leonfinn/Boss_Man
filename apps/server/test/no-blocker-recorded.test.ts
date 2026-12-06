@@ -59,6 +59,25 @@ const openSql = async (blocked: string) => {
   return ((rows as unknown as { rows?: Array<{ open: boolean }> }).rows ?? (rows as unknown as Array<{ open: boolean }>))[0]?.open;
 };
 
+describe("the gate's same-files hold before review is a recorded blocker (BOS-3568)", () => {
+  it("stores a waits-on link until merged; the Board names it and the no-blocker check skips it", async () => {
+    const a = await mk("Cost-repair readout", { number: 3415, diffFiles: ["apps/server/src/services/sweeps.ts"] });
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.companyId }, { event: "approved", by: "Rex" });
+    const b = await mk("First project brief", { number: 3467, diffFiles: ["apps/server/src/services/sweeps.ts"] });
+
+    await ctx.scheduler.onTicketReview(b.id, null);
+
+    expect((await row(b.id)).systemState).toBe("blocked");
+    const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
+    expect(links.map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
+    const card = (await ctx.board()).find((c) => c.id === b.id)!;
+    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    // Long past the promise, still not counted as "no blocker recorded".
+    await ctx.db.update(tickets).set({ stateChangedAt: ago(NO_BLOCKER_ALERT_MIN + 60) }).where(eq(tickets.id, b.id));
+    expect((await noBlockerTickets(ctx.db, new Date())).map((t) => t.id)).not.toContain(b.id);
+  });
+});
+
 describe("a hold behind a re-approved blocker is a recorded blocker everywhere (BOS-3568)", () => {
   it("the Board names the blocker, the ticket page counts it open, the SQL twin agrees, and no card or release follows", async () => {
     const { a, b } = await heldBehindReopened();
