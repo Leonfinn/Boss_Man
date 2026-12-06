@@ -1676,21 +1676,27 @@ export function schedulerService(
       const [from] = base.causedByAgentId && base.causedByAgentId !== agent.id ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, base.causedByAgentId)) : [];
       const t = now();
       const item: BatchItem = { reason: input.reason, ticketId: base.ticketId, ticketRef: ticket ? ticketRef(ticket.prefix, ticket.number) : null, ticketTitle: ticket?.title ?? null, fromAgent: from?.name ?? null, note: base.note, at: t.toISOString() };
-      const [open] = await db
-        .select()
-        .from(wakes)
-        .where(and(eq(wakes.agentId, agent.id), eq(wakes.reason, CEO_BATCH_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
-        .orderBy(asc(wakes.createdAt))
-        .limit(1);
-      if (open) {
+      // The batch is the only place its notes live, so the append is one transaction that locks the open batch row
+      // (SELECT ... FOR UPDATE): two notes arriving at the same moment queue behind each other and each reads the
+      // other's note, instead of both writing back a list that lacks the other's (BOS-3703 infra review).
+      const joined = await db.transaction(async (tx) => {
+        const [open] = await tx
+          .select()
+          .from(wakes)
+          .where(and(eq(wakes.agentId, agent.id), eq(wakes.reason, CEO_BATCH_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+          .orderBy(asc(wakes.createdAt))
+          .limit(1)
+          .for("update");
+        if (!open) return undefined;
         const items = [...(open.batchItems ?? []), item];
-        const [row] = await db
+        const [row] = await tx
           .update(wakes)
           .set({ batchItems: items, note: renderBatch(items, minutes), priority: Math.max(open.priority, base.priority) })
           .where(eq(wakes.id, open.id))
           .returning();
-        return outcomeOf(row!, true);
-      }
+        return row;
+      });
+      if (joined) return outcomeOf(joined, true);
       const due = new Date(t.getTime() + minutes * 60_000);
       const held = hold && hold.until > due ? hold : null;
       const [row] = await db

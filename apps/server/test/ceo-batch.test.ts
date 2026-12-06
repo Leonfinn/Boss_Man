@@ -83,6 +83,30 @@ describe("the CEO's batch of colleagues' notes", () => {
     expect(run!.n).toBe(10);
   });
 
+  it("loses no note when 2 to 10 notes reach an open batch at the same moment", async () => {
+    for (const burst of [2, 5, 10]) {
+      const c = (ctx = await setup());
+      const t = await c.ticket("Alpha ticket");
+      await c.note(t.id, "nudge", "opening note");
+      const texts = Array.from({ length: burst }, (_, i) => `simultaneous note ${i + 1}`);
+      await Promise.all(texts.map((text, i) => c.note(t.id, i % 2 ? "feedback" : "nudge", text)));
+      const open = await c.batches();
+      expect(open).toHaveLength(1);
+      expect(open[0]!.batchItems).toHaveLength(burst + 1);
+      for (const text of ["opening note", ...texts]) {
+        expect(open[0]!.batchItems!.map((i) => i.note)).toContain(text);
+        expect(open[0]!.note).toContain(text);
+      }
+      c.advance(6);
+      await c.scheduler.tick();
+      expect(c.commands).toHaveLength(1);
+      for (const text of texts) expect(c.commands[0]!.prompt).toContain(text);
+      await c.app.close();
+      await c.close();
+      ctx = undefined;
+    }
+  });
+
   it("never starts a second CEO run beside a work run, a chat run or a reply run; the notes that come meanwhile join the same batch", async () => {
     for (const purpose of [null, "chat", "reply"]) {
       const c = (ctx = await setup());
