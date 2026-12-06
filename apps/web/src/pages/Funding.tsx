@@ -248,11 +248,12 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   type Row = { name: string; tokens: Tokens; costMicros: number; share: number; engagement?: boolean; company?: string | null };
   const line = (r: Row, key: string) => (
     <li key={key}>
-      <span>
+      {/* BOS-3472: a long name with no break point (seen at 390 px in the render test) wraps instead of pushing the figures off the card. */}
+      <span style={{ overflowWrap: "anywhere" }}>
         {r.name}
         {r.company ? <span className="muted"> · {r.company}</span> : null}
         {r.engagement ? <span className="muted"> (engagement work, charged here)</span> : null}
-      </span>
+      </span>{" "}
       <span className="mono nowrap">
         {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
       </span>
@@ -260,14 +261,15 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   );
   // BOS-3472: each split against the source's total through its TOTALS_CARDS builder, so what no agent or project holds
   // (a cost row with no run) shows as "Not itemised" with its share, and the shares on screen add up to 100%.
-  const basis = (n: number) => `${w.totalMicros > 0 ? usd(n) : `${shortTokens(n)} tokens`} · ${pct(n / (w.totalMicros > 0 ? w.totalMicros : w.totalTokens.total))}`;
+  const plain = (n: number) => (w.totalMicros > 0 ? usd(n) : `${shortTokens(n)} tokens`);
+  const basis = (n: number) => `${plain(n)} · ${pct(n / (w.totalMicros > 0 ? w.totalMicros : w.totalTokens.total))}`;
   const list = (title: string, by: "agents" | "projects", rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
     <div>
       <span className="muted">{title}</span>
       <ul>
         {rows.map((r, i) => line(r, `${i}`))}
         {others && line({ name: `Everyone else (${others.count})`, ...others }, "others")}
-        <LeftoverLine id={`who-used-${by}`} breakdown={whoUsedItBreakdown(w, by)} format={basis} as="li" />
+        <LeftoverLine id={`who-used-${by}`} breakdown={whoUsedItBreakdown(w, by)} format={basis} plainFormat={plain} as="li" />
       </ul>
     </div>
   );

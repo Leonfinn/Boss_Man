@@ -8,22 +8,39 @@ import { leftoverLine, mostlyNotItemisedText, OVERLAP_NOTE, type Breakdown as Br
  * The figures come from `breakdown()` (via the card's TOTALS_CARDS builder), so the line can't disagree with the sum.
  * Test ids: `<id>-remainder` or `<id>-overlap`, `<id>-mostly`.
  */
-export function LeftoverLine({ id, breakdown: b, format, as = "span", trailingCells = 0 }: { id: string; breakdown: BreakdownData; format: (n: number) => string; as?: "li" | "tr" | "span"; trailingCells?: number }) {
+export function LeftoverLine({
+  id,
+  breakdown: b,
+  format,
+  plainFormat,
+  as = "span",
+  trailingCells = 0,
+}: {
+  id: string;
+  breakdown: BreakdownData;
+  format: (n: number) => string;
+  /** The bare figure for the "most of this" sentence, when `format` adds more (a share): "$4.00", not "$4.00 · 40%". */
+  plainFormat?: (n: number) => string;
+  as?: "li" | "tr" | "span";
+  trailingCells?: number;
+}) {
   const l = leftoverLine(b);
   if (!l) return null;
   const small = { fontSize: 12 };
   const extra = (
     <>
       {l.note ? <div className="muted" style={small}>{l.note}</div> : null}
-      {l.mostly ? <div className="muted" style={small} data-testid={`${id}-mostly`}>{mostlyNotItemisedText(b, format)}</div> : null}
+      {l.mostly ? <div className="muted" style={small} data-testid={`${id}-mostly`}>{mostlyNotItemisedText(b, plainFormat ?? format)}</div> : null}
     </>
   );
   const testid = `${id}-${l.kind}`;
+  // In a list the label and figure share the row as the card's other rows do; the note and "most of this" line go under both.
   if (as === "li")
     return (
       <li data-testid={testid}>
-        <span>{l.label}{extra}</span>
+        <span>{l.label}</span>{" "}
         <span className="mono nowrap" data-testid={`${testid}-value`}>{format(l.value)}</span>
+        {l.note || l.mostly ? <div style={{ flexBasis: "100%" }}>{extra}</div> : null}
       </li>
     );
   if (as === "tr")
