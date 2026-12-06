@@ -254,6 +254,8 @@ const WALK_TIMEOUT_MS = 150_000;
 const TICK_S = 0.016;
 const REST_S = 0.3;
 const lastStamp = new WeakMap<object, number>();
+/** How long the page's scroll position must hold still, in real time, before a wheel's move counts as finished. */
+const SETTLE_MS = 400;
 
 /** Until a gesture spanning `span` seconds and ending now would open REST_S after the page's last tick (usually already so: settling takes longer). */
 async function waitUntilRested(page: Page, span: number): Promise<void> {
@@ -295,23 +297,29 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     stamp += TICK_S;
   }
   // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way):
-  // until the position stops changing for 3 reads in a row after it first moved.
+  // until the position has held still for SETTLE_MS of real time after it first moved. It was "3
+  // reads in a row", 150 ms: on a starved runner the animation can pause longer than that between
+  // frames, and the read then caught it part way (338 px against 359, 6 Dec, BOS-3828).
   try {
     await page.waitForFunction(
-      ([y0, l0]: [number, number]) => {
-        const w = window as unknown as { __wheelSeen?: string[] };
+      ([y0, l0, settleMs]: [number, number, number]) => {
+        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
         const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
         if (now === `${y0},${l0}`) return false;
-        const seen = (w.__wheelSeen = [...(w.__wheelSeen ?? []), now].slice(-3));
-        return seen.length === 3 && seen.every((s) => s === now);
+        const t = performance.now();
+        if (!w.__wheelHeld || w.__wheelHeld.at !== now) {
+          w.__wheelHeld = { at: now, since: t };
+          return false;
+        }
+        return t - w.__wheelHeld.since >= settleMs;
       },
-      [before.y, before.left],
+      [before.y, before.left, SETTLE_MS],
       { timeout: 10_000, polling: 50 },
     );
   } catch {
     /* fall through to the read below */
   }
-  await page.evaluate(() => { delete (window as unknown as { __wheelSeen?: string[] }).__wheelSeen; });
+  await page.evaluate(() => { delete (window as unknown as { __wheelHeld?: unknown }).__wheelHeld; });
   const after = await read(page);
   return { moved: { y: after.y - before.y, left: after.left - before.left }, under };
 }
