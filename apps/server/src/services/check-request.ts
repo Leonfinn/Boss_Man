@@ -180,7 +180,20 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         // BOS-2880: a branch that changes CI or image files is held for GitHub's CI before review too, also when its quick check
         // already passed. The run starts now (or when the live quick check passes) and the hold waits for it.
         const ci = deps.preflight ? await deps.preflight.needsHold(t, d).catch(() => false) : false;
-        if (reused === "passed" && !ci) return no;
+        if (reused === "passed") {
+          // BOS-3857: a reuse on the move to review makes no check_jobs row either, so record it for the check-line export
+          // just as request does. Only when it fully answers the hand-in (no GitHub CI hold); then no job runs and no hold opens.
+          if (!ci) {
+            await record(db, {
+              companyId: input.companyId,
+              ticketId: t.id,
+              kind: CHECK_REUSED_KIND,
+              summary: `Move to review answered by an earlier pass (${job.scope})`,
+              detail: { reused, scope: job.scope, outcome: job.state },
+            }).catch(() => {});
+            return no;
+          }
+        }
         if (ci) await deps.preflight!.start(t, input.agentId, d).catch(() => null);
         // BOS-2714: the live job the agent asked for (request_check) now answers the hand-in. Its result belongs to the hold:
         // a pass opens the reviews with no agent run, and a failure wakes the agent once, from the hold's bounce.
