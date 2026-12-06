@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { api, ApiError, type ActiveRun, type Company, type Decision, type DecisionTally, type NoticeFeed, type TeamAlert, type AdvisedDecision, type ClosedNoticeCard } from "./api";
 import { art } from "./brand";
 import { companyFigure, Sidebar } from "./components/Sidebar";
@@ -53,6 +53,22 @@ const Setup = lazyPage(() => import("./pages/Setup"), "Setup");
 const SetupChecklist = lazyPage(() => import("./pages/Setup"), "SetupChecklist");
 
 type Session = { state: "loading" } | { state: "setup" } | { state: "login" } | { state: "in"; username: string; preferences: OwnerPreferences } | { state: "offline" };
+
+/** BOS-3624: the "Skip to main content" link (WCAG 2.4.1). It is the app's first focusable element and moves
+ *  focus to `main` itself (`tabIndex -1`), so the next Tab reaches the page's first control instead of the whole
+ *  side menu. Its own styles are `.skip-link` in styles.css: off screen until focused, then over the page. */
+export function SkipToMain({ target }: { target: RefObject<HTMLElement | null> }) {
+  const go = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    target.current?.focus();
+    target.current?.scrollIntoView({ block: "start" });
+  };
+  return (
+    <a className="skip-link" href="#main-content" onClick={go}>
+      Skip to main content
+    </a>
+  );
+}
 
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
@@ -433,11 +449,13 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // projects load, or if they can't be read, the answer is yes, so a code company never loses a screen.
   const codeProjects = usePoll((signal) => (companyId ? api<{ repoUrl: string | null }[]>(`/api/companies/${companyId}/projects`, { signal }) : Promise.resolve(null)), 60_000, `has-code-${companyId ?? "none"}`);
   const hasCode = !Array.isArray(codeProjects.data) || codeProjects.data.some((p) => p.repoUrl);
+  const pageMain = useRef<HTMLElement>(null);
   return (
     <HasCodeContext.Provider value={hasCode}>
     <PreferencesContext.Provider value={preferences}>
     <PinnedProvider companyId={companyId}>
     <div className={`app${collapsed ? " side-collapsed" : ""}`}>
+      <SkipToMain target={pageMain} />
       <Sidebar
         collapsed={collapsed}
         onToggleCollapsed={() => rememberCollapsed(!collapsed, setCollapsed)}
@@ -465,7 +483,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
       />
       <SearchPalette companyId={companyId} go={go} prefix={current?.ticketPrefix} />
       <Shortcuts go={go} hasProjects={(current?.projects?.length ?? 0) > 0} singleLetterKeys={prefs.singleLetterKeys} onTurnKeysOn={() => void save({ singleLetterKeys: true })} keyboardTipSeen={prefs.keyboardTipSeen} onTipSeen={() => void save({ keyboardTipSeen: true }).catch(() => {})} />
-      <main>
+      <main id="main-content" ref={pageMain} tabIndex={-1}>
         <UpdateBanner m={maintenance.data} />
         <HoldBanner />
         <ServerBanner />

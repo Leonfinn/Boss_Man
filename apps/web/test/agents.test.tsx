@@ -102,6 +102,20 @@ describe("Refresh models", () => {
   });
 });
 
+describe("no model list (BOS-3716)", () => {
+  it("says why there is no list and that a typed ID works, with no empty drop-down", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("agent-templates") ? { templates: [tpl("engineer", "Engineer")] } : url.includes("/models") ? { runner: {}, api: [] } : []), { status: 200 })),
+    );
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: /hire/i }));
+    expect(await screen.findByText(/No list yet: the runner reports claude's models/)).toBeTruthy();
+    expect(screen.getByText(/You can type the model ID/)).toBeTruthy();
+    expect(screen.queryByLabelText("Search models")).toBeNull();
+  });
+});
+
 describe("model search", () => {
   it("narrows the list to models whose name or ID matches", async () => {
     const models = { runner: { claude: { models: [{ value: "sonnet", name: "Sonnet" }, { value: "opus", name: "Opus" }] } }, api: [] };

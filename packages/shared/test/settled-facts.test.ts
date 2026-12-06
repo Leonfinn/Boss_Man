@@ -71,7 +71,8 @@ for (const fact of SETTLED_FACTS) {
 
     it("catches its real banned example", () => {
       expect(settledFactHits(fact.bannedExample.text, (f) => f.id === fact.id).length, `the register's example for ${fact.id} must match one of its banned shapes`).toBeGreaterThan(0);
-      if (/\.(tsx?|mdx?)$/.test(fact.bannedExample.file)) {
+      // The example may be a source file, a guide or the README (BOS-3695), read as the reader sees it (.mdx? and .tsx? both scan).
+      if (/\.(tsx?|mdx?)$/i.test(fact.bannedExample.file)) {
         const hits = unaccountedHits([{ file: fact.bannedExample.file, source: fact.bannedExample.text }], fact.banned, fact.allowed);
         expect(hits.map(describeHit)).toEqual([`${fact.bannedExample.file}:1: "${fact.bannedExample.text.trim()}"`]);
       }
@@ -90,6 +91,8 @@ for (const fact of SETTLED_FACTS) {
 
     it(`no owner-facing ${fact.scan.join(", ")} text uses the banned wording`, () => {
       const files = fact.scan.flatMap(sourcesOf);
+      // BOS-3695: a ruling may name single files outside the scan folders (the README the promo ruling names), read as Markdown.
+      for (const file of fact.alsoScan ?? []) files.push({ file, source: readFileSync(join(REPO, file), "utf8") });
       const bad = unaccountedHits(files, fact.banned, fact.allowed);
       expect(
         bad.map(describeHit),
@@ -98,11 +101,33 @@ for (const fact of SETTLED_FACTS) {
     }, SCAN_TEST_MS);
 
     it("every allowed line still exists, so the list can't rot", () => {
-      const stale = staleAllowed(fact.scan.flatMap(sourcesOf), fact.banned, fact.allowed);
+      const files = fact.scan.flatMap(sourcesOf);
+      for (const file of fact.alsoScan ?? []) files.push({ file, source: readFileSync(join(REPO, file), "utf8") });
+      const stale = staleAllowed(files, fact.banned, fact.allowed);
       expect(stale.map((a) => `${a.file}: ${a.text}`), "remove the allowed entry, or fix its file/text: it no longer matches any line").toEqual([]);
     }, SCAN_TEST_MS);
   });
 }
+
+describe("the promo video ruling catches the claim and lets the honest wording through (BOS-3695)", () => {
+  const promo = SETTLED_FACTS.find((f) => f.id === "promo-video-silent")!;
+  const hits = (text: string) => settledFactHits(text, (f) => f.id === promo.id).length > 0;
+  it("refuses the video named as having sound", () => {
+    for (const text of ["the promo video with sound", "Watch the full video with sound:", "Website: show the promo video with sound and captions", "the video, with sound, goes on the home page", "with audio, the tour plays on the landing page", "the clip with music in the background"]) {
+      expect(hits(text), text).toBe(true);
+    }
+  });
+  it("lets a line that says it is silent, or sound in another sense, through", () => {
+    for (const text of ["the silent promo video", "it has no sound and no music", "Add a button click sound to the board", "sound design for the app", "the promo video has captions", "full tour with subtitles", "the video sound is off"]) {
+      expect(hits(text), text).toBe(false);
+    }
+  });
+  it("is refused on ticket text as well as cards", () => {
+    expect(promo.ticketLint).toBe(true);
+    expect(settledFactRefusal(["the promo video with sound"], { how: "ticket" })).toContain("This ticket text uses wording the owner has ruled out.");
+    expect(settledFactRefusal(["the silent promo video"], { how: "ticket" })).toBeNull();
+  });
+});
 
 describe("the guide scan reads Markdown as the reader sees it (BOS-3243)", () => {
   it("finds a hedge in guide prose, and skips commands in a fenced block and HTML comments", () => {
