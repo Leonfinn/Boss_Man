@@ -125,6 +125,30 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
     expect(html).toMatch(/<div class="window roadmap-shot" tabindex="0" role="region" aria-label="[^"]+">/);
   });
 
+  needsBrowser("at 380px the roadmap picture really scrolls sideways, has a name and a region role (axe scrollable-region-focusable)", async () => {
+    const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 380, height: 900 } });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${base}/index.html`, { waitUntil: "load" });
+      const box = await page.evaluate(() => {
+        const el = document.querySelector(".roadmap-shot") as HTMLElement;
+        return {
+          scrollable: el.scrollWidth > el.clientWidth + 1,
+          tabindex: el.getAttribute("tabindex"),
+          role: el.getAttribute("role"),
+          label: (el.getAttribute("aria-label") ?? "").trim(),
+        };
+      });
+      // axe's scrollable-region-focusable flags a sideways-scrolling region with no tabindex and no name: this has both.
+      expect(box.scrollable).toBe(true);
+      expect(box.tabindex).toBe("0");
+      expect(box.role).toBe("region");
+      expect(box.label.length).toBeGreaterThan(0);
+    } finally {
+      await context.close();
+    }
+  }, 60_000);
+
   needsBrowser("the Pause control stops the moving loop on the page and announces its state", async () => {
     const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -144,14 +168,17 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
         });
       // The loop carries role="img" so a screen reader reads its label rather than an unlabelled video.
       expect((await state()).role).toBe("img");
-      // Mouse or keyboard: pressing Pause stops the loop (a hidden loop counts as stopped: it is not drawn moving).
-      await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).click());
+      // Keyboard: focus the Pause button and press Enter. It stops the loop (a hidden loop counts as stopped: it is
+      // not drawn moving) and the name flips to Play.
+      await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
+      await page.keyboard.press("Enter");
       let s = await state();
       expect(s.pressed).toBe("true");
       expect(s.label).toBe("Play the silent loop");
       expect(s.hidden || s.paused).toBe(true);
-      // Pressing again starts it and the state flips back.
-      await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).click());
+      // Space starts it again and the state flips back.
+      await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
+      await page.keyboard.press(" ");
       s = await state();
       expect(s.pressed).toBe("false");
       expect(s.label).toBe("Pause the silent loop");
