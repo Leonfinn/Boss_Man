@@ -59,6 +59,29 @@ describe("Merge history page (BOS-2379)", () => {
     window.history.replaceState(null, "", "#/");
   });
 
+  it("keeps the period buttons and keyboard focus while a new period's figures load (BOS-3840)", async () => {
+    let release: (() => void) | null = null;
+    const f = vi.fn(async (url: string) => {
+      if (!String(url).endsWith("days=30")) return new Response(JSON.stringify(data), { status: 200 });
+      await new Promise<void>((resolve) => { release = resolve; });
+      return new Response(JSON.stringify({ ...data, days: 30 }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", f);
+    render(<MergeHistory companies={[company]} companyId="c-mh" />);
+    await screen.findByRole("link", { name: /Ticket 1$/ });
+    const thirty = screen.getByRole("button", { name: "30 days" });
+    thirty.focus();
+    fireEvent.click(thirty);
+    await vi.waitFor(() => expect(screen.getByRole("status")).toBeTruthy());
+    expect(screen.getByRole("group", { name: "Period" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "7 days" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "30 days" }).getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "30 days" }));
+    release!();
+    await vi.waitFor(() => expect(screen.getByRole("link", { name: /Ticket 1$/ })).toBeTruthy());
+    window.history.replaceState(null, "", "#/");
+  });
+
   it("CSV has one line per row, durations in minutes", () => {
     const csv = toCsv([row(3, "bounced", 2, { firstFailingLine: "a, b" }) as never, row(1, "landed", 0) as never]);
     const lines = csv.trim().split("\r\n");

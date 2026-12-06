@@ -30,8 +30,36 @@ export function duration(ms: number | null): string {
 const RESULT_LABEL: Record<Result, string> = { landed: "Landed", bounced: "Bounced", cancelled: "Cancelled" };
 const when = (iso: string) => new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
-const PERIODS = [7, 14, 30];
+export const PERIODS = [7, 14, 30];
 const mins = (ms: number | null) => (ms === null ? "" : Math.round(ms / 60_000));
+
+/** The period, search and filter controls. They sit above the loading state, so a period press keeps its focus (BOS-3840). */
+export function FilterBar({ days, search, onDays, onSearch, result, onResult, repeat, onRepeat, canDownload, onDownload }: {
+  days: number; search: string; onDays: (d: number) => void; onSearch: (q: string) => void;
+  result: "all" | Result; onResult: (r: "all" | Result) => void; repeat: boolean; onRepeat: (v: boolean) => void;
+  canDownload: boolean; onDownload: () => void;
+}) {
+  return (
+    <div className="filters">
+      <div className="segmented" role="group" aria-label="Period">
+        {PERIODS.map((p) => (
+          <button key={p} type="button" className="chip" aria-pressed={days === p} onClick={() => onDays(p)}>{p} days</button>
+        ))}
+      </div>{" "}
+      <input type="search" aria-label="Search by ticket ref or title" placeholder="Search by ticket ref or title" value={search} onChange={(e) => onSearch(e.target.value)} />{" "}
+      <button type="button" disabled={!canDownload} onClick={onDownload}>Download CSV</button>{" "}
+      <span>Result{" "}
+        <select aria-label="Result" value={result} onChange={(e) => onResult(e.target.value as "all" | Result)}>
+          <option value="all">All</option>
+          <option value="landed">Landed</option>
+          <option value="bounced">Bounced</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+      </span>{" "}
+      <span><input type="checkbox" aria-label="Only tickets that bounced more than once" checked={repeat} onChange={(e) => onRepeat(e.target.checked)} /> Only tickets that bounced more than once</span>
+    </div>
+  );
+}
 
 /** Rows whose ticket ref or title holds every word typed (case-insensitive). */
 export function matchesSearch(r: Pick<Row, "ref" | "title">, text: string): boolean {
@@ -79,6 +107,13 @@ export function MergeHistory({ companies, companyId }: { companies: Company[]; c
           <p><a href={`#/merge-queue/${companyId}`}>Back to the Merge queue</a></p>
         </div>
       </header>
+      {/* BOS-3840: the controls stay on screen while new figures load, so a keyboard press on a period keeps its focus. */}
+      <FilterBar
+        days={days} search={search} onDays={setDays} onSearch={setSearch}
+        result={result} onResult={setResult} repeat={repeat} onRepeat={setRepeat}
+        canDownload={!!data && rows.length > 0}
+        onDownload={() => download(`merge-history-last-${days}-days.csv`, toCsv(rows))}
+      />
       {poll.error && !data ? <p className="banner" role="alert">Couldn't load the merge history. It will try again shortly.</p> : !data ? <Loader label="Loading the merge history" /> : (
         <>
           {data.perDay.length > 0 && (
@@ -88,24 +123,6 @@ export function MergeHistory({ companies, companyId }: { companies: Company[]; c
               ))}
             </ul>
           )}
-          <div className="filters">
-            <div className="segmented" role="group" aria-label="Period">
-              {PERIODS.map((p) => (
-                <button key={p} type="button" className="chip" aria-pressed={days === p} onClick={() => setDays(p)}>{p} days</button>
-              ))}
-            </div>{" "}
-            <input type="search" aria-label="Search by ticket ref or title" placeholder="Search by ticket ref or title" value={search} onChange={(e) => setSearch(e.target.value)} />{" "}
-            <button type="button" disabled={rows.length === 0} onClick={() => download(`merge-history-last-${days}-days.csv`, toCsv(rows))}>Download CSV</button>{" "}
-            <span>Result{" "}
-              <select aria-label="Result" value={result} onChange={(e) => setResult(e.target.value as "all" | Result)}>
-                <option value="all">All</option>
-                <option value="landed">Landed</option>
-                <option value="bounced">Bounced</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
-            </span>{" "}
-            <span><input type="checkbox" aria-label="Only tickets that bounced more than once" checked={repeat} onChange={(e) => setRepeat(e.target.checked)} /> Only tickets that bounced more than once</span>
-          </div>
           {rows.length === 0 ? <p className="muted">No merges match.</p> : (
             <table>
               <thead>
