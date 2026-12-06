@@ -45,7 +45,7 @@ const leader = createLeader({
 
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, secretScan, launcher, companyDelete, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   liveValidator: providerLiveValidator,
@@ -193,6 +193,7 @@ leader.onPromote(async () => {
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
   bg.startBackground();
   void launcher.syncAll(); // once per promotion: runners that outlived a deploy get their allow list (git hosts) without a restart
+  void companyDelete.resumeAll(); // BOS-3869: a company delete that stopped halfway (server restart, launcher down) is finished
   // BOS-3206: the one-time correction of the past cost rows a reopened session inflated. Guarded by a setting, so it
   // runs once however often the server starts; a failure leaves the guard unset and is retried on the next start.
   // Runs after startBackground() so it never delays or holds up the background loops.

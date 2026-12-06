@@ -990,8 +990,11 @@ export const costEvents = pgTable(
     id: id(),
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     fundingSourceId: uuid("funding_source_id").notNull().references(() => fundingSources.id, { onDelete: "cascade" }),
-    /** The company whose agent did the work. */
-    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /**
+     * The company whose agent did the work. Null once that company is deleted (BOS-3869): the row is kept so money already
+     * spent still counts against a shared funding source's limits; funding screens name it "Deleted company".
+     */
+    companyId: uuid("company_id").references(() => companies.id, { onDelete: "set null" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     /** What Boss Man itself spent on a call that is not an agent run (BOS-3334): "Wiki search embeddings", "Permission second opinion", and so on. Null for a run's cost. */

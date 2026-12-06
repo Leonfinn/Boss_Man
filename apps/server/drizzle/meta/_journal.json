@@ -1548,6 +1548,13 @@
       "when": 1796511848896,
       "tag": "0239_ceo_batch_items",
       "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1796587912712,
+      "tag": "0240_cost_events_keep_deleted_company",
+      "breakpoints": true
     }
   ]
 }
