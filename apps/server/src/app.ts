@@ -2421,10 +2421,33 @@ export async function buildApp(opts: AppOptions) {
 
     owner.delete("/api/funding-sources/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
+      const [before] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       const r = await funding.remove(id);
       if (!r) return reply.code(404).send({ error: "not_found" });
       if (r === "has_history") return reply.code(409).send({ error: "has_history", message: "This source has recorded spend or quota readings, and deleting it would erase them. Edit it instead, or move its agents to another source." });
       models.forget(id);
+      // BOS-3379 (Freddy's round 3 note): with the Google source gone the card and its Sign out button are gone too, so
+      // the owner's Google sign-in would stay on the runners with no way to remove it. Deleting the source signs agy out
+      // on every connected runner that can run it, through agy's own sign-out; a runner that can't be reached is named.
+      if (before?.provider === "google") {
+        const rows = await db.select({ id: runnersTable.id }).from(runnersTable);
+        const able = rows.filter((row) => runners.isConnected(row.id) && runners.can(row.id, ANTIGRAVITY_FEATURE));
+        const results = await Promise.allSettled(able.map((row) => runners.request<{ signedIn: boolean | "unknown" }>(row.id, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000)));
+        const signedOut = results.filter((x) => x.status === "fulfilled" && x.value.signedIn === false).length;
+        const notSignedOut = results.length - signedOut;
+        // A connected runner too old for agy never had a sign-in; one that is offline might.
+        const offline = rows.filter((row) => !runners.isConnected(row.id)).length;
+        return {
+          ...r,
+          googleSignOut: {
+            signedOut,
+            notSignedOut: notSignedOut + offline,
+            ...(notSignedOut + offline > 0
+              ? { message: "Google's sign-in may still be on a runner that was offline or did not answer. To remove it, add the Google subscription again once that runner is connected and press Sign out on its card." }
+              : {}),
+          },
+        };
+      }
       return r;
     });
 

@@ -61,6 +61,26 @@ describe("installing the pinned agy", () => {
     expect(urls).toHaveLength(1);
   });
 
+  // Freddy's round 3 note: a stalled download held the install forever, so every later Sign in waited on it until a restart.
+  it("gives up a download that never finishes, and the next press downloads afresh", async () => {
+    const tar = archive();
+    let calls = 0;
+    const a = new Antigravity({
+      root: path.join(dir, "antigravity"),
+      emit: () => {},
+      platform: "linux-x64",
+      pin: pinFor(createHash("sha512").update(tar).digest("hex")),
+      downloadTimeoutMs: 200,
+      // The first download hangs for good; the second answers.
+      download: () => (++calls === 1 ? new Promise<Buffer>(() => {}) : Promise.resolve(tar)),
+    });
+    await expect(a.install()).rejects.toThrow(/did not finish/);
+    expect(a.installed()).toBe(false);
+    await a.install();
+    expect(calls).toBe(2);
+    expect(a.installed()).toBe(true);
+  });
+
   it("names the machine when Google builds no agy for it", async () => {
     const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: null });
     await expect(a.install()).rejects.toThrow(/Linux x64 and ARM64 only/);

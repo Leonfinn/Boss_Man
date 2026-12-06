@@ -35,6 +35,7 @@ async function setup(features: string[] = ["antigravity"]) {
       // Stands in for agy on the runner: a link for a start, signed in for the right code.
       if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=x", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
       if (c.type === "antigravity.signin.code") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: c.code === CODE } }));
+      if (c.type === "antigravity.signout") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: false } }));
       return true;
     },
     features,
@@ -70,6 +71,7 @@ async function setup(features: string[] = ["antigravity"]) {
       (c) => {
         sentB.push(c);
         if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=b", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
+        if (c.type === "antigravity.signout") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: false } }));
         return true;
       },
       features,
@@ -166,6 +168,19 @@ describe("the Google funding source", () => {
     expect(r.statusCode).toBe(409);
     expect(r.json().message).toMatch(/Build and update runners/);
     expect(c.sent.some((s) => s.type.startsWith("antigravity."))).toBe(false);
+  });
+
+  // Freddy's round 3 note: deleting the source took its Sign out button with it and left the sign-in on the runner.
+  it("deleting the Google source signs agy out on the runner, and deleting another source sends nothing", async () => {
+    const c = (ctx = await setup());
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("DELETE", `/api/funding-sources/${other.id}`)).statusCode).toBe(200);
+    expect(c.sent.filter((s) => s.type === "antigravity.signout")).toHaveLength(0);
+    const g = await c.google();
+    const del = await c.req("DELETE", `/api/funding-sources/${g.id}`);
+    expect(del.statusCode).toBe(200);
+    expect(c.sent.filter((s) => s.type === "antigravity.signout")).toHaveLength(1);
+    expect(del.json().googleSignOut).toEqual({ signedOut: 1, notSignedOut: 0 });
   });
 
   it("refuses sign-in on any other source", async () => {

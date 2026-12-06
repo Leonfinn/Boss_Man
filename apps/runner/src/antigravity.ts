@@ -46,6 +46,8 @@ export type AntigravityOpts = {
   platform?: AgyPlatform | null;
   /** Fetches the archive (tests hand in their own). */
   download?: (url: string) => Promise<Buffer>;
+  /** How long the agy download may take before it is given up (default 10 minutes; the archive is tens of MB). */
+  downloadTimeoutMs?: number;
   /** Tests: an agy stand-in used as is, with no install. */
   binOverride?: string;
   /** The environment agy may see besides its own (PATH, proxies, locale); defaults to this process's. */
@@ -121,12 +123,21 @@ export class Antigravity {
     const platform = this.opts.platform === undefined ? agyPlatform() : this.opts.platform;
     if (!platform) throw new Error(`Google builds agy for Linux x64 and ARM64 only; this runner is ${process.platform} ${process.arch}.`);
     const { url, sha512 } = this.pin.platforms[platform];
+    // BOS-3379 (Freddy's round 3 note): a stalled download used to hold `installing` for good, so every later
+    // sign-in waited on it until a runner restart. It now gives up after the limit, and the next press starts afresh.
+    const limitMs = this.opts.downloadTimeoutMs ?? 10 * 60_000;
     const download = this.opts.download ?? (async (u: string) => {
-      const res = await fetch(u);
+      const res = await fetch(u, { signal: AbortSignal.timeout(limitMs) });
       if (!res.ok) throw new Error(`Google's download answered HTTP ${res.status}`);
       return Buffer.from(await res.arrayBuffer());
     });
-    const archive = await download(url);
+    let stall: NodeJS.Timeout | undefined;
+    const archive = await Promise.race([
+      download(url),
+      new Promise<never>((_, reject) => {
+        stall = setTimeout(() => reject(new Error(`The agy ${this.pin.version} download from Google did not finish in ${Math.round(limitMs / 60_000)} minutes, so it was stopped. Press Sign in to try again.`)), limitMs);
+      }),
+    ]).finally(() => clearTimeout(stall));
     const got = createHash("sha512").update(archive).digest("hex");
     if (got !== sha512) throw new Error(`The agy ${this.pin.version} download doesn't match Google's checksum, so it was not installed.`);
     const dir = path.dirname(this.binPath());
