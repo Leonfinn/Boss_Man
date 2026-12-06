@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // BOS-3744: the per-project spend block reads as one section. On Settings → Funding → Budgets each project's name is the
-// block's top heading, above "Pay-as-you-go spend", "On your subscriptions", "Spending limit" and "Costliest tasks",
+// block's top heading, above "Pay-as-you-go spend", "On your subscriptions", "Cap" and "Costliest tasks",
 // which are one heading level down (the name h3, the rest h4). The project page's Budget tab keeps its page header as
 // the only project name.
 import { cleanup, render, screen, within } from "@testing-library/react";
@@ -48,7 +48,7 @@ describe("Settings → Funding → Budgets project sections (BOS-3744)", () => {
     // The block's own sub-headings are one level down and all under that block.
     expect(within(block).getByRole("heading", { name: "Pay-as-you-go spend" }).tagName).toBe("H4");
     expect(within(block).getByRole("heading", { name: "On your subscriptions" }).tagName).toBe("H4");
-    expect(within(block).getByRole("heading", { name: "Spending limit" }).tagName).toBe("H4");
+    expect(within(block).getByRole("heading", { name: "Cap" }).tagName).toBe("H4");
     // Every project gets its own section, and no project is left without a name heading.
     expect(container.querySelectorAll(".project-spend-block").length).toBe(2);
     expect(screen.getByRole("heading", { name: "Website", level: 3 })).toBeTruthy();

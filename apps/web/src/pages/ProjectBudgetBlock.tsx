@@ -21,7 +21,7 @@ export function costliestTasksCsv(rows: TopTicket[]): string {
 
 export const costliestTasksCsvName = (project: string, now: Date = new Date()) => `${project.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase() || "project"}-costliest-tasks-${new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit" }).format(now)}.csv`;
 
-/** Add a monthly spending limit for one project (the only screen that calls POST /api/budget-policies, BOS-1564). It then shows under Settings → Funding → Spending limits. */
+/** Add a monthly cap for one project (the only screen that calls POST /api/budget-policies, BOS-1564). It then shows under Settings → Funding → Caps. */
 export function ProjectLimitForm({ project }: { project: Project }) {
   const [usdLimit, setUsdLimit] = useState("");
   const [onLimit, setOnLimit] = useState("ask");
@@ -31,7 +31,7 @@ export function ProjectLimitForm({ project }: { project: Project }) {
     void act.run(async () => {
       await api("/api/budget-policies", { method: "POST", body: { scopeKind: "project", scopeId: project.id, windowKind: "calendar_month", limitUsd: Number(usdLimit), onLimit } });
       setUsdLimit("");
-      return "Limit added. It is listed under Settings → Funding → Spending limits.";
+      return "Limit added. It is listed under Settings → Funding → Caps.";
     });
   };
   return (
@@ -183,7 +183,7 @@ export function ProjectBudgetBlock({ project, s, heading }: { project: Project; 
       ) : (
         <p>No spend or priced plan runs on this project's tasks yet.</p>
       )}
-      <h4 style={{ fontSize: 16, marginTop: 24 }}>Spending limit</h4>
+      <h4 style={{ fontSize: 16, marginTop: 24 }}>Cap</h4>
       <ProjectLimitForm project={project} />
     </>
   );

@@ -101,7 +101,7 @@ describe.skipIf(!browser || !vite)("Settings → Funding → Budgets per-project
         expect(nameBox!.y + nameBox!.height, "project name sits above its sub-heading").toBeLessThanOrEqual(payBox!.y);
 
         // The other sub-headings are the same, smaller level, and belong under the name.
-        for (const sub of ["On your subscriptions", "Spending limit", "Costliest tasks"]) {
+        for (const sub of ["On your subscriptions", "Cap", "Costliest tasks"]) {
           const h = page.getByRole("heading", { name: sub, exact: true }).first();
           expect(await h.evaluate((el: Element) => Number(el.tagName.slice(1))), `${sub} heading level`).toBe(4);
           const size = await h.evaluate((el: Element) => parseFloat(getComputedStyle(el).fontSize));
