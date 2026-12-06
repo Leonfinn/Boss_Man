@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { GO_LIVE_EXPLAINED, WATCHING_EXPLAINED, WATCH_WORDS, ownerTerm } from "@boss-man/shared";
 import { setCompanyPause } from "./settings/Team";
-import { api, type Company, type Decision, type DecisionTally, type RunRow } from "../api";
+import { api, type Company, type Decision, type DecisionTally, type PricedCoverage, type RunRow } from "../api";
+import { MoneyFigure, moneyText } from "../components/MoneyFigure";
 import { NoCompany } from "../components/NoCompany";
 import { raisedAgo } from "../age";
 import { dayWords } from "../dates";
@@ -32,7 +33,7 @@ type AgentCard = {
 type Day = { day: string } & Record<string, number | string>;
 type DashboardData = {
   agents: AgentCard[];
-  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; monthSubscriptionTokens: { input: number; output: number; /** cache read/written run tokens, counted in the headline total (BOS-3428); missing from an older server. */ cacheRead?: number; cacheWrite?: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
+  stats: { agents: number; running: number; paused: number; inProgress: number; inReview: number; /** inReview split (BOS-667); missing from an older server. */ awaitingReview?: number; approvedToMerge?: number; /** BOS-1909: in progress without the work that can't move, and the groups that move by themselves; missing from an older server. */ inProgressCounted?: number; nextUp?: number; beingChecked?: number; watching?: number; /** BOS-2934: merged, waiting for the update; apart from watching. Missing from an older server. */ waitingGoLive?: number; open: number; blocked: number; /** Merged work in Blocked that only waits for its live check, not counted in blocked (BOS-1636); missing from an older server. */ waitingLiveCheck?: number; /** BOS-3106: recurring jobs parked until a date, not in blocked; missing when none or from an older server. */ parkedUntil?: number; /** BOS-2467: the longest real block; missing from an older server. */ oldestBlocked?: { at: string; ticketId: string; ref: string | null } | null; decisionsWaiting: number; monthCostMicros: number; /** BOS-3381: how much of the month's API money has a price; missing from an older server. */ monthCostCoverage?: PricedCoverage; monthSubscriptionTokens: { input: number; output: number; /** cache read/written run tokens, counted in the headline total (BOS-3428); missing from an older server. */ cacheRead?: number; cacheWrite?: number }; monthSubscriptionRuns: number; monthSubscriptionUnrecorded: number };
   runsByDay: Day[];
   ticketsByDay: Day[];
   recentTickets: Array<{ id: string; title: string; state: string; outcome: string | null; assignee: string | null; lastActivityAt: string; /** BOS-3162: the date a repeating job is parked until (so it is not tagged Blocked); missing otherwise and from an older server. */ parkedUntil?: string | null }>;
@@ -146,8 +147,7 @@ function SuccessChart({ days }: { days: Day[] }) {
   );
 }
 
-type WeekView = { week: "this" | "last"; merged: Array<{ title: string; feature: string | null; id?: string }>; spentMicros: number; beforeMicros: number; released: string[]; waiting: number; oldestWaitingMs: number | null; text: string };
-const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
+type WeekView = { week: "this" | "last"; merged: Array<{ title: string; feature: string | null; id?: string }>; spentMicros: number; beforeMicros: number; spentCoverage?: PricedCoverage; beforeCoverage?: PricedCoverage; released: string[]; waiting: number; oldestWaitingMs: number | null; text: string };
 
 /** One fold of the weekly summary (BOS-2390): loads its week when first opened; the same facts the Monday email carries. */
 export function WeekFold({ companyId, week, title }: { companyId: string; week: "this" | "last"; title: string }) {
@@ -179,7 +179,7 @@ export function WeekFold({ companyId, week, title }: { companyId: string; week: 
                 {view.merged.length > 10 && <li className="muted">and {view.merged.length - 10} more</li>}
               </ul>
             )}
-            <p>Spent: {usd(view.spentMicros)} <span className="muted">(the week before: {usd(view.beforeMicros)})</span></p>
+            <p>Spent: <MoneyFigure micros={view.spentMicros} coverage={view.spentCoverage} /> <span className="muted">(the week before: <MoneyFigure micros={view.beforeMicros} coverage={view.beforeCoverage} />)</span></p>
             {view.released.length > 0 && <p>Features released: {view.released.join(", ")}</p>}
             <p>{view.waiting ? `Waiting for you now: ${view.waiting} card${view.waiting === 1 ? "" : "s"}, oldest ${hours} hour${hours === 1 ? "" : "s"}` : "Nothing is waiting for you."}</p>
           </>
@@ -303,7 +303,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
                 {[
                   tokens > 0 ? tokenBreakdown(t) : null,
                   s.monthSubscriptionUnrecorded > 0 ? `${s.monthSubscriptionUnrecorded} earlier run${s.monthSubscriptionUnrecorded === 1 ? "" : "s"} not counted` : null,
-                  s.monthCostMicros > 0 ? `plus $${(s.monthCostMicros / 1_000_000).toFixed(2)} on API` : null,
+                  s.monthCostMicros > 0 ? `plus ${moneyText(s.monthCostMicros, s.monthCostCoverage)} on API` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -314,7 +314,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
             </>
           ) : (
             <>
-              <strong>${(s.monthCostMicros / 1_000_000).toFixed(2)}</strong>
+              <strong><MoneyFigure micros={s.monthCostMicros} coverage={s.monthCostCoverage} /></strong>
               <span>API spend this month</span>
               <small className="muted">API credit and pay-as-you-go · where it went</small>
             </>
