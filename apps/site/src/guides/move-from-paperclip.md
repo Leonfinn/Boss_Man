@@ -10,6 +10,8 @@ time: About 20 minutes. You need a shell on the machine that runs Paperclip's Do
 
 This page is for you if you run a company in Paperclip and want to carry on with it in Boss Man. The full reference is [`docs/14-paperclip-migration.md`](@repo/blob/main/docs/14-paperclip-migration.md) in the repository. This guide follows it step for step.
 
+Still deciding? [Boss Man vs Paperclip](/boss-man-vs-paperclip) compares the two side by side.
+
 The import is Boss Man's general company import, so its preview, its checks and its rule that every agent starts paused all apply.
 
 :::note Don't skip step 2

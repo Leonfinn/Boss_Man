@@ -444,6 +444,15 @@ export function StatusMovesMenu({ t, refusal, onMove }: { t: Pick<TicketDetail, 
 function holdBanner(t: TicketDetail): { headline: string; detail: string } {
   const agent = t.assignee ?? "This ticket's agent";
   const source = t.quotaHeldSource;
+  // BOS-3701: the provider refused a run on the account for a usage limit, so its work waits for the reset; the reason
+  // says it in words already ("waiting for Claude Max to reset at Sat 6 Dec 14:00 UTC").
+  const usedUp = t.quotaHeldReason?.match(/^subscription used up:\s*(waiting for .+)$/)?.[1];
+  if (usedUp) {
+    return {
+      headline: `${agent} is ${usedUp.replace(/ \(no reset time given;.*$/, "")}.`,
+      detail: `The account is used up, so this work is held, not failed, and starts by itself after the reset. Nothing on the agent needs fixing. To carry on sooner, move ${agent} to an account with room in Agents.`,
+    };
+  }
   const window = t.quotaHeldReason?.match(/^subscription (.+) window nearly used up$/)?.[1];
   const limit = window === "seven_day" ? "weekly allowance" : window === "five_hour" ? "5-hour allowance" : window ? windowLabel(window).name.toLowerCase() : "allowance";
   // "Fri 7 Nov at 14:00 UTC", so the reset is unambiguous wherever the owner is.
@@ -773,6 +782,23 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       } else setNote({ ok: false, text: (err as Error).message });
     } finally {
       sentReview.current = false;
+      setBusy(false);
+    }
+  };
+
+  /**
+   * BOS-3542: stops a merge attempt that waits too long (a train seat, a check slot, GitHub CI), so its place in line is free.
+   * The task stays approved and in review; "Approve and merge" starts a fresh attempt once the old one has wound down.
+   */
+  const stopMerge = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ message?: string }>(`/api/tickets/${id}/merge/cancel`, { method: "POST" });
+      setNote({ ok: true, text: r.message ?? "Stopping the merge." });
+      await refreshLanding();
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
       setBusy(false);
     }
   };
@@ -1133,7 +1159,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                   </span>
                 ) : (
                   <span>
-                    Approved. Running the pre-merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
+                    Approved. Running the merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
                   </span>
                 )
               ) : (
@@ -1178,6 +1204,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                     <strong>{PHASE_WORDS[landing.phase ?? ""] ?? "Checking and merging"}.</strong> Started by {startedByLabel(landing.startedBy)} at {atTime(landing.startedAt)}
                     {landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
                   </span>
+                  <button type="button" className="btn" disabled={busy} title="Gives up this merge's place in line. The task stays approved; you can start the merge again." onClick={() => void stopMerge()}>
+                    Stop this merge
+                  </button>
                 </div>
               )}
               {staleCheck && landing?.state === "running" && (
