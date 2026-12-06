@@ -86,8 +86,10 @@ async function signedOffAhead() {
 }
 
 describe("a priority ticket sent back only for a clash keeps its place (BOS-3889)", () => {
-  it("signed off, sent back for merge conflicts: the sweep keeps B's link, and a new same-files ticket is held behind it", async () => {
+  it("signed off, sent back for a train clash on main: the sweep keeps B's link, and a new same-files ticket is held behind it", async () => {
     const { a, b } = await signedOffAhead();
+    // As on 6 Dec 20:55: a merge-train clash on main (merge-rounds.ts) returns "conflicts", which the gate sends back as "merge conflicts".
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "train_clash", on: "main", with: [], files: ["packages/shared/src/owner-controls.ts"], action: "sent_back" });
     expect(await sendBack(a.id, "merge conflicts")).toBe(true);
 
     expect(await release(new Date())).toBe(0);
