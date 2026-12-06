@@ -18,6 +18,7 @@ import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
+import { PlainGitError } from "./git-config-guard.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
 
@@ -184,6 +185,35 @@ export function setAsideUnknownPermissionKinds<M>(stream: { readable: ReadableSt
 }
 
 /**
+ * A run-end reason the owner reads on the Runs page (BOS-3771): a plain sentence first, then the raw reason after
+ * "Details:" when there is one. Keep the raw text: the server classes run errors from it (a 5xx, "fetch failed" or a
+ * closed connection is resumed by itself, run-error-retry.ts), so it must still be in the message.
+ */
+export const withDetails = (plain: string, raw?: string | null) => (raw?.trim() ? `${plain} Details: ${raw.trim()}` : plain);
+
+/** The name the owner knows an agent's program by. */
+const agentProgram = (kind: string) => (kind === "claude" ? "Claude Code" : kind === "opencode" ? "OpenCode" : kind === "codex" ? "Codex" : kind);
+
+/** Update steps for a runner that lacks or has an old copy of a program. */
+const UPDATE_RUNNER = "Update the runner: Settings → Server and runner → Updates → Build and update runners.";
+
+/** The agent's program couldn't be started (missing, or not allowed to run): name it and say how to get it back. */
+export const couldNotStartAgent = (kind: string, why: string) =>
+  withDetails(`The agent's program (${agentProgram(kind)}) couldn't be started on this runner, so the run didn't start. ${UPDATE_RUNNER}`, `${kind === "claude" ? "claude-code-acp" : kind}: ${why}.`);
+
+/** Why a run couldn't load the company's keys (R2 of the plain-words sweep): the server's answer, in plain words. */
+export function secretsLoadError(err: unknown): string {
+  const raw = String(err);
+  const refused = /HTTP 4\d\d/.test(raw);
+  return withDetails(
+    refused
+      ? "This run didn't start because Boss Man's server refused to give the runner the company's keys."
+      : "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket; the next run tries again once the server is back.",
+    raw,
+  );
+}
+
+/**
  * Writes skills as <dir>/.claude/skills/<name>/<files> and returns dir. Paths are checked
  * to stay inside each skill's folder.
  */
@@ -194,7 +224,7 @@ export function writeSkills(dir: string, list: NonNullable<StartCommand["skills"
     const base = path.join(root, skill.name);
     for (const f of skill.files) {
       const target = path.resolve(base, f.path);
-      if (!target.startsWith(base + path.sep)) throw new Error(`skill ${skill.name} has a file outside its folder: ${f.path}`);
+      if (!target.startsWith(base + path.sep)) throw new Error(`The skill "${skill.name}" has a file outside its own folder, so it was refused. Details: ${f.path}`);
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, Buffer.from(f.content, "base64"));
     }
@@ -258,7 +288,7 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
   } catch {
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
-    throw new Error("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
+    throw new Error("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
   }
   const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
@@ -339,10 +369,12 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "opencode") return "opencode";
   if (agentKind === "claude") {
     if (claudeAdapter) return claudeAdapter;
-    throw new Error("Claude Code isn't installed on this runner: there's no ready Claude pack yet (the runner installs it on first start; an air-gapped host has no Claude agents until it can reach npm).");
+    throw new Error(
+      "Claude Code isn't installed on this runner yet, so the run didn't start. The runner installs it by itself when it starts, if it can reach the internet. Press Restart in Settings → Server and runner → Runner. Details: no ready Claude pack yet.",
+    );
   }
   const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;
-  if (!pkg) throw new Error(`No ACP adapter is registered for agent kind "${agentKind}".`);
+  if (!pkg) throw new Error(withDetails(`This runner can't start "${agentKind}" agents, so the run didn't start. Choose another harness (the program the agent runs in) for this agent.`, "no ACP adapter is registered for that kind"));
   const manifest = require(`${pkg}/package.json`) as { bin: Record<string, string> | string };
   const rel = typeof manifest.bin === "string" ? manifest.bin : Object.values(manifest.bin)[0]!;
   return path.join(path.dirname(require.resolve(`${pkg}/package.json`)), rel);
@@ -842,7 +874,7 @@ export class SessionManager {
         const reply = this.opts.reply ?? (() => {});
         const check = this.opts.checkClaude;
         if (!check) {
-          reply(command.requestId, { ok: false, error: "This runner can't run credential checks." });
+          reply(command.requestId, { ok: false, error: `This runner is too old to test the token. ${UPDATE_RUNNER}` });
           return;
         }
         (this.opts.resolveCompanyEnv?.("check") ?? Promise.resolve({} as Record<string, string>))
@@ -981,13 +1013,13 @@ export class SessionManager {
     const dirs = { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), XDG_CONFIG_HOME: path.join(home, ".config"), XDG_CACHE_HOME: path.join(home, ".cache"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state") };
     mkdirSync(home, { recursive: true });
     for (const d of Object.values(dirs)) {
-      if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder`);
+      if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder.`);
     }
     // No agent is granted the root, but its parts are still made only through real folders, as the home's are.
     mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
     // A leftover with this run's id (a crash mid-start) goes first; rmSync removes a link, never what it points at.
     rmSync(tmp, { recursive: true, force: true });
-    if (!realDirsUnder(tmpRoot, tmpName)) throw new Error(`the run's temp folder ${tmp} isn't a folder`);
+    if (!realDirsUnder(tmpRoot, tmpName)) throw new Error(`the run's temp folder ${tmp} isn't a folder.`);
     chmodSync(tmp, 0o700);
     Object.assign(env, { HOME: home, TMPDIR: tmp, CLAUDE_CODE_TMPDIR: tmp }, dirs);
     // The shared repo's root is read-only to the agent, where auto-gc and pack-refs would write.
@@ -1118,9 +1150,15 @@ export class SessionManager {
           await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
         }
       }
+    } catch (err) {
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: secretsLoadError(err) });
+      return;
+    }
+    try {
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
-      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
+      // The keys arrived; what failed is the agent's own settings (the OpenCode settings text), which says what to fix.
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err) });
       return;
     }
 
@@ -1161,7 +1199,9 @@ export class SessionManager {
         // BOS-853: the agent's `git fetch` reads origin from the shared repo's origin view, with no login; its pushes go nowhere.
         for (const [key, value] of workspaces.copyGitConfig(spec.projectId)) addGitConfig(env, key, value);
       } catch (err) {
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't prepare the git workspace: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+        // A reason the workspace already words for the owner (a damaged or old copy) goes first; any other comes under Details.
+        const message = String((err as Error)?.message ?? err).slice(0, 500);
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: err instanceof PlainGitError ? `This run didn't start. ${message}` : withDetails("This run didn't start because the runner couldn't prepare the ticket's working copy.", message) });
         return;
       }
       // A fenced run links it in the agent's own home instead (fenceRun).
@@ -1185,7 +1225,7 @@ export class SessionManager {
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
         if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills")));
       } catch (err) {
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `This run didn't start because the agent's skills couldn't be set up. ${String((err as Error)?.message ?? err)}` });
         return;
       }
     }
@@ -1222,7 +1262,15 @@ export class SessionManager {
           fenced = true;
         } catch (err) {
           dropSkills();
-          emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's fence: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+          emit({
+            type: "run.ended",
+            runId: cmd.runId,
+            stopReason: null,
+            error: withDetails(
+              "This run didn't start because the agent's private folder couldn't be prepared. Press Restart in Settings → Server and runner → Runner; if it happens again, ask for help.",
+              String((err as Error)?.message ?? err).slice(0, 500),
+            ),
+          });
           return;
         }
       }
@@ -1453,14 +1501,14 @@ export class SessionManager {
     // does not end it twice.
     child.on("error", (err: NodeJS.ErrnoException) => {
       const why = err.code === "ENOENT" ? "not found" : err.code === "EACCES" ? "not allowed to run" : String(err.message ?? err).slice(0, 300);
-      finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}.`);
+      finish(null, couldNotStartAgent(cmd.agentKind, `${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}`));
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
     child.on("close", (code) => {
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
-        finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${code === 127 ? "not found" : "not allowed to run"}.`);
+        finish(null, couldNotStartAgent(cmd.agentKind, code === 127 ? "not found" : "not allowed to run"));
         return;
       }
       if (this.runs.has(cmd.runId)) finish(null, `The agent process exited (code ${code}). ${stderrTail(stderr)}`.trim());
@@ -1501,7 +1549,13 @@ export class SessionManager {
       // clear error, which the ticket feed shows as "Run ended: error: ...".
       if (cmd.mcpRequired) {
         if (!supported?.http) {
-          finish(null, `This run was stopped because ${cmd.agentKind} doesn't support HTTP MCP servers, so it would start without the Boss Man tools.`);
+          finish(
+            null,
+            withDetails(
+              `This run didn't start because this runner's ${agentProgram(cmd.agentKind)} can't connect to Boss Man's tools, so the agent would have worked blind. ${UPDATE_RUNNER}`,
+              `${cmd.agentKind} doesn't support HTTP MCP servers`,
+            ),
+          );
           return;
         }
         // Wait out a brief stall first (BOS-403: retries, then tell the owner and retry once more),
@@ -1519,7 +1573,13 @@ export class SessionManager {
           result = reach.ok ? await checkBossManTools(this.opts.mcpUrl, cmd.mcpToken) : { ok: false, reason: reach.lastError ?? "no answer" };
         }
         if (!result.ok) {
-          finish(null, `This run was stopped because it couldn't reach the Boss Man tools (${result.reason ?? "no answer"}), so it would have worked blind. It runs again when the server is reachable.`);
+          finish(
+            null,
+            withDetails(
+              "This run didn't start because the agent couldn't reach Boss Man's tools on the server, so it would have worked blind. It runs again when the server is reachable.",
+              result.reason ?? "no answer",
+            ),
+          );
           return;
         }
       }
@@ -1669,7 +1729,11 @@ export class SessionManager {
     } catch (err) {
       // A dying agent shows first as "ACP connection closed"; wait briefly so its exit message (with stderr) is reported instead.
       if (child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 2000));
-      if (this.runs.has(cmd.runId)) finish(null, String((err as Error)?.message ?? err));
+      const message = String((err as Error)?.message ?? err);
+      // Only the bare connection loss is reworded: any other error (a provider's refusal, a usage limit) is read by the
+      // server as it is. The raw words stay under Details, where the server's retry still finds "connection closed".
+      if (this.runs.has(cmd.runId))
+        finish(null, /^ACP connection closed$/.test(message) ? withDetails(`${agentProgram(cmd.agentKind)}, the program the agent runs in, stopped unexpectedly before the run finished.`, message) : message);
     }
   }
 }

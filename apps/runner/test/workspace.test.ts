@@ -64,7 +64,9 @@ describe("git workspaces (R38)", () => {
     rmSync(path.join(w.path, ".git"), { recursive: true, force: true });
     writeFileSync(path.join(w.path, ".git"), `gitdir: ${path.join(ws.repoDir(ids.project), "worktrees", "a")}\n`);
     writeFileSync(path.join(w.path, "work.txt"), "uncommitted\n");
-    await expect(ws.ensure(spec)).rejects.toThrow(/old-style worktree copy/);
+    // BOS-3771: plain words first, with no ticket number; the path and "worktree" only under Details.
+    await expect(ws.ensure(spec)).rejects.toThrow(/^This ticket's working copy is from an older version of Boss Man, so the runner no longer works in it\. .*Details: .* is an old-style worktree copy\.$/);
+    await expect(ws.ensure(spec)).rejects.not.toThrow(/BOS-344/);
     await expect(ws.release(spec)).rejects.toThrow(/old-style worktree copy/);
     // Housekeeping, even long after, warns and keeps it (a copy "git no longer knows" used to be removed after ten minutes).
     const later = Date.now();

@@ -235,7 +235,9 @@ describe.skipIf(!claude)("SessionManager with Claude Code over ACP (stub model)"
   it("refuses a skill file that would land outside its folder", async () => {
     const h = harness(null, { expectError: true, skills: [{ name: "evil", files: [{ path: "../../escape.txt", content: "eA==" }] }] });
     await h.ended;
-    expect(h.events.find((e) => e.type === "run.ended")).toMatchObject({ error: expect.stringContaining("Couldn't set up the agent's skills") });
+    const error = (h.events.find((e) => e.type === "run.ended") as { error: string }).error;
+    expect(error).toBe("This run didn't start because the agent's skills couldn't be set up. The skill \"evil\" has a file outside its own folder, so it was refused. Details: ../../escape.txt");
+    expect(error).not.toContain("Couldn't set up the agent's skills");
   }, 30_000);
 
   it("pins an unlisted model at launch (spike S2 finding)", async () => {
@@ -328,7 +330,7 @@ describe.skipIf(!claude)("runs in a git workspace (R38)", () => {
     const h = harness(null, { expectError: true, workspaces: fake, workspace: { projectId: randomUUID(), ticketId: randomUUID(), repoUrl: "x", baseRef: "main" } });
     await h.ended;
     expect(calls).toBe(3);
-    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toBe("Couldn't prepare the git workspace: boom");
+    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toBe("This run didn't start because the runner couldn't prepare the ticket's working copy. Details: boom");
   }, 30_000);
 
   it("gives up on a lock that never frees once the retry limit is up", async () => {
@@ -342,7 +344,7 @@ describe.skipIf(!claude)("runs in a git workspace (R38)", () => {
     const workspaces = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
     const h = harness(null, { expectError: true, workspaces, workspace: { projectId: randomUUID(), ticketId: randomUUID(), repoUrl: "/nonexistent/repo", baseRef: "main" } });
     await h.ended;
-    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^Couldn't prepare the git workspace/);
+    expect((h.events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^This run didn't start because the runner couldn't prepare the ticket's working copy\. Details: /);
   }, 30_000);
 });
 

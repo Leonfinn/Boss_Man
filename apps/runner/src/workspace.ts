@@ -32,7 +32,7 @@ import { finishesStep, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
-import { GitConfigGuard } from "./git-config-guard.js";
+import { GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
 import { carryVerdict, nameList } from "./merge-carry.js";
@@ -171,7 +171,12 @@ export const isClone = (dir: string) => statSync(path.join(dir, ".git"), { throw
 /** An old-style copy: a git worktree of the shared repo, whose .git is a file (BOS-344: nothing here works on one any more). */
 const isOldStyleCopy = (dir: string) => lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile() ?? false;
 const oldStyleCopyMessage = (dir: string) =>
-  `${dir} is an old-style worktree copy, which this runner no longer works on (BOS-344). Its branch is safe in the shared repo; remove the folder and the ticket's next run makes a clone.`;
+  `This ticket's working copy is from an older version of Boss Man, so the runner no longer works in it. Its work is safe; remove the ticket's folder from the runner's workspaces and the next run makes a new one. Details: ${dir} is an old-style worktree copy.`;
+/** A ticket's copy the runner refuses as damaged (plain words for the Runs page, the path and the cause under Details). */
+const damagedCopy = (detail: string) =>
+  new PlainGitError(
+    `This ticket's working copy on the runner is damaged, so the runner won't use it. Delete the ticket's folder from the runner's workspaces and the next run makes a fresh one. Details: ${detail}`,
+  );
 
 /** The project a clone belongs to, if its link to the shared repo still holds: its borrowed objects. */
 function copyProject(dir: string): string | null {
@@ -371,15 +376,15 @@ export class Workspaces {
    */
   private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number } = {}) {
     const repo = opts.repo ?? opts.cwd;
-    if (repo && !this.isRepoDir(repo)) throw new Error(`The runner's git only runs in one of its own repos, not ${repo} (BOS-332).`);
+    if (repo && !this.isRepoDir(repo)) throw damagedCopy(`the runner's git only runs in one of its own repos, not ${repo}.`);
     let place: Record<string, string>;
     if (opts.cwd && opts.repo) {
       const kind = lstatSync(path.join(opts.cwd, ".git"), { throwIfNoEntry: false });
-      if (!kind?.isDirectory()) throw new Error(kind?.isFile() ? oldStyleCopyMessage(opts.cwd) : `${opts.cwd} has no .git folder, so it isn't a clone the runner can confirm (BOS-332).`);
+      if (!kind?.isDirectory()) throw kind?.isFile() ? new PlainGitError(oldStyleCopyMessage(opts.cwd)) : damagedCopy(`${opts.cwd} has no .git folder, so it isn't a clone the runner can confirm.`);
       const gitDir = path.join(path.resolve(opts.cwd), ".git");
       // Git 2.39's ref store reads a commondir file even with GIT_COMMON_DIR set, so one planted in a clone (which never
       // has one) would move HEAD and the refs to the agent's repo. Refused, not removed.
-      if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw new Error(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere (BOS-332).`);
+      if (lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) throw damagedCopy(`${opts.cwd} isn't a clone the runner can confirm: its .git has a commondir that points elsewhere.`);
       await this.configGuard.check(path.join(gitDir, "config"));
       place = { GIT_DIR: gitDir, GIT_COMMON_DIR: gitDir, GIT_WORK_TREE: path.resolve(opts.cwd) };
     } else if (opts.cwd) {
@@ -435,7 +440,10 @@ export class Workspaces {
     const file = this.urlFile(repo);
     if (existsSync(file)) return readFileSync(file, "utf8");
     const urls = (await this.git(["config", "--get-all", "remote.origin.url"], { cwd: repo }).catch(() => "")).split("\n").filter(Boolean);
-    if (urls.length !== 1) throw new Error(`No recorded address for ${repo}, and its config doesn't name exactly one (BOS-332).`);
+    if (urls.length !== 1)
+      throw new PlainGitError(
+        `The runner's copy of this project doesn't know where to fetch the code from, so it couldn't update it. Check the project's repository address under Projects, then run again. Details: no recorded address for ${repo}, and its config doesn't name exactly one.`,
+      );
     console.warn(`[runner] ${repo} has no recorded address yet; using its config's remote.origin.url until the next ensure (BOS-332)`);
     return urls[0]!;
   }
@@ -1525,7 +1533,9 @@ export class Workspaces {
         mkdirSync(path.dirname(dir), { recursive: true });
         // BOS-1544: git's own "invalid reference" reads like a bad commit id; this says where it's missing and why.
         if ((await this.gitCode(["cat-file", "-e", `${spec.commit}^{commit}`], { cwd: repo })).code !== 0) {
-          throw new Error(`commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo, so there is nothing to check out. The code isn't at fault: the ticket's copy wasn't synced there (the runner's log says why: "Couldn't bring ticket ... over"), or on a check worker the bundle didn't carry it.`);
+          throw new Error(
+            `The check couldn't start because the runner doesn't have this version of the code. The code is not at fault, so the check can simply be asked for again. Details: commit ${spec.commit.slice(0, 12)} isn't in this runner's shared repo (the ticket's copy wasn't synced there, or on a check worker the bundle didn't carry it).`,
+          );
         }
         // A detached clone of exactly this commit (BOS-344), borrowing the shared repo's objects: the job writes only its own .git.
         await this.makeClone(repo, dir, spec.commit, null, true);

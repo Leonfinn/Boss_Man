@@ -1,0 +1,156 @@
+// BOS-3771 (plain-words sweep part 2, P5: R2 to R10, R13, R15): the reasons the runner gives when a run fails are shown on
+// the Runs page, so each starts with a plain sentence (what happened, what to do) and keeps the raw reason only after
+// "Details:". Each case also checks the old wording is gone. The raw reason must stay in the text: the server's
+// run-error-retry classes a run's error from it ("fetch failed", a 5xx, "connection closed" are resumed by themselves).
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { PlainGitError } from "../src/git-config-guard.js";
+import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, SessionManager, withDetails, writeSkills } from "../src/session-manager.js";
+import { Workspaces } from "../src/workspace.js";
+
+/** Words the sweep found in owner-facing runner reasons; none may come before a plain sentence (criterion 2). */
+const JARGON = /BOS-\d+|DR-\d+|worktree|\bACP\b|\bMCP\b|\bpack\b|\bnpm\b|HTTP \d{3}/;
+/** The part of a reason the owner reads first: everything before "Details:". */
+const plainPart = (text: string) => text.split(" Details: ")[0]!;
+const thrown = (fn: () => unknown) => {
+  try {
+    fn();
+  } catch (err) {
+    return (err as Error).message;
+  }
+  throw new Error("expected a throw");
+};
+
+describe("R2: the company's keys couldn't be loaded", () => {
+  it("says the server didn't answer, keeps the raw 502 under Details, and drops the old wording", () => {
+    const text = secretsLoadError(new Error("HTTP 502"));
+    expect(text).toBe(
+      "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket; the next run tries again once the server is back. Details: Error: HTTP 502",
+    );
+    expect(text).not.toContain("Couldn't load the company's secrets");
+    expect(plainPart(text)).not.toMatch(JARGON);
+  });
+
+  it("a refusal (4xx) is told apart from no answer", () => {
+    expect(plainPart(secretsLoadError(new Error("HTTP 403")))).toBe("This run didn't start because Boss Man's server refused to give the runner the company's keys.");
+  });
+});
+
+describe("R6: the agent's program couldn't start", () => {
+  it("names the program in plain words and says how to get it back", () => {
+    const text = couldNotStartAgent("claude", "not found");
+    expect(text).toBe(
+      "The agent's program (Claude Code) couldn't be started on this runner, so the run didn't start. Update the runner: Settings → Server and runner → Updates → Build and update runners. Details: claude-code-acp: not found.",
+    );
+    expect(text).not.toMatch(/^Couldn't start claude-code-acp/);
+    expect(plainPart(text)).not.toMatch(JARGON);
+  });
+
+  it("keeps the error code where the check retry looks for it (EAGAIN)", () => {
+    expect(couldNotStartAgent("opencode", "spawn failed (EAGAIN)")).toMatch(/Details: opencode: spawn failed \(EAGAIN\)\.$/);
+  });
+});
+
+describe("R7: Claude isn't installed / no program for an agent kind", () => {
+  it("Claude missing says it installs itself and which button to press; no pack or npm", () => {
+    const text = thrown(() => defaultBin("claude"));
+    expect(plainPart(text)).toBe(
+      "Claude Code isn't installed on this runner yet, so the run didn't start. The runner installs it by itself when it starts, if it can reach the internet. Press Restart in Settings → Server and runner → Runner.",
+    );
+    expect(text).not.toContain("there's no ready Claude pack yet (the runner installs it on first start");
+    expect(plainPart(text)).not.toMatch(JARGON);
+  });
+
+  it("an unknown agent kind says what to change", () => {
+    const text = thrown(() => defaultBin("nosuch"));
+    expect(plainPart(text)).toBe('This runner can\'t start "nosuch" agents, so the run didn\'t start. Choose another harness (the program the agent runs in) for this agent.');
+    expect(text).not.toMatch(/^No ACP adapter/);
+  });
+});
+
+describe("R9: the agent's skills", () => {
+  it("a skill with a file outside its folder is named and refused in plain words", () => {
+    const text = thrown(() => writeSkills(mkdtempSync(path.join(tmpdir(), "bm-plain-skills-")), [{ name: "evil", files: [{ path: "../../x.txt", content: "eA==" }] }] as never));
+    expect(text).toBe('The skill "evil" has a file outside its own folder, so it was refused. Details: ../../x.txt');
+    expect(text).not.toMatch(/^skill evil has a file outside its folder/);
+  });
+});
+
+describe("R10: the OpenCode settings text", () => {
+  it("says what is wrong and where to fix it, without the secret's value", () => {
+    const text = thrown(() => opencodeEnv('{"apiKey":"sk-secret"', "ask"));
+    expect(text).toBe("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
+    expect(text).not.toBe("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
+    expect(text).not.toContain("sk-secret");
+  });
+});
+
+describe("R15: a runner that can't test the token", () => {
+  it("says the runner is too old and how to update it", () => {
+    const replies: unknown[] = [];
+    const manager = new SessionManager({ mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: {}, resolveEnv: async () => ({}), emit: () => undefined, reply: (_id: string, body: unknown) => replies.push(body) } as never);
+    manager.handle({ type: "credential.check", requestId: "q1" } as never);
+    expect(replies).toEqual([{ ok: false, error: "This runner is too old to test the token. Update the runner: Settings → Server and runner → Updates → Build and update runners." }]);
+    expect(JSON.stringify(replies)).not.toContain("can't run credential checks");
+    manager.shutdown();
+  });
+});
+
+describe("withDetails", () => {
+  it("adds Details only when there is a raw reason", () => {
+    expect(withDetails("Plain.", "raw")).toBe("Plain. Details: raw");
+    expect(withDetails("Plain.", "  ")).toBe("Plain.");
+    expect(withDetails("Plain.")).toBe("Plain.");
+  });
+});
+
+describe("R3, R4, R13: the ticket's working copy and the check's commit", () => {
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+  const ids = { project: "33333333-3333-4333-8333-333333333333", a: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+  const setup = async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-plain-remote-"));
+    git(dir, "init", "-q", "-b", "main");
+    writeFileSync(path.join(dir, "README.md"), "v1\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-q", "-m", "v1");
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-plain-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    return { ws, spec, w };
+  };
+
+  it("R3: a copy with a planted commondir is called damaged, with the next step, and no ticket number", async () => {
+    const { ws, spec, w } = await setup();
+    writeFileSync(path.join(w.path, ".git", "commondir"), "/elsewhere\n");
+    const err = await ws.diff(spec).then(() => null, (e: Error) => e);
+    expect(err).toBeInstanceOf(PlainGitError);
+    expect(plainPart(err!.message)).toBe(
+      "This ticket's working copy on the runner is damaged, so the runner won't use it. Delete the ticket's folder from the runner's workspaces and the next run makes a fresh one.",
+    );
+    expect(err!.message).not.toContain("BOS-332");
+  });
+
+  it("R4: an old-style copy says its work is safe and how to replace it, no worktree before Details", async () => {
+    const { ws, spec, w } = await setup();
+    execFileSync("rm", ["-rf", path.join(w.path, ".git")]);
+    writeFileSync(path.join(w.path, ".git"), "gitdir: /somewhere/worktrees/a\n");
+    const err = await ws.diff(spec).then(() => null, (e: Error) => e);
+    expect(err).toBeInstanceOf(PlainGitError);
+    expect(plainPart(err!.message)).not.toMatch(JARGON);
+    expect(err!.message).not.toContain("which this runner no longer works on (BOS-344)");
+  });
+
+  it("R13: a check of a commit the runner lacks says the code is not at fault, and no longer points to the runner's log", async () => {
+    const { ws } = await setup();
+    const err = await ws.runCommitCheck({ projectId: ids.project, jobId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", commit: "0123456789abcdef0123456789abcdef01234567" }, "true", 10_000).then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(plainPart(err!.message)).toBe("The check couldn't start because the runner doesn't have this version of the code. The code is not at fault, so the check can simply be asked for again.");
+    expect(err!.message).not.toContain("the runner's log says why");
+  });
+});

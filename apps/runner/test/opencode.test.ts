@@ -80,7 +80,8 @@ describe("opencode agent kind", () => {
     await ended;
     manager.shutdown();
     const end = events.find((e) => e.type === "run.ended") as { error: string };
-    expect(end.error).toContain("OPENCODE_CONFIG_CONTENT isn't valid JSON");
+    // BOS-3771: it says what to fix and where, and no longer reads as a failure to load the company's keys.
+    expect(end.error).toBe("The OpenCode settings text isn't valid, so OpenCode couldn't start. Fix the OPENCODE_CONFIG_CONTENT entry in Settings → Secrets (it must be JSON) and run again.");
     expect(end.error).not.toContain("sk-secret-value");
   });
 
