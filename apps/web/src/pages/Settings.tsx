@@ -23,6 +23,7 @@ import { Devices } from "./settings/Devices";
 import { Account } from "./settings/Account";
 import { NotificationSettings } from "./settings/Notifications";
 import { ExportCompany, ImportCompany } from "./settings/Transfer";
+import { DeleteCompany } from "./settings/DeleteCompany";
 
 export { Section, useAction } from "./settings/shared";
 export { Runner } from "./settings/Runner";
@@ -103,6 +104,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
       { id: "server", label: "This server", hint: "Version, who looks after it, this host, the network guard", help: "This server's version and role, the company that looks after it, the facts only you can give about its host, and the network guard.", allCompanies: true },
       { id: "devices", label: "Devices and privacy", hint: "Your screens, and private details to block", help: "The screens you use Boss Man on, and details agents must never put in public text.", allCompanies: true },
       { id: "transfer", label: "Import and export", hint: "Move a company in or out as one file", help: "Move a company in or out of Boss Man as one file: a backup, a copy for another Boss Man, or a template.", allCompanies: true },
+      { id: "delete", label: "Delete a company", hint: "Remove another company and its runner for good", help: "Delete a company you no longer want: its work, its runner and its folder on the server. Your other companies are not touched.", allCompanies: true },
     ],
   },
   // (BOS-3256) Company is one page, so on the bare menu's wide three-column layout it takes its own row under the
@@ -437,6 +439,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         <ImportCompany go={go} onChanged={onChanged} />
       </>
     ),
+    delete: <DeleteCompany companies={companies} current={company ?? undefined} onChanged={onChanged} />,
   };
   if (!current) {
     // The menu itself (BOS-1018 §3): the phone's opening screen, and where a bare #/settings lands.

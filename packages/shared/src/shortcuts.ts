@@ -87,6 +87,7 @@ export const PINNABLE_PAGES: readonly PinnablePage[] = [
   { id: "server", name: "This server", path: "Settings → Server and runner → This server", page: "settings", settingsPage: "server", icon: "server" },
   { id: "devices", name: "Devices and privacy", path: "Settings → Server and runner → Devices and privacy", page: "settings", settingsPage: "devices", icon: "smartphone" },
   { id: "transfer", name: "Import and export", path: "Settings → Import and export", page: "settings", settingsPage: "transfer", icon: "arrow-left-right" },
+  { id: "delete-company", name: "Delete a company", path: "Settings → Delete a company", page: "settings", settingsPage: "delete", icon: "trash-2" },
 ] as const;
 
 /** Where a page id that left the list went, or that it is gone for good. */
