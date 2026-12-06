@@ -34,6 +34,7 @@ import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfi
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
+import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
 import { carryVerdict, nameList } from "./merge-carry.js";
 import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
@@ -341,6 +342,8 @@ export class Workspaces {
    * dangerous when the agent itself ran unfenced. Off (no Landlock), it's SAFE_GIT_ENV only, as before.
    */
   fenceCloneGit = Workspaces.fenceCloneGitByDefault;
+  /** BOS-3867: set on a check worker; each queued check job then runs in its own lane of CPUs (cpu-lanes.ts). */
+  cpuLanes: CpuLanes | null = null;
 
   /** How long the run-start refresh's upstream fetch may take (BOS-853); see RUN_START_FETCH_TIMEOUT_MS. */
   runStartFetchTimeoutMs = RUN_START_FETCH_TIMEOUT_MS;
@@ -1815,7 +1818,14 @@ export class Workspaces {
       // the shared one: the fenced check may write its store, and the unfenced gate must never install from one it could write.
       if (fence && !job && this.checkFence) ({ env, launch, tmp } = this.fenceCheck(fenceProject, dir, env, launch));
       const fenced = fence ? { fenced: tmp !== null } : {};
-      const noCore = withoutCoreDumps(launch);
+      let noCore = withoutCoreDumps(launch);
+      // BOS-3867: a server-queued job runs in its own lane of CPUs (check workers), so it and every process it starts can
+      // use no more than that lane, and BOSSMAN_CHECK_THREADS (what vitest, tsc and the web build size themselves to) is the lane's width.
+      const lane = job && this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
+      if (lane) {
+        env = { ...env, BOSSMAN_CHECK_THREADS: String(lane.threads) };
+        noCore = withCpuLane(noCore, lane.cpus);
+      }
       const child = spawn(noCore.bin, noCore.args, {
         cwd: dir,
         detached: true,
@@ -1889,6 +1899,7 @@ export class Workspaces {
       const finish = (exitCode: number | null) => {
         if (finished) return;
         finished = true;
+        lane?.release();
         untrackCheckGroup(child.pid);
         clearTimeout(timer);
         clearTimeout(hardKill);

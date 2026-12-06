@@ -57,9 +57,14 @@ services:
     # If the host runs out of memory, the worker goes first, not the host's other services.
     oom_score_adj: 500
     pids_limit: 4096
-    # Optional: pin to CPU threads (test tools then size to them), or cap CPUs. Remove the # to use one.
+    # CPU: nothing to set here. The worker gives each check its own lane of CPU threads (BOSSMAN_CHECK_SLOTS lanes, each the
+    # check's thread count, at most 4) from the top of the threads this container may use, and starts the check inside it:
+    # the check and everything it starts can use only that lane, and its tools see only those threads. So N checks of T
+    # threads never use more than N x T threads, with or without the two lines below. The worker's log says "cpu lanes: on".
+    # Optional, remove the # to use one: `cpuset` keeps the whole worker on named threads so the host's own work keeps the
+    # rest (the numbers depend on the host: docs/34-check-workers.md); `cpus` is a hard cap for the whole container (checks at once x threads each).
     # cpuset: "8-15"
-    # cpus: 4
+    # cpus: 8
     init: true
     # Named Docker volumes, not host folders: Docker owns their permissions and a reset is one command.
     volumes:

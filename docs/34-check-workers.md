@@ -57,7 +57,7 @@ These are lines already in the file; change them in place. None has a host-speci
 - `mem_limit` and `memswap_limit`: memory for the container. Each check peaks near 5 GB (measured 3.8 to 4.7 GB), plus 2 GB for the machine itself: **8g for 1 check, 12g for 2 checks**, 17g for 3. The file Add a check worker gives you is already sized for the checks at once you chose. Keep the two lines equal.
 - **Changing the memory on any Docker host (BOS-2269):** size `mem_limit` as **checks at once × about 5 GB, plus about 2 GB of headroom**, never more than the host really has free. If checks are being stopped part-way (the worker's container log or the host shows out-of-memory kills), the limit is too low for the checks at once: raise `mem_limit` and `memswap_limit` together (swap below memory is refused by Docker), then redeploy, rather than dropping to fewer checks when the CPU can carry them. Then set **Memory per check** for that worker in Settings to the limit divided by the checks at once, so the memory warning below stays quiet and the per-check guard can act. Check the result from the host with `docker inspect --format '{{.HostConfig.Memory}}' <container name>` (bytes: 12g reads 12884901888). Undo: put the old value back in both lines and redeploy.
 - **Does the edit survive updates?** Yes. Boss Man never rewrites a worker's file after you paste it: a runner update changes nothing there, and Redeploy only rebuilds from the file you hold. The one way to lose it is pasting a fresh file from Add a check worker over it: that file is sized by the rule above for the checks at once you choose (a higher value you set by hand is not remembered), so re-apply your edit then.
-- `cpuset` (pin to CPU threads, such as `"8-15"`) or `cpus` (a hard cap): remove the `#` in front. A cpuset is preferred, because test tools then size themselves to those threads.
+- **CPU needs no setting** (BOS-3867): the worker keeps every check to its own lane of CPU threads by itself, see "CPU: how a worker stays within its share" below. `cpuset` (keep the whole worker on named threads, such as `"8-15"`) and `cpus` (a hard cap for the whole container) stay as optional lines you can switch on by removing the `#`; a cpuset is the one that reserves named threads for the host's own work.
 - **Test threads per check** and **Memory limit per check (GB)** are set per worker in the Add a check worker form, not in the file. Both are optional; left empty, the machine decides.
 
 ### Changing the memory on any Docker host
@@ -93,6 +93,20 @@ Two guards keep the image able to do this: a test (`apps/runner/test/addons.test
 ## Per-host notes
 
 ### Plain Linux (VM or bare metal)
+### CPU: how a worker stays within its share (BOS-3867)
+
+A worker set to **N checks of T threads** uses at most **N × T CPU threads**, on any Docker host (TrueNAS, a Proxmox VM or LXC, plain Linux), with the compose file as it ships. T is the worker's **Test threads per check** when you set it, otherwise the usable CPUs divided by N, at most 4 and at least 1 (a `cpus:` quota counts as the usable CPUs).
+
+**Why this needed doing.** "4 threads per check" used to be a cap on the number of *test workers* (BOS-674), not on threads: one test worker that drives a browser kept 12 Chromium processes and 239 threads alive and used about 1.4 cores at its peak (measured 6 Dec 2026), and git, pnpm and Node size their own pools from the CPUs they can see. A worker whose container had no `cpuset` and no `cpus` (the shipped file has both off) showed every CPU of the machine to every check, and nothing stopped 2 checks using more than 8 threads. One owner's TrueNAS box (16 threads) read 7.3 cores for 2 checks at one moment (6 Dec 2026, 18:37 UTC), with a separate app on the same box using another 4.
+
+**What happens now.** Each queued check gets a *lane*: a fixed set of CPUs taken from the CPUs the container may already use, from the highest numbers down (so the low-numbered CPUs, where a host's own work tends to land, stay free). The check and every process it starts, including ones that leave its process group, run under that lane, so `nproc`, Node's `availableParallelism()`, Chromium and git all see only the lane's T threads, and the check scripts' thread cap (`BOSSMAN_CHECK_THREADS`) is set to T. No capability and no change to your compose file are needed. When the worker starts it logs `cpu lanes: on. 2 check(s) at once, 4 threads each by default, from the top of CPUs 0-15`; each check logs `cpu lane 0: <folder> runs on CPUs 12-15 (4 threads)`. If `taskset` does not work in the container, the log says `cpu lanes: not available` and the container's own `cpuset` or `cpus` is the only limit; `BOSSMAN_CHECK_CPU_LANES=off` in the environment switches lanes off.
+
+**Does it survive updates?** Yes, and nothing is repeated. The lanes are part of the worker image: the first redeploy after the runner update that carries them (the same Redeploy that follows any runner update) turns them on, and every later update keeps them. Nothing in your file changes.
+
+**Check that it holds, on any host** (read-only, while checks run): `docker logs <the worker's container name> 2>&1 | grep "cpu lane"` shows each check's CPUs, and `docker top <the worker's container name> -eo pid,psr,pcpu,comm` lists, for each process, the CPU number it ran on (`psr`): all numbers must be inside the lanes. `docker stats --no-stream` shows the container's total, which stays at or under N × T × 100%. Anything else busy on the machine shows in the host's own `top`; the worker does not account for it.
+
+**What the worker cannot do:** it keeps its own checks to N × T threads. It does not reduce what other apps on the same machine use (on the box measured above a separate app used about 4 cores), so size N × T for what is left, not for the whole machine.
+
 Install Docker Engine and the compose plugin from Docker's own repository, then follow "Add a worker". Landlock needs kernel 5.13 or newer (`uname -r`).
 
 ### Proxmox (VM or LXC)
@@ -104,7 +118,7 @@ Create a **custom app** from YAML and paste the copied file; no shell is needed.
 | Setting | Example |
 |---|---|
 | Checks at once (`BOSSMAN_CHECK_SLOTS`) | 2 |
-| `cpuset` | `"8-15"` (cores 4 to 7, both threads each) |
+| `cpuset` (optional since BOS-3867: the lanes already take threads 8 to 15 of 16 for 2 checks of 4) | `"8-15"` (cores 4 to 7, both threads each) |
 | `mem_limit` and `memswap_limit` | `12g` for 2 checks (never more than the box really has free) |
 | Repos | the named volume, with Docker's storage on an SSD pool if the box has one (confirm on the TrueNAS Storage page) |
 
