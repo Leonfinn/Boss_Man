@@ -29,7 +29,40 @@ export async function ceoBatchMinutes(db: Db): Promise<number> {
 }
 
 const MAX_ITEM_CHARS = 2000;
+/** A block keeps at least this much of its body however long the note is, so its opening and closing tags are never cut off. */
+const MIN_BLOCK_CHARS = 200;
 const hhmm = (iso: string) => (/T(\d\d:\d\d)/.exec(iso)?.[1] ?? iso);
+const UNTRUSTED_BLOCK = /(<untrusted\b[^>]*>\n)([\s\S]*?)(\n<\/untrusted>)/g;
+
+/**
+ * One note as it sits under its line in the batch. Text outside an `<untrusted>` block is indented, so a note with blank
+ * lines stays one item and cannot pose as the heading of another ticket's group. An `<untrusted>` block (another company's
+ * or the web's words, R51; `untrusted()` already stripped any tag inside it) stays whole and at the start of its lines: its
+ * opening and closing tags are never indented or cut, and a body over the budget is cut inside the tags. Only a line in a
+ * block's body that looks like a group heading or an item line is indented.
+ */
+export function renderNote(note: string): string {
+  let left = MAX_ITEM_CHARS;
+  // Every line starts 4 spaces in, except the rest of a line a block's closing tag ends and a line a block's tag opens.
+  const outside = (text: string, startsLine: boolean) => {
+    const cut = text.slice(0, Math.max(left, 0));
+    left -= cut.length;
+    if (!cut) return "";
+    return (startsLine ? "    " : "") + cut.replace(/\n(?!$)/g, "\n    ");
+  };
+  const parts: string[] = [];
+  let at = 0;
+  for (const m of note.matchAll(UNTRUSTED_BLOCK)) {
+    parts.push(outside(note.slice(at, m.index), at === 0 || note[at - 1] === "\n"));
+    const room = Math.max(left, MIN_BLOCK_CHARS);
+    const body = m[2]!.length > room ? `${m[2]!.slice(0, room)}\n[cut: the rest of this block is on the ticket]` : m[2]!;
+    left -= Math.min(m[2]!.length, room);
+    parts.push(`${m[1]}${body.replace(/^(?=#{1,6} |- \d\d:\d\d )/gm, "    ")}${m[3]}`);
+    at = m.index + m[0].length;
+  }
+  parts.push(outside(note.slice(at), at === 0 || note[at - 1] === "\n"));
+  return parts.join("");
+}
 
 /**
  * The batch as the CEO reads it: a header line, then one block per ticket (first-mentioned first, items in the order they
@@ -46,7 +79,7 @@ export function renderBatch(items: BatchItem[], windowMinutes: number): string {
     const list = groups.get(key)!;
     const first = list[0]!;
     const head = key === "" ? "No ticket" : `${first.ticketRef ?? "A ticket"}${first.ticketTitle ? ` "${first.ticketTitle}"` : ""}`;
-    const lines = list.map((it) => `- ${hhmm(it.at)} ${it.reason}${it.fromAgent ? ` (${it.fromAgent})` : ""}:\n${it.note.slice(0, MAX_ITEM_CHARS).replace(/^/gm, "    ")}`);
+    const lines = list.map((it) => `- ${hhmm(it.at)} ${it.reason}${it.fromAgent ? ` (${it.fromAgent})` : ""}:\n${renderNote(it.note)}`);
     return [`### ${head}`, ...lines].join("\n");
   });
   const n = items.length;
