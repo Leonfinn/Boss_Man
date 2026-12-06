@@ -43,6 +43,7 @@ const FIXED_SETTINGS_TABS = [
   "This server",
   "Devices and privacy",
   "Import and export",
+  "Delete a company",
   "Purpose and toggles",
 ];
 
