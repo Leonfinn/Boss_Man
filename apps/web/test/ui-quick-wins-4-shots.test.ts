@@ -149,7 +149,7 @@ describe.skipIf(!can)("UI quick wins 4 layout (BOS-1126)", () => {
       expect(await pencil.getAttribute("title")).toMatch(/Rename this column/);
       // The watchdog is a small pill on the line under the project name, inside the header, not floating beside it.
       const h1 = await page.locator(".page-head h1").first().boundingBox();
-      const pill = page.locator(".page-head .tag[aria-label='Watchdog health']");
+      const pill = page.locator(".page-head a.tag[href^='#/scrum-master/']");
       expect(await pill.count()).toBe(1);
       const pb = await pill.boundingBox();
       expect(pb!.y, "pill is below the name").toBeGreaterThan(h1!.y + h1!.height - 1);
