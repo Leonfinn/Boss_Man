@@ -13,6 +13,7 @@ import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -133,6 +134,42 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).not.toBe("blocked");
     expect(await released()).toEqual([`No longer held before review: ${ref(c.number)} is on main, so nothing holds this ticket any more.`]);
     expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+  });
+
+  it("a blocker's merge does not wake the held author to re-check its note, but still wakes a plain waiter (BOS-3752)", async () => {
+    // BOS-3583 was held behind four tickets and woken once per merge ("The owner acted (a ticket it is about merged)"); each run
+    // could only say "still held". The hold's own notes and the lift (return to review, or one "unblocked" wake) say it all.
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).stateNote).toContain("Held before review");
+    // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
+    const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "merged" });
+    const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, STALE_REASON)));
+
+    await ctx.db.update(tickets).set({ mergeCommit: "aaa1111", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "aaa1111" });
+    await ctx.scheduler.onTicketMerged(a.id);
+
+    // B is still held behind C: no re-check wake and its note is not marked out of date. (Its "Still held" line is posted.)
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await staleWakes(b.id)).toEqual([]);
+    expect((await row(b.id)).stateNoteStaleAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain("Still held:");
+    // The plain waiter is still asked to re-check: only the same-files hold is exempt.
+    expect(await staleWakes(w.id)).toHaveLength(1);
+
+    // The last merge lifts the hold: the one wake B gets is "unblocked", never a re-check on top of it.
+    await ctx.db.update(tickets).set({ mergeCommit: "ccc3333", mergedAt: new Date() }).where(eq(tickets.id, c.id));
+    await lineEvent(ctx.db, { id: c.id, companyId: ctx.co.company.id }, { event: "merged", commit: "ccc3333" });
+    await ctx.scheduler.onTicketMerged(c.id);
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+    expect(await staleWakes(b.id)).toEqual([]);
   });
 
   it("A sent back out of the merge line without merging: the sweep step lets B go", async () => {
