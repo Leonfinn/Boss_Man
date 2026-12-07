@@ -1,9 +1,11 @@
 // The merge train coordinator (BOS-1366, DR-059): pure rules, no database or runner. Who gets a seat and in what order, where each
 // member prepares, when it is stale, and when a failed check counts against it.
 import { describe, expect, it } from "vitest";
-import { MergeTrain, TRAIN_QUICK_RESTACK_MS, TRAIN_RESTACK_BACKOFF_MAX_MS, TRAIN_RESTACK_BACKOFF_MS, TRAIN_RESTACK_CAP } from "../src/services/merge-train.js";
+import { MergeTrain, TRAIN_QUICK_RESTACK_MS, TRAIN_RESTACK_BACKOFF_MAX_MS, TRAIN_RESTACK_BACKOFF_MS, TRAIN_RESTACK_CAP, TRAIN_UNPROVEN_CAP } from "../src/services/merge-train.js";
 
-const train = (seats = 3, clock = { t: 0 }) => new MergeTrain({ seats: () => seats, now: () => clock.t });
+// The rules below are about seats, bases and attribution, so these trains turn the unproven cap (BOS-3859) off by making it as big
+// as the seats; the cap has its own describe at the end.
+const train = (seats = 3, clock = { t: 0 }) => new MergeTrain({ seats: () => seats, now: () => clock.t, unprovenCap: () => seats });
 const prep = (tr: MergeTrain, id: string, base: string, commit: string) => tr.prepared(id, { base, commit, tree: `tree-${commit}` });
 
 describe("merge train: seats and order", () => {
@@ -462,5 +464,102 @@ describe("merge train: GitHub CI coverage (BOS-2360)", () => {
     expect(tr.ciFailure("c")).toBe("wait");
     tr.leave("b");
     expect(tr.ciFailure("c")).toBe("restack");
+  });
+});
+
+// BOS-3859: a member that leaves without landing makes every member behind it restack and drop its running check. On 6 Dec that
+// threw away about 630 of 877 slot-minutes of cancelled merge checks, in cascades of 2 to 4 checks. At most TRAIN_UNPROVEN_CAP
+// seated members may be unproven, so a leave costs one stacked check at most.
+describe("merge train: the unproven cap (BOS-3859)", () => {
+  const capped = (seats = 5, clock = { t: 0 }) => new MergeTrain({ seats: () => seats, now: () => clock.t });
+  const join = (tr: MergeTrain, ids: string[], priority = 1) => ids.forEach((id, i) => tr.join(id, { priority, place: 10 + i }));
+
+  it("holds the third ticket while two seated members are unproven, though seats are free", () => {
+    expect(TRAIN_UNPROVEN_CAP).toBe(2);
+    const tr = capped();
+    join(tr, ["a", "b", "c", "d"]);
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    expect(tr.queue()).toEqual(["c", "d"]);
+  });
+
+  it("seats the next ticket once a member's own check has passed, so the line keeps moving before anyone lands", () => {
+    const tr = capped();
+    join(tr, ["a", "b", "c", "d"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.seated("d")).toBe(false); // b and c are unproven
+    expect(tr.seatedIds()).toEqual(["a", "b", "c"]);
+  });
+
+  it("a member whose GitHub run is pending or failed still counts as unproven, and counts as proven once GitHub passed or accepted it", () => {
+    const tr = capped();
+    join(tr, ["a", "b", "c"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    tr.ciState("a", "A1", "pending");
+    expect(tr.seated("c")).toBe(false);
+    tr.ciState("a", "A1", "failed");
+    expect(tr.seated("c")).toBe(false);
+    tr.ciState("a", "A1", "passed");
+    expect(tr.seated("c")).toBe(true);
+    const tr2 = capped();
+    join(tr2, ["a", "b", "c"]);
+    tr2.seated("a");
+    prep(tr2, "a", "main0", "A1");
+    tr2.passed("a");
+    tr2.ciState("a", "A1", "accepted");
+    expect(tr2.seated("c")).toBe(true);
+  });
+
+  it("a leave ahead restacks only the one member stacked on it, not the whole line", () => {
+    const tr = capped();
+    join(tr, ["a", "b", "c", "d"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.leave("a"); // its check failed: sent back
+    expect(tr.stale("b")).toBe("ahead_left");
+    expect(tr.seated("c")).toBe(true); // c took the free seat and has not prepared on anything yet
+    expect(tr.stale("c")).toBeNull(); // nothing of c's was checked on the leaver
+    expect(tr.seatedIds()).toEqual(["b", "c"]);
+  });
+
+  it("a fix for the merge check (priority 0) is never held by the cap, and a held-back ticket keeps its place", () => {
+    const tr = capped();
+    join(tr, ["a", "b", "c"]);
+    expect(tr.seated("c")).toBe(false);
+    tr.join("fix", { priority: 0, place: 999 });
+    expect(tr.seated("fix")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b", "fix"]);
+    expect(tr.queue()).toEqual(["c"]);
+  });
+
+  it("does not change anything when seats are no more than the cap", () => {
+    const tr = capped(2);
+    join(tr, ["a", "b", "c"]);
+    tr.seated("a");
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    tr.landed("a");
+    expect(tr.seated("c")).toBe(true);
+  });
+
+  it("the empty-seat stall clock does not run on a seat the cap holds back on purpose", () => {
+    const clock = { t: 1000 };
+    const tr = capped(4, clock);
+    join(tr, ["a", "b", "c"]);
+    tr.seated("a");
+    expect(tr.facts()).toMatchObject({ seated: ["a", "b"], waiting: ["c"], emptySeatSince: null });
+    clock.t = 5000;
+    expect(tr.facts().emptySeatSince).toBeNull();
+    // Once a member has proven itself the next ticket takes the seat, so nothing sits idle.
+    tr.passed("a");
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.facts().emptySeatSince).toBeNull();
   });
 });

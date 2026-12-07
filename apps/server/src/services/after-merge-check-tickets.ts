@@ -95,7 +95,7 @@ export async function retieChecks(db: Db, buildId: string, oldRaw: unknown, opts
       out.push({ checkId: o.id, ref, from, to: null, folded: false, kept: true });
       continue;
     }
-    const why = `Cancelled by Boss Man (BOS-3036). ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
+    const why = `Cancelled by Boss Man. ${gone} when its criteria were replaced, so there is nothing left for this check to report.`;
     // A check closed between the read above and here (409) is simply not reported as cancelled by this edit.
     const closed = await moveTicket(db, o.id, "done", { from: ["backlog", "ready", "blocked", "in_progress", "review"], outcome: "cancelled", note: why, overLimit: true, internal: true, now, fields: { checksCriterion: null, stateNote: why, stateNoteAt: now } }).then(
       () => true,
@@ -210,19 +210,19 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     }
     const why = longWatchPhrase(text) ? "needs a watch of a day or more" : eventWatchPhrase(text) ? "waits on a future event" : "can only be checked on live work";
     const body = [
-      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${merged ? `the criterion was set on ${ref} after its merge (BOS-3016)` : `${ref} was opened (BOS-2643, BOS-2797)`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
+      `**Why:** criterion ${n} of ${ref} ("${t.title}") ${why} ("${phrase}"), so Boss Man opened it as this check ticket when ${merged ? `the criterion was set on ${ref} after its merge` : `${ref} was opened`}. ${ref} can then close once it is live, and this ticket keeps the watch.`,
       "",
       ...(opts.suggested ? [`**Suggested assignee:** ${opts.suggested} (named by the closing agent; the CEO decides).`, ""] : []),
       `**Done when:** ${text}`,
       "",
-      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`} (DR-080). The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
+      `${merged ? `${ref} has merged, so Boss Man keeps this ticket in Watching` : `This ticket waits on ${ref}'s merge; Boss Man then moves it to Watching by itself`}. The watch starts once ${ref} is live. When the watch is over or the event has happened, close it with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>"): Boss Man writes it on criterion ${n} of ${ref} ([${ref}](#/tickets/${t.id})). With nothing reported, Boss Man closes it at the watch end as not observed, which is not a fail.`,
     ].join("\n");
     const c = await work.createTicket(t.projectId, { title: fitTitle(`Watch for ${ref} criterion ${n}: ${text}`), body, risk: t.risk ?? "medium", size: 1, state: "backlog", featureId: null, createdByAgentId: opts.byAgentId, noCode: true, acceptanceCriteria: [text] });
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
-    await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes (BOS-3016)." : undefined }, opts.byAgentId);
+    await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes." : undefined }, opts.byAgentId);
     // DR-080: a build not merged yet is a real blocker (Blocked, with the waits-on link); a merged one makes this a watch.
-    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching (BOS-3016, DR-080)` : `Boss Man: waits on ${ref}'s merge (BOS-2643)`, now: new Date() });
+    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching` : `Boss Man: waits on ${ref}'s merge`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
@@ -301,8 +301,8 @@ export async function splitStuckWatches(db: Db, work: Work, opts: { log?: (line:
     if (!made.length) continue;
     const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
     const checks = made.map((m) => m.ref);
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This build sat Blocked on ${made.map((m) => `criterion ${m.criterion}'s watch ("${m.phrase}")`).join(" and ")} with no check ticket, so Boss Man opened ${checks.join(", ")} for it (BOS-3016). It closes by itself once it is live, and the check reports here.`, detail: { key, checks: made.map((m) => m.id) } });
-    opts.log?.(`BOS-3016 one-time split: ${ref} (${t.id}) criteria ${made.map((m) => m.criterion).join(", ")} -> check ${checks.join(", ")}`);
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This build sat Blocked on ${made.map((m) => `criterion ${m.criterion}'s watch ("${m.phrase}")`).join(" and ")} with no check ticket, so Boss Man opened ${checks.join(", ")} for it. It closes by itself once it is live, and the check reports here.`, detail: { key, checks: made.map((m) => m.id) } });
+    opts.log?.(`one-time split:${ref} (${t.id}) criteria ${made.map((m) => m.criterion).join(", ")} -> check ${checks.join(", ")}`);
     touched.push({ ticketId: t.id, ref, checks });
   }
   return touched;
@@ -318,7 +318,7 @@ export const longWatchNote = (checks: readonly LongWatchCheck[]): string =>
         .map(
           (c) =>
             (c.joined
-              ? `Criterion ${c.criterion} needs a watch ("${c.phrase}"), and open check ticket ${c.ref} (${c.id}) already waits on that event, so Boss Man added it there as one more criterion instead of opening another check (BOS-2855); it waits on this ticket's merge too, this ticket can close once it is live, and the check reports criterion ${c.criterion}'s own result here.`
+              ? `Criterion ${c.criterion} needs a watch ("${c.phrase}"), and open check ticket ${c.ref} (${c.id}) already waits on that event, so Boss Man added it there as one more criterion instead of opening another check; it waits on this ticket's merge too, this ticket can close once it is live, and the check reports criterion ${c.criterion}'s own result here.`
               : `Criterion ${c.criterion} needs a watch ("${c.phrase}"), so Boss Man opened it as check ticket ${c.ref} (${c.id}), which waits on this ticket's ${c.afterMerge ? "close (Boss Man closes this ticket once it is live and only its check tickets are left)" : "merge; this ticket can close once it is live"}, and the check reports its result here.`) +
             (isEventPhrase(c.phrase) ? ` It ends ${EVENT_WATCH_DAYS} days after go-live${c.joined ? " (of the last build it holds)" : ""}: if the event hasn't happened by then, Boss Man closes it as "${EVENT_WATCH_NOT_OBSERVED}" (a pass, not a fail).` : ""),
         )

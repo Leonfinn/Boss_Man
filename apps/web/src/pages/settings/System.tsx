@@ -731,7 +731,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
             <li key={run.runId} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "baseline" }}>
               <strong title={run.agent ?? undefined}>{run.agent ? run.agent.split(/\s+[-–]\s+/)[0] : "An agent"}</strong>
               <span className="muted">
-                {run.ticket ? `${run.ticket}${run.ticketTitle ? `: ${run.ticketTitle}` : ""}` : "no ticket"} · {run.askAt ? `Boss Man asks it to finish at ${atTime(run.askAt)}` : `asked to wrap up ${run.sinceWrapUpMinutes} min ago`}
+                {run.ticket ? `${run.ticket}${run.ticketTitle ? `: ${run.ticketTitle}` : ""}` : "no ticket"} · {run.askAt ? `Boss Man asks it to finish at ${atTime(run.askAt)}` : `asked to wrap up ${run.sinceWrapUpMinutes} min ago${run.gotMessage === false ? ", hasn't received the message yet" : ""}`}
                 {step ? ` · running ${step.title} for ${step.sinceMinutes} min` : ""}
               </span>
               {onCard ? (
@@ -741,7 +741,7 @@ export function WrapUpRuns({ s, busy, onStop }: { s: WrapUpStatus; busy: boolean
               ) : run.gotMessage ? (
                 <span className="tag grey" title="It has the message and is saving its work.">Finishing up</span>
               ) : step ? (
-                <span className="tag grey" title={`It is running ${step.title}. Some agents can only read the wrap-up message when this step ends, so if you want it to stop now use Stop this run.`}>In a long step: it will stop when this step ends</span>
+                <span className="tag grey" title={`It is running ${step.title}. Some agents can only read the wrap-up message when this step ends; Boss Man ends the step within 2 minutes of the ask so they can. If you want it to stop right now, use Stop this run.`}>In a long step: it will stop when this step ends</span>
               ) : (
                 <span className="tag grey">Working</span>
               )}
@@ -886,7 +886,7 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man switches a company's runner to a new version, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
@@ -1229,7 +1229,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         {d.runnerPolicy && (
           <>
             <p style={{ fontSize: 14, margin: 0 }} data-testid="check-runner-split">
-              Company runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
+              Runner: <strong>{policyLine(d.runnerPolicy, d.slots)}</strong>.
             </p>
             <SlotSplitFields value={v.policy} onChange={(policy) => setEdit({ ...v, policy })} slots={Number.isInteger(n) && n >= 1 ? n : 1} idPrefix="check-runner" />
           </>

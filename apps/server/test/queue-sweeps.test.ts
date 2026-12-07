@@ -920,7 +920,12 @@ describe("stalled runs (R32)", () => {
     ctx.advance(2 * 60_000);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(1);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
-    expect(await ctx.alerts()).toHaveLength(1);
+    const open = await ctx.alerts();
+    const kinds = open.map((d) => (JSON.stringify(d).match(/"kind":"(stalled_run|hung_run)"/) ?? [])[1]);
+    expect(kinds.filter((k) => k === "stalled_run")).toHaveLength(1);
+    // BOS-3528: a person's "Keep waiting" holds the hung stop off for one hung limit (30 min) from the answer, no longer
+    // keepWaitingMs + limit, so the stop lands in the same pass as the card asking again.
+    expect(kinds.filter((k) => k === "hung_run")).toHaveLength(1);
   });
 
   it("closes the alert when the run's ticket is already done", async () => {

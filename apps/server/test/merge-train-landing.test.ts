@@ -91,7 +91,7 @@ function fakeGit() {
   return g;
 }
 
-async function setup(opts: { train?: boolean; features?: string[]; slots?: number } = {}) {
+async function setup(opts: { train?: boolean; features?: string[]; slots?: number; unprovenCap?: number } = {}) {
   await shared.reset();
   resetTrains();
   const { db } = shared;
@@ -130,6 +130,8 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   }, opts.features ?? ["carried-check", "check-jobs", "merge-base", "merge-pin"]);
   await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
+  // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted unless a test asks for the real one.
+  await db.insert(settings).values({ key: "merge_train_unproven_cap", value: opts.unprovenCap ?? 20 });
   if (opts.train !== false) await db.insert(settings).values({ key: "merge_train", value: true });
   const ticket = async (name: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: `Ticket ${name}`, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
@@ -221,6 +223,23 @@ describe("merge train landings (BOS-1366)", () => {
     // One check each: a landing ahead spoiled nothing behind it.
     expect([...c.runs.values()]).toEqual([1, 1, 1]);
     expect(c.git.seen.filter((s) => s.phase === "finish").every((s) => !!s.expectBase)).toBe(true);
+  });
+
+  it("the unproven cap (BOS-3859): C gets no seat and no check while A and B are both unproven, then is checked on A and B and lands in order", async () => {
+    const c = await setup({ unprovenCap: 2 });
+    const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+    await approveInOrder(c, [a, b]);
+    await c.approve(d);
+    // C waits for a seat though a third check slot is free: nothing of C is prepared, and no check job exists for it.
+    expect(await c.waitFor(async () => (await c.events(d, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
+    expect(c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "C")).toBe(false);
+    expect((await c.db.select().from(checkJobs)).length).toBe(2);
+    // Once A's check passes C takes the seat (stacked on B), is checked once, and the three land in order.
+    const stop = c.runJobs(() => false);
+    expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
+    stop();
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
+    expect([...c.runs.values()]).toEqual([1, 1, 1]);
   });
 
   it("a real failure in the middle: B is sent back after one re-run, C restacks onto A and lands", async () => {

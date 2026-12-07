@@ -181,12 +181,12 @@ describe("a move", () => {
     expect(s.t.calls).toEqual([]);
   });
 
-  test("a release missing an image (like beta.1, no updater) is refused with the name", async () => {
+  test("a release missing an image (like beta.1, no updater) is refused in plain words", async () => {
     const s = await setup({ release: rel({ images: (rel().images as unknown[]).slice(0, 4) }) });
     await s.call("POST", "/move", ins());
     await s.u.idle();
     expect(s.state.get().error?.code).toBe("incomplete_release");
-    expect(s.state.get().error?.message).toMatch(/boss-man-updater/);
+    expect(s.state.get().error?.message).toMatch(/isn't complete yet \(a part is missing\), so nothing was changed/);
     expect(s.t.calls).toEqual([]);
   });
 

@@ -15,9 +15,14 @@ const PROVIDERS: Array<[string, string]> = [
   ["openrouter", "OpenRouter"],
   ["ollama", "Ollama"],
   ["synthetic", "Synthetic"],
+  ["google", "Google"],
 ];
-/** Mirrors the server's rule: a subscription is only a Claude, ChatGPT, Ollama Cloud or Synthetic plan. */
-const providerFits = (kind: string, provider: string) => kind !== "subscription" || provider === "anthropic" || provider === "openai" || provider === "ollama" || provider === "synthetic";
+/**
+ * Mirrors the server's rule: a subscription is only a Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI plan, and
+ * Google is only ever a subscription (signed in to on the runner, BOS-3379).
+ */
+const providerFits = (kind: string, provider: string) =>
+  provider === "google" ? kind === "subscription" : kind !== "subscription" || provider === "anthropic" || provider === "openai" || provider === "ollama" || provider === "synthetic";
 
 export function Funding({ company, onChanged }: { company: Company; onChanged: () => void }) {
   const sources = usePoll((signal) => api<FundingSource[]>("/api/funding-sources", { signal }), 30_000, "sources");
@@ -112,6 +117,7 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
               <li>Subscription + Anthropic: a Claude Pro or Max plan, run with a setup-token (<code>CLAUDE_CODE_OAUTH_TOKEN</code>).</li>
               <li>Subscription + OpenAI: a ChatGPT plan, used by Codex agents.</li>
               <li>Subscription + Ollama or Synthetic: an Ollama Cloud or Synthetic plan, used by OpenCode agents.</li>
+              <li>Subscription + Google: a Google AI plan, used only by Antigravity agents through Google's own tool on the runner. Add it, then press Sign in to Google on its card below; nothing goes in Secrets.</li>
               <li>API kinds: a key from that provider (Anthropic, OpenAI).</li>
               <li>
                 Amazon Bedrock (API kinds only): add three credentials with "Other": <code>CLAUDE_CODE_USE_BEDROCK</code> = 1, <code>AWS_REGION</code> and <code>AWS_BEARER_TOKEN_BEDROCK</code> (a Bedrock API key). Name models as Bedrock IDs, e.g. <code>us.anthropic.claude-sonnet-4-6</code>.
@@ -159,12 +165,12 @@ export function Funding({ company, onChanged }: { company: Company; onChanged: (
   );
 }
 
-/** Each project's budget (Funding → Budgets, BOS-1018): the same figures the project's Budget tab shows. */
+/** Each project's budget (Funding → Caps, BOS-1018): the same figures the project's Budget tab shows. */
 export function ProjectBudgets({ company }: { company: Company }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${company.id}/projects`, { signal }), 60_000, `settings-budgets-${company.id}`);
   const rows = (projects.data ?? []).filter((p) => !p.archivedAt);
   return (
-    <Section id="budgets-h" title="Budgets">
+    <Section id="budgets-h" title="Caps per project">
       <p className="muted" style={{ fontSize: 14 }}>
         What each project has cost on API and credit runs (list-price estimates, not a bill), and its cap per task and per month. Runs paid from a subscription are left out of the dollar figures. Set a project's caps on its Config tab.
       </p>

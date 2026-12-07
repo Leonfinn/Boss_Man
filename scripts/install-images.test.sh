@@ -17,6 +17,9 @@
 # BOS-2804: after the runner check it starts a second install (project "<project>b", own ports, front subnet and network) beside the
 # first, checks both answer and share no container name or pack volume, removes the second by its install label, and checks the first
 # and its runner are untouched.
+# BOS-3838: last of all it runs the guide's backup and restore commands as written (the restore drill, read out of the guide's own code
+# blocks): made-up rows, a fresh backup, the keys archive, the copied backups, then steps 1 to 5 on a fresh third install, and checks the
+# rows, the keys and /api/health. Each command prints works or fails with its seconds; the ::notice line at the end has them all.
 # SC2015: ok and bad only print and set a flag, so "test && ok || bad" cannot run both. SC2317: cleanup runs from the EXIT trap.
 # SC2119/SC2120: inst passes its arguments on to the install script, and is called with none (the defaults) and with some.
 # shellcheck disable=SC2015,SC2317,SC2119,SC2120
@@ -196,6 +199,16 @@ if [ -x "$(command -v node)" ]; then
   else bad "the UPDATER_SPEC_ENV check missed BOSSMAN_IMAGE_INSTALL on a copy with it set (exit $rrc): $rout"; fi
 else bad "no node to check docker-compose.images.yml's UPDATER_SPEC_ENV block against the updater"; fi
 
+# BOS-3838: the guide's backup and restore commands, read out of its own code blocks. The merge check runs this part (no Docker needed), so a
+# guide edit that adds, drops or rewords one of the seven commands fails here and not only in the real half's restore drill at the end.
+guide=docs/35-install-from-images.md
+drill_cmds="$(awk '/^### Daily database backup, copy-off and restore/{s=1;next} /^### /{s=0} s&&/^[[:space:]]*```/{f=!f;next} s&&f{sub(/^[[:space:]]+/,"");print}' "$guide")"
+pick() { local n; n="$(printf '%s\n' "$drill_cmds" | grep -cE -- "$1")"; [ "$n" = 1 ] || { echo "FAIL restore drill: the guide has $n commands matching '$1', this test expects exactly 1 (the guide's backup and restore steps changed: update the drill)" >&2; return 1; }; printf '%s\n' "$drill_cmds" | grep -E -- "$1"; }
+c_keys="$(pick 'tar czf -')" && c_cp="$(pick 'docker compose .* cp backup:/backups')" && c_setup="$(pick 'run --rm setup$')" \
+  && c_untar="$(pick 'tar xzpf')" && c_dbup="$(pick 'up -d db$')" && c_load="$(pick '^gunzip -c .*exec -T db psql')" && c_up="$(pick 'docker compose .* up -d$')" \
+  || { bad "restore drill: could not find all seven backup and restore commands in the guide"; exit 1; }
+[ "$(printf '%s\n' "$drill_cmds" | grep -c .)" = 7 ] && ok "the guide's backup and restore section has the 7 commands the restore drill runs, each found once" || { bad "the guide's backup and restore section has $(printf '%s\n' "$drill_cmds" | grep -c .) commands, not 7 (a new command needs a place in the restore drill)"; exit 1; }
+
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   echo "skip: real install (set INSTALL_RELEASE_JSON to run it)"
@@ -206,7 +219,10 @@ docker info >/dev/null 2>&1 || { bad "INSTALL_RELEASE_JSON is set but there is n
 GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-example/boss-man}" scripts/render-image-env.sh "$INSTALL_RELEASE_JSON" ${INSTALL_REGISTRY:+"$INSTALL_REGISTRY"} > "$T/real.env" || { bad "images.env from release.json"; exit 1; }
 P="bminstall$$"
 P2="${P}b"
+# BOS-3838: a third install, the restore drill's fresh machine (see the drill block at the end).
+P3="${P}c"
 second_up=0
+third_up=0
 {
   cat "$T/real.env"
   # The updater only starts on a release number like 0.1.0 or 0.1.0-beta.1; the CI release.json says "ci". Later lines win.
@@ -285,15 +301,30 @@ remove_second() {
   } >> "$T/removal2.log" 2>&1
   second_up=0
 }
+# BOS-3838: the restore drill's install, removed the same way as the second (updater and launcher first, then the rest by label).
+remove_third() {
+  {
+    docker rm -f "${P3}-updater" "${P3}-launcher"
+    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f
+    docker ps -aq --filter "label=com.bossman.install=$P3" | xargs -r docker rm -f
+  } >> "$T/removal3.log" 2>&1 || true
+  dc3 down -v --remove-orphans > "$T/down3.log" 2>&1
+  {
+    docker volume ls -q --filter "label=com.bossman.install=$P3" | xargs -r docker volume rm
+    docker volume ls -q --filter "name=^${P3}_" | xargs -r docker volume rm
+  } >> "$T/removal3.log" 2>&1
+  third_up=0
+}
 cleanup() {
   rc=$?
-  # A second install that was started and not yet removed (the test stopped early) goes first, by its own label.
+  # A second or third install that was started and not yet removed (the test stopped early) goes first, by its own label.
   [ "$second_up" = 1 ] && remove_second
+  [ "$third_up" = 1 ] && remove_third
   guide_removal
   # The guide's two look-only listings, plus this install's runners and guards (by its label), plus any unlabelled one: all must be empty.
   # The second install (BOS-2804) is counted by its own label too.
-  left_c="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker ps -a --format '{{.Names}}' --filter label=boss-man.launcher=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.launcher=1; docker ps -a --format '{{.Names}}' --filter label=boss-man.netguard=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.netguard=1)"
-  left_v="$(docker volume ls -q --filter "name=${P}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "label=com.bossman.install=$P"; docker volume ls -q --filter name=boss-man-claude-pack)"
+  left_c="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker ps -a --format '{{.Names}}' --filter label=boss-man.launcher=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.launcher=1; docker ps -a --format '{{.Names}}' --filter label=boss-man.netguard=1 --filter "label=com.bossman.install=$P"; unlabelled_ids boss-man.netguard=1)"
+  left_v="$(docker volume ls -q --filter "name=${P}_"; docker volume ls -q --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P3}_"; docker volume ls -q --filter "label=com.bossman.install=$P"; docker volume ls -q --filter name=boss-man-claude-pack)"
   if [ -n "$left_c$left_v" ]; then
     bad "removal left behind (containers: ${left_c//$'\n'/ }; volumes: ${left_v//$'\n'/ })"
     # Say why: the output of down, every container left on the host with its labels, and who still mounts each leftover volume.
@@ -462,6 +493,110 @@ fi
 [ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
+
+# BOS-3838: the restore drill. docs/35-install-from-images.md, "Daily database backup, copy-off and restore", gives copy-and-paste Docker
+# commands; this runs each one AS WRITTEN (read out of the guide's own code blocks, so a change to the guide changes what is run), with
+# made-up data only. Two changes to the text, both named: the volume prefix "boss-man_" becomes this test's project, and the example
+# backup file name becomes the real one. The steps are the guide's, in its order:
+#   backup side, on the first install (made-up rows, a fresh backup of them by the real backup service): keys archive, copy backups;
+#   restore side, on a fresh third install in its own folder: run --rm setup, tar xzpf over the keys, up -d db, gunzip | exec -T db psql,
+#   up -d. Then the made-up rows must be back, the keys must be the saved ones and the restored server must answer /api/health.
+# Each step prints works or fails and its seconds, the last line is one ::notice annotation with all of them (read it on the run's summary
+# page), and a failure fails this test. The wait for the database between steps 3 and 4 stands in for the owner reading the guide: the
+# guide gives no wait, and a fresh database takes seconds to be ready (the seconds are printed, so a guide that needs a wait can be told).
+echo "--- restore drill: the guide's backup and restore commands, as written (BOS-3838)"
+drill_steps=""
+# drill_run <name> <folder> <project> <command>: runs one guide command in its folder under its project, logs it, prints works or fails.
+drill_run() {
+  local name="$1" dir="$2" proj="$3" cmd="$4" t0=$SECONDS rc=0 log
+  log="$T/drill-${name// /-}.log"
+  ( cd "$dir" && COMPOSE_PROJECT_NAME="$proj" bash -o pipefail -c "$cmd" ) > "$log" 2>&1 || rc=$?
+  local secs=$((SECONDS - t0))
+  if [ "$rc" = 0 ]; then ok "restore drill, $name: works as written (${secs}s)"; drill_steps="${drill_steps}${name}: works ${secs}s; "
+  else bad "restore drill, $name: fails, exit $rc: $(tail -n 8 "$log" | tr '\n' ' ' | cut -c1-500)"; drill_steps="${drill_steps}${name}: FAILS; "; fi
+  return "$rc"
+}
+# psql_in <dc function> <sql>: one value from that install's database, no headers.
+psql_in() { "$1" exec -T db psql -U bossman -d bossman -v ON_ERROR_STOP=1 -tA -c "$2"; }
+# Made-up rows, then a fresh backup of them by the real backup service: remove the day's file and restart it, and it dumps at once.
+dc exec -T db psql -U bossman -d bossman -v ON_ERROR_STOP=1 -c "create table restore_drill_marker (id int primary key, note text); insert into restore_drill_marker select g, 'made-up row ' || g from generate_series(1,3) g;" > "$T/drill-seed.log" 2>&1 || { cat "$T/drill-seed.log"; bad "restore drill: could not make the made-up rows"; exit 1; }
+count_tables="select count(*) from information_schema.tables where table_schema = 'public'"
+marker_sum="select md5(string_agg(id || note, ',' order by id)) from restore_drill_marker"
+tables_before="$(psql_in dc "$count_tables" | tr -d '[:space:]')"
+marker_before="$(psql_in dc "$marker_sum" | tr -d '[:space:]')"
+{ [ -n "$tables_before" ] && [ -n "$marker_before" ]; } && ok "restore drill: made-up rows in the first install's database ($tables_before tables)" || bad "restore drill: could not read the first install's counts"
+dc exec -T backup bash -c 'rm -f -- /backups/daily-*' > "$T/drill-backup.log" 2>&1 && dc restart backup >> "$T/drill-backup.log" 2>&1 || { cat "$T/drill-backup.log"; bad "restore drill: could not restart the backup service"; exit 1; }
+deadline=$((SECONDS + 120))
+while ! dc exec -T backup bash -c 'ls -1 /backups/daily-*.sql.gz' > "$T/drill-backup.log" 2>&1; do
+  [ "$SECONDS" -lt "$deadline" ] || { dc logs --tail 20 backup; bad "restore drill: the backup service made no daily file within 2 minutes"; exit 1; }
+  sleep 2
+done
+ok "restore drill: the backup service made a fresh daily backup of them"
+# Backup side, in the first install's folder (the one the install script made), under the first install's project.
+drill_run "keys archive" "$T/install" "$P" "$(printf '%s' "$c_keys" | sed "s/boss-man_/${P}_/g")" || exit 1
+[ "$(stat -c %a "$T/install/boss-man-keys.tgz")" = 600 ] && ok "restore drill: the keys archive is readable only by its owner (mode 600)" || bad "restore drill: keys archive mode is $(stat -c %a "$T/install/boss-man-keys.tgz")"
+keys_list="$(tar tzf "$T/install/boss-man-keys.tgz")"
+{ echo "$keys_list" | grep -q 'config/master.key' && echo "$keys_list" | grep -q 'db-secret/db_password'; } && ok "restore drill: the keys archive holds the master key and the database password" || bad "restore drill: keys archive holds: $(echo "$keys_list" | tr '\n' ' ')"
+drill_run "copy backups" "$T/install" "$P" "$c_cp" || exit 1
+bk_file="$(find "$T/install/boss-man-backups" -maxdepth 1 -name 'daily-*.sql.gz' | sort | tail -n1)"
+[ -n "$bk_file" ] && [ "$(gunzip -c "$bk_file" | grep -c restore_drill_marker)" -gt 0 ] && ok "restore drill: the copied backup holds the made-up rows ($(wc -c < "$bk_file") bytes)" || { bad "restore drill: the copied backup is missing or lacks the made-up rows ($bk_file)"; exit 1; }
+bk_name="$(basename "$bk_file")"
+c_load="$(printf '%s' "$c_load" | sed "s#boss-man-backups/daily-[0-9-]*\.sql\.gz#boss-man-backups/$bk_name#")"
+case "$c_load" in *"boss-man-backups/$bk_name"*) ;; *) bad "restore drill: the guide's restore line names no boss-man-backups/daily-... file to replace"; exit 1 ;; esac
+# Restore side: a fresh machine is a new folder with the two release files and the two copies, under a new project.
+mkdir -p "$T/restore"
+cp docker-compose.images.yml "$T/restore/docker-compose.images.yml"
+{
+  cat "$T/run.env"
+  echo "BOSSMAN_HOST_PORT=$((base_port + 20))"
+  echo "BOSSMAN_PORTAL_HOST_PORT=$((base_portal + 20))"
+  echo "BOSSMAN_RUNNER_NETWORK=${P3}_default"
+  echo "BOSSMAN_FRONT_SUBNET=172.30.1.32/28"
+  echo "BOSSMAN_FRONT_RANGE=172.30.1.40/29"
+  echo "BOSSMAN_FRONT_PROXY_IP=172.30.1.34"
+} > "$T/restore/images.env"
+cp "$T/install/boss-man-keys.tgz" "$T/restore/boss-man-keys.tgz"
+cp -a "$T/install/boss-man-backups" "$T/restore/boss-man-backups"
+dc3() { docker compose -p "$P3" --env-file "$T/restore/images.env" -f docker-compose.images.yml --profile images "$@"; }
+sums3() { docker run --rm --network none --user 1000:1000 -v "${P3}_config:/c:ro" -v "${P3}_db-secret:/d:ro" --entrypoint sh "$limg" -c 'cat /c/master.key /d/db_password' | sha256sum; }
+restore_t0=$SECONDS
+third_up=1
+drill_run "restore 1 make the volumes" "$T/restore" "$P3" "$(printf '%s' "$c_setup" | sed "s/boss-man_/${P3}_/g")" || exit 1
+new_sum="$(sums3)"
+drill_run "restore 2 put the saved keys back" "$T/restore" "$P3" "$(printf '%s' "$c_untar" | sed "s/boss-man_/${P3}_/g")" || exit 1
+saved_sum="$(sums3)"
+{ [ "$saved_sum" = "$sum1" ] && [ "$new_sum" != "$saved_sum" ]; } && ok "restore drill: the new key was replaced by the saved one (the key files match the first install's)" || bad "restore drill: key files after step 2 do not match the first install's (or setup made no new key)"
+drill_run "restore 3 start the database" "$T/restore" "$P3" "$c_dbup" || exit 1
+# The wait the guide does not give: a fresh database runs its first-start setup (the init process, then a restart) before it takes the restore.
+db_t0=$SECONDS; deadline=$((SECONDS + 120))
+while [ "$(dc3 logs db 2>&1 | grep -c 'database system is ready to accept connections')" -lt 2 ] || ! dc3 exec -T db pg_isready -U bossman -d bossman > "$T/drill-ready.log" 2>&1; do
+  [ "$SECONDS" -lt "$deadline" ] || { dc3 logs --tail 20 db; bad "restore drill: the restored database did not become ready within 2 minutes"; exit 1; }
+  sleep 1
+done
+db_wait=$((SECONDS - db_t0))
+ok "restore drill: the new database was ready to take the restore ${db_wait}s after step 3 returned (the guide gives no wait)"
+load_t0=$SECONDS
+drill_run "restore 4 load the backup" "$T/restore" "$P3" "$c_load" || exit 1
+load_s=$((SECONDS - load_t0))
+[ "$(grep -c 'ERROR' "$T/drill-restore-4-load-the-backup.log")" = 0 ] && ok "restore drill: step 4 printed no error lines" || bad "restore drill: step 4 printed errors: $(grep 'ERROR' "$T/drill-restore-4-load-the-backup.log" | head -n 3 | tr '\n' ' ' | cut -c1-400)"
+tables_after="$(psql_in dc3 "$count_tables" | tr -d '[:space:]')"
+marker_after="$(psql_in dc3 "$marker_sum" | tr -d '[:space:]')"
+{ [ "$tables_after" = "$tables_before" ] && [ "$marker_after" = "$marker_before" ]; } && ok "restore drill: after step 4 the restored database has the same $tables_after tables and the same made-up rows" || bad "restore drill: after step 4 tables $tables_after (was $tables_before), made-up rows $marker_after (was $marker_before)"
+drill_run "restore 5 start everything" "$T/restore" "$P3" "$c_up" || exit 1
+deadline=$((SECONDS + ${INSTALL_WAIT_SECONDS:-300}))
+while ! curl -fs -o /dev/null "http://127.0.0.1:$((base_port + 20))/api/health"; do
+  [ "$SECONDS" -lt "$deadline" ] || { docker ps -a --format '{{.Names}} {{.Status}}' | tr '\n' ';'; echo; for c in "${P3}-updater" "${P3}-launcher" "${P3}-server-blue"; do echo "--- $c"; docker logs --tail 12 "$c" 2>&1 | cut -c1-260; done; bad "restore drill: the restored server did not answer /api/health in time"; exit 1; }
+  sleep 3
+done
+restore_s=$((SECONDS - restore_t0))
+ok "restore drill: the server made by step 5 answers /api/health on the restored data (all five steps ${restore_s}s, step 4 alone ${load_s}s)"
+marker_final="$(psql_in dc3 "$marker_sum" | tr -d '[:space:]')"
+[ "$marker_final" = "$marker_before" ] && ok "restore drill: the made-up rows are still there after the server started and migrated" || bad "restore drill: made-up rows after step 5: $marker_final (was $marker_before)"
+[ "$(sums3)" = "$sum1" ] && ok "restore drill: the restored install runs on the saved keys" || bad "restore drill: the restored install's key files differ from the saved ones"
+echo "restore drill: ${drill_steps}"
+echo "::notice title=restore drill (BOS-3838)::${drill_steps}backup file $(wc -c < "$bk_file") bytes; database ready ${db_wait}s after step 3; step 4 ${load_s}s; steps 1 to 5 plus wait ${restore_s}s; $(uname -m)"
+remove_third
+[ -z "$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker volume ls -q --filter "name=^${P3}_")" ] && ok "restore drill: the third install was removed, nothing of it left" || bad "restore drill: the third install left something behind"
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
 exit "$fail"
