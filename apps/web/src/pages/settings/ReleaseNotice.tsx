@@ -23,14 +23,14 @@ export type ReleaseWatchView =
 /** What the updater is doing, in words for the owner. A stage not listed reads as "working". */
 const STAGE_WORDS: Record<string, string> = {
   verifying: "Checking the release's signature",
-  pulling: "Downloading the new version",
+  pulling: "Downloading the update",
   "installing-pack": "Getting Claude Code ready",
   "backing-up": "Backing up the database",
   migrating: "Updating the database",
-  "starting-colour": "Starting the new version beside the old one",
-  "handing-over": "Handing over to the new version",
+  "starting-colour": "Starting the update beside the old one",
+  "handing-over": "Handing over to the update",
   flipping: "Switching over",
-  soaking: "Watching the new version. It goes back to the old one by itself if anything looks wrong (about 15 minutes)",
+  soaking: "Watching the update. It goes back to the old one by itself if anything looks wrong (about 15 minutes)",
   "stopping-old": "Stopping the old version",
   "updating-updater": "Finishing up",
 };
@@ -87,7 +87,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
       )}
       {running && up && (
         <p role="status" style={{ fontSize: 14 }}>
-          Installing {up.version ?? "the new release"}: {STAGE_WORDS[up.stage]}. You can leave this page; the page may blink once when the new version takes over.
+          Installing {up.version ?? "the update"}: {STAGE_WORDS[up.stage]}. You can leave this page; the page may blink once when the update takes over.
         </p>
       )}
       {v.available && !running && install && v.install?.linked && (
@@ -96,7 +96,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
             Install {v.available.version}
           </button>
           <p className="muted" style={{ fontSize: 13, margin: "4px 0 0" }}>
-            Backs up the database first, switches over without stopping the page, and goes back by itself if the new version misbehaves.
+            Backs up the database first, switches over without stopping the page, and goes back by itself if the update misbehaves.
           </p>
         </div>
       )}

@@ -15,6 +15,7 @@ import { Loader } from "../components/Loader";
 import { statusLineText, type StatusLine } from "./MergeQueue";
 import { hashQuery, useHasCode, usePoll } from "../hooks";
 import { useWheelToPage } from "../wheel-to-page";
+import { SidewaysBar } from "../components/SidewaysBar";
 import { DRAFT_CHANGED, clearDraft, readDraftJson, saveFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { away } from "../server-watch";
@@ -31,6 +32,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
 import { GuideLink } from "../guide-links";
@@ -669,7 +671,7 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
   );
 }
 
-function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const titleRef = useRef<HTMLAnchorElement>(null);
@@ -774,6 +776,13 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
           )}
         </span>
       )}
+      {/* BOS-3527: an In progress card with no run going says so, plainly; the pulsing "working" line below is only for a live run. The cases above and the quota/check/stuck notes already say why. */}
+      {t.systemState === "in_progress" && !isWorkingNow(t) && !t.wipExempt && !t.quotaHeldUntil && !t.ownCheck && !t.looksStuck && !t.recurring && !t.waitingOnOwner && (
+        <span className="state-line" data-testid="board-idle-note">
+          <span className="ico" aria-hidden="true">○</span>
+          <span>Nobody is working on it now: {idleReason(t, (n) => ticketRef(prefix, n) ?? `#${n}`)}.</span>
+        </span>
+      )}
       {t.nextUp && t.systemState === "ready" && (
         <span className="state-line" data-testid="board-next-up-note">
           <span className="ico" aria-hidden="true">→</span>
@@ -781,12 +790,19 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
         </span>
       )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
-      {t.featureTitle && (
-        <span className="fchip" title={t.featureTitle}>
-          <b>Feature</b>
-          <span>{t.featureTitle}</span>
-        </span>
-      )}
+      {/* BOS-3600: the chip opens its feature; the name wraps in full, so no tooltip is needed. */}
+      {t.featureTitle &&
+        (t.featureId && companyId ? (
+          <a className="fchip" href={`#/features/${companyId}/${t.featureId}`}>
+            <b>Feature</b>{" "}
+            <span>{t.featureTitle}</span>
+          </a>
+        ) : (
+          <span className="fchip">
+            <b>Feature</b>{" "}
+            <span>{t.featureTitle}</span>
+          </span>
+        ))}
       {blockers.length > 0 &&
         (open ? (
           <span className="note waits-open">
@@ -1092,6 +1108,12 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     blocked: lanes.filter((l) => l.col.systemState === "blocked" && !l.liveCheck && !l.parkedUntil).reduce((n, l) => n + l.tickets.filter(passes).length, 0) + ownerWaitingIn("blocked").filter((t) => blockBucket(t, nowMs) === "waiting").length,
     parkedUntil: lanes.find((l) => l.parkedUntil)?.tickets.filter(passes).length ?? 0,
   };
+  // BOS-3527, DR-089: the green pulse is the server's one figure of runs going now (each run counted once by its own ticket,
+  // as the Dashboard's "agents running now"), not a count of cards; the other In progress tickets list with why nothing runs.
+  const workingNow = board.data?.workingAgents ?? 0;
+  const idleInProgress = (progressCol?.tickets ?? [])
+    .filter((t) => !isWorkingNow(t) && !t.waitingOnOwner && !t.recurring && !t.ownCheck && passes(t))
+    .map((t) => ({ id: t.id, ref: t.number ? ticketRef(filterCompany?.ticketPrefix, t.number) : null, title: t.title, reason: idleReason(t, (n) => ticketRef(filterCompany?.ticketPrefix, n) ?? `#${n}`) }));
   // BOS-1910: every shown card the watchdog has handed on, in lane order; the strip links to the first.
   const stuckCards = lanes.flatMap((l) => l.tickets.filter((t) => t.looksStuck && passes(t)));
   const standingTargets = { inProgress: progressCol ? `lane-${progressCol.id}` : undefined, nextUp: readyCol ? `lane-${readyCol.id}` : undefined, beingChecked: "lane-being-checked", waitingGoLive: "lane-live-check", watching: "lane-live-check", blocked: blockedCol ? `lane-${blockedCol.id}` : undefined, parkedUntil: "lane-parked-until" };
@@ -1239,7 +1261,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {current && (
         <div className="tabs" role="tablist" aria-label="Project views">
           {PROJECT_TABS.map((t) => (
-            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls="proj-panel" onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
+            <button key={t.id} type="button" role="tab" id={`proj-tab-${t.id}`} aria-selected={tab === t.id} aria-controls={tab === t.id && t.id !== "kanban" ? "proj-panel" : undefined} onClick={() => go(`board/${current.id}${t.id === "kanban" ? "" : `/${t.id}`}`)}>
               {t.label}
             </button>
           ))}
@@ -1410,7 +1432,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
         </div>
       </div>
       {selecting && view !== "features" && <BulkBar count={selected.size} agents={company?.agents ?? []} busy={bulkBusy} result={bulkResult} onRun={(a) => void runBulk(a)} onClear={() => { setSelected(new Set()); setBulkResult(null); lastPicked.current = null; }} />}
-      {board.data && view !== "features" && <WorkStands counts={standing} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
+      {board.data && view !== "features" && <WorkStands counts={standing} working={workingNow} idle={idleInProgress} targets={standingTargets} stuck={stuckCards.length} stuckTicketId={stuckCards[0]?.id} onShowStuck={() => setFilter({ stuckOnly: true })} />}
       {board.data && view !== "features" && (
         <p style={{ margin: "4px 0 0" }}>
           <GuideLink slug="board-and-decisions">How the board works</GuideLink>
@@ -1436,6 +1458,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
       {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
       {view !== "features" && (
+      <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
         <div className="board">
           {!board.data && current && !board.error && (
@@ -1473,6 +1496,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
                 name={named(t)}
                 prefix={company?.ticketPrefix}
+                companyId={company?.id}
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
@@ -1603,6 +1627,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             );
           })}
         </div>
+      </div>
+      {/* BOS-3685: the sideways scrollbar stays at the bottom of the window while the board is on screen. */}
+      <SidewaysBar />
       </div>
       )}
     </>
