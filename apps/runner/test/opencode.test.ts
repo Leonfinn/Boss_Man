@@ -87,6 +87,27 @@ describe("opencode agent kind", () => {
     expect(end.error).not.toContain("sk-secret-value");
   });
 
+  it("records the whole turn's tokens the harness reports, cache fields included (BOS-3540)", async () => {
+    // A 2.x OpenCode answers each prompt with the whole turn summed over every model call; the runner must record
+    // that figure whole, not a fraction of it. If a change ever truncates or re-derives it, this fails.
+    const wholeTurn = { inputTokens: 81_000, outputTokens: 4_800, cachedReadTokens: 1_700_000, cachedWriteTokens: 0 };
+    const dump = path.join(mkdtempSync(path.join(tmpdir(), "bm-oc-")), "dump.json");
+    const events: RunnerEvent[] = [];
+    let done!: () => void;
+    const ended = new Promise<void>((r) => (done = r));
+    const manager = new SessionManager({
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      baseEnv: { PATH: process.env.PATH },
+      adapterBins: { opencode: fake },
+      resolveEnv: async () => ({ DUMP: dump, FAKE_PROMPT_USAGES: JSON.stringify([wholeTurn]) }),
+      emit: (e) => (events.push(e), e.type === "run.ended" && done()),
+    });
+    manager.handle({ type: "run.start", runId: "r5", agentId: "a1", agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(tmpdir(), "bm-oc-ws-")), prompt: "hi", mcpToken: "t" } as never);
+    await ended;
+    manager.shutdown();
+    expect((events.find((e) => e.type === "run.ended") as { usage?: unknown }).usage).toEqual(wholeTurn);
+  });
+
   it("denies edits and commands in board-tools-only chats, and leaves the model alone when it is already selected", async () => {
     const { dump } = await run({ model: "a/one", boardToolsOnly: true });
     expect(dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
