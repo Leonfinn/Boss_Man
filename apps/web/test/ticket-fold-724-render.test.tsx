@@ -4,8 +4,9 @@ import { contentEdgeProblems } from "./content-edge";
 
 // BOS-3845: on the owner's installed-app screen (1667x724) a ticket page showed its title and status, but the
 // reply box started about 3px past the fold, and on a ticket in review the approve and reply controls were well
-// below it. This mounts the real app through Vite (real styles.css) and measures where the reply box and the
-// approve buttons sit against the 724px fold, for a plain ticket and one in review waiting on the owner.
+// below it. This mounts the real app (loading the real styles.css) through Vite in a headless chromium via
+// playwright (real-page.ts) and measures where the reply box and the approve buttons sit against the 724px fold,
+// for a plain ticket and one in review waiting on the owner.
 // Skipped, not failed, where no browser or Vite is installed. Screenshots go to BOSSMAN_SCRATCH, never the repo.
 
 const browser: Browser | null = await launch();
