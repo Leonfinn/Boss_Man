@@ -1,6 +1,7 @@
 ---
 path: /boss-man-vs-paperclip
 title: "Boss Man vs Paperclip: self-hosted AI agent tools compared"
+seoTitle: "Boss Man vs Paperclip: self-hosted AI agent tools compared"
 navTitle: Boss Man vs Paperclip
 description: A dated side-by-side comparison of Boss Man and Paperclip, two open-source apps that run a team of AI agents. Where each is ahead, and who each suits.
 group: Questions

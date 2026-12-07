@@ -1,5 +1,5 @@
 // Projects, boards, tickets, dependencies and objectives (Phase 3, R16–R18, R25).
-import { and, asc, desc, eq, exists, inArray, isNull, or, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNotNull, isNull, or, ne, sql, type SQL } from "drizzle-orm";
 
 /** BOS-2166: how many of the newest done tickets the board sends unless it asks for all of them. */
 export const BOARD_DONE_LIMIT = 50;
@@ -32,9 +32,10 @@ import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
-import { agents, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
 import { workingHoursNotes } from "./working-hours-note.js";
@@ -538,6 +539,52 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         : [];
       const heldFor = (t: typeof tickets.$inferSelect) => heldWakes.find((h) => h.ticketId === t.id) ?? (t.assigneeAgentId ? heldWakes.find((h) => h.agentId === t.assigneeAgentId) : undefined);
       const heldByAgent = (t: typeof tickets.$inferSelect) => !heldWakes.some((h) => h.ticketId === t.id) && !!(t.assigneeAgentId && heldWakes.some((h) => h.agentId === t.assigneeAgentId));
+      // BOS-3531: an In progress ticket with no live run can usually say why it is idle. Two reasons the server alone knows:
+      // held by a server/runner update (a queued or deferred wake whose reason is an update hold), and waiting to be woken
+      // after a failed check (its newest check job failed and no live run has picked it back up). Every other case is the
+      // card's own (plan, agent busy, quota, working hours), so this field is null and the card falls back to those.
+      // The exact status_reason a wake carries while a server/runner update or the owner's wrap-up holds it (maintenance.ts).
+      const updateHoldReasons = [HOLD_REASON, WRAPUP_HOLD_REASON];
+      const inProgressNoRun = rows.filter((r) => r.t.systemState === "in_progress");
+      const updateHoldIds = new Set<string>();
+      {
+        const ids = inProgressNoRun.map((r) => r.t.id);
+        if (ids.length) {
+          const held = await db
+            .select({ ticketId: wakes.ticketId, agentId: wakes.agentId, statusReason: wakes.statusReason })
+            .from(wakes)
+            .where(and(inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"]), inArray(wakes.statusReason, updateHoldReasons)));
+          const owners = new Map(inProgressNoRun.map((r) => [r.t.id, r.t.assigneeAgentId]));
+          for (const h of held) {
+            const onTicket = h.ticketId && ids.includes(h.ticketId) ? h.ticketId : null;
+            const onAssignee = [...owners].find(([, a]) => a && a === h.agentId)?.[0] ?? null;
+            if (onTicket) updateHoldIds.add(onTicket);
+            else if (onAssignee) updateHoldIds.add(onAssignee);
+          }
+        }
+      }
+      const failedCheckIds = new Set<string>();
+      {
+        const ids = inProgressNoRun.map((r) => r.t.id);
+        if (ids.length) {
+          // Newest non-merge check job per ticket; a failed one with nothing newer queued/running/passed is "waiting after a failed check".
+          const jobs = await db
+            .select({ ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt })
+            .from(checkJobs)
+            .where(and(inArray(checkJobs.ticketId, ids), ne(checkJobs.kind, "merge")))
+            .orderBy(desc(checkJobs.queuedAt));
+          const newest = new Map<string, (typeof jobs)[number]>();
+          for (const j of jobs) if (!newest.has(j.ticketId)) newest.set(j.ticketId, j);
+          for (const [id, j] of newest) if (j.state === "failed") failedCheckIds.add(id);
+        }
+      }
+      // A live run means the agent has come back to it, so the update-hold/failed-check lines only show with no run.
+      const idleReasonFor = (id: string, hasRun: boolean): "update_hold" | "failed_check" | null => {
+        if (hasRun) return null;
+        if (updateHoldIds.has(id)) return "update_hold";
+        if (failedCheckIds.has(id)) return "failed_check";
+        return null;
+      };
       const hoursNotes = await workingHoursNotes(db, rows.filter((r) => r.t.systemState === "backlog" || r.t.systemState === "ready" || r.t.systemState === "in_progress").map((r) => ({ id: r.t.id, assigneeAgentId: r.t.assigneeAgentId })), now());
       const blocker = (id: string | null) => (id ? byId.get(id) : undefined);
       // BOS-2911: a Ready ticket whose assignee is at their in-progress limit says which tickets it is queued behind (the same rule the watchdog uses).
@@ -600,6 +647,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d)), busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
         ownCheck: ownCheck.has(t.id),
+        // BOS-3531: an In progress ticket with no run going may have a reason only the server knows (an update hold, or
+        // waiting after a failed check). Sent only when there is one: a field on every card would grow the 10 s refresh.
+        ...(t.systemState === "in_progress" && idleReasonFor(t.id, everyLive.some((l) => about(l).has(t.id))) ? { idleReason: idleReasonFor(t.id, everyLive.some((l) => about(l).has(t.id)))! } : {}),
         busyOnTicketId: t.systemState === "in_progress" ? (busyOn(t)?.id ?? null) : null,
         busyOnNumber: t.systemState === "in_progress" ? (busyOn(t)?.number ?? null) : null,
         nextUp: t.systemState === "ready" && !!t.nextUpAt,

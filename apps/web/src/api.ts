@@ -289,6 +289,8 @@ export type Ticket = {
   wipExempt?: "waits" | "plan" | "live" | "busy" | null;
   /** BOS-2879: this In progress ticket's own quick check is queued or running; it counts as "being checked", not "in progress". */
   ownCheck?: boolean;
+  /** BOS-3531: on an In progress ticket with no run going, the server's own reason: held by a server/runner update, or waiting after a failed check. Null otherwise (the card's own fields, or "no reason recorded"). */
+  idleReason?: "update_hold" | "failed_check" | null;
   /** BOS-1908: the ticket this In progress ticket's agent is running instead ("Agent busy on BOS-N"). */
   busyOnTicketId?: string | null;
   busyOnNumber?: number | null;

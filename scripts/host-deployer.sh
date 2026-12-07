@@ -1845,11 +1845,31 @@ ensure_daily_backup() {
 
 BG_RESULT="" BG_MSG="" BG_BACKUP="" BG_LIVE="" BG_IDLE="" BG_PREV=""
 bg_fail() { BG_RESULT=$1; BG_MSG=$2; return 1; }
+# BOS-3773: the words a status message uses reach Settings → Updates, so they are plain: "the new version" and "the old
+# version", never a colour (blue, green), "standby", "leader" or "migration", and no "smoke test". The container names
+# appear only in the numbered host steps of recovery_hint and health_degraded, where a person types them.
+span_words() { # seconds: "5 minutes", "1 minute" or "40 seconds"
+  local s=$1
+  if ((s >= 60 && s % 60 == 0)); then
+    if ((s == 60)); then echo "1 minute"; else echo "$((s / 60)) minutes"; fi
+  elif ((s == 1)); then echo "1 second"
+  else echo "$s seconds"; fi
+}
+target_words() { case ${TARGET:-} in restart) echo restart ;; runner) echo "runner update" ;; *) echo update ;; esac; }
+# What the status says about the backup taken before a swap: a sentence, not a path (the path is in the status file's backup field).
+backup_words() { [[ -z ${BG_BACKUP:-} ]] || printf ' A backup of your data was saved first.'; }
+# One request the host refused, in words (BOS-3773). The exact check that failed goes to the host log (BOS-2213), never to the page.
+refuse_request() { # check-that-failed
+  log "Request refused: $1."
+  finish rejected "Rejected: the request file was damaged, so the host refused it and changed nothing. Press the update button again."
+}
 # The last 20 lines of a colour's container log, for a message that says it never came up (BOS-562); short lines, one block.
 colour_log_tail() { # colour
   local t
   t="$(compose logs --no-color --tail 20 "server-$1" 2>&1 | cut -c1-200 | head -c 2500 || true)"
-  [[ -z $t ]] || printf " Last 20 lines of the server-%s log:\n%s" "$1" "$t"
+  # BOS-3773: the lines go to the host log, not the status the page shows; the message only says where they are.
+  # (Written to the log file directly: log also prints, and this runs inside $(...), where the print would join the message.)
+  [[ -z $t ]] || { ((DRY)) || printf '%s Last 20 lines of the server-%s log:\n%s\n' "$(now)" "$1" "$t" >>"$LOG"; printf " The last lines of its own log are in the host's update log (%s)." "$LOG"; }
 }
 
 # Reverses a hand-over: demote the new colour, promote the old, point the proxy back, check, stop the new one.
@@ -1877,7 +1897,8 @@ switch_back() {
 
 # What to type on the host when both automatic paths failed (generic: the configured checkout, no fixed paths or names).
 recovery_hint() {
-  printf 'Look at the host now. In %s run: docker compose ps. To start the colour that should be live and make it lead: docker compose up -d --no-deps server-%s, then docker compose kill -s USR2 server-%s. If server-%s is running, docker compose kill -s USR2 server-%s makes it lead instead. Log: %s' \
+  # BOS-3773: plain sentences, then numbered steps; the container names are only in the steps.
+  printf 'Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:\n1. In %s run: docker compose ps\n2. Start the old version: docker compose up -d --no-deps server-%s\n3. Tell it to take over: docker compose kill -s USR2 server-%s\n4. If server-%s is already running, skip steps 2 and 3 and run this instead: docker compose kill -s USR2 server-%s\nThe host log is %s.' \
     "$REPO" "$BG_LIVE" "$BG_LIVE" "$BG_IDLE" "$BG_IDLE" "$LOG"
 }
 
@@ -1885,10 +1906,11 @@ recovery_hint() {
 verify_live() { # commit seconds: on failure VERIFY_WHY says which check failed and what it saw
   local body=""
   VERIFY_WHY=""
-  wait_ready proxy leader "$1" "$2" || { VERIFY_WHY="the server did not answer as the leader at ${1:0:8} through the proxy within ${2}s (last answer: $(probe proxy 3100 /api/ready 2>&1 | head -c 300 || true))"; return 1; }
+  # BOS-3773: the raw answer goes to the host log; the message is one plain sentence.
+  wait_ready proxy leader "$1" "$2" || { log "The server's last answer through the proxy: $(probe proxy 3100 /api/ready 2>&1 | head -c 300 || true)"; VERIFY_WHY="the server did not answer at ${1:0:8} through the proxy within $(span_words "$2")"; return 1; }
   local end=$((SECONDS + $2))
   until body="$(probe proxy 3101 /portal.html 2>&1 >/dev/null)"; do
-    if ((SECONDS >= end)); then VERIFY_WHY="the portal page did not load through the proxy within ${2}s (${body:0:300})"; return 1; fi
+    if ((SECONDS >= end)); then log "The portal page's last answer through the proxy: ${body:0:300}"; VERIFY_WHY="the portal page did not load through the proxy within $(span_words "$2")"; return 1; fi
     sleep "$BG_POLL_SECONDS"
   done
 }
@@ -1973,42 +1995,42 @@ hc_record() { # phase commit
 # Runs the checklist. plan = what the other colour should be doing: standby (during the trial) or stopped (after it).
 # Returns 1 if any item fails; VERIFY_WHY then says which and what was seen (the live colour's own message first).
 stack_check() { # commit seconds phase plan
-  local commit=$1 secs=$2 phase=$3 plan=$4 live other st line s why="" bad="" n leaders=0 rolelist="" id started restarts oom running code bid bst bn p bp took note=""
+  local commit=$1 secs=$2 phase=$3 plan=$4 live other st line s sw why="" bad="" n leaders=0 rolelist="" id started restarts oom running code bid bst bn p bp took note=""
   if [[ ! -s $STATE/baseline ]] && ! ((DRY)); then take_baseline; note=" (no baseline from before the deploy; taken now)"; fi
   # 1. The live colour, through the proxy.
   if verify_live "$commit" "$secs"; then
     live="$(live_colour || true)"; st="$(cstate "server-${live:-none}")"
     if [[ $(running_of "$st") == true ]]; then hc_set live pass "server-$live is running and leads at ${commit:0:8} through the proxy"
-    else hc_set live fail "server-${live:-?} answers through the proxy but its container is not running"; fi
+    else hc_set live fail "the server answers through the proxy but its own container is not running"; fi
   else
     why="$VERIFY_WHY"; live="$(live_colour || true)"; hc_set live fail "$VERIFY_WHY"
   fi
   # 2. The other colour in its planned state.
-  if [[ -z $live ]]; then hc_set other fail "no live colour is set in the proxy include"
+  if [[ -z $live ]]; then hc_set other fail "the proxy does not say which copy of the server is live"
   else
     other="$(other_colour "$live")"; st="$(cstate "server-$other")"; running=absent code=""
     oom=false
     if [[ $st != none ]]; then read -r _ _ _ oom running code <<<"$st"; fi
     if [[ $plan == standby ]]; then
-      if [[ $running != true ]]; then hc_set other fail "server-$other should be running as a standby but is $([[ $running == absent ]] && echo missing || echo "stopped (exit code $code)")"
-      elif [[ $(colour_role "$other") != standby ]]; then hc_set other fail "server-$other is running but not as a standby (role '$(colour_role "$other")')"
+      if [[ $running != true ]]; then hc_set other fail "the other copy of the server should be running, ready to take over, but is $([[ $running == absent ]] && echo missing || echo "stopped (exit code $code)")"
+      elif [[ $(colour_role "$other") != standby ]]; then log "server-$other is running with the role '$(colour_role "$other")', not as a standby."; hc_set other fail "the other copy of the server is running but not ready to take over"
       else hc_set other pass "server-$other is running as a standby"; fi
     else
-      if [[ $running == true ]]; then hc_set other fail "server-$other is running but the plan says it should be stopped"
+      if [[ $running == true ]]; then hc_set other fail "the other copy of the server is running but should have been stopped"
       elif [[ $running == absent ]]; then hc_set other pass "server-$other has no container (nothing to run)"
       # The plan first (BOS-794): a planned stop that outlived its grace ends in SIGKILL (137) and is still a planned stop.
       # Both colours are restart: unless-stopped, so a crash or OOM kill alone would have been restarted, not left stopped.
       elif ! grep -qxs "$other" "$STATE/stopped-by-plan"; then
-        if [[ $code != 0 ]]; then hc_set other fail "server-$other stopped with exit code $code, so it crashed or was killed"
-        else hc_set other fail "server-$other is stopped but the deployer did not stop it"; fi
-      elif [[ $oom == true ]]; then hc_set other fail "server-$other was killed for running out of memory (exit code $code)"
+        if [[ $code != 0 ]]; then hc_set other fail "the other copy of the server stopped with exit code $code, so it crashed or was killed"
+        else hc_set other fail "the other copy of the server is stopped, but the host did not stop it"; fi
+      elif [[ $oom == true ]]; then hc_set other fail "the other copy of the server was killed for running out of memory (exit code $code)"
       else
         took="$(cat "$STATE/stop-took.$other" 2>/dev/null || true)"; [[ $took =~ ^[0-9]+$ ]] || took=""
         case $code in
           0) hc_set other pass "server-$other was stopped by plan (exit code 0)" ;;
           143) hc_set other pass "server-$other was stopped by plan (exit code 143, SIGTERM)" ;;
           137) hc_set other pass "server-$other was stopped by plan; it did not shut down in time and needed SIGKILL${took:+ after ${took}s} (exit code 137)" ;;
-          *) hc_set other fail "server-$other was stopped by plan but exited with code $code" ;;
+          *) hc_set other fail "the other copy of the server was stopped on purpose but exited with code $code" ;;
         esac
       fi
     fi
@@ -2018,7 +2040,7 @@ stack_check() { # commit seconds phase plan
     st="$(cstate "server-$s")"
     if [[ $(running_of "$st") == true ]]; then n="$(colour_role "$s")"; rolelist+="$s=${n:-unknown} "; [[ $n != leader ]] || leaders=$((leaders + 1)); else rolelist+="$s=not running "; fi
   done
-  if ((leaders == 1)); then hc_set leader pass "one leader (${rolelist% })"; else hc_set leader fail "$leaders leaders where exactly one is needed (${rolelist% })"; fi
+  if ((leaders == 1)); then hc_set leader pass "one leader (${rolelist% })"; else log "Roles seen: ${rolelist% }."; hc_set leader fail "$leaders copies of the server are in charge where exactly one is needed"; fi
   # 4. The database was neither recreated nor restarted. A planned database step drops state/planned-db to re-baseline once.
   if [[ -f $STATE/planned-db && ! -L $STATE/planned-db ]] && ! ((DRY)); then baseline_set db || true; baseline_set_pg || true; rm -f "$STATE/planned-db"; note=" (a planned database step: baseline renewed)"; fi
   st="$(cstate db)"; line="$(baseline_line db)"; bp="$(awk '$1 == "pg" { print $2; exit }' "$STATE/baseline" 2>/dev/null || true)"
@@ -2037,9 +2059,16 @@ stack_check() { # commit seconds phase plan
     read -r id _ restarts oom _ <<<"$st"; line="$(baseline_line "$s")"
     [[ -n $line ]] || { baseline_set "$s" || true; continue; } # a container that did not exist at the start
     read -r _ bid _ bn <<<"$line"
-    [[ $oom != true ]] || bad+=" $s was killed for running out of memory."
-    [[ $restarts -le $bn ]] || bad+=" $s restarted $((restarts - bn)) time(s)."
-    [[ $id == "$bid" ]] || bad+=" $s was recreated."
+    # BOS-3773: the message says "the live copy of the server" or "the other copy", the container name goes to the host log.
+    case $s in
+      "server-$live") sw="the live copy of the server" ;;
+      server-*) sw="the other copy of the server" ;;
+      db) sw="the database" ;;
+      *) sw="the $s" ;;
+    esac
+    [[ $oom != true ]] || { log "$s was killed for running out of memory."; bad+=" $sw was killed for running out of memory."; }
+    [[ $restarts -le $bn ]] || { log "$s restarted $((restarts - bn)) time(s)."; bad+=" $sw restarted $((restarts - bn)) time(s)."; }
+    [[ $id == "$bid" ]] || { log "$s was recreated."; bad+=" $sw was recreated."; }
   done
   if [[ -z $bad ]]; then hc_set restarts pass "no restarts, recreations or OOM kills of either colour, the database or the proxy"; else hc_set restarts fail "${bad# }"; fi
   hc_record "$phase" "$commit"
@@ -2055,22 +2084,22 @@ health_degraded() { # commit prev
   if [[ -f $STATE/last-health-alert && $(cat "$STATE/last-health-alert") == "$sig" ]]; then log "Still degraded (${HEALTH_FAILS# }); already reported."; return 0; fi
   printf '%s\n' "$sig" >"$STATE/last-health-alert"
   REQ_ID="health-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$2" COMMIT="$1"
-  finish partial "Boss Man is answering, but the check after the update to ${1:0:8} found a problem:$HEALTH_DETAIL Nothing was switched back by itself. Look at the host: in $REPO run docker compose ps, then docker compose logs for the service named above. When you have looked and the current state is acceptable, run $D/host-deployer.sh --ack-health as root: it records the containers as they are now and re-checks. Log: $LOG"
+  finish partial "Boss Man is answering, but the check after the update to ${1:0:8} found a problem:$HEALTH_DETAIL Nothing was switched back by itself. Steps for whoever looks after the host:"$'\n'"1. In $REPO run: docker compose ps (it shows which container is not as it should be), then docker compose logs <that container's name>."$'\n'"2. When you have looked and the current state is acceptable, accept it by running this as root (it records the containers as they are now and checks again): $D/host-deployer.sh --ack-health"$'\n'"The host log is $LOG."
 }
 
 pre_fail() { # message: undo what happened before the hand-over; the live colour was never touched
   stop_colour "$BG_IDLE" || true
   g reset --quiet --hard "$BG_PREV" || true
-  bg_fail failed "$1 The live colour ($BG_LIVE) was not touched. Backup: $BG_BACKUP"
+  bg_fail failed "$1 The version that was running was not touched and nothing was switched.$(backup_words)"
 }
 
 do_deploy_bluegreen() {
   local c why="" problem
   BG_PREV="$FROM"
-  BG_LIVE="$(live_colour)" || { bg_fail failed "No usable $INCLUDE: do the first blue/green bring-up by hand (docs/06-install-truenas.md, 9d)."; return 1; }
+  BG_LIVE="$(live_colour)" || { log "No usable $INCLUDE."; bg_fail failed "This host is not set up yet to switch between two copies of the server, so nothing was changed. Set it up by hand first: see the TrueNAS install guide, section 9d."; return 1; }
   BG_IDLE="$(other_colour "$BG_LIVE")"
   for c in proxy "server-$BG_LIVE"; do
-    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { bg_fail failed "The $c container is not running; nothing was changed."; return 1; }
+    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { log "The $c container is not running."; bg_fail failed "$([[ $c == proxy ]] && echo "The proxy" || echo "The running server") is not running, so nothing was changed."; return 1; }
   done
   # Files the server (user node) cannot read would crash the new colour at start (BOS-562): stop before the backup and build.
   problem="$(readable_problem "$REPO")"
@@ -2083,7 +2112,7 @@ do_deploy_bluegreen() {
   else log "Blue/green: $BG_LIVE is live; building $BG_IDLE at ${COMMIT:0:8}."; fi
   mem_start before-build
   backup_database || { bg_fail failed "The backup failed. Nothing was changed."; return 1; }
-  g merge --ff-only --quiet "$COMMIT" || { bg_fail failed "Could not move the checkout to ${COMMIT:0:8}."; return 1; }
+  g merge --ff-only --quiet "$COMMIT" || { bg_fail failed "The host could not switch its copy of the code to ${COMMIT:0:8}, so nothing was changed."; return 1; }
   local brc=0 bout bneterr="" bpause="${BG_BUILD_RETRY_PAUSE:-20}"
   [[ $bpause =~ ^[0-9]{1,3}$ ]] || bpause=20
   bout="$(mktemp "${TMPDIR:-/tmp}/bg-build.XXXXXX")"
@@ -2098,32 +2127,32 @@ do_deploy_bluegreen() {
     bg_build
   fi
   rm -f "$bout"
-  if ((brc == 124 || brc == 137)); then pre_fail "Building $BG_IDLE did not finish within $((BG_BUILD_SECONDS / 60)) minutes, so it was stopped."; return 1; fi
-  ((brc == 0)) || { pre_fail "Building $BG_IDLE failed.${bneterr:+ The first attempt failed on a registry or network error ($bneterr) and the retry failed too.}"; return 1; }
+  if ((brc == 124 || brc == 137)); then pre_fail "Building the new version did not finish within $(span_words "$BG_BUILD_SECONDS"), so it was stopped."; return 1; fi
+  ((brc == 0)) || { pre_fail "Building the new version failed.${bneterr:+ The first attempt failed on a network error and the second failed too (the error is in the update log on the host).}"; return 1; }
   # BOS-2924: drop build cache older than the keep age (never fails the deploy; skipped if the checkout has no script).
   [[ ! -f $REPO/scripts/prune-build-cache.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-build-cache.sh) >>"$LOG" 2>&1 || true
   mem_sample after-build
   # Expand-only migrations: the live colour keeps working on the new schema.
-  BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The migration failed (the database rolled it back)."; return 1; }
-  compose up -d --no-deps --force-recreate "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Starting $BG_IDLE failed."; return 1; }
+  BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The database update failed and was undone, so your data is unchanged."; return 1; }
+  compose up -d --no-deps --force-recreate "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "The new version could not be started."; return 1; }
   baseline_set "server-$BG_IDLE" || true # recreated on purpose: its new container is the baseline
   # It is a standby because the live colour holds the leader lock; seeing that also shows the lock works.
-  wait_ready "server-$BG_IDLE" standby "$COMMIT" "$BG_READY_SECONDS" || { pre_fail "$BG_IDLE did not come up as a standby at ${COMMIT:0:8} within ${BG_READY_SECONDS}s.$(colour_log_tail "$BG_IDLE")"; return 1; }
+  wait_ready "server-$BG_IDLE" standby "$COMMIT" "$BG_READY_SECONDS" || { pre_fail "The new version (${COMMIT:0:8}) didn't start within $(span_words "$BG_READY_SECONDS").$(colour_log_tail "$BG_IDLE")"; return 1; }
   # A login-free read straight from the idle colour (not through the proxy).
-  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The smoke test on $BG_IDLE failed (GET /api/setup)."; return 1; }
+  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The new version started, but its first check failed (the setup page didn't answer)."; return 1; }
   mem_sample standby-up
 
-  log "Smoke test passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "Could not signal $BG_LIVE."; return 1; }
+  log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
+  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
   # From here the old colour may have let go, so any failure is undone with switch_back.
-  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="$BG_LIVE did not step down."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="Could not signal $BG_IDLE."
-  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$COMMIT" "$BG_HANDOVER_SECONDS" || why="$BG_IDLE did not become the leader."
-  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not accept the switch to $BG_IDLE."
+  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
+  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The new version could not be told to take over."
+  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$COMMIT" "$BG_HANDOVER_SECONDS" || why="The new version did not take over."
+  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the new version."
   [[ -n $why ]] || stack_check "$COMMIT" "$BG_READY_SECONDS" swap standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "$why Switched back to $BG_LIVE automatically. Backup: $BG_BACKUP"
-    else bg_fail failed "$why The switch-back ALSO failed: $(recovery_hint) Backup: $BG_BACKUP"; fi
+    if switch_back; then bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
+    else bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   mem_sample after-handover
@@ -2138,13 +2167,13 @@ do_deploy_bluegreen() {
     # record, --rollback refuses with its own clear message instead of "going back" to the code that runs now.
     # The hold (a release rejected by a rollback) stays: main has not moved, so it must still not be offered.
     rm -f "$STATE/previous"
-    BG_MSG="Restarted at ${COMMIT:0:8}: a fresh $BG_IDLE is live; $BG_LIVE stays up as a standby for $((SOAK_SECONDS / 60)) minutes, and the deployer switches back by itself if the checks fail. The one-step rollback to the release before this one is no longer available."
+    BG_MSG="Restarted at ${COMMIT:0:8}: a fresh copy of the server is running. The copy that ran before stays ready for $(span_words "$SOAK_SECONDS") (the trial) and Boss Man switches back to it by itself if the checks fail. Going back one step to the release before this one is no longer possible."
     return 0
   fi
   # Kept after the soak ends: the only release a manual --rollback may go back to (colour, commit).
   printf '%s %s\n' "$BG_LIVE" "$BG_PREV" >"$STATE/previous"
   rm -f "$STATE/hold"
-  BG_MSG="Deployed ${BG_PREV:0:8} to ${COMMIT:0:8}: $BG_IDLE is live; $BG_LIVE stays up as a standby for $((SOAK_SECONDS / 60)) minutes, and the deployer switches back by itself if the checks fail."
+  BG_MSG="Updated from ${BG_PREV:0:8} to ${COMMIT:0:8}. The old version stays ready for $(span_words "$SOAK_SECONDS") (the trial) and Boss Man switches back by itself if its checks fail."
 }
 
 soak_end() { # old commit prev soakfile: time is up and the live colour is fine
@@ -2190,10 +2219,10 @@ soak_tick() {
   if [[ $commit == "$prev" ]]; then
     TARGET=restart
     if switch_back; then finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
-    else finish failed "The checks on the restarted $new failed and the automatic switch-back to $old ALSO failed: $(recovery_hint)"; fi
+    else finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
   fi
   if switch_back; then finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
-  else finish failed "The checks on $new failed and the automatic switch-back to $old ALSO failed: $(recovery_hint)"; fi
+  else finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
 }
 
 # By hand, any time (also after the soak window): go back to the other colour, i.e. the previous release.
@@ -2202,15 +2231,15 @@ soak_tick() {
 # the newer schema only while migrations are expand-only (docs/10-migrations.md).
 do_rollback_bluegreen() {
   local c why="" body ocommit
-  BG_LIVE="$(live_colour)" || { bg_fail failed "No usable $INCLUDE."; return 1; }
+  BG_LIVE="$(live_colour)" || { log "No usable $INCLUDE."; bg_fail failed "This host is not set up to switch between two copies of the server, so nothing was changed."; return 1; }
   BG_IDLE="$(other_colour "$BG_LIVE")"
   BG_PREV="$(g rev-parse HEAD)"
   for c in proxy "server-$BG_LIVE"; do
-    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { bg_fail failed "The $c container is not running; nothing was changed."; return 1; }
+    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { log "The $c container is not running."; bg_fail failed "$([[ $c == proxy ]] && echo "The proxy" || echo "The running server") is not running, so nothing was changed."; return 1; }
   done
-  docker image inspect "boss-man-server:$BG_IDLE" >/dev/null 2>&1 || { bg_fail failed "There is no image boss-man-server:$BG_IDLE, so there is nothing to go back to. Nothing was changed."; return 1; }
+  docker image inspect "boss-man-server:$BG_IDLE" >/dev/null 2>&1 || { log "There is no image boss-man-server:$BG_IDLE."; bg_fail failed "The earlier version is no longer on this host, so there is nothing to go back to. Nothing was changed."; return 1; }
   if ((DRY)); then
-    [[ $(cut -d" " -f1 "$STATE/previous" 2>/dev/null) == "$BG_IDLE" ]] || { bg_fail failed "No record that $BG_IDLE holds the previous release (state/previous); a rollback would be refused. Nothing was changed."; return 1; }
+    [[ $(cut -d" " -f1 "$STATE/previous" 2>/dev/null) == "$BG_IDLE" ]] || { log "No record that $BG_IDLE holds the previous release (state/previous)."; bg_fail failed "There is no record of an earlier version to go back to, so a rollback would be refused. Nothing was changed."; return 1; }
     log "[dry-run] would back up, start $BG_IDLE as a standby, hand over from $BG_LIVE, flip the proxy, verify, stop $BG_LIVE"; return 0
   fi
   log "Rollback: $BG_LIVE is live; going back to $BG_IDLE."
@@ -2218,26 +2247,26 @@ do_rollback_bluegreen() {
   # Not recreated: the stopped container keeps its old image.
   unplan_stopped "$BG_IDLE"
   take_baseline
-  compose up -d --no-deps "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Starting $BG_IDLE failed."; return 1; }
-  wait_ready "server-$BG_IDLE" standby "" "$BG_READY_SECONDS" || { pre_fail "$BG_IDLE did not come up as a standby within ${BG_READY_SECONDS}s."; return 1; }
+  compose up -d --no-deps "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "The earlier version could not be started."; return 1; }
+  wait_ready "server-$BG_IDLE" standby "" "$BG_READY_SECONDS" || { pre_fail "The earlier version didn't start within $(span_words "$BG_READY_SECONDS")."; return 1; }
   body="$(probe "server-$BG_IDLE" 3100 /api/ready 2>/dev/null)" || body=""
   ocommit="$(jfield commit <<<"$body")"
   [[ $ocommit =~ ^[0-9a-f]{40}$ ]] || ocommit=""
   # The stopped colour holds the previous release only if the last swap that went live said so. A deploy that failed
   # after its build leaves a rejected build in that image, and going "back" to it would be going forward to it.
-  [[ -n $ocommit && $(cat "$STATE/previous" 2>/dev/null) == "$BG_IDLE $ocommit" ]] || { pre_fail "$BG_IDLE does not hold the previous release (it reports '${ocommit:0:8}', expected the one recorded at the last successful swap). Nothing was changed."; return 1; }
+  [[ -n $ocommit && $(cat "$STATE/previous" 2>/dev/null) == "$BG_IDLE $ocommit" ]] || { log "server-$BG_IDLE reports '${ocommit:0:8}', which is not the version recorded at the last successful swap."; pre_fail "The copy that should hold the previous version holds something else (it reports '${ocommit:0:8}'). Nothing was changed."; return 1; }
   rm -f "$STATE/soak" # only now: a refusal above keeps the automatic switch-back for the rest of the window
-  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The smoke test on $BG_IDLE failed (GET /api/setup)."; return 1; }
-  log "Smoke test passed. Handing over: demote $BG_LIVE, promote $BG_IDLE (code ${ocommit:0:8})."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "Could not signal $BG_LIVE."; return 1; }
-  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="$BG_LIVE did not step down."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="Could not signal $BG_IDLE."
-  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$ocommit" "$BG_HANDOVER_SECONDS" || why="$BG_IDLE did not become the leader."
-  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not accept the switch to $BG_IDLE."
+  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The earlier version started, but its first check failed (the setup page didn't answer)."; return 1; }
+  log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE (code ${ocommit:0:8})."
+  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
+  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
+  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The earlier version could not be told to take over."
+  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$ocommit" "$BG_HANDOVER_SECONDS" || why="The earlier version did not take over."
+  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the earlier version."
   [[ -n $why ]] || stack_check "$ocommit" "$BG_READY_SECONDS" rollback standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "Rollback failed ($why); $BG_LIVE is live again. Backup: $BG_BACKUP"
-    else bg_fail failed "Rollback failed ($why) and the switch-back ALSO failed: $(recovery_hint) Backup: $BG_BACKUP"; fi
+    if switch_back; then bg_fail rolled_back "Going back failed ($why). The version that was running before is running again.$(backup_words)"
+    else bg_fail failed "Going back failed ($why). $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   # The bad release stays stopped (not removed); the checkout follows what runs.
@@ -2246,7 +2275,7 @@ do_rollback_bluegreen() {
   rm -f "$STATE/previous"
   if [[ -n $ocommit ]] && g cat-file -e "$ocommit^{commit}" 2>/dev/null; then g reset --quiet --hard "$ocommit" || log "Could not move the checkout to ${ocommit:0:8}."; fi
   BG_RESULT=rolled_back
-  BG_MSG="Rolled back to ${ocommit:0:8}: $BG_IDLE is live; $BG_LIVE is stopped. The database was not changed. Backup: $BG_BACKUP"
+  BG_MSG="Rolled back to ${ocommit:0:8}. The earlier version is running again and the one you went back from is stopped. Your data was not changed.$(backup_words)"
   # The end of the rollback: the bad colour is now planned to be stopped; anything else out of place is said in the result.
   if ! stack_check "${ocommit:-$(g rev-parse HEAD)}" 10 end stopped; then BG_MSG+=" WARNING, the whole-stack check afterwards found:$HEALTH_DETAIL"; fi
 }
@@ -2624,29 +2653,29 @@ main() {
   MINE=$mine
   STARTED="$(now)"; FROM="$(g rev-parse HEAD 2>/dev/null || true)"
 
-  [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || finish rejected "Rejected: the request file is not a plain file under 4 KB."
+  [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || refuse_request "the request file is not a plain file under 4 KB"
   # The request is untrusted: it must be one flat object whose five fields are plain strings of safe characters.
   # Whitespace is dropped first, so the shape check below is one strict pattern; nothing is evaluated or sourced.
   local k flat id target commit at by
-  # BOS-2213: each refusal below names which check failed (a fixed word, never the request's own text), so a
-  # rejected request in a gate log shows whether the file was empty, damaged or had a bad id or commit. The
-  # message still starts with the old sentence, and no check is looser than before.
-  local fmt="Rejected: the request file does not match the expected format"
-  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || finish rejected "$fmt (it holds a NUL byte)."
+  # BOS-2213: each refusal below names which check failed (a fixed word, never the request's own text), so the host
+  # log shows whether the file was empty, damaged or had a bad id or commit. BOS-3773: the status the page shows says
+  # only that the request was damaged (refuse_request); the check that failed is in the host log. No check is looser than before.
+  local fmt="the request file does not match the expected format"
+  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || refuse_request "$fmt (it holds a NUL byte)"
   flat="$(LC_ALL=C tr -d ' \t\r\n' <"$mine")"
   local pair='"[A-Za-z]{1,32}":"[A-Za-z0-9_.:+-]{0,64}"'
-  [[ -n $flat ]] || finish rejected "$fmt (the file is empty)."
-  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || finish rejected "$fmt (it is not one flat object of short plain strings)."
+  [[ -n $flat ]] || refuse_request "$fmt (the file is empty)"
+  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || refuse_request "$fmt (it is not one flat object of short plain strings)"
   for k in id target commit requestedAt approvedBy; do
-    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || finish rejected "$fmt (the field $k is missing or repeated)."
+    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || refuse_request "$fmt (the field $k is missing or repeated)"
   done
   id="$(jfield id <<<"$flat")" target="$(jfield target <<<"$flat")" commit="$(jfield commit <<<"$flat")"
   at="$(jfield requestedAt <<<"$flat")" by="$(jfield approvedBy <<<"$flat")"
-  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || finish rejected "$fmt (the id is not a 36-character id)."
-  [[ $target =~ ^(server|runner|restart)$ ]] || finish rejected "$fmt (the target is not server, runner or restart)."
-  [[ $commit =~ ^[0-9a-f]{40}$ ]] || finish rejected "$fmt (the commit is not one 40-character hash)."
-  [[ $by =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || finish rejected "$fmt (approvedBy is not a plain name)."
-  [[ $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || finish rejected "$fmt (requestedAt is not a timestamp)."
+  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || refuse_request "$fmt (the id is not a 36-character id)"
+  [[ $target =~ ^(server|runner|restart)$ ]] || refuse_request "$fmt (the target is not server, runner or restart)"
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse_request "$fmt (the commit is not one 40-character hash)"
+  [[ $by =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || refuse_request "$fmt (approvedBy is not a plain name)"
+  [[ $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || refuse_request "$fmt (requestedAt is not a timestamp)"
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
@@ -2659,12 +2688,12 @@ main() {
   [[ -n $head ]] || finish failed "The checkout at $REPO is not a git repository."
   if [[ $TARGET == server ]]; then
     tip="$(remote_tip)"
-    [[ -n $tip ]] || finish rejected "Rejected: could not read main from GitHub. Try again in a few minutes."
+    [[ -n $tip ]] || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
     # BOS-753: main moved on after the offer was written (a merge between the card and the press, or before this
     # tick). The approval still stands: it deploys the newest checked commit on main, never one off main.
     if [[ $COMMIT != "$tip" ]]; then
       local approved=$COMMIT
-      g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
+      g fetch --quiet origin main || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
       if ! g cat-file -e "$COMMIT^{commit}" 2>/dev/null || ! g merge-base --is-ancestor "$COMMIT" "$tip"; then
         # Main was rewritten under the offer: drop it, so the next minute writes one for the real tip.
         rm -f "$OUTBOX/available.json"
@@ -2692,7 +2721,7 @@ main() {
         ASKED_SHORT=${COMMIT:0:8}
         COMMIT=$head
       else
-        finish rejected "The runners were not updated. They can only be rebuilt from the version the server runs, which is ${head:0:8}, and the card named ${COMMIT:0:8}, which is not part of it (the server was probably switched back, or its update is still running). Nothing is broken. Open Settings → Server and runner → Updates and press Build and update runners there: it builds from the version the server runs now."
+        finish rejected "The runners were not updated. They can only be rebuilt from the version the server runs, which is ${head:0:8}, and the update you approved (${COMMIT:0:8}) is not part of it (the server was probably switched back, or its update is still running). Nothing is broken. Open Settings → Server and runner → Updates and press Build and update runners there: it builds from the version the server runs now."
       fi
     fi
   fi
@@ -2710,13 +2739,14 @@ main() {
 
   if [[ $TARGET == server ]]; then
     [[ $head != "$COMMIT" ]] || finish nothing_new "Nothing new: ${head:0:8} is already deployed."
-    g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
-    g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: commit ${COMMIT:0:8} is not in the repository after fetching."
-    g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: ${COMMIT:0:8} is not a fast-forward of the deployed ${head:0:8}."
+    g fetch --quiet origin main || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
+    g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: the update ${COMMIT:0:8} could not be found on this host after fetching, so nothing changed. Try again in a few minutes."
+    g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: the update ${COMMIT:0:8} doesn't build on the version running now (${head:0:8}), so it was refused and nothing changed. If a newer update is ready, Boss Man asks about it within a few minutes."
     if needs_hand "$head" "$COMMIT"; then
       local infra
       infra="$(head -5 <<<"$HAND_FILES" | paste -sd, - || true)"
-      finish rejected "Rejected: this change touches deployment files ($infra${HAND_REASON:+; $HAND_REASON}). Deploy it by hand on the host: scripts/deploy.sh"
+      log "This update needs the host by hand: files ${infra:-none listed}${HAND_REASON:+; $HAND_REASON}."
+      finish rejected "Rejected: this update changes the files that run Boss Man itself${HAND_REASON:+ ($HAND_REASON)}, so it can't go in by the button. Apply it by hand. Steps for whoever looks after the host:"$'\n'"1. Open a shell in $REPO."$'\n'"2. Run: scripts/deploy.sh"
     fi
     # Whether the runners need rebuilding for what really goes out (BOS-753): the card only knew its own range.
     if ((${#REQ_KV[@]})); then
@@ -2734,7 +2764,11 @@ main() {
 
   printf '%s\n' "$(date +%s)" >"$STATE/last-$slot"
   if [[ -f $LOG && $(stat -c %s "$LOG") -gt 1000000 ]]; then tail -n 2000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
-  write_status running "Running: $TARGET ${COMMIT:0:8}"
+  case $TARGET in
+    server) write_status running "Updating the server to ${COMMIT:0:8}..." ;;
+    restart) write_status running "Restarting the server at ${COMMIT:0:8}..." ;;
+    *) write_status running "Updating the runners to ${COMMIT:0:8}..." ;;
+  esac
   log "Running the $TARGET action for ${COMMIT:0:8} (request $REQ_ID)."
   local rc=0 result msg
   [[ $TARGET != restart ]] || RESTART=1
@@ -2743,7 +2777,8 @@ main() {
     # A good swap keeps measuring through the standby window (soak_tick); anything else ends here.
     # BOS-1588: a good swap also refreshes this deployer's own copy (it takes effect on the next run); a failure only warns.
     if [[ $BG_RESULT == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
-    [[ $BG_RESULT == deployed ]] || { mem_report; BG_MSG="${BG_MSG:-The blue/green ${TARGET/server/swap} stopped with an error (exit $rc).} See $LOG on the host."; }
+    # BOS-3773: a swap that stopped with no message of its own says so in plain words; the exit code goes to the host log.
+    [[ $BG_RESULT == deployed ]] || { mem_report; ((rc == 0)) || log "The $(target_words) stopped with exit code $rc."; BG_MSG="${BG_MSG:-The $(target_words) stopped with an error.} The details are in the host's update log ($LOG)."; }
     finish "${BG_RESULT:-failed}" "$BG_MSG" "$BG_BACKUP"
   fi
   case $TARGET in
@@ -2762,16 +2797,17 @@ main() {
     # BOS-2884: a single-server deploy swaps the deployer's own copy here too (deploy.sh does the same; the second call finds it current).
     if [[ $TARGET == server && $result == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
     if [[ $TARGET == restart ]]; then msg="Restarted at ${COMMIT:0:8}: the server was rebuilt from what is checked out and is healthy again."
-    elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the card named ${ASKED_SHORT}, which that includes}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
+    elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the update you approved (${ASKED_SHORT}) is part of it}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
   else
     case $result in partial | rolled_back) ;; *) result=failed ;; esac
-    msg="${msg:-The $TARGET action stopped with an error (exit $rc).} See $LOG on the host."
+    log "The $TARGET action stopped with exit code $rc."
+    msg="${msg:-The $(target_words) stopped with an error.} The details are in the host's update log ($LOG)."
     # BOS-3022: a root-run script other than this one runs from the checkout and has no automatic way back (docs/09). When the
     # failed range changed one, name it and the one command that puts the checkout back on the version that was running.
     if [[ $TARGET != runner && $head =~ ^[0-9a-f]{7,64}$ ]]; then
       local rs
       rs="$(g diff --name-only "$head" "$COMMIT" 2>/dev/null | grep -E "$ROOT_RE" | grep -vx 'scripts/host-deployer.sh' | sed 's|^scripts/||' | paste -sd, - | sed 's/,/, /g')" || rs=""
-      [[ -z $rs ]] || msg+=" This version changed ${rs}, which run from the checkout and have no automatic way back. If one of them is the cause, go back by hand: cd $REPO && git reset --hard $head"
+      [[ -z $rs ]] || { log "The failed range changed these host scripts: ${rs}."; msg+=" This update also changed the host's own scripts, which can't go back by themselves. If they are the cause, put them back by running: cd $REPO && git reset --hard $head"; }
     fi
   fi
   finish "$result" "$msg" "$(deploy_status_field backup)"

@@ -45,7 +45,15 @@ describe("fetchLimited", () => {
   });
   test("a 404 says there is no such release", async () => {
     const s = await serve({});
-    expect((await refuse(fetchLimited(`${s.base}/none`, limits))).code).toBe("release_not_found");
+    const e = await refuse(fetchLimited(`${s.base}/none`, limits));
+    expect(e.code).toBe("release_not_found");
+    expect(e.message).toBe("GitHub has no such release, or it isn't signed.");
+  });
+  test("another status says GitHub is not answering, with no raw error code words", async () => {
+    const notAnswering = (async () => new Response("", { status: 502 })) as typeof fetch;
+    const e = await refuse(fetchLimited("http://127.0.0.1/x", limits, notAnswering));
+    expect(e.code).toBe("fetch_failed");
+    expect(e.message).toBe("GitHub is not answering right now. Nothing was changed; try again later.");
   });
   test("nothing listening is a plain failure, not a crash", async () => {
     const s = await serve({});
