@@ -920,7 +920,12 @@ describe("stalled runs (R32)", () => {
     ctx.advance(2 * 60_000);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(1);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
-    expect(await ctx.alerts()).toHaveLength(1);
+    const open = await ctx.alerts();
+    const kinds = open.map((d) => (JSON.stringify(d).match(/"kind":"(stalled_run|hung_run)"/) ?? [])[1]);
+    expect(kinds.filter((k) => k === "stalled_run")).toHaveLength(1);
+    // BOS-3528: a person's "Keep waiting" holds the hung stop off for one hung limit (30 min) from the answer, no longer
+    // keepWaitingMs + limit, so the stop lands in the same pass as the card asking again.
+    expect(kinds.filter((k) => k === "hung_run")).toHaveLength(1);
   });
 
   it("closes the alert when the run's ticket is already done", async () => {
@@ -1183,7 +1188,8 @@ describe("the server ends runs it can't reach", () => {
 
     // The runner restarts, and never reports this run (its record of live runs was lost, say).
     await ctx.runners.bootSeen(runner!, "boot-2");
-    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "engagement", note: "Engagement: the server is back." });
+    // An "unblocked" wake: an agent-started wake the CEO is given at once (an engagement note would wait in the CEO's batch, BOS-3703).
+    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "unblocked", note: "A ticket you waited on was merged." });
     await ctx.scheduler.tick();
     expect((await ctx.db.select().from(wakes).where(eq(wakes.id, held.id)))[0]!.statusReason).toBe(HELD_AGENT);
     // Inside the replay window the runner's own "interrupted" reports get their chance first.

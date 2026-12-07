@@ -19,7 +19,7 @@ import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
-import { agedTier, retierWaiting, setTrainLaneAge, trainView } from "./merge-train.js";
+import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
 
@@ -29,6 +29,8 @@ export const isGateRerun = (j: Pick<CheckJob, "kind" | "command">) => j.kind ===
 export const CHECK_SLOTS_KEY = "check_slots";
 /** The merge train switch (BOS-1366): approved tickets land in order, each checked on main plus the ones ahead. Off by default. */
 export const MERGE_TRAIN_KEY = "merge_train";
+/** BOS-3859: optional override of how many seated train members may be unproven at once (default TRAIN_UNPROVEN_CAP). */
+export const MERGE_TRAIN_UNPROVEN_CAP_KEY = "merge_train_unproven_cap";
 /**
  * BOS-1503: the old "legacy or server" switch. The server queue is the only mode now and nothing reads this row; a migration
  * sets it to "server" so a previous server version switched back in by blue/green still runs the queue. Tests seed it.
@@ -977,6 +979,17 @@ export function checkQueue(db: Db) {
     await db.insert(settings).values({ key: MERGE_TRAIN_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
   }
 
+  /**
+   * BOS-3859: how many seated train members may be unproven at once (see TRAIN_UNPROVEN_CAP). Read at each landing. The default
+   * holds unless a whole number from 1 to 20 is set under MERGE_TRAIN_UNPROVEN_CAP_KEY; there is no screen for it, a value at or
+   * above the check slots gives the train as it was before BOS-3859.
+   */
+  async function trainUnprovenCap(): Promise<number> {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MERGE_TRAIN_UNPROVEN_CAP_KEY));
+    const n = Number(row?.value);
+    return Number.isInteger(n) && n >= 1 && n <= 20 ? n : TRAIN_UNPROVEN_CAP;
+  }
+
   /** BOS-1803: minutes a background-lane wait yields to newer ordinary work (0 = always yields). */
   const laneAge = () => laneAgeMinutes(db);
   async function setLaneAge(minutes: number): Promise<void> {
@@ -988,5 +1001,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }
