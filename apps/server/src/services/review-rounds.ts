@@ -12,7 +12,7 @@ import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
-import { activeRows, decide, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
@@ -306,6 +306,8 @@ export async function submit(
     const askedHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
   }
+  // BOS-3943: if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
+  await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
 }
 

@@ -28,7 +28,7 @@ import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
-import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, wakeReviewers } from "./review-kinds.js";
+import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, trimAnsweredReviewWake, wakeReviewers } from "./review-kinds.js";
 import { buildBrief } from "./brief.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, holdReasonFor, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { createLaneWatch } from "./lane-watch.js";
@@ -2398,6 +2398,19 @@ export function schedulerService(
           result.dropped++;
           continue;
         }
+        // BOS-3943: a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
+        if (w.reason === REVIEW_REASON) {
+          const trimmed = await trimAnsweredReviewWake(db, w);
+          if (trimmed.dropped) {
+            await db.update(wakes).set({ status: "dropped", statusReason: "review already answered" }).where(eq(wakes.id, w.id));
+            result.dropped++;
+            continue;
+          }
+          if (trimmed.note !== undefined) {
+            await db.update(wakes).set({ note: trimmed.note }).where(eq(wakes.id, w.id));
+            w.note = trimmed.note;
+          }
+        }
         // A stale nudge or other agent-started wake with no ticket is dropped, not delivered (BOS-1136).
         const stale = await staleAgentWake(w);
         if (stale) {
@@ -2702,14 +2715,14 @@ export function schedulerService(
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
     },
 
-    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, unless they moved it or have it themselves (R85). */
-    async onTicketReview(ticketId: string, byAgentId: string | null, causedByRunId?: string | null) {
+    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943). The assignee is still skipped. */
+    async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
       const rows = await requestReviews(db, t);
-      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [byAgentId, t.assigneeAgentId], causedByRunId);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId], causedByRunId);
     },
 
     /**

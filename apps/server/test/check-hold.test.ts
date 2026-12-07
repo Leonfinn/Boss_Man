@@ -87,6 +87,17 @@ describe("handing in: holdForReview", () => {
     const row = reusedRow({ ticketId: t.id, at: reuse[0]!.at, detail: reuse[0]!.detail as Record<string, unknown> }, 1);
     expect(row).toMatchObject({ kind: "pre_review", scope: "quick", reused: "passed", outcome: "passed", started: null, finished: null, tree: null, repeats: 1 });
   });
+
+  // BOS-3943: a non-assignee (e.g. the CEO) moving a colleague's In progress ticket to review still gets the quick check and Being checked hold.
+  it("queues the quick check and holds as Being checked when a non-assignee moves an In progress ticket (BOS-3943)", async () => {
+    const s = await setup();
+    const t = await s.ticket("in_progress");
+    const r = await s.svc.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: t.id });
+    expect(r).toMatchObject({ held: true });
+    const jobs = await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id));
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: "headcommit1", requestedBy: null, state: "queued" });
+  });
 });
 
 describe("when the check ends", () => {

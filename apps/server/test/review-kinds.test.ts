@@ -7,9 +7,9 @@ import { DEFAULT_REVIEW_POLICY, type ReviewPolicy, type RunnerCommand, type Runn
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { signedInOwner } from "./helpers/owner-session.js";
-import { activity, agents, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { handOverReviews } from "../src/services/review-kinds.js";
+import { handOverReviews, REVIEW_REASON } from "../src/services/review-kinds.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -46,7 +46,8 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
-    if (c.type === "workspace.diff") ok({ ...DIFF, head: branch.head ?? DIFF.head });
+    if (c.type === "workspace.diff") ok({ ...DIFF, tree: "t".repeat(40), head: branch.head ?? DIFF.head });
+    if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
     // BOS-1528: whether main's merges since an older head were clean (signoffCovers).
     if (c.type === "workspace.covers") ok({ covers: branch.covers, reason: "", newCommits: 0, handMerges: 0 });
     if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
@@ -579,5 +580,57 @@ describe("review cells that list several agents", () => {
     await c.policy([c.cy.id], [c.ann.id, c.bo.id]);
     const tiers = (await c.req("GET", `/api/risk-tiers?companyId=${c.company.id}`)).json() as Array<{ tier: string; summary: string }>;
     expect(tiers.find((x) => x.tier === "medium")!.summary).toContain("Ann or Bo");
+  });
+});
+
+// BOS-3943: a move to review wakes the mover when they hold a (stand-in) review, names it in the tool result,
+// drops the wake if answered in the same run, and still queues the quick check when a non-assignee moves an In progress ticket.
+describe("BOS-3943: mover stand-in wake and non-assignee quick check", () => {
+  it("wakes the CEO when they move an author-only-infra ticket to review, names the stand-in review in the tool result, and drops the wake once submitted", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t = await c.ticket({ assigneeAgentId: dougal!.id, state: "in_progress", risk: "medium" });
+    // Quick check already passed on this head so the move opens reviews straight away.
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    const moved = textOf(await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } }));
+    expect(moved).toContain("You hold the infra review as stand-in");
+    expect(moved).toContain("do it now");
+
+    // CEO got a review wake (queued or briefly deferred by reviewBatchMs; previously skipped because CEO was the mover).
+    const ceoWakes = (await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON))));
+    expect(ceoWakes).toHaveLength(1);
+    expect(["queued", "deferred"]).toContain(ceoWakes[0]!.status);
+    expect(ceoWakes[0]!.note).toContain(t.id);
+
+    // Submitting the infra review in the same run drops the queued wake.
+    await ceoMcp.callTool({ name: "review", arguments: { ticketId: t.id, action: "submit", kind: "infra", verdict: "approved" } });
+    const after = await c.db.select().from(wakes).where(eq(wakes.id, ceoWakes[0]!.id));
+    expect(after[0]!.status).toBe("dropped");
+    expect(after[0]!.statusReason).toBe("review already answered");
+  });
+
+  it("queues a quick check and holds as Being checked when the CEO moves a colleague's In progress ticket with an unchecked head", async () => {
+    const c = await setup();
+    const t = await c.ticket({ assigneeAgentId: c.worker.id, state: "in_progress", risk: "medium" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    const moved = textOf(await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } }));
+    expect(moved).toContain('Being checked');
+    expect(moved).toContain("its assignee is woken if it fails");
+    expect(moved).not.toContain("you are woken only if it fails");
+
+    const row = await c.row(t.id);
+    expect(row.systemState).toBe("review");
+    expect(row.checkHoldAt).not.toBeNull();
+    const jobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id));
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: DIFF.head, requestedBy: null, state: "queued" });
+    // No review round opened while Being checked.
+    expect(await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).toHaveLength(0);
   });
 });
