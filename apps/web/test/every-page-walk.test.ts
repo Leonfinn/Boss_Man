@@ -60,6 +60,8 @@ const api = urlStub({
   "/api/companies/c1/objectives": [],
   "/api/projects/p1/board": board,
   "/api/projects/p1/review-policy": { policy: null },
+  // BOS-3670: the project's own agent instruction files panel on Settings → Projects.
+  "/api/projects/p1/instruction-review": { status: "no_files", held: false, files: [] },
   // The project's "Check command" picker detects presets by POST when it opens.
   "/api/projects/p1/check-presets": { detected: [], standard: [], none: { id: "none", label: "None", command: null, plain: "No check", needs: [] }, tools: null, error: null },
   "/api/projects/p1/github-watch": { enabled: false, repo: "", intervalMinutes: 15, watchAlerts: false, alertsHeldBy: null, watchIssues: false, watchDiscussions: false, skipLogins: [], status: "off", lastError: null, lastRunAt: null, lastNewNotes: 0, backoffUntil: null, hasToken: false, tokenName: "" },
