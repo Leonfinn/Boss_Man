@@ -8,7 +8,6 @@ import { isIP } from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
 import { parse as parseYaml } from "yaml";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { parse as parseYaml } from "yaml";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
