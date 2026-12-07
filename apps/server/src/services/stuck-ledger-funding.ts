@@ -246,7 +246,8 @@ export const FUNDING_RULES: Record<FundingKind, ExpectRule> = {
       const r = { name: "", day: "", tokens: 0, readings: 0, level: null, rose: [], ...(row.subjectRef as Partial<FundingRef>) } as FundingRef;
       // An exact figure's words were written by the check with both figures in them (exactWords).
       if (r.verdict === "gap") return r.text ?? `Boss Man's figure for "${r.name}" and the provider's own are apart for ${r.day} (UTC).`;
-      const [who, app] = r.provider === "synthetic" ? ["Synthetic plan", "on Synthetic's own site"] : ["Claude account", "in the Claude app"];
+      const [who, app] =
+        r.provider === "synthetic" ? ["Synthetic plan", "on Synthetic's own site"] : r.provider === "google" ? ["Google plan", "in Google's own apps (Gemini, Antigravity)"] : ["Claude account", "in the Claude app"];
       if (r.verdict === "booked-flat") {
         const reading = r.readings === 0 ? "no quota reading was stored for it at all" : `its own quota reading did not move all day (${r.readings} readings, highest ${r.level === null ? "unknown" : pct(r.level)})`;
         return `The Funding page shows the ${who} "${r.name}" used ${tokensText(r.tokens)} tokens on ${r.day} (UTC), but ${reading}. Either those runs are booked to the wrong account or the account's readings stopped arriving. Compare with the account's own usage ${app}, then say what you found.`;
