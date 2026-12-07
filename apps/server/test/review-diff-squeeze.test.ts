@@ -79,8 +79,10 @@ describe("review diff shows a passed check's squeeze finding (BOS-3954)", () => 
     expect(out).toContain("Request changes until each is fixed");
     expect(out).toContain(TEST_SHAPES_REVIEW_LINE);
     expect(out).toContain(`apps/web/test/slow.test.tsx (+1 -0)`);
-    // The finding heads the patch, so a reviewer paging the diff meets it before the code.
-    expect(out.indexOf("SQUEEZE FAILED, a must-fix")).toBeLessThan(out.indexOf("\ndiff\n"));
+    // The finding heads the patch, so a reviewer paging the diff meets it before the code (the patch itself ends the reply).
+    const patchAt = out.lastIndexOf(`\n${DIFF.diff}`);
+    expect(patchAt).toBeGreaterThan(0);
+    expect(out.indexOf("SQUEEZE FAILED, a must-fix")).toBeLessThan(patchAt);
   });
 
   it("shows nothing for a clean pass, for a no-answer line, or for a finding on a commit that is not the head", async () => {
