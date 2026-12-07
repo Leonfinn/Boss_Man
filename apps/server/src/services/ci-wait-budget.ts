@@ -71,6 +71,14 @@ export async function readCiWaitBudget(hosts: Pick<ReturnType<typeof gitHostServ
   }
 }
 
+/**
+ * The merge card's reason (it follows "GitHub CI "): how long GitHub was waited for, which jobs were still going, and what the
+ * wait was set from, so a wait that is too short shows on the card. `budget` is null when the caller fixed the wait.
+ */
+export function gaveUpReason(waitMs: number, budget: CiWaitBudget | null, waiting: string[]): string {
+  return `was still running ${minutes(waitMs)} minutes after Boss Man's own check of this merge passed${waiting.length ? ` (${waiting.join(", ")})` : ""}${budget ? `; the wait is ${describeCiWait(budget)}` : ""}`;
+}
+
 /** The wait in words for a card or a note: "55 minutes", and what it rests on. */
 export function describeCiWait(b: CiWaitBudget): string {
   const wait = `${minutes(b.ms)} minutes`;

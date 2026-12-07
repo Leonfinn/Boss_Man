@@ -8,7 +8,7 @@ import { agents, checkJobs, checkResults, companies, projects, ticketMessages, t
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
-import { describeCiWait, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
+import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
@@ -451,7 +451,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       case "timeout": {
         // BOS-3542: still running this long after Boss Man's own check passed: the seat is given up (retry once, then a card).
         // BOS-3952: the card says how long the wait was and what GitHub's recent runs took, so a wait that is too short shows.
-        if (o.capped) return giveUp(prep, `was still running ${Math.round(ciWaitMs() / 60_000)} minutes after Boss Man's own check of this merge passed${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}${ciWait ? `; the wait is ${describeCiWait(ciWait)}` : ""}`, { ci: "timeout", waiting: o.waiting, capped: true, waitMinutes: Math.round(ciWaitMs() / 60_000), ...(ciWait ? { recentRuns: ciWait.runs, medianMinutes: ciWait.medianMs === null ? null : Math.round(ciWait.medianMs / 60_000), slowestMinutes: ciWait.slowestMs === null ? null : Math.round(ciWait.slowestMs / 60_000) } : {}) });
+        if (o.capped) return giveUp(prep, gaveUpReason(ciWaitMs(), ciWait, o.waiting), { ci: "timeout", waiting: o.waiting, capped: true, waitMinutes: Math.round(ciWaitMs() / 60_000), ...(ciWait ? { recentRuns: ciWait.runs, medianMinutes: ciWait.medianMs === null ? null : Math.round(ciWait.medianMs / 60_000), slowestMinutes: ciWait.slowestMs === null ? null : Math.round(ciWait.slowestMs / 60_000) } : {}) });
         const mins = Math.round(ciTiming.ceilingMs / 60_000);
         await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes; the merge card is with the CEO first.` });

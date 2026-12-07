@@ -1,6 +1,6 @@
 // BOS-3952: the wait for GitHub CI after Boss Man's own check passed follows GitHub's recent runs, between 30 and 60 minutes.
 import { describe, expect, it } from "vitest";
-import { CI_WAIT_CEILING_MS, CI_WAIT_FLOOR_MS, ciWaitBudget, describeCiWait, readCiWaitBudget, runDurationsMs } from "../src/services/ci-wait-budget.js";
+import { CI_WAIT_CEILING_MS, CI_WAIT_FLOOR_MS, ciWaitBudget, describeCiWait, gaveUpReason, readCiWaitBudget, runDurationsMs } from "../src/services/ci-wait-budget.js";
 import type { WorkflowRun } from "../src/services/git-hosts.js";
 
 const MIN = 60_000;
@@ -43,6 +43,26 @@ describe("ciWaitBudget", () => {
     expect(describeCiWait(ciWaitBudget(mins([14, 30, 32, 33, 35, 37, 44, 47, 48, 33])))).toBe(
       "58 minutes, set from GitHub's last 10 completed CI runs on the main branch (median 33 minutes, slowest 48 minutes)",
     );
+  });
+});
+
+describe("gaveUpReason (the merge card's words)", () => {
+  const b = ciWaitBudget(mins([14, 30, 32, 33, 35, 37, 44, 47, 48, 33]));
+
+  it("names the wait used, the jobs still going and GitHub's recent run times", () => {
+    expect(gaveUpReason(b.ms, b, ["check", "check-worker-image"])).toBe(
+      "was still running 58 minutes after Boss Man's own check of this merge passed (check, check-worker-image); the wait is 58 minutes, set from GitHub's last 10 completed CI runs on the main branch (median 33 minutes, slowest 48 minutes)",
+    );
+  });
+
+  it("when the recent runs could not be read it says the shortest wait was used", () => {
+    expect(gaveUpReason(CI_WAIT_FLOOR_MS, ciWaitBudget([]), [])).toBe(
+      "was still running 30 minutes after Boss Man's own check of this merge passed; the wait is 30 minutes, the shortest wait (GitHub's recent run times could not be read)",
+    );
+  });
+
+  it("a wait the caller fixed is named without a made-up source", () => {
+    expect(gaveUpReason(5 * MIN, null, ["CI"])).toBe("was still running 5 minutes after Boss Man's own check of this merge passed (CI)");
   });
 });
 
