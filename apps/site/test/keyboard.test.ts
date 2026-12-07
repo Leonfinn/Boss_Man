@@ -110,8 +110,12 @@ function focusProbe() {
     const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
     return (hi + 0.05) / (lo + 0.05);
   };
+  // The ring is drawn 3px outside the element (outline-offset 3px), so it sits on the surface behind the element, not
+  // on the element's own fill. Walk up from the element's parent and skip the element itself: an amber Install button
+  // in the dark header gets an amber ring on the --night bar, and ink on --night would be 1:1 (the fault the reviewer
+  // found). The gap between the element and the ring shows the same surface, so the parent chain is what is measured.
   const background = (el: Element | null): Rgb => {
-    for (let e = el; e; e = e.parentElement) {
+    for (let e = el ? el.parentElement : null; e; e = e.parentElement) {
       const c = parse(getComputedStyle(e).backgroundColor);
       if (c.a > 0) return c;
     }
@@ -160,7 +164,10 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
             const out: string[] = [];
             const els = [...document.querySelectorAll("a, button")].filter((el) => {
               const box = el.getBoundingClientRect();
-              return box.width > 0 && box.height > 0;
+              // Only things a keyboard user can actually see: a link inside a collapsed <details> (the guide list on a
+              // phone) has no real box, and focusing it measures a ring no one sees.
+              const inClosedDetails = el.closest("details:not([open])");
+              return box.width > 0 && box.height > 0 && !inClosedDetails;
             }) as HTMLElement[];
             for (const el of els) {
               el.focus();
@@ -196,6 +203,39 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
       // Amber, not ink: the bar is dark, and the walk found amber fine there.
       expect(ring.colour.r).toBeGreaterThan(200);
       expect(ring.colour.b).toBeLessThan(150);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  // The ring sits outside the element, so an amber Install button in the dark header still needs an amber ring (on the
+  // --night bar), never ink: ink on --night is about 1:1. And the skip link, amber drawn over the light page, needs an
+  // ink ring over the page behind it. Both are read against the surface behind the ring, not the element's own fill.
+  needsBrowser("the Install button in the dark header and the skip link over the page each keep a ring you can see", async () => {
+    const page = await newPage(1667, 1100);
+    try {
+      await visit(page, "/");
+      const rings = await page.evaluate(() => {
+        const win = window as unknown as RingWindow;
+        const install = document.querySelector(".top nav a.btn") as HTMLElement;
+        const skip = document.querySelector("a.skip") as HTMLElement;
+        install.focus();
+        const installRing = win.ringOf(install);
+        skip.focus();
+        const skipRing = win.ringOf(skip);
+        return {
+          install: { ratio: installRing.ratio, colour: installRing.colour },
+          skip: { ratio: skipRing.ratio, colour: skipRing.colour },
+        };
+      });
+      // Both are at least 3:1 against the surface the ring is drawn on.
+      expect(rings.install.ratio, `install ${JSON.stringify(rings.install)}`).toBeGreaterThanOrEqual(3);
+      expect(rings.skip.ratio, `skip ${JSON.stringify(rings.skip)}`).toBeGreaterThanOrEqual(3);
+      // The Install button sits on the dark bar, so its ring is amber (not ink). The skip link is over the light page,
+      // so its ring is ink (not amber).
+      expect(rings.install.colour.r).toBeGreaterThan(200);
+      expect(rings.install.colour.b).toBeLessThan(150);
+      expect(rings.skip.colour.r).toBeLessThan(80);
     } finally {
       await page.close();
     }
