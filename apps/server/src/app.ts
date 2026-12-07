@@ -1464,6 +1464,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
