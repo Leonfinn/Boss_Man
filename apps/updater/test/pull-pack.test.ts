@@ -1,9 +1,9 @@
 // Design tests 3 and 4: pull by digest (retries, read-back, mismatch deletes) and the pack install (aborts before any swap).
 import { describe, expect, test } from "vitest";
 import type { UpdaterError } from "../src/config.js";
-import { dockerClient } from "../src/docker.js";
+import { dockerClient, type Docker } from "../src/docker.js";
 import { installPack, readyFolder } from "../src/pack.js";
-import { pullByDigest } from "../src/pull.js";
+import { pullByDigest, tagCurrentImages } from "../src/pull.js";
 import { fakeTransport, framed, sha, testConfig, type Call } from "./helpers.js";
 
 const cfg = testConfig();
@@ -78,6 +78,20 @@ describe("pull by digest", () => {
     expect(e.code).toBe("bad_release");
     expect(e.message).toBe("The release's information file is damaged, so nothing was changed.");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("tagging the pulled images to keep", () => {
+  test("a tag that fails gives the plain sentence, not the Docker error", async () => {
+    const docker = {
+      tagImage: async () => {
+        throw new Error("dial unix /var/run/docker.sock: permission denied");
+      },
+    } as unknown as Docker;
+    const e = await refuse(tagCurrentImages(docker, REG, [{ name: "boss-man-server", digest: D }]));
+    expect(e.code).toBe("tag_failed");
+    expect(e.message).toBe("Boss Man couldn't download part of the new version. Nothing was changed. Check this machine can reach the internet, then try again.");
+    expect(e.message).not.toMatch(/docker|socket|permission|unix/i);
   });
 });
 
