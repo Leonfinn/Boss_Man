@@ -5,10 +5,11 @@ import { API, launch, startVite, stubApi } from "./real-page";
 
 // BOS-3944: the Merge queue page has one search box at the top that filters whichever tab is open (Merges, Quick checks)
 // as the owner types: ticket reference ("BOS-3379" or "3379"), any word of the title, or the agent's name. This mounts
-// the real page in Chromium at the owner's screens, types in the box, and checks the rows it keeps, that the tab counts
-// stay the unfiltered totals (BOS-1800), that each section says "x of y" while a filter is on, and that the box fits the
-// window. With BOSSMAN_SCRATCH set it saves before and after screenshots. Skipped, not failed, where no browser or Vite is
-// installed.
+// the real page in Chromium (playwright, through ./real-page, which loads the app and its styles.css over Vite) at the
+// owner's screens, types in the box, and checks the rows it keeps, that the tab counts stay the unfiltered totals
+// (BOS-1800), that each section says "x of y" while a filter is on, and that the box fits the window (geometry:
+// boundingBox, scrollWidth against the viewport). With BOSSMAN_SCRATCH set it saves before and after screenshots.
+// Skipped, not failed, where no browser or Vite is installed.
 
 const browser = await launch();
 const server = browser ? await startVite() : null;
