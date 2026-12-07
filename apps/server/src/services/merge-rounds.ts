@@ -309,8 +309,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // BOS-1833: a hold set after the attempt began (a merge-check fix hold, a card, a waits-on link) still applies to a
           // check that has not started. refuseIfHeld ran only at the attempt's start, so a check waiting for a slot, or queued
           // again after main moved, used to start under a hold (18 Nov: BOS-1774, BOS-1669, BOS-1670). A running check is left
-          // alone: stopping it wastes work. Its hold is read again just before the push (heldBeforePush, BOS-3888): until then a link
-  // added while a check ran was only read on a failure, so a passing check pushed past it.
+          // alone: stopping it wastes work. Its hold is read again just before the push (heldBeforePush, BOS-3888): until then a
+          // link added while a check ran was only read on a failure, so a passing check pushed past it.
           if (cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
