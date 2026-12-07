@@ -132,7 +132,8 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
       const o = await publishAndWait({ ...f.deps, timing: { ...f.deps.timing, afterGatePassMs: 58 * MIN } }, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: started });
       expect(o).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
       // Given up at the 58-minute wait (the reads are 10 minutes apart), well before the 90-minute ceiling.
-      expect(Date.now() - started).toBe(60 * MIN);
+      const ended = Date.now();
+      expect(ended - started).toBe(60 * MIN);
     });
 
     it("the cap is one constant, 30 minutes, unless the caller gives one", () => {
