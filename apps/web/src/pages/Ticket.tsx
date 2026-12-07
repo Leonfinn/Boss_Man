@@ -1317,7 +1317,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
           <dl>
             <dt>
               Status
-              <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee. <GuideLink slug="board-and-decisions">Read more</GuideLink></FieldHelp>            </dt>
+              <FieldHelp label="Status">Done closes it without merging. In review asks the reviewers. Ready and In progress wake the assignee. <GuideLink slug="board-and-decisions">Read more</GuideLink></FieldHelp>
+            </dt>
             <dd>
               <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
               {t.recurring && <RecurringTag />}
