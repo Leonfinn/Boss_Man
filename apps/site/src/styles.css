@@ -120,9 +120,10 @@ a { color: inherit; text-underline-offset: 3px; }
 .promo-transcript summary { cursor: pointer; font-weight: 700; color: var(--chalk); text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); text-underline-offset: 3px; }
 .promo-transcript summary:hover { color: #fff; }
 .promo-transcript p { margin: 12px 0 0; font-size: 16px; }
-/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks. */
+/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks.
+   The loop is hidden by its [hidden] attribute (promo.js), not by CSS, so asking for it can actually reveal it. */
 @media (prefers-reduced-motion: reduce) {
-  .promo-loop { display: none; }
+  .promo-loop[hidden] { display: none; }
   .promo-play { display: grid; place-items: center; position: absolute; inset: 0; margin: auto; width: 96px; height: 96px; border: 0; border-radius: 50%; background: var(--amber); cursor: pointer; }
   .promo-play::before { content: ""; width: 0; height: 0; margin-left: 8px; border-style: solid; border-width: 18px 0 18px 28px; border-color: transparent transparent transparent var(--ink); }
   .promo-play:hover { background: #f5c97f; }

@@ -168,21 +168,22 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
         });
       // The loop carries role="img" so a screen reader reads its label rather than an unlabelled video.
       expect((await state()).role).toBe("img");
-      // Keyboard: focus the Pause button and press Enter. It stops the loop (a hidden loop counts as stopped: it is
-      // not drawn moving) and the name flips to Play.
+      // Keyboard: focus the Pause button and press Enter. It stops the loop and the name flips to Play, with focus
+      // kept on the same control.
       await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
       await page.keyboard.press("Enter");
       let s = await state();
       expect(s.pressed).toBe("true");
       expect(s.label).toBe("Play the silent loop");
       expect(s.hidden || s.paused).toBe(true);
+      expect(await page.evaluate(() => document.activeElement?.className ?? "")).toContain("promo-pause");
       // Space starts it again and the state flips back.
-      await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
       await page.keyboard.press(" ");
       s = await state();
       expect(s.pressed).toBe("false");
       expect(s.label).toBe("Pause the silent loop");
       expect(s.hidden).toBe(false);
+      expect(s.paused).toBe(false);
     } finally {
       await context.close();
     }
@@ -203,14 +204,20 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
       await page.keyboard.press("Enter");
       const after = await page.evaluate(() => {
         const save = document.querySelector(".promo-pause") as HTMLButtonElement;
+        const loop = document.querySelector(".promo-loop") as HTMLVideoElement;
         return {
           activeClass: document.activeElement?.className ?? "",
           pauseHidden: save.hidden,
-          loopHidden: (document.querySelector(".promo-loop") as HTMLVideoElement).hidden,
+          loopHidden: loop.hidden,
+          loopShown: getComputedStyle(loop).display !== "none",
+          loopPaused: loop.paused,
         };
       });
-      // The loop started, the Pause control is showing, and focus landed on it (not at the top of the page).
+      // The loop really started and is drawn (not hidden by CSS), the Pause control is showing, and focus landed on it
+      // (not at the top of the page).
       expect(after.loopHidden).toBe(false);
+      expect(after.loopShown).toBe(true);
+      expect(after.loopPaused).toBe(false);
       expect(after.pauseHidden).toBe(false);
       expect(after.activeClass).toContain("promo-pause");
     } finally {

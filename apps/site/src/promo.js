@@ -62,21 +62,15 @@
 
     function toggleLoop() {
       if (!pause) return;
-      if (loop.hidden) {
-        showLoop();
-        return;
-      }
-      if (loop.paused) {
+      // One control does both jobs: it stops the loop in place and starts it again, so focus never leaves it.
+      if (loop.hidden || loop.paused) {
         setPaused(false);
-        start(loop);
+        if (loop.hidden) showLoop();
+        else start(loop);
         return;
       }
       loop.pause();
       setPaused(true);
-      // Stopped again: the loop drops back to the still, and the Play button in the still is what holds focus.
-      if (still) still.hidden = false;
-      if (play) play.hidden = false;
-      play.focus();
     }
 
     watch.addEventListener("click", showFull);
