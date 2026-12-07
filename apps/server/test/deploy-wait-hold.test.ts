@@ -59,7 +59,7 @@ describe("softHoldReason", () => {
   });
 
   it("says a live update still has the old server on standby for any other phase", () => {
-    expect(softHoldReason(hold("standby")).because).toBe("a server update has just gone live and the old server is still on standby");
+    expect(softHoldReason(hold("standby")).because).toBe("a server update has just gone live and its trial is still running");
   });
 
   it("keeps the approval time as the start, whatever the phase", () => {

@@ -18,6 +18,7 @@ import {
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
+  agyWindowKey,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
@@ -26,7 +27,7 @@ import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
-import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
@@ -656,17 +657,44 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return row!;
     },
 
+    /**
+     * BOS-3379: one Google source (Antigravity terms 6(c)). A save that would make a source Google (a create, or an
+     * edit to provider google) takes one lock, re-checks under it and writes in the same transaction, so two saves at
+     * once give one source and one refusal. A partial unique index can't do it: Postgres refuses to name an enum value
+     * in the release that adds it. Returns the existing source's name when it refuses, else the saved row.
+     */
+    async saveGoogle(
+      save: { create: typeof fundingSources.$inferInsert } | { id: string; patch: Partial<typeof fundingSources.$inferInsert> },
+    ): Promise<{ other: string } | { row: typeof fundingSources.$inferSelect }> {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"funding_sources_one_google"}))`);
+        const others = await tx.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
+        const other = others.find((o) => !("id" in save) || o.id !== save.id);
+        if (other) return { other: other.name } as const;
+        if ("create" in save) {
+          const [row] = await tx.insert(fundingSources).values(save.create).returning();
+          return { row: row! } as const;
+        }
+        const [row] = await tx.update(fundingSources).set(save.patch).where(eq(fundingSources.id, save.id)).returning();
+        return { row: row! } as const;
+      });
+    },
+
     /** Deletes a source with no history; agents on it fall back to none. Null: unknown id. */
     async remove(id: string) {
-      const [source] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, id));
+      const [source] = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
       // Both tables cascade, so deleting would silently erase them.
       const [costs] = await db.select({ n: count() }).from(costEvents).where(eq(costEvents.fundingSourceId, id));
       // Synthetic's hold samples (BOS-852) are copies of readings Synthetic still has, not history only Boss Man holds.
-      const [samples] = await db
-        .select({ n: count() })
-        .from(quotaSamples)
-        .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
+      // So are Google's (BOS-3379): agy's usage report keeps them, and removing the source is how the owner turns it off.
+      const [samples] =
+        source.provider === "google"
+          ? [{ n: 0 }]
+          : await db
+              .select({ n: count() })
+              .from(quotaSamples)
+              .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
       if (costs!.n + samples!.n > 0) return "has_history" as const;
       const [agentsOn] = await db.select({ n: count() }).from(agents).where(eq(agents.fundingSourceId, id));
       await db.delete(fundingSources).where(eq(fundingSources.id, id));
@@ -973,6 +1001,47 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           })),
         )
         .returning();
+    },
+
+    /**
+     * BOS-3379: a runner's reading of Google's agy. Sets the Google source's sign-in state and, when signed in, stores
+     * what is left per model group as quota samples (`gemini.five_hour`, used = 1 - left), so the card, the forecast and
+     * the hold read them like any subscription's windows. Nothing is stored when the reading couldn't be taken: the
+     * card then says "unknown since", never a figure. Returns the state before and after, and whether this reading is a
+     * lapse (the sign-in card's trigger), or null with no Google source.
+     *
+     * The sign-in lives on each runner's own volume, and each company has its own runner, so the state is kept per
+     * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
+     * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
+     */
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean }, tx: Db = db) {
+      const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
+      if (!source) return null;
+      const readAt = new Date(reading.readAt);
+      const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
+      const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
+      // A lapse is this runner going from signed in to signed out without the owner's Sign out. Not one: the first
+      // sign-in (its timer reads "not signed in" before the code is pasted), a second reading after a lapse, and the
+      // owner's own Sign out. "unknown" (a reading that failed) between signed in and signed out still counts when
+      // Google's allowance was ever read, which only a signed-in agy gives.
+      const [prev] = await tx.select({ state: runners.agySigninState }).from(runners).where(eq(runners.id, runnerId));
+      const wasIn = prev?.state === "signed_in" || (prev?.state === "unknown" && (await tx.select({ id: quotaSamples.id }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).limit(1)).length > 0);
+      const lapsed = reading.signedIn === false && reading.ownerSignedOut !== true && wasIn;
+      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
+      const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
+      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      if (reading.signedIn === true && reading.windows.length) {
+        const samples: QuotaSample[] = reading.windows.map((w) => ({
+          provider: "google",
+          window: agyWindowKey(w),
+          utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
+          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          status: w.remainingFraction <= 0 ? "rejected" : null,
+          overageInUse: false,
+        }));
+        await this.recordQuota(source.id, samples, at, tx);
+      }
+      return { source, before: source.signinState, after: state, lapsed };
     },
 
     /** Raw adapter payloads straight from the runner. */

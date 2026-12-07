@@ -112,7 +112,7 @@ describe("a server update waiting for a quiet machine caps runs (BOS-420)", () =
     const c = (ctx = await setup({ instance: 2, company: 2 }));
     await c.db.insert(settings).values({ key: "deploy_wait", value: { phase: "window", approvedAt: new Date().toISOString() } });
     const { runLimits } = await c.serverStatus.status(c.A);
-    expect(runLimits).toMatchObject({ allCompanies: { limit: 2, saved: 2, because: null, until: null }, mergeChecks: { paused: true, because: "a server update has just gone live and the old server is still on standby" } });
+    expect(runLimits).toMatchObject({ allCompanies: { limit: 2, saved: 2, because: null, until: null }, mergeChecks: { paused: true, because: "a server update has just gone live and its trial is still running" } });
   });
 });
 
