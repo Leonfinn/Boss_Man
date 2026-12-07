@@ -1,7 +1,8 @@
 ---
 title: Moving a company from Paperclip
 navTitle: Coming from Paperclip
-description: Bring a Paperclip company into Boss Man in one import: its agents, skills and projects from the company export, and its issues, comments and documents from one extra read-only query.
+seoTitle: Move from Paperclip to Boss Man: import guide
+description: Move a Paperclip company, agents, issues and documents into Boss Man in about 20 minutes. Nothing in Paperclip is changed.
 group: Start here
 order: 3
 lead: This guide moves a company from Paperclip into Boss Man in one import. You need two things from Paperclip, the company export and one file of issues, and nothing in Paperclip is changed.

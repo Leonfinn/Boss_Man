@@ -1,6 +1,7 @@
 ---
 title: Install a release by hand (older image installs)
-description: Your Updates page says "This server was made before the Install button existed". Download the new release's two files and start them; the updater then installs the release by itself. After that the Install button works.
+seoTitle: Install a Boss Man release by hand (older installs)
+description: The older manual way to install a release, for installs that predate the image install.
 group: Set it up your way
 order: 12
 lead: If you installed Boss Man from the ready-made images before the Install button existed, your first update is done on the machine. You do this once. The server it makes has the button, so later updates are one click.
