@@ -8,8 +8,9 @@ import { desc, eq } from "drizzle-orm";
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { tickets, wakes } from "../src/db/schema.js";
+import { activity, projects, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { mergePullRequest } from "../src/services/merge-attempt.js";
+import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
 import type { ReviewSelf } from "../src/services/review.js";
 
@@ -34,11 +35,25 @@ type Answers = {
   merge?: unknown | ((c: RunnerCommand) => unknown);
 };
 
+// The git host calls a pull-request landing makes: no open pull request yet, one opened as #5, then the host refuses to
+// merge it (so the ticket waits in review). No real repository, network or token is involved.
+const PR_URL = "https://github.com/Leonfinn/customer-app/pull/5";
+const prFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = String(input instanceof Request ? input.url : input);
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  if (method === "GET" && url.includes("/pulls?")) return answer(200, []);
+  if (method === "POST" && /\/pulls$/.test(url)) return answer(201, { number: 5, html_url: PR_URL, state: "open", merged: false });
+  if (method === "GET" && /\/pulls\/5$/.test(url)) return answer(200, { number: 5, html_url: PR_URL, state: "open", merged: false, merged_at: null });
+  if (method === "PUT" && /\/pulls\/5\/merge$/.test(url)) return answer(405, { message: "Pull request is not mergeable" });
+  return answer(404, { message: `unexpected ${method} ${url}` });
+}) as typeof globalThis.fetch;
+
 let ctx: Awaited<ReturnType<typeof setup>>;
 
 async function setup(answers: Answers = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: prFetch });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -55,16 +70,28 @@ async function setup(answers: Answers = {}) {
     if (c.type === "workspace.diff") reply(state.diff);
     if (c.type === "workspace.carried") reply(state.carried);
     if (c.type === "workspace.verify") reply(PASS);
-    if (c.type === "workspace.merge") reply(typeof state.merge === "function" ? (state.merge as (c: RunnerCommand) => unknown)(c) : state.merge);
+    if (c.type === "workspace.merge") {
+      const answer = typeof state.merge === "function" ? (state.merge as (c: RunnerCommand) => unknown)(c) : state.merge;
+      // A test may do work of its own (add a link mid-check) before answering; let it.
+      if (answer && typeof (answer as Promise<unknown>).then === "function") void (answer as Promise<unknown>).then(reply);
+      else reply(answer);
+    }
+    if (c.type === "workspace.push") reply({ status: "pushed", branch: `bossman/${(c as { ticketId: string }).ticketId}`, commit: HEAD });
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
     return true;
   }, ["carried-check"]);
   const ticket = async (patch: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: "Add rate limiting", systemState: "review", assigneeAgentId: dev.id, branch: "bossman/x", risk: "low", ...patch }).returning())[0]!;
+  // A project that lands by pull request, with the token the host call needs.
+  const asPullRequest = async () => {
+    await db.update(projects).set({ landing: "pull_request", gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, project.id));
+    const { secret } = (await req("POST", "/api/secrets", { name: "Git token", kind: "generic", value: "not-a-real-token" })).json() as { secret: { id: string } };
+    await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: co.company.id, envName: "GIT_TOKEN" });
+  };
   const rowOf = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   // The words landOnce sends the author, as the wake that carries them.
   const wakeNote = async (id: string) => (await db.select({ note: wakes.note }).from(wakes).where(eq(wakes.ticketId, id)).orderBy(desc(wakes.createdAt)).limit(1))[0]?.note ?? "";
-  return { ...built, db, close, req, co, dev, project, state, ticket, rowOf, wakeNote };
+  return { ...built, db, close, req, co, dev, project, state, ticket, rowOf, wakeNote, asPullRequest };
 }
 
 beforeEach(async () => {
@@ -179,6 +206,28 @@ describe("landOnce: the merge answer", () => {
     const t = await ctx.ticket();
     const r = await ctx.review.landOnce(t.id, "Reviewer");
     expect(r).toMatchObject({ outcome: "check_stuck", delivered: null });
+  });
+
+  it("pull_request: a pushed branch opens a pull request and waits on it", async () => {
+    await ctx.asPullRequest();
+    const t = await ctx.ticket();
+    const r = await ctx.review.landOnce(t.id, "Reviewer");
+    expect(r).toMatchObject({ outcome: "pull_request" });
+    expect(await ctx.rowOf(t.id)).toMatchObject({ pullRequestNumber: 5, pullRequestUrl: PR_URL });
+  });
+
+  // BOS-3747: a same-files ordering link added while the check ran says nothing about its failure, so the failure is the
+  // author's to fix: the ticket goes back (verify_failed), instead of being held "Passed, held" on that link.
+  it("a standing failure goes back, not into a same-file ordering hold", async () => {
+    const blocker = await ctx.ticket({ title: "Urgent landing", branch: "bossman/urgent", systemState: "in_progress" });
+    const t = await ctx.ticket();
+    ctx.state.merge = async () => {
+      await ctx.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerTicketId: blocker.id, until: "merged" });
+      await ctx.db.insert(activity).values({ companyId: ctx.co.company.id, ticketId: t.id, kind: OVERLAP_HOLD_KIND, summary: "Held before review behind urgent", detail: { blockerIds: [blocker.id] } });
+      return { status: "check_failed", command: "scripts/check-all.sh", result: { ok: false, exitCode: 1, timedOut: false, output: "src/limit.ts: boom", ms: 10 } };
+    };
+    const r = await ctx.review.landOnce(t.id, "Reviewer");
+    expect(r).toMatchObject({ outcome: "verify_failed" });
   });
 
   it("carried: a branch carrying another open ticket's unmerged work is held, not merged", async () => {
