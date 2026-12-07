@@ -11,6 +11,7 @@ import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
 import { evaluate, latestRows } from "./review-kinds.js";
 import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
+import { overlapHold } from "./overlap-hold.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -323,8 +324,15 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
   const [noOne] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "pending"), isNull(reviewRequests.reviewerAgentId))).limit(1);
   if (!noOne) {
     if (t.pullRequestUrl || now.getTime() - t.stateChangedAt.getTime() < 10 * 60_000) return null;
+    // BOS-3893: a ticket held "Being checked" has sat in review since its move, so that time is long past when its check
+    // passes. The reviews open from that moment (after the same-files hold has had its say), so the grace runs from there too.
+    const [passed] = await db.select({ at: activity.at }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "check_passed_review_opened"))).orderBy(desc(activity.at)).limit(1);
+    if (passed && now.getTime() - passed.at.getTime() < 10 * 60_000) return null;
     const [open] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), inArray(reviewRequests.status, ["pending", "approved"]))).limit(1);
     if (open || (await derivedSignoff(db, t)).state === "waiting") return null;
+    // BOS-3893: no review is open, so the same-files hold (which runs just before reviews open) may still be due: run it before
+    // any card. A ticket it parks in Blocked needs no owner card.
+    if ((await overlapHold(db, t.id, { now: () => now })).held) return null;
   }
   // The runner is asked for the head only now, for a ticket that really gets a card, so the card follows the head rules.
   const head = headOf ? await headOf(t.id).catch(() => null) : null;
