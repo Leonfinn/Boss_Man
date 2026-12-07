@@ -1,0 +1,84 @@
+// BOS-3867: two queued check jobs on a check worker run at the same time, each in its own lane of CPUs. What each one sees from
+// inside (nproc, the CPUs its processes may use, the thread cap the check scripts read) is its lane, and together the two never
+// use more than slots x threads CPUs. This runs the real job path (Workspaces.runCommitCheck), not a model of it.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { CpuLanes, allowedCpus, parseCpuList } from "../src/cpu-lanes.js";
+import { Workspaces } from "../src/workspace.js";
+
+const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
+const projectId = "22222222-2222-4222-8222-222222222222";
+
+const dirs: string[] = [];
+const tmp = (prefix: string) => {
+  const d = mkdtempSync(path.join(tmpdir(), prefix));
+  dirs.push(d);
+  return d;
+};
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+function repo() {
+  const bare = tmp("bm-lane-origin-");
+  git(bare, "init", "-q", "--bare", "-b", "main");
+  const seed = tmp("bm-lane-seed-");
+  git(seed, "clone", "-q", bare, ".");
+  writeFileSync(path.join(seed, "README.md"), "A site\n");
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "init");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  const root = tmp("bm-lane-root-");
+  mkdirSync(path.join(root, "repos"), { recursive: true });
+  git(root, "clone", "-q", "--bare", bare, path.join(root, "repos", `${projectId}.git`));
+  return { root, commit: git(seed, "rev-parse", "HEAD") };
+}
+
+describe("two queued checks in two CPU lanes (BOS-3867)", () => {
+  it("each job sees only its own lane, the thread cap is the lane's width, and the two never exceed slots x threads", async () => {
+    const { root, commit } = repo();
+    const meet = tmp("bm-lane-meet-");
+    const ws = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable" });
+    ws.cpuLanes = CpuLanes.create({ slots: 2 });
+    expect(ws.cpuLanes, "taskset must work where this test runs").not.toBeNull();
+    // Each job says it has started, waits (with a deadline) until the other has too, so both lanes are held at once, then
+    // reports what it sees from a child in its own session, as a test tool would.
+    const command = (me: string) =>
+      `touch ${meet}/${me}; i=0; while [ "$(ls ${meet} | wc -l)" -lt 2 ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.1; done; ` +
+      `setsid sh -c 'echo "seen=$(nproc) allowed=$(grep Cpus_allowed_list /proc/self/status | cut -f2) cap=$BOSSMAN_CHECK_THREADS"' </dev/null`;
+    const [a, b] = await Promise.all([
+      ws.runCommitCheck({ projectId, jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", commit }, command("a"), 120_000),
+      ws.runCommitCheck({ projectId, jobId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", commit }, command("b"), 120_000),
+    ]);
+    const read = (r: { ok: boolean; output: string }) => {
+      expect(r.ok, r.output).toBe(true);
+      const m = /seen=(\d+) allowed=(\S+) cap=(\d+)/.exec(r.output);
+      expect(m, r.output).not.toBeNull();
+      return { seen: Number(m![1]), cpus: parseCpuList(m![2]), cap: Number(m![3]) };
+    };
+    const one = read(a);
+    const two = read(b);
+    for (const j of [one, two]) {
+      expect(j.seen).toBe(j.cpus.length); // nproc is the lane
+      expect(j.cap).toBe(j.cpus.length); // the thread cap every vitest config and check-all.sh read is the lane's width
+    }
+    const union = new Set([...one.cpus, ...two.cpus]);
+    expect(union.size).toBeLessThanOrEqual(2 * one.cap);
+    const allowed = new Set(allowedCpus());
+    expect([...union].every((c) => allowed.has(c))).toBe(true);
+    // With room for both lanes, they are two different sets of CPUs, so the two checks never compete for one thread.
+    if (allowed.size >= 2 * one.cap) expect(union.size).toBe(one.cpus.length + two.cpus.length);
+  });
+
+  it("with no lanes (not a check worker), a job is left as it was: it sees what the container has", async () => {
+    const { root, commit } = repo();
+    const ws = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable" });
+    const r = await ws.runCommitCheck({ projectId, jobId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", commit }, 'echo "seen=$(nproc) cap=${BOSSMAN_CHECK_THREADS:-none}"', 60_000);
+    expect(r.ok, r.output).toBe(true);
+    expect(r.output).toMatch(new RegExp(`seen=${allowedCpus().length} cap=none`));
+  });
+});

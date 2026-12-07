@@ -5,14 +5,15 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, companies, projects, reviewRequests, runners, settings, tickets, workflowColumns } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, reviewRequests, runners, settings, tickets, workflowColumns } from "../src/db/schema.js";
 import { agentWipHold, countInProgress } from "../src/services/agent-wip.js";
 import { checkHoldService } from "../src/services/check-hold.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
-import { checkRequestService } from "../src/services/check-request.js";
+import { CHECK_REUSED_KIND, checkRequestService } from "../src/services/check-request.js";
+import { reusedRow } from "../src/mcp-merge-line.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -66,6 +67,25 @@ describe("handing in: holdForReview", () => {
     await s.db.update(settings).set({ value: "legacy" }).where(eq(settings.key, CHECK_QUEUE_MODE_KEY));
     expect(await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: other.id })).toMatchObject({ held: true });
     expect(await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, other.id))).toHaveLength(1);
+  });
+
+  // BOS-3857: a move to review answered by an earlier pass on the same code is a reuse like a request_check's; it used to write no
+  // row, so the check-line export under-counted reuse. It writes the same row, queues nothing and opens no hold.
+  it("a move to review answered by an earlier pass writes the reuse row and queues nothing (BOS-3857)", async () => {
+    const s = await setup();
+    const passed = await s.ticket("in_progress");
+    await checkQueue(s.db).enqueue({ companyId: s.co, projectId: s.project, ticketId: passed.id, kind: "pre_review", scope: "quick", commit: "headcommit1", tree: "tree1" });
+    await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.ticketId, passed.id));
+    const t = await s.ticket("in_progress");
+    expect(await s.svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: t.id })).toEqual({ held: false });
+    // No second job: the earlier pass answers the hand-in.
+    expect(await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id))).toHaveLength(0);
+    const reuse = await s.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, CHECK_REUSED_KIND)));
+    expect(reuse.map((r) => r.detail)).toEqual([{ reused: "passed", scope: "quick", outcome: "passed" }]);
+    expect(reuse.every((r) => r.agentId === null && r.companyId === s.co)).toBe(true);
+    // The check_jobs export lists it as a reused "passed" row with no start, finish or tree.
+    const row = reusedRow({ ticketId: t.id, at: reuse[0]!.at, detail: reuse[0]!.detail as Record<string, unknown> }, 1);
+    expect(row).toMatchObject({ kind: "pre_review", scope: "quick", reused: "passed", outcome: "passed", started: null, finished: null, tree: null, repeats: 1 });
   });
 });
 

@@ -142,6 +142,8 @@ p { margin: 0; }
 /* BOS-3582: a title with a long word and no spaces (a path, a link) wraps inside the heading instead of widening the page. */
 .page-head > div { min-width: 0; max-width: 100%; }
 .page-head .sub { color: var(--muted); }
+/* BOS-3809: Secrets and Permissions are drawn inside Settings, whose own title is the page's one h1, so their inner title is an h2 drawn like the page title. */
+.embedded-page .page-head h2 { font-family: var(--display); font-weight: 800; font-size: 22px; line-height: 1.1; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .embedded-page .page-head h1 { font-size: 22px; }
 :root { --board-gutter: 40px; }
 @media (max-width: 640px) {

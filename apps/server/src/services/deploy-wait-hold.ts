@@ -35,7 +35,7 @@ export function softHoldReason(h: Extract<SoftHold, { on: true }>): { because: s
       ? "a server update is waiting for a quiet machine"
       : h.phase === "sent"
         ? "a server update is being applied"
-        : "a server update has just gone live and the old server is still on standby";
+        : "a server update has just gone live and its trial is still running";
   return { because, since: h.approvedAt, until: new Date(Date.parse(h.approvedAt) + SOFT_HOLD_MAX_MS).toISOString() };
 }
 

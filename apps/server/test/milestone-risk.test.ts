@@ -9,6 +9,7 @@ import { ceoPlanWake, needsCeoPlan } from "@boss-man/shared";
 import { decisions, milestones as msTable, settings, ticketDependencies, tickets as ticketsTable, agents, wakes as wakesTable } from "../src/db/schema.js";
 import { milestoneRiskService, reasonForWake } from "../src/services/milestone-risk.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let t: TestApp | undefined;
 afterEach(async () => {
@@ -120,7 +121,8 @@ describe("milestone at risk: who wakes the CEO, and when (BOS-2581)", () => {
     const c = await setup();
     const o = await c.objective();
     // Due well out, with an estimate, so the pace and estimate rules stay quiet: the only reason is the open card.
-    const m = await c.milestone(o.id, "Launch", "2026-12-30");
+    // BOS-3564: a date the screen and the rule read against the real clock lives a year out, never a literal that expires.
+    const m = await c.milestone(o.id, "Launch", daysFromToday(365));
     const made = await c.ticket("Left to build", { milestoneId: m.id, state: "ready" });
     await c.db.update(ticketsTable).set({ size: 1 }).where(eq(ticketsTable.id, made.id));
     const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Ship it this way?", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: c.ceo.id }).returning();
@@ -161,7 +163,9 @@ describe("milestone at risk: who wakes the CEO, and when (BOS-2581)", () => {
     await c.req("PATCH", `/api/milestones/${m.id}`, { ceoManagesRisk: true });
     expect(await sweep(c, "2026-10-16").run()).toEqual({ woken: 1 });
     // On track: its date moves well ahead, so the status leaves At risk/Late and the wake is reset.
-    await c.db.update(msTable).set({ targetDate: "2027-03-01" }).where(eq(msTable.id, m.id));
+    await c.db.update(msTable)
+      .set({ targetDate: daysFromToday(365) })
+      .where(eq(msTable.id, m.id));
     expect((await c.req("GET", "/api/roadmap?today=2026-10-17")).json()[0].objectives[0].milestones[0].status).toBe("on_track");
     expect(await sweep(c, "2026-10-17").run()).toEqual({ woken: 0 });
     // Back in the past with work left: Late again, and a new wake.
@@ -615,7 +619,9 @@ describe("milestone at risk: the CEO's plan line (BOS-2627)", () => {
     const read = async (today: string) => (await c.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0] as { status: string; ceoPlan: string | null };
     expect((await read("2026-10-16")).ceoPlan).toBe("Move the two unbuilt tickets to Zippy on Monday.");
     // On track (the date moves well out), the sweep clears the plan: the line has nothing left to explain.
-    await c.db.update(msTable).set({ targetDate: "2027-03-01" }).where(eq(msTable.id, m.id));
+    await c.db.update(msTable)
+      .set({ targetDate: daysFromToday(365) })
+      .where(eq(msTable.id, m.id));
     expect((await read("2026-10-17")).status).toBe("on_track");
     expect(await sweep(c, "2026-10-17").run()).toEqual({ woken: 0 });
     expect((await read("2026-10-17")).ceoPlan).toBeNull();
@@ -629,7 +635,9 @@ describe("milestone at risk: the CEO's plan line (BOS-2627)", () => {
     expect((await c.req("PATCH", `/api/milestones/${m.id}`, { ceoPlan: "A plan." })).statusCode).toBe(422);
     // Managed but on track.
     await c.req("PATCH", `/api/milestones/${m.id}`, { ceoManagesRisk: true });
-    await c.db.update(msTable).set({ targetDate: "2027-03-01" }).where(eq(msTable.id, m.id));
+    await c.db.update(msTable)
+      .set({ targetDate: daysFromToday(365) })
+      .where(eq(msTable.id, m.id));
     expect((await c.req("PATCH", `/api/milestones/${m.id}`, { ceoPlan: "A plan." })).statusCode).toBe(422);
   });
 
@@ -639,7 +647,9 @@ describe("milestone at risk: the CEO's plan line (BOS-2627)", () => {
     await c.req("PATCH", `/api/milestones/${m.id}`, { ceoManagesRisk: true });
     await c.req("PATCH", `/api/milestones/${m.id}`, { ceoPlan: "Hire a second pair of hands." });
     // Flip the status to on track without the sweep: the page still hides it, so a stale plan can't show.
-    await c.db.update(msTable).set({ targetDate: "2027-03-01" }).where(eq(msTable.id, m.id));
+    await c.db.update(msTable)
+      .set({ targetDate: daysFromToday(365) })
+      .where(eq(msTable.id, m.id));
     const read = (await c.req("GET", "/api/roadmap?today=2026-10-16")).json()[0].objectives[0].milestones[0] as { status: string; ceoPlan: string | null };
     expect(read.status).toBe("on_track");
     expect(read.ceoPlan).toBeNull();

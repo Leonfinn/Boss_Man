@@ -9,6 +9,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agentNotes, agents, companies } from "../src/db/schema.js";
 import { screenNotes, screenWatchdog } from "../src/services/company-way-of-working.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -47,8 +48,10 @@ describe("a company package carries the way of working (BOS-3464)", () => {
     // A new company starts with its CEO; the CEO holds 3 notes and a second agent holds 1.
     const [ceo] = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, cid), eq(agents.role, "ceo")));
     const eng = (await req("POST", `/api/companies/${cid}/agents`, { name: "Rhoda", template: "engineer" })).json() as { id: string };
+    // BOS-3564: a review date near today is a year out, so it is never already past when the real clock reads it.
+    const reviewBy = daysFromToday(365);
     await db.insert(agentNotes).values([
-      { companyId: cid, agentId: ceo!.id, ...note("Keep replies short"), reviewBy: "2027-01-15" },
+      { companyId: cid, agentId: ceo!.id, ...note("Keep replies short"), reviewBy },
       { companyId: cid, agentId: ceo!.id, ...note("Name the ticket", { source: "owner" }) },
       { companyId: cid, agentId: ceo!.id, ...note("Ask before spending") },
       { companyId: cid, agentId: eng.id, ...note("Run the quick check", { source: "ticket" }) },
@@ -70,7 +73,7 @@ describe("a company package carries the way of working (BOS-3464)", () => {
     const who = ceo!.name;
     expect((await notesOf(body.companyId)).map((n) => ({ ...n, ticketId: undefined, requestedBy: undefined }))).toEqual([
       { agent: who, title: "Ask before spending", text: "Always ask before spending.", why: 'The owner said: "please ask before spending every time"', source: "chat", reviewBy: null, ticketId: undefined, requestedBy: undefined },
-      { agent: who, title: "Keep replies short", text: "Always keep replies short.", why: 'The owner said: "please keep replies short every time"', source: "chat", reviewBy: "2027-01-15", ticketId: undefined, requestedBy: undefined },
+      { agent: who, title: "Keep replies short", text: "Always keep replies short.", why: 'The owner said: "please keep replies short every time"', source: "chat", reviewBy, ticketId: undefined, requestedBy: undefined },
       { agent: who, title: "Name the ticket", text: "Always name the ticket.", why: 'The owner said: "please name the ticket every time"', source: "owner", reviewBy: null, ticketId: undefined, requestedBy: undefined },
       { agent: "Rhoda", title: "Run the quick check", text: "Always run the quick check.", why: 'The owner said: "please run the quick check every time"', source: "ticket", reviewBy: null, ticketId: undefined, requestedBy: undefined },
     ]);
