@@ -38,7 +38,7 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup(opts: { token?: string | undefined; github?: boolean } = {}) {
+async function setup(opts: { token?: string | undefined; ciToken?: string | undefined; github?: boolean } = {}) {
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -55,7 +55,19 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
   const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.role, "ceo")));
 
   // A fake GitHub: the runs, jobs and logs the test sets.
-  const gh = { runs: [] as WorkflowRun[], jobs: {} as Record<number, WorkflowJob[]>, log: "", logError: null as Error | null, runsError: null as Error | null, quiet: [] as WorkflowRun[], calls: 0, compare: {} as Record<string, CompareDetail>, tree: null as string[] | null };
+  const gh = {
+    runs: [] as WorkflowRun[],
+    jobs: {} as Record<number, WorkflowJob[]>,
+    log: "",
+    logError: null as Error | null,
+    runsError: null as Error | null,
+    quiet: [] as WorkflowRun[],
+    calls: 0,
+    compare: {} as Record<string, CompareDetail>,
+    tree: null as string[] | null,
+    reruns: [] as Array<{ id: number; token: string }>,
+    rerunOk: true as boolean | ((id: number, token: string) => boolean),
+  };
   const gitHosts = {
     // Keyed "from...to"; an unset pair answers like a token without Contents read.
     compareDetail: async (_c: unknown, _t: unknown, from: string, to: string) => {
@@ -77,6 +89,10 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
       return gh.log;
     },
     commitAnnotations: async () => [],
+    rerunRun: async (_c: unknown, token: string, id: number) => {
+      gh.reruns.push({ id, token });
+      return typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+    },
     // R40: main's file list; null answers like a failed read.
     treePaths: async () => {
       if (!gh.tree) throw new GitHostError(404, "Not Found");
@@ -87,6 +103,7 @@ async function setup(opts: { token?: string | undefined; github?: boolean } = {}
   const service = mainCiService(db, {
     gitHosts: gitHosts as never,
     gitToken: async () => ("token" in opts ? opts.token : "tok"),
+    ...(opts.ciToken !== undefined ? { gitCiToken: async () => opts.ciToken } : {}),
     createTicket: (projectId, input) => built.work.createTicket(projectId, input),
     notify: async (agentId, input) => void woken.push({ agentId, ticketId: input.ticketId }),
   });
@@ -659,5 +676,101 @@ describe("the main-CI watcher", () => {
     expect((await ctx.service.statuses())[0]!.status.state).toBe("off");
     const r = await ctx.req("PUT", "/api/settings/main-ci", { on: true });
     expect(r.json()).toMatchObject({ on: true });
+  });
+
+  describe("BOS-3969: GitHub hiccups (startup_failure / cancelled with no failing job) are re-run, not reported as code faults", () => {
+    it("does not open a failure ticket for a startup_failure run with no jobs; re-runs it once (capped) and records the hiccup", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.runs = [run(701, "startup_failure", sha("a"))];
+      c.gh.jobs[701] = [];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      expect(c.gh.reruns).toEqual([{ id: 701, token: "ci-tok" }]);
+      const hiccups1 = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups1).toHaveLength(1);
+      expect(hiccups1[0]!.summary).toContain("requested a re-run");
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("green");
+      expect("detail" in status!.status ? status!.status.detail : "").toContain("GitHub hiccup");
+
+      // Polling again while attempt 1 is still shown does not re-run again.
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(1);
+
+      // Attempt 2 also hits startup_failure: capped at 1 re-run, still no "fix the code" ticket.
+      c.gh.runs = [run(701, "startup_failure", sha("a"), { attempt: 2, updatedAt: "2026-11-11T03:25:00Z" })];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      expect(c.gh.reruns).toHaveLength(1);
+      const hiccups2 = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups2).toHaveLength(2);
+      expect(hiccups2[1]!.summary).toContain("already re-run once");
+    });
+
+    it("does not open a failure ticket or clear an open failure for a cancelled run with no failing jobs; re-runs it once", async () => {
+      ctx = await setup();
+      const c = ctx;
+      // An existing genuine failure is open on CI.
+      failedRun(c, 710, sha("a"));
+      await c.service.run();
+      const openBefore = await c.failingTickets();
+      expect(openBefore).toHaveLength(1);
+
+      // Next run is cancelled with web-browser/host-steps green and check cancelled (BOS-3968 shape).
+      c.gh.runs.unshift(run(711, "cancelled", sha("b")));
+      c.gh.jobs[711] = [
+        job("web-browser", [["Run", "success"]]),
+        job("host-steps", [["Run", "success"]]),
+        { ...job("check", [["Run", "cancelled"]]), conclusion: "cancelled" },
+      ];
+      await c.service.run();
+      // Still only the one original ticket, and it was NOT marked "green again".
+      expect(await c.failingTickets()).toHaveLength(1);
+      expect(await c.notesOn(openBefore[0]!.id)).toEqual([]);
+      expect(c.gh.reruns).toEqual([{ id: 711, token: "tok" }]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("cancelled");
+    });
+
+    it("records a refused re-run plainly without opening a code-fault ticket", async () => {
+      ctx = await setup({ ciToken: "ci-tok" });
+      const c = ctx;
+      c.gh.rerunOk = false;
+      c.gh.runs = [run(720, "startup_failure", sha("c"))];
+      c.gh.jobs[720] = [];
+      await c.service.run();
+      expect(await c.failingTickets()).toHaveLength(0);
+      // Tried GIT_CI_TOKEN first, then fell back to GIT_TOKEN.
+      expect(c.gh.reruns).toEqual([
+        { id: 720, token: "ci-tok" },
+        { id: 720, token: "tok" },
+      ]);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("refused the re-run");
+    });
+
+    it("still opens a failure ticket when a cancelled run actually has a failing job/step, or when a re-run fails genuinely", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(730, "cancelled", sha("d"))];
+      c.gh.jobs[730] = [
+        job("test", [["Run tests", "failure"]]),
+        { ...job("web-browser", [["Run", "cancelled"]]), conclusion: "cancelled" },
+      ];
+      await c.service.run();
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI is failing: CI / test / Run tests");
+      expect(c.gh.reruns).toHaveLength(0);
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("failing");
+      // Next pass keeps the failing status rather than misclassifying the already-judged run as a hiccup.
+      await c.service.run();
+      const [statusAfter] = await c.service.statuses();
+      expect(statusAfter!.status.state).toBe("failing");
+    });
   });
 });
