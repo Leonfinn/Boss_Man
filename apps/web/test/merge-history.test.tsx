@@ -85,6 +85,30 @@ describe("Merge history page (BOS-2379)", () => {
     window.history.replaceState(null, "", "#/");
   });
 
+  it("keeps the last figures only for the same company, so a company switch never shows another company's merges as current (BOS-3840)", async () => {
+    let release: (() => void) | null = null;
+    const f = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/c-beta/")) {
+        await new Promise<void>((resolve) => { release = resolve; });
+        return new Response(JSON.stringify({ ...data, rows: [row(9, "landed", 0)] }), { status: 200 });
+      }
+      return new Response(JSON.stringify(data), { status: 200 });
+    });
+    vi.stubGlobal("fetch", f);
+    const { rerender } = render(<MergeHistory companies={[{ id: "c-alpha", name: "Alpha", mission: null, paused: false, agents: [] }, { id: "c-beta", name: "Beta", mission: null, paused: false, agents: [] }]} companyId="c-alpha" />);
+    await screen.findByRole("link", { name: /Ticket 1$/ });
+    // Switch to another company while the second company's answer is held open.
+    rerender(<MergeHistory companies={[{ id: "c-alpha", name: "Alpha", mission: null, paused: false, agents: [] }, { id: "c-beta", name: "Beta", mission: null, paused: false, agents: [] }]} companyId="c-beta" />);
+    // Nothing is saved for the other company yet, so the page shows its loader, not the previous company's rows.
+    await vi.waitFor(() => expect(screen.queryByRole("link", { name: /Ticket 1$/ })).toBeNull());
+    await vi.waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).includes("/c-beta/"))).toBe(true));
+    expect(shown()).toEqual([]);
+    release!();
+    await vi.waitFor(() => expect(screen.getByRole("link", { name: /Ticket 9$/ })).toBeTruthy());
+    window.history.replaceState(null, "", "#/");
+  });
+
   it("CSV has one line per row, durations in minutes", () => {
     const csv = toCsv([row(3, "bounced", 2, { firstFailingLine: "a, b" }) as never, row(1, "landed", 0) as never]);
     const lines = csv.trim().split("\r\n");

@@ -94,14 +94,23 @@ export function MergeHistory({ companies, companyId }: { companies: Company[]; c
   };
   const setDays = (d: number) => { setDaysState(d); keep(d, search); };
   const setSearch = (q: string) => { setSearchState(q); keep(days, q); };
-  const poll = usePoll((signal) => (companyId ? api<Data>(`/api/companies/${companyId}/merge-history?days=${days}`, { signal }) : Promise.resolve(null)), 60_000, `merge-history-${companyId}-${days}`);
+  const pollKey = `merge-history-${companyId}-${days}`;
+  const poll = usePoll((signal) => (companyId ? api<Data>(`/api/companies/${companyId}/merge-history?days=${days}`, { signal }) : Promise.resolve(null)), 60_000, pollKey);
   // BOS-3840: show the last figures until the new period's arrive. When the period changes the fetch key
   // does too, so the hook drops the figures; keeping the last set here means the results stay put and the
   // person doesn't lose what they were reading (or the controls above it) while the request is out.
-  const lastData = useRef<Data | null>(null);
-  if (poll.data) lastData.current = poll.data;
+  // BOS-3840 (Rex): keep the company id with the saved figures and reuse them only when it matches, so a
+  // company switch never shows another company's merges as current. The hook clears its data in an effect
+  // (after the switch's first render), so `poll.data` is the previous company's for one render; remember the
+  // key each fetched answer came under and show it only for the current company.
+  const lastData = useRef<{ companyId: string | undefined; data: Data } | null>(null);
+  const dataCompany = useRef<{ data: Data; companyId: string | undefined } | null>(null);
+  if (poll.data && dataCompany.current?.data !== poll.data) dataCompany.current = { data: poll.data, companyId };
+  const fresh = poll.data && dataCompany.current?.companyId === companyId ? poll.data : null;
+  if (fresh) lastData.current = { companyId, data: fresh };
   if (!companyId) return <p className="muted">Pick a company to see its merge history.</p>;
-  const data = poll.data ?? lastData.current;
+  const kept = lastData.current;
+  const data = fresh ?? (kept && kept.companyId === companyId ? kept.data : null);
   const rows = data ? data.rows.filter((r) => (result === "all" || r.result === result) && (!repeat || r.bounces > 1) && matchesSearch(r, search)) : [];
   return (
     <>
