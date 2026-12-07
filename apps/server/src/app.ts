@@ -15,7 +15,7 @@ import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } fro
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
-import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
+import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
 import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
@@ -695,7 +695,12 @@ export async function buildApp(opts: AppOptions) {
         const [r] = await db.select({ companyId: runsTable.companyId }).from(runsTable).where(and(eq(runsTable.id, runId), isNull(runsTable.endedAt)));
         if (!r) continue;
         const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, r.companyId));
-        if (runner && runners.send(runner.id, { type: "run.message", runId, text: `Message from Boss Man: ${text}`, interrupt: false, steer: true })) reached.push(runId);
+        // BOS-3731: a run that can't be steered (OpenCode) reads the message only when its turn ends, which for it is the whole
+        // job. atNextStep makes the runner cancel the turn at the next step so the message runs as the next one. The runner
+        // says `steering: false` on run.started for such a run; a run that never said (an older runner, which would ignore atNextStep anyway) is sent as before.
+        const [started] = await db.select({ payload: runnerEvents.payload }).from(runnerEvents).where(and(sql`${runnerEvents.payload}->>'runId' = ${runId}`, eq(runnerEvents.type, "run.started"))).orderBy(desc(runnerEvents.seq)).limit(1);
+        const atNextStep = (started?.payload as { steering?: boolean } | undefined)?.steering === false;
+        if (runner && runners.send(runner.id, { type: "run.message", runId, text: `Message from Boss Man: ${text}`, interrupt: false, steer: true, ...(atNextStep ? { atNextStep: true } : {}) })) reached.push(runId);
       }
       return reached;
     },
@@ -993,6 +998,10 @@ export async function buildApp(opts: AppOptions) {
   // the event is acknowledged, so nothing reads an alert the run has left behind.
   runners.onEventSync(async (runner, event) => {
     if (!("runId" in event) || event.type === "run.started") return;
+    // BOS-3731: a run counts as told to wrap up only once the runner says the message reached it.
+    if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
+      await maintenance.messageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "recording a delivered wrap-up failed"));
+    }
     await closeStallAlertForRun(db, clearing, event.runId)
       .then((closed) => (closed ? notes.syncDecisions() : null))
       .catch((err) => app.log.error({ err, companyId: runner.companyId }, "closing a stall alert failed"));
