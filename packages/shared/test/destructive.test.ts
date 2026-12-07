@@ -1298,6 +1298,16 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     `ruby -e 'exec "rm x"'`,
     `lua -e 'os.execute("rm x")'`,
     `php -r 'exec("rm x");'`,
+    // code built from a variable: the command text is read whole, so a hidden word in it still asks
+    `X='require("child_process").execSync("x")'; node -e "$X"`,
+    `X=exec; node -e "$X"`,
+    // names that only start like a call or a delete, and a string that is code, are still read as before
+    `node -e 'process.removeListener("x",y)'`,
+    `node -e 'console.log("spawnSync")'`,
+    `node -e 'eval(process.argv[1])'`,
+    `deno eval 'Deno.removeSync("x")'`,
+    // a command it cannot read stays flagged
+    `node -e 'console.log("exec:"`,
     // row 13: the other command is judged on its own
     `node -e "console.log(chromium.executablePath())" ; rm -rf /x`,
     `${LIVE} && rm -rf /x`,
