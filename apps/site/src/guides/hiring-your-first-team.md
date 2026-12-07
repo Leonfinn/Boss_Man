@@ -1,7 +1,8 @@
 ---
 title: Hiring your first team
 navTitle: Your first team
-description: Which agents a small research or writing team and a small software team need, what the model and thinking settings mean for cost and quality, and how to read the CEO's team plan card.
+seoTitle: Build your first AI agent team: which roles to hire
+description: Start with the CEO and one or two agents, and how to add a developer, reviewer and Scrum Master as your plan allows.
 group: Start here
 order: 4
 lead: A new company starts with the CEO alone. For a small team, hire two or three agents to begin with. The CEO usually suggests who to hire on a card, and you tick the ones you want.

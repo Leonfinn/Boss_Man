@@ -27,6 +27,15 @@ it("loads only when opened and links each merged ticket", async () => {
   expect(screen.getByText(/\$2\.50/)).toBeTruthy();
 });
 
+it("shows the week's spend with its coverage, never a bare total when runs have no price (BOS-3381)", async () => {
+  const unpriced = { runs: 79, pricedRuns: 1, unpricedRuns: 78, unpricedModels: ["kimi-k3.1-pro"], unpricedTokens: 4_200_000 };
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ ...view, spentCoverage: unpriced, beforeCoverage: { runs: 1, pricedRuns: 1, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 } }), { headers: { "content-type": "application/json" } }));
+  render(<WeekFold companyId="c1" week="this" title="This week so far" />);
+  open();
+  const note = await screen.findByTestId("money-unpriced");
+  expect(note.textContent).toContain("78 runs on kimi-k3.1-pro have no price: not counted");
+});
+
 it("shows a load error with Retry, and Retry loads it", async () => {
   const f = vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new Error("down")).mockResolvedValue(new Response(JSON.stringify(view), { headers: { "content-type": "application/json" } }));
   render(<WeekFold companyId="c1" week="last" title="Last week" />);

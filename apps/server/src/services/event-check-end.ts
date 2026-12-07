@@ -65,10 +65,14 @@ export function isEventCriterion(text: string): boolean {
 /** Checks opened before this shipped got no end from BOS-2863; since BOS-2934 they get one through backfillEnd. A fixed date, as LONG_WATCH_FROM. */
 export const EVENT_CHECK_END_FROM = new Date("2026-11-27T18:00:00Z");
 
-/** BOS-2934: the result written on an old event watch that ended with no reading. Not a fail. No . ; or , so it reads as one verdict. */
-export const OLD_WATCH_NOT_OBSERVED = "not observed before the watch ended and covered by the merged tests (BOS-2934)";
+/** BOS-2934: the result written on an old event watch that ended with no reading. Not a fail. The ";" ends a numbered verdict's segment ("1 pass: ..."), and the words after it are read by no criterion. */
+export const OLD_WATCH_NOT_OBSERVED = "not seen before the watch ended; the merged tests cover it";
 /** BOS-2934: the result written on an old criterion the runner could never observe (BOS-2864). Not a fail. */
-export const RUNNER_BLIND_CLOSED = "not observable from the runner and covered by the merged tests (BOS-2934)";
+export const RUNNER_BLIND_CLOSED = "can't be seen from the runner; the merged tests cover it";
+// BOS-3646: these two lines carried an internal ticket number until then, and tickets closed earlier keep the old wording
+// in their state notes. Nothing reads either line by its words: a result is read by its "N pass:" number
+// (readNumberedVerdicts, readVerdicts), and the 7-day line by EVENT_WATCH_NOT_OBSERVED, which is unchanged.
+// test/plain-words-ticket-text.test.ts shows both wordings read the same.
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -110,7 +114,7 @@ async function backfillEnd(db: Db, t: { id: string; companyId: string; watchUnti
   const floor = new Date(now.getTime() + EVENT_WATCH_WARN_HOURS * HOUR);
   const ends = had < floor ? floor : had;
   await db.update(tickets).set({ watchUntil: ends }).where(eq(tickets.id, t.id));
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This watch is from before watches had an end date, so Boss Man gave it one: ${ends.toISOString()} (${EVENT_WATCH_DAYS} days after go-live, or a day from now if that had passed). If nothing is reported by then, it closes as not observed, which is not a fail (BOS-2934).`, detail: { key, ends: ends.toISOString() }, at: now });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `This watch is from before watches had an end date, so Boss Man gave it one: ${ends.toISOString()} (${EVENT_WATCH_DAYS} days after go-live, or a day from now if that had passed). If nothing is reported by then, it closes as not observed, which is not a fail.`, detail: { key, ends: ends.toISOString() }, at: now });
   return ends;
 }
 
@@ -134,7 +138,7 @@ async function warnOnce(db: Db, deps: EventCheckDeps, t: { id: string; companyId
   if (x.numbers.every((n) => told.has(n))) return { ends: x.ends, warned: false };
   const ends = left < notice ? new Date(x.now.getTime() + notice) : x.ends;
   if (ends !== x.ends) await db.update(tickets).set({ watchUntil: ends }).where(eq(tickets.id, t.id));
-  const moved = ends !== x.ends ? ` It was due at ${x.ends.toISOString()}, less than a day away, so Boss Man moved it to give a day's notice (BOS-2962).` : "";
+  const moved = ends !== x.ends ? ` It was due at ${x.ends.toISOString()}, less than a day away, so Boss Man moved it to give a day's notice.` : "";
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Told the assignee this watch ends at ${ends.toISOString()}.${moved}`, detail: { key, criteria: x.numbers, ends: ends.toISOString() }, at: x.now });
   const which = x.numbers.length > 1 ? `criteria ${x.numbers.join(" and ")}` : `criterion ${x.numbers[0]}`;
   const form = x.numbers.map((n) => `"${n} pass: <what you saw>"`).join(", ");
@@ -233,7 +237,7 @@ export async function fillCheckAssignees(db: Db, deps: Pick<EventCheckDeps, "not
     if (!set) continue;
     filled++;
     const parentRef = ticketRef(r.prefix, p.number) ?? r.parentId!.slice(0, 8);
-    await record(db, { companyId: r.companyId, ticketId: r.id, kind: "after_merge_check", summary: `This check had no assignee, so Boss Man gave it ${parentRef}'s (BOS-2934).`, detail: { assigneeAgentId: p.assignee }, at: now });
+    await record(db, { companyId: r.companyId, ticketId: r.id, kind: "after_merge_check", summary: `This check had no assignee, so Boss Man gave it ${parentRef}'s.`, detail: { assigneeAgentId: p.assignee }, at: now });
     if (p.mergeCommit && !p.goLiveWait) {
       const ref = ticketRef(r.prefix, r.number) ?? r.id.slice(0, 8);
       await deps.notify(p.assignee, { ticketId: r.id, reason: CHECK_ASSIGNED_REASON, priority: 2, note: `${ref}, the check for criterion ${r.criterion} of ${parentRef}, had no assignee, so Boss Man gave it to you (${parentRef} is yours). ${parentRef} is live: make the check, then close ${ref} with a numbered result ("1 pass: <what you saw>" or "1 fail: <why>").` }).catch(() => null);
@@ -296,7 +300,7 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
       if (w.ends.getTime() > now.getTime()) continue;
       for (const x of targets) note = appendLine(note, `${x.n} pass: ${lineOf(x.kind)}`);
       await db.update(tickets).set({ stateNote: note, stateNoteAt: now }).where(eq(tickets.id, t.id));
-      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended with nothing reported on ${targets.map((x) => `criterion ${x.n}`).join(" and ")}: Boss Man wrote ${targets.map((x) => `"${x.n} pass: ${lineOf(x.kind)}"`).join(", ")} (BOS-2934). Not a fail.`, detail: { key: `watch-ended:${t.id}`, criteria: targets.map((x) => x.n) }, at: now });
+      await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: `Watch ended with nothing reported on ${targets.map((x) => `criterion ${x.n}`).join(" and ")}: Boss Man wrote ${targets.map((x) => `"${x.n} pass: ${lineOf(x.kind)}"`).join(", ")}. Not a fail.`, detail: { key: `watch-ended:${t.id}`, criteria: targets.map((x) => x.n) }, at: now });
       ended++;
     }
     // Close once nothing but open check tickets is left. Outside Watching a ticket with nothing tied is closed by its
@@ -308,7 +312,7 @@ export async function buildWatchSweep(db: Db, deps: EventCheckDeps): Promise<{ w
     if (!tied.size && !targets.length && t.systemState !== "watching") continue;
     if (open.length) await moveWatchToChecks(db, t.id, open.filter((o) => tied.has(o.criterion - 1)));
     const left = open.filter((o) => tied.has(o.criterion - 1)).map((o) => ticketRef(prefix, o.number) ?? o.id.slice(0, 8));
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: left.length ? `Live, and every after-merge check left is on its own check ticket (${[...new Set(left)].join(", ")}), so Boss Man closed this ticket: the watch is counted once, on the check, which still reports here (BOS-2934).` : "Every after-merge check is now reported, so Boss Man closed this ticket (BOS-2934).", detail: { key: `watch-closed:${t.id}` }, at: now });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: "after_merge_check", summary: left.length ? `Live, and every after-merge check left is on its own check ticket (${[...new Set(left)].join(", ")}), so Boss Man closed this ticket: the watch is counted once, on the check, which still reports here.` : "Every after-merge check is now reported, so Boss Man closed this ticket.", detail: { key: `watch-closed:${t.id}` }, at: now });
     await deps.close(t.id);
     closed++;
   }
@@ -324,7 +328,7 @@ export const WATCHED_CHECK_FAILED_REASON = "watched check failed";
  */
 async function handBackFailed(db: Db, deps: EventCheckDeps, t: typeof tickets.$inferSelect, ref: string, now: Date): Promise<void> {
   const failed = failedAfterMerge(t.acceptanceCriteria, t.stateNote);
-  const moved = await systemMoveTicket(db, { ticketId: t.id, from: ["watching"], to: "in_progress", reason: `Boss Man: after-merge check failed (${failed.length === 1 ? "1 criterion" : `${failed.length} criteria`}), back to its assignee (DR-080)`, now });
+  const moved = await systemMoveTicket(db, { ticketId: t.id, from: ["watching"], to: "in_progress", reason: `Boss Man: after-merge check failed (${failed.length === 1 ? "1 criterion" : `${failed.length} criteria`}), back to its assignee`, now });
   if (!moved || !t.assigneeAgentId) return;
   await deps.notify(t.assigneeAgentId, { ticketId: t.id, reason: WATCHED_CHECK_FAILED_REASON, priority: 2, note: `${ref} was in Watching and an after-merge check was reported as a fail, so Boss Man moved it back to In progress. Close it as done with a follow-up that carries the failed criterion (set_ticket_state done with followUps), or fix it here.` }).catch(() => null);
 }

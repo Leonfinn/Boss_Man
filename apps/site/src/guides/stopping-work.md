@@ -1,6 +1,7 @@
 ---
 title: Stopping work
-description: Pause one agent, pause a company, stop all work, ask agents to wrap up, or end the runs going now, and which one to use when.
+seoTitle: Stop AI agents: pause, hold and cancel work
+description: How to pause one agent, hold a project or stop everything, and what happens to running work.
 group: Everyday use
 order: 12
 lead: Boss Man has several ways to stop work. Most of them only stop new work from starting and let running agents finish. Two of them end running work now, and anything an agent has not saved is lost.

@@ -7,10 +7,13 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, notifications, ticketDependencies, tickets, wakes as wakesTable } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { daysFrom } from "./helpers/today.js";
 
 // BOS-3513: the owner takes back a question card's answer given by mistake, within 30 minutes, from Decisions → Answered.
 // The card returns to their queue unanswered, the answer and note are kept as history marked taken back, the raiser is
 // told to treat it as not given, and a ticket the card blocked waits on it again. Other card kinds are refused.
+// BOS-3564: the fake clock reads the real date, so the 30-minute window is measured from "now" and never expires.
+const now = () => new Date();
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   ctx?.clients.forEach((c) => void c.close());
@@ -21,7 +24,7 @@ afterEach(async () => {
 
 async function setup() {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => new Date(Date.parse("2026-12-04T10:00:00Z")) });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -97,7 +100,7 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
 
   it("refuses after 30 minutes, and never offers it in the list then", async () => {
     const c = (ctx = await setup());
-    const id = await raiseAnswered(c, { answeredAt: new Date(Date.parse("2026-12-04T09:00:00Z")) });
+    const id = await raiseAnswered(c, { answeredAt: daysFrom(now(), -60) });
     expect(((await c.req("GET", `/api/decisions/can-take-back?companyId=${c.company.id}`)).json() as { ids: string[] }).ids).not.toContain(id);
     const r = await c.req("POST", `/api/decisions/${id}/take-back`, { companyId: c.company.id });
     expect(r.statusCode).toBe(422);
@@ -109,7 +112,7 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
     const c = (ctx = await setup());
     const [skill] = await c.db
       .insert(decisions)
-      .values({ companyId: c.company.id, kind: "skill", tier: "owner", question: "Install this skill?", options: ["Install", "Don't install"], recommendedOption: "Install", status: "answered", answer: "Install", answeredAt: new Date(Date.parse("2026-12-04T09:59:00Z")), context: { type: "skill", proposalId: randomUUID() } })
+      .values({ companyId: c.company.id, kind: "skill", tier: "owner", question: "Install this skill?", options: ["Install", "Don't install"], recommendedOption: "Install", status: "answered", answer: "Install", answeredAt: now(), context: { type: "skill", proposalId: randomUUID() } })
       .returning();
     const r = await c.req("POST", `/api/decisions/${skill!.id}/take-back`, { companyId: c.company.id });
     expect(r.statusCode).toBe(422);
@@ -120,7 +123,7 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
     const c = (ctx = await setup());
     const [ceoCard] = await c.db
       .insert(decisions)
-      .values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Which colour?", options: ["Red", "Blue"], recommendedOption: "Red", status: "answered", answer: "Blue", answeredAt: new Date(Date.parse("2026-12-04T09:59:00Z")), context: { type: "question", settled: { agentId: c.ceo.id, name: "Casey", note: "I picked", at: "2026-12-04T09:59:00Z" } } })
+      .values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Which colour?", options: ["Red", "Blue"], recommendedOption: "Red", status: "answered", answer: "Blue", answeredAt: now(), context: { type: "question", settled: { agentId: c.ceo.id, name: "Casey", note: "I picked", at: now().toISOString() } } })
       .returning();
     expect((await c.req("POST", `/api/decisions/${ceoCard!.id}/take-back`, { companyId: c.company.id })).statusCode).toBe(422);
     // A card already open has no answer to take back.
@@ -156,7 +159,7 @@ describe("the owner takes back an answer given by mistake (BOS-3513)", () => {
     const seed = async (context: Record<string, unknown>) => {
       const [d] = await c.db
         .insert(decisions)
-        .values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Is it working?", options: ["Yes", "No"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: new Date(Date.parse("2026-12-04T09:59:00Z")), context: { type: "question", ...context } })
+        .values({ companyId: c.company.id, kind: "question", tier: "owner", question: "Is it working?", options: ["Yes", "No"], recommendedOption: "Yes", status: "answered", answer: "Yes", answeredAt: now(), context: { type: "question", ...context } })
         .returning();
       return d!.id;
     };

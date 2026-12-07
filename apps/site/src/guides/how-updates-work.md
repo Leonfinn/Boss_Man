@@ -1,6 +1,7 @@
 ---
 title: How updates work
-description: What an update changes, whether your agents' work stops, what you press on an image install and on a build-from-source install, and what to do if an update fails.
+seoTitle: How Boss Man updates work
+description: What happens during an update, what restarts and what keeps running.
 group: Everyday use
 order: 10
 lead: An update is a new version of Boss Man itself, installed by Boss Man when you say so. Nothing updates without you, and a failed update goes back to the version you had.
