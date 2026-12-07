@@ -203,7 +203,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
   });
 
   // BOS-2755: the swap's end is the runner update's end; the tickets watching for one are woken with which update it was.
-  it("wakes the runner_update watchers (and an untriggered watch that names a runner update) when the swap ends", async () => {
+  it("wakes the runner_update watchers (not an untriggered watch that only names a runner update, BOS-3707) when the swap ends", async () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     const [p] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
@@ -218,7 +218,9 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.maintenance.step();
     expect(await getHold(c.db)).toBeNull();
     const woken = (await c.db.select().from(wakes)).filter((w) => w.reason === "watch trigger");
-    expect(woken.map((w) => w.ticketId).sort()).toEqual([byTrigger!.id, byWords!.id].sort());
+    // BOS-3707: a watch whose words name a runner update but names no trigger is not woken by it.
+    expect(byWords!.id).not.toBe(byTrigger!.id);
+    expect(woken.map((w) => w.ticketId)).toEqual([byTrigger!.id]);
     expect(woken[0]!.note).toContain("a runner update ended (runner update to cccccccc ended \"deployed\"");
     expect(woken[0]!.note).toContain("no wrap-up was pressed for it");
   });

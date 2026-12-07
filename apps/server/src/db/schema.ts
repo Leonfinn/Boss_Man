@@ -481,6 +481,10 @@ export const tickets = pgTable(
     watchUntil: timestamp("watch_until", { withTimezone: true }),
     /** BOS-2288: the event (WATCH_TRIGGERS) that wakes this watching ticket's assignee; null = daily re-read. */
     watchTrigger: text("watch_trigger"),
+    /** BOS-3707: with no watchTrigger, one line on what Boss Man can't see that this watch waits for; only such a watch gets the daily re-read. */
+    watchOutside: text("watch_outside"),
+    /** BOS-3707: when the assignee of a watch with neither a trigger nor an outside reason was asked once to name one or end it. */
+    watchAskedAt: timestamp("watch_asked_at", { withTimezone: true }),
     liveEvidence: text("live_evidence"),
     /** The merge commit the checks ran on and that was pushed, when the gate checks the merged result (BOS-313). */
     checkedCommit: text("checked_commit"),

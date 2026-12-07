@@ -152,6 +152,10 @@ export const MERGED_BLOCKED_REFUSAL =
 export const WATCHING_REFUSAL =
   "Only Boss Man puts a ticket in Watching: it is for merged work with after-merge checks still to report, or a check ticket whose build has merged. This ticket is neither. If it waits on something, use Blocked with a waits-on link, an open card or a date at most 3 days ahead; for a longer wait, Backlog with a re-check date.";
 
+/** BOS-3707: set_ticket_state's refusal of a watch that names neither the event that wakes it nor an outside reason. */
+export const WATCH_NAMES_NOTHING =
+  "A watch names what wakes it. Give watching_for (one line) with watch_trigger (an event Boss Man records: gate_ci_failed, github_main_failed, host_script_live, server_update or runner_update) or with watch_outside (one line on what Boss Man cannot see, such as a panel only the owner can open). Words in watching_for never wake you, and a time alone is not a reason. If nothing Boss Man can record or cannot see settles it, report the criteria and finish the watch instead.";
+
 const buildMerged = (checksTicketId: unknown) => sql`exists (select 1 from ${tickets} b where b.id = ${checksTicketId} and b.merge_commit is not null and b.outcome is distinct from 'cancelled')`;
 
 /** True for a merged ticket, or a check ticket whose build merged and was not cancelled: never Blocked (DR-080). */
