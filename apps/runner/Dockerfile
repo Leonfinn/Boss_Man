@@ -127,29 +127,39 @@ USER node
 ENV HOME=/home/node \
     NPM_CONFIG_PREFIX=/home/node/.npm-global \
     PATH=/home/node/.npm-global/bin:$PATH
-# @opencode/cli 2.x ships a ~255 MB platform binary per OS/CPU/libc as an optional dependency. A plain
-# global install pulled every one of them (~1 GB) and timed out the images job (BOS-3540). Install it
-# locally with --omit=optional: npm then skips those copies, and the package's own postinstall fetches the
-# one binary this Debian image needs (it picks glibc/musl and an AVX2 baseline from /proc/cpuinfo, so it
-# stays correct on hosts without AVX2). That postinstall makes its temp folder with mkdtemp() in TMPDIR;
-# give it a folder this user owns, so the build never depends on /tmp being writable in the build sandbox.
-# Put the binary on PATH so the runner's `opencode acp` and its version check find it. The prefix's `bin`
-# folder is made explicitly: nothing earlier in this image runs a global `npm install` under NPM_CONFIG_PREFIX,
-# so `.npm-global/bin` does not exist here and `ln -sf` into a missing folder exits 1 (that failed the images
-# job on both arches, BOS-3540). The echo lines name the step, so a future failure is readable rather than "exit 1".
+# @opencode/cli 2.x is a thin launcher; the real ~255 MB binary ships in a per-OS/CPU/libc platform
+# package (@opencode/cli-linux-x64, -linux-arm64, ...). Install the ONE platform package this Debian
+# (glibc) image needs with --ignore-scripts, and DON'T run @opencode/cli's own postinstall (BOS-3540).
+# That postinstall is what kept failing the images job, for two reasons the direct install avoids:
+#   - It copies/installs into a fixed bin/opencode.exe name, but the platform package ships bin/opencode
+#     (no .exe on Linux). Its bundled-copy path therefore looks for a file that isn't there, and its
+#     fallback runs a nested `npm install`, which under the runner sandbox is slow and unreliable.
+#   - On arm64 it guesses arch from os.arch(), and the x64 Node GitHub runs the arm64 image build with
+#     resolves the x64 package first, whose side of the nested install then fails and the whole build
+#     exits 1 (that failed both arches, BOS-3540).
+# Installing the platform package directly puts bin/opencode on disk unchanged. The build's own arch comes
+# from dpkg (amd64/arm64), not from os.arch(): CI builds each image natively on its own runner, and the real
+# binary then always matches the image it goes in, with no guessing.
+# The prefix's bin folder is made explicitly before linking: nothing else runs a global `npm install`
+# under NPM_CONFIG_PREFIX, so `.npm-global/bin` does not exist and `ln -sf` into it would exit 1. The echo
+# lines name each step, so a future failure is readable rather than a bare "exit 1".
 RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
     if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
  && if [ "$WITH_HARNESS" = 1 ]; then \
-      mkdir -p /home/node/opencode-cli /home/node/.opencode-tmp /home/node/.npm-global/bin \
-   && chmod 700 /home/node/.opencode-tmp \
+      case "$(dpkg --print-architecture)" in \
+        amd64) OPENCODE_PLATFORM=linux-x64 ;; \
+        arm64) OPENCODE_PLATFORM=linux-arm64 ;; \
+        *) echo "unsupported runner architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+      esac \
+   && mkdir -p /home/node/opencode-cli /home/node/.npm-global/bin \
    && cd /home/node/opencode-cli \
    && npm init -y >/dev/null \
-   && echo "installing @opencode/cli@${OPENCODE_VERSION}" \
-   && TMPDIR=/home/node/.opencode-tmp npm install --no-audit --no-fund --omit=optional "@opencode/cli@${OPENCODE_VERSION}" \
+   && echo "installing @opencode/cli-${OPENCODE_PLATFORM}@${OPENCODE_VERSION}" \
+   && npm install --no-audit --no-fund --ignore-scripts "@opencode/cli-${OPENCODE_PLATFORM}@${OPENCODE_VERSION}" \
    && echo "checking the fetched binary" \
-   && test -x /home/node/opencode-cli/node_modules/@opencode/cli/bin/opencode.exe \
+   && test -x "/home/node/opencode-cli/node_modules/@opencode/cli-${OPENCODE_PLATFORM}/bin/opencode" \
    && echo "linking opencode onto PATH" \
-   && ln -sf /home/node/opencode-cli/node_modules/@opencode/cli/bin/opencode.exe /home/node/.npm-global/bin/opencode \
+   && ln -sf "/home/node/opencode-cli/node_modules/@opencode/cli-${OPENCODE_PLATFORM}/bin/opencode" /home/node/.npm-global/bin/opencode \
    && echo "running opencode --version" \
    && opencode --version; \
     else ! command -v claude && ! command -v opencode; fi
