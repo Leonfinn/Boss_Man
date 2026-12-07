@@ -151,9 +151,10 @@ const PLACES = [
     ready: 'select#ceo-approvals',
     lead: "Choose whether the CEO's changes to an agent's instructions wait for you.",
     held: "Hires and model changes always wait for you",
-    // The shared fold keeps one label; BOS-1257's changes to "Less" once open.
-    button: "More about this",
-    reopened: "More about this",
+    // The shared fold keeps one label; BOS-1257's changes to "Less" once open. A page with several folds names the
+    // section after the visible words (BOS-3811).
+    button: "More about this: What the CEO can do without asking",
+    reopened: "More about this: What the CEO can do without asking",
   },
   {
     name: "server",
@@ -170,8 +171,8 @@ const PLACES = [
     ready: "#notify-settings-h",
     lead: "Choose how loudly Boss Man tells you about things, and whether it reaches your phone.",
     held: "In quiet hours, each notification is one step quieter",
-    button: "More about this",
-    reopened: "More about this",
+    button: "More about this: How you're told",
+    reopened: "More about this: How you're told",
   },
   {
     name: "features",

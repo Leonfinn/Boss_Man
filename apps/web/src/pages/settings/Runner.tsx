@@ -68,8 +68,10 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
               {r?.ok ? <span className="tag green">Working, {r.version}</span> : r ? <span className="tag red">Not working</span> : <span className="tag">Not installed</span>}
               <p className="muted" style={{ fontSize: 14, margin: "2px 0 0" }}>
                 {a.summary}{" "}
+                {/* (BOS-3810) Hidden words give each link its own name ("About it: Penpot") in a links list; the
+                    visible "About it" stays at the start of the name so voice control still finds it. */}
                 <a href={a.homepage} target="_blank" rel="noopener noreferrer">
-                  About it
+                  About it<span className="sr-only">: {a.title}</span>
                 </a>
               </p>
               {r && !r.ok && r.detail && <p className="error" style={{ fontSize: 13, margin: "2px 0 0" }}>{r.detail}</p>}
@@ -342,7 +344,9 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
         <p className="muted" style={{ fontSize: 14 }}>
           Boss Man's launcher runs this company's runner as a container labelled <code className="mono">boss-man.company={launched.slug}</code> (find its name with <code className="mono">docker ps -a --filter label=boss-man.company={launched.slug}</code>; it ends in <code className="mono">-runner-{launched.slug}</code>), locked down, with its files under <code className="mono">companies/{launched.slug}</code> in your data folder.
         </p>
-        <dl className="facts" role="status">
+        {/* (BOS-3810) The live region is a wrapper: role="status" on the dl replaced its list role and left the dt/dd orphaned. */}
+        <div role="status">
+        <dl className="facts">
           <dt>Now</dt>
           <dd data-testid="runner-now">
             {s?.report ? (
@@ -384,6 +388,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             </>
           )}
         </dl>
+        </div>
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && <GuardWarning guard={c.guard} />}
         {c?.packFault && <ClaudeInstallLine reason={c.packFault.reason} />}
         <SafetyCards companyId={company.id} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
@@ -423,7 +428,8 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
     <Section id="runner-h" title="Runner">
       {s && !s.registered && <p>This company has no runner yet. A runner is the container its agents work in; it connects out to this server, so it needs no open ports.</p>}
       {s?.registered && (
-        <dl className="facts" role="status">
+        <div role="status">
+        <dl className="facts">
           <dt>Now</dt>
           <dd data-testid="runner-now">
             {s.report ? (
@@ -447,6 +453,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             </>
           )}
         </dl>
+        </div>
       )}
       {token ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
