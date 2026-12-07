@@ -1,5 +1,5 @@
 {
-  "id": "b4bac6f0-ad19-497d-8ac9-ad7e612dc5ca",
+  "id": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "prevId": "a4525c95-9146-4ac4-bfce-f99c6728bd56",
   "version": "7",
   "dialect": "postgresql",
@@ -5459,6 +5459,18 @@
           "notNull": true,
           "default": false
         },
+        "signin_state": {
+          "name": "signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signin_checked_at": {
+          "name": "signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -10176,6 +10188,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agy_signin_state": {
+          "name": "agy_signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_checked_at": {
+          "name": "agy_signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14289,13 +14313,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",
           "type": "uuid",
@@ -15365,7 +15382,8 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic"
+        "synthetic",
+        "google"
       ]
     },
     "public.quota_overage_mode": {

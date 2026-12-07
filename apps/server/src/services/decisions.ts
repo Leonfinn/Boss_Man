@@ -306,6 +306,12 @@ export type DecisionContext =
   /** A feature held off the portal (the security guess or a keep-off mark): the owner keeps it off or publishes it (BOS-1358). */
   | { type: "feature_portal_hold"; featureId: string }
   /**
+   * BOS-3690: a report the owner asked for in chat has closed, and Boss Man puts a plain "Got it" card in their
+   * queue naming the ticket, the page it wrote and any follow-ups. Boss Man raises it itself (no agent), owner-only,
+   * so the owner reads it and the CEO can never answer or withdraw it while its ticket is open.
+   */
+  | { type: "report_ready"; ticketId: string; ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; raisedAt?: string }
+  /**
    * An approved decision whose next step is the owner's own (BOS-122): a deploy whose target has to be
    * applied by hand. It stays open as a to-do on the owner's queue until they mark it done or the live
    * commit is confirmed to have changed. `ofDecisionId` names the approval it came from; `steps`, `check`
