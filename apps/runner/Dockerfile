@@ -127,10 +127,21 @@ USER node
 ENV HOME=/home/node \
     NPM_CONFIG_PREFIX=/home/node/.npm-global \
     PATH=/home/node/.npm-global/bin:$PATH
+# @opencode/cli 2.x lists a ~255 MB platform binary for every OS and CPU (glibc and musl). The ones for
+# this arch share the same os/cpu, so npm cannot tell them apart without a libc field: a plain global
+# install pulled four (~1 GB) and timed out the images job (BOS-3540). Install it locally with
+# --omit=optional instead: npm then prunes the other platform copies, and the package's postinstall
+# hardlinks (or, if the bundled copy can't run, fetches) the one binary this Debian image needs. Put its
+# bin on PATH so the runner's `opencode acp` finds it.
 RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
     if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
  && if [ "$WITH_HARNESS" = 1 ]; then \
-      npm install -g --no-audit --no-fund "@opencode/cli@${OPENCODE_VERSION}" \
+      mkdir -p /home/node/opencode-cli \
+   && cd /home/node/opencode-cli \
+   && npm init -y >/dev/null \
+   && npm install --no-audit --no-fund --omit=optional "@opencode/cli@${OPENCODE_VERSION}" \
+   && ln -sf /home/node/opencode-cli/node_modules/.bin/opencode /home/node/.npm-global/bin/opencode \
+   && ln -sf /home/node/opencode-cli/node_modules/.bin/opencode2 /home/node/.npm-global/bin/opencode2 \
    && opencode --version; \
     else ! command -v claude && ! command -v opencode; fi
 # Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen
