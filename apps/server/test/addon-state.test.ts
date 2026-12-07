@@ -174,6 +174,8 @@ describe("raise_decision and server_status use the add-on state", () => {
     return { ...built, db, close, ceo, worker, mcp, clients };
   }
   const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+  /** A section's JSON, past the "name (size chars)[ from char N]:\n\n" header server_status puts before it (BOS-3678). */
+  const jsonOfSection = (r: unknown) => JSON.parse(textOf(r).slice(textOf(r).indexOf(":\n\n") + 3));
   const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
   const card = (steps: string[], extra: Record<string, unknown> = {}) => ({ question: "Move to the new host?", options: ["Done", "It failed"], recommended: "Done", triedFirst: TRIED, why: "The new host gets Tailscale.", minutes: 10, ownerMustDo: true, steps, ...extra });
 
@@ -189,7 +191,8 @@ describe("raise_decision and server_status use the add-on state", () => {
     expect(isError(setupCard)).toBe(false);
 
     const ceo = await c.mcp(c.ceo.id);
-    const view = JSON.parse(textOf(await ceo.callTool({ name: "server_status", arguments: {} }))) as { addons: AddonFacts };
-    expect(view.addons).toMatchObject({ tailscale: { state: "not_set_up" }, ntfy: { state: "not_set_up" }, penpot: { state: "unknown" } });
+    // BOS-3678: the no-section reply is a summary; the add-ons are read as their own section.
+    const view = jsonOfSection(await ceo.callTool({ name: "server_status", arguments: { section: "addons" } })) as AddonFacts;
+    expect(view).toMatchObject({ tailscale: { state: "not_set_up" }, ntfy: { state: "not_set_up" }, penpot: { state: "unknown" } });
   });
 });

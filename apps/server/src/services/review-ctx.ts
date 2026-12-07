@@ -365,7 +365,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         .returning({ id: decisions.id });
       if (d) await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d.id, actor: { type: "system" } });
     }
-    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself (BOS-733); the ticket stays in review, so don't move it.`;
+    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself; the ticket stays in review, so don't move it.`;
     const delivered = await tellAgent(t, text, "carried work").catch(() => null);
     return { outcome: "carried" as const, delivered, detail };
   }

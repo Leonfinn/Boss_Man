@@ -1166,7 +1166,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                   </span>
                 ) : (
                   <span>
-                    Approved. Running the pre-merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
+                    Approved. Running the merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
                   </span>
                 )
               ) : (

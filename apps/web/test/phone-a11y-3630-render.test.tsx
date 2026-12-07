@@ -77,8 +77,16 @@ describe.skipIf(skip)("BOS-3630 phone-width accessibility render check", () => {
           expect(m.scrolls, `it really scrolls sideways (${m.scrollWidth} > ${m.clientWidth})`).toBe(true);
           // A keyboard user can move it: arrow keys on the focused scroller move it sideways.
           for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowRight");
+          // Chromium animates keyboard scrolling, so on a slow machine (BOS-3882: GitHub's runner) the first read
+          // can still be the old position. Wait for the scroll to arrive, with a deadline; a region that never
+          // moves still fails here.
+          const start = m.scrollLeft;
+          const moved = await page
+            .waitForFunction((from: number) => (document.querySelector('[role="region"]') as HTMLElement).scrollLeft > from, start, { timeout: 15_000 })
+            .then(() => true, () => false);
           const after = await page.evaluate(() => (document.querySelector('[role="region"]') as HTMLElement).scrollLeft);
-          expect(after, "ArrowRight scrolls the focused region").toBeGreaterThan(m.scrollLeft);
+          expect(moved, "ArrowRight scrolls the focused region").toBe(true);
+          expect(after, "ArrowRight scrolls the focused region").toBeGreaterThan(start);
         }
       } finally {
         await page.close();

@@ -292,6 +292,12 @@ export type DecisionContext =
   /** A feature held off the portal (the security guess or a keep-off mark): the owner keeps it off or publishes it (BOS-1358). */
   | { type: "feature_portal_hold"; featureId: string }
   /**
+   * BOS-3690: a report the owner asked for in chat has closed, and Boss Man puts a plain "Got it" card in their
+   * queue naming the ticket, the page it wrote and any follow-ups. Boss Man raises it itself (no agent), owner-only,
+   * so the owner reads it and the CEO can never answer or withdraw it while its ticket is open.
+   */
+  | { type: "report_ready"; ticketId: string; ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; raisedAt?: string }
+  /**
    * An approved decision whose next step is the owner's own (BOS-122): a deploy whose target has to be
    * applied by hand. It stays open as a to-do on the owner's queue until they mark it done or the live
    * commit is confirmed to have changed. `ofDecisionId` names the approval it came from; `steps`, `check`
@@ -1558,11 +1564,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function validate(d: typeof decisions.$inferSelect, answer: string, extra: AnswerExtra) {
     const ctx = d.context as DecisionContext;
     if (ctx.type === "self_deploy" && (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS)) {
-      if (!selfDeploy) throw new AnswerError("Self-deploy is not set up on this install.");
+      if (!selfDeploy) throw new AnswerError("Updates from this page aren't set up on this install. The install guide has the steps.");
       await selfDeploy.check(ctx);
       // One server update at a time (BOS-420): one already waiting for a quiet machine, or in its window, holds the line.
       const w = ctx.target === "server" ? await deployWait?.get() : null;
-      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is in its standby window. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
+      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is still on trial. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
     }
     if (ctx.type === "owner_todo" && answer === QUIET_FIRST) {
       if (!deployWait) throw new AnswerError("The quiet-machine wait is not set up on this install.");

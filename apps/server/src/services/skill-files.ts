@@ -6,8 +6,8 @@ export const sha256 = (b: Buffer | string) => createHash("sha256").update(b).dig
 
 /** sha256 of each file's bytes, and of the whole set (every path and file hash in the list, sorted). */
 export function hashFiles(files: SkillFile[]) {
-  const fileHashes: Record<string, string> = {};
-  for (const f of files) fileHashes[f.path] = sha256(Buffer.from(f.content, "base64"));
+  // fromEntries, not `obj[path] = …`: a file named `__proto__` must be a key like any other, not a write JS silently drops (BOS-3827).
+  const fileHashes: Record<string, string> = Object.fromEntries(files.map((f) => [f.path, sha256(Buffer.from(f.content, "base64"))]));
   const bundleHash = sha256(
     files
       .map((f) => `${f.path}\0${sha256(Buffer.from(f.content, "base64"))}\n`)
@@ -15,6 +15,39 @@ export function hashFiles(files: SkillFile[]) {
       .join(""),
   );
   return { fileHashes, bundleHash };
+}
+
+/**
+ * What an update changes against the installed copy, file by file (BOS-3827). `before` is the installed copy's
+ * path→sha256 map (null for a first install: every file is then new). A file is unchanged only when its path and its
+ * bytes are both the installed ones; a moved file is added, a one-byte difference is changed. The sizes count the bytes
+ * a reviewer has to read (added + changed) and the bytes they can rely on being the installed ones (unchanged).
+ */
+export function skillDelta(files: SkillFile[], fileHashes: Record<string, string>, before: Record<string, string> | null) {
+  const added: string[] = [];
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  const sizeOf: Array<[string, number]> = [];
+  let newBytes = 0;
+  let unchangedBytes = 0;
+  // Own keys only: `in` also finds inherited ones (`__proto__`, `constructor`), which would call a new file "the same as installed".
+  const has = (m: Record<string, string>, k: string) => Object.hasOwn(m, k);
+  for (const f of files) {
+    const size = Buffer.from(f.content, "base64").length;
+    sizeOf.push([f.path, size]);
+    if (!before || !has(before, f.path)) {
+      added.push(f.path);
+      newBytes += size;
+    } else if (!has(fileHashes, f.path) || before[f.path] !== fileHashes[f.path]) {
+      changed.push(f.path);
+      newBytes += size;
+    } else {
+      unchanged.push(f.path);
+      unchangedBytes += size;
+    }
+  }
+  const removed = before ? Object.keys(before).filter((k) => !has(fileHashes, k)) : [];
+  return { added, changed, unchanged, removed, sizes: Object.fromEntries(sizeOf) as Record<string, number>, newBytes, unchangedBytes };
 }
 
 /** One side of a change to a skill, as the change log shows it. */

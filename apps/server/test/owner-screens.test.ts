@@ -192,7 +192,7 @@ describe("R8: a path part must exist (BOS-1649)", () => {
       "Open Settings → Server and runner → Checks → Check workers.",
       "Open Settings → Permissions → Agent fence → Setting up a host.",
       "Open Settings → Server and runner → Checks lands tickets one at a time meanwhile.",
-      "Open Projects → Development → Budget → Spending limit.",
+      "Open Projects → Development → Budget → Cap.",
       "Open Projects → Development → Config → Re-detect.",
       "Open Settings and look around for the thing that suits you.",
     ])

@@ -7,7 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, companies, decisions, reviewRequests, runners, settings, tickets } from "../src/db/schema.js";
 import { createLeader } from "../src/leader.js";
-import { recordTakeover, takeoverCause } from "../src/services/merge-line.js";
+import { lineEvent, recordTakeover, takeoverCause } from "../src/services/merge-line.js";
 import { MAINTENANCE_KEY } from "../src/services/maintenance.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 
@@ -140,6 +140,38 @@ describe("a server that takes charge keeps live merge checks and caps the restar
       expect((await Promise.all(ids.map((id) => c.row(id)))).map((r) => r.systemState)).toEqual(ids.map(() => "done"));
     }, { timeout: 20_000, interval: 200 });
     expect(order).toEqual(ids);
+  }, TIMEOUT);
+
+  it("a restarted merge whose check has passed no longer holds a place under the cap, and the held ones say why (BOS-3950)", async () => {
+    const c = await setup({ resumeRestartsAtOnce: 2 });
+    c.connect();
+    // The merges stay "running" (stuck at the runner's merge step), like a landing that waits for GitHub CI: no job finishes in this test.
+    c.behave.merge = () => new Promise<void>(() => {});
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push((await c.approved((30 - i) * MIN)).id);
+    const promoted = new Date();
+    const spy = vi.spyOn(c.built.review, "startLanding");
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 2, waiting: 3, capped: 3 });
+    // The Merges tab names the cap, not "next in line for a check · A slot is free".
+    const held = (await c.built.mergeQueue.get(c.company.id)).waiting.find((w) => w.ticketId === ids[2]);
+    expect(held?.label).toMatch(/restart after the server update/);
+    expect(held?.label).not.toMatch(/next in line/);
+    // Both running merges still hold their place: asked again with no check passed, nothing new starts.
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 0, waiting: 3, capped: 3 });
+    // A check that passed in an earlier attempt (before the restart) does not free a place.
+    const row = await c.row(ids[0]!);
+    const t = (id: string) => ({ id, companyId: row.companyId });
+    await lineEvent(c.db, t(ids[0]!), { event: "check_ended", check: "q", way: "queue", passed: true }, new Date(Date.now() - 60 * MIN));
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 0, waiting: 3, capped: 3 });
+    // The first two pass their check and now only wait for GitHub CI: the next two start, without waiting for CI to end.
+    for (const id of ids.slice(0, 2)) await lineEvent(c.db, t(id), { event: "check_ended", check: "q", way: "queue", passed: true });
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 2, waiting: 1, capped: 1 });
+    // The two that passed are still running: they were not started a second time.
+    expect(spy).toHaveBeenCalledTimes(4);
+    // The fifth starts as soon as one more has passed its check.
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 0, waiting: 1, capped: 1 });
+    for (const id of ids.slice(2, 4)) await lineEvent(c.db, t(id), { event: "check_ended", check: "q", way: "queue", passed: true });
+    expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 1, waiting: 0 });
   }, TIMEOUT);
 
   it("the stuck-merge sweep does not restart the merges the cap is holding back", async () => {
