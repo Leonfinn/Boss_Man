@@ -2612,27 +2612,29 @@ export function schedulerService(
         if (agent?.fundingSourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
           // BOS-3609: a non-Claude model is never booked to a Claude subscription, and never switched onto one. An
-          // agent stored with a setup its own source can't serve (say, kimi on Claude Max, from before the save
-          // path refused it) pays from a source that actually serves the model instead, so the run leaves the
-          // Claude card. A Claude model on a Claude account is served, so it takes the normal path below.
-          if (agent.model && source && !sourceServesModel(agent.agentKind, source, agent.model)) {
-            const serving = await servingSourceFor(agent.agentKind, agent.model);
-            if (serving) onSource = serving.id;
+          // agent stored with a setup its own source can't serve (say, kimi on Claude Max, from before the save path
+          // refused it) pays from a source that actually serves the model instead, so the run leaves the Claude card;
+          // the account switch below is skipped. A Claude model on a Claude account is served, so it takes that path.
+          const storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
+          if (!storedSourceServes) {
+            const serving = await servingSourceFor(agent.agentKind, agent.model!);
             // No source serves this model: leave onSource unset so the run is not booked to the wrong source, and
             // tell the owner plainly (raised once per agent, closes when the agent is fixed).
+            if (serving) onSource = serving.id;
             else await flagNoServingSource(w, agent);
-          } else {
-            // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
-            // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
-            // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
-            const agyState = source?.provider === "google" ? await companyAgyState(w.companyId) : null;
-            if (source?.provider === "google" && agyState !== "signed_in") {
-              await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
-              continue;
-            }
-            // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
-            // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
-            if (source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
+          }
+          // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
+          // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
+          // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
+          const agyState = storedSourceServes && source?.provider === "google" ? await companyAgyState(w.companyId) : null;
+          if (storedSourceServes && source?.provider === "google" && agyState !== "signed_in") {
+            await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+            continue;
+          }
+          // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
+          // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
+          // BOS-3609: the account switch only runs when the agent's own source can serve its model.
+          if (storedSourceServes && source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
             // An agent on one of the owner's ranked Claude subscriptions goes to the first one with
             // room (BOS-383); an agent on any other source is checked against its own as before.
             const pool = source.fallbackRank != null && source.provider === "anthropic" ? await claudeAccounts(source) : [];
@@ -2676,7 +2678,6 @@ export function schedulerService(
               // announce would flip the notice back and forth every pass (BOS-453).
               if (!urgentTicket?.urgent && picked) await noteActiveAccount(chosenId, pool);
             }
-          }
           }
         }
 
