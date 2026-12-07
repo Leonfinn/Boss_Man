@@ -24,6 +24,7 @@ import { companyReleaseWindows } from "./release-window.js";
 import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
+import type { UpdateImpactDay } from "./update-impact.js";
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -73,6 +74,8 @@ export type ServerStatusDeps = {
   mergeEstimates?: (companyId: string) => Promise<unknown>;
   /** BOS-2811: the last 5 update-hold records (start, kind, end title, wrap-up lines), read-only. Absent: null. */
   holdRecords?: () => Promise<unknown>;
+  /** BOS-3729: the last 14 UTC days of updates, held start minutes and restarted merges (update-impact.ts). Absent: null. */
+  updateImpact?: (companyId: string) => Promise<UpdateImpactDay[]>;
   /** The merge train per project on this server: seats, who is seated and waits, tickets held to land alone, stall clocks (merge-stall.ts, BOS-1515). Absent: null. */
   mergeTrain?: (companyId: string) => Promise<unknown>;
   /**
@@ -372,6 +375,8 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         maintenance: await deps.hold(),
         // BOS-2811: past holds, so "what did the banner say" is read, not worked out. Server-wide update facts, no error text.
         holdRecords: deps.holdRecords ? await deps.holdRecords().catch(() => null) : null,
+        // BOS-3729: updates per day against the minutes new starts were held and merges restarted by a switch.
+        updateImpact: deps.updateImpact ? await deps.updateImpact(companyId).catch(() => null) : null,
         // BOS-2058: every update wait that is on (what it waits on, since when, when it ends): the owner's screens read the same list.
         updateWaits: deps.updateWaits ? await deps.updateWaits().catch(() => null) : null,
         // DR-085 (BOS-3245): the stuck-work ledger's open faults (key, fixer, since, next climb) and 7 days of tallies per kind.
