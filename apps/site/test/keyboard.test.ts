@@ -9,7 +9,8 @@ import { build } from "../scripts/build.mjs";
 // BOS-3781: the keyboard fixes from the BOS-3780 accessibility walk, measured in a real browser on the built site:
 //   1. a focus ring you can see on light pages (ink, at least 3:1 against what is behind it, WCAG 1.4.11), with the
 //      amber ring kept on the dark header and dark sections;
-//   2. the guide list, taller than the window, scrolls inside the window and can be reached by Tab (a named region);
+//   2. the guide list, taller than the window, scrolls inside the window, stays a navigation landmark, and its
+//      scroller is a named region reachable by Tab;
 //   3. on a phone the Menu button comes before the links it opens, so Enter then Tab goes into the menu; the open menu
 //      closes when focus leaves it.
 // The build, server and browser launch follow layout.test.ts: the pages link /styles.css and /menu.js from the site
@@ -314,7 +315,7 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
 });
 
 describe("The guide list stays inside the window and in reach (BOS-3781)", () => {
-  needsBrowser("a tall list scrolls in the window, and its region can be reached and scrolled by keyboard", async () => {
+  needsBrowser("a tall list scrolls in the window, stays a nav landmark, and its scroller can be reached and scrolled by keyboard", async () => {
     const page = await newPage(1667, 1100);
     try {
       await visit(page, "/guides/");
@@ -325,8 +326,13 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
         const inner = el.querySelector(".g-toggle") as HTMLElement | null;
         const ics = inner ? getComputedStyle(inner) : null;
         return {
+          role: el.getAttribute("role"),
+          navLabel: el.getAttribute("aria-label") || "",
           tabindex: el.getAttribute("tabindex"),
           label: el.getAttribute("aria-label") || "",
+          innerTabindex: inner ? inner.getAttribute("tabindex") : null,
+          innerRole: inner ? inner.getAttribute("role") : null,
+          innerLabel: inner ? inner.getAttribute("aria-label") || "" : "",
           top: box.top,
           bottom: box.bottom,
           clientHeight: el.clientHeight,
@@ -349,7 +355,7 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
       expect(nav!.innerMax, `max-height ${nav!.innerMax}`).not.toBe("none");
       // Inside the window: the last guide-list link is on screen after Tab reaches it (criterion: at 1667x1100 its
       // box is inside the window). Tab from the page start into the nav and its links.
-      await page.evaluate(() => (document.querySelector(".g-nav") as HTMLElement).focus());
+      await page.evaluate(() => (document.querySelector(".g-nav .g-toggle") as HTMLElement).focus());
       const lastLinkSeen = await page.evaluate(() => {
         const inner = document.querySelector(".g-nav .g-toggle") as HTMLElement;
         const links = inner.querySelectorAll("a");
@@ -361,9 +367,15 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
       // Focusing the last link scrolls the list box to it: it must then be inside the window (not below the fold).
       expect(lastLinkSeen.top).toBeGreaterThanOrEqual(0);
       expect(lastLinkSeen.bottom, `last link box ${JSON.stringify(lastLinkSeen)}`).toBeLessThanOrEqual(lastLinkSeen.viewport + 1);
-      // Reachable and named, like .g-table on a phone.
-      expect(nav!.tabindex).toBe("0");
-      expect(nav!.label.length).toBeGreaterThan(0);
+      // Stays a navigation landmark (Rex, round 3): role="region" had replaced it, so screen-reader users lost the
+      // guide list from their landmarks. The extra tab stop went too: no empty stop before "All guides".
+      expect(nav!.role, "role on .g-nav").toBeNull();
+      expect(nav!.navLabel.length, "the nav is named").toBeGreaterThan(0);
+      expect(nav!.tabindex, "no empty tab stop on the nav").toBeNull();
+      // The box that actually scrolls (.g-toggle) is the named, focusable region, like .g-table on a phone.
+      expect(nav!.innerTabindex, "the scroller is reachable by Tab").toBe("0");
+      expect(nav!.innerRole).toBe("region");
+      expect(nav!.innerLabel.length, "the scroller is named").toBeGreaterThan(0);
     } finally {
       await page.close();
     }

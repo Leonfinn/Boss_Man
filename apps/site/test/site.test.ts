@@ -44,7 +44,7 @@ describe("build", () => {
 
   it("builds a guide with its list, headings list, previous and next links and a Copy button", () => {
     const html = read("guides/install-boss-man.html");
-    expect(html).toContain('<nav class="g-nav" tabindex="0" role="region" aria-label="Guides, scrolls when the window is shorter than the list">');
+    expect(html).toContain('<nav class="g-nav" aria-label="Guides">');
     expect(html).toContain('<nav class="g-toc" aria-label="On this page">');
     expect(html).toContain('<a href="/guides/install-boss-man" aria-current="page">Install Boss Man</a>');
     expect(html).toContain('data-copy>Copy</button>');
