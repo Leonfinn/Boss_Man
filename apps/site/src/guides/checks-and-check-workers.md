@@ -1,6 +1,7 @@
 ---
 title: Using checks and check workers (code companies)
-description: For companies whose agents write code. What checks do, when you do not need them, how to set them up, how much memory and processor they use, how to add a check worker on another machine, and what to do when a check is slow or stuck.
+seoTitle: Run checks on AI agent code before it merges
+description: For code companies: what checks do, how to set them up, what they use, adding a check worker elsewhere, and when one is slow or stuck.
 group: Set it up your way
 order: 7
 lead: A check is an automatic test run of your project's code. Boss Man runs one before work goes to review and again before it merges, so broken work never lands. You only need checks if your agents write code.

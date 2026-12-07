@@ -1,6 +1,7 @@
 ---
 title: Agents and models
-description: Choose an agent program, add an AI account, hire an agent, and pick its model and thinking level.
+seoTitle: Choose a model for each AI agent: Claude, Codex, OpenCode
+description: Pick Claude Code, Codex or OpenCode per agent, use a plan or API key, and handle plan limits.
 group: Set it up your way
 order: 5
 lead: Each agent runs one of four agent programs, with a model and a thinking level you choose. This guide covers the AI accounts you can use and how to set each agent up.

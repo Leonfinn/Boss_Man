@@ -16,6 +16,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, settings, tickets } from "../src/db/schema.js";
+import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
@@ -229,17 +230,37 @@ describe("merge train landings (BOS-1366)", () => {
     const c = await setup({ unprovenCap: 2 });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
     await approveInOrder(c, [a, b]);
+    // BOS-3940: an idle slot lifts the cap, so the third of three slots is taken by another check (queued and running here):
+    // nothing is idle, and the cap holds C out as before.
+    const other = await c.ticket("X");
+    const [row] = await c.db.select().from(tickets).where(eq(tickets.id, other));
+    const { job } = await checkQueue(c.db).enqueue({ companyId: row!.companyId, projectId: row!.projectId, ticketId: other, kind: "pre_review", scope: "quick", commit: "cx", tree: "tx", priority: 1 });
+    await c.db.update(checkJobs).set({ state: "running", startedAt: new Date(), lastOutputAt: new Date() }).where(eq(checkJobs.id, job.id));
     await c.approve(d);
-    // C waits for a seat though a third check slot is free: nothing of C is prepared, and no check job exists for it.
+    // C waits for a seat: nothing of C is prepared, and no merge check job exists for it.
     expect(await c.waitFor(async () => (await c.events(d, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
     expect(c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "C")).toBe(false);
-    expect((await c.db.select().from(checkJobs)).length).toBe(2);
+    expect((await c.db.select().from(checkJobs).where(eq(checkJobs.kind, "merge"))).length).toBe(2);
     // Once A's check passes C takes the seat (stacked on B), is checked once, and the three land in order.
     const stop = c.runJobs(() => false);
     expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
     stop();
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
     expect([...c.runs.values()]).toEqual([1, 1, 1]);
+  });
+
+  // BOS-3940 (7 Dec 10:00): two members waited on GitHub, three tickets waited for a seat, and most check slots were idle.
+  it("an idle check slot lifts the unproven cap: C is seated and prepared on B while A and B are unproven and a third slot is free", async () => {
+    const c = await setup({ unprovenCap: 2 });
+    const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
+    await approveInOrder(c, [a, b]);
+    await c.approve(d);
+    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "C"))).toBe(true);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 3)).toBe(true);
+    const stop = c.runJobs(() => false);
+    expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
+    stop();
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
   });
 
   it("a real failure in the middle: B is sent back after one re-run, C restacks onto A and lands", async () => {
