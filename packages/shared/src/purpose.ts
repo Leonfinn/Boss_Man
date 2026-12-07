@@ -211,7 +211,7 @@ export function effectiveToggles(input: { purpose: PurposeSetting | undefined; s
       out[k] = {
         value: !!mergeTrainOn,
         source: "merge-train-setting",
-        where: "This is the server-wide merge train switch, not a purpose setting. Change it under Settings → Server and runner → Limits and checks.",
+        where: "This is one switch for the whole server, not a purpose setting. Change it under Settings → Server and runner → Limits and checks.",
         editable: false,
       };
     } else if (NOT_READ_YET.includes(k)) {
