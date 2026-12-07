@@ -141,7 +141,6 @@ describe("SUPPLY_CARD_COLUMNS (BOS-3957)", () => {
       "card_id",
       "company_id",
       "raised",
-      "recorded",
       "closed",
       "card_closed",
       "outcome",

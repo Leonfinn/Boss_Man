@@ -46,12 +46,12 @@ export const CARD_COLUMNS = ["card_id", "ticket_id", "card", "raised", "first_ru
 
 /**
  * BOS-3957: what "supply_cards" exports, one row per "Ready work running low" card (expectations kind ready-supply-low), by the
- * time the gap was first seen (raised). recorded is the first moment Boss Man saw the gap (the builders' idle start, a floor);
- * closed is when the gap was over (metAt) if it happened, and card_closed is when the product manager answered or Boss Man
- * withdrew the card, if either did. builders is "name = idleSince (their own N in Review)" joined by "; ", so an analyst can
- * read each idle builder's wait start and whether their own finished work was waiting in Review (BOS-3898's two missing figures).
+ * time the gap was first seen (raised). closed is when the gap was over (metAt) if it happened, and card_closed is when the
+ * product manager answered or Boss Man withdrew the card, if either did. builders is "name = idleSince (their own N in Review)"
+ * joined by "; ", so an analyst can read each idle builder's real wait start (their last run end) and whether their own finished
+ * work was waiting in Review (BOS-3898's two missing figures).
  */
-export const SUPPLY_CARD_COLUMNS = ["card_id", "company_id", "raised", "recorded", "closed", "card_closed", "outcome", "demand_count", "supply", "in_review", "builders"] as const;
+export const SUPPLY_CARD_COLUMNS = ["card_id", "company_id", "raised", "closed", "card_closed", "outcome", "demand_count", "supply", "in_review", "builders"] as const;
 
 type Cell = string | number | boolean | null;
 type Row = Record<(typeof MERGE_LINE_COLUMNS)[number], Cell>;
@@ -163,9 +163,8 @@ export function cardRow(r: { id: string; createdAt: Date; status: string; answer
 type SupplyCardRow = Record<(typeof SUPPLY_CARD_COLUMNS)[number], string | number | null>;
 
 /**
- * BOS-3957: one "Ready work running low" card's row. raised = when the gap was first seen; recorded = the same moment (when the
- * builders named were first found idle, so it is a floor on each idle start, not earlier than it); closed = when the gap was
- * over; card_closed = when the card itself was answered or withdrawn. builders lists each idle builder as "name = idleSince
+ * BOS-3957: one "Ready work running low" card's row. raised = when the gap was first seen; closed = when the gap was over;
+ * card_closed = when the card itself was answered or withdrawn. builders lists each idle builder as "name = idleSince
  * (own N in Review)", so idle time and own-work-in-Review are readable per builder, not only in total.
  */
 export function supplyCardRow(r: {
@@ -198,7 +197,6 @@ export function supplyCardRow(r: {
     card_id: r.id,
     company_id: r.companyId,
     raised: r.startedAt.toISOString(),
-    recorded: r.startedAt.toISOString(),
     closed: iso(r.metAt),
     card_closed: iso(r.cardAnsweredAt),
     outcome,
@@ -228,7 +226,7 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
         `Read-only export of your company's merge-line timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a merge-train ticket that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
         `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
         `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised. ` +
-        `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, recorded (the first moment Boss Man saw the gap, so each idle builder's wait start is a floor, not earlier than it), closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised.`,
+        `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", idleSince being their real wait start (their last run end), so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised.`,
       inputSchema: {
         since: z.string().min(8).max(40),
         until: z.string().min(8).max(40).optional(),

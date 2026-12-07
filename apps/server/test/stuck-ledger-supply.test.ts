@@ -11,7 +11,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, expectations, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { BUILDER_TEMPLATES, readIdleBuilders, readSupply } from "../src/services/stuck-ledger-supply.js";
-import { supplyCardRow } from "../src/mcp-merge-line.js";
+import { registerMergeLineExport } from "../src/mcp-merge-line.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 let clock: Date;
@@ -302,33 +302,48 @@ describe("what counts as supply and as demand", () => {
 });
 
 // BOS-3957: BOS-3898 could not measure idle hours or a card's close time because no record kept them. Each card now records
-// when the gap closed, each idle builder's idle start, and how many of that builder's own tickets were in Review; the Data &
-// Analytics agent reads it back through the merge_line_records "supply_cards" export (behind supplyCardRow).
+// when the gap closed, each idle builder's idle start (their last run end, not the pass that noticed), and how many of that
+// builder's own tickets were in Review; the Data & Analytics agent reads it back through the merge_line_records
+// "supply_cards" export, so this test calls that registered tool and reads the columns back.
 describe("BOS-3957: cards record close time, idle starts and per-builder own-Review counts", () => {
   const supplyRows = () => ctx.db.select().from(expectations).where(and(eq(expectations.companyId, ctx.companyId), eq(expectations.kind, "ready-supply-low")));
 
-  it("records each idle builder's own-Review count and idle start, and the gap's close time", async () => {
-    // Two builders idle, each with their own finished work waiting in Review (Ann two, Bob one).
+  /** Call the real merge_line_records tool's "supply_cards" export, capturing the handler a fake server registers. */
+  async function supplyExport() {
+    let handler: ((args: { since: string; what?: string }) => Promise<{ content: Array<{ text: string }> }>) | undefined;
+    const fake = { registerTool: (_name: string, _def: unknown, h: typeof handler) => void (handler = h) };
+    registerMergeLineExport(fake as never, ctx.db, { companyId: ctx.companyId } as never);
+    const out = await handler!({ since: "2026-01-01T00:00:00.000Z", what: "supply_cards" });
+    return JSON.parse(out.content[0]!.text) as { note: string; rows: Array<Record<string, string | number | null>> };
+  }
+
+  it("records each idle builder's own-Review count and real idle start, and the gap's close time, through the export", async () => {
+    // Two builders idle, each with their own finished work waiting in Review (Ann two, Bob one). Their last runs ended at
+    // different times, so a real per-builder idle start differs from the pass that notices the gap.
     const ann = await ctx.hire("Ann", "engineer");
     const bob = await ctx.hire("Bob", "engineer");
     await ctx.ticket("Ann one", "review", ann.id);
     await ctx.ticket("Ann two", "review", ann.id);
     await ctx.ticket("Bob one", "review", bob.id);
     await ctx.hire("Florence", "product-manager");
+    const annLastRunEnd = new Date(clock.getTime() - 90 * 60_000);
+    const bobLastRunEnd = new Date(clock.getTime() - 20 * 60_000);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ann.id, startedAt: new Date(annLastRunEnd.getTime() - 60_000), endedAt: annLastRunEnd, outcome: "end_turn" });
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: bob.id, startedAt: new Date(bobLastRunEnd.getTime() - 60_000), endedAt: bobLastRunEnd, outcome: "end_turn" });
 
-    // The pass that first sees the gap records the builders, their idle start and their own-Review counts.
+    // The pass that first sees the gap records the builders, their real idle start and their own-Review counts.
     await ctx.built.ledger.pass();
     const raisedAt = clock.toISOString();
     const [row] = await supplyRows();
     const ref = row!.subjectRef as { demand: string[]; builders: Array<{ name: string; idleSince: string; ownInReview: number }> };
     expect(ref.demand.sort()).toEqual(["Ann", "Bob"]);
     const byName = (n: string) => ref.builders.find((b) => b.name === n)!;
-    expect(byName("Ann")).toMatchObject({ idleSince: raisedAt, ownInReview: 2 });
-    expect(byName("Bob")).toMatchObject({ idleSince: raisedAt, ownInReview: 1 });
+    expect(byName("Ann")).toMatchObject({ idleSince: annLastRunEnd.toISOString(), ownInReview: 2 });
+    expect(byName("Bob")).toMatchObject({ idleSince: bobLastRunEnd.toISOString(), ownInReview: 1 });
     // readIdleBuilders is the same reading, computed now.
     expect(await readIdleBuilders(ctx.db, ctx.companyId, clock)).toEqual([
-      { name: "Ann", idleSince: raisedAt, ownInReview: 2 },
-      { name: "Bob", idleSince: raisedAt, ownInReview: 1 },
+      { name: "Ann", idleSince: annLastRunEnd.toISOString(), ownInReview: 2 },
+      { name: "Bob", idleSince: bobLastRunEnd.toISOString(), ownInReview: 1 },
     ]);
 
     // 10 minutes on the card is up. Five startable tickets close the gap; the next pass stamps the row's close time.
@@ -341,14 +356,30 @@ describe("BOS-3957: cards record close time, idle starts and per-builder own-Rev
     const [after] = await supplyRows();
     expect(after!.metAt?.toISOString()).toBe(closedAt);
 
-    // The Data & Analytics agent reads it back through the export row: close time, each idle start, each own-Review count.
-    const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.context}->'fault'->>'kind' = 'ready-supply-low'`));
-    const exported = supplyCardRow({ id: after!.id, companyId: ctx.companyId, startedAt: after!.startedAt, metAt: after!.metAt, subjectRef: after!.subjectRef, cardStatus: card!.status, cardAnsweredAt: card!.answeredAt });
-    expect(exported.raised).toBe(raisedAt);
-    expect(exported.closed).toBe(closedAt);
-    expect(exported.outcome).toBe("closed");
-    expect(exported.demand_count).toBe(2);
-    expect(exported.builders).toContain(`Ann = ${raisedAt} (own 2 in Review)`);
-    expect(exported.builders).toContain(`Bob = ${raisedAt} (own 1 in Review)`);
+    // The Data & Analytics agent reads it back through the real export tool: close time, each real idle start, each count.
+    const { rows } = await supplyExport();
+    const [card] = rows.filter((r) => r.card_id === after!.id);
+    expect(card!.raised).toBe(raisedAt);
+    expect(card!.closed).toBe(closedAt);
+    expect(card!.outcome).toBe("closed");
+    expect(card!.demand_count).toBe(2);
+    expect(card!.builders).toContain(`Ann = ${annLastRunEnd.toISOString()} (own 2 in Review)`);
+    expect(card!.builders).toContain(`Bob = ${bobLastRunEnd.toISOString()} (own 1 in Review)`);
+  });
+
+  it("marks the card's own close (answered or withdrawn) through the same export, joined from decisions", async () => {
+    await ctx.hire("Ann", "engineer");
+    await ctx.hire("Florence", "product-manager");
+    await ctx.built.ledger.pass();
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    const [card] = await ctx.faultCards();
+    // The product manager answers the card: decisions.answeredAt is its close.
+    const answeredAt = new Date(clock.getTime() + 5 * 60_000);    await ctx.db.update(decisions).set({ status: "answered", answeredAt }).where(eq(decisions.id, card!.id));
+
+    const { rows } = await supplyExport();
+    const [row] = rows;
+    expect(row!.card_closed).toBe(answeredAt.toISOString());
+    expect(row!.outcome).toBe("answered");
   });
 });
