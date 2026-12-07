@@ -183,6 +183,101 @@ export async function repriceUnpricedRuns(db: Db, opts: { dryRun?: boolean; sinc
   return { runs: out, skipped };
 }
 
+/**
+ * BOS-3970: cost every run whose booked funding source changed to one that can price its model, so a run moved off an
+ * account that couldn't serve (and so couldn't price) its model - OpenRouter, a Claude plan - from `skipped:no_list_price`
+ * is priced at the new account's list price instead of reading as free for good.
+ *
+ * BOS-3609/BOS-3920 move those runs at run start and once at server start, but BOS-3377's reprice has already run (its
+ * once-guard is set) so `repriceUnpricedRuns` alone never catches them. This is the generic rule: any run still
+ * `skipped:no_list_price` that has tokens and whose current source now prices its model is costed from those tokens at
+ * that source's list price. Unlike `repriceUnpricedRuns` it does not refuse a run that already holds a cost row once the
+ * row sits on the wrong account: a run now on a source that prices its model is repaid there and its old (wrong-account)
+ * row is deleted, so the figure lands on the account that served it, with one row, never two (BOS-3208: never guessed,
+ * and a model with no price is left as the card shows it).
+ *
+ * It runs on every server start (no once-guard, so moved rows keep being priced) and after a run-start rebooking; it is
+ * cheap because it only reads runs still marked unpriced. `dryRun` counts what it would do without writing. Never throws.
+ */
+export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean; since?: Date } = {}): Promise<{ runs: RepricedRun[]; skipped: number }> {
+  const out: RepricedRun[] = [];
+  let skipped = 0;
+  try {
+    const since = opts.since ?? new Date(Date.now() - 90 * 86_400_000);
+    const rows = await db
+      .select({
+        id: runs.id,
+        model: runs.model,
+        fundingSourceId: runs.fundingSourceId,
+        companyId: runs.companyId,
+        agentId: runs.agentId,
+        ticketId: runs.ticketId,
+        engagementId: runs.engagementId,
+        input: runs.inputTokens,
+        output: runs.outputTokens,
+        cacheRead: runs.cachedReadTokens,
+        cacheWrite: runs.cachedWriteTokens,
+        provider: fundingSources.provider,
+        startedAt: runs.startedAt,
+      })
+      .from(runs)
+      .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+      .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), isNotNull(runs.fundingSourceId), gte(runs.startedAt, since)));
+    for (const r of rows) {
+      const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
+      if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
+        skipped++;
+        continue;
+      }
+      // Freshly read: the run's source now prices its model (the whole point of the move), so its tokens at the new
+      // account's list price replace any $0/no-price reading.
+      const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null);
+      if (costMicros === null || costMicros <= 0) {
+        skipped++;
+        continue;
+      }
+      // Never two rows for one run: a row left by the move on a different account is removed so the run holds exactly
+      // one row, on the serving account. A row already on this account is the truth and is left alone; the run is only
+      // re-marked ok.
+      const existing = await db.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, r.id));
+      const onSource = existing.filter((e) => e.fundingSourceId === r.fundingSourceId);
+      const stray = existing.filter((e) => e.fundingSourceId !== r.fundingSourceId);
+      // A row already on the serving account that is already priced: nothing to add, just mark the run ok.
+      const priced = onSource.some((e) => Number(e.costMicros) > 0);
+      if (priced) {
+        out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: r.fundingSourceId!, costMicros: Number(onSource[0]!.costMicros) });
+        if (!opts.dryRun) await db.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+        continue;
+      }
+      out.push({ runId: r.id, model: r.model ?? "unknown", fundingSourceId: r.fundingSourceId!, costMicros });
+      if (opts.dryRun) continue;
+      await db.transaction(async (tx) => {
+        for (const row of [...onSource, ...stray]) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
+        await tx.insert(costEvents).values({
+          runId: r.id,
+          fundingSourceId: r.fundingSourceId!,
+          companyId: r.companyId,
+          agentId: r.agentId ?? null,
+          projectId: r.ticketId ? (await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, r.ticketId)))[0]?.projectId ?? null : null,
+          engagementId: r.engagementId ?? null,
+          model: r.model,
+          inputTokens: tokens.input,
+          outputTokens: tokens.output,
+          cacheReadTokens: tokens.cacheRead,
+          cacheWriteTokens: tokens.cacheWrite,
+          costMicros,
+          basis: "list_estimate",
+          occurredAt: r.startedAt,
+        });
+        await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
+      });
+    }
+  } catch (err) {
+    console.warn(`source-change reprice failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { runs: out, skipped };
+}
+
 /** The setting that marks the one-time BOS-3377 reprice of runs an unpriced model left at $0 as done. */
 export const UNPRICED_REPRICE_DONE = "unpriced_reprice_3377";
 

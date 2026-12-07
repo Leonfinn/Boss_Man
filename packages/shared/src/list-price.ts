@@ -42,13 +42,14 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
  * rather than guessed (BOS-3208).
  */
 export const OLLAMA_PRICE_SOURCE =
-  "ollama.com/pricing, read 2 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
+  "ollama.com/pricing, read 7 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
 const OLLAMA_PRICES: Array<{ match: RegExp; price: ListPrice }> = [
   { match: /^beam$/, price: { input: p(0.125), output: p(0.4), cacheRead: p(0.015) } },
   { match: /^clef$/, price: { input: p(0.24), output: p(0.24) } },
   { match: /^deepseek-v4\.1-flash$/, price: { input: p(0.3), output: p(1.2), cacheRead: p(0.006) } },
   { match: /^deepseek-v4-pro$/, price: { input: p(1.32), output: p(3.96), cacheRead: p(0.044) } },
   { match: /^gemma4$/, price: { input: p(0.14), output: p(0.4), cacheRead: p(0.05) } },
+  { match: /^glm-5\.4$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },
   { match: /^glm-5\.3$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },
   { match: /^glm-5\.3-flash$/, price: { input: p(0.15), output: p(0.5), cacheRead: p(0.03) } },
   { match: /^glm-5\.2$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },

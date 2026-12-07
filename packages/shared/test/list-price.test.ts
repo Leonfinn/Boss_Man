@@ -177,6 +177,12 @@ describe("Ollama Cloud prices", () => {
     // 1M in at $0.30 + 1M out at $1.20 = $1.50.
     expect(standardCostMicros("deepseek-v4.1-flash", { input: M, output: M, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBe(1_500_000);
   });
+  it("prices ollama-cloud/glm-5.4 from Ollama's table (BOS-3970: ollama.com/pricing, read 7 Dec 2026)", () => {
+    // $1.40 in / $0.26 cached in / $4.40 out per million tokens. 1M in + 1M out = $5.80.
+    expect(standardCostMicros("ollama-cloud/glm-5.4", { input: M, output: M, cacheRead: 0, cacheWrite: 0 })).toBe(5_800_000);
+    expect(standardCostMicros("glm-5.4", { input: 0, output: 0, cacheRead: M, cacheWrite: 0 }, "ollama")).toBe(260_000);
+    expect(hasListPrice("ollama-cloud/glm-5.4")).toBe(true);
+  });
   it("gives a local Ollama model of the same bare name no price, and no price for a model Ollama added later", () => {
     expect(expectedCostMicros("kimi-k3.1-pro", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeNull();
     expect(expectedCostMicros("qwen3:8b", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBeNull();
