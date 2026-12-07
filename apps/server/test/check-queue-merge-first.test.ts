@@ -138,6 +138,15 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([m1]);
   });
 
+  it("on a one-slot machine a starved quick check still goes first, so merges and quick checks take turns", async () => {
+    const s = await setup(1);
+    const starved = await s.ticket();
+    await s.job(starved, { kind: "pre_review", minutesAgo: 70 });
+    const m1 = await s.ticket();
+    await s.job(m1, { kind: "merge", minutesAgo: 45 });
+    expect(await s.waiting()).toEqual([starved, m1]);
+  });
+
   it("a merge that fixes main, or holds the landing turn, still goes before a starved merge", async () => {
     const s = await setup(3);
     const starvedMerge = await s.ticket();

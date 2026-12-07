@@ -462,7 +462,10 @@ export function checkQueue(db: Db) {
     // own tier and place, and spent up to 14 of the turn's 25 minutes waiting for a slot (18 Nov). The turn is in memory
     // in this process, the one that runs the landings and serves the queue.
     const turn = (j: CheckJob) => j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId);
-    const mergeLate = queued.some((j) => j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS);
+    // Only on a machine with two or more slots (`trainFirst`): there the slots−1 long-job reserve keeps a slot for quick checks.
+    // On a one-slot machine a chain of merges could each wait 30 minutes behind the one before, so the starved quick check keeps
+    // its place first and the two take turns, as BOS-3743 set it up.
+    const mergeLate = trainFirst && queued.some((j) => j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS);
     // BOS-2453: the gate's re-run of the test files GitHub CI failed is part of a merge already under way, and small (only the
     // named files), so it starts next after a fix for main and the landing turn, whatever the ticket's own tier. It used to rank
     // at the ticket's tier (read from the ticket, so a background-lane merge's re-run was tier 2): BOS-2365's waited 45 minutes
