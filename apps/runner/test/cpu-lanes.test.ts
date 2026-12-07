@@ -105,6 +105,17 @@ describe("CpuLanes.create", () => {
     expect(said[0]).toMatch(/off \(BOSSMAN_CHECK_CPU_LANES=off\)/);
     expect(said[1]).toMatch(/not available \(taskset is missing or refused/);
   });
+
+  it("on the shared company runner, lanes are opt-in: only BOSSMAN_CHECK_CPU_LANES=on turns them on (BOS-3871)", () => {
+    const said: string[] = [];
+    const make = (env: NodeJS.ProcessEnv) => CpuLanes.create({ slots: 3, env, optIn: true, log: (m) => said.push(m), read, probe: () => true });
+    expect(make({})).toBeNull();
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: "" })).toBeNull();
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: "off" })).toBeNull();
+    expect(said.filter((m) => /opt-in on this runner/.test(m))).toHaveLength(3);
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: " ON " })).not.toBeNull();
+    expect(said.at(-1)).toMatch(/cpu lanes: on\. 3 check\(s\) at once/);
+  });
 });
 
 describe("two real checks in two lanes", () => {

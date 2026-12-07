@@ -23,6 +23,7 @@ import { Antigravity } from "./antigravity.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
 import { Workspaces } from "./workspace.js";
+import { CpuLanes } from "./cpu-lanes.js";
 import { uploadCheckBundle } from "./check-bundle-http.js";
 
 // BOS-1435 (DR-060): the same image started with BOSSMAN_ROLE=check-worker is a check worker (check-worker.ts) and none
@@ -84,6 +85,9 @@ const workspaces = new Workspaces(workspacesRoot, process.env, coordDir, gateSto
 // decides whether a run asked to be fenced can be. Each agent's own home lives in the data volume.
 // The runner's own git in a ticket's clone runs fenced wherever the fence works (BOS-323).
 workspaces.fenceCloneGit = sandbox.level !== "unavailable";
+// BOS-3871: opt-in CPU lanes for queued checks on this shared runner (off unless BOSSMAN_CHECK_CPU_LANES=on): each check
+// then runs on its own CPUs, so N checks use at most N x T threads and leave the rest to agents and the server.
+workspaces.cpuLanes = CpuLanes.create({ slots: Math.max(1, checkSlots), env, log, optIn: true });
 // A merge check asked to run fenced gets a home of its own beside the agents', and the shared pnpm store.
 if (sandbox.level !== "unavailable") workspaces.checkFence = { home: path.join(dataDir, "agents", "merge-check"), pnpmStore: storeDir, tmpRoot: path.join(dataDir, "ct") };
 log(`agent fence: ${sandbox.level} (Landlock ABI ${sandbox.landlockAbi}${sandbox.errno ? `, ${sandbox.errno}` : ""}${sandbox.missing.length ? `; missing: ${sandbox.missing.join(", ")}` : ""})`);

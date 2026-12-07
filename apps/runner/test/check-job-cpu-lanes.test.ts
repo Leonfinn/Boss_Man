@@ -74,6 +74,45 @@ describe("two queued checks in two CPU lanes (BOS-3867)", () => {
     if (allowed.size >= 2 * one.cap) expect(union.size).toBe(one.cpus.length + two.cpus.length);
   });
 
+  // BOS-3871: the company runner makes its lanes the way main.ts does (optIn), so BOSSMAN_CHECK_CPU_LANES decides.
+  it("on the company runner, BOSSMAN_CHECK_CPU_LANES=on puts two checks at once in their own lanes; unset leaves them as they were", async () => {
+    const { root, commit } = repo();
+    const meet = tmp("bm-lane-meet-");
+    const see = `setsid sh -c 'echo "seen=$(nproc) allowed=$(grep Cpus_allowed_list /proc/self/status | cut -f2) cap=\${BOSSMAN_CHECK_THREADS:-none}"' </dev/null`;
+    const both = (me: string) => `touch ${meet}/${me}; i=0; while [ "$(ls ${meet} | wc -l)" -lt 2 ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.1; done; ${see}`;
+    const ids = ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"] as const;
+
+    const off = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable" });
+    off.cpuLanes = CpuLanes.create({ slots: 2, env: {}, optIn: true });
+    expect(off.cpuLanes).toBeNull();
+    const plain = await off.runCommitCheck({ projectId, jobId: ids[0], commit }, see, 60_000);
+    expect(plain.ok, plain.output).toBe(true);
+    expect(plain.output).toMatch(new RegExp(`seen=${allowedCpus().length} .*cap=none`));
+
+    const said: string[] = [];
+    const on = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable" });
+    on.cpuLanes = CpuLanes.create({ slots: 2, env: { BOSSMAN_CHECK_CPU_LANES: "on" }, optIn: true, log: (m) => said.push(m) });
+    expect(on.cpuLanes, "taskset must work where this test runs").not.toBeNull();
+    const [a, b] = await Promise.all([
+      on.runCommitCheck({ projectId, jobId: ids[0], commit }, both("a"), 120_000),
+      on.runCommitCheck({ projectId, jobId: ids[1], commit }, both("b"), 120_000),
+    ]);
+    const read = (r: { ok: boolean; output: string }) => {
+      expect(r.ok, r.output).toBe(true);
+      const m = /seen=(\d+) allowed=(\S+) cap=(\d+)/.exec(r.output);
+      expect(m, r.output).not.toBeNull();
+      return { seen: Number(m![1]), cpus: parseCpuList(m![2]), cap: Number(m![3]) };
+    };
+    const one = read(a);
+    const two = read(b);
+    for (const j of [one, two]) {
+      expect(j.seen).toBe(j.cpus.length);
+      expect(j.cap).toBe(j.cpus.length);
+    }
+    expect(new Set([...one.cpus, ...two.cpus]).size).toBeLessThanOrEqual(2 * one.cap);
+    expect(said.filter((m) => /cpu lane \d+: .* runs on CPUs/.test(m))).toHaveLength(2);
+  });
+
   it("with no lanes (not a check worker), a job is left as it was: it sees what the container has", async () => {
     const { root, commit } = repo();
     const ws = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable" });

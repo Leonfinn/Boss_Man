@@ -104,6 +104,14 @@ A worker set to **N checks of T threads** keeps its checks to **N × T CPU threa
 
 **What the worker cannot do:** it keeps its own checks' tools to N × T threads (a lane, not a hard cap). It does not reduce what other apps on the same machine use (on the box measured above a separate app used about 4 cores), so size N × T for what is left, not for the whole machine.
 
+### The same lanes on the company runner (opt-in, BOS-3871)
+
+The company runner (the one that runs agents and checks beside your Boss Man server) does **not** use lanes unless you switch them on, because agents and the server share its CPUs and a fixed lane stops a check borrowing idle ones. Its sampler (`cpu-samples.log`) read 3 checks capped at 6 cores (2 each) using 6.0 cores on average but up to 10.4 in one 5-minute window (5 to 6 Dec 2026, one owner's 12-thread box).
+
+To switch lanes on, set `BOSSMAN_CHECK_CPU_LANES=on` in the host's `.env` (the runner settings, next to `BOSSMAN_RUNNER_CPUS`) and apply it once with `scripts/update-runner.sh --settings`; nothing is repeated after a later update. Empty or `off` is the default and leaves checks as they were. Only checks the server queues use lanes (not an agent's own commands, not the merge gate's own check). The runner logs `cpu lanes: on. N check(s) at once, T threads each by default` at start (`cpu lanes: off (opt-in on this runner…)` when not set) and `cpu lane k: <folder> runs on CPUs …` for each check. Roll back: remove the line (or set `off`) and apply with `--settings` again.
+
+Keep it on only if checks did not get slower: compare the median wall time of quick checks (the `check_jobs` records) and the check cores per window in `cpu-samples.log` before and after, at least 20 checks each side.
+
 ## Per-host notes
 
 ### Plain Linux (VM or bare metal)

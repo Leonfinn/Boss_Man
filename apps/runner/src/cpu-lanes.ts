@@ -141,10 +141,17 @@ export class CpuLanes {
    * The lanes for this machine, or null when they cannot work here (taskset missing or refused) or are switched off with
    * BOSSMAN_CHECK_CPU_LANES=off. Says which on `log`, so a worker's log shows the limit is on.
    */
-  static create(opts: { slots: number; env?: NodeJS.ProcessEnv; log?: (m: string) => void; read?: Read; probe?: (list: string) => boolean }): CpuLanes | null {
+  static create(opts: { slots: number; env?: NodeJS.ProcessEnv; log?: (m: string) => void; read?: Read; probe?: (list: string) => boolean; optIn?: boolean }): CpuLanes | null {
     const env = opts.env ?? process.env;
     const log = opts.log ?? (() => {});
-    if ((env.BOSSMAN_CHECK_CPU_LANES ?? "").trim().toLowerCase() === "off") {
+    const setting = (env.BOSSMAN_CHECK_CPU_LANES ?? "").trim().toLowerCase();
+    // BOS-3871: the company runner shares its CPUs with agents and the Boss Man server, so there lanes are opt-in: only
+    // BOSSMAN_CHECK_CPU_LANES=on turns them on. A check worker (nothing else on it) keeps them on unless set to off.
+    if (opts.optIn && setting !== "on") {
+      log("cpu lanes: off (opt-in on this runner; set BOSSMAN_CHECK_CPU_LANES=on to give each queued check its own CPUs)");
+      return null;
+    }
+    if (setting === "off") {
       log("cpu lanes: off (BOSSMAN_CHECK_CPU_LANES=off); checks may use every CPU this container has");
       return null;
     }
