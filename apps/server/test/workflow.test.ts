@@ -303,3 +303,42 @@ describe("week by week trend", () => {
     expect(overall.done).toBe(2);
   });
 });
+
+describe("scorecard handoffs grow in step with the data (BOS-3727)", () => {
+  /** `n` tickets, each assigned once to Dee and picked up by her an hour later, all inside the last day. */
+  async function seedAssignments(n: number) {
+    const c = await setup();
+    const dee = await c.agent("Dee", "developer");
+    const tix = await c.db.insert(tickets).values(Array.from({ length: n }, () => ({ companyId: c.company.id, projectId: c.project.id, title: "Task", systemState: "in_progress" as const, stateChangedAt: ago(D) }))).returning({ id: tickets.id });
+    for (let i = 0; i < tix.length; i += 2000) {
+      const part = tix.slice(i, i + 2000);
+      await c.db.insert(activity).values(part.map((x, j) => ({ companyId: c.company.id, ticketId: x.id, kind: "assigned", summary: "Assigned to Dee", at: ago(D - (i + j)) })));
+      await c.db.insert(runs).values(part.map((x, j) => ({ companyId: c.company.id, agentId: dee.id, ticketId: x.id, startedAt: ago(D - (i + j) - H) })));
+    }
+    return c;
+  }
+  const best = async (run: () => Promise<unknown>) => {
+    let low = Infinity;
+    for (let k = 0; k < 3; k++) {
+      const t0 = performance.now();
+      await run();
+      low = Math.min(low, performance.now() - t0);
+    }
+    return low;
+  };
+
+  // Before the fix each assignment scanned every ticket's rows, so 4 times the data cost far more than 4 times as long (the
+  // other parts of the card grow in step). The bound sits between the two; it still catches a return to the all-rows scan.
+  it("takes about 4 times as long for 4 times the assignments, not 16", async () => {
+    const small = await seedAssignments(1500);
+    const smallMs = await best(() => small.svc.scorecard(small.company.id, 14));
+    await t?.close();
+    t = undefined;
+    const big = await seedAssignments(6000);
+    const card = await big.svc.scorecard(big.company.id, 14);
+    expect(card.handoffs).toEqual([expect.objectContaining({ kind: "assign", to: "developer" })]);
+    const bigMs = await best(() => big.svc.scorecard(big.company.id, 14));
+    console.info(`scorecard(14): ${smallMs.toFixed(0)} ms for 1500 assignments, ${bigMs.toFixed(0)} ms for 6000`);
+    expect(bigMs / smallMs).toBeLessThan(6); // baseline: the 1500-assignment run above. Measured: old code 83 to 940 ms (11x), this code 67 to 147 ms (2x)
+  });
+});

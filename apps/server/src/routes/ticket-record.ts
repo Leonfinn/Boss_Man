@@ -14,7 +14,27 @@ const IdParam = z.object({ id: z.string().uuid() });
 /** The check's kind as the ticket page names it: the Checks table and the "Last check" line use the same word. */
 const checkWhat = (j: { kind: string; scope: string }) => (j.kind === "merge" ? "merge" : j.scope === "full" ? "full" : "quick");
 
-export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { changedPaths: (ticketId: string) => Promise<string[] | null> }) {
+/**
+ * BOS-3727: how long the record waits for the runner's live diff. The live read is a full `git diff` on the runner
+ * (fetch, repo lock, every changed line), asked only to count file names, and it took 7 to 15 s on 5 Dec when the runner
+ * was busy. Past this the page gets the file list recorded when the branch last moved to review, approved or merged.
+ */
+export const LIVE_DIFF_MS = 2_500;
+
+/** `work`'s answer, or null when it fails or has not answered within `ms`. The late answer is dropped (the request itself is the runner's to time out). */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  try {
+    return await Promise.race([work.catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { changedPaths: (ticketId: string) => Promise<string[] | null>; liveDiffMs?: number }) {
   // BOS-2379: the Merge history page's read: the last 14 days of merges, read-only.
   // BOS-2473: optional ?days=7|14|30 (default 14); anything else is a 422.
   owner.get("/api/companies/:id/merge-history", async (req, reply) => {
@@ -28,7 +48,7 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { chang
   owner.get("/api/tickets/:id/record", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const [t] = await db
-      .select({ cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros })
+      .select({ cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, diffFiles: tickets.diffFiles })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))
       .where(eq(tickets.id, id));
@@ -58,7 +78,11 @@ export function ticketRecordRoutes(owner: FastifyInstance, db: Db, deps: { chang
       .orderBy(desc(checkJobs.queuedAt))
       .limit(1);
 
-    const paths = await deps.changedPaths(id).catch(() => null);
+    // Live files first (they follow a branch that is still changing); the recorded list when the runner is slow or has no answer.
+    // A recorded list of 2000 is cut off, so it is not a count (as in releaseWindowHold).
+    const live = await within(deps.changedPaths(id), deps.liveDiffMs ?? LIVE_DIFF_MS);
+    const kept = t.diffFiles.length > 0 && t.diffFiles.length < 2000 ? t.diffFiles : null;
+    const paths = live ?? kept;
     return {
       runs: { total: r?.total ?? 0, errored: r?.errored ?? 0 },
       spendMicros: Number(spend?.micros ?? 0),
