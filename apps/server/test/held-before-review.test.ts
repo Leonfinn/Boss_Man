@@ -93,7 +93,8 @@ describe("held before review stays in Review (BOS-3884)", () => {
     const review = (await ctx.board()).find((c) => c.systemState === "review")!;
     const card = review.tickets.find((t) => t.id === b.id)!;
     expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: `waits on ${ref(a.number)} (same files)`, waitingOnOwner: false, noReviewer: false });
-    expect(await restoreNoReviewerCard(ctx.db, await row(b.id), new Date(Date.now() + 3_600_000))).toBeNull();
+    const anHourOn = new Date(Date.now() + 3_600_000);
+    expect(await restoreNoReviewerCard(ctx.db, await row(b.id), anHourOn)).toBeNull();
 
     // A second move to review while A is still ahead: still held, still one link, still no reviews.
     await ctx.scheduler.onTicketReview(b.id, null);

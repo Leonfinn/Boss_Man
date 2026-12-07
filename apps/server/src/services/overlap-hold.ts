@@ -25,8 +25,8 @@ import type { Db } from "../db/client.js";
 import { activity, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
-import { inMergeLine, remergePending } from "./merge-line-conflicts.js";
-import { addTicketDependency, openBlockers, openCardIds, ticketBlockerFinished } from "./ticket-links.js";
+import { inMergeLine } from "./merge-line-conflicts.js";
+import { addTicketDependency, linkFinished, openBlockers, openCardIds, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 
 export const OVERLAP_HOLD_KIND = "overlap_hold";
@@ -177,14 +177,26 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
 export async function heldBeforeReviewBy(db: Db, ticketId: string): Promise<Array<{ id: string; number: number | null; title: string }>> {
   const overlap = await overlapHoldBlockers(db, ticketId);
   if (!overlap.size) return [];
-  const links = await db
-    .select({ id: tickets.id, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, until: ticketDependencies.until })
+  // Two reads, not a join: the move-rules ratchet (DR-061) allows no new dependency→blocker joins; "finished" is still
+  // decided by the canonical linkFinished below.
+  const deps = await db
+    .select({ blockerId: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
     .from(ticketDependencies)
-    .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
     .where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, [...overlap])));
+  if (!deps.length) return [];
+  const blockers = await db
+    .select({ id: tickets.id, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt })
+    .from(tickets)
+    .where(inArray(tickets.id, [...new Set(deps.flatMap((d) => (d.blockerId ? [d.blockerId] : [])))]));
+  const byId = new Map(blockers.map((b) => [b.id, b]));
+  const links = deps.flatMap((d) => {
+    const b = d.blockerId ? byId.get(d.blockerId) : undefined;
+    return b ? [{ ...b, until: d.until }] : [];
+  });
+  const remerging = await remergingBlockers(db, links.map((l) => ({ id: l.id, systemState: l.ticketState, mergeCommit: l.mergeCommit, mergedAt: l.mergedAt })));
   const out: Array<{ id: string; number: number | null; title: string }> = [];
   for (const l of links) {
-    const open = !ticketBlockerFinished(l) || (l.ticketState !== "done" && l.until === "merged" && (await remergePending(db, l.id, l.mergedAt)));
+    const open = !linkFinished({ blockerId: l.id, ticketState: l.ticketState, mergeCommit: l.mergeCommit, until: l.until }, remerging);
     if (open && !out.some((o) => o.id === l.id)) out.push({ id: l.id, number: l.number, title: l.title });
   }
   return out.sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
