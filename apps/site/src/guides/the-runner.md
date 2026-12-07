@@ -1,6 +1,7 @@
 ---
 title: "Your agents' workspace (the runner)"
-description: What the runner is, why your agents work there and not on the rest of your machine, what "Not connected" and "Runner offline" mean and what to do, and how big a machine it needs.
+seoTitle: The runner: your AI agents' workspace
+description: What the runner is, why there is one per company, and how it keeps agent work separate.
 group: Everyday use
 order: 9
 lead: The runner is the separate, locked-down workspace your agents work in. You start it once and it keeps running.

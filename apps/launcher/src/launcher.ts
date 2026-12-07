@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type Docker } from "./docker.js";
-import { ensurePack } from "./claude-pack.js";
+import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
 import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
@@ -23,7 +23,7 @@ export class LauncherError extends Error {
 }
 
 /** `current` is true when the container runs the image `boss-man-runner:current` points at now. */
-export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string };
+export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault };
 /**
  * "on": the guard container is running and newer than the runner; "off": turned off by BOSSMAN_NETGUARD=off; "unavailable": this
  * host can't load the rules (BOSSMAN_NETGUARD=auto lets the runner go without); "down": the guard is missing, stopped, unhealthy or
@@ -62,7 +62,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const c = await docker.inspect(containerName(slug, cfg.stack));
     if (!c) return null;
     const labels = c.Config.Labels ?? {};
-    if (labels[LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `A container called ${containerName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
+    if (labels[LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `Another program on this machine already uses the name Boss Man needs for ${slug}'s runner. Boss Man won't touch it. Rename or remove it, then press Start again.`);
     return c;
   }
 
@@ -71,7 +71,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const g = await docker.inspect(netguardName(slug, cfg.stack));
     if (!g) return null;
     const labels = g.Config.Labels ?? {};
-    if (labels[NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `A container called ${netguardName(slug, cfg.stack)} exists that the launcher didn't make; it won't touch it.`);
+    if (labels[NETGUARD_LABEL] !== "1" || labels[COMPANY_LABEL] !== slug || otherInstall(labels, cfg)) throw new LauncherError(409, `Another program on this machine already uses the name Boss Man needs for ${slug}'s network guard. Boss Man won't touch it. Rename or remove it, then press Start again.`);
     return g;
   }
 
@@ -121,9 +121,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     const deadline = Date.now() + (cfg.guardReadyMs ?? 20_000);
     for (;;) {
       const g = await guardOf(slug);
-      if (!g || g.State.Status === "exited" || g.State.Status === "dead") throw new GuardUnavailable(g?.State.ExitCode === NETGUARD_UNAVAILABLE_EXIT, `The network guard for ${slug} stopped (exit code ${g?.State.ExitCode ?? "unknown"}); see \`docker logs ${netguardName(slug, cfg.stack)}\`.`);
+      if (!g || g.State.Status === "exited" || g.State.Status === "dead") throw new GuardUnavailable(g?.State.ExitCode === NETGUARD_UNAVAILABLE_EXIT, `The network guard for ${slug} stopped, so its runner is paused with its work kept. This host may not allow the firewall rules it needs. Boss Man keeps trying.`);
       if (g.State.Health?.Status === "healthy") return;
-      if (Date.now() > deadline) throw new GuardUnavailable(false, `The network guard for ${slug} didn't load its rules in time.`);
+      if (Date.now() > deadline) throw new GuardUnavailable(false, `The network guard for ${slug} took too long to start, so its runner stays paused. Boss Man tries again by itself.`);
       await sleep(250);
     }
   }
@@ -138,7 +138,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     try {
       // DR-007 row 3: check the guard can be made at all before taking the old one away. Without the
       // image the old guard stays, and so do the rules it loaded.
-      if (!(await docker.imageId(guardImageOf(cfg)))) throw new GuardUnavailable(false, `The network guard image ${guardImageOf(cfg)} is missing on this host; ${cfg.netguardImage ? "run `docker compose -f docker-compose.images.yml --env-file images.env --profile images pull` to download it (docs/35-install-from-images.md)" : "run the runner update to build it"}.`);
+      if (!(await docker.imageId(guardImageOf(cfg)))) throw new GuardUnavailable(false, cfg.netguardImage ? "The network guard program isn't on this machine. Install the next Boss Man release from Settings → Server and runner → Updates; it brings the new images." : "The network guard program isn't on this machine. Open Settings → Server and runner → Updates → Build and update runners.");
       const old = await guardOf(slug);
       if (old) await removeSettled(docker, old.Id);
       mkdirSync(netguardDir(cfg, slug), { recursive: true, mode: 0o755 });
@@ -155,7 +155,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         return;
       }
       if (err instanceof GuardUnavailable && err.hostCannot) noRetry.add(slug);
-      if (err instanceof GuardUnavailable) throw new LauncherError(502, `${err.message}${err.hostCannot ? " This host can't load firewall rules; set BOSSMAN_NETGUARD=auto to run runners without the guard, or off to turn it off." : ""}`);
+      if (err instanceof GuardUnavailable) throw new LauncherError(502, `${err.message}${err.hostCannot ? " This host can't load firewall rules. Set BOSSMAN_NETGUARD=auto in the host's .env to run runners without the guard, or off to turn it off; with it off, agents could reach your home network." : ""}`);
       throw err;
     }
   }
@@ -243,8 +243,15 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (!existsSync(path.join(netguardDir(cfg, slug), "allow"))) writeAllow(slug, []);
     // The Claude pack (DR-050): install it into the shared named volume before the runner starts. It never
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
-    const packReady = await ensurePack(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
-    if (!packReady) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
+    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+    if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
+    // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
+    try {
+      if (pack.ok) clearPackFault(companyDir(cfg, slug));
+      else writePackFault(companyDir(cfg, slug), pack.reason);
+    } catch (err) {
+      console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
+    }
     await retireLegacy(slug);
     const old = await ours(slug);
     if (old) await removeSettled(docker, old.Id);
@@ -370,6 +377,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       noRetry.delete(slug);
       trouble.delete(slug);
       rmSync(tokenFile(cfg, slug), { force: true });
+      clearPackFault(companyDir(cfg, slug));
       return { slug, removed: !!c };
     }),
 
@@ -385,7 +393,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
           const read = await guardStatus(slug, info?.State.StartedAt);
           // DR-007: a guard being started again, or one that didn't come back, is named as such; the owner sees why.
           const t = read === "off" || read === "unavailable" || read === "on" ? undefined : trouble.get(slug);
-          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}) };
+          const packFault = readPackFault(companyDir(cfg, slug));
+          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}) };
         }),
       );
     },
@@ -467,7 +476,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
               // This host can't freeze containers (some rootless or LXC set-ups): stop it instead, which keeps its
               // data and workspaces but cuts its runs, and say so. It never runs with no rules.
               await docker.stop(c.Id);
-              const err = new Error(`The runner's network rules were gone after it restarted, and this host refused to pause it (${String((pauseErr as Error)?.message ?? pauseErr)}), so it was stopped with its work kept. Start it again once the guard works.`);
+              // The raw Docker text stays in the log; the owner reads the plain sentence below.
+              console.error(JSON.stringify({ at: new Date(now()).toISOString(), msg: "couldn't pause the runner", error: String((pauseErr as Error)?.message ?? pauseErr) }));
+              const err = new Error(`The runner's network rules were gone after it restarted, and this machine can't pause it, so it was stopped with its work kept. Start it again from Settings → Server and runner → Runner → Start runner once the guard works.`);
               failed(err, true);
               throw err;
             }

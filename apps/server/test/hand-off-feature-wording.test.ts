@@ -53,7 +53,7 @@ describe("followUpJoinsFeature (BOS-2682)", () => {
 describe("followUpInheritsLine (BOS-2682)", () => {
   it("says why the follow-up is in the feature, by its title", () => {
     expect(followUpInheritsLine({ title: "Roadmap", status: "in_progress" })).toBe(
-      '**Why it is in the feature "Roadmap":** it carries work the feature (not released yet) still promises, so it belongs to it (BOS-2682).',
+      '**Why it is in the feature "Roadmap":** it carries work the feature (not released yet) still promises, so it belongs to it.',
     );
   });
 });

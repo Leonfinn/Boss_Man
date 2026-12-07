@@ -13,7 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
-import { mainGen, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -280,8 +280,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // check_ended (when the new leader's CI push superseded this copy's run) looked like a check nobody waited on.
           if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
           // GitHub CI failed meanwhile (BOS-1070): the job runs on (a pass is reused next time), but this attempt is over.
+          // BOS-3747: unless CI's verdict takes the ticket out of the line (sent back, held): then ciVerdict stops the job.
           if (o.stop?.stopped) {
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on and a pass is reused" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge line" });
             return { status: "stopped" };
           }
           await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
@@ -501,14 +502,31 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    *   re-joins as head only and gets the real answer on main alone, unless it already clashes with main alone (asked at
    *   once, BOS-1518), which sends it back without waiting;
    * - a failed check counts only once every member ahead has passed (attribution); a stale member restacks instead, uncharged;
-   * - a failure that stands runs once more on the same tree (a flaky test then costs one check, no restarts behind);
-   *   killed, timed-out or unanswered checks keep today's handling;
+   * - a failure of the gate's own check that stands runs once more on the same tree (a flaky test then costs one check, no
+   *   restarts behind); killed, timed-out or unanswered checks keep today's handling. A GitHub CI failure is not run again
+   *   here: its one retry is GitHub's re-run of the failed jobs on the same commit (publishAndWait), and a failure that
+   *   stands after it sends the ticket back (ciVerdict; BOS-3747: a same-file ordering link no longer holds it instead);
+   * - a member that leaves without landing (sent back, held, GitHub given up on) makes every member behind it stale: each
+   *   restacks and its running check is dropped, uncharged. On 5 Dec urgent BOS-3654 left the head when GitHub CI was given
+   *   up on, and the four seats behind restacked about 30 minutes into their checks (each shows on the merge line as a
+   *   check_ended with no result followed by restacked);
    * - any exit that isn't a landing leaves the train (finally), so a seat is never held by a dead landing.
    */
   const trainMerge = async (): Promise<ServerMergeEnd | Early> => {
     // BOS-1435: seats grow with ready check workers; a worker that drops shrinks them, and admit never evicts a seated member.
     // BOS-1803: the background-lane age is re-read on every landing (the owner's save also sets it at once).
-    const { train, created } = trainFor(t.projectId, deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots(), (await queue.laneAge()) * 60_000);
+    const capacity = deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots();
+    const { train, created } = trainFor(t.projectId, capacity, (await queue.laneAge()) * 60_000, await queue.trainUnprovenCap());
+    // BOS-3940: free check slots with nothing queued to use them let more members be unproven (merge-train.ts, capHolds). Read
+    // before each seat check, so tickets waiting for a seat don't sit behind the cap while the line has idle capacity. A read that
+    // fails leaves the cap as it was (no spare).
+    const refreshSpare = async () => {
+      try {
+        setTrainSpare(t.projectId, await queue.spareSlots(t.companyId, capacity));
+      } catch {
+        setTrainSpare(t.projectId, 0);
+      }
+    };
     if (created) {
       // BOS-1289: the first landing after a server start seeds the old order from the merge jobs still live, ordered the way
       // admit orders (tier, then place: BOS-1504), so a background-lane ticket isn't seated right behind the head.
@@ -693,12 +711,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       seat: for (;;) {
         train.join(ticketId, { ...at, headOnly, clash });
         let held = false;
+        await refreshSpare();
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
             await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
           }
           await pause();
+          await refreshSpare();
           {
             const stop = await gone();
             if (stop) return stop;

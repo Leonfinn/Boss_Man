@@ -1,6 +1,7 @@
 ---
 title: "What agents cost: funding sources and limits"
-description: How Boss Man pays for your agents' work, the limits you can set, what happens when a limit is reached, and where to see what your agents have spent.
+seoTitle: What AI agents cost: plans, API keys and spend limits
+description: Boss Man is free. See what your own AI accounts cost, how to cap spend per task, project or agent and why tokens and dollars differ.
 group: Set it up your way
 order: 5
 lead: Every agent's work is paid from a Claude plan or an API key. Boss Man records what each one spends, and you can set limits so a bill never surprises you.
@@ -44,7 +45,7 @@ Boss Man's caps count its own estimates. They do not see extra usage or top-up c
 - **Dashboard.** One card shows this month's spend: **API spend this month** in dollars, or **Subscription tokens this month** for a plan. Choose it for more detail. It counts every kind of token, cached read and cached write included, and shows the split.
 - **Spend.** Spend by day, by agent and by feature, and the costliest tickets. Open it from the Dashboard card, or from a project's **Budget** tab with **See spend by day, agent and feature**.
 - **A project's Budget tab.** This month's pay-as-you-go spend against its cap, with a forecast of when it reaches the limit, and its costliest tasks.
-- **Settings → Funding.** Each funding source, each plan's allowance, and the **Spending limits** table with how much of each limit is used.
+- **Settings → Funding.** Each funding source, each plan's allowance, and the **Caps** table with how much of each cap is used.
 
 **What the token figures count.** Every token figure on the Dashboard, a project's Budget tab and **Settings → Funding** adds up all four kinds of token a run uses: input, output, cached read and cached write. Cached read is prompt text a run reads back from the model's cache instead of sending it again. Cached write is text it saves to the cache the first time. On a long run these two are more than 99% of the tokens, so a plan card can show hundreds of millions of tokens in a week. The split under each total lets you check it against the plan's usage % and list price.
 

@@ -3,8 +3,23 @@
 import { sql } from "drizzle-orm";
 
 /**
- * The SQL twin of `!ticketBlockerFinished` (DR-061 Q1) for set queries that can't call the function: true while the
- * blocker ticket (alias `b`) still holds the link (alias `d`). The aliases are fixed names written by the caller,
- * never user input. A parity test runs it over the same rows as the TS function.
+ * BOS-3568: the SQL twin of merge-line-conflicts.ts `remergePending` for blocker alias `b`: the ticket merged once, was
+ * approved again after that merge, and its merge line's last row says it is still in the line. Its stored merge commit
+ * is the OLD merge, so a link waiting "until merged" still waits. Reads the `activity_merge_line` index only.
  */
-export const ticketBlockerOpenSql = (d: string, b: string) => sql`(${sql.raw(b)}.system_state <> 'done' and not (${sql.raw(d)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null))`;
+const remergePendingSql = (b: string) =>
+  sql`(${sql.raw(b)}.merged_at is not null
+    and exists (select 1 from activity rm where rm.ticket_id = ${sql.raw(b)}.id and rm.kind = 'merge_line' and rm.detail->>'event' = 'approved' and rm.at > ${sql.raw(b)}.merged_at)
+    and coalesce((select rl.detail->>'event' from activity rl where rl.ticket_id = ${sql.raw(b)}.id and rl.kind = 'merge_line' order by rl.at desc limit 1), 'merged') not in ('merged', 'left'))`;
+
+/**
+ * The SQL twin of a ticket link `openBlockers` counts as open (DR-061 Q1): `!ticketBlockerFinished`, or (BOS-3414) a
+ * blocker re-approved after an earlier merge that a link "until merged" still waits for. For set queries that can't call
+ * the function: true while the blocker ticket (alias `b`) still holds the link (alias `d`). The aliases are fixed names
+ * written by the caller, never user input. A parity test runs it over the same rows as the TS rule.
+ *
+ * BOS-3568: without the re-merge half, the "nothing holds it any more" sweep saw no blocker while openBlockers saw one,
+ * so it neither freed the ticket nor let the Board show what it waited on ("no blocker recorded" for hours).
+ */
+export const ticketBlockerOpenSql = (d: string, b: string) =>
+  sql`(${sql.raw(b)}.system_state <> 'done' and (not (${sql.raw(d)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null) or (${sql.raw(d)}.until = 'merged' and ${remergePendingSql(b)})))`;

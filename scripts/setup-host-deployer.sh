@@ -10,7 +10,7 @@
 #                                    it prints what to set up (TrueNAS: the Cron Jobs form values). Default auto.
 #   --no-compose             do not touch .env (COMPOSE_FILE, BOSSMAN_DEPLOYER)
 #   --recreate-server        run `docker compose up -d server` afterwards when .env changed (restarts Boss Man ~1 min)
-#   --no-tick                skip the final trial tick of the deployer
+#   --no-tick                skip the deployer's first check at the end
 #   --dry-run                say what would change; change nothing
 #   --yes                    accepted for the shared installer conventions (BOS-1579); this script never asks
 # Output: one line per item, "ok" (already right), "changed" or "would change"; "FAIL" lines end with exit 1.
@@ -146,7 +146,8 @@ fix_env() {
 # timer: run the copy every minute (an hourly job makes an approved deploy wait up to an hour).
 timer_kind() {
   [[ $TIMER == auto ]] || { echo "$TIMER"; return; }
-  if command -v midclt >/dev/null 2>&1; then echo truenas
+  # SETUP_TEST_TRUENAS: test hook (only with INSTALL_DEPLOYER_TEST), because the PATH is reset above and a fake midclt would not be found.
+  if command -v midclt >/dev/null 2>&1 || [[ -n $TEST && -n ${SETUP_TEST_TRUENAS:-} ]]; then echo truenas
   elif [[ -d /run/systemd/system ]]; then echo systemd
   elif [[ -d $ETC/cron.d ]]; then echo cron
   else echo none; fi
@@ -181,7 +182,7 @@ WantedBy=timers.target"
     cron)
       write_file "$ETC/cron.d/boss-man-deployer" 644 "* * * * * root $RUN > /dev/null" ;;
     truenas)
-      say manual "TrueNAS keeps cron jobs in its own database, so add one in System > Advanced > Cron Jobs > Add:"
+      say manual "TrueNAS keeps cron jobs in its own database, so add one in System > Advanced > Cron Jobs > Add (not yet confirmed on a real TrueNAS SCALE machine):"
       say "" "Command $RUN, Run As User root, Schedule Custom with * in every field,"
       say "" "Hide Standard Output ticked, Hide Standard Error unticked, Enabled ticked." ;;
     *) say manual "No timer set up. Run $RUN as root every minute (cron or a systemd timer)." ;;
@@ -210,7 +211,7 @@ install_timer
 
 if ((TICK && !DRY && !failed)); then
   # One real tick: with no request it only reads main and writes outbox/available.json.
-  if "$D/host-deployer.sh" >/dev/null 2>&1 && [[ -f $D/outbox/available.json ]]; then ok "trial tick wrote outbox/available.json"; else bad "trial tick failed: run $D/host-deployer.sh by hand and read the error (can the checkout read its git remote?)"; fi
+  if "$D/host-deployer.sh" >/dev/null 2>&1 && [[ -f $D/outbox/available.json ]]; then ok "the deployer's first check ran and found what is new on GitHub"; else bad "the deployer's first check failed: run $D/host-deployer.sh by hand and read the error (can this machine reach GitHub?)"; fi
 fi
 
 if ((env_changes && !DRY)); then

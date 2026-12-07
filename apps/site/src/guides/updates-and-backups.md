@@ -1,6 +1,7 @@
 ---
 title: Updating and backups
-description: Update the server and the runners, find your backups, check that one restores, and bring the database back if an update damaged it.
+seoTitle: Update and back up Boss Man
+description: How to update, what to back up and how to restore, including the master key.
 group: Set it up your way
 order: 10
 lead: Boss Man backs up its database before every update. This guide covers updating the server and the runners, where backups go, and how to restore one. The image install comes first, then the build-from-source install.

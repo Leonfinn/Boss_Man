@@ -1,6 +1,7 @@
 ---
 title: Outgoing email
-description: Let Boss Man send email through Proton Mail or Cloudflare Email Service, with the SPF, DKIM and DMARC records that keep it out of spam, then have feedback portal visitors confirm their posts by email.
+seoTitle: Set up outgoing email in Boss Man
+description: Set up the email Boss Man sends, such as confirmations for feedback portal posts.
 group: Set it up your way
 order: 11
 lead: Boss Man can send email through any mail service that offers authenticated SMTP. This guide sets it up with Proton Mail or Cloudflare Email Service, adds the DNS records that keep the mail out of spam, and sends a test.

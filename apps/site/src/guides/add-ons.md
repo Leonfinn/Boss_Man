@@ -1,6 +1,7 @@
 ---
 title: Add-ons
-description: The optional extras for Boss Man: Tailscale, ntfy, Penpot and runner add-ons, and how to turn each one on.
+seoTitle: Boss Man add-ons: ntfy, Tailscale, Penpot and a browser
+description: Optional extras: phone notifications, HTTPS from anywhere, designer agents and a browser for testing.
 group: Set it up your way
 order: 9
 lead: Boss Man works without any add-ons. Each one below is optional and off until you turn it on.

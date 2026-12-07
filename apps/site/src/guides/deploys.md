@@ -1,6 +1,7 @@
 ---
 title: Deploys
-description: For companies that publish something, such as a website. What a deploy target is, how to add one, and who approves each deploy.
+seoTitle: Let AI agents deploy: Boss Man deploy targets
+description: Set up deploy targets so approved work goes live, and what you approve.
 group: Set it up your way
 order: 11
 lead: A deploy puts a new version live where people use it, such as your website. You only need this page if your agents build something that goes live.

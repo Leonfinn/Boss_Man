@@ -1,6 +1,7 @@
 ---
 title: Tasks and the board
-description: How to write a good first task, what the Done when lines are for, what each column on the board means and what moves a task between them.
+seoTitle: An AI agent kanban board: tasks and tickets in Boss Man
+description: Add tasks, set risk and size, and watch AI agents move tickets from Backlog to Done.
 group: Everyday use
 order: 4
 lead: A task is one piece of work, with what it should produce and how you will know it is done. The board shows where each task is, from Backlog to Done.

@@ -10,6 +10,7 @@ import { agents, ceoChapters, checkJobs, checkWorkers, decisions, runners, runs,
 import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -19,6 +20,8 @@ afterEach(async () => {
 
 type Start = Extract<RunnerCommand, { type: "run.start" }>;
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+/** BOS-3678: a one-section reply opens with a "section (N chars):" header, then the section's JSON. */
+const jsonOfSection = (r: unknown) => JSON.parse(textOf(r).slice(textOf(r).indexOf(":\n\n") + 3));
 
 async function setup() {
   const { db, close } = await openPglite();
@@ -26,8 +29,8 @@ async function setup() {
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   ctx = { close: async () => (await built.app.close(), await close()) };
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // Owner and session rows without POST /api/setup's scrypt hash (about 80 ms a test); no test here logs in with a password.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
@@ -320,13 +323,17 @@ describe("owner chat", () => {
     const board = JSON.parse(textOf(await client.callTool({ name: "board", arguments: {} })));
     expect(board.objectives[0].milestones[0]).toMatchObject({ id: c.ms.id, title: "Beta" });
     // It can also see the server from chat now (BOS-224), read-only, and settle decisions.
+    // BOS-3678: with no section it gets a short summary, and one section is read by name.
     const serverView = JSON.parse(textOf(await client.callTool({ name: "server_status", arguments: {} })));
-    expect(serverView.server).toMatchObject({ role: "single" });
-    expect(serverView).toHaveProperty("deploy");
-    expect(serverView).toHaveProperty("migration");
-    expect(Array.isArray(serverView.wakes.waiting)).toBe(true);
-    expect(Array.isArray(serverView.runs.recent)).toBe(true);
-    expect(serverView.errors).toMatchObject({ count: expect.any(Number), recent: expect.any(Array) });
+    expect(serverView.stack).toBeDefined();
+    expect(serverView.sections.sizes).toHaveProperty("server");
+    expect(serverView).not.toHaveProperty("server");
+    expect(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "server" } }))).toMatchObject({ role: "single" });
+    expect(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "deploy" } }))).toHaveProperty("liveCommit");
+    expect(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "migration" } }))).toHaveProperty("appliedAt");
+    expect(Array.isArray(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "wakes" } })).waiting)).toBe(true);
+    expect(Array.isArray(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "runs" } })).recent)).toBe(true);
+    expect(jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "errors" } }))).toMatchObject({ count: expect.any(Number), recent: expect.any(Array) });
     expect(textOf(await client.callTool({ name: "decisions", arguments: { action: "list" } }))).toMatch(/No decisions|^\[/);
     expect(textOf(await client.callTool({ name: "create_feature", arguments: { title: "SSO", description: "For Acme.", milestoneId: c.ms.id } }))).toMatch(/^Created feature [0-9a-f-]{36} "SSO"/);
     expect((await c.feedback.scored(c.company.id)).features[0]).toMatchObject({ title: "SSO", description: "For Acme.", milestoneId: c.ms.id });
@@ -404,8 +411,10 @@ describe("owner chat", () => {
     };
     // This company's CEO sees its own server facts but not the other company's work.
     const mine = await connect(c.company.id, c.ceo.id);
+    // BOS-3678: read the summary, then the errors and runs sections it points at, to check scoping as before.
     const view = JSON.parse(textOf(await mine.callTool({ name: "server_status", arguments: {} })));
-    const seen = JSON.stringify(view);
+    const errors = jsonOfSection(await mine.callTool({ name: "server_status", arguments: { section: "errors" } }));
+    const seen = JSON.stringify([view, errors, jsonOfSection(await mine.callTool({ name: "server_status", arguments: { section: "wakes" } })), jsonOfSection(await mine.callTool({ name: "server_status", arguments: { section: "runs" } }))]);
     expect(seen).not.toContain(run2);
     expect(seen).not.toContain(wake2);
     expect(seen).not.toContain("B Co private plan");
@@ -413,19 +422,21 @@ describe("owner chat", () => {
     expect(seen).not.toContain("Other Co private plan");
     expect(seen).not.toContain("select * from tickets");
     expect(seen).not.toContain("runner event failed");
-    expect(view.errors.recent.map((e: { message: string }) => e.message)).toContain("run-ended handling failed");
-    expect(view.errors.untagged).toBeGreaterThan(0);
+    expect(errors.recent.map((e: { message: string }) => e.message)).toContain("run-ended handling failed");
+    expect(errors.untagged).toBeGreaterThan(0);
     expect(textOf(await mine.callTool({ name: "decisions", arguments: { action: "list" } }))).not.toContain("Other Co secret question");
     await mine.close();
     // The other company's CEO does see them.
     const theirs = await connect(other.company.id, ceo2.id);
-    const theirView = JSON.parse(textOf(await theirs.callTool({ name: "server_status", arguments: {} })));
-    expect(JSON.stringify(theirView.runs.recent)).toContain(run2);
-    expect(JSON.stringify(theirView.wakes.waiting)).toContain(wake2);
+    const theirRuns = jsonOfSection(await theirs.callTool({ name: "server_status", arguments: { section: "runs" } }));
+    const theirWakes = jsonOfSection(await theirs.callTool({ name: "server_status", arguments: { section: "wakes" } }));
+    const theirErrors = jsonOfSection(await theirs.callTool({ name: "server_status", arguments: { section: "errors" } }));
+    expect(JSON.stringify(theirRuns.recent)).toContain(run2);
+    expect(JSON.stringify(theirWakes.waiting)).toContain(wake2);
     // Each company reads only its own error lines, and only their safe messages.
-    expect(theirView.errors.recent.map((e: { message: string }) => e.message)).toContain("runner event failed");
-    expect(theirView.errors.recent.map((e: { message: string }) => e.message)).not.toContain("run-ended handling failed");
-    expect(JSON.stringify(theirView.errors.recent)).not.toContain("Other Co private plan");
+    expect(theirErrors.recent.map((e: { message: string }) => e.message)).toContain("runner event failed");
+    expect(theirErrors.recent.map((e: { message: string }) => e.message)).not.toContain("run-ended handling failed");
+    expect(JSON.stringify(theirErrors.recent)).not.toContain("Other Co private plan");
     expect(textOf(await theirs.callTool({ name: "decisions", arguments: { action: "list" } }))).toContain("Other Co secret question");
     await theirs.close();
   });

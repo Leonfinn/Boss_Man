@@ -1,6 +1,7 @@
 ---
 title: Phone notifications
-description: How Boss Man tells you about things, and how to send the urgent ones to your phone through your own ntfy server.
+seoTitle: Approve AI agent decisions from your phone with ntfy
+description: Set up ntfy so urgent decision cards reach your phone, and answer them in your phone's browser.
 group: Everyday use
 order: 8
 lead: Boss Man tells you about things at four levels. You can have the urgent ones sent to your phone through your own ntfy server. ntfy is a free, open-source notification service.

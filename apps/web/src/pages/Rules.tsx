@@ -411,7 +411,7 @@ export function Rules({ companies, companyId, go }: { companies: Company[]; comp
     <>
       <header className="page-head">
         <div>
-          <h1>Decision rules</h1>
+          <h2>Decision rules</h2>
           <p className="sub">What happens when an agent asks to use a tool. The first rule that matches decides.</p>
         </div>
         <div className="field">

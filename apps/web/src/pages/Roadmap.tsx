@@ -45,7 +45,7 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
         </button>
       </form>
       {error && <p className="error">{error}</p>}
-      {m.blocked > 0 && <p className="muted" style={{ fontSize: 14 }}>{m.blocked} blocked: see what they're waiting on in the Plan.</p>}
+      {m.blocked > 0 && <p className="muted" style={{ fontSize: 14 }}>{m.blocked} blocked: see what they're waiting on in Dependencies.</p>}
       {list.data?.length ? (
         <MilestoneLeft rows={list.data} today={today()} />
       ) : (
@@ -512,7 +512,7 @@ function FeatureBoard({ c, onChanged }: { c: FeatureRoadmapCompany; onChanged: (
       <h2 id={`rmf-${c.id}`}>
         {c.name}{" "}
         <a href={`#/plan/${c.id}`} style={{ fontSize: 14, fontWeight: 400 }}>
-          See the plan
+          See dependencies
         </a>
       </h2>
       {!c.features.length ? (
@@ -682,7 +682,7 @@ export function Roadmap({ companies, tab: tabParam, go }: { companies: Company[]
               <h2 id={`rm-${c.id}`}>
                 {c.name}{" "}
                 <a href={`#/plan/${c.id}`} style={{ fontSize: 14, fontWeight: 400 }}>
-                  See the plan
+                  See dependencies
                 </a>
               </h2>
               <AllMilestonesRisk c={c} onChanged={data.reload} />

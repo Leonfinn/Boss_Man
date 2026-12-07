@@ -1,7 +1,8 @@
 ---
 title: Troubleshooting
 navTitle: Troubleshooting
-description: Fixes for the things that most often go wrong when you install, run and update Boss Man, each with the guide it comes from.
+seoTitle: Boss Man troubleshooting: common problems and fixes
+description: Fixes for the most common install and runtime problems, by symptom.
 group: Questions
 order: 13
 lead: Find what you see in the list below. Each entry gives the fix and the guide it comes from.
