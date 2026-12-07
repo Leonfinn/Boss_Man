@@ -233,6 +233,31 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
     }
   }, 120_000);
 
+  // The every-link sweep above skips the phone menu's links (no box while the panel is closed). Open it and measure
+  // those links too: they sit on the dark panel under the header, so their rings must be amber there (Rex's point 3).
+  needsBrowser("at 390 px with the menu open, every menu link keeps a ring you can see on the dark panel", async () => {
+    const page = await newPage(390, 800);
+    try {
+      await visit(page, "/");
+      await page.evaluate(() => (document.querySelector(".menu") as HTMLElement).click());
+      const weak = await page.evaluate(() => {
+        const win = window as unknown as RingWindow;
+        const out: string[] = [];
+        for (const el of [...document.querySelectorAll(".top nav a")] as HTMLElement[]) {
+          const box = el.getBoundingClientRect();
+          if (box.width <= 0 || box.height <= 0) continue;
+          el.focus();
+          const ring = win.ringOf(el);
+          if (ring.width < 2 || ring.ratio < 3) out.push(`${el.tagName}.${el.className} "${el.textContent?.trim().slice(0, 20)}" ${ring.ratio.toFixed(2)}:1`);
+        }
+        return out;
+      });
+      expect(weak, "open-menu links at 390px").toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
   needsBrowser("the header keeps the amber ring, which is 9:1 on the dark bar", async () => {
     const page = await newPage(1667, 1100);
     try {
