@@ -18,7 +18,8 @@ const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
 
 describe("Runs page: held runs in plain words (BOS-3649)", () => {
   it("walk every stored hold reason through the waiting list, and none prints 'concurrency'", async () => {
-    // The six reasons fair-share.ts writes; fa-share.ts keeps the stored words, and the page words them.
+    // The words the Runs page knows; the server test (apps/server/test/runs-held-words.test.ts) keeps this list in
+    // step with what fair-share.ts writes, so a seventh server reason fails there, not here.
     expect(RUN_HELD_REASONS).toHaveLength(6);
     expect(RUN_HELD_REASONS).toContain("at a concurrency limit: all companies");
     for (const reason of RUN_HELD_REASONS) expect(runHeldWords(reason).toLowerCase()).not.toContain("concurrency");
