@@ -93,6 +93,36 @@ describe("retryMerge: the CEO starts a fresh attempt on approved work (BOS-684)"
     expect((await s.rows(t.id)).some((row) => row.kind === "merge_retried")).toBe(true);
   });
 
+  it("re-queues a landing whose earlier attempt failed, and a stale one", async () => {
+    const s = await setup({ landingStale: async () => true });
+    const t = await s.ticket("review");
+    await s.approve(t.id);
+    s.landings.set(t.id, { state: "finished", outcome: "check_stuck" });
+    const started: unknown[][] = [];
+    s.self.startLanding = async (...a: unknown[]) => (started.push(a), { state: "running", startedAt: "now", command: null, startedBy: "x" });
+    await retryMerge.call(s.self, s.ctx, t.id, { byAgentId: s.worker.id, companyId: s.co.id });
+    // A stale "running" marker is replaced the same way (landingStale is true here).
+    s.landings.set(t.id, { state: "running", startedAt: "then" });
+    await retryMerge.call(s.self, s.ctx, t.id, { byAgentId: s.worker.id, companyId: s.co.id });
+    expect(started).toHaveLength(2);
+  });
+
+  it("a repeat call while the new landing runs does not start a second one", async () => {
+    const s = await setup();
+    const t = await s.ticket("review");
+    await s.approve(t.id);
+    const started: unknown[][] = [];
+    // The first call claims the marker the way the real startLanding does.
+    s.self.startLanding = async (...a: unknown[]) => {
+      started.push(a);
+      s.landings.set(t.id, { state: "running", startedAt: String(started.length) });
+      return { state: "running", startedAt: String(started.length), command: null, startedBy: "x" };
+    };
+    await retryMerge.call(s.self, s.ctx, t.id, { byAgentId: s.worker.id, companyId: s.co.id });
+    await expect(retryMerge.call(s.self, s.ctx, t.id, { byAgentId: s.worker.id, companyId: s.co.id })).rejects.toThrow(/already being checked and merged/);
+    expect(started).toHaveLength(1);
+  });
+
   it("refuses a ticket that is not in review", async () => {
     const s = await setup();
     const t = await s.ticket("backlog");
@@ -133,15 +163,17 @@ describe("retryMerge: the CEO starts a fresh attempt on approved work (BOS-684)"
 });
 
 describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", () => {
-  it("records a cancelled line and a plain note, and returns stopped", async () => {
+  // The role that may press it is checked where it is exposed (only the CEO through MCP, the owner on the ticket
+  // page); this function records whoever was let through, so the label and agent are kept on the line.
+  it.each(["the CEO (Ada)", "the manager (Bo)", "the owner (Cy)"])("stops an attempt for %s, recording who asked", async (by) => {
     const s = await setup();
     const t = await s.ticket("review");
     s.landings.set(t.id, { state: "running", startedAt: "now" });
-    const r = await cancelMerge.call(s.self, s.ctx, t.id, { by: "the owner", companyId: s.co.id });
+    const r = await cancelMerge.call(s.self, s.ctx, t.id, { by, byAgentId: by === "the owner (Cy)" ? null : s.worker.id, companyId: s.co.id });
     expect(r).toEqual({ stopped: true });
     const rows = await s.rows(t.id);
-    expect(rows.some((row) => row.kind === "merge_cancelled")).toBe(true);
-    expect(rows.some((row) => row.kind === "merge_line" && (row.detail as { event?: string; to?: string })?.event === "left" && (row.detail as { to?: string }).to === "cancelled")).toBe(true);
+    expect(rows.some((row) => row.kind === "merge_cancelled" && row.summary.includes(by))).toBe(true);
+    expect(rows.some((row) => row.kind === "merge_line" && (row.detail as { event?: string; to?: string; by?: string })?.event === "left" && (row.detail as { to?: string }).to === "cancelled" && (row.detail as { by?: string }).by === by)).toBe(true);
     // Stopping writes the "left" row the landing reads; the marker itself is cleared when that landing ends.
     expect(s.landings.get(t.id)?.state).toBe("running");
   });
@@ -249,5 +281,31 @@ describe("land: the GitHub CI give-up is retried in place, not charged against t
     // call landOnce once more than the cap allows before landing.
     expect(rows.some((row) => row.kind === "merge_check_lock_wait")).toBe(false);
     expect(rows.some((row) => row.kind === "merge_line" && (row.detail as { event?: string })?.event === "attempt")).toBe(true);
+  });
+
+  it("with a fixed clock, the first give-up is retried once and the second ends with the CEO's card, never a loop", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-07T10:00:00Z"));
+    try {
+      setLockRetryBase(1);
+      const s = await setup();
+      const t = await s.ticket("review");
+      // ciStep's second give-up is where the CEO's card is raised (merge-ci-step.ts); land() must stop after it.
+      const card = vi.fn(async (..._args: unknown[]) => {});
+      (s.ctx as unknown as { checkStuck: unknown }).checkStuck = card;
+      let calls = 0;
+      s.self.landOnce = async () => {
+        calls++;
+        if (calls === 1) return { outcome: "lock_wait", delivered: null, detail: { status: "ci_gave_up", waitMinutes: 30 } };
+        await card(t, "GitHub CI", "was still running 30 minutes after Boss Man's own check passed", "");
+        return { outcome: "check_stuck", delivered: null, detail: { ci: "timeout", waiting: ["check"] } };
+      };
+      const r = await land.call(s.self, s.ctx, t.id, "the owner");
+      expect(r.outcome).toBe("check_stuck");
+      expect(calls).toBe(2);
+      expect(card).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
