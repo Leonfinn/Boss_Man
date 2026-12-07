@@ -317,28 +317,38 @@ describe("scorecard handoffs grow in step with the data (BOS-3727)", () => {
     }
     return c;
   }
-  const best = async (run: () => Promise<unknown>) => {
-    let low = Infinity;
-    for (let k = 0; k < 3; k++) {
-      const t0 = performance.now();
+  /** How many times `Array.prototype.find` calls its callback while `run` goes: a count of loop passes, not a time. */
+  const findPasses = async (run: () => Promise<unknown>) => {
+    const original = Array.prototype.find;
+    let passes = 0;
+    Array.prototype.find = function (this: unknown[], cb: (...a: unknown[]) => unknown, thisArg?: unknown) {
+      return original.call(this, (...a: unknown[]) => {
+        passes++;
+        return cb.apply(thisArg, a);
+      });
+    } as typeof Array.prototype.find;
+    try {
       await run();
-      low = Math.min(low, performance.now() - t0);
+    } finally {
+      Array.prototype.find = original;
     }
-    return low;
+    return passes;
   };
 
-  // Before the fix each assignment scanned every ticket's rows, so 4 times the data cost far more than 4 times as long (the
-  // other parts of the card grow in step). The bound sits between the two; it still catches a return to the all-rows scan.
-  it("takes about 4 times as long for 4 times the assignments, not 16", async () => {
-    const small = await seedAssignments(1500);
-    const smallMs = await best(() => small.svc.scorecard(small.company.id, 14));
+  // Before the fix each assignment scanned every ticket's rows with find, so 4 times the assignments made about 16 times the
+  // passes. A pass count does not depend on machine speed (the old wall-clock ratio failed on GitHub's slower machines). With the
+  // fix it grows in step (about 4x); the bound of 8 sits between that and 16, and still catches a return to the all-rows scan.
+  it("does about 4 times the lookup passes for 4 times the assignments, not 16", async () => {
+    const small = await seedAssignments(250);
+    const smallPasses = await findPasses(() => small.svc.scorecard(small.company.id, 14));
     await t?.close();
     t = undefined;
-    const big = await seedAssignments(6000);
+    const big = await seedAssignments(1000);
     const card = await big.svc.scorecard(big.company.id, 14);
     expect(card.handoffs).toEqual([expect.objectContaining({ kind: "assign", to: "developer" })]);
-    const bigMs = await best(() => big.svc.scorecard(big.company.id, 14));
-    console.info(`scorecard(14): ${smallMs.toFixed(0)} ms for 1500 assignments, ${bigMs.toFixed(0)} ms for 6000`);
-    expect(bigMs / smallMs).toBeLessThan(6); // baseline: the 1500-assignment run above. Measured: old code 83 to 940 ms (11x), this code 67 to 147 ms (2x)
+    const bigPasses = await findPasses(() => big.svc.scorecard(big.company.id, 14));
+    console.info(`scorecard(14): ${smallPasses} find passes for 250 assignments, ${bigPasses} for 1000`);
+    expect(smallPasses).toBeGreaterThan(0);
+    expect(bigPasses / smallPasses).toBeLessThan(8);
   });
 });
