@@ -7,7 +7,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
-import { ticketBlockerFinished } from "./ticket-links.js";
+import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
@@ -396,7 +396,10 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(ticketDependencies)
         .where(or(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, ticketId)));
       const tIds = [...new Set(rows.flatMap((r) => [r.blockedTicketId, r.blockerTicketId]).filter((x): x is string => !!x && x !== ticketId))];
-      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, checkHoldAt: tickets.checkHoldAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, checkHoldAt: tickets.checkHoldAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      // BOS-3568: a blocker re-approved after an earlier merge still holds a link "until merged" (openBlockers, BOS-3414).
+      const waitedOn = new Set(rows.flatMap((r) => (r.blockedTicketId === ticketId && r.blockerTicketId && r.until === "merged" ? [r.blockerTicketId] : [])));
+      const remerging = await remergingBlockers(db, ts.filter((x) => waitedOn.has(x.id)).map((x) => ({ id: x.id, systemState: x.state, mergeCommit: x.mergeCommit, mergedAt: x.mergedAt })));
       // BOS-3636: the Board lane each ticket blocker is shown in, so the ticket page's "waits on" line names its lane
       // ("approved, waiting to merge"), not its stored state ("in review"). Same rule as the Board and the blocker label.
       const ticketLanes = new Map<string, { reviewStage: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner: boolean }>();
@@ -437,7 +440,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               const lane = ticketLanes.get(r.blockerTicketId);
               // number: the ticket page's top line names the blocker as the Board does ("waits on BOS-10", BOS-3163).
               // BOS-3636: the lane words too, so "(in review)" never contradicts the column the blocker's card is in.
-              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, number: b?.number ?? null, title: b?.title ?? "", state: b?.state ?? "", reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, open: !ticketBlockerFinished({ ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
+              return { dependencyId: r.id, kind: "ticket" as const, id: r.blockerTicketId, number: b?.number ?? null, title: b?.title ?? "", state: b?.state ?? "", reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, open: !linkFinished({ blockerId: r.blockerTicketId, ticketState: b?.state ?? null, mergeCommit: b?.mergeCommit ?? null, until: r.until }, remerging), until: r.until, link: `#/tickets/${r.blockerTicketId}` };
             }
             if (r.blockerEngagementId) {
               const e = es.find((x) => x.id === r.blockerEngagementId);

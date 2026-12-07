@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, openBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -363,6 +363,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const missing = [...wantedIds].filter((x) => !sent.has(x));
       const byId = new Map<string, typeof tickets.$inferSelect>(rows.map((r) => [r.t.id, r.t]));
       if (missing.length) for (const t of await db.select().from(tickets).where(inArray(tickets.id, missing))) byId.set(t.id, t);
+      // BOS-3568: a blocker that merged once and was approved again still holds a link "until merged" (openBlockers), so the
+      // card names it instead of showing "no blocker recorded".
+      const remerging = await remergingBlockers(db, [...new Set(deps.flatMap((d) => (d.blockerTicketId && d.until === "merged" ? [d.blockerTicketId] : [])))].flatMap((id) => (byId.get(id) ? [byId.get(id)!] : [])));
+      const linkOpen = (d: typeof ticketDependencies.$inferSelect) => !!d.blockerTicketId && !linkFinished({ blockerId: d.blockerTicketId, ticketState: byId.get(d.blockerTicketId)?.systemState ?? null, mergeCommit: byId.get(d.blockerTicketId)?.mergeCommit ?? null, until: d.until }, remerging);
       const fids = [...new Set(rows.map((r) => r.t.featureId).filter((x): x is string => !!x))];
       const featureTitle = new Map((fids.length ? await db.select({ id: features.id, title: features.title }).from(features).where(inArray(features.id, fids)) : []).map((f) => [f.id, f.title]));
       // A ticket in review waits on the owner while the sign-off decision raised after an agent's approval is open (review.approve).
@@ -536,7 +540,6 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const heldByAgent = (t: typeof tickets.$inferSelect) => !heldWakes.some((h) => h.ticketId === t.id) && !!(t.assigneeAgentId && heldWakes.some((h) => h.agentId === t.assigneeAgentId));
       const hoursNotes = await workingHoursNotes(db, rows.filter((r) => r.t.systemState === "backlog" || r.t.systemState === "ready" || r.t.systemState === "in_progress").map((r) => ({ id: r.t.id, assigneeAgentId: r.t.assigneeAgentId })), now());
       const blocker = (id: string | null) => (id ? byId.get(id) : undefined);
-      const doneIds = new Set([...byId.values()].filter((t) => t.systemState === "done").map((t) => t.id));
       // BOS-2911: a Ready ticket whose assignee is at their in-progress limit says which tickets it is queued behind (the same rule the watchdog uses).
       const readyRows = rows.filter((r) => r.t.systemState === "ready" && r.t.assigneeAgentId).map((r) => r.t);
       const [prefixRow] = readyRows.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
@@ -587,14 +590,14 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // When the earliest of those runs began, so the card can say how long the work has been going.
         workingSince: everyLive.filter((l) => about(l).has(t.id)).map((l) => l.startedAt).sort((a, b) => a.getTime() - b.getTime())[0]?.toISOString() ?? null,
         // A blocker task already done no longer holds the card up.
-        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && !(d.blockerTicketId && (doneIds.has(d.blockerTicketId) || (d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)))).map((d) => {
+        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && (!d.blockerTicketId || linkOpen(d))).map((d) => {
           const b = blocker(d.blockerTicketId);
           // BOS-3636: the Blocker's own Board lane, so "waits on BOS-N (approved, waiting to merge)" matches the column its card is in.
           const sig = b ? laneSignals(b) : null;
           return { ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: b?.title ?? null, ticketNumber: b?.number ?? null, ticketState: b?.systemState ?? null, ticketReviewStage: sig?.reviewStage ?? null, ticketWaitingOnOwner: sig?.waitingOnOwner ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId };
         }),
         // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
-        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && !!d.blockerTicketId && !doneIds.has(d.blockerTicketId) && !(d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)), busyOn(t)?.id ?? null) : null,
+        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d)), busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
         ownCheck: ownCheck.has(t.id),
         busyOnTicketId: t.systemState === "in_progress" ? (busyOn(t)?.id ?? null) : null,
