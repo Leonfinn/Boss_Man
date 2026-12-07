@@ -291,6 +291,43 @@ describe("the runner launcher (R55)", () => {
     expect((await s.call("POST", "/runners/app-co/restart")).status).toBe(404);
   });
 
+  it("BOS-3777: a failed Claude Code install is reported on the runner list, kept across a launcher restart, and cleared when an install works or the runner is removed", async () => {
+    const s = await serve();
+    const list = async () => (await (await s.call("GET", "/runners")).json()) as Array<{ packFault?: { reason: string; since: string } }>;
+    // The runner still starts when the install fails (Claude absent, Codex and OpenCode keep working); the list says why.
+    s.fail.pack = true;
+    expect((await s.call("PUT", "/runners/app-co", { token: TOKEN })).status).toBe(200);
+    const [bad] = await list();
+    expect(bad!.packFault?.reason).toBe("the install stopped with an error");
+    expect(Number.isNaN(Date.parse(bad!.packFault!.since))).toBe(false);
+    // A launcher restart (a new launcher on the same data folder and containers) still reports it.
+    const again = launcher(s.cfg, s.docker);
+    expect((await again.list())[0]!.packFault?.reason).toBe("the install stopped with an error");
+    // Restart doesn't run the installer, so it neither clears nor adds a fault.
+    await s.call("POST", "/runners/app-co/restart");
+    expect((await list())[0]!.packFault?.reason).toBe("the install stopped with an error");
+    // A recreate whose install works clears the line.
+    s.fail.pack = false;
+    await s.call("POST", "/runners/app-co/recreate");
+    expect((await list())[0]).not.toHaveProperty("packFault");
+    expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
+    // A failed one again, then Stop: the note goes with the runner.
+    s.fail.pack = true;
+    await s.call("POST", "/runners/app-co/recreate");
+    expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(true);
+    await s.call("DELETE", "/runners/app-co");
+    expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"))).toBe(false);
+  });
+
+  it("BOS-3777: a fault file that is unreadable or isn't ours is no line", async () => {
+    const s = await serve();
+    await s.call("PUT", "/runners/app-co", { token: TOKEN });
+    writeFileSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"), "not json");
+    expect((await (await s.call("GET", "/runners")).json())[0]).not.toHaveProperty("packFault");
+    writeFileSync(path.join(s.cfg.dataRoot, "companies/app-co/claude-pack-fault.json"), JSON.stringify({ reason: 5, since: "x" }));
+    expect((await (await s.call("GET", "/runners")).json())[0]).not.toHaveProperty("packFault");
+  });
+
   it("recreates every runner it made, for an image update", async () => {
     const cfg = config();
     const fake = fakeDocker();

@@ -258,6 +258,13 @@ export const runners = pgTable("runners", {
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
   sandbox: jsonb("sandbox").$type<SandboxReport>(),
   sandboxCheckedAt: timestamp("sandbox_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3379: whether Google's agy on this runner last said it was signed in ("signed_in", "signed_out" or "unknown"),
+   * and when; null until its first reading. The sign-in lives in this runner's own volume, so a company's Google work
+   * waits on its own runner's state, not on another company's.
+   */
+  agySigninState: text("agy_signin_state"),
+  agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 
@@ -844,6 +851,8 @@ export const wakes = pgTable(
     deployId: uuid("deploy_id").references((): AnyPgColumn => deploys.id, { onDelete: "set null" }),
     createdAt: createdAt(),
     launchedAt: timestamp("launched_at", { withTimezone: true }),
+    /** BOS-3703: the notes a "ceo batch" wake gathers (ceo-batch.ts BatchItem), oldest first; null on every other wake. Its size is the batch size shown in runs history. */
+    batchItems: jsonb("batch_items").$type<Array<{ reason: string; ticketId: string | null; ticketRef: string | null; ticketTitle: string | null; fromAgent: string | null; note: string; at: string }>>(),
   },
   (t) => [index("wakes_status_priority").on(t.status, t.priority), index("wakes_run_id").on(t.runId)],
 );
@@ -901,6 +910,11 @@ export const runs = pgTable("runs", {
    * ended, ended before this was kept, or its end was never recorded. False is a run that only looked.
    */
   changedAnything: boolean("changed_anything"),
+  /**
+   * BOS-3705: the kind of change the run made (run-changes.ts RunChange) at its end; "note" for a run whose only records
+   * are a ticket reply, a chat answer or a state note, which counts as look-only. Null when the run has no reading.
+   */
+  changeKind: text("change_kind"),
   /** The ticket the run was about, when it wasn't formally on it (a nudge naming one). */
   runTicketId: uuid("run_ticket_id").references(() => tickets.id, { onDelete: "set null" }),
   /** The CEO chapter this run belongs to, if any. */
@@ -933,7 +947,7 @@ export const runs = pgTable("runs", {
 );
 
 export const fundingKind = pgEnum("funding_kind", ["api_credit", "subscription", "usage_credits", "api_payg"]);
-export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic"]);
+export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic", "google"]);
 /** What routine work does when a subscription window passes its hold threshold (BOS-227). */
 export const quotaOverageMode = pgEnum("quota_overage_mode", ["pause", "urgent", "all"]);
 
@@ -960,7 +974,28 @@ export const fundingSources = pgTable("funding_sources", {
   quotaHeldNotified: boolean("quota_held_notified").notNull().default(false),
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
+  /**
+   * BOS-3379, a Google subscription only: whether Google's agy tool on the runner last said it was signed in
+   * ("signed_in", "signed_out" or "unknown"), and when. Null on every other source and before the first reading.
+   * The sign-in itself stays in agy's own file on the runner; nothing of it is stored here.
+   */
+  signinState: text("signin_state"),
+  signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
+   * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
+   * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
+   */
+  usedUpUntil: timestamp("used_up_until", { withTimezone: true }),
+  /** When the current used-up period began: one alert per source per period. Null once the hold has ended. */
+  usedUpSince: timestamp("used_up_since", { withTimezone: true }),
+  /** Whether usedUpUntil is the provider's own reset time (true) or the next probe time (false). */
+  usedUpResetKnown: boolean("used_up_reset_known").notNull().default(false),
+  /** The limit the refusal named, in words ("the weekly limit"). */
+  usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
+  // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
+  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);

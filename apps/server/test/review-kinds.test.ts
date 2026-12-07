@@ -6,6 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { DEFAULT_REVIEW_POLICY, type ReviewPolicy, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 import { activity, agents, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { handOverReviews } from "../src/services/review-kinds.js";
@@ -30,8 +31,8 @@ async function setup() {
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const clients: Client[] = [];
   ctx = { close: async () => (await Promise.all(clients.map((c) => c.close())), await built.app.close(), await close()) };
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
@@ -365,6 +366,13 @@ describe("review kinds", () => {
     const c = await kinds();
     expect(await c.call(c.sec.id, { action: "retry_merge" })).toBe("Only your company's CEO can do that.");
     expect(await c.call(c.ceo.id, { action: "retry_merge" })).toContain("isn't approved yet");
+  });
+
+  // BOS-3542: the CEO can stop a merge attempt that waits too long; no one else, and nothing changes for a ticket with no attempt running.
+  it("lets only the CEO stop a merge attempt, and only one that is running (BOS-3542)", async () => {
+    const c = await kinds();
+    expect(await c.call(c.sec.id, { action: "cancel_merge" })).toBe("Only your company's CEO can do that.");
+    expect(await c.call(c.ceo.id, { action: "cancel_merge" })).toContain("nothing to stop");
   });
 
   it("cannot overrule its way past the owner's sign-off", async () => {

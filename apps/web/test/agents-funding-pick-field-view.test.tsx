@@ -85,6 +85,17 @@ describe("paid from follows the model (BOS-3335)", () => {
     expect(JSON.parse(String((patch[1] as RequestInit).body))).toMatchObject({ fundingSourceId: "plan" });
   });
 
+  it("picks the Ollama account for an Ollama Cloud model, never OpenRouter (BOS-3526)", async () => {
+    // Live shape: OpenCode on ollama-cloud/mistral-large-4, the company has an Ollama plan and OpenRouter,
+    // and neither has a readable model list. Before the fix the form showed and saved OpenRouter.
+    stub([agent({ model: "ollama-cloud/mistral-large-4", agentKind: "opencode" })], [source("or", "OpenRouter", "openrouter", { kind: "api_payg" }), source("oll", "Ollama Cloud", "ollama")]);
+    render(<Agents company={company} onChanged={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Ada" }));
+    expect(await screen.findByText("Paid from: Ollama Cloud, the only source for this model.")).toBeTruthy();
+    expect(screen.queryByRole("combobox", { name: "Paid from" })).toBeNull();
+    expect(screen.queryByText(/OpenRouter/)).toBeNull();
+  });
+
   it("makes a move from a plan to pay-as-you-go ask for a second Save, then sends the confirmation (BOS-3335)", async () => {
     // The agent sits on the Claude Max subscription; picking the pay-as-you-go source is a plan-to-payg move.
     stub([agent({ model: "claude-opus-4-5", fundingSourceId: "plan" })], [source("plan", "Claude Max", "anthropic"), { id: "payg", name: "Anthropic API", kind: "api_payg", provider: "anthropic", monthlyGrantMicros: null }]);
