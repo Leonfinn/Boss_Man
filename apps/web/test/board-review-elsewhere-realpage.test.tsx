@@ -49,6 +49,13 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes (BOS-39
     it(`${label}: In review names the merging/held/being-checked tickets and never reads "Nothing to review"`, async () => {
       const page = await open(w, h, touch);
       try {
+        // Bring the plain In review lane into view sideways (it is past Blocked and Watching), so the shot shows it.
+        await page.evaluate(() => {
+          const lane = Array.from(document.querySelectorAll("section.lane")).find((s) => s.querySelector("h2")?.textContent === "In review");
+          const scroller = document.querySelector(".board-scroll") as HTMLElement | null;
+          const box = lane?.getBoundingClientRect();
+          if (scroller && box) scroller.scrollLeft = scroller.scrollLeft + box.left - 12;
+        });
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) {
           mkdirSync(dir, { recursive: true });
