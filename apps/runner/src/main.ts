@@ -139,7 +139,7 @@ const sessions = new SessionManager({
   workspaces,
   uploadCheckBundle: (jobId, file, meta) => uploadCheckBundle(httpBase, token, jobId, file, meta),
   reply: (requestId, result) => connection.reply(requestId, result),
-  checkClaude: (credentials) => checkClaude(credentials),
+  checkClaude: (credentials) => checkClaude(credentials, claudePack.ready && claudePack.dir ? { adapterBin: adapterBin(claudePack.dir) } : {}),
   coordDir,
   checkJobs,
   diskGuard,
