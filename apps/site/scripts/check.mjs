@@ -66,11 +66,16 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
   const pages = readdirSync(dist, { recursive: true }).map(String).filter((f) => f.endsWith(".html")).sort();
   if (pages.length === 0) problems.push("no pages found in " + dist);
 
+  const linkedTo = new Set(); // the built page files that some page links to, for the orphan check
   const internal = (page, kind, url) => {
     if (!url || /^(https?:|mailto:|tel:|#|data:)/i.test(url)) return;
     if (siteUrl && url.startsWith(siteUrl)) url = url.slice(siteUrl.length) || "/";
     if (!url.startsWith("/")) return problems.push(`${page}: ${kind} "${url}" is not an absolute site path`);
     if (!resolves(dist, url)) problems.push(`${page}: ${kind} "${url}" does not exist`);
+    // Record which built page this link lands on, the same way resolves() finds it, so "is anyone linking here?" is exact.
+    const clean = url.split(/[?#]/)[0];
+    const base = clean === "" || clean === "/" ? "index.html" : clean.slice(1);
+    for (const f of [`${base}.html`, path.join(base, "index.html"), base]) if (existsSync(path.join(dist, f)) && !f.endsWith(path.sep)) { linkedTo.add(f); break; }
   };
 
   checkRobots(dist, problems, siteUrl);
@@ -98,6 +103,10 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
       if (seen.has(value)) problems.push(`${page}: same ${what} as ${seen.get(value)}`);
       else seen.set(value, page);
     }
+    // Google truncates by width; these character ceilings keep titles and snippets shown in full on desktop and mobile.
+    if (title && title.length > 60) problems.push(`${page}: title is ${title.length} characters, over the 60 limit`);
+    const description = metaContent("name", "description");
+    if (description && description.length > 160) problems.push(`${page}: description is ${description.length} characters, over the 160 limit`);
     // 404 is the one page that may keep itself out of search; every other page must not.
     if (page !== "404.html" && /noindex/i.test(metaContent("name", "robots") ?? "")) problems.push(`${page}: has a noindex robots tag on a public page`);
     if (page === "index.html") {
@@ -144,6 +153,12 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
     for (const t of tags("script")) internal(page, "script", attr(t, "src"));
     internal(page, "og:image", metaContent("property", "og:image"));
     internal(page, "twitter:image", metaContent("name", "twitter:image"));
+  }
+
+  // Orphan check: every public page (all but the 404) must be linked to from at least one other page.
+  for (const page of pages) {
+    if (page === "404.html") continue;
+    if (!linkedTo.has(page)) problems.push(`${page}: no other page links to it (an orphan page)`);
   }
 
   if (umami) {

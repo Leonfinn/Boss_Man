@@ -1,7 +1,8 @@
 ---
 title: Glossary
 navTitle: Glossary
-description: What each Boss Man word means, in a sentence or two, with a link to the guide that explains it.
+seoTitle: Boss Man glossary: agents, runners, features, tickets
+description: Plain definitions for terms used across Boss Man and its guides.
 group: Questions
 order: 14
 lead: Meet a Boss Man word you do not know? Find it here. Each term has a sentence or two and a link to the guide that explains it.

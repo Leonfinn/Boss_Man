@@ -545,6 +545,17 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
+  it("raises no card for an after-merge check waiting on the unmerged ticket it checks, and does once that ticket has merged (BOS-3862)", async () => {
+    ctx = await setup();
+    const { domain, tls } = await blockedPair(ctx.ceo.id);
+    await ctx.db.update(tickets).set({ checksTicketId: domain.id, checksCriterion: 4 }).where(eq(tickets.id, tls.id));
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    // Once the build has merged but is still not done, the wait is no longer by design.
+    await ctx.db.update(tickets).set({ mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
+  });
+
   it("recommends reassigning an unowned blocker and needs someone to hand it to", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(null);

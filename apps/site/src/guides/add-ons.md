@@ -1,6 +1,7 @@
 ---
 title: Add-ons
-description: The optional extras for Boss Man: Tailscale, ntfy, Penpot and runner add-ons, and how to turn each one on.
+seoTitle: Boss Man add-ons: ntfy, Tailscale, Penpot and a browser
+description: Optional extras: phone notifications, HTTPS from anywhere, designer agents and a browser for testing.
 group: Set it up your way
 order: 9
 lead: Boss Man works without any add-ons. Each one below is optional and off until you turn it on.
@@ -8,16 +9,16 @@ lead: Boss Man works without any add-ons. Each one below is optional and off unt
 
 ![Three kinds of extra for agents: skills come from a link, a draft or an upload, are checked by the Security Reviewer and approved by you, and run in the agent's session; tool servers are servers you add yourself and run elsewhere; runner add-ons come from Boss Man's short list, you turn them on in .env, and they are built into the runner. A skill that needs an add-on waits until it shows Working.](/img/three-kinds-of-add-on.svg =1160x460 narrow=/img/three-kinds-of-add-on-narrow.svg:360x1160 "Skills, tool servers and runner add-ons: where each comes from, who approves it and where it runs.")
 
-**Image install or build-from-source?** On an image install (your folder holds `images.env` and `docker-compose.images.yml`), these add-ons work, because they are set up inside Boss Man: [tool servers](#tool-servers-extra-tools-from-servers-you-run), [check workers](#check-workers-more-machines-for-checks), [outgoing email](#outgoing-email), and a Penpot server you already run elsewhere. ntfy (phone notifications) also works, from its own release file with its own Tailscale device: see [Phone notifications](/guides/phone-notifications#on-an-image-install). Those steps are not yet confirmed on a real host. Tailscale for Boss Man's own page, starting Penpot, runner add-ons and the public portal need files and scripts from the source code. An image install does not have them, so their steps below are for a build-from-source install only. There are no steps for an image install yet. Release files for starting Penpot, runner add-ons and the public portal are being worked on (BOS-2913).
+**Image install or build-from-source?** On an image install (your folder holds `images.env` and `docker-compose.images.yml`), these add-ons work, because they are set up inside Boss Man: [tool servers](#tool-servers-extra-tools-from-servers-you-run), [check workers](#check-workers-more-machines-for-checks), [outgoing email](#outgoing-email), and a Penpot server you already run elsewhere. ntfy (phone notifications) also works, from its own release file with its own Tailscale device: see [Phone notifications](/guides/phone-notifications#on-an-image-install). Those steps are not yet confirmed on a real host. Tailscale for Boss Man's own page, starting Penpot, runner add-ons and the public portal need files and scripts from the source code. An image install does not have them, so their steps below are for a build-from-source install only. There are no steps for an image install yet. These release files are being worked on.
 
 ## Tailscale: HTTPS from anywhere on your tailnet
 
 Build-from-source install only. On an image install, the ntfy add-on brings its own Tailscale device for ntfy alone, so phone notifications do not need this section.
 
-Tailscale gives Boss Man an address such as `https://boss-man.<tailnet>.ts.net` with a real certificate. Only devices on your tailnet can reach it. Your home network address keeps working. You need it for phone notifications on a build-from-source install, and to install Boss Man as an app on your phone.
+A tailnet is your own private Tailscale network: the devices you have signed in to Tailscale, which can reach each other from anywhere. Tailscale gives Boss Man an address such as `https://boss-man.<tailnet>.ts.net` with a real certificate (the proof that makes browsers trust the address). Only devices on your tailnet can reach it. Your home network address keeps working. You need it for phone notifications on a build-from-source install, and to install Boss Man as an app on your phone.
 
-1. In the Tailscale admin console, turn on MagicDNS and HTTPS Certificates.
-2. Generate an auth key that is not reusable and not ephemeral.
+1. In the Tailscale admin console, turn on MagicDNS (names for your devices) and HTTPS Certificates (the setting that lets Tailscale make the certificate).
+2. Generate an auth key (a sign-in key for a new device) that is not reusable and not ephemeral: you can use it once, and the device is not removed when it goes quiet.
 3. In `.env`, add `:deploy/tailscale.yml` to the end of `COMPOSE_FILE`, and add `TS_AUTHKEY=` with the key.
 4. Run `docker compose up -d tailscale server`.
 5. Once it has logged in, remove the `TS_AUTHKEY` line from `.env`. Then run `docker compose up -d tailscale`.
@@ -41,7 +42,7 @@ To give agents access, open **Settings → Tools and deploys → Penpot** and sa
 
 ## Runner add-ons: extra tools for agents
 
-Runner add-ons are tools built into the runner image, such as a browser agents can drive. Two exist: `agent-browser` and `webkit`.
+Runner add-ons are tools built into the runner image, such as a browser agents can drive. Two exist: `agent-browser`, a headless Chrome (a browser with no window) that agents drive from the shell to open pages, click, fill forms and take screenshots; and `webkit`, Safari's browser engine, for checks that should look the way they do in Safari (close to Safari, but not Safari itself).
 
 Build-from-source install only. An image install downloads a ready-made runner image with no add-ons in it, and it cannot build its own, so **Build and update runners** does not apply there.
 
@@ -49,21 +50,21 @@ Build-from-source install only. An image install downloads a ready-made runner i
 2. Press **Build and update runners** (Settings > Server and runner > Updates).
 3. Check the same panel again. Each add-on says Working, Not working or Not installed.
 
-An install that listed add-ons in `.env` before this panel existed needs nothing: those add-ons start ticked, and the first save keeps them. If the runner is offline and nothing has been built or saved yet, the boxes are locked and say **Can't tell which add-ons are on yet**: wait for the runner to connect, and they unlock. Without self-deploy, the panel can't save, and `RUNNER_ADDONS` in `.env` still works with `scripts/update-runner.sh`.
+An install that listed add-ons in `.env` before this panel existed needs nothing: those add-ons start ticked, and the first save keeps them. If the runner is offline and nothing has been built or saved yet, the boxes are locked and say **Can't tell which add-ons are on yet**: wait for the runner to connect, and they unlock. Without the host deployer (the helper that lets Boss Man update itself; see [Updating and backups](/guides/updates-and-backups#update-from-the-web-page-optional)), the panel can't save, and `RUNNER_ADDONS` in `.env` still works with `scripts/update-runner.sh`.
 
 Skills that need an add-on are left out of agents' runs until it works. Details: [`docs/12-runner-add-ons.md`](@repo/blob/main/docs/12-runner-add-ons.md).
 
 ## Tool servers: extra tools from servers you run
 
-A tool server (MCP) gives agents extra tools, such as reading web pages. Add one under **Settings > Tools and deploys**.
+A tool server (also called an MCP server, MCP being the standard way an AI agent talks to a program that offers it tools) gives agents extra tools, such as reading web pages. Add one under **Settings > Tools and deploys**.
 
 ## A public feedback portal
 
-Build-from-source install only, because the tunnel is started from a file in the code. To let anyone reach your feedback portal from the internet, put it behind a Cloudflare Tunnel. Only the portal is published, never the rest of Boss Man. The steps are in [`docs/33-public-portal-cloudflare.md`](@repo/blob/main/docs/33-public-portal-cloudflare.md).
+Build-from-source install only, because the tunnel is started from a file in the code. To let anyone reach your feedback portal from the internet, publish it through a Cloudflare Tunnel, a Cloudflare service that opens one page to the internet without opening a port on your router. Only the portal is published, never the rest of Boss Man. The steps are in [`docs/33-public-portal-cloudflare.md`](@repo/blob/main/docs/33-public-portal-cloudflare.md).
 
 ## Check workers: more machines for checks
 
-A check worker is a small container on another Docker host that runs checks when the check line is long. It runs no agents. Add one under **Settings > Server and runner > Limits and checks**, with **Add a check worker**. The steps are in [`docs/34-check-workers.md`](@repo/blob/main/docs/34-check-workers.md).
+A check worker is a small program on another machine that has Docker, which runs checks when the check line is long. It runs no agents. Add one under **Settings > Server and runner > Limits and checks**, with **Add a check worker**. The steps are in [`docs/34-check-workers.md`](@repo/blob/main/docs/34-check-workers.md).
 
 ## Outgoing email
 
