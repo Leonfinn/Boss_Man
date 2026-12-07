@@ -2883,7 +2883,11 @@ export class Workspaces {
     }
     const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes + storeBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
-    return { usedBytes, storeBytes, tickets, repos, scratch, releaseFailures, removed };
+    // pnpm hard-links only within one disk: a store on another disk means every copy holds its own full set of packages (about 1 GB each).
+    const storeDev = this.jobFence?.pnpmStore ? statSync(this.jobFence.pnpmStore, { throwIfNoEntry: false })?.dev : undefined;
+    const ticketsDev = statSync(ticketsDir, { throwIfNoEntry: false })?.dev;
+    const storeOnOtherDisk = storeDev !== undefined && ticketsDev !== undefined && storeDev !== ticketsDev;
+    return { usedBytes, storeBytes, ...(storeOnOtherDisk ? { storeOnOtherDisk } : {}), tickets, repos, scratch, releaseFailures, removed };
   }
 
   /**

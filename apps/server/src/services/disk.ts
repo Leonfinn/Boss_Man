@@ -73,6 +73,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
             question:
               `${company.name}'s workspaces use ${gb(report.usedBytes)}, over its ${gb(cap)} disk cap.` +
               (named.length ? ` The biggest ticket workspaces are ${named.join(", ")}.` : "") +
+              (report.storeOnOtherDisk ? ` The shared package store is on a different disk from the ticket workspaces, so each workspace holds its own full copy of its packages (about 1 GB); keeping the store on the workspaces disk shrinks every one.` : "") +
               ` This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current ${gb(cap)}; it takes effect at the next hourly clean-up.` +
               ` Otherwise, finish or cancel tickets; the working files of tickets done more than ${limits.retentionDays} days ago${limits.releaseMerged ? ", and of tickets whose work has merged and gone quiet," : ""} are removed automatically.`,
             options: ["Got it"],

@@ -153,6 +153,15 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(alert!.question).toContain("This is a warning: nothing is stopped by it.");
   });
 
+  // BOS-3938: a store on another disk is the one case where 1 GB per ticket is real, so the cap card says so.
+  it("says on the cap card when the package store is on another disk than the ticket workspaces", async () => {
+    const c = (ctx = await setup());
+    const big = await c.ticket("Video pipeline");
+    const event: RunnerEvent = { type: "runner.disk", usedBytes: 21 * GB, storeOnOtherDisk: true, tickets: [{ ticketId: big.id, projectId: c.project.id, bytes: 21 * GB }], repos: [], removed: [] };
+    await c.runners.ingest(c.runnerRow, { seq: 1, at: "2026-10-16T09:00:00.000Z", event });
+    await expect.poll(async () => (await c.db.select().from(decisions).where(eq(decisions.kind, "question")))[0]?.question ?? "", { timeout: 10_000 }).toContain("The shared package store is on a different disk from the ticket workspaces");
+  });
+
   it("warns once a day when the host's free space is low, not when it is fine or unreported (BOS-2182)", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Big one");

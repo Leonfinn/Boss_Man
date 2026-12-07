@@ -140,6 +140,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     usedBytes: z.number().nonnegative(),
     /** BOS-3938: the shared pnpm stores' real size, counted once and included in usedBytes. Each ticket's `bytes` is only what freeing it returns (its hard-linked packages are not in it); absent from an older runner, whose figures count a shared file once per ticket. */
     storeBytes: z.number().nonnegative().optional(),
+    /** BOS-3938: true when the shared pnpm store is on another disk than the ticket copies, so pnpm copies packages instead of hard-linking and each copy really costs about 1 GB. */
+    storeOnOtherDisk: z.boolean().optional(),
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */

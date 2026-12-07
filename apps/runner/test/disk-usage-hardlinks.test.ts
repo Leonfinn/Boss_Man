@@ -115,6 +115,8 @@ describe("housekeeping's report with a shared store (BOS-3938)", () => {
     const ticketsTotal = report.tickets.reduce((a, t) => a + t.bytes, 0);
     const reposTotal = report.repos.reduce((a, r) => a + r.bytes, 0);
     expect(report.usedBytes).toBe(ticketsTotal + reposTotal + report.storeBytes!);
+    // The store is on the same disk as the copies here, so no warning rides on the report.
+    expect(report.storeOnOtherDisk).toBeUndefined();
   });
 });
 
