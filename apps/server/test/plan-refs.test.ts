@@ -194,6 +194,9 @@ describe("a card named in a plan closing wakes the CEO once (BOS-3953)", () => {
     expect(note).toContain(`Your plan for the milestone "Ready for anyone to install" names card ${d.id.slice(0, 8)}, which just closed (Yes)`);
     expect(note).toContain(`"Install guide" names card ${d.id.slice(0, 8)}`);
     expect(note).toMatch(/Rewrite or clear/);
+    // Once: answering the same card again (a double tap, a retry) closes nothing, so it tells the CEO nothing more.
+    await ctx.decisions.answer(d.id, "Yes", { note: "Again.", settledBy: { agentId: ctx.ceo.id } }).catch(() => null);
+    expect(await ceoWakes()).toHaveLength(1);
   });
 
   it("wakes no one when no plan names the card", async () => {
