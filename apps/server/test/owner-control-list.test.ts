@@ -217,6 +217,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   // BOS-2669: the Add to shortcuts chip beside every Settings page's title; its words are listed under "Any screen".
   "pages/Settings.tsx>AddToShortcuts": "Any screen",
   "pages/Settings.tsx>StopAllWork": "Server and runner",
+  "pages/Settings.tsx>UpdateImpact": "Server and runner",
   "pages/Settings.tsx>ServerHealth": "Server and runner",
   "pages/Settings.tsx>ServerPanel": "Server and runner",
   "pages/Settings.tsx>SelfDeploy": "Server and runner",

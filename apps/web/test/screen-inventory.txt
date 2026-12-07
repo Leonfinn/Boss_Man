@@ -418,11 +418,13 @@ sections:
   - Server health
   - Stop all work
   - Updates
+  - Updates and held starts
 reads: 
   - /api/data-health
   - /api/kill-switch
   - /api/maintenance
   - /api/maintenance/history
+  - /api/maintenance/update-impact
   - /api/release-watch
   - /api/runner-report
   - /api/self-deploy
