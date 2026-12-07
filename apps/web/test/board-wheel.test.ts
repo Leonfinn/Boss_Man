@@ -296,30 +296,39 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     lastStamp.set(page, stamp);
     stamp += TICK_S;
   }
-  // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way):
-  // until the position has held still for SETTLE_MS of real time after it first moved. It was "3
-  // reads in a row", 150 ms: on a starved runner the animation can pause longer than that between
-  // frames, and the read then caught it part way (338 px against 359, 6 Dec, BOS-3828).
-  try {
-    await page.waitForFunction(
-      ([y0, l0, settleMs]: [number, number, number]) => {
-        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
-        const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
-        if (now === `${y0},${l0}`) return false;
-        const t = performance.now();
-        if (!w.__wheelHeld || w.__wheelHeld.at !== now) {
-          w.__wheelHeld = { at: now, since: t };
-          return false;
-        }
-        return t - w.__wheelHeld.since >= settleMs;
-      },
-      [before.y, before.left, SETTLE_MS],
-      { timeout: 10_000, polling: 50 },
-    );
-  } catch {
-    /* fall through to the read below */
+  // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way).
+  // Read the position repeatedly and accept a settle only when it has read identical values on
+  // several samples spaced at least SETTLE_MS apart (the last sample at or after the quiet window,
+  // the sample before it at or before the window started): a starved main thread can leave the same
+  // position on screen for whole gaps between frames, so one wide gap is not proof it stopped, but
+  // two separate quiet windows that both read the same value are. This replaced a "held for 400 ms
+  // after it first moved" rule that a single starvation gap satisfied while the smooth scroll still
+  // had frames to go: the test read it part way and failed 338 against 356 (7 Dec, BOS-3828); it was
+  // "3 reads in a row", 150 ms before that (338 against 359, 6 Dec, BOS-3828).
+  const key = (s: ScrollState) => `${s.y},${s.left}`;
+  const startKey = key(before);
+  const deadline = Date.now() + 10_000;
+  let stableSince: number | null = null;
+  let lastKey = startKey;
+  while (Date.now() < deadline) {
+    const now = await read(page);
+    const k = key(now);
+    if (k !== startKey && k === lastKey) {
+      // The same non-start position as the previous sample: date this quiet run from when it began.
+      if (stableSince === null) stableSince = Date.now();
+      // Settled when the run has lasted the whole quiet window AND a fresh read still agrees.
+      if (Date.now() - stableSince >= SETTLE_MS) {
+        const confirm = await read(page);
+        if (key(confirm) === k) break;
+        stableSince = null;
+      }
+    } else {
+      // A different position (or back to the start): restart the quiet run.
+      stableSince = null;
+    }
+    lastKey = k;
+    await page.waitForTimeout(20);
   }
-  await page.evaluate(() => { delete (window as unknown as { __wheelHeld?: unknown }).__wheelHeld; });
   const after = await read(page);
   return { moved: { y: after.y - before.y, left: after.left - before.left }, under };
 }
