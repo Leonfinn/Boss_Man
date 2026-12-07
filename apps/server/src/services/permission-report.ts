@@ -193,14 +193,14 @@ export async function permissionReport(db: Db, opts: { hours?: number; now?: Dat
   const agentName = new Map(agentRows.map((a) => [a.id, a.name]));
   const ticketName = new Map(ticketRows.map((t) => [t.id, ticketRef(t.prefix, t.number)]));
   // Who answered a card ("owner", "ceo", "judge") is kept in the permission log, not on the card (BOS-3900).
-  const answeredBy = new Map<string, string>();
-  if (opts.list && found.length) {
-    const logged = await db
-      .select({ decisionId: permissionDecisions.decisionId, by: permissionDecisions.answeredBy })
-      .from(permissionDecisions)
-      .where(and(inArray(permissionDecisions.decisionId, found.map((f) => f.d.id)), isNotNull(permissionDecisions.answeredBy)));
-    for (const l of logged) if (l.decisionId && l.by) answeredBy.set(l.decisionId, l.by);
-  }
+  const logged =
+    opts.list && found.length
+      ? await db
+          .select({ decisionId: permissionDecisions.decisionId, by: permissionDecisions.answeredBy })
+          .from(permissionDecisions)
+          .where(and(inArray(permissionDecisions.decisionId, found.map((f) => f.d.id)), isNotNull(permissionDecisions.answeredBy)))
+      : [];
+  const answeredBy = new Map(logged.flatMap((l) => (l.decisionId && l.by ? [[l.decisionId, l.by] as [string, string]] : [])));
   const rows: CardRow[] = found.map(({ d, company }) => {
     const r = run.get((d.context as { runId?: string }).runId ?? "");
     return {
