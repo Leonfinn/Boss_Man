@@ -4,7 +4,8 @@ import { API, launch, startVite, stubApi } from "./real-page";
 // BOS-3724: the real Notifications page in a real browser, with a card's own row that Boss Man reminded the owner about.
 // The "Reminded 2 times." line sits in the row's evidence line beside "Mark read", inside the row, with no overflow and no
 // overlap at the phone width and at the desktop width. Made-up fixtures through Vite (real-page.ts); every wait is on an
-// element. Skipped where no browser is installed.
+// element. Skipped where no browser is installed. Playwright drives Chromium; Vite serves the page with the real
+// src/styles.css, and the first check below proves that stylesheet is the one applied (a card row has padding from it).
 
 const browser = await launch();
 const server = browser ? await startVite() : null;
@@ -51,6 +52,9 @@ describe.skipIf(!browser || !server)("BOS-3724 a reminded card's row in a real b
         const o = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
         expect(o.sw, JSON.stringify(o)).toBeLessThanOrEqual(o.cw);
         const row = page.locator("li.card", { has: reminded });
+        // styles.css is applied: its `.card` rule gives the row padding (an unstyled page would measure 0).
+        const pad = await row.evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
+        expect(pad, "the .card rule from styles.css is applied").toBeGreaterThan(0);
         const [r, t, b] = [await row.boundingBox(), await reminded.boundingBox(), await row.getByRole("button", { name: "Mark read", exact: true }).boundingBox()];
         expect(r && t && b).toBeTruthy();
         // Inside the row, and not on top of the Mark read button.
