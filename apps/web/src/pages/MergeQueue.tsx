@@ -7,12 +7,13 @@ import { useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Company } from "../api";
 import { api } from "../api";
-import { usePoll, useRoute } from "../hooks";
+import { hashQuery, usePoll, useRoute } from "../hooks";
 import { ago } from "./Dashboard";
 import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
 import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
+import { filterWords, matchesFilter, searchableText, shownCountText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
 type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
@@ -230,15 +231,16 @@ function SectionHead({ title, fact }: { title: string; fact: string }) {
   );
 }
 
-export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait, ciWaiting }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait; ciWaiting?: number }) {
+export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait, ciWaiting, filtered, total, onClearFilter }: { rows: RunningNow[]; slots: number; paused?: PausedSummary | null; serverHost?: string | null; slotSplit?: Array<{ ranOn: string; slots: number }>; updateWait?: UpdateWait; ciWaiting?: number; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const split = slotSplitText(slotSplit, serverHost);
   // BOS-3116: merges waiting on GitHub CI use no slot, so they are named beside the running checks rather than left looking idle.
   const ciPart = ciWaiting ? ` · ${ciWaiting} waiting for GitHub CI` : "";
+  const countText = filtered && total !== undefined ? `${shownCountText(rows.length, total)} merge ${total === 1 ? "check" : "checks"} running` : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running`;
   return (
     <section>
-      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${rows.length} merge ${rows.length === 1 ? "check" : "checks"} running${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
+      <SectionHead title="Running now" fact={paused ? pausedSlotsText(paused) : `${countText}${ciPart} · ${slots} check ${slots === 1 ? "slot" : "slots"} in all${split ? ` (${split})` : ""}, shared with quick checks · flagged after an hour`} />
       {!rows.length ? (
-        <p className="muted">Nothing is checking or merging right now.</p>
+        filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">Nothing is checking or merging right now.</p>
       ) : (
         <div className="mq-list">
           {rows.map((r) => (
@@ -266,6 +268,32 @@ export function Running({ rows, slots, paused, serverHost, slotSplit, updateWait
         </div>
       )}
     </section>
+  );
+}
+
+/** BOS-3944: the one search box at the top of the page. It filters whichever tab is open; the text is kept in the address (?q=). */
+function QueueSearch({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <div className="mq-search" style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+      <input
+        type="search"
+        aria-label="Search the merge queue"
+        placeholder="Search: ticket (BOS-3379 or 3379), title or agent"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ maxWidth: 360 }}
+        data-merge-queue-search="true"
+      />
+    </div>
+  );
+}
+
+/** BOS-3944: a line saying what the filter is hiding, with a way to clear it. Nothing when the box is empty. */
+function NothingMatches({ onClear }: { onClear: () => void }) {
+  return (
+    <p className="muted" data-filter-empty="true">
+      Nothing here matches your search. <button type="button" className="link" onClick={onClear}>Clear it</button>
+    </p>
   );
 }
 
@@ -366,14 +394,15 @@ function StopMerge({ row, onStopped }: { row: WaitingRow; onStopped: () => void 
 }
 
 /** `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the last number equals the tab's count. */
-export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number }) {
+export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1, filtered, total, onClearFilter }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
   const firstStuck = rows.findIndex((r) => r.actor !== "owner" && r.state !== "check_failed_retrying" && r.stuck);
+  const fact = filtered && total !== undefined ? `In merge order: urgent first, then the longest wait · ${shownCountText(rows.length, total)}` : "In merge order: urgent first, then the longest wait";
   return (
     <section>
-      <SectionHead title="Waiting to merge" fact="In merge order: urgent first, then the longest wait" />
+      <SectionHead title="Waiting to merge" fact={fact} />
       {!rows.length ? (
-        <p className="muted">No approved work is waiting to merge.</p>
+        filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">No approved work is waiting to merge.</p>
       ) : (
         <div className="mq-list">
           {rows.map((r, i) => {
@@ -432,7 +461,7 @@ export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 
 
 const RECENT_SHOWN = 3;
 
-export function Recent({ rows }: { rows: RecentRow[] }) {
+export function Recent({ rows, filtered, onClearFilter }: { rows: RecentRow[]; filtered?: boolean; onClearFilter?: () => void }) {
   const [all, setAll] = useState(false);
   const shown = all ? rows : rows.slice(0, RECENT_SHOWN);
   const more = rows.length - shown.length;
@@ -440,7 +469,7 @@ export function Recent({ rows }: { rows: RecentRow[] }) {
     <section>
       <SectionHead title="Recently finished" fact="" />
       {!rows.length ? (
-        <p className="muted">Nothing has merged or failed recently.</p>
+        filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">Nothing has merged or failed recently.</p>
       ) : (
         <div className="mq-list">
           {shown.map((r, i) => (
@@ -522,14 +551,16 @@ export const quickCheckPlaces = (rows: CheckRow[]): Map<string, number> => {
 };
 
 /** The "Quick checks" tab (BOS-1174, BOS-1800): every non-merge check running or waiting in the server's check queue. Read-only. */
-export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueData; heldBehind?: HeldSummary | null; paused?: PausedSummary | null }) {
+export function QueuedChecks({ data, heldBehind, paused, filtered, total, onClearFilter }: { data: CheckQueueData; heldBehind?: HeldSummary | null; paused?: PausedSummary | null; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const held = data.rows.filter((r) => r.heldByMain).length;
   const free = Math.max(0, data.slots - data.running);
-  const rows = quickChecksOf(data.rows);
+  const all = quickChecksOf(data.rows);
+  const rows = all;
   const places = quickCheckPlaces(rows);
+  const filteredPart = filtered && total !== undefined && total !== rows.length ? ` · showing ${rows.length} of ${total}` : "";
   return (
     <section>
-      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (background work goes after ordinary work)`} />
+      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (background work goes after ordinary work)${filteredPart}`} />
       {(held > 0 || heldBehind) && <MainRedBanner held={held} rows={data.rows} heldBehind={heldBehind} />}
       {paused && (
         <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(paused)}</strong> {pausedWaitText(paused)}</p>
@@ -541,10 +572,14 @@ export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueDat
         </p>
       ))}
       {!rows.length ? (
-        <div className="card mq-empty" data-checks-empty="true">
-          <strong>No quick checks queued.</strong> When an agent asks for a quick check, it shows here until it finishes. Merge checks are on the Merges tab.{" "}
-          {emptyQuickChecksSlotText(free, data.slots)}
-        </div>
+        filtered && total ? (
+          <NothingMatches onClear={onClearFilter ?? (() => {})} />
+        ) : (
+          <div className="card mq-empty" data-checks-empty="true">
+            <strong>No quick checks queued.</strong> When an agent asks for a quick check, it shows here until it finishes. Merge checks are on the Merges tab.{" "}
+            {emptyQuickChecksSlotText(free, data.slots)}
+          </div>
+        )
       ) : (
         <div className="mq-list" data-checks-list="true">
           {rows.map((r) => (
@@ -603,6 +638,16 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   // The chosen tab lives in the address (#/merge-queue/<company>/checks), so a reload or a link keeps it.
   const [route, go] = useRoute();
   const tab: Tab = route[0] === "merge-queue" && route[2] === "checks" ? "checks" : "merges";
+  // BOS-3944: the search box's text, kept in the page link (?q=) without adding history entries, as Merge history does.
+  const [search, setSearchState] = useState(() => hashQuery().get("q") ?? "");
+  const setSearch = (q: string) => {
+    setSearchState(q);
+    const p = new URLSearchParams();
+    if (q) p.set("q", q);
+    const base = window.location.hash.split("?")[0] || "#/merge-queue";
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${base}${p.size ? `?${p}` : ""}`);
+  };
+  const words = filterWords(search);
   const mq = usePoll((signal) => (companyId ? api<MergeQueueData>(`/api/companies/${companyId}/merge-queue`, { signal }) : Promise.resolve(null)), 10_000, `merge-queue-${companyId}`);
   const cqPoll = usePoll((signal) => (companyId ? api<CheckQueueData>(`/api/companies/${companyId}/check-queue`, { signal }) : Promise.resolve(null)), 10_000, `check-queue-${companyId}`);
   if (!companyId) return <p className="muted">Pick a company to see its merge queue.</p>;
@@ -617,8 +662,21 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   // BOS-3477: the same words as the banner: what the time covers, what it doesn't, or "no reliable estimate yet".
   const estimateLine = data ? lineEstimateText({ waiting: data.waitingCount, inQueue: inLineOf(data), covered: data.clearTickets?.length, etaAt: data.estimateUnreliable ? null : data.clearAt, unreliable: data.estimateUnreliable ?? null }, clockText) : null;
   const base = `#/merge-queue/${companyId}`;
+  const filtering = words.length > 0;
+  const clearFilter = () => setSearch("");
+  // BOS-3944: the rows each tab shows, filtered by the search box. The tab counts stay the unfiltered totals (BOS-1800);
+  // each section says "x of y" while a filter is on.
+  const match = (ref: string | null, title: string, agent: string | null | undefined) => !filtering || matchesFilter(words, searchableText(ref, title, agent));
+  const runningRows = data ? data.running.filter((r) => match(r.ref, r.title, r.startedBy)) : [];
+  const waitingRows = data ? data.waiting.filter((r) => match(r.ref, r.title, r.card?.raisedBy ?? null)) : [];
+  const recentRows = data ? data.recent.filter((r) => match(r.ref, r.title, null)) : [];
+  const checkRows = cq ? quickChecksOf(cq.rows) : [];
+  const checkMatch = (r: CheckRow) => !filtering || matchesFilter(words, searchableText(r.ref, r.title, r.requestedBy));
+  const cqFiltered: CheckQueueData | null = cq
+    ? { ...cq, rows: cq.rows.filter((r) => r.kind === "merge" || checkMatch(r)), finished: cq.finished?.filter((f) => !filtering || matchesFilter(words, searchableText(f.ref, f.title, null))) }
+    : null;
 
-  const pick = (t: Tab) => go(t === "checks" ? `merge-queue/${companyId}/checks` : `merge-queue/${companyId}`);
+  const pick = (t: Tab) => go((t === "checks" ? `merge-queue/${companyId}/checks` : `merge-queue/${companyId}`) + (search ? `?q=${encodeURIComponent(search)}` : ""));
   const onKey = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
@@ -660,6 +718,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
           <h1>Merge queue</h1>
           {company && <p className="sub">{company.name}: approved work on its way to merge. <a href="#/merge-history">Merge history</a></p>}
         </div>
+        <QueueSearch value={search} onChange={setSearch} />
       </header>
       {data &&
         (pills.length ? (
@@ -681,7 +740,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
       </div>
       {tab === "checks" ? (
         <div role="tabpanel" id="mq-panel-checks" aria-labelledby="mq-tab-checks">
-          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the quick checks. It will try again shortly.</p> : cq ? <QueuedChecks data={cq} heldBehind={heldBehind} paused={pausedLine} /> : <Loader label="Loading the quick checks" />}
+          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the quick checks. It will try again shortly.</p> : cqFiltered ? <QueuedChecks data={cqFiltered} heldBehind={heldBehind} paused={pausedLine} filtered={filtering} total={checkRows.length} onClearFilter={clearFilter} /> : <Loader label="Loading the quick checks" />}
         </div>
       ) : (
         <div role="tabpanel" id="mq-panel-merges" aria-labelledby="mq-tab-merges">
@@ -706,9 +765,9 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
               {(data.landingTurns ?? []).map((t) => (
                 <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
               ))}
-              <Running rows={data.running} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} ciWaiting={data.waiting.filter((w) => w.state === "waiting_for_ci").length} />
-              <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={data.waiting} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} />
-              <Recent rows={data.recent} />
+              <Running rows={runningRows} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} ciWaiting={data.waiting.filter((w) => w.state === "waiting_for_ci").length} filtered={filtering} total={data.running.length} onClearFilter={clearFilter} />
+              <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={waitingRows} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} filtered={filtering} total={data.waiting.length} onClearFilter={clearFilter} />
+              <Recent rows={recentRows} filtered={filtering} onClearFilter={clearFilter} />
             </>
           ) : null}
         </div>
