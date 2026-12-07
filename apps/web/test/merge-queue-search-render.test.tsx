@@ -83,6 +83,12 @@ describe.skipIf(!can)("Merge queue search box (BOS-3944, real page)", () => {
         expect(titles[0]).toContain("BOS-3379");
         expect(await page.getByText("1 of 3").count()).toBeGreaterThanOrEqual(1);
 
+        // Clearing the box shows every row again.
+        await box.fill("");
+        await page.waitForFunction(() => document.querySelectorAll("#mq-panel-merges [data-waiting-list] article.mq-item").length === 3, undefined, { timeout: 10_000 });
+        titles = await waitTitles(page);
+        expect(titles).toHaveLength(3);
+
         // A title word, case-insensitive, matches every row with it.
         await box.fill("SEARCH");
         titles = await waitTitles(page);
