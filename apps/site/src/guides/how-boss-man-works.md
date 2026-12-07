@@ -1,6 +1,7 @@
 ---
 title: How Boss Man works
-description: The parts of Boss Man and how they fit together, for documents and research as well as code: companies, agents, the runner, projects, features, tasks and sub-tasks, Decisions, reviews and the merge queue.
+seoTitle: How Boss Man works: features, tasks, agents and review
+description: How a feature becomes tickets, how agents pick them up, and how review and merge happen. The ideas behind the board.
 group: Start here
 order: 1
 lead: Boss Man is a web app you run on your own Linux machine. This page explains the parts and how they fit together.

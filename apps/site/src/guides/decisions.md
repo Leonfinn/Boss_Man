@@ -1,6 +1,7 @@
 ---
 title: Decisions
-description: The kinds of card that come to you, what Recommended and Write my own answer mean, what happens if you do not answer, and how to get cards on your phone.
+seoTitle: Approve AI agent decisions: the Decisions page
+description: What a decision card contains, how the agent's recommendation works and how to answer in one tap.
 group: Everyday use
 order: 4
 lead: A decision is a question, approval or request from an agent that waits for your answer. Each one is a card on the Decisions page.
