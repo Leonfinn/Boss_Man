@@ -277,7 +277,13 @@ describe("the runner launcher (R55)", () => {
   it("won't touch a container it didn't make, and removes its own without the data", async () => {
     const s = await serve();
     s.containers.set("boss-man-runner-app-co", { id: "theirs", labels: {}, spec: {}, state: "running", imageId: "x", startedAt: 0, networks: new Set() });
-    expect((await s.call("PUT", "/runners/app-co", { token: TOKEN })).status).toBe(409);
+    const refused = await s.call("PUT", "/runners/app-co", { token: TOKEN });
+    expect(refused.status).toBe(409);
+    // BOS-3769: the owner is told a program already uses the name and what to do, not the container's name.
+    const words = (await refused.json()) as { error: string };
+    expect(words.error).toContain("already uses the name Boss Man needs for app-co's runner");
+    expect(words.error).toContain("Rename or remove it, then press Start again");
+    expect(words.error).not.toContain("container called");
     expect((await s.call("POST", "/runners/app-co/restart")).status).toBe(409);
     expect((await s.call("DELETE", "/runners/app-co")).status).toBe(409);
     expect(s.containers.get("boss-man-runner-app-co")!.id).toBe("theirs");
@@ -289,6 +295,15 @@ describe("the runner launcher (R55)", () => {
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/runner.token"))).toBe(false);
     expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co/workspaces"))).toBe(true);
     expect((await s.call("POST", "/runners/app-co/restart")).status).toBe(404);
+  });
+
+  it("BOS-3769: a name the guard's container already holds is refused in plain words too", async () => {
+    const fake = fakeDocker();
+    fake.containers.set("boss-man-netguard-app-co", { id: "theirguard", labels: {}, spec: { HostConfig: { NetworkMode: "container:theirs" }, Env: [] }, state: "running", imageId: "img1", startedAt: 1_000, health: "healthy", networks: new Set() });
+    const err = (await launcher(config(), fake.docker).put("app-co", TOKEN).catch((e: Error) => e)) as Error;
+    expect(err.message).toContain("already uses the name Boss Man needs for app-co's network guard");
+    expect(err.message).toContain("Rename or remove it, then press Start again");
+    expect(err.message).not.toContain("boss-man-netguard-app-co");
   });
 
   describe("BOS-3869: purge (a company being deleted)", () => {
@@ -519,7 +534,7 @@ describe("the runner launcher (R55)", () => {
     expect((await a.list()).map((r) => r.slug)).toEqual(["app-co"]);
     // A same-named container stamped by another install is refused, not stopped or replaced.
     const c = launcher({ ...mk("boss-man"), installLabel: "com.bossman.install=intruder" }, fake.docker);
-    await expect(c.put("app-co", TOKEN)).rejects.toThrow(/didn't make/);
+    await expect(c.put("app-co", TOKEN)).rejects.toThrow(/already uses the name/);
     expect(await c.list()).toEqual([]);
     expect(stackFromInstall(undefined)).toBeUndefined();
     expect(stackFromInstall("com.bossman.install=boss-man")).toBeUndefined();
@@ -815,14 +830,22 @@ describe("the runner launcher (R55)", () => {
   it("waits for the guard's rules, and takes the runner down in enforce and auto mode when the guard stops for another reason", async () => {
     const fake = fakeDocker();
     fake.fail.hang = true;
-    await expect(launcher(config(), fake.docker).put("app-co", TOKEN)).rejects.toThrow("didn't load its rules in time");
+    const err = (await launcher(config(), fake.docker).put("app-co", TOKEN).catch((e: Error) => e)) as Error;
+    expect(err.message).toContain("took too long to start, so its runner stays paused. Boss Man tries again by itself");
+    expect(err.message).not.toContain("rules in time");
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(false);
   });
 
   it("a ruleset the guard refuses (exit 4) is not 'unavailable': even in auto mode the runner is removed", async () => {
     const fake = fakeDocker();
     fake.fail.bad = true;
-    await expect(launcher(config(), fake.docker).put("app-co", TOKEN)).rejects.toMatchObject({ status: 502 });
+    const err = (await launcher(config(), fake.docker).put("app-co", TOKEN).catch((e: Error) => e)) as Error & { status?: number };
+    expect(err.status).toBe(502);
+    // BOS-3769: no exit code, no Docker command and no log advice in what the owner reads.
+    expect(err.message).toContain("The network guard for app-co stopped, so its runner is paused with its work kept");
+    expect(err.message).toContain("Boss Man keeps trying");
+    expect(err.message).not.toContain("exit code");
+    expect(err.message).not.toContain("docker logs");
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(false);
   });
 
@@ -887,7 +910,12 @@ describe("the runner launcher (R55)", () => {
     await fake.docker.restart(runner.id);
     fake.fail.guard = true;
     fake.fail.pause = true;
-    await expect(api.reconcileGuards()).rejects.toThrow("refused to pause");
+    const err = (await api.reconcileGuards().catch((e: Error) => e)) as Error;
+    // BOS-3769: the raw Docker text stays in the log; the owner is told what to press.
+    expect(err.message).toContain("this machine can't pause it, so it was stopped with its work kept");
+    expect(err.message).toContain("Settings → Server and runner → Runner → Start runner");
+    expect(err.message).not.toContain("freezer");
+    expect(err.message).not.toContain("refused to pause");
     expect(fake.containers.has("boss-man-runner-app-co")).toBe(true);
     expect(runner.state).toBe("exited");
     expect((await api.list())[0]!.guard).toBe("frozen");
@@ -900,9 +928,24 @@ describe("the runner launcher (R55)", () => {
     const oldGuard = fake.containers.get("boss-man-netguard-app-co")!;
     oldGuard.state = "exited";
     fake.fail.guardImage = true;
-    await expect(api.reconcileGuards()).rejects.toThrow("image");
+    const err = (await api.reconcileGuards().catch((e: Error) => e)) as Error;
+    // BOS-3769: a plain next step, with neither the image's name, a Docker command nor a file path.
+    expect(err.message).toContain("The network guard program isn't on this machine");
+    expect(err.message).toContain("Open Settings → Server and runner → Updates → Build and update runners");
+    expect(err.message).not.toContain("docker");
+    expect(err.message).not.toContain("docs/");
     expect(fake.containers.get("boss-man-netguard-app-co")?.id).toBe(oldGuard.id);
     expect(fake.containers.get("boss-man-runner-app-co")?.state).toBe("running");
+  });
+
+  it("BOS-3769: an image install is told to install the next release, not to build the runner", async () => {
+    const fake = fakeDocker();
+    fake.fail.guardImage = true;
+    const cfg = { ...config(), netguardImage: `ghcr.io/example/boss-man-netguard@sha256:${"a".repeat(64)}` };
+    const err = (await launcher(cfg, fake.docker).put("app-co", TOKEN).catch((e: Error) => e)) as Error;
+    expect(err.message).toContain("Install the next Boss Man release from Settings → Server and runner → Updates; it brings the new images");
+    expect(err.message).not.toContain("Build and update runners");
+    expect(err.message).not.toContain("docker");
   });
 
   it("a host that can't load nftables: auto keeps the runner and says 'unavailable', enforce refuses it, off skips the guard", async () => {
@@ -918,7 +961,13 @@ describe("the runner launcher (R55)", () => {
 
     const enforce = fakeDocker();
     enforce.fail.nft = true;
-    await expect(launcher({ ...config(), guardMode: "enforce" }, enforce.docker).put("app-co", TOKEN)).rejects.toMatchObject({ status: 502, message: expect.stringContaining("can't load firewall rules") });
+    const err = (await launcher({ ...config(), guardMode: "enforce" }, enforce.docker).put("app-co", TOKEN).catch((e: Error) => e)) as Error & { status?: number };
+    expect(err.status).toBe(502);
+    // BOS-3769: the setting keeps its name, and the owner is told where it goes and what turning it off costs.
+    expect(err.message).toContain("can't load firewall rules");
+    expect(err.message).toContain("BOSSMAN_NETGUARD=auto");
+    expect(err.message).toContain("off to turn it off");
+    expect(err.message).toContain("agents could reach your home network");
     expect(enforce.containers.has("boss-man-runner-app-co")).toBe(false);
 
     const off = fakeDocker();
@@ -954,6 +1003,10 @@ describe("the runner launcher (R55)", () => {
     expect(readFileSync(file, "utf8")).toBe("a.lan:1\n192.168.1.9:8080\n");
     expect((await s.call("PUT", "/runners/app-co/allow", { allow: [], token: "x" })).status).toBe(200);
     expect(parseAllow("a:1, b:2 a:1")).toEqual(["a:1", "b:2"]);
+    // BOS-3769: a bad BOSSMAN_NETGUARD_ALLOW entry names the setting and shows an example, in plain words.
+    expect(() => parseAllow("foo", "BOSSMAN_NETGUARD_ALLOW")).toThrow("BOSSMAN_NETGUARD_ALLOW has an entry that isn't written as host:port: foo (for example example.com:443). The launcher didn't start; fix that line in your settings file.");
+    expect(() => parseAllow("foo")).toThrow("An allowed address isn't written as host:port: foo (for example example.com:443).");
+    expect(() => parseAllow("foo")).not.toThrow("Not a host:port: foo");
     expect(parseGuardMode(undefined)).toBe("auto");
     expect(() => parseGuardMode("maybe")).toThrow();
   });
@@ -1007,7 +1060,7 @@ describe("the runner launcher (R55)", () => {
       for (const at of [1_000, 12_000, 40_000, 100_000, 300_000, 700_000]) await expect(api.healMissing(at)).rejects.toThrow("app-co");
       fake.fail.guard = false;
       fake.fail.hang = true; // a guard that never gets its rules in
-      await expect(api.healMissing(1_100_000)).rejects.toThrow("in time");
+      await expect(api.healMissing(1_100_000)).rejects.toThrow("took too long to start");
       expect(fake.timeline.filter((t) => t.includes("connected"))).toEqual([]);
       expect(unsafe(fake.timeline)).toEqual([]);
       expect(fake.timeline.length).toBeGreaterThanOrEqual(8);

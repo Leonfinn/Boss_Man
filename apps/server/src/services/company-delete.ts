@@ -8,7 +8,7 @@
 //
 // What goes: every row linked to the company (the database's cascade), plus the rows with no link to it: settings whose key
 // holds its id, budget limits on it, its projects or agents, and its id in a check machine's company list. What stays: cost
-// rows (with no company, so shared funding limits still count the money: migration 0240), secrets and funding sources (they
+// rows (with no company, so shared funding limits still count the money: migration 0241), secrets and funding sources (they
 // belong to the install), other companies, and history with no link (permission decisions, the secret access log).
 import { and, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";

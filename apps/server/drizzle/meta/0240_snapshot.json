@@ -1,5 +1,5 @@
 {
-  "id": "4e39e09a-a343-4c97-8bed-2e31de9f90a0",
+  "id": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "prevId": "a4525c95-9146-4ac4-bfce-f99c6728bd56",
   "version": "7",
   "dialect": "postgresql",
@@ -2647,7 +2647,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -2819,7 +2819,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -5458,6 +5458,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "signin_state": {
+          "name": "signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signin_checked_at": {
+          "name": "signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "used_up_until": {
           "name": "used_up_until",
@@ -10172,6 +10184,18 @@
         },
         "sandbox_checked_at": {
           "name": "sandbox_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_state": {
+          "name": "agy_signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_checked_at": {
+          "name": "agy_signin_checked_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -15358,7 +15382,8 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic"
+        "synthetic",
+        "google"
       ]
     },
     "public.quota_overage_mode": {

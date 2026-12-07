@@ -1552,8 +1552,15 @@
     {
       "idx": 240,
       "version": "7",
-      "when": 1796587912712,
-      "tag": "0240_cost_events_keep_deleted_company",
+      "when": 1796590592715,
+      "tag": "0240_google_subscription",
+      "breakpoints": true
+    },
+    {
+      "idx": 241,
+      "version": "7",
+      "when": 1796609929627,
+      "tag": "0241_cost_events_keep_deleted_company",
       "breakpoints": true
     }
   ]
