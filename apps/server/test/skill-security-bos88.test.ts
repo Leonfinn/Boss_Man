@@ -151,6 +151,67 @@ describe("BOS-88 finding 3: skill links can't reach private hosts or stream with
     expect(called).toBe(1); // only the first hop of the redirect was requested
     expect((await svc.fetchBytes("https://fine.example/x")).toString()).toBe("ok");
   });
+  // BOS-3610: diagram-design (200+ files, each one a raw.githubusercontent.com download) was refused with "isn't a public
+  // address" while other GitHub skills worked. The guard read a failed DNS lookup as a private answer.
+  describe("BOS-3610: a failed lookup is not a private address", () => {
+    const dnsError = (code: string) => Object.assign(new Error(`getaddrinfo ${code} raw.githubusercontent.com`), { code });
+    // The four addresses raw.githubusercontent.com answers with, and its IPv6 one (what the live resolver returns).
+    const RAW_GITHUB = ["185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133", "2606:50c0:8000::154"];
+    const ok = (async () => new Response("ok")) as typeof fetch;
+    it("accepts the real addresses of raw.githubusercontent.com every time, and asks DNS once for a run of files", async () => {
+      const c = (ctx = await setup());
+      let asked = 0;
+      const svc = skillsService(c.db, { lookup: async () => (asked++, RAW_GITHUB), fetch: ok });
+      for (let i = 0; i < 20; i++) expect((await svc.fetchBytes(`https://raw.githubusercontent.com/o/r/sha/f${i}`)).toString()).toBe("ok");
+      expect(asked).toBe(1);
+    });
+    it("retries a lookup that fails now and then, instead of calling the host private", async () => {
+      const c = (ctx = await setup());
+      let asked = 0;
+      const lookup = async () => {
+        if (++asked < 3) throw dnsError("EAI_AGAIN");
+        return RAW_GITHUB;
+      };
+      const svc = skillsService(c.db, { lookup, fetch: ok });
+      expect((await svc.fetchBytes("https://raw.githubusercontent.com/o/r/sha/a")).toString()).toBe("ok");
+      expect(asked).toBe(3);
+    });
+    it("a lookup that keeps failing is refused (fail closed) with its own words, not 'isn't a public address'", async () => {
+      const c = (ctx = await setup());
+      let fetched = 0;
+      const svc = skillsService(c.db, { lookup: async () => { throw dnsError("EAI_AGAIN"); }, fetch: (async () => (fetched++, new Response("ok"))) as typeof fetch });
+      const err = await svc.fetchBytes("https://raw.githubusercontent.com/o/r/sha/a").then(() => null, (e: unknown) => e as { status: number; message: string });
+      expect(err?.status).toBe(502);
+      expect(err?.message).toMatch(/Couldn't look up raw\.githubusercontent\.com \(EAI_AGAIN\)/);
+      expect(err?.message).not.toMatch(/public address/);
+      expect(fetched).toBe(0);
+    });
+    it("a name with no address is said so, and is not retried", async () => {
+      const c = (ctx = await setup());
+      let asked = 0;
+      const svc = skillsService(c.db, { lookup: async () => { asked++; throw dnsError("ENOTFOUND"); }, fetch: ok });
+      await expect(svc.fetchBytes("https://nope.example/x")).rejects.toMatchObject({ status: 502, message: expect.stringMatching(/has no address \(ENOTFOUND\)/) });
+      expect(asked).toBe(1);
+    });
+    it("one private address among public ones is still refused, and the message names it", async () => {
+      const c = (ctx = await setup());
+      for (const bad of ["198.18.0.7", "10.1.2.3", "169.254.169.254", "fd00::1", "::ffff:10.0.0.1"]) {
+        const svc = skillsService(c.db, { lookup: async () => ["185.199.108.133", bad], fetch: ok });
+        const err = await svc.fetchBytes("https://raw.githubusercontent.com/o/r/sha/a").then(() => null, (e: unknown) => e as { status: number; message: string });
+        expect(err?.status, bad).toBe(400);
+        expect(err?.message, bad).toContain(`resolves to ${bad}`);
+        expect(err?.message, bad).toMatch(/isn't a public address/);
+      }
+    });
+    it("a refusal is never kept: the next fetch asks DNS again", async () => {
+      const c = (ctx = await setup());
+      let answer = ["10.1.2.3"];
+      const svc = skillsService(c.db, { lookup: async () => answer, fetch: ok });
+      await expect(svc.fetchBytes("https://moves.example/a")).rejects.toMatchObject({ status: 400 });
+      answer = ["93.184.216.34"];
+      expect((await svc.fetchBytes("https://moves.example/a")).toString()).toBe("ok");
+    });
+  });
   it("stops reading a body past the cap", async () => {
     const c = (ctx = await setup());
     const svc = skillsService(c.db, { lookup: async () => ["93.184.216.34"], fetch: (async () => new Response(Buffer.alloc(1_100_000, 97))) as typeof fetch });

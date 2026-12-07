@@ -131,7 +131,7 @@ describe.skipIf(!can)("Settings → Check workers: Download CSV (BOS-2519, real 
         expect(machines.name).toMatch(/^check-workers-7-days-\d{4}-\d{2}-\d{2}\.csv$/);
         expect(machines.body.split("\r\n")).toEqual([
           "machine,connected,checks,passed,failed,stuck,median_seconds,longest_seconds",
-          "Company runner,yes,12,10,1,1,840,3000",
+          "Runner,yes,12,10,1,1,840,3000",
           "Spare machine,no,0,0,0,0,,",
           `"${LONG}, rack 2",yes,3,3,0,0,840,3000`,
           "'=Lab box,yes,5,4,1,0,60,90",

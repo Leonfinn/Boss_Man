@@ -3,6 +3,7 @@
 // can turn it off or remove it. Each worker says, per company, whether it takes checks and if not, why.
 import { useState } from "react";
 import { CHECK_PEAK_MB, checkMemoryWarning } from "@boss-man/shared";
+import { checkKindWords, checkResultWords, checkScopeWords } from "../../check-words";
 
 const MEMORY_GUIDE = "https://github.com/Leonfinn/Boss_Man/blob/main/docs/34-check-workers.md#changing-the-memory-on-any-docker-host";
 import { api, type Company } from "../../api";
@@ -13,6 +14,7 @@ import { when } from "../Runs";
 import type { HostFactsView } from "../../host-facts-display";
 import { workerAddressChoices, workerComposeFile, workerSocketUrl } from "./check-worker-compose";
 import { LoadError } from "../../components/LoadError";
+import { NumberField, NumberFieldProblem, readNumber } from "../../components/NumberField";
 import { SaveButton } from "../../components/SaveButton";
 import { useAction } from "./shared";
 import { DEFAULT_POLICY, policyLine, policyValid, SlotSplitFields, type MachineTakes, type SlotPolicy } from "./SlotSplit";
@@ -90,9 +92,9 @@ export function MachineRecord({ stats }: { stats: MachineStatsView | undefined }
                 <td>
                   <a href={`#/tickets/${c.ticketId}`}>{c.ref ?? "ticket"}</a> {c.title}
                 </td>
-                <td>{c.kind}</td>
-                <td>{c.scope}</td>
-                <td>{c.result}</td>
+                <td>{checkKindWords(c.kind, c.scope)}</td>
+                <td>{checkScopeWords(c.scope)}</td>
+                <td>{checkResultWords(c.result)}</td>
                 <td>{lengthText(c.seconds)}</td>
                 <td>{when(c.endedAt)}</td>
               </tr>
@@ -233,22 +235,41 @@ const draftOf = (w: CheckWorkerView): Draft => ({ name: w.name, companyIds: w.co
 const toBody = (d: Draft) => ({
   name: d.name.trim(),
   companyIds: d.companyIds,
-  slots: Number(d.slots),
-  checkThreads: d.threads.trim() ? Number(d.threads) : null,
-  checkMemoryMb: d.memoryGb.trim() ? Math.round(Number(d.memoryGb) * 1024) : null,
+  slots: readNumber(d.slots) as number,
+  checkThreads: readNumber(d.threads) ?? null,
+  checkMemoryMb: d.memoryGb.trim() ? Math.round((readNumber(d.memoryGb) as number) * 1024) : null,
   takes: d.policy.takes,
   mergeKept: d.policy.takes === "both" ? d.policy.mergeKept : 0,
 });
 
+/**
+ * Why this form can't be saved yet, one line per box that reads wrong (BOS-3679), or null when it is ready. The same
+ * rules as `valid`, so the Save button and the message under a box always agree: a bad number is refused and said out
+ * loud here, never quietly saved as a null. The memory box reads a comma as a decimal point, since phone keypads offer
+ * one, so "0,5" is half a gigabyte rather than a wrong value.
+ */
+function formProblems(d: Draft, maxSlots: number) {
+  const slots = readNumber(d.slots);
+  const threads = readNumber(d.threads);
+  const memoryGb = readNumber(d.memoryGb);
+  return {
+    slots: d.slots.trim() === "" || (slots !== undefined && Number.isInteger(slots) && slots >= 1 && slots <= maxSlots) ? null : `Use a whole number from 1 to ${maxSlots}.`,
+    threads: d.threads.trim() === "" || (threads !== undefined && Number.isInteger(threads) && threads >= 1 && threads <= 256) ? null : "Use a whole number from 1 to 256, or leave it empty.",
+    memory: d.memoryGb.trim() === "" || (memoryGb !== undefined && memoryGb * 1024 >= 256 && memoryGb * 1024 <= 1_048_576) ? null : "Use a number from 0.25 to 1024 GB, or leave it empty.",
+  };
+}
+
 function valid(d: Draft, maxSlots: number) {
-  const b = toBody(d);
-  return !!b.name && Number.isInteger(b.slots) && b.slots >= 1 && b.slots <= maxSlots && (b.checkThreads === null || (Number.isInteger(b.checkThreads) && b.checkThreads >= 1 && b.checkThreads <= 256)) && (b.checkMemoryMb === null || (b.checkMemoryMb >= 256 && b.checkMemoryMb <= 1_048_576)) && policyValid(d.policy, b.slots);
+  const p = formProblems(d, maxSlots);
+  return !!d.name.trim() && !p.slots && !p.threads && !p.memory && policyValid(d.policy, readNumber(d.slots) ?? 1);
 }
 
 function WorkerForm({ draft, setDraft, companies, maxSlots, idPrefix, machineMb }: { draft: Draft; setDraft: (d: Draft) => void; companies: Company[]; maxSlots: number; idPrefix: string; machineMb?: number | null }) {
   // BOS-2217: as the owner types, say when the numbers need more than the machine has. Only a worker that has connected reports its memory.
-  const slotsNow = Number(draft.slots);
-  const typedMb = draft.memoryGb.trim() ? Math.round(Number(draft.memoryGb) * 1024) : null;
+  const slotsNow = readNumber(draft.slots) ?? NaN;
+  const memoryTyped = readNumber(draft.memoryGb);
+  const typedMb = memoryTyped !== undefined ? Math.round(memoryTyped * 1024) : null;
+  const memoryProblem = formProblems(draft, maxSlots).memory;
   const perCheckMb = typedMb && typedMb > 0 ? typedMb : CHECK_PEAK_MB;
   const gbText = (mb: number) => `${Math.round((mb / 1024) * 10) / 10} GB`; // one decimal, as in checkMemoryWarning, so the two lines agree
   const warning = machineMb && Number.isInteger(slotsNow) && slotsNow >= 1 ? checkMemoryWarning({ slots: slotsNow, perCheckMb: typedMb, machineMb }) : null;
@@ -275,7 +296,8 @@ function WorkerForm({ draft, setDraft, companies, maxSlots, idPrefix, machineMb 
       <label htmlFor={`${idPrefix}-threads`}>Test threads per check (optional)</label>
       <input id={`${idPrefix}-threads`} type="number" min={1} max={256} value={draft.threads} onChange={(e) => setDraft({ ...draft, threads: e.target.value })} style={{ width: 80 }} />
       <label htmlFor={`${idPrefix}-memory`}>Memory limit per check (GB, optional)</label>
-      <input id={`${idPrefix}-memory`} type="number" min={0.25} step={0.5} value={draft.memoryGb} onChange={(e) => setDraft({ ...draft, memoryGb: e.target.value })} style={{ width: 80 }} />
+      <NumberField id={`${idPrefix}-memory`} value={draft.memoryGb} onChange={(memoryGb) => setDraft({ ...draft, memoryGb })} style={{ width: 80 }} aria-invalid={memoryProblem ? true : undefined} aria-describedby={memoryProblem ? `${idPrefix}-memory-error` : undefined} />
+      <NumberFieldProblem id={`${idPrefix}-memory-error`} problem={memoryProblem} />
       <p className="muted" style={{ fontSize: 14, margin: 0 }}>
         The most memory Boss Man lets one check use on this machine. It does not give the machine more memory: the machine's total is set where the worker runs (<code>mem_limit</code> in its compose file). Set this to the machine's memory ÷ checks at once.
       </p>
@@ -327,7 +349,7 @@ export function CheckWorkers({ workers, maxSlots, reload, companyId }: { workers
       {linePoll.data && Array.isArray(linePoll.data.kinds) && <CheckLine line={linePoll.data} />}
       {linePoll.error && linePoll.data === null && <LoadError what="the check line's last 7 days" message={linePoll.error.message} onRetry={linePoll.reload} />}
       <div className="card" style={{ padding: 8, display: "flex", flexDirection: "column", gap: 4 }} data-testid="check-runner-record">
-        <strong>Company runner</strong>
+        <strong>Runner</strong>
         <MachineRecord stats={statsOf("runner")} />
       </div>
       {statsPoll.error && statsPoll.data === null && <LoadError what="the machines' last 7 days" message={statsPoll.error.message} onRetry={statsPoll.reload} />}
@@ -340,7 +362,7 @@ export function CheckWorkers({ workers, maxSlots, reload, companyId }: { workers
             onClick={() =>
               download(
                 `check-workers-7-days-${csvDay()}.csv`,
-                buildCsv(MACHINES_CSV_HEAD, machinesToCsvRows([{ name: "Company runner", connected: true, stats: statsOf("runner") }, ...workers.map((w) => ({ name: w.name, connected: w.connected, stats: statsOf(w.id) }))])),
+                buildCsv(MACHINES_CSV_HEAD, machinesToCsvRows([{ name: "Runner", connected: true, stats: statsOf("runner") }, ...workers.map((w) => ({ name: w.name, connected: w.connected, stats: statsOf(w.id) }))])),
               )
             }
           >

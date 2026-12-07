@@ -30,6 +30,7 @@ case "$*" in
     case "$*" in *" up -d"*) [ -z "${FAKE_UP_RUNTIME_FAIL:-}" ] || FAKE_RUNTIME_FAIL=1 ;; esac
     if [ -n "${FAKE_RUNTIME_FAIL:-}" ]; then echo "docker: Error response from daemon: failed to create task for container: OCI runtime create failed: open sysctl net.ipv4.ip_unprivileged_port_start file: permission denied: unknown." >&2; exit 125; fi
     if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Error response from daemon: pull access denied for registry.invalid/me/boss-man-server, repository does not exist or may require 'docker login'" >&2; exit 1; fi
+    case "$*" in *"run --rm setup"*) [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; } ;; esac
     case "$*" in *" up -d"*) exit 0 ;; esac
     if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
     else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
@@ -193,6 +194,15 @@ mv "$T/web/releases.json" "$T/web/releases.json.off"
 if run --yes; then fail "passed when GitHub gave no release list"; fi
 mv "$T/web/releases.json.off" "$T/web/releases.json"
 
+# 6b. The keys step fails: the message says what to check and which guide section helps, by its title and not by a file name.
+rm -rf "$D"
+if FAKE_SETUP_FAIL=1 run --yes; then fail "passed with a failing keys step"; fi
+said "making the keys failed (see above). Nothing was started." || fail "no plain keys-step failure"
+said "check the internet access and run 'docker login'" || fail "the keys-step failure gives no next step"
+said 'The guide "Install from ready-made images" has more under "If something goes wrong"' || fail "the keys-step failure names no guide by its title"
+if grep -qE 'docs/35|the keys step failed' "$T/out"; then fail "the keys-step failure still names a file or the old words"; fi
+! logged "up -d" || fail "the stack was started after the keys step failed"
+
 # 7. The server never answers: a plain message with the log command, not a hang. Docker missing, daemon off, Compose v2 missing, no socket.
 rm -rf "$D"
 if CURL_FAILS=999 BOSSMAN_INSTALL_WAIT=1 run --yes; then fail "passed with a dead server"; fi
@@ -286,12 +296,12 @@ rm -rf "$D" "$T/key-made"
 if BOSSMAN_INSTALL_HOST=lxc FAKE_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when Docker could not start a container in an LXC container"; fi
 said "Options → Features" || fail "no Proxmox setting named for an LXC container that cannot start a container"
 said "Nesting and keyctl" || fail "the sentence does not name Nesting and keyctl"
-said "keys step failed" && fail "the generic keys message was shown instead of the LXC sentence"
+said "making the keys failed" && fail "the generic keys message was shown instead of the LXC sentence"
 logged " up -d" && fail "started although the keys step failed"
 rm -rf "$D" "$T/key-made"
 if BOSSMAN_INSTALL_HOST=lxc FAKE_PULL_FAIL=1 run --host 127.0.0.1; then fail "passed with a failed download"; fi
 said "Options → Features" && fail "a failed download was blamed on the LXC container"
-said "keys step failed" || fail "a failed download did not get the generic message"
+said "making the keys failed" || fail "a failed download did not get the generic message"
 rm -rf "$D" "$T/key-made"
 if FAKE_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when Docker could not start a container"; fi
 said "Options → Features" && fail "a plain host got the LXC words"

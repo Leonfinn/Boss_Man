@@ -1,7 +1,8 @@
 ---
 title: What keeps agents fenced in
 navTitle: Agents fenced in
-description: What your agents can and cannot reach on your machine and your network, the two locks that keep them in (the agent fence and the network guard), where to see that both are on, and which machines give the full fence.
+seoTitle: Keep AI agents fenced in: the network guard and fence
+description: How Boss Man keeps agents off your home network and inside their own folders, and how to check it works.
 group: Set it up your way
 order: 6
 lead: Your agents run commands on your machine, so Boss Man keeps them in. Two locks do it. The agent fence keeps each agent to its own folders. The network guard keeps agents off your home network. Both are on by default and need nothing from you.

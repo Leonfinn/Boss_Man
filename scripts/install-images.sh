@@ -282,7 +282,7 @@ trap 'rm -f "$setup_log" "$up_log"' EXIT
 if ! dc run --rm setup >"$setup_log" 2>&1; then
   cat "$setup_log" >&2
   ! lxc_runtime_refusal "$setup_log" || die_lxc
-  die "the keys step failed (see above). Nothing was started. If it says it cannot pull an image, check the internet access and 'docker login' (docs/35, \"If something goes wrong\"), then run this again."
+  die "making the keys failed (see above). Nothing was started. If it says it cannot pull an image, check the internet access and run 'docker login', then run this again. The guide \"Install from ready-made images\" has more under \"If something goes wrong\"."
 fi
 if grep -q '^Created ' "$setup_log"; then made+=("made the keys: $(grep '^Created ' "$setup_log" | sed 's/^Created //' | paste -sd, - | sed 's/,/, /g')"); fi
 if grep -q '^Kept ' "$setup_log"; then kept+=("the keys: $(grep '^Kept ' "$setup_log" | sed 's/^Kept \(.*\) (already.*$/\1/' | paste -sd, - | sed 's/,/, /g') (never replaced)"); fi
@@ -303,7 +303,7 @@ until curl -fsS "$url" >/dev/null 2>&1; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     die "the server did not answer at $url within $((wait_s / 60)) minutes. See what the updater is waiting for: cd $dir && docker compose --env-file images.env -f $compose logs --tail 30 updater . Running this again is safe."
   fi
-  if [ "$SECONDS" -ge "$next_note" ]; then say "still starting (the updater is downloading the server and launcher images)"; next_note=$((SECONDS + 60)); fi
+  if [ "$SECONDS" -ge "$next_note" ]; then say "still starting (Boss Man is downloading its own parts; the first start can take several minutes)"; next_note=$((SECONDS + 60)); fi
   sleep 3
 done
 

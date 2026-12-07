@@ -89,6 +89,8 @@ done
 rm -f "$S/.env"
 if CURL_FAILS=999 BOSSMAN_INSTALL_WAIT=1 run --host 127.0.0.1; then fail "passed with a dead server"; fi
 grep -q "docker compose logs server" "$T/out" || fail "no hint for a server that does not answer"
+grep -qF 'The guide "Tune and troubleshoot" lists the usual fixes.' "$T/out" || fail "the guide is not named by its title"
+if grep -q "docs/29" "$T/out"; then fail "the timeout message still names a file"; fi
 
 # Compose v2 missing: a plain message.
 cat >"$T/bin/docker" <<'FAKE'
