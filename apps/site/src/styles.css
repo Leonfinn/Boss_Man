@@ -37,10 +37,17 @@ a { color: inherit; text-underline-offset: 3px; }
 /* The focus ring is drawn 3px outside the element, so it sits on the surface behind the element, not on the element's
    own fill: the surface decides the colour. On light paper the ring is ink (15.8:1 on --board), because amber there is
    only 1.6:1; on a dark section, the dark header or a dark code panel it is amber, which is 9:1 on --night (WCAG
-   1.4.11 asks for 3:1, BOS-3781). A filled control needs no colour of its own: its ring is over the section it is in. */
+   1.4.11 asks for 3:1, BOS-3781). */
 :root { --focus: var(--ink); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
 .dark, .top, .g-code, .window, .promo-frame { --focus: var(--amber); }
+/* A filled amber control draws its ring over whatever it sits on, not over its own fill: an amber ring on the amber
+   button is 1:1. So a button takes the surface colour of the section it is in — ink on a light page, amber on the dark
+   header or a dark section. This is the reviewer's fault: an `.btn { --focus: ink }` rule used to win over `.top` here,
+   which left an ink ring on the --night header bar at 1:1 (BOS-3781). These selectors carry the section's surface,
+   not the button's fill. */
+:is(.btn, .flag, .card-label) { --focus: var(--ink); }
+.dark :is(.btn, .flag, .card-label), .top :is(.btn, .flag, .card-label), .window :is(.btn, .flag, .card-label), .promo-frame :is(.btn, .flag, .card-label), .g-code :is(.btn, .flag, .card-label) { --focus: var(--amber); }
 .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 40px; }
 .skip { position: absolute; left: 20px; top: -80px; z-index: 10; background: var(--amber); color: var(--ink); padding: 12px 16px; font-weight: 700; }
 .skip:focus { top: 12px; }

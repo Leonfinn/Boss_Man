@@ -111,20 +111,35 @@ function focusProbe() {
     return (hi + 0.05) / (lo + 0.05);
   };
   // The ring is drawn 3px outside the element (outline-offset 3px), so it sits on the surface behind the element, not
-  // on the element's own fill. Walk up from the element's parent and skip the element itself: an amber Install button
-  // in the dark header gets an amber ring on the --night bar, and ink on --night would be 1:1 (the fault the reviewer
-  // found). The gap between the element and the ring shows the same surface, so the parent chain is what is measured.
-  const background = (el: Element | null): Rgb => {
-    for (let e = el ? el.parentElement : null; e; e = e.parentElement) {
-      const c = parse(getComputedStyle(e).backgroundColor);
-      if (c.a > 0) return c;
+  // on the element's own fill (the reviewer's fault: an amber Install button in the dark header was measured against
+  // its own amber fill, hiding an ink ring on the --night bar at 1:1). Sampling the pixel just past the ring with
+  // elementFromPoint cannot be trusted: a big opaque ancestor with no background (like <header>) catches it even when
+  // the real surface is nested. So take the surface the ring lands on from the geometry: the nearest ancestor whose box
+  // overlaps the ring point and has a real background colour. The element's own box is skipped. Falls back to the
+  // parent chain (a parent with a transparent background is walked up for its colour).
+  const background = (el: Element, width: number): Rgb => {
+    const box = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const pad = (parseFloat(cs.outlineOffset) || 0) + width + 1;
+    const x = Math.max(0, Math.min(window.innerWidth - 1, box.left + box.width / 2));
+    const y = Math.max(1, box.top - pad);
+    const solid = (node: Element): Rgb | null => {
+      const c = parse(getComputedStyle(node).backgroundColor);
+      return c.a > 0 ? c : null;
+    };
+    for (let e = el.parentElement; e; e = e.parentElement) {
+      const r = e.getBoundingClientRect();
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+      const c = solid(e);
+      if (c) return c;
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   };
   (window as unknown as { ringOf: (el: Element) => { colour: Rgb; width: number; ratio: number } }).ringOf = (el) => {
     const cs = getComputedStyle(el);
     const colour = parse(cs.outlineColor);
-    return { colour, width: parseFloat(cs.outlineWidth) || 0, ratio: contrast(colour, background(el)) };
+    const width = parseFloat(cs.outlineWidth) || 0;
+    return { colour, width, ratio: contrast(colour, background(el, width)) };
   };
 }
 
