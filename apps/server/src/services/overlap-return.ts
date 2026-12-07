@@ -3,11 +3,11 @@
 // held as "Being checked" like any hand-in, so check-hold's settle opens the reviews (the quick check on that code has passed;
 // GitHub's CI before review, where the branch needs it, is still waited for). Anything else (a clash, a new head, no pass on
 // record) returns false and the caller wakes the author once, as before.
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, isNotNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { overlapHoldBlockers } from "./overlap-hold.js";
+import { heldBeforeReviewBy, overlapHoldBlockers } from "./overlap-hold.js";
 import { openBlockers } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 
@@ -59,9 +59,12 @@ export const returnedNote = (head: string, at: Date) => ({
 export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapReturnDeps): Promise<boolean> {
   try {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
-    if (!t || (t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return false;
-    // Still waiting on something: not released, so not ours to return.
-    if ((await openBlockers(db, ticketId)).length) return false;
+    // BOS-3884: a ticket held now waits in Review with the "held before review" mark; one held by an older server is in Blocked.
+    const heldInReview = t?.systemState === "review" && !!t.reviewHeldAt;
+    if (!t || (!heldInReview && t.systemState !== "blocked" && t.systemState !== "ready" && t.systemState !== "backlog") || !t.assigneeAgentId || t.noCode || t.mergedAt) return false;
+    // Still waiting on something: not released, so not ours to return. In Review only the same-files hold counts: a card or a
+    // plain waits-on link there holds the merge ("Passed, held"), not the reviews.
+    if (heldInReview ? (await heldBeforeReviewBy(db, ticketId)).length : (await openBlockers(db, ticketId)).length) return false;
     // Only a ticket the overlap hold sent out of review: its rows name the blockers.
     if (!(await overlapHoldBlockers(db, ticketId)).size) return false;
     // BOS-3327: if main took this branch's update number, renumber it on the branch now, so the author doesn't hand-edit the
@@ -81,9 +84,13 @@ export async function returnHeldToReview(db: Db, ticketId: string, d: OverlapRet
     if (!last || last.state !== "passed" || last.commit !== head) return false;
     if (!(await d.cleanWithMain(ticketId))) return false;
     const at = d.now?.() ?? new Date();
-    const moved = await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at) }, now: at }).then((r) => r.changed, () => false);
+    const moved = heldInReview
+      ? // Already in Review: the mark becomes "Being checked" (its check passed, so check-hold's settle opens the reviews), guarded
+        // on the mark so two passes never return it twice.
+        (await db.update(tickets).set({ reviewHeldAt: null, checkHoldAt: at, ...returnedNote(head, at), lastActivityAt: at }).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt))).returning({ id: tickets.id })).length > 0
+      : await moveTicket(db, ticketId, "review", { from: ["blocked", "ready", "backlog"], expectedVersion: t.version, internal: true, overLimit: true, reviewRound: "keep", note: "Boss Man: the same-file hold lifted and the branch is unchanged and merges cleanly", fields: { checkHoldAt: at, ...returnedNote(head, at) }, now: at }).then((r) => r.changed, () => false);
     if (!moved) return false;
-    await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `The ticket it was held behind has merged. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man put it back in review itself. You need to do nothing.` });
+    await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId, author: "system", text: `The ticket it was held behind has merged. Your branch is unchanged since its passing quick check (${head.slice(0, 8)}) and merges cleanly with main, so Boss Man ${heldInReview ? "is opening its reviews" : "put it back in review"} itself. You need to do nothing.` });
     await record(db, { companyId: t.companyId, ticketId, kind: OVERLAP_RETURN_KIND, summary: `Back in review by itself: the same-file hold lifted, head ${head.slice(0, 8)} unchanged since its passing quick check.`, at });
     await Promise.resolve(d.settle(ticketId)).catch(() => undefined);
     return true;

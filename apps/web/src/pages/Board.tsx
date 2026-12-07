@@ -721,6 +721,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         )}
         {t.looksStuck && <span className="tag amber" title="The watchdog has handed this to the Scrum Master.">Looks stuck</span>}
         {t.reviewStage === "checking" && <span className="tag">Being checked</span>}
+        {t.reviewStage === "held_before_review" && t.heldBeforeReview && (
+          <span className="tag amber" title="Finished, and held before review: approved work in the merge line changes the same files. Its reviews open after that merges.">
+            Held · {t.heldBeforeReview}
+          </span>
+        )}
         {t.systemState === "review" && t.build && (
           <span className={`tag${t.build.state === "failed" ? " amber" : t.build.state === "passed" ? " green" : ""}`} title={buildTitle(t.build)}>
             {buildWords(t.build)}

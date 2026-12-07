@@ -360,7 +360,9 @@ export type Ticket = {
   /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged" lane (BOS-1636, BOS-1907, BOS-2965). */
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
-  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null;
+  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
+  /** BOS-3884: with reviewStage "held_before_review", what it waits on ("waits on BOS-12 (same files)"); its reviews open after that merges. */
+  heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */

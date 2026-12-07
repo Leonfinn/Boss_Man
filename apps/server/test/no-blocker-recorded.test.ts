@@ -67,11 +67,12 @@ describe("the gate's same-files hold before review is a recorded blocker (BOS-35
 
     await ctx.scheduler.onTicketReview(b.id, null);
 
-    expect((await row(b.id)).systemState).toBe("blocked");
+    // BOS-3884: finished work held before review waits in Review, not Blocked; the link is kept and the Board names it.
+    expect((await row(b.id)).systemState).toBe("review");
     const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
     expect(links.map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
-    const card = (await ctx.board()).find((c) => c.id === b.id)!;
-    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    const card = (await ctx.board()).find((c) => c.id === b.id)! as Card & { reviewStage?: string; heldBeforeReview?: string };
+    expect(card).toMatchObject({ reviewStage: "held_before_review", heldBeforeReview: "waits on APP-3415 (same files)" });
     // Long past the promise, still not counted as "no blocker recorded".
     await ctx.db.update(tickets).set({ stateChangedAt: ago(NO_BLOCKER_ALERT_MIN + 60) }).where(eq(tickets.id, b.id));
     expect((await noBlockerTickets(ctx.db, new Date())).map((t) => t.id)).not.toContain(b.id);
