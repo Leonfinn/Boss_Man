@@ -7,10 +7,10 @@ import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql }
 import { HOST_WARNING_REASON } from "./services/alert-kinds.js";
 import { readFileSync } from "node:fs";
 import { z, ZodError } from "zod";
-import { RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, presetToggles } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
@@ -888,6 +888,38 @@ export async function buildApp(opts: AppOptions) {
     const ownerTz = (await notes.getSettings()).quietHours?.timeZone ?? OWNER_TZ;
     await funding.refreshSynthetic((n) => notes.notify({ companyId: null, agentId: null, ...n }), ownerTz);
   }
+  // Funding sources are the owner's, shared by every company (no company column), and there is at most one Google
+  // source. The sign-in is per runner, so the card is per company: it names the company's runner and clears on its state.
+  // BOS-3379 round 3: the card is raised only for a lapse (`lapsed`: this runner went from signed in to signed out without
+  // the owner's Sign out, decided as the reading is stored). The first sign-in's "not signed in" readings and the owner's
+  // own Sign out raise nothing.
+  async function googleSignin(companyId: string, signedIn: boolean | "unknown", lapsed = false) {
+    const [source] = await db.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
+    if (!source) return;
+    if (signedIn === true) {
+      await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
+      await scheduler.tick();
+      return;
+    }
+    if (signedIn !== false || !lapsed) return;
+    await alerts.raise({
+      companyId,
+      kind: "google_signin",
+      from: "owner",
+      question: `Google signed Boss Man's agy tool out of ${source.name}, so agents on Gemini models are waiting (every other agent carries on). Sign in again: under Settings → Funding → Funding sources, press Sign in to Google on the ${source.name} card, open Google's link, sign in with the same personal Google Account and paste the code back. This card closes by itself once the runner says it is signed in.`,
+      why: "only the owner can sign in to their own Google Account",
+      dedupeKey: `google-signin:${companyId}:${source.id}`,
+      clearWhen: [{ kind: "googleSignedIn", fundingSourceId: source.id, companyId }],
+      context: { type: "question" },
+    });
+    await notes.syncDecisions();
+  }
+  // A signed-in reading's closing and scheduler pass is not awaited, so the event stream never waits on it; a lapse card is
+  // (one insert), so it is there once the reading is stored. A failure is logged, never retried as a bad event.
+  runners.setGoogleSigninHook(async (companyId, signedIn, lapsed) => {
+    const done = googleSignin(companyId, signedIn, lapsed).catch((err) => app.log.error({ err, companyId }, "Google sign-in reading failed"));
+    if (signedIn !== true) await done;
+  });
   // A run the runner's hello left out was closed by the server: resume it like an interrupted one (BOS-583, BOS-574).
   runners.onLost((runId) =>
     deploysSvc
@@ -922,6 +954,8 @@ export async function buildApp(opts: AppOptions) {
     if (event.type === "run.ended") void pa.onRunEnded(event.runId, event.error).catch((err) => app.log.error({ err, companyId: runner.companyId }, "PA fail-open failed"));
     // A subscription window set to run out before it resets: tell the owner once (R78).
     if (event.type === "run.quota") void quotaWatch(event.fundingSourceId).catch((err) => app.log.error({ err }, "quota forecast failed"));
+    // BOS-3379: Google's agy says it is signed out: one owner card per company (the raise dedupes), closed by itself
+    // once a reading says signed in again; a reading that is signed in lets held Google work start at once.
     // What each agent kind offers, for the model picker (R60).
     if (event.type === "runner.models") void models.record(runner.companyId, event.agentKind, event.models).catch((err) => app.log.error({ err, companyId: runner.companyId }, "model list failed"));
     if (event.type === "runner.sandbox") void runners.recordSandbox(runner.id, event.report, (opts.now ?? (() => new Date()))()).catch((err) => app.log.error({ err, companyId: runner.companyId }, "sandbox report failed"));
@@ -945,6 +979,8 @@ export async function buildApp(opts: AppOptions) {
         .then(async () => {
           // The same run error again and again means the agent is going round in circles (R50).
           if (!event.error || event.interrupted) return;
+          // BOS-3379: agy signed out is not the agent going round in circles; its own card and hold cover it.
+          if (event.error.includes(AGY_SIGNIN_NEEDED)) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
           if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).
@@ -1428,6 +1464,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
@@ -2324,11 +2361,15 @@ export async function buildApp(opts: AppOptions) {
       return s?.kind === "claude_oauth_token" ? null : "Pick a Claude setup-token secret as this account's login.";
     };
 
+    const googleTaken = (name: string) => `There's already a Google subscription (${name}). Google's terms allow one person's subscription, so Boss Man keeps one.`;
+
     owner.post("/api/funding-sources", async (req, reply) => {
       const b = FundingInput.parse(req.body);
       const bad = await rankProblem(b.kind, b.provider, b.fallbackRank, b.secretId);
       if (bad) return reply.code(400).send({ error: "invalid_request", message: bad });
-      const row = await funding.create({
+      // BOS-3379: one person's Google subscription (Antigravity terms 6(c): no sharing or pooling), so one Google source.
+      if (b.provider === "google" && b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
+      const input = {
         name: b.name,
         kind: b.kind,
         provider: b.provider,
@@ -2340,8 +2381,12 @@ export async function buildApp(opts: AppOptions) {
         // A Synthetic plan carries on past its weekly allowance by default (BOS-3424): it's tracked by credits %, not dollars.
         quotaOverage: b.quotaOverage ?? defaultQuotaOverage(b.kind, b.provider) ?? "pause",
         quotaDisabledWindows: b.quotaDisabledWindows ?? [],
-      });
-      return reply.code(201).send(row);
+      };
+      if (b.provider !== "google") return reply.code(201).send(await funding.create(input));
+      // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
+      const saved = await funding.saveGoogle({ create: input });
+      if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+      return reply.code(201).send(saved.row);
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
@@ -2358,7 +2403,10 @@ export async function buildApp(opts: AppOptions) {
       if (problem) return reply.code(400).send({ error: "invalid_request", message: problem });
       const badRank = await rankProblem(b.kind ?? cur.kind, b.provider ?? cur.provider, b.fallbackRank === undefined ? cur.fallbackRank : b.fallbackRank, b.secretId ?? cur.secretId);
       if (badRank) return reply.code(400).send({ error: "invalid_request", message: badRank });
-      const row = await funding.update(id, {
+      // BOS-3379: one Google source, and it never runs past its allowance (no Google AI credits), whatever the edit.
+      const google = (b.provider ?? cur.provider) === "google";
+      if (google && b.quotaOverage && b.quotaOverage !== "pause") return reply.code(400).send({ error: "invalid_request", message: GOOGLE_NO_CREDITS });
+      const patch = {
         name: b.name,
         kind: b.kind,
         provider: b.provider,
@@ -2367,19 +2415,49 @@ export async function buildApp(opts: AppOptions) {
         secretId: b.secretId,
         fallbackRank: b.fallbackRank,
         quotaHoldAt: b.quotaHoldAt,
-        quotaOverage: b.quotaOverage,
+        quotaOverage: google ? ("pause" as const) : b.quotaOverage,
         quotaDisabledWindows: b.quotaDisabledWindows,
-      });
+      };
+      // An edit that makes a source Google re-checks under the one-Google lock, like a create.
+      let row;
+      if (google && cur.provider !== "google") {
+        const saved = await funding.saveGoogle({ id, patch });
+        if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+        row = saved.row;
+      } else row = await funding.update(id, patch);
       models.forget(id);
       return row;
     });
 
     owner.delete("/api/funding-sources/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
+      const [before] = await db.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       const r = await funding.remove(id);
       if (!r) return reply.code(404).send({ error: "not_found" });
       if (r === "has_history") return reply.code(409).send({ error: "has_history", message: "This source has recorded spend or quota readings, and deleting it would erase them. Edit it instead, or move its agents to another source." });
       models.forget(id);
+      // BOS-3379 (Freddy's round 3 note): with the Google source gone the card and its Sign out button are gone too, so
+      // the owner's Google sign-in would stay on the runners with no way to remove it. Deleting the source signs agy out
+      // on every connected runner that can run it, through agy's own sign-out; a runner that can't be reached is named.
+      if (before?.provider === "google") {
+        const rows = await db.select({ id: runnersTable.id }).from(runnersTable);
+        const able = rows.filter((row) => runners.isConnected(row.id) && runners.can(row.id, ANTIGRAVITY_FEATURE));
+        const results = await Promise.allSettled(able.map((row) => runners.request<{ signedIn: boolean | "unknown" }>(row.id, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000)));
+        const signedOut = results.filter((x) => x.status === "fulfilled" && x.value.signedIn === false).length;
+        const notSignedOut = results.length - signedOut;
+        // A connected runner too old for agy never had a sign-in; one that is offline might.
+        const offline = rows.filter((row) => !runners.isConnected(row.id)).length;
+        return {
+          ...r,
+          googleSignOut: {
+            signedOut,
+            notSignedOut: notSignedOut + offline,
+            ...(notSignedOut + offline > 0
+              ? { message: "Google's sign-in may still be on a runner that was offline or did not answer. To remove it, add the Google subscription again once that runner is connected and press Sign out on its card." }
+              : {}),
+          },
+        };
+      }
       return r;
     });
 
@@ -2388,6 +2466,73 @@ export async function buildApp(opts: AppOptions) {
       // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
       return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
+    });
+
+    /**
+     * BOS-3379: signing in to Google's agy on a company's runner. Start asks the runner to start agy's own sign-in and
+     * answers with Google's link; Code passes the owner's one-time code straight to that waiting agy and is never stored,
+     * logged or put in an answer; Sign out uses agy's own sign-out; Check takes a reading now. The company defaults to
+     * the oldest one whose runner is connected and can run agy. The sign-in itself never leaves the runner.
+     */
+    const GoogleBody = z.object({ companyId: Uuid.optional() });
+    // Each company has its own runner and so its own agy sign-in. With no company named, a sign-in goes to the oldest
+    // company whose runner isn't signed in yet (pressing it again signs in the next company's), anything else to the oldest.
+    const googleRunner = async (id: string, companyId: string | undefined, preferSignedOut = false): Promise<{ runnerId: string; companyId: string } | { error: string; status: number }> => {
+      const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
+      if (!source) return { error: "No funding source with that id.", status: 404 };
+      if (source.provider !== "google") return { error: "Only a Google subscription signs in on the runner.", status: 400 };
+      const rows = await db.select({ id: runnersTable.id, companyId: runnersTable.companyId, state: runnersTable.agySigninState }).from(runnersTable).innerJoin(companies, eq(companies.id, runnersTable.companyId)).where(companyId ? eq(runnersTable.companyId, companyId) : sql`true`).orderBy(companies.createdAt);
+      const able = rows.filter((r) => runners.isConnected(r.id) && runners.can(r.id, ANTIGRAVITY_FEATURE));
+      const ok = (preferSignedOut ? able.find((r) => r.state !== "signed_in") : undefined) ?? able[0];
+      if (ok) return { runnerId: ok.id, companyId: ok.companyId };
+      return rows.some((r) => runners.isConnected(r.id))
+        ? { error: "The runner is too old for Google's agy tool: update it from Settings → Server and runner → Updates → Build and update runners.", status: 409 }
+        : { error: "The runner is offline, so it can't start Google's sign-in. Try again once it is connected.", status: 409 };
+    };
+    const googleAsk = async <T,>(reply: FastifyReply, id: string, body: unknown, build: (requestId: string) => RunnerCommand, timeoutMs: number, preferSignedOut = false) => {
+      const b = GoogleBody.parse(body ?? {});
+      const r = await googleRunner(id, b.companyId, preferSignedOut);
+      if ("error" in r) return reply.code(r.status).send({ error: "google_signin", message: r.error });
+      try {
+        return { companyId: r.companyId, ...(await runners.request<T>(r.runnerId, build, timeoutMs)) };
+      } catch (err) {
+        return reply.code(502).send({ error: "google_signin", message: String((err as Error)?.message ?? err).slice(0, 300) });
+      }
+    };
+    owner.post("/api/funding-sources/:id/google/signin", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      // The first sign-in downloads agy (about 100 MB) before Google's link shows.
+      return googleAsk<{ url: string; expiresAt: string }>(reply, id, req.body, (requestId) => ({ type: "antigravity.signin.start", requestId }), 5 * 60_000, true);
+    });
+    owner.post("/api/funding-sources/:id/google/code", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const parsed = z.object({ code: z.string().trim().min(1).max(AGY_CODE_MAX), companyId: Uuid.optional() }).safeParse(req.body);
+      // The zod error would echo the value; say what is wrong without it.
+      if (!parsed.success) return reply.code(400).send({ error: "invalid_request", message: "Paste the code Google showed you (it can't be empty)." });
+      const { code, companyId } = parsed.data;
+      const out = await googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId }, (requestId) => ({ type: "antigravity.signin.code", requestId, code }), 3 * 60_000, true);
+      if (out && typeof out === "object" && "signedIn" in out && out.signedIn === true) void googleSignin(out.companyId, true).catch(() => {});
+      return out;
+    });
+    owner.post("/api/funding-sources/:id/google/signout", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      // Sign out means out everywhere: with no company named, every company's runner that is signed in signs out.
+      const b = GoogleBody.parse(req.body ?? {});
+      if (!b.companyId) {
+        const signedIn = await db.select({ companyId: runnersTable.companyId }).from(runnersTable).where(eq(runnersTable.agySigninState, "signed_in"));
+        let out: unknown;
+        // One at a time; the first that fails has already sent its error, so stop there. Otherwise answer with the last.
+        for (const r of signedIn) {
+          out = await googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, { companyId: r.companyId }, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
+          if (reply.sent) return out;
+        }
+        if (signedIn.length) return out;
+      }
+      return googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, req.body, (requestId) => ({ type: "antigravity.signout", requestId }), 60_000);
+    });
+    owner.post("/api/funding-sources/:id/google/check", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      return googleAsk<{ signedIn: boolean | "unknown" }>(reply, id, req.body, (requestId) => ({ type: "antigravity.usage", requestId }), 90_000);
     });
 
     // Runners will post these; until the runner protocol lands the owner session is required.

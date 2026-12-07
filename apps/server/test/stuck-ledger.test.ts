@@ -500,34 +500,41 @@ describe("the four old detectors raise through raiseFault (BOS-3249 criterion 3)
 });
 
 describe("set_ticket_state books the readback (BOS-3249 criterion 1, the entry point)", () => {
-  // set_ticket_state checks blocked_until against the real clock (future, within 30 days), so a fixed
-  // date expires and the move is refused (BOS-3563). Two days ahead, whole seconds so the ISO string round-trips.
-  const due = new Date(Math.floor(Date.now() / 1000) * 1000 + 2 * 24 * 3600 * 1000).toISOString();
+  // set_ticket_state checks blocked_until against the real clock (not the injected one), so a literal date
+  // here turns every branch red on the day it passes. Call due() once per test and reuse the value: calling it
+  // twice in a test can straddle an hour boundary (it truncates to the hour) and the two would differ.
+  // A day ahead, but never more than Blocked's 3-day limit.
+  const due = () => {
+    const d = new Date(Date.now() + 86_400_000);
+    d.setUTCMinutes(0, 0, 0);
+    return d.toISOString();
+  };
   const readbackRows = (ticketId: string) => ctx.db.select().from(expectations).where(and(eq(expectations.subject, ticketId), eq(expectations.kind, "readback-due")));
 
   it("a move to Blocked with a receipt summary and a blocked_until books one readback-due row, due at that date", async () => {
     const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Publish sitemap", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
+    const until = due();
     const c = await ctx.mcp();
-    const reply = await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "Search Console shows the sitemap read with no errors" });
+    const reply = await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: until, blocked_reason: "Search Console shows the sitemap read with no errors" });
     expect(reply).not.toMatch(/refus/i);
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t!.id)))[0]!.systemState).toBe("blocked");
     const rows = await readbackRows(t!.id);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.dueAt.toISOString()).toBe(due);
+    expect(rows[0]!.dueAt.toISOString()).toBe(until);
     expect((rows[0]!.subjectRef as { state: string }).state).toBe("blocked");
   });
 
   it("a move to Blocked with a plain summary books no readback", async () => {
     const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Plain wait", systemState: "in_progress", assigneeAgentId: ctx.dev.id }).returning();
     const c = await ctx.mcp();
-    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Waiting on the vendor's answer", blocked_until: due, blocked_reason: "the vendor replies" });
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Waiting on the vendor's answer", blocked_until: due(), blocked_reason: "the vendor replies" });
     expect(await readbackRows(t!.id)).toHaveLength(0);
   });
 
   it("a move that changes nothing (already Blocked) books no readback", async () => {
     const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.companyId, projectId: ctx.waiting.projectId, title: "Already blocked", systemState: "blocked", assigneeAgentId: ctx.dev.id }).returning();
     const c = await ctx.mcp();
-    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due, blocked_reason: "the sitemap read" });
+    await ctx.call(c, "set_ticket_state", { ticketId: t!.id, state: "blocked", summary: "Google Search Console accepted the sitemap; submitted, pending", blocked_until: due(), blocked_reason: "the sitemap read" });
     expect(await readbackRows(t!.id)).toHaveLength(0);
   });
 });
