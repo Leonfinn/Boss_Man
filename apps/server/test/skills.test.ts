@@ -353,6 +353,44 @@ describe("skills library (R71)", () => {
     expect(((await c.req("GET", `${base}/${folded.id}`)).json() as { instructions: { body: string } }).instructions.body).toBe("# Rules\n\nKeep sentences short.");
   });
 
+  it("the No instructions label, the CEO's list and the run's copy agree, for a skill with a body and one without (BOS-3657)", async () => {
+    const c = (ctx = await setup());
+    const base = `/api/companies/${c.company.id}/skills`;
+    // A full body, and the frontmatter-only shape an old company import stored (BOS-3613). An upload of the
+    // second is refused now, so the row goes straight in, as the import left it.
+    const fullMd = "---\nname: brainstorming\ndescription: Turns an idea into a design.\n---\n\n# Brainstorming\n\nAsk one question at a time.\n";
+    const emptyMd = "---\nname: writing-plans\ndescription: Writes an implementation plan.\n---\n";
+    const [full, empty] = await c.db
+      .insert(skills)
+      .values([
+        { companyId: c.company.id, name: "brainstorming", description: "Turns an idea into a design.", source: "upload", files: [{ path: "SKILL.md", content: b64(fullMd) }], sizeBytes: Buffer.byteLength(fullMd) },
+        { companyId: c.company.id, name: "writing-plans", description: "Writes an implementation plan.", source: "upload", files: [{ path: "SKILL.md", content: b64(emptyMd) }], sizeBytes: Buffer.byteLength(emptyMd) },
+      ])
+      .returning({ id: skills.id });
+    for (const s of [full!, empty!]) expect((await c.req("PUT", `${base}/${s.id}/agents`, { agentIds: [c.worker.id] })).statusCode).toBe(200);
+
+    // The Skills page: its row tag is "No instructions" exactly when hasInstructions is false.
+    const page = (await c.req("GET", base)).json() as Array<{ name: string; hasInstructions: boolean }>;
+    const label = (name: string) => page.find((x) => x.name === name)!.hasInstructions;
+    expect([label("brainstorming"), label("writing-plans")]).toEqual([true, false]);
+
+    // The run: the files the runner writes to the agent's skills folder, byte for byte (the runner's own
+    // test shows it writes them unchanged: session-manager.test.ts, "loads the agent's skills").
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Plan the work", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    const start = c.starts().find((s) => s.agentId === c.worker.id)!;
+    const sent = (name: string) => start.skills!.find((k) => k.name === name)!.files;
+    expect(sent("brainstorming")).toEqual([{ path: "SKILL.md", content: b64(fullMd) }]);
+    expect(sent("writing-plans")).toEqual([{ path: "SKILL.md", content: b64(emptyMd) }]);
+    for (const name of ["brainstorming", "writing-plans"]) expect(!skillInstructions(sent(name)).empty).toBe(label(name));
+
+    // The CEO's list says the same, so a CEO no longer has to guess which skills are empty.
+    const asCeo = await c.mcp(start.runId, c.ceo.id);
+    const listed = JSON.parse(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "list" } }))) as Array<{ name: string; instructions: string }>;
+    await asCeo.close();
+    expect(Object.fromEntries(listed.filter((s) => s.name === "brainstorming" || s.name === "writing-plans").map((s) => [s.name, s.instructions]))).toEqual({ brainstorming: "yes", "writing-plans": "none" });
+  });
+
   it("lets the CEO give and take skills, and tells the owner", async () => {
     const c = (ctx = await setup());
     await c.req("POST", `/api/companies/${c.company.id}/skills`, { from: "written", name: "triage", description: "Sorts bug reports.", body: "Steps." });
@@ -366,7 +404,7 @@ describe("skills library (R71)", () => {
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "triage", agent: "engineer" } }))).toBe("Engineer has the triage skill from their next run.");
     // The library also carries Boss Man's built-in skills (BOS-2631); this checks the one added here.
     const listed = JSON.parse(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "list" } }))) as Array<{ name: string }>;
-    expect(listed.filter((s) => s.name === "triage")).toEqual([{ name: "triage", description: "Sorts bug reports.", agents: ["Engineer"] }]);
+    expect(listed.filter((s) => s.name === "triage")).toEqual([{ name: "triage", source: "Written here", description: "Sorts bug reports.", instructions: "yes", agents: ["Engineer"] }]);
     expect(await asCeo.callTool({ name: "skills", arguments: { action: "give", skill: "nope", agent: "Engineer" } })).toMatchObject({ isError: true });
     await asCeo.callTool({ name: "skills", arguments: { action: "take", skill: "triage", agent: "Engineer" } });
     await asCeo.close();

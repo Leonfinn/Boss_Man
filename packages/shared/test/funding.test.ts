@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -9,7 +9,7 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(CONNECT_OPTIONS.filter((o) => o.id === "other").map((o) => o.provider)).toEqual(["gateway"]);
     // Each provider's plan comes straight before its API key, so neither is set apart.
     const ids = CONNECT_OPTIONS.map((o) => o.id);
-    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "other"]);
+    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "google-plan", "other"]);
   });
 
   it("every plan that needs a command has steps with a link, and the plans with no value say how to sign in", () => {
@@ -106,6 +106,43 @@ describe("modelFitProblem (BOS-477)", () => {
     expect(isClaudeModel("claude-opus-4-5")).toBe(true);
     expect(isClaudeModel("synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
   });
+
+  it("serves Ollama Cloud models (ollama-cloud/…) on the Ollama account (BOS-3526)", () => {
+    // The live shapes: Freddy ran ollama-cloud/kimi-k3.1-pro on the Ollama account (BOS-3377), and the owner
+    // picked Ollama Cloud/Mistral Large on the same account. Both are Ollama's, not OpenRouter's.
+    for (const model of ["ollama-cloud/kimi-k3.1-pro", "ollama-cloud/mistral-large-4", "ollama-cloud/llama3.3-70b"]) {
+      expect(modelFitProblem("opencode", "ollama", model)).toBeNull();
+      expect(modelProvider(model)).toBe("ollama");
+    }
+    // Another provider's prefix is still not Ollama's, and an Ollama Cloud model is not Anthropic's.
+    expect(modelFitProblem("opencode", "ollama", "openrouter/auto")).toContain("Ollama");
+    expect(modelFitProblem("opencode", "anthropic", "ollama-cloud/mistral-large-4")).toContain("Claude models only");
+    // A Claude or OpenAI model may be proxied by a gateway, so it isn't one provider's alone; only Ollama and
+    // Synthetic are exclusive catalogues.
+    expect(modelProvider("claude-opus-4-5")).toBeNull();
+    expect(modelProvider("anthropic/claude-sonnet-4")).toBeNull();
+    expect(modelProvider("synthetic/hf:x")).toBe("synthetic");
+    expect(modelProvider("deepseek/deepseek-v4")).toBeNull();
+  });
+
+  it("claims a model by its prefix only, never a bare name, so OpenAI and Bedrock agents still fit (BOS-3526)", () => {
+    // modelProvider says which account is the model's ALONE. A bare OpenAI or Bedrock id is claimed by its own
+    // provider's list, not Ollama's, so it must not be attributed to Ollama (the review regression: gpt-5 on an
+    // OpenAI account was refused as "Ollama's model").
+    for (const model of ["gpt-5", "gpt-5-codex", "o3", "o4-mini", "codex-mini", "deepseek-chat", "us.anthropic.claude-sonnet-4"]) {
+      expect(modelProvider(model)).toBeNull();
+    }
+    // A bare Ollama name is still served by an Ollama account (modelFitProblem's rule), it just isn't claimed.
+    expect(modelFitProblem("opencode", "ollama", "qwen3:8b")).toBeNull();
+    expect(modelProvider("qwen3:8b")).toBeNull();
+    // The explicit Ollama prefixes are claimed.
+    expect(modelProvider("ollama/qwen3:8b")).toBe("ollama");
+    expect(modelProvider("ollama-cloud/mistral-large-4")).toBe("ollama");
+    // A bare OpenAI model on an OpenAI account is accepted; on codex too.
+    expect(modelFitProblem("codex", "openai", "gpt-5")).toBeNull();
+    expect(modelFitProblem("codex", "openai", "o3")).toBeNull();
+    expect(modelFitProblem("opencode", "bedrock", "us.anthropic.claude-sonnet-4")).toBeNull();
+  });
 });
 
 describe("harnessLoadsSkills (BOS-2354)", () => {
@@ -118,9 +155,10 @@ describe("harnessLoadsSkills (BOS-2354)", () => {
     expect(harnessLoadsSkills("codex")).toBe(false);
   });
 
-  it("agrees with the harness list: every harness except Codex loads skills", () => {
+  it("agrees with the harness list: every harness except Codex and Antigravity loads skills", () => {
+    // Antigravity (BOS-3379) gets no skills: agy's plugin and skill folders are its own, and nothing is written into them.
     for (const { value } of HARNESSES) {
-      expect(harnessLoadsSkills(value), value).toBe(value !== "codex");
+      expect(harnessLoadsSkills(value), value).toBe(value !== "codex" && value !== "antigravity");
     }
   });
 

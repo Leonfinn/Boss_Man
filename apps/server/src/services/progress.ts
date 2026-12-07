@@ -9,7 +9,8 @@ import { ageWords, readWatchdogSettings, ruleFor, type ReviewSlot, type Watchdog
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, reviewRequests, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
-import type { AlertInput } from "./alert-ladder.js";
+import { USAGE_OR_AUTH_OUTCOME, type AlertInput } from "./alert-ladder.js";
+import { accountUsedUp, heldWords } from "./account-used-up.js";
 import { activeRows, endedNormallySql, latestRows, REVIEW_REASON, reviewAskPattern, roundStartedAt, wakeReviewers, type Notify } from "./review-kinds.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 
@@ -44,6 +45,7 @@ export type ProgressDeps = {
 
 export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
   const result = { steered: 0, flagged: 0, reviewsMoved: 0, unproven: 0 };
+  const usedUp = accountUsedUp(db, { now: () => t, alert: deps.alert });
   const companyRows = await db.select({ id: companies.id, watchdog: companies.watchdog }).from(companies).where(eq(companies.paused, false));
   const settings = new Map(companyRows.map((c) => [c.id, readWatchdogSettings(c.watchdog)]));
   const active = (companyId: string) => settings.get(companyId)?.progressContract === true;
@@ -117,12 +119,20 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
     const roundStart = (await roundStartedAt(db, ticket.id)) ?? ticket.createdAt;
     for (const r of activeRows(await latestRows(db, ticket.id))) {
       if (!r.reviewerAgentId) continue;
-      // Runs that ended after the review was asked for, on a wake that named this ticket.
+      // BOS-3701: a reviewer whose account is used up isn't withholding a verdict. The review waits for the reset, and
+      // its line goes on the account's card, naming the account, not the reviewer.
+      const hold = await usedUp.holdFor(r.reviewerAgentId, t);
+      if (hold) {
+        await usedUp.noteHeld(ticket.companyId, hold, `"${ticket.title}": its ${r.kind} review waits because ${heldWords(hold)}.`);
+        continue;
+      }
+      // Runs that ended after the review was asked for, on a wake that named this ticket. A run the account refused for a
+      // usage limit or a login problem never got to look, so it isn't a missed verdict either (BOS-3701).
       const [silent] = await db
         .select({ n: sql<number>`count(distinct ${runs.id})::int` })
         .from(runs)
         .innerJoin(wakes, eq(wakes.runId, runs.id))
-        .where(and(eq(runs.agentId, r.reviewerAgentId), isNotNull(runs.endedAt), endedNormallySql(runs.outcome), sql`${runs.startedAt} >= ${roundStart}`, eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id))));
+        .where(and(eq(runs.agentId, r.reviewerAgentId), isNotNull(runs.endedAt), endedNormallySql(runs.outcome), sql`${runs.outcome} !~* ${USAGE_OR_AUTH_OUTCOME.source}`, sql`${runs.startedAt} >= ${roundStart}`, eq(wakes.reason, REVIEW_REASON), like(wakes.note, reviewAskPattern(ticket.id))));
       if ((silent?.n ?? 0) < 2) continue;
       const [from] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, r.reviewerAgentId));
       const rule = ruleFor(await effectivePolicy(db, ticket), ticket.risk);

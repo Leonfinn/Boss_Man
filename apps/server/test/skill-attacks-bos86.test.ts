@@ -144,8 +144,9 @@ describe("B5: the owner's own add-a-skill form is logged and marked", () => {
 });
 
 describe("B6: the review is capped and a proposal too big to read is refused", () => {
-  it("a draft over the per-file cap is refused", async () => {
+  // BOS-3827: the per-file 200 KB cap is gone (the tool reads a file in pages); a first install is still capped at 1 MB in all.
+  it("a first install over 1 MB in all is refused", async () => {
     const c = (ctx = await setup());
-    await expect(c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "draft", files: [f("SKILL.md", md("x".repeat(300_000)))], why: "x", agentIds: [c.worker.id] })).rejects.toThrow(/too big/);
+    await expect(c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "draft", files: [f("SKILL.md", md("x".repeat(1_000_001)))], why: "x", agentIds: [c.worker.id] })).rejects.toThrow(/too big/);
   });
 });
