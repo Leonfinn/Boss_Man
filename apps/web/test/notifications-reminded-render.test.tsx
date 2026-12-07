@@ -53,7 +53,7 @@ describe.skipIf(!browser || !server)("BOS-3724 a reminded card's row in a real b
         expect(o.sw, JSON.stringify(o)).toBeLessThanOrEqual(o.cw);
         const row = page.locator("li.card", { has: reminded });
         // styles.css is applied: its `.card` rule gives the row padding (an unstyled page would measure 0).
-        const pad = await row.evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
+        const pad = await row.evaluate((el: Element) => parseFloat(getComputedStyle(el).paddingLeft));
         expect(pad, "the .card rule from styles.css is applied").toBeGreaterThan(0);
         const [r, t, b] = [await row.boundingBox(), await reminded.boundingBox(), await row.getByRole("button", { name: "Mark read", exact: true }).boundingBox()];
         expect(r && t && b).toBeTruthy();
