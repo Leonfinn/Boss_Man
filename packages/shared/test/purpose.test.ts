@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AGENT_TEMPLATES } from "../src/agent-templates.js";
+import { effectiveToggles, effectiveValues, purposeChangesFrom, PURPOSE_TOGGLES } from "../src/purpose.js";
 import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, REVIEW_WORDING, reviewWording, starterRolesFor, toggleChanges } from "../src/purpose.js";
 
 describe("review wording by purpose (BOS-3261)", () => {
@@ -70,6 +71,55 @@ describe("company purpose presets (BOS-3256)", () => {
 
 // BOS-3258: the starter team a new company is offered after its purpose. The four base roles plus the purpose's own
 // extra roles from the spec's B table row "Starter team adds".
+describe("the real state of each toggle (BOS-3941)", () => {
+  // A company that never picked a purpose but runs a merge train (the owner's screenshot, 7 Dec).
+  const unset = effectiveToggles({ purpose: null, stored: null, mergeTrainOn: true });
+
+  it("shows the merge train On when the server-wide switch is on, whatever is stored, with purpose set or not", () => {
+    expect(unset.mergeTrain).toMatchObject({ value: true, source: "merge-train-setting", editable: false });
+    expect(unset.mergeTrain.where).toContain("Settings → Server and runner → Limits and checks");
+    // The stored Off from the Code preset must not hide a train that is on.
+    expect(effectiveToggles({ purpose: "code", stored: presetToggles("code"), mergeTrainOn: true }).mergeTrain.value).toBe(true);
+    expect(effectiveToggles({ purpose: "code", stored: { ...presetToggles("code"), mergeTrain: true }, mergeTrainOn: false }).mergeTrain.value).toBe(false);
+  });
+
+  it("with no purpose, each box shows what the behaviour really does, not the stored table", () => {
+    expect(unset.setupCodeSteps).toMatchObject({ value: true, source: "built-in", editable: false });
+    expect(unset.documentsCloseWithoutRepo.value).toBe(false);
+    // Boss Man applies the usability gate to no-code tickets only once a purpose is set, so the box reads Off (DEFAULT_TOGGLES says On).
+    expect(DEFAULT_TOGGLES.usabilityGateNoCode).toBe(true);
+    expect(unset.usabilityGateNoCode).toMatchObject({ value: false, source: "built-in" });
+    expect(unset.hireRolesFirst.value).toEqual([]);
+    expect(unset.codeRules.value).toBe(false);
+    for (const k of PURPOSE_TOGGLES.filter((x) => x !== "mergeTrain")) expect(unset[k].editable).toBe(false);
+  });
+
+  it("says plainly that a toggle nothing reads yet changes nothing today", () => {
+    for (const k of ["decisionRecords", "infraReviewOffered"] as const) {
+      expect(unset[k].source).toBe("not-read");
+      expect(unset[k].where).toContain("does nothing today");
+    }
+  });
+
+  it("with a purpose set, the boxes show the stored values and can be changed", () => {
+    const s = effectiveToggles({ purpose: "documents", stored: { ...presetToggles("documents"), codeRules: true }, mergeTrainOn: false });
+    expect(s.codeRules).toMatchObject({ value: true, source: "stored", editable: true });
+    expect(s.setupCodeSteps.value).toBe(false);
+    expect(s.hireRolesFirst.value).toEqual(["Writer", "Researcher"]);
+  });
+
+  it("lists a purpose's changes from the real state, and leaves the merge train out", () => {
+    const { changes, kept } = purposeChangesFrom(unset, presetToggles("code"));
+    const names = changes.map((c) => c.toggle);
+    // Not set → Code really turns the usability gate On, and the preset's merge train Off is never offered.
+    expect(names).toContain("usabilityGateNoCode");
+    expect(changes.find((c) => c.toggle === "usabilityGateNoCode")).toMatchObject({ from: false, to: true });
+    expect(names).not.toContain("mergeTrain");
+    expect(kept).toEqual([expect.objectContaining({ toggle: "mergeTrain", value: true })]);
+    expect(effectiveValues(unset).mergeTrain).toBe(true);
+  });
+});
+
 describe("starter team roles (BOS-3258)", () => {
   it("names real hire templates, so no role on the card points at a missing template", () => {
     const ids = new Set(AGENT_TEMPLATES.map((t) => t.id));

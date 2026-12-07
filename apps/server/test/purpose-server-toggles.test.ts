@@ -76,23 +76,30 @@ describe("mergeToggles", () => {
 
 describe("presetChangeLine", () => {
   it("names every toggle a purpose would change from today's behaviour, in the table's order", () => {
-    expect(presetChangeLine("code", null)).toBe(
-      "Owner picked the purpose Code on git; toggles changed: hireRolesFirst None → Senior Developer, QA, Security Reviewer, Release Manager, codeRules Off → On, codeLessonSkills Off → On, decisionRecords Off → On",
+    // BOS-3941: a company with no purpose really has the usability gate off for no-code tickets, so Code turns it on (and says so).
+    expect(presetChangeLine("code", null, null, false)).toBe(
+      "Owner picked the purpose Code on git; toggles changed: hireRolesFirst None → Senior Developer, QA, Security Reviewer, Release Manager, usabilityGateNoCode Off → On, codeRules Off → On, codeLessonSkills Off → On, decisionRecords Off → On",
     );
   });
 
   it("writes off-going toggles in plain words too", () => {
-    expect(presetChangeLine("documents", undefined)).toBe(
-      "Owner picked the purpose Documents and wiki; toggles changed: setupCodeSteps On → Off, hireRolesFirst None → Writer, Researcher, documentsCloseWithoutRepo Off → On",
+    expect(presetChangeLine("documents", undefined, undefined, false)).toBe(
+      "Owner picked the purpose Documents and wiki; toggles changed: setupCodeSteps On → Off, hireRolesFirst None → Writer, Researcher, documentsCloseWithoutRepo Off → On, usabilityGateNoCode Off → On",
     );
   });
 
   it("is a no-change line when the company already has the same toggles", () => {
-    expect(presetChangeLine("code", presetToggles("code"))).toBe("Owner picked the purpose Code on git; no toggle changed");
+    expect(presetChangeLine("code", presetToggles("code"), "code", false)).toBe("Owner picked the purpose Code on git; no toggle changed");
+  });
+
+  it("never lists the merge train: a purpose does not change that server-wide switch, whatever the stored flag says", () => {
+    // Fails on the old code, which compared the stored mergeTrain (Off) with the preset and the live switch was ignored.
+    expect(presetChangeLine("code", { ...presetToggles("code"), mergeTrain: true }, "code", false)).toBe("Owner picked the purpose Code on git; no toggle changed");
+    expect(presetChangeLine("code", presetToggles("code"), "code", true)).toBe("Owner picked the purpose Code on git; no toggle changed");
   });
 
   it("reports only what differs between the company as it is and the purpose", () => {
-    const line = presetChangeLine("documents", presetToggles("code"));
+    const line = presetChangeLine("documents", presetToggles("code"), "code", false);
     expect(line).toContain("setupCodeSteps On → Off");
     expect(line).toContain("hireRolesFirst Senior Developer, QA, Security Reviewer, Release Manager → Writer, Researcher");
     expect(line).toContain("documentsCloseWithoutRepo Off → On");
@@ -108,13 +115,13 @@ describe("presetChangeLine", () => {
 
   it("treats a list in a different order as a change", () => {
     const before = { ...presetToggles("documents"), hireRolesFirst: ["Researcher", "Writer"] };
-    expect(presetChangeLine("documents", before)).toBe(
+    expect(presetChangeLine("documents", before, "documents", false)).toBe(
       "Owner picked the purpose Documents and wiki; toggles changed: hireRolesFirst Researcher, Writer → Writer, Researcher",
     );
   });
 
   it.each(PURPOSE_IDS)("gives every purpose a line with its label (%s)", (purpose) => {
-    const line = presetChangeLine(purpose, null);
+    const line = presetChangeLine(purpose, null, null, false);
     expect(line).toMatch(/^Owner picked the purpose .+; (toggles changed: .+|no toggle changed)$/);
     expect(line).not.toContain("Not set");
   });

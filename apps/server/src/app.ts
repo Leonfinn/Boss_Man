@@ -2030,7 +2030,7 @@ export async function buildApp(opts: AppOptions) {
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
       const purposePatch =
         purpose !== undefined
-          ? { purpose, purposeToggles: presetToggles(purpose) }
+          ? { purpose, purposeToggles: { ...presetToggles(purpose), mergeTrain: await checkQueueSvc.train() } } // BOS-3941: the merge train is a server-wide switch a purpose doesn't change, so the stored flag keeps what is really on
           : purposeToggles !== undefined
             ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
             : {};
@@ -2064,7 +2064,7 @@ export async function buildApp(opts: AppOptions) {
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
-      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles), detail: { purpose } });
+      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, await checkQueueSvc.train()), detail: { purpose } });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
@@ -2093,7 +2093,9 @@ export async function buildApp(opts: AppOptions) {
       // Retired agents (R62) only show on the Agents page, so they can't be given new work.
       const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
-      return rows.map((c) => ({ ...c, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
+      const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
+      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.
