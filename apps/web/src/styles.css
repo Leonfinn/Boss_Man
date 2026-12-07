@@ -486,9 +486,12 @@ p { margin: 0; }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
 .fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }
-/* BOS-3600: the name wraps instead of being cut, since a 200 px lane cut even "Changelog page" and a touch screen has no tooltip.
-   The badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px. */
+/* BOS-3600: the badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px.
+   BOS-3880: back to the compact card (BOS-1157): the name is cut, not wrapped. `.cut2` keeps it to one line with "…", or two
+   when one line cannot show ~14 characters; either way the rest is cut with "…" and the full name is in the tooltip and the
+   card's expand arrow. The expanded card shows the full name, wrapping where it needs to. */
 .fchip > span { min-width: 0; overflow-wrap: anywhere; }
+.fchip > span.cut2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 a.fchip { text-decoration: none; }
 a.fchip:hover > span { text-decoration: underline; }
 .fchip b { flex: none; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
