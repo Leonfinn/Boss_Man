@@ -390,8 +390,12 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
         await setScroll(page, { y: 0, left: 0 });
         const r = await wheel(page, p.x, p.y, Array.from({ length: 6 }, (_, i) => ({ dx: i % 2 ? 0 : 1, dy: 60 })));
         // Every tick must reach the page, not just the purely vertical ones: before BOS-1915 the
-        // ones with a sideways pixel went to the board and the page moved half as far.
-        expect(r.moved.y, `gesture over ${area} (${r.under}) should scroll the page as far as a straight-down one`).toBeGreaterThanOrEqual(straight.moved.y - 1);
+        // ones with a sideways pixel went to the board and the page moved half as far. A diverted
+        // tick costs a whole tick (60 CSS px, ~150 px delivered), so the shortfall that matters is
+        // in the hundreds. Allow a small margin for scroll quantization: the browser rounds each
+        // gesture's delivered distance, and on a starved runner two gestures of the same six ticks
+        // land a couple of pixels apart (338 against 340, 7 Dec, BOS-3828 flake).
+        expect(r.moved.y, `gesture over ${area} (${r.under}) should scroll the page as far as a straight-down one`).toBeGreaterThanOrEqual(straight.moved.y - 4);
         expect(r.moved.left, `gesture over ${area} must not move the board sideways`).toBe(0);
       }
     } finally {
