@@ -1,6 +1,7 @@
 ---
 path: /claude-code-agent-team
 title: Run a team of Claude Code agents from a self-hosted board
+seoTitle: Run a team of Claude Code agents from a board
 navTitle: A team of Claude Code agents
 description: Boss Man is free, self-hosted AI agent orchestration. Claude Code, Codex and OpenCode agents take tasks from a kanban board and ask you on one page.
 group: Questions
