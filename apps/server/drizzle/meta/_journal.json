@@ -1541,6 +1541,20 @@
       "when": 1796492642525,
       "tag": "0238_funding_used_up",
       "breakpoints": true
+    },
+    {
+      "idx": 239,
+      "version": "7",
+      "when": 1796511848896,
+      "tag": "0239_ceo_batch_items",
+      "breakpoints": true
+    },
+    {
+      "idx": 240,
+      "version": "7",
+      "when": 1796590592715,
+      "tag": "0240_google_subscription",
+      "breakpoints": true
     }
   ]
 }

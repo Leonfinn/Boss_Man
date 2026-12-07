@@ -27,8 +27,10 @@ const why = (what: string, e?: unknown) => {
   process.stderr.write(`real-page: ${what}${msg ? `: ${msg}` : ""} (TMPDIR length ${(process.env.TMPDIR ?? "").length}, HOME ${process.env.HOME ?? "unset"})\n`);
 };
 
-export async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
+/** `scrollbars: true` draws real scrollbars, as on the owner's screens (headless Chromium hides them by default). */
+export async function launch(opts: { scrollbars?: boolean } = {}): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string; args?: string[]; ignoreDefaultArgs?: string[] }) => Promise<Browser> };
+  const ignoreDefaultArgs = opts.scrollbars ? ["--hide-scrollbars"] : [];
   try {
     chromium = createRequire(import.meta.url)("playwright").chromium;
   } catch (e) {
@@ -44,7 +46,7 @@ export async function launch(): Promise<Browser | null> {
         // --disable-crash-reporter + --crash-dumps-dir: in the fenced job Chromium's crashpad handler dies with
         // "--database is required" (no crash folder it can resolve), taking the browser with it (BOS-1095 gate log).
         const args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`];
-        return await chromium.launch(executablePath ? { executablePath, args } : { args });
+        return await chromium.launch(executablePath ? { executablePath, args, ignoreDefaultArgs } : { args, ignoreDefaultArgs });
       } catch (e) {
         why(`chromium launch failed (${executablePath ?? "playwright default"}, try ${attempt})`, e);
         if (/doesn't exist/.test(String((e as Error)?.message))) break;

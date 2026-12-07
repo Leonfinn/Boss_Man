@@ -47,6 +47,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -392,6 +393,11 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.quota":
         await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
         return [];
+      case "runner.antigravity": {
+        // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
+        const r = await funding.recordAntigravity(runner.id, event, tx);
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+      }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
         // rows are dedupe-keyed by request id, so re-running it on the resend is harmless.
@@ -740,6 +746,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
+    },
+    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
+    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+      onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;
