@@ -50,7 +50,7 @@ const PROFILES = [
   { name: "safari-1550", width: 1550, height: 1000, touch: false, ratio: 1 },
 ];
 
-const waitTitles = async (page: any) => page.evaluate(() => [...document.querySelectorAll("#mq-panel-merges article.mq-item")].map((a: Element) => a.textContent ?? ""));
+const waitTitles = async (page: any) => page.evaluate(() => [...document.querySelectorAll("#mq-panel-merges [data-waiting-list] article.mq-item")].map((a: Element) => a.textContent ?? ""));
 
 describe.skipIf(!can)("Merge queue search box (BOS-3944, real page)", () => {
   for (const p of PROFILES) {

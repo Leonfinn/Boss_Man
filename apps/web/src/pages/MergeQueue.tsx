@@ -404,7 +404,7 @@ export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1,
       {!rows.length ? (
         filtered ? <NothingMatches onClear={onClearFilter ?? (() => {})} /> : <p className="muted">No approved work is waiting to merge.</p>
       ) : (
-        <div className="mq-list">
+        <div className="mq-list" data-waiting-list="true">
           {rows.map((r, i) => {
             const s = rowState(r);
             const edge = r.actor === "owner" ? " need" : s.tone === "red" ? " stuck" : "";
