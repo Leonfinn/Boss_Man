@@ -73,7 +73,7 @@ When several tickets are ready and only some can start now, order them by what t
 ## Steps
 1. List the open tickets and their waits-on links. A ticket other tickets wait on is on the critical path; a ticket nothing waits on is not.
 2. Give the longest chain's first ticket to the first free agent who can do it. A short chain that finishes early helps nobody if a long chain starts late.
-3. Within one chain, hand out only the next ticket. The later ones stay Blocked on a waits-on link until their turn (see the skill queued-lane-tickets-stay-blocked).
+3. Within one chain, hand out only the next ticket. The later ones wait in Backlog on a waits-on link until their turn (see the skill queued-lane-tickets-stay-blocked).
 4. Put urgent fixes ahead only when something is live and broken for the owner now. A feeling of urgency is not a reason.
 5. Say why in one line on the first ticket: "Starts first: three tickets wait on it."
 
@@ -84,14 +84,14 @@ When several tickets are ready and only some can start now, order them by what t
   },
   {
     name: "queued-lane-tickets-stay-blocked",
-    description: "When one agent gets a queue of tickets, only the next one is Ready. The rest are Blocked with a waits-on link so they are not flagged as stalled.",
+    description: "When one agent gets a queue of tickets, only the next one is Ready. The rest wait in Backlog with a waits-on link, so they are not flagged as stalled and the Blocked column holds only real waits.",
     templates: ["ceo"],
-    body: `# Queued tickets stay blocked
+    body: `# Queued tickets wait in Backlog with a link
 
 An agent works one ticket at a time, and a Ready ticket nobody has started looks stalled to the watchdog and to the owner. So a queue is written as a chain, not as a pile.
 
 ## Rule
-- Only the next ticket of a lane is Ready (or In progress). Every later ticket in that lane is Blocked, with a waits-on link to the ticket before it.
+- Only the next ticket of a lane is Ready (or In progress). Every later ticket in that lane stays in Backlog, with a waits-on link to the ticket before it. Blocked is for work that was started and now waits, not for a queue nobody has begun.
 - When a ticket finishes, the next one wakes by itself through that link. Do not move it by hand and do not nudge for it.
 
 ## Steps when you plan a lane

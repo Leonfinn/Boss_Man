@@ -922,7 +922,7 @@ describe("BOS-3036: replacing a build's criteria keeps its checks, matched by th
 });
 
 describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog, not Blocked", () => {
-  it("create_ticket checksCriterion with waitsOn on an unmerged ticket: Backlog with the link; a plain waitsOn ticket is still Blocked", async () => {
+  it("create_ticket checksCriterion with waitsOn on an unmerged ticket: Backlog with the link; a plain waitsOn ticket waits in Backlog too (BOS-3890)", async () => {
     const c = await setup();
     const [build] = await c.db.insert(tickets).values({ companyId: c.co.company.id, projectId: c.project.id, title: "Unmerged build", systemState: "in_progress", assigneeAgentId: c.other.id }).returning();
     const made = await c.create(c.dev.id, { checksCriterion: { ticket: c.parent.id, criterion: 2 }, waitsOn: build!.id });
@@ -930,10 +930,10 @@ describe("BOS-3886: a check ticket that waits on another ticket waits in Backlog
     const check = await c.row(made.id!);
     expect(check.systemState).toBe("backlog");
     expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, check.id))).map((d) => [d.blockerTicketId, d.until])).toEqual([[build!.id, "merged"]]);
-    // Not widened: any other ticket created waiting on an open ticket is held in Blocked as before.
+    // BOS-3890 widened it: any other ticket created waiting on an open ticket is work nobody started, so it waits in Backlog too.
     const plain = await c.create(c.dev.id, { title: "Plain follow-up after the build", noCode: false, waitsOn: build!.id });
     expect(plain.isError, plain.text).toBe(false);
-    expect((await c.row(plain.id!)).systemState).toBe("blocked");
+    expect((await c.row(plain.id!)).systemState).toBe("backlog");
   });
 
   it("the one-time pass moves a Blocked check that only waits on a ticket to Backlog, leaves the others, and never moves one twice", async () => {

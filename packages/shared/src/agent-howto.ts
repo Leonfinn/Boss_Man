@@ -23,12 +23,12 @@ export const QUICK_CHECK_TIME_TEXT = `A quick check takes about ${Math.round(QUI
  */
 export const HOW_TO_WAIT =
   "How to wait: pick the first that fits what you wait for. " +
-  "(1) Another ticket: update_ticket waitsOn (until merged, the default, or done), then move yours to Blocked; a note is not a waits-on link." +
+  "(1) Another ticket: update_ticket waitsOn (until merged, the default, or done); a note is not a waits-on link. Work nobody has started stays in Backlog with the link and Boss Man starts it when the link is met; work you already started that now waits moves to Blocked with the link. " +
   "(2) The owner: raise_decision with blocksTicketId. " +
   "(3) Something Boss Man records (a reply, a ticket changing state, a merge, a check result, a card answered): schedule_check with waitFor; its time is only the deadline, and you are not woken just to look. " +
   `(4) An outside service or a known time Boss Man cannot see: Blocked with blocked_until at most ${BLOCKED_DATE_MAX_DAYS} days ahead and a blocked_reason, or for a longer wait Backlog with blocked_until as its re-check date (up to ${BLOCKED_UNTIL_MAX_DAYS} days); a time-only schedule_check needs outside, one line saying what Boss Man cannot see. ` +
   `(5) Your own next batch of work: schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MINUTES} minutes after a run that made progress. ` +
-  "Unfinished work that only waits is Blocked, never In progress. Finished work goes to review and stays there, even while it waits on another ticket.";
+  "Started work that only waits is Blocked, never In progress. Finished work goes to review and stays there, even while it waits on another ticket.";
 
 /**
  * How to run your check. Before review: the project's typecheck and the tests you added or changed, by path. During the work:

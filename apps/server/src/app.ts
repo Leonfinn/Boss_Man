@@ -127,6 +127,8 @@ import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
 import { parkWaitingChecks, splitStuckWatches } from "./services/after-merge-check-tickets.js";
+import { openBlockers } from "./services/ticket-links.js";
+import { parkNeverStartedWaiters } from "./services/park-waiting-tickets.js";
 import { landingTurnAlertSweep, usualCiWait, usualMergeCheck } from "./services/landing-turn-eta.js";
 import { softHold } from "./services/deploy-wait-hold.js";
 import { checkGate } from "./services/check-gate.js";
@@ -1085,6 +1087,7 @@ export async function buildApp(opts: AppOptions) {
     eventChecks: async () => {
       await splitStuckWatches(db, work, { log: (line) => app.log.info(line) });
       await parkWaitingChecks(db, { log: (line) => app.log.info(line) }); // BOS-3886
+      await parkNeverStartedWaiters(db, { log: (line) => app.log.info(line) }); // BOS-3890
       await watchingSweep(db, { now: opts.now, log: (line) => app.log.info(line) });
       return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId) => work.updateTicket(ticketId, { state: "done", outcome: "completed", overLimit: true }) });
     },
@@ -1176,8 +1179,9 @@ export async function buildApp(opts: AppOptions) {
     branchHead: opts.branchHead ?? ((ticketId) => review.head(ticketId)),
   });
   const work = workService(db, {
-    // A blocked ticket wakes its assignee when it is freed, not when it is assigned.
-    onAssigned: async (t) => (t.systemState === "blocked" ? null : scheduler.notify(t.assigneeAgentId!, { ticketId: t.id, reason: "assigned" })),
+    // A blocked ticket wakes its assignee when it is freed, not when it is assigned. BOS-3890: so does a Backlog ticket that
+    // waits on another ticket (a launch would refuse to start it and waste the run); the release sweep wakes it ("unblocked").
+    onAssigned: async (t) => (t.systemState === "blocked" || (t.systemState === "backlog" && (await openBlockers(db, t.id)).some((b) => b.kind === "ticket")) ? null : scheduler.notify(t.assigneeAgentId!, { ticketId: t.id, reason: "assigned" })),
     onDone: (t) => Promise.all([scheduler.onTicketDone(t.id), decisionsSvc.withdrawMergeCardsForTicket(t.id)]),
     // Back in review on code its last round already passed: that round stands, no new one (BOS-1173).
     onReview: async (t) => {
