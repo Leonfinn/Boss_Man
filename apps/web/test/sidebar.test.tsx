@@ -98,3 +98,16 @@ describe("the main menu groups (BOS-1506)", () => {
     localStorage.removeItem("bm-side-groups");
   });
 });
+
+describe("the phone Menu button's name (BOS-3842)", () => {
+  it("adds the current page when it is in the menu", () => {
+    show([], undefined, [], "wiki");
+    expect(screen.getByRole("button", { name: "Menu, Wiki" })).toBeTruthy();
+  });
+
+  it("is just \"Menu\" on a page that is not in the menu, never \"Menu, Menu\"", () => {
+    show([], undefined, [], "spend");
+    expect(screen.getByRole("button", { name: "Menu" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Menu, Menu" })).toBeNull();
+  });
+});

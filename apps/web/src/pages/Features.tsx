@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AddToShortcuts } from "../pinned-pages";
 import { NoCompany } from "../components/NoCompany";
 import { short } from "../short-date";
@@ -98,8 +98,9 @@ function EffortSelect({ f, onPatch }: { f: Feature; onPatch: Patch }) {
 }
 
 function Bar({ value, max, label }: { value: number; max: number; label: string }) {
+  // role="img": the bar is drawn, not text, so a name belongs on it (BOS-3802); a plain span may not carry aria-label.
   return (
-    <span className="bar" style={{ width: 64, display: "inline-block", verticalAlign: "middle" }} aria-label={label}>
+    <span className="bar" role="img" style={{ width: 64, display: "inline-block", verticalAlign: "middle" }} aria-label={label}>
       <span style={{ width: `${max > 0 ? Math.min(100, (value / max) * 100) : 0}%` }} />
     </span>
   );
@@ -903,7 +904,7 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
   );
 }
 
-/** A ticket that delivers this feature, described from what people asked for. */
+/** A new task's form; it sits open in the Delivery section, so it takes no focus of its own (BOS-3802). */
 function CreateTicket({ featureId, companyId, title, go }: { featureId: string; companyId: string; title: string; go: (to: string) => void }) {
   const projects = usePoll((signal) => api<Project[]>(`/api/companies/${companyId}/projects`, { signal }), 120_000, `projects-${companyId}`);
   const [projectId, setProjectId] = useState("");
@@ -1012,8 +1013,9 @@ export function TaskList({ tasks }: { tasks: FeatureTask[] }) {
       <div role="group" aria-label="Filter tasks by status" style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "6px 0" }}>
         {filters.map((f) => {
           const n = tasks.filter(f.match).length;
+          // No opacity fade on an empty chip: it took the text under 4.5:1 (BOS-3802); the count 0 already says it.
           return (
-            <button key={f.key} type="button" className="chip" aria-pressed={active.key === f.key} style={n === 0 && f.key !== "all" ? { opacity: 0.55 } : undefined} onClick={() => setPick(f.key)}>
+            <button key={f.key} type="button" className="chip" aria-pressed={active.key === f.key} onClick={() => setPick(f.key)}>
               {f.label} {n}
             </button>
           );
@@ -1042,12 +1044,25 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
   const settings = usePoll((signal) => api<FeedbackSettingsView>(`/api/companies/${companyId}/feedback-settings`, { signal }), 60_000, `fs-page-${companyId}`);
   const tree = usePoll((signal) => api<Tree>(`/api/companies/${companyId}/objectives`, { signal }), 120_000, `tree-f-${companyId}`);
   const [editing, setEditing] = useState(false);
+  // The edit form's title box takes focus when the form is drawn, so a user pressing Enter or a click on "Edit title
+  // and description" lands in it instead of at the top of the page with the side menu to tab through again (BOS-3802).
+  // Only a user action sets this; a page load never takes focus.
+  const editTitle = useRef<HTMLInputElement>(null);
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!opened.current || !editTitle.current) return;
+    opened.current = false;
+    // One task later, so a restore of the kept draft that remounts the form has settled first.
+    const id = window.setTimeout(() => editTitle.current?.focus(), 0);
+    return () => window.clearTimeout(id);
+  });
   // Title and description while editing are kept in this browser (BOS-773), queued under this
   // feature's id: reload or an update swap brings them back until saved or cancelled.
   const [fields, setFields, resetFields, fieldsRestored] = useFormDraft<{ title: string; description: string }>(`feature-edit/${id}`, { title: "", description: "" });
   const startEdit = (seed: { title: string; description: string }) => {
     // Only seed when nothing was kept; a kept draft wins so a reload doesn't reset the owner's words.
     if (!readDraftJson<{ title: string; description: string }>(`feature-edit/${id}`)) setFields(seed);
+    opened.current = true;
     setEditing(true);
   };
   // The public summary is kept in this browser as it is typed (DR-045); the draft is used only while
@@ -1115,7 +1130,7 @@ function FeaturePage({ id, companyId, go }: { id: string; companyId: string; go:
             )}
           </p>
           {editing ? (
-            <input className="title-input" aria-label="Title" value={fields.title} maxLength={200} onChange={(e) => setFields({ ...fields, title: e.target.value })} />
+            <input ref={editTitle} className="title-input" aria-label="Title" value={fields.title} maxLength={200} onChange={(e) => setFields({ ...fields, title: e.target.value })} />
           ) : (
             <h1>{f.title}</h1>
           )}
