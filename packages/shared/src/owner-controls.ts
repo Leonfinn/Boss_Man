@@ -18,7 +18,7 @@ export const OWNER_CONTROLS = {
   // On every screen: the sidebar menu, its buttons, the Save button forms share, file attach, and the
   // browser's own confirm dialog (window.confirm) that many deletes use.
   "Any screen": [
-    "Dashboard", "Decisions", "Notifications", "Chat", "Projects", "Roadmap", "Plan", "Wiki", "Features", "Feedback",
+    "Dashboard", "Decisions", "Notifications", "Chat", "Projects", "Roadmap", "Dependencies", "Wiki", "Features", "Feedback",
     "Agents", "Skills", "Runs", "Merge queue", "Scrum Master log", "Workflow report", "Engagements", "Settings",
     // BOS-2669: the chip beside a page's title (26 pages), its toast's Undo, the gone-page screen's button, the menu section.
     "Add to shortcuts", "In shortcuts", "Undo", "Remove this shortcut",
@@ -65,6 +65,8 @@ export const OWNER_CONTROLS = {
     // The git-token step's box and Check button (BOS-2823).
     "Save the token",
     "Start the runner",
+    // A second account's button: connects it without moving the CEO (BOS-3587).
+    "Set up",
     // A plan row's one click that makes its funding source and pays for the CEO (the rest is the plan's name), and
     // its busy label (BOS-2815).
     "Pay for the CEO with", "Setting up",
@@ -274,7 +276,8 @@ export const OWNER_CONTROLS = {
   "Import and export": ["Check name", "Import as a new company", "Open …"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
-  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV"],
+  // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
+  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
   Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
@@ -336,7 +339,7 @@ export const OWNER_FIELDS = {
   Board: [
     "Column name", "Title", "What problem does it solve, and for whom", "Description",
     "Done when (one acceptance criterion per line)", "Objective or milestone", "Ask the CEO to plan it", "Part of feature",
-    "Assign to", "Risk", "Project", "Assigned to", "Feature", "Spending limit per month (USD)", "At the limit",
+    "Assign to", "Risk", "Project", "Assigned to", "Feature", "Cap per month (USD)", "At the limit",
   ],
   Ticket: [
     "Filter", "Undone only", "To", "Feature", "Milestone", "Make it wait on", "Acceptance criteria, one per line",
@@ -481,8 +484,10 @@ export const OWNER_FIELDS = {
     "Order (1 is used first; leave empty to keep this account out of the list)", "Login for this account",
     // Adding or editing a funding source (BOS-1019: it lives here, not on a separate tab).
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
-    // A project's monthly spending limit (its Budget tab, BOS-1564).
-    "Spending limit per month (USD)", "At the limit",
+    // A project's monthly cap (its Budget tab, BOS-1564).
+    "Cap per month (USD)", "At the limit",
+    // The code Google shows after its sign-in page (BOS-3379).
+    "Code from Google",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
   Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
@@ -491,7 +496,7 @@ export const OWNER_FIELDS = {
 
 /** The side menu, in order (Sidebar.tsx). */
 export const OWNER_MENU = [
-  "Dashboard", "Decisions", "Notifications", "Chat", "Projects", "Roadmap", "Features", "Feedback", "Plan", "Merge queue",
+  "Dashboard", "Decisions", "Notifications", "Chat", "Projects", "Roadmap", "Features", "Feedback", "Dependencies", "Merge queue",
   "Wiki", "Agents", "Skills", "Engagements", "Runs", "Scrum Master log", "Workflow report", "Settings",
 ] as const;
 /** The tabs along the top of a screen (Settings.tsx TABS, Board.tsx PROJECT_TABS). */
@@ -511,7 +516,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Budgets", "What the provider controls"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
@@ -530,5 +535,5 @@ export const OWNER_SECTIONS = {
   "Purpose and toggles": ["Purpose", "Toggles", "Recommended setup", "Applied from this list"],
   "Import and export": ["Import a company"],
   Account: ["Change password", "Keyboard shortcuts", "Sign out other devices"],
-  Budget: ["Spending limit", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
+  Budget: ["Cap", "Pay-as-you-go spend", "On your subscriptions", "Tokens", "Costliest tasks"],
 } as const satisfies Record<string, readonly string[]>;
