@@ -262,6 +262,8 @@ describe("deploy wait (BOS-420)", () => {
     expect(card?.recommendedOption).toBe(UPDATE_NOW_ANYWAY);
     expect(card?.question).toMatch(/waiting won't free the memory; the update replaces it/);
     expect(card?.question).toMatch(/update now \(recommended\)/);
+    // BOS-3643: one name, "trial", for the time the old copy is kept.
+    expect(card?.question).toContain("(the old copy stops when the trial ends). Keep waiting, update now (recommended), or cancel the update?");
   });
 
   it("short memory that a fresh server wouldn't fix keeps 'keep waiting' as the recommendation", async () => {
@@ -489,7 +491,7 @@ describe("deploy wait (BOS-420)", () => {
     host("deployed");
     w.trialUntil = new Date(t0 + 17 * MIN).toISOString();
     expect((await svc.step())?.phase).toBe("window");
-    await expect(again()).rejects.toThrow(/is live and in its standby window/);
+    await expect(again()).rejects.toThrow(/is live and on trial; the host takes no other update until the trial ends/);
     expect(w.sent).toHaveLength(1);
   });
 

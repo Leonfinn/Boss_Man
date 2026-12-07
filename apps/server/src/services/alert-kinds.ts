@@ -49,7 +49,9 @@ export type ClearWhen =
    */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
-  | { kind: "costRepairReleased"; companyId: string };
+  | { kind: "costRepairReleased"; companyId: string }
+  /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
+  | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -71,6 +73,8 @@ export type AlertCause = {
    * last (BOS-1425), so the folded card always names the current reset time.
    */
   account?: { fundingSourceId: string; name: string; window?: string; auth?: boolean; resetsAt?: string | null };
+  /** BOS-3701: when the account's used-up period began; one card per account and period. */
+  usedUpSince?: string;
   /** The agent ids the card names, for a grouped card's text and its clean-run closer. */
   agents?: Array<string | null | undefined>;
   /** The run a stalled/self/heartbeat alert is about, when its key doesn't carry it. */
@@ -132,6 +136,12 @@ export const ALERT_KINDS = {
   // again. Boss Man already acted; the CEO hears of it and looks at the model if it repeats. One card per stopped run.
   hung_run: {
     topRung: "ceo",
+  },
+  // sweeps.ts hungRuns (BOS-3528): during an update or wrap-up drain, a run silent inside a long command (not a check script)
+  // holds the update. Boss Man doesn't stop real work early, so the CEO is told once; the run speaking or ending clears it.
+  hung_drain_command: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.runId ? [{ kind: "runActive", runId: c.runId }] : []),
   },
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
@@ -200,6 +210,23 @@ export const ALERT_KINDS = {
       if (src === "company") return c.account.auth ? ranOk(c) : [];
       return c.account.auth ? [{ kind: "accountRanOk", fundingSourceId: src }] : [{ kind: "limitReset", fundingSourceId: src }];
     },
+  },
+  // account-used-up.ts afterRun and noteHeld (BOS-3701): the provider refused a run for a usage limit, so the account's
+  // agents wait for its reset. One raise per company, account and used-up period (account-used-up.ts records each), and
+  // a later period folds into the account's card while it is still open; the stall and no-verdict sweeps add
+  // their line to it, naming the account (no title: the heading stays the first raise's "<account> is used up until <time>.
+  // N agents are waiting."). It goes to the CEO; the `_owner` row below is used instead when the CEO can't run.
+  // It closes on a clean run on the account.
+  account_used_up: {
+    topRung: "ceo",
+    groupBy: (c) => (c.companyId && c.account ? `used-up:${c.companyId}:${c.account.fundingSourceId}` : null),
+    clearWhen: (c) => (c.account ? [{ kind: "accountRanOk", fundingSourceId: c.account.fundingSourceId }] : []),
+  },
+  account_used_up_owner: {
+    topRung: "owner",
+    startsWithOwner: "no funding source has room for the CEO either, so the CEO can't take the card (BOS-3701)",
+    groupBy: (c) => (c.companyId && c.account ? `used-up-owner:${c.companyId}:${c.account.fundingSourceId}` : null),
+    clearWhen: (c) => (c.account ? [{ kind: "accountRanOk", fundingSourceId: c.account.fundingSourceId }] : []),
   },
   // loop-guards.ts reviewRound(): a review round that keeps coming back.
   review_loop: {
@@ -299,6 +326,12 @@ export const ALERT_KINDS = {
   // per company, closed by itself (costRepairReleased) once the owner applies it anyway and the held marker is gone.
   cost_repair_held: {
     topRung: "ceo",
+  },
+  // antigravity.ts / app.ts (BOS-3379): Google's agy on the runner says it is signed out, so Google agents wait. Only
+  // the owner can sign in to their Google Account, so it goes to the owner; one card per company, closed by itself
+  // (googleSignedIn) once a reading says signed in again.
+  google_signin: {
+    topRung: "owner",
   },
   // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
   // minutes. Stops at the CEO, never the owner; one card per company, closes by itself (idleSlotsGone).

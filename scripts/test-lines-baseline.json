@@ -101,7 +101,7 @@
   },
   "fixed-length-read": {},
   "hidden-stderr": {
-    "apps/netguard/netguard.test.sh": 9,
+    "apps/netguard/netguard.test.sh": 7,
     "apps/runner/test/clone-fence.test.ts": 4,
     "apps/runner/test/clone-layout.test.ts": 1,
     "apps/runner/test/fence.test.ts": 1,
@@ -121,7 +121,7 @@
     "scripts/deploy.test.sh": 6,
     "scripts/host-deployer.test.sh": 5,
     "scripts/install-deployer.test.sh": 2,
-    "scripts/install-images.test.sh": 7,
+    "scripts/install-images.test.sh": 6,
     "scripts/install.test.sh": 2,
     "scripts/negated-redirect.test.sh": 5,
     "scripts/publish-images.test.sh": 14,

@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on Proxmox
-description: Take a Proxmox server to the Boss Man web page: a new virtual machine, Docker, two files, the keys, start, and your owner account, from ready-made images.
+seoTitle: Run AI agents on Proxmox: install Boss Man in a VM
+description: Install Boss Man in a Proxmox VM or LXC container with Docker, step by step, with checks.
 group: Start here
 order: 2
 lead: This page takes you from a Proxmox server to the Boss Man web page in your browser. Boss Man runs inside a new virtual machine, from ready-made images.
@@ -35,39 +36,51 @@ Check the VM's kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newe
 
 {{> install/install-docker}}
 
-### 4. Make the folder
+### 4. Install Boss Man with one command
+
+{{> install/one-command}}
+
+The address is the VM's, not the Proxmox server's. A Proxmox backup or snapshot of the VM is a useful extra copy of the keys, because they live on the VM's disk. It does not replace the copy the command tells you to make: a copy of a running database may not restore cleanly.
+
+### 5. Make the owner account
+
+Open the link the command printed. It is `http://` and the VM's address, followed by `:3100`.
+
+{{> install/owner-account}}
+
+## Do it by hand
+
+The one command above does steps 1 to 6 below for you. Use these if you would rather run each step yourself, or if the command stops and you want to see which step it was on. When you have started Boss Man, carry on with step 5 above, "Make the owner account", with the VM's address from step 7 below.
+
+### 1. Make the folder
 
 {{> install/home-folder}}
 
-### 5. Get the files
+### 2. Get the files
 
 {{> install/get-the-files}}
 
-### 6. Pick a registry (you can skip this)
+### 3. Pick a registry (you can skip this)
 
 {{> install/pick-a-registry}}
 
-### 7. Make the keys
+### 4. Make the keys
 
 {{> install/make-the-keys}}
 
-A Proxmox backup or snapshot of the VM is a useful extra copy, because the key volumes live on the VM's disk. It does not replace the two copies above: a copy of a running database may not restore cleanly.
-
-### 8. Let other computers reach it
+### 5. Let other computers reach it
 
 {{> install/let-others-reach-it}}
 
-### 9. Start Boss Man
+### 6. Start Boss Man
 
 {{> install/start}}
 
-### 10. Make the owner account
+### 7. Find the address
 
 {{> install/find-the-address}}
 
 This is the VM's address, not the Proxmox server's.
-
-{{> install/owner-account}}
 
 {{> install/after-the-install}}
 

@@ -15,7 +15,7 @@ import type { runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
-import { CI_TIMING } from "./ci-publish.js";
+import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -30,6 +30,7 @@ import { leftLineSince, lineEvent, type HoldReason } from "./merge-line.js";
 import { priorityGroup } from "./priority-group.js";
 import { CHECK_WAIT_LABEL, GITHUB_WAIT_LABEL, createHold, ensureFaultHold, ensureSystemHold, mergeHolds, mergeWaits, openHold } from "./review-holds.js";
 import { releaseWindowHold } from "./release-window.js";
+import { overlapLinkBlockers } from "./overlap-hold.js";
 import { CARRIED_NOTE_PREFIX, type TurnWait } from "./merge-queue.js";
 import type { notificationsService } from "./notifications.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -56,7 +57,7 @@ export type ReviewDeps = {
     /** A ticket's merge commit is on main: frees the tickets that wait on it "until merged" (BOS-989). */
     onMerged?: (ticketId: string) => Promise<unknown>;
     /** BOS-1070: shorter CI waits for tests. */
-    ciTiming?: Partial<typeof CI_TIMING>;
+    ciTiming?: Partial<CiTiming>;
     /** Ends a check job with a reason and stops it on the runner if it runs (the check dispatcher's cancel). Used to drop a merge check left over from before a restart. */
     cancelCheck?: (jobId: string, reason: string) => Promise<unknown>;
     /** BOS-1435: checks the company can run at once (runner plus ready check workers); the merge train's seats. Absent: the slots setting. */
@@ -364,7 +365,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         .returning({ id: decisions.id });
       if (d) await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d.id, actor: { type: "system" } });
     }
-    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself (BOS-733); the ticket stays in review, so don't move it.`;
+    const text = `The review of "${t.title}" was approved, but its branch also carries unmerged work from ${names}. Nothing was merged: ${names} must merge first. Once ${carried.length > 1 ? "those tickets have" : "it has"}, Boss Man starts this merge again by itself; the ticket stays in review, so don't move it.`;
     const delivered = await tellAgent(t, text, "carried work").catch(() => null);
     return { outcome: "carried" as const, delivered, detail };
   }
@@ -663,11 +664,24 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * own waits-on link, or an open ticket marked as fixing the merge check) goes into "Passed, held" on it. Nothing
    * is checked, nothing goes back to the author, no loop failure is counted and no card is raised; the hold is
    * released by itself once that ticket is merged and live. Null when nothing holds it.
+   *
+   * BOS-3747: `afterFailure` is the call made once the ticket's own check or GitHub CI has failed and the failure stands. It
+   * still holds on a merge-check fix and on a link a person added (BOS-1173, BOS-1643: they say the failure is main's), but
+   * not on a same-file link the overlap hold made: that only orders two merges, so the failure is this branch's. On 5 Dec
+   * BOS-3678 failed GitHub CI twice in its own tests, was held on urgent tickets' yield links instead of going back, and
+   * would have rejoined the line to fail a third time.
    */
-  async function holdForWaits(ticketId: string): Promise<ReviewHeldError | null> {
+  async function holdForWaits(ticketId: string, o: { afterFailure?: boolean } = {}): Promise<ReviewHeldError | null> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t) return null;
-    const waits = await mergeWaits(db, t);
+    let waits = await mergeWaits(db, t);
+    if (o.afterFailure && waits.length) {
+      const ordering = await overlapLinkBlockers(db, ticketId);
+      if (ordering.size) {
+        const fixes = new Set((await db.select({ id: tickets.id }).from(tickets).where(and(inArray(tickets.id, waits), eq(tickets.fixesMergeCheck, true)))).map((r) => r.id));
+        waits = waits.filter((id) => fixes.has(id) || !ordering.has(id));
+      }
+    }
     if (!waits.length) return null;
     const refs = await refsOf(waits);
     const { added } = await ensureSystemHold(db, t.id, waits, `Waits on ${refs}: it merges by itself once ${waits.length > 1 ? "they are" : "that is"} merged and live.`);

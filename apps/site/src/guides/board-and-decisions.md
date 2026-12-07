@@ -1,6 +1,7 @@
 ---
 title: The board and Decisions
-description: Read the board's columns and review lanes, use the ticket page, and answer the cards on the Decisions page.
+seoTitle: The Boss Man board and Decisions page
+description: What the board columns mean, and the one page where agents ask you questions.
 group: Everyday use
 order: 4
 lead: The board shows every ticket in a project. Decisions shows everything that needs your answer. This guide explains both.
