@@ -2,6 +2,7 @@
 // size walk added up every name of such a file, so one file used by 170 checkouts was counted 170 times (the 152 GB
 // "workspaces use" figure, about 1 GB per ticket). These tests use made-up files and folders only.
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,6 +14,9 @@ const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", env: ENV }).trim();
 
 const BIG = 256 * 1024; // well above one block, so a miscount cannot hide in the directory entries
+// Random bytes, not one repeated byte: on a compressing disk (ZFS, as on the check machines) a repeated byte takes almost
+// no blocks, and the walk counts blocks, so a 256 KB file of 1s was counted as 1.5 KB there.
+const noise = (n: number) => randomBytes(n);
 const made: string[] = [];
 const tmp = (prefix: string) => {
   const d = mkdtempSync(path.join(tmpdir(), prefix));
@@ -29,12 +33,12 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
     const root = tmp("bm-usage-");
     const store = path.join(root, "store");
     mkdirSync(store);
-    writeFileSync(path.join(store, "pkg-file"), Buffer.alloc(BIG, 1));
+    writeFileSync(path.join(store, "pkg-file"), noise(BIG));
     const ticketDirs = ["a", "b", "c"].map((n) => {
       const dir = path.join(root, "tickets", n);
       mkdirSync(path.join(dir, "node_modules"), { recursive: true });
       linkSync(path.join(store, "pkg-file"), path.join(dir, "node_modules", "pkg-file"));
-      writeFileSync(path.join(dir, "own.txt"), Buffer.alloc(8 * 1024, 2));
+      writeFileSync(path.join(dir, "own.txt"), noise(8 * 1024));
       return dir;
     });
     return { root, store, ticketDirs };
@@ -68,7 +72,7 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
 
   it("a freed figure counts a file whose every name is inside the folder", async () => {
     const dir = tmp("bm-usage-inner-");
-    writeFileSync(path.join(dir, "one"), Buffer.alloc(BIG, 3));
+    writeFileSync(path.join(dir, "one"), noise(BIG));
     linkSync(path.join(dir, "one"), path.join(dir, "two"));
     const freed = await diskUsage(dir, { freed: true });
     expect(freed).toBeGreaterThanOrEqual(BIG);
@@ -77,8 +81,8 @@ describe("diskUsage counts a hard-linked file once (BOS-3938)", () => {
 
   it("a folder with no hard links is counted as before", async () => {
     const dir = tmp("bm-usage-plain-");
-    writeFileSync(path.join(dir, "x"), Buffer.alloc(BIG, 4));
-    writeFileSync(path.join(dir, "y"), Buffer.alloc(BIG, 5));
+    writeFileSync(path.join(dir, "x"), noise(BIG));
+    writeFileSync(path.join(dir, "y"), noise(BIG));
     expect(await diskUsage(dir)).toBeGreaterThanOrEqual(2 * BIG);
     expect(await diskUsage(dir, { freed: true })).toBeGreaterThanOrEqual(2 * BIG);
   });
@@ -98,7 +102,7 @@ describe("housekeeping's report with a shared store (BOS-3938)", () => {
     const root = tmp("bm-usage-root-");
     const store = path.join(root, ".pnpm-store");
     mkdirSync(store);
-    writeFileSync(path.join(store, "pkg-file"), Buffer.alloc(BIG, 1));
+    writeFileSync(path.join(store, "pkg-file"), noise(BIG));
     const ws = new Workspaces(root, process.env, undefined, undefined, { level: "unavailable", pnpmStore: store });
     for (const ticketId of ids) {
       const copy = await ws.ensure({ projectId: project, ticketId, repoUrl: remote, baseRef: "main" });
