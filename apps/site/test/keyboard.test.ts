@@ -323,7 +323,7 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
         const el = document.querySelector(".g-nav") as HTMLElement | null;
         if (!el) return null;
         const box = el.getBoundingClientRect();
-        const inner = el.querySelector(".g-toggle") as HTMLElement | null;
+        const inner = el.querySelector(".g-scroll") as HTMLElement | null;
         const ics = inner ? getComputedStyle(inner) : null;
         return {
           role: el.getAttribute("role"),
@@ -355,9 +355,9 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
       expect(nav!.innerMax, `max-height ${nav!.innerMax}`).not.toBe("none");
       // Inside the window: the last guide-list link is on screen after Tab reaches it (criterion: at 1667x1100 its
       // box is inside the window). Tab from the page start into the nav and its links.
-      await page.evaluate(() => (document.querySelector(".g-nav .g-toggle") as HTMLElement).focus());
+      await page.evaluate(() => (document.querySelector(".g-nav .g-scroll") as HTMLElement).focus());
       const lastLinkSeen = await page.evaluate(() => {
-        const inner = document.querySelector(".g-nav .g-toggle") as HTMLElement;
+        const inner = document.querySelector(".g-nav .g-scroll") as HTMLElement;
         const links = inner.querySelectorAll("a");
         const last = links[links.length - 1] as HTMLElement;
         last.focus();
@@ -372,10 +372,64 @@ describe("The guide list stays inside the window and in reach (BOS-3781)", () =>
       expect(nav!.role, "role on .g-nav").toBeNull();
       expect(nav!.navLabel.length, "the nav is named").toBeGreaterThan(0);
       expect(nav!.tabindex, "no empty tab stop on the nav").toBeNull();
-      // The box that actually scrolls (.g-toggle) is the named, focusable region, like .g-table on a phone.
+      // The box that actually scrolls (.g-scroll) is the named, focusable region, like .g-table on a phone.
       expect(nav!.innerTabindex, "the scroller is reachable by Tab").toBe("0");
       expect(nav!.innerRole).toBe("region");
       expect(nav!.innerLabel.length, "the scroller is named").toBeGreaterThan(0);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  needsBrowser("at 390 px the 'All guides' summary is the only Tab stop before the first guide link", async () => {
+    const page = await newPage(390, 800);
+    try {
+      await visit(page, "/guides/");
+      // On a phone the list folds behind "All guides" (menu.js removes `open`). While closed, the list must add exactly
+      // one stop: the summary. A closed <details> hides its inner scroll box, and the <details> itself must not be a
+      // stop (that was the fault: tabindex on the details gave a stop, then the summary, before any link).
+      const closed = await page.evaluate(() => (document.querySelector(".g-nav .g-toggle") as HTMLDetailsElement).open);
+      expect(closed, "the list is folded on a phone").toBe(false);
+      // Tab from the top of the page and record every stop inside the guide list (the .g-nav).
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const navStops: string[] = [];
+      for (let i = 0; i < 40; i++) {
+        await page.keyboard.press("Tab");
+        const stop = await page.evaluate(() => {
+          const a = document.activeElement as HTMLElement | null;
+          const inNav = Boolean(a && a.closest(".g-nav"));
+          const cls = a?.getAttribute("class") || "";
+          return { inNav, text: `${a?.tagName ?? "NONE"}${cls ? "." + cls.split(/\s+/).join(".") : ""}` };
+        });
+        if (!stop.inNav) {
+          if (navStops.length) break;
+          continue;
+        }
+        navStops.push(stop.text);
+        if (navStops.length > 5) break;
+      }
+      // The only stop the folded list adds is the "All guides" summary: no DETAILS stop, no scroll box, no link.
+      expect(navStops, `folded list stops: ${JSON.stringify(navStops)}`).toEqual(["SUMMARY"]);
+
+      // Opened, the scroll box is the one extra stop (the scroller, like .g-table); after it the first guide link.
+      await page.evaluate(() => {
+        const details = document.querySelector(".g-nav .g-toggle") as HTMLDetailsElement;
+        details.open = true;
+        (document.activeElement as HTMLElement | null)?.blur();
+        (document.querySelector(".g-nav .g-toggle summary") as HTMLElement).focus();
+      });
+      const stops: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        await page.keyboard.press("Tab");
+        const s = await page.evaluate(() => {
+          const a = document.activeElement as HTMLElement | null;
+          return `${a?.tagName ?? "NONE"}${a?.getAttribute("class") ? "." + (a.getAttribute("class") as string).split(/\s+/).join(".") : ""}`;
+        });
+        stops.push(s);
+        if (s === "A") break;
+      }
+      // The first guide link follows the scroll box (the only in-list stop the open list adds).
+      expect(stops, `stops after the summary: ${JSON.stringify(stops)}`).toEqual(["DIV.g-scroll", "A"]);
     } finally {
       await page.close();
     }

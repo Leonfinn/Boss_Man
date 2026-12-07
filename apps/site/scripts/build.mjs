@@ -276,9 +276,11 @@ function guideNav(guides, currentPath) {
     return `<p class="g-group">${g}</p>\n<ul>${lis}</ul>`;
   }).join("\n");
   return `<nav class="g-nav" aria-label="Guides">
-<details class="g-toggle" open tabindex="0" role="region" aria-label="Guides, scrolls when the window is shorter than the list">
+<details class="g-toggle" open>
 <summary>All guides</summary>
+<div class="g-scroll" tabindex="0" role="region" aria-label="Guides, scrolls when the window is shorter than the list">
 ${groups}
+</div>
 </details>
 </nav>`;
 }

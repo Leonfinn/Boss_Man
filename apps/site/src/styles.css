@@ -449,10 +449,12 @@ a { color: inherit; text-underline-offset: 3px; }
 .guide-page { background: var(--paper); }
 .guide { display: grid; grid-template-columns: 240px minmax(0, 1fr) 220px; gap: 56px; padding-top: 48px; padding-bottom: 96px; max-width: 1360px; }
 /* The list is taller than most windows (38 guides), so it is kept within the window and scrolls, like a table on a
-   phone: its markup carries tabindex="0" and a name so the part it scrolls can be reached and read by keyboard
-   (BOS-3781). The <details> holds the links and is the scroller; the nav itself must not clip it. */
+   phone: its inner scroll box carries tabindex="0" and a name so it can be reached and read by keyboard (BOS-3781).
+   The scroll box is a div inside the <details>, not the <details> itself: a closed <details> hides the div, so on a
+   phone the summary is the only stop before the first link (no extra focusable stop), and the summary keeps its
+   expanded/collapsed state for screen readers. */
 .g-nav { position: sticky; top: 24px; align-self: start; font-size: 16px; }
-.g-nav .g-toggle { display: block; max-height: calc(100vh - 48px); overflow-y: auto; }
+.g-nav .g-scroll { max-height: calc(100vh - 48px); overflow-y: auto; }
 .g-toggle summary { display: none; }
 .g-group { font-family: var(--display); font-weight: 650; font-size: 14px; color: var(--ink-2); margin: 24px 0 6px; }
 .g-nav .g-group:first-of-type { margin-top: 0; }
@@ -568,7 +570,7 @@ a { color: inherit; text-underline-offset: 3px; }
 @media (max-width: 760px) {
   .guide { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 20px; }
   .g-nav { position: static; }
-  .g-nav .g-toggle { max-height: none; overflow-y: visible; }
+  .g-nav .g-scroll { max-height: none; overflow-y: visible; }
   .g-toggle summary { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 0 16px; border-radius: 10px; border: 2px solid var(--line-light); font-weight: 700; cursor: pointer; }
   .g-toggle[open] summary { margin-bottom: 16px; }
   .g-main h1 { font-size: 34px; }
