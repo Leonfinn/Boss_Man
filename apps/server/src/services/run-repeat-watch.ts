@@ -13,7 +13,7 @@
 // The thresholds are fixed constants for now. The owner's Settings ceiling (item 2 of the feature) comes after two weeks
 // of these notes; every crossing is kept as an activity row (kind RUN_REPEAT_KIND) with its figures as that evidence.
 import { and, eq, gte, isNull, sql } from "drizzle-orm";
-import { recordsPlanCost, ticketRef } from "@boss-man/shared";
+import { recordsPlanCost, ticketRef, untrusted, UNTRUSTED_NOTE } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, costEvents, fundingSources, runnerEvents, runs, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -149,16 +149,29 @@ export function evaluateRun(f: RunFacts): RepeatFindings | null {
 const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-/** One plain line about one run, with its figures. */
-export function runLine(run: { runId: string; agentName: string; ref: string; title: string }, f: RepeatFindings): string {
+/** One plain line about one run: only Boss Man's own facts (agent, ticket number, run id, counts, minutes, spend). */
+export function runHead(run: { runId: string; agentName: string; ref: string }, f: RepeatFindings): string {
   const parts: string[] = [];
-  if (f.repeat) parts.push(`ran the same call ${f.repeat.count} times (${clip(f.repeat.what, 120)})`);
-  if (f.error) parts.push(`hit the same error ${f.error.count} times ("${clip(f.error.text, 120)}")`);
+  if (f.repeat) parts.push(`ran the same call ${f.repeat.count} times`);
+  if (f.error) parts.push(`hit the same error ${f.error.count} times`);
   if (f.idle) {
     const spend = f.idle.spendMicros === null ? "spend not counted: its provider has no list price during the run" : `${usd(f.idle.spendMicros)} at list price`;
     parts.push(`has worked ${f.idle.minutes} minutes (${spend}) since the ticket last moved or got a commit, not counting check waits`);
   }
-  return `- ${run.agentName} on ${run.ref} "${clip(run.title, 80)}" (run ${run.runId.slice(0, 8)}): ${parts.join("; ")}.`;
+  return `- ${run.agentName} on ${run.ref} (run ${run.runId.slice(0, 8)}): ${parts.join("; ")}.`;
+}
+
+/**
+ * The run's entry in the CEO note: the plain line, then the ticket title, the repeated call and the
+ * repeated error inside an untrusted block. Those are written by an agent or are a tool's output (a web
+ * page, a command's output), so a hostile page failing with a line aimed at the CEO must not read as
+ * Boss Man's own words (security review, BOS-3667).
+ */
+export function runLine(run: { runId: string; agentName: string; ref: string; title: string }, f: RepeatFindings): string {
+  const details = [`Ticket title: ${clip(run.title, 80)}`];
+  if (f.repeat) details.push(`Repeated call: ${clip(f.repeat.what, 120)}`);
+  if (f.error) details.push(`Repeated error: ${clip(f.error.text, 120)}`);
+  return `${runHead(run, f)}\n${untrusted(`${run.ref} run's tool calls`, details.join("\n"))}`;
 }
 
 /** The CEO's note: report-only, so it says plainly that nothing was stopped and the owner needs no card. */
@@ -168,6 +181,7 @@ export function repeatNote(lines: string[], cappedYesterday: number): string {
     `Report only: ${lines.length === 1 ? "a live run looks" : `${lines.length} live runs look`} busy with little to show. Boss Man has not stopped or slowed ${lines.length === 1 ? "it" : "them"}.`,
     ...lines,
     `Look at the run's trace. Nudge the agent or stop the run only if it is really stuck; waiting on a check is never counted here. The owner needs no card for this. You get one note per run.`,
+    UNTRUSTED_NOTE,
   ].join("\n");
 }
 
@@ -253,7 +267,7 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
       .where(and(isNull(runs.endedAt), gte(runs.startedAt, from), eq(companies.paused, false), sql`${runs.purpose} is distinct from 'chat'`));
 
     const dayStart = new Date(Math.floor(t.getTime() / DAY_MS) * DAY_MS);
-    const byCompany = new Map<string, Array<{ run: (typeof live)[number]; findings: RepeatFindings; line: string }>>();
+    const byCompany = new Map<string, Array<{ run: (typeof live)[number]; findings: RepeatFindings; head: string; line: string }>>();
     for (const r of live) {
       // The CEO is the one told: a note about its own run would wake the run's own agent about itself.
       if (!r.agentId || r.agentRole === "ceo") continue;
@@ -289,7 +303,8 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
       if (!findings) continue;
       const ref = ticketRef(r.prefix, r.number) ?? r.ticketId!;
       const list = byCompany.get(r.companyId) ?? [];
-      list.push({ run: r, findings, line: runLine({ runId: r.id, agentName: r.agentName ?? "An agent", ref, title: r.title }, findings) });
+      const who = { runId: r.id, agentName: r.agentName ?? "An agent", ref, title: r.title };
+      list.push({ run: r, findings, head: runHead(who, findings), line: runLine(who, findings) });
       byCompany.set(r.companyId, list);
     }
 
@@ -306,7 +321,7 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
           agentId: f.run.agentId,
           ticketId: f.run.ticketId,
           kind: RUN_REPEAT_KIND,
-          summary: `Run repeat watch${sent ? "" : " (over the daily limit, not sent)"}: ${f.line.slice(2)}`.slice(0, 500),
+          summary: `Run repeat watch${sent ? "" : " (over the daily limit, not sent)"}: ${f.head.slice(2)}`.slice(0, 500),
           detail: { runId: f.run.id, sent, ...f.findings },
           at: t,
         });
