@@ -73,5 +73,9 @@ describe("release.json contents", () => {
     ["a bad commit", good({ commit: "nope" })],
     ["a bad packHash", good({ packHash: "XYZ" })],
     ["a bad installLayout", good({ installLayout: 0 })],
-  ])("refuses %s", (_n, json) => expect(refuse(() => parse(json)).code).toBe("bad_release"));
+  ])("refuses %s", (_n, json) => {
+    const e = refuse(() => parse(json));
+    expect(e.code).toBe("bad_release");
+    expect(e.message).toBe("The release's information file is damaged, so nothing was changed.");
+  });
 });

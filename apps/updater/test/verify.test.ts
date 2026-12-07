@@ -44,6 +44,7 @@ describe("the real v0.1.0-beta.1 release", () => {
     for (const junk of [null, {}, [], "text", { cert: "x" }, { cert: "x", base64Signature: "y", rekorBundle: {} }]) {
       const e = await reject(verifyRelease({ repo: FIXTURE_REPO, data, bundle: junk, tufCachePath: tmpDir() }, offlineReal));
       expect(e.code).toBe("not_signed");
+      expect(e.message).toBe("The release's signature file is damaged.");
     }
   });
 
@@ -89,6 +90,8 @@ describe("the trusted root (fake verifier sees every call)", () => {
     expect(e.code).toBe("root_stale");
     expect(e.message).toBe(ROOT_MESSAGE);
     expect(e.message).toMatch(/recreate only the updater/);
+    expect(e.message).toMatch(/list of trusted signers/);
+    expect(e.message).not.toMatch(/Sigstore trusted root/);
   });
 
   test("a bad certificate with a freshly refreshed root is a plain refusal, not the root message", async () => {
