@@ -427,12 +427,10 @@ p { margin: 0; }
 /* The "Where work stands" strip (BOS-1909): counted work first, then a lighter dashed group for what moves by itself. */
 .standing { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .standing-item { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px; font-size: 13px; color: var(--head); text-decoration: none; }
-.standing-item.inProgress { background: var(--green-soft); color: var(--green-ink); }
+.standing-item.inProgress { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
 .standing-item.stuck { background: var(--amber-soft); color: var(--amber-ink); }
 .stuck-line { color: var(--amber-ink); }
-.standing-item.inProgress .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .standing-item.inProgress .standing-icon { animation: none; } }
-/* BOS-2879: the dashed box takes its own full row, so its label and items sit on one grid (same left indent, even gaps, no empty band). */
+/* BOS-2879, BOS-3534 (DR-089): the dashed box takes its own full row; green and pulse live only on LiveWorkMark (.standing-item.working). */
 .standing-item.working { background: var(--green-soft); color: var(--green-ink); }
 .standing-item.working .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .standing-item.working .standing-icon { animation: none; } }
@@ -443,7 +441,6 @@ p { margin: 0; }
 .standing-idle { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 @media (max-width: 640px) { .standing { gap: 8px 6px; } .standing-item.inProgress.plain { padding: 0 8px; font-size: 12px; } }
 .standing-idle-list { margin: 0; padding: 0 0 0 18px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-.standing-item.inProgress:not(:has(.standing-icon)) { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
 .standing-quiet { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: 20px; }
 .standing-quiet-title { font-size: 12px; color: var(--muted); margin-right: 8px; }
 .standing-quiet .standing-item { color: var(--muted); padding: 0 8px; }.standing-item:hover { text-decoration: underline; }
