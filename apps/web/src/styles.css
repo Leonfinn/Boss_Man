@@ -258,6 +258,11 @@ p { margin: 0; }
 .decision .rec-tag { margin-left: 6px; }
 /* On the filled button a darker chip keeps white text above 4.5:1 (a lighter one dropped it to about 3.9). */
 .decision .btn.primary .rec-tag { background: rgba(0, 0, 0, 0.28); color: #fff; }
+/* BOS-3849: the "Why: …" line (160 characters at most) directly under the recommended button. Only a card that saved a reason has the wrapper, so every other card is unchanged. */
+.decision .rec-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; flex: 1 1 100%; min-width: 0; }
+.decision .rec-why { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
+.decision .actions.stacked .answer .rec-why { grid-column: 1 / -1; }
+.decision .actions.wide .rec-wrap { align-items: stretch; }
 /* A question's own options: full-width rows, left-aligned, long text wrapping inside. */
 .decision .actions.wide { flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .decision .actions.wide .btn { width: 100%; text-align: left; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -270,7 +275,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .body { padding: 14px 16px 16px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is

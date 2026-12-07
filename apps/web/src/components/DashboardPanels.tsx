@@ -7,7 +7,7 @@ import { raisedAgo } from "../age";
 import type { MergeHealthView, SlowSummary, StuckSummary } from "./MergesStuckBanner";
 import { heldSummary, heldText, inLineOf, pausedSlotsText, pausedSummary, pausedText, slowText, waitedText } from "./MergesStuckBanner";
 // R43 (BOS-1716): each count in these panels is written with its one label from the shared list.
-import { figureText } from "@boss-man/shared";
+import { figureText, recommendedWhyLine, taggedRecommendation } from "@boss-man/shared";
 import { inForceHeadline, inForceReason, type LimitInForce } from "../limit-in-force";
 import { GuideLink } from "../guide-links";
 
@@ -239,7 +239,9 @@ export function NeedsYou({ decisions, tally, cantStart = false }: { decisions: D
           {shown.map((d) => {
             const k = needsKind(d);
             const ref = d.about?.[0]?.ref ?? d.blocks[0]?.ref ?? null;
-            const small = [ref, d.agentName ?? d.forAgentName ?? null, d.recommendedOption ? `recommends ${d.recommendedOption}` : null, raisedAgo(d.createdAt, Date.now())].filter(Boolean).join(" · ");
+            // BOS-3849: "recommends X" only when X is one of two or more buttons, and the card's own "Why: …" right after it.
+            const recommended = taggedRecommendation(d);
+            const small = [ref, d.agentName ?? d.forAgentName ?? null, recommended ? `recommends ${recommended}` : null, recommendedWhyLine(d), raisedAgo(d.createdAt, Date.now())].filter(Boolean).join(" · ");
             return (
               <li key={d.id} className="dash-needs-item">
                 <span className="tag amber">{k.tag}</span>

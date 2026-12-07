@@ -671,6 +671,8 @@ export const decisions = pgTable("decisions", {
   options: jsonb("options").notNull().default([]),
   /** Required for every decision an agent raises (R20). */
   recommendedOption: text("recommended_option").notNull(),
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters), shown as "Why: …" under its button. Null = none saved; the card looks as before. */
+  recommendedWhy: text("recommended_why"),
   raisedByAgentId: uuid("raised_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
   tier: decisionTier("tier").notNull().default("owner"),
   /** With tier "ceo": the agent (a plan approver per the review policy) this is put to instead of the CEO; the CEO can still answer. */

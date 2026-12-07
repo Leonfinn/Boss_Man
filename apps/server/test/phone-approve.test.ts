@@ -423,6 +423,28 @@ describe("rule 5: the token table, decision_rev and revoking", () => {
     }
   });
 
+  // BOS-3849: the Why line is part of what the owner approves on; a card with none keeps the hash it always had.
+  it("decision_rev changes with the Why line, and a card with no reason keeps its old hash", async () => {
+    const c = await setup();
+    const d = (await c.ask()) as typeof decisions.$inferSelect;
+    const rev = decisionRev(d);
+    expect(d.recommendedWhy).toBeNull();
+    expect(decisionRev({ ...d, recommendedWhy: "   " })).toBe(rev);
+    const withWhy = decisionRev({ ...d, recommendedWhy: "The cheaper of the two." });
+    expect(withWhy).not.toBe(rev);
+    expect(decisionRev({ ...d, recommendedWhy: "The dearer of the two." })).not.toBe(withWhy);
+    // A reason beside no tagged button is not on the card, so it is not in the hash either.
+    expect(decisionRev({ ...d, recommendedOption: "Maybe", recommendedWhy: "x" })).toBe(decisionRev({ ...d, recommendedOption: "Maybe" }));
+  });
+
+  it("the pushed Approve message carries the saved Why line", async () => {
+    const c = await setup();
+    await c.ask({ why: "The other option needs a second account." });
+    const { push, token } = await c.sync();
+    expect(token).toBeTruthy();
+    expect(JSON.stringify(push!.body)).toContain("Why: The other option needs a second account.");
+  });
+
   it("allows only one live token per decision", async () => {
     const c = await setup();
     const d = await c.ask();
@@ -699,6 +721,21 @@ describe("approveMessage: the text of a card's push (BOS-2392)", () => {
     const room = PUSH_BODY_MAX - new TextEncoder().encode(`\n\n${approveLine}`).length;
     expect(approveMessage(card({ question: "a".repeat(room) }))).toBe(`${"a".repeat(room)}\n\n${approveLine}`);
     expect(approveMessage(card({ question: "a".repeat(room + 1) }))).toBe(`${"a".repeat(room - 3)}...\n\n${approveLine}`);
+  });
+
+  // BOS-3849: the card's one-line reason sits in the Approve block, the same "Why: …" words as the Decisions page.
+  it("carries the card's Why line under the Approve line, never cut", () => {
+    const why = "Boss Man's rule: the merge line is quiet (2 in it).";
+    expect(approveMessage(card({ recommendedWhy: why }))).toBe(`Use deSEC for DNS?\n\n${approveLine}\nWhy: ${why}`);
+    const out = approveMessage(card({ question: "🙂".repeat(1000), recommendedWhy: "x".repeat(160) }));
+    expect(new TextEncoder().encode(out).length).toBeLessThanOrEqual(PUSH_BODY_MAX);
+    expect(out.endsWith(`${approveLine}\nWhy: ${"x".repeat(160)}`)).toBe(true);
+  });
+
+  it("is the same as before for a card with no reason, and shows none when the recommended answer is not a button", () => {
+    expect(approveMessage(card({ recommendedWhy: null }))).toBe(`Use deSEC for DNS?\n\n${approveLine}`);
+    expect(approveMessage(card({ recommendedWhy: "   " }))).toBe(`Use deSEC for DNS?\n\n${approveLine}`);
+    expect(approveMessage(card({ recommendedOption: "Maybe", recommendedWhy: "a reason" }))).not.toContain("Why:");
   });
 
   it("leaves an empty summary empty rather than writing undefined", () => {
