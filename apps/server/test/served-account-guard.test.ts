@@ -37,11 +37,12 @@ export function agentSettingReads(text: string): number {
  * and why the agent's setting is the right thing there. Not a run-usage query: say so in the why.
  */
 const ABOUT_THE_AGENT: Record<string, { reads: number; why: string }> = {
+  "services/account-used-up.ts": { reads: 2, why: "BOS-3701: which agents' NEXT runs wait on a used-up account (the hold, and the companies its card goes to); no run is counted by it" },
   "app.ts": { reads: 1, why: "the held-ticket banner names the account the assignee will be paid from; no run is counted by it" },
   "services/agents.ts": { reads: 2, why: "the Agents page and the agent card show the account the agent is set to pay from; their month figures are per agent, not per account" },
   "services/company-settings-read.ts": { reads: 1, why: "the CEO's Settings read lists which agents each funding source is set to pay for; a saved setting, no run is counted by it" },
   "services/dashboard.ts": { reads: 2, why: "a held wake names the account its agent waits on; the team list shows each agent's own setting; no run is counted by it" },
-  "services/funding.ts": { reads: 5, why: "agents paid from this account (names, counts), and the 'not recorded' / 'no price known' lines: both name the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere" },
+  "services/funding.ts": { reads: 4, why: "agents paid from this account (names, counts), and the 'not recorded' line: both name the agent's source only for runs with NO cost event (a tokens-only run), never for runs whose cost rows book them elsewhere. The 'no price known' line now reads pricedCoverage over servedBy(id) (BOS-3381), so it no longer touches the agent's setting" },
   "services/import-checklist.ts": { reads: 1, why: "the import checklist checks each imported agent has an account set" },
   "services/scheduler.ts": { reads: 2, why: "choosing the account for the NEXT run: infinite-model sources, and the CEO's own setting" },
   "services/setup.ts": { reads: 3, why: "the setup checklist and first-run steps read the account agents are set to; no run involved" },

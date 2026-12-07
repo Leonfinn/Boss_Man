@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ReconcileLine, SpendChart, SpendTable, changeText, chartData, headlineText, stacksBy, toCsv, toModelCsv, totalsBy, withPrevious, type ReconcileAgent, type SpendData, type SpendModelRow, type SpendPrevious, type SpendRow } from "../src/pages/SpendReport";
+import { ModelTable, ReconcileLine, SpendChart, SpendTable, changeText, chartData, combineCoverage, headlineText, stacksBy, toCsv, toModelCsv, totalsBy, withPrevious, type ReconcileAgent, type SpendData, type SpendModelRow, type SpendPrevious, type SpendRow } from "../src/pages/SpendReport";
 
 // BOS-2194: the Spend page's totals, stacks, table and CSV.
 
@@ -140,6 +140,23 @@ const modelRow = (model: string, micros: number, extra: Partial<SpendModelRow> =
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
   ...extra,
+});
+
+describe("ModelTable coverage (BOS-3381)", () => {
+  it("shows a model's figure with its coverage, and its total says the figure is incomplete", () => {
+    const coverage = { runs: 78, pricedRuns: 0, unpricedRuns: 78, unpricedModels: ["kimi-k3.1-pro"], unpricedTokens: 4_200_000 };
+    render(<ModelTable models={[modelRow("kimi-k3.1-pro", 0), modelRow("claude", 5_000_000)]} modelCoverage={{ "kimi-k3.1-pro": coverage }} />);
+    const notes = screen.getAllByTestId("money-unpriced");
+    // The model row and the table's total both warn; neither shows a bare $0.00.
+    expect(notes.some((n) => n.textContent?.includes("no price known: cost not counted"))).toBe(true);
+  });
+
+  it("combineCoverage sums the counts and merges the unpriced models", () => {
+    const a = { runs: 2, pricedRuns: 1, unpricedRuns: 1, unpricedModels: ["b"], unpricedTokens: 10 };
+    const b = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["a"], unpricedTokens: 5 };
+    expect(combineCoverage([a, b])).toEqual({ runs: 3, pricedRuns: 1, unpricedRuns: 2, unpricedModels: ["a", "b"], unpricedTokens: 15 });
+    expect(combineCoverage([undefined, undefined])).toBeUndefined();
+  });
 });
 
 describe("chartData", () => {
