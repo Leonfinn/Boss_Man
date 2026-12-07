@@ -205,6 +205,8 @@ const CEO_TREATMENT = {
   message: "immediate",
   "rule request": "immediate",
   "decision answered": "immediate",
+  // BOS-3745: the owner answered a proposed milestone date; the PM who proposed it is told the result. Never dropped.
+  "milestone date answered": "immediate",
   "decision taken back": "immediate",
   "deploy approved": "immediate",
   "deploy rejected": "immediate",
