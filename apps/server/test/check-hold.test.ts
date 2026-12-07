@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, projects, reviewRequests, runners, settings, tickets, workflowColumns } from "../src/db/schema.js";
@@ -105,6 +105,23 @@ describe("when the check ends", () => {
     // Settling again (the sweep) opens nothing twice.
     expect(await s.hold.settle(t.id)).toBe("none");
     expect(s.opened).toEqual([t.id]);
+  });
+
+  it("a pass whose squeeze FAILED a changed test still opens the reviews, and the report on the ticket names the files as a must-fix (BOS-3954)", async () => {
+    const s = await setup();
+    const found = await s.ticket("review", { checkHoldAt: new Date() });
+    const tail = ["SQUEEZE  pass: apps/server/test/ok.test.ts", "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): apps/web/test/slow.test.tsx", "      AssertionError: too slow", "check-quick: all steps passed"].join("\n");
+    await s.job(found.id, "passed", { logTail: tail });
+    const clean = await s.ticket("review", { checkHoldAt: new Date() });
+    await s.job(clean.id, "passed", { logTail: "SQUEEZE  no answer (stopped before it finished; neither pass nor fail): apps/server/test/b.test.ts\ncheck-quick: all steps passed" });
+    expect(await s.hold.settle(found.id)).toBe("released");
+    expect(await s.hold.settle(clean.id)).toBe("released");
+    expect(s.opened).toEqual([found.id, clean.id]);
+    expect(s.woken).toEqual([]);
+    const rows = await s.db.select({ ticketId: activity.ticketId, summary: activity.summary }).from(activity).where(and(eq(activity.kind, "check_passed_review_opened"), inArray(activity.ticketId, [found.id, clean.id])));
+    const byTicket = Object.fromEntries(rows.map((r) => [r.ticketId, r.summary]));
+    expect(byTicket[found.id]).toBe("The quick check of headcomm passed, so the reviews opened. Its squeeze reported 1 changed test file(s) that failed on a slow, busy CPU (a must-fix before approval): apps/web/test/slow.test.tsx.");
+    expect(byTicket[clean.id]).toBe("The quick check of headcomm passed, so the reviews opened.");
   });
 
   it("a failure moves the ticket to In progress, wakes its agent with the failing step, and leaves reviewers' records alone", async () => {

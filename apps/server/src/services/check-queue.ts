@@ -15,7 +15,7 @@ import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
 import { record } from "./activity.js";
-import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
+import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, squeezeFailures as squeezeFailings, ticketRef } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
@@ -770,6 +770,21 @@ export function checkQueue(db: Db) {
     return rows.map((r) => ({ jobId: r.jobId, kind: r.kind, scope: r.scope, commit: r.commit, state: r.state, endedAt: r.endedAt, firstLine: firstFailingLine(r.logTail ?? "") ?? r.reason ?? null, logChars: r.logChars ?? null }));
   }
 
+  /**
+   * BOS-3954: the test files the newest passed pre-review check of this exact commit reported as `SQUEEZE  FAILED`. The
+   * squeeze never changes a check's exit code, so without this a passed check's finding reaches nobody: the review tool
+   * shows them to a reviewer as a must-fix. A job for another commit (code since changed) counts for nothing.
+   */
+  async function squeezeFindings(ticketId: string, commit: string): Promise<string[]> {
+    const [row] = await db
+      .select({ logTail: checkJobs.logTail })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.commit, commit), eq(checkJobs.kind, "pre_review"), eq(checkJobs.state, "passed")))
+      .orderBy(desc(checkJobs.endedAt))
+      .limit(1);
+    return squeezeFailings(row?.logTail ?? "");
+  }
+
   /** A kept log, if it belongs to a job of this company's ticket. */
   async function readLog(companyId: string, ticketId: string, jobId: string | null): Promise<{ jobId: string; log: string; chars: number; endedAt: Date | null; scope: string } | null> {
     const [row] = await db
@@ -1037,5 +1052,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, squeezeFindings, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

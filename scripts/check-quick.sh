@@ -733,11 +733,14 @@ if [ "$need_slot" -eq 1 ] && whole_repo_on && [ -n "$(whole_repo_tests apps/web 
 fi
 if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
 
-# BOS-2484: the report-only squeeze. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
+# BOS-2484: the squeeze step. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
 # not scripts/squeeze-skip.txt) runs on one slow, busy CPU (scripts/squeeze-test.sh). In BOS-1754 that showed 4 of 6 new tests
 # that later failed only on GitHub and none of 23 good files. It runs here, after the check slot was released, only when every
-# step above passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note, never a FAIL:
-# the run's exit code does not change. CHECK_QUICK_SQUEEZE=0 switches it off.
+# step above passed, for at most 3 files (the rest are counted). A finding is a SQUEEZE line and a closing note: it never
+# changes the exit code (so a good test the squeeze wrongly fails can't hold up the line; the step is still counted, BOS-2506).
+# BOS-3954: on a pre-review check a FAILED line is a must-fix before approval. The server reads the line off the passed job
+# (check-hold writes it on the ticket, and the review tool shows it to each reviewer), so the wording of that line must stay
+# one line ending in ": <file>". At the merge gate it stays report only. CHECK_QUICK_SQUEEZE=0 switches it off.
 squeeze_note=""
 squeeze_files() { # prints the added or changed test files to squeeze (added first), one per line
   local f skip="" kind
@@ -769,9 +772,11 @@ if [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -e
       sq_out="$(scripts/squeeze-test.sh "$sq_f" 2>&1 </dev/null)" || sq_rc=$?
       case "$sq_rc" in
         0) echo "SQUEEZE  pass: $sq_f" ;;
-        1) sq_bad=$((sq_bad + 1)); echo "SQUEEZE  FAILED on a slow, busy CPU (report only, does not fail this check): $sq_f"
+        1) sq_bad=$((sq_bad + 1)); echo "SQUEEZE  FAILED on a slow, busy CPU (a must-fix before approval; at the merge gate it is report only): $sq_f"
            echo "      GitHub's machines are 2.5 to 5 times slower: look for a time limit or a short fixed sleep. Rerun: scripts/squeeze-test.sh $sq_f"
-           printf '%s\n' "$sq_out" | tail -n 12 | sed 's/^/      /' ;;
+           # BOS-3954: the server reads the FAILED lines off the job's last 8 KB of output, so the shown lines are few and cut short,
+           # and three long failures cannot push a FAILED line out of it.
+           printf '%s\n' "$sq_out" | tail -n 8 | cut -c1-240 | sed 's/^/      /' ;;
         3) sq_none=$((sq_none + 1)); echo "SQUEEZE  no answer (stopped before it finished; neither pass nor fail): $sq_f" ;;
         *) sq_err=$((sq_err + 1)); echo "SQUEEZE  could not run (exit $sq_rc; not a finding): $sq_f"; printf '%s\n' "$sq_out" | tail -n 4 | sed 's/^/      /' ;;
       esac

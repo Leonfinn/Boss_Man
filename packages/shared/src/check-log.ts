@@ -60,6 +60,20 @@ export function checkFailureFacts(output: string): string {
 const ERROR_LINE = /(?:error\b|\bERR_[A-Z_]+|\bfatal\b|\bfailed\b|\bexception\b|\btimed out\b|\bTraceback\b)/i;
 
 /**
+ * BOS-3954: the test files a quick check's squeeze step reported as `SQUEEZE  FAILED ... : <file>`, in order, once
+ * each. Read from a PASSED check's log (the squeeze never changes the exit code): each is a must-fix before the ticket is
+ * approved. "no answer" and "could not run" lines are not findings.
+ */
+export function squeezeFailures(output: string): string[] {
+  const out: string[] = [];
+  for (const raw of output.replace(ANSI, "").split("\n")) {
+    const m = /^SQUEEZE {2}FAILED [^\n]*?: (\S+)$/.exec(raw.replace(/\r$/, ""));
+    if (m && !out.includes(m[1]!)) out.push(m[1]!);
+  }
+  return out;
+}
+
+/**
  * BOS-1723: one line that says what went wrong, for a list of failed checks: the first failing test, else the first
  * failed step, else the first error-looking line, else null. Cut to 300 characters.
  */

@@ -5,7 +5,7 @@
 //    earlier records are not touched (no round was open, and a bounce from the hold never resets one).
 // It runs when a check job ends and again from a sweep, so a restart between a job's end and this step loses nothing.
 import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
-import { fullLogPointer, missingVerdicts, readCriteria } from "@boss-man/shared";
+import { fullLogPointer, missingVerdicts, readCriteria, squeezeFailures } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { checkJobs, runs, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -50,7 +50,11 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     // One guarded UPDATE: a ticket settled by an earlier call, or moved out of review meanwhile, is left alone.
     const [t] = await db.update(tickets).set({ checkHoldAt: null }).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.checkHoldAt))).returning();
     if (!t) return false;
-    await record(db, { companyId: t.companyId, ticketId, kind: "check_passed_review_opened", summary: `The quick check of ${job.commit.slice(0, 8)} passed, so the reviews opened.` });
+    // BOS-3954: a pass whose squeeze reported a FAILED changed test still opens the reviews, and the report says so on the
+    // ticket: the finding is a must-fix before approval, and the review tool shows it to each reviewer.
+    const squeezed = squeezeFailures(job.logTail ?? "");
+    const finding = squeezed.length ? ` Its squeeze reported ${squeezed.length} changed test file(s) that failed on a slow, busy CPU (a must-fix before approval): ${squeezed.join(", ")}.` : "";
+    await record(db, { companyId: t.companyId, ticketId, kind: "check_passed_review_opened", summary: `The quick check of ${job.commit.slice(0, 8)} passed, so the reviews opened.${finding}` });
     await Promise.resolve(deps.openReviews(ticketId)).catch(() => undefined);
     return true;
   }
