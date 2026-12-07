@@ -51,7 +51,8 @@ export function ProjectMonthlyTrend({ months, capMicros }: { months: ProjectMont
           </p>
         </>
       )}
-      <div style={{ overflowX: "auto" }}>
+      {/* BOS-3630: a sideways-scrolling area must be reachable (and scrollable) by keyboard, not mouse only. */}
+      <div role="region" aria-label="Month-by-month spend table" tabIndex={0} style={{ overflowX: "auto" }}>
         <table>
           <caption className="muted" style={{ textAlign: "left" }}>Months in your time zone, oldest first</caption>
           <thead>

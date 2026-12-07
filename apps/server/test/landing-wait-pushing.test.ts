@@ -2,7 +2,7 @@
 //
 // 24 Nov 10:05: the runner update held every agent until 10:32 for BOS-2408, whose merge was "merging" but only waiting for
 // a place in the merge train. The update's own hold stopped that merge from moving, so the landing wait could only end on
-// its 20-minute cap. 17:22 the same day: BOS-2484 and BOS-2521, both waiting for a train seat, were named "being pushed to
+// its 20-minute cap. 17:22 the same day: BOS-2484 and BOS-2521, both waiting for a place in the merge line, were named "being pushed to
 // main". The phase "merging" is set at the start of every merge round, and landingMergeIds counted it minus a growing list of
 // exceptions (GitHub CI, a queued merge check). Now it counts only the push call (merge-rounds.ts markPushing).
 // All rows are made up; no real clocks are waited on.
@@ -38,13 +38,13 @@ function fakeCtx(ids: string[], o: { phase?: Phase; stale?: string[] } = {}) {
 }
 
 describe("a landing counts for the runner swap only while it pushes (BOS-2479)", () => {
-  it("(a) one merge in phase 'merging' waiting for a train seat, no check job: not counted (24 Nov 10:11, BOS-2408)", async () => {
+  it("(a) one merge in phase 'merging' waiting for a place in the merge line, no check job: not counted (24 Nov 10:11, BOS-2408)", async () => {
     const f = fakeCtx(["a"]);
     expect(await f.ids()).toEqual([]);
     expect(await f.facts()).toEqual({ since: null, ids: [], names: [], endsAt: null });
   });
 
-  it("(a2) two merges waiting for a train seat are neither counted nor named (24 Nov 17:22, BOS-2484 and BOS-2521)", async () => {
+  it("(a2) two merges waiting for a place in the merge line are neither counted nor named (24 Nov 17:22, BOS-2484 and BOS-2521)", async () => {
     const f = fakeCtx(["b", "c"]);
     expect(await f.ids()).toEqual([]);
     expect((await f.facts()).names).toEqual([]);

@@ -10,6 +10,13 @@ const SERVER_UID = 1000;
 
 export type SetupResult = { created: string[]; kept: string[] };
 
+/** The lines setup prints for the owner: what it made or kept, and one plain line saying what "Kept" means (BOS-3769). */
+export function setupLines(r: SetupResult): string[] {
+  const lines = [...r.created.map((f) => `Created ${f}`), ...r.kept.map((f) => `Kept ${f} (already there; not changed)`)];
+  if (r.kept.length) lines.push("Kept means it was made on an earlier install; nothing was lost.");
+  return lines;
+}
+
 /** The database's own user (the postgres image). It may read the password file, and nothing else in the install. */
 const DB_GID = 999;
 
@@ -71,7 +78,7 @@ function writeOnce(file: string, body: string, chown: Chown, mode: number, gid: 
  * shared by the server and the database, so the third-party database image never sees the master key (BOS-974 security review F1).
  */
 export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, rand: (n: number) => Buffer = randomBytes): SetupResult {
-  for (const d of [dir, dbDir]) if (!existsSync(d) || !statSync(d).isDirectory()) throw new Error(`${d} is not a folder; the setup service must mount the volume there.`);
+  for (const d of [dir, dbDir]) if (!existsSync(d) || !statSync(d).isDirectory()) throw new Error("Setup couldn't find its storage folder. Run docker compose up -d again; if it keeps failing, see the install guide's Setup section.");
   const result: SetupResult = { created: [], kept: [] };
   const files: [string, string, () => string, number, number][] = [
     // Same shape as `openssl rand -base64 32`, which docs and the server already expect. Server only (0400).
@@ -144,11 +151,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     prepareLauncherKeyDir(process.env.BOSSMAN_LAUNCHER_KEY_DIR ?? "/launcher-key");
     if (prepareUpdaterKey(process.env.BOSSMAN_UPDATER_KEY_DIR ?? "/updater-key")) r.created.push("updater key");
     else r.kept.push("updater key");
-    for (const f of r.created) console.log(`Created ${f}`);
-    for (const f of r.kept) console.log(`Kept ${f} (already there; not changed)`);
+    for (const line of setupLines(r)) console.log(line);
     console.log(doneMessage(process.env.BOSSMAN_PROJECT_NAME, process.env.BOSSMAN_DB_IMAGE));
   } catch (err) {
-    console.error(`Setup failed: ${(err as Error).message}`);
+    console.error((err as Error).message);
     process.exit(1);
   }
 }
