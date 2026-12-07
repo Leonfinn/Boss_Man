@@ -187,19 +187,47 @@ function copyProject(dir: string): string | null {
   return target.match(/repos\/([^/]+)\.git\/objects$/)?.[1] ?? null;
 }
 
-/** Bytes on disk under a path, without following symlinks. */
-export async function diskUsage(target: string): Promise<number> {
+/**
+ * Bytes on disk under a path, without following symlinks, and without counting a hard-linked file more than once (BOS-3938).
+ * pnpm hard-links every installed package file from the shared store into each checkout, so one file used by 170 checkouts
+ * is 170 names for one block run. Adding up every name (what this did before) reported ~1 GB per ticket and 152 GB in all.
+ *
+ *  - Default ("unique", like `du`): each file counts once however many of its names are under `target`. Right for a whole
+ *    folder, whose figure then agrees with the host's `df`. Pass `seen` to share one count across several calls (two stores).
+ *  - `freed: true`: only what deleting `target` would give back: a file counts only when every one of its names is under
+ *    `target`. A package file the store (or another ticket) still links to is not the ticket's cost. Right for a ticket's folder.
+ */
+export async function diskUsage(target: string, opts: { freed?: boolean; seen?: Set<string> } = {}): Promise<number> {
   let total = 0;
+  const seen = opts.seen ?? new Set<string>();
+  // freed: a file with several names, how many of them were found under the target against how many exist.
+  const names = new Map<string, { bytes: number; found: number; links: number }>();
   const walk = async (p: string): Promise<void> => {
     const st = await lstat(p).catch(() => null);
     if (!st) return;
     // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    total += typeof st.blocks === "number" ? st.blocks * 512 : st.size;
-    if (!st.isDirectory()) return;
-    const names = await readdir(p).catch(() => [] as string[]);
-    for (const n of names) await walk(path.join(p, n));
+    const bytes = typeof st.blocks === "number" ? st.blocks * 512 : st.size;
+    if (st.isDirectory()) {
+      total += bytes;
+      const entries = await readdir(p).catch(() => [] as string[]);
+      for (const n of entries) await walk(path.join(p, n));
+      return;
+    }
+    if (st.nlink > 1 && st.ino > 0) {
+      const key = `${st.dev}:${st.ino}`;
+      if (opts.freed) {
+        const e = names.get(key) ?? { bytes, found: 0, links: st.nlink };
+        e.found++;
+        names.set(key, e);
+        return;
+      }
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
+    total += bytes;
   };
   await walk(target);
+  for (const e of names.values()) if (e.found >= e.links) total += e.bytes;
   return total;
 }
 
@@ -1036,10 +1064,17 @@ export class Workspaces {
   /**
    * Frees the ticket's copy. Uncommitted work, tracked or not, is saved as a patch first and put
    * back the next time the ticket's workspace is made. The branch and its commits stay.
+   * `keepScratch` (BOS-3938): a merged ticket still being watched. Its scratch folder is not dropped 6 hours after the
+   * release, as a finished ticket's is: a marker keeps it until a week without a write, like a ticket's that is still open.
    */
-  async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
+  async release(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
     try {
-      const result = await this.releaseCopy(spec);
+      const marker = this.scratchKeepMarker(spec.ticketId);
+      if (opts.keepScratch) {
+        mkdirSync(path.dirname(marker), { recursive: true });
+        writeFileSync(marker, `${new Date().toISOString()}\n`);
+      } else rmSync(marker, { force: true });
+      const result = await this.releaseCopy(spec, opts);
       this.releaseFailures.delete(spec.ticketId);
       return result;
     } catch (err) {
@@ -1052,7 +1087,10 @@ export class Workspaces {
   /** Releases that failed and haven't worked since (BOS-3062). */
   private readonly releaseFailures = new Map<string, string>();
 
-  private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">): Promise<{ savedPatch: boolean }> {
+  /** BOS-3938: its presence keeps a released ticket's scratch past the 6-hour rule (a merged ticket still being watched). */
+  private scratchKeepMarker = (ticketId: string) => path.join(this.root, "scratch-keep", ticketId);
+
+  private async releaseCopy(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, opts: { keepScratch?: boolean } = {}): Promise<{ savedPatch: boolean }> {
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
       const dir = this.ticketDir(spec.ticketId);
@@ -1078,7 +1116,7 @@ export class Workspaces {
       // The server confirms that by itself (a ticket done, or a week past), so a stray release can't remove it first.
       const scratch = this.scratchDir(spec.ticketId);
       const age = Date.now() - (statSync(scratch, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (age > RELEASED_SCRATCH_KEEP_MS) rmSync(scratch, { recursive: true, force: true });
+      if (age > RELEASED_SCRATCH_KEEP_MS && !opts.keepScratch) rmSync(scratch, { recursive: true, force: true });
       // Turn checkpoints only matter while the ticket is being worked on.
       for (const c of await this.checkpoints(spec.projectId, spec.ticketId)) await this.git(["update-ref", "-d", c.ref], { cwd: repo });
       return { savedPatch };
@@ -2769,7 +2807,7 @@ export class Workspaces {
         }
         continue;
       }
-      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir) });
+      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir, { freed: true }) });
     }
 
     // Scratch (BOSSMAN_SCRATCH, BOS-592) lives on the kept disk and is never the clutter the tmp sweep
@@ -2782,14 +2820,22 @@ export class Workspaces {
       // Only a per-ticket folder is ever touched: nothing here can reach another folder of the volume.
       if (!UUID.test(ticketId)) continue;
       const dir = path.join(scratchRoot, ticketId);
-      const released = !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
+      // BOS-3938: a merged ticket still being watched had its copy released but keeps its scratch (a week without a write ends it, as for any open ticket).
+      const kept = existsSync(this.scratchKeepMarker(ticketId));
+      const released = !kept && !existsSync(this.ticketDir(ticketId)) && !existsSync(path.join(this.root, "reviews", ticketId));
       const age = now - (statSync(dir, { throwIfNoEntry: false })?.mtimeMs ?? now);
       if ((released && age > RELEASED_SCRATCH_KEEP_MS) || age > SCRATCH_KEEP_MS) {
+        rmSync(this.scratchKeepMarker(ticketId), { force: true });
         rmSync(dir, { recursive: true, force: true });
         removed.push(ticketId);
         continue;
       }
-      scratch.push({ ticketId, bytes: await diskUsage(dir) });
+      scratch.push({ ticketId, bytes: await diskUsage(dir, { freed: true }) });
+    }
+
+    // A keep marker whose scratch is gone has nothing left to keep.
+    for (const ticketId of list(path.join(this.root, "scratch-keep"))) {
+      if (!existsSync(path.join(scratchRoot, ticketId))) rmSync(this.scratchKeepMarker(ticketId), { force: true });
     }
 
     // A review copy git no longer knows about (its repo pruned it) is only clutter.
@@ -2827,9 +2873,17 @@ export class Workspaces {
     const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n)) })));
     const patchesBytes = await diskUsage(path.join(this.root, "patches"));
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
-    const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes;
+    // BOS-3938: the shared pnpm stores (agents' and the merge gate's) are real files that every ticket's installed packages are
+    // hard-linked from. Each ticket's figure leaves them out (freeing a ticket does not give them back), so they are counted
+    // here once, whole, and a ticket's cost is never reported as the store's size times the number of open tickets.
+    const seenInStores = new Set<string>();
+    let storeBytes = 0;
+    for (const store of new Set([this.jobFence?.pnpmStore, this.pnpmStore].filter((s): s is string => !!s))) {
+      if (existsSync(store)) storeBytes += await diskUsage(store, { seen: seenInStores });
+    }
+    const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes + storeBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
-    return { usedBytes, tickets, repos, scratch, releaseFailures, removed };
+    return { usedBytes, storeBytes, tickets, repos, scratch, releaseFailures, removed };
   }
 
   /**

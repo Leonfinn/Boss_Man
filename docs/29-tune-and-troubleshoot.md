@@ -124,6 +124,10 @@ The runner also watches the free space on its workspace disk, whatever fills it 
 
 The warning card's levels on the server are the same defaults; a runner given other levels still reports its free space, and the card follows the server's defaults.
 
+**How the Workspaces figure is counted (BOS-3938).** Installed packages are shared: every install on a runner uses one pnpm store on the same disk as the ticket copies, and pnpm hard-links each package file into each copy instead of copying it. A ticket's figure counts only what deleting its copy would give back (its own files and folders, not the package files the store still holds), and the store is counted once, beside the tickets. The whole `workspaces` folder figure in the Server health card counts each file once, so it agrees with `df`. Before this, one package file used by 170 tickets was counted 170 times, which showed about 1 GB per ticket and 152 GB in all when the real cost was about 130 MB per ticket. This holds only when the store and the ticket copies are on one disk; if they are on two, pnpm copies the files and a copy really costs about 1 GB. A runner that has not been rebuilt still sends the old, larger figures.
+
+**Merged tickets' copies.** Once a ticket's work has merged and nothing has touched it for 6 hours (and no run is going on it), the hourly pass frees its working copy. Unsaved work is kept as a patch, the branch stays in the shared repo, and the ticket's scratch folder is kept for its watch (a week without a write ends it, as for any open ticket). If the ticket is woken again its copy is made again from the branch, with one slower start while packages link in. The promised ceiling is the company's disk cap (Settings → Server and runner → Runner → Workspace disk): ticket copies of open, unmerged tickets plus one store; the card above is the alert when it is passed. Set `BOSSMAN_RELEASE_MERGED_WORKSPACES=0` on the server (read at start) to go back to keeping a merged ticket's copy until 7 days after it is done.
+
 ### Parallel test runs fail with `spawn EAGAIN`
 
 The runner hit its limit of processes and threads. Raise `BOSSMAN_RUNNER_PIDS` (see the table below).

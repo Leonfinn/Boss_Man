@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, decisions, runners, tickets } from "../src/db/schema.js";
+import { activity, companies, decisions, runners, runs, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -16,10 +16,10 @@ afterEach(async () => {
 const GB = 1024 ** 3;
 const DAY = 86_400_000;
 
-async function setup() {
+async function setup(diskLimits: { releaseMerged?: boolean } = {}) {
   const { db, close } = await openPglite();
   let clock = new Date("2026-10-16T09:00:00Z");
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", diskLimits: { defaultCapBytes: 10 * GB }, now: () => clock });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", diskLimits: { defaultCapBytes: 10 * GB, ...diskLimits }, now: () => clock });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -68,6 +68,39 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: done.id }]);
   });
 
+  // BOS-3938: a merged ticket's copy is freed once the ticket has been quiet for a while, never while a run is going on it,
+  // and its scratch is kept for the watch.
+  it("frees a merged ticket's copy after a quiet spell, keeping its scratch, and never one with a run going or an open one", async () => {
+    const c = (ctx = await setup());
+    const merged = await c.ticket("Merged and watching");
+    const running = await c.ticket("Merged but a run is on it");
+    const open = await c.ticket("Not merged");
+    const mergedAt = new Date("2026-10-16T08:00:00Z");
+    for (const t of [merged, running]) await c.db.update(tickets).set({ mergedAt, systemState: "watching", lastActivityAt: mergedAt }).where(eq(tickets.id, t.id));
+    await c.db.insert(runs).values({ companyId: c.company.id, ticketId: running.id, startedAt: mergedAt });
+    const all = [merged, running, open].map((t) => ({ ticketId: t.id, bytes: 1000 }));
+
+    // One hour after the merge: too soon, nothing is freed.
+    c.advance(3_600_000);
+    await c.report(all);
+    expect(c.sent).toEqual([]);
+
+    // Past the quiet spell: only the merged ticket with no run is freed, and its scratch is kept.
+    c.advance(6 * 3_600_000);
+    await c.report(all);
+    expect(c.sent).toEqual([{ type: "workspace.release", projectId: c.project.id, ticketId: merged.id, keepScratch: true }]);
+  });
+
+  it("keeps merged tickets' copies as before when BOSSMAN_RELEASE_MERGED_WORKSPACES=0 (releaseMerged off)", async () => {
+    const c = (ctx = await setup({ releaseMerged: false }));
+    const merged = await c.ticket("Merged and watching");
+    const mergedAt = new Date("2026-10-16T08:00:00Z");
+    await c.db.update(tickets).set({ mergedAt, systemState: "watching", lastActivityAt: mergedAt }).where(eq(tickets.id, merged.id));
+    c.advance(12 * 3_600_000);
+    await c.report([{ ticketId: merged.id, bytes: 1000 }]);
+    expect(c.sent).toEqual([]);
+  });
+
   // BOS-3455: the whole size of the runner's folders is kept with the size of the disk they are on, and an older report that has none leaves them be.
   it("keeps the runner's folder sizes with its disk size, and a report without them keeps the last ones", async () => {
     const c = (ctx = await setup());
@@ -87,7 +120,7 @@ describe("workspace clean-up and disk caps (R54)", () => {
     const alerts = await c.db.select().from(decisions).where(eq(decisions.kind, "question"));
     expect(alerts).toHaveLength(1);
     expect(alerts[0]!.question).toBe(
-      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets; the working files of tickets done more than 7 days ago are removed automatically.`,
+      `App Co's workspaces use 10.5 GB, over its 10.0 GB disk cap. The biggest ticket workspaces are "Video pipeline" (9.0 GB), "Typo fix" (0.5 GB). This is a warning: nothing is stopped by it. To raise it, open Settings → Server and runner → Runner → Workspace disk and set "Most disk to use (GB)" higher than its current 10.0 GB; it takes effect at the next hourly clean-up. Otherwise, finish or cancel tickets; the working files of tickets done more than 7 days ago, and of tickets whose work has merged and gone quiet, are removed automatically.`,
     );
 
     c.advance(DAY);

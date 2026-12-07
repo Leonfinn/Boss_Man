@@ -664,7 +664,7 @@ export class SessionManager {
         return;
       case "workspace.release":
         void this.opts.workspaces
-          ?.release({ projectId: command.projectId, ticketId: command.ticketId })
+          ?.release({ projectId: command.projectId, ticketId: command.ticketId }, { keepScratch: command.keepScratch })
           .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${command.ticketId}: ${String((err as Error)?.message ?? err)}` }));
         return;
       case "workspace.file": {
