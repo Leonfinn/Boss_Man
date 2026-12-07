@@ -1,6 +1,7 @@
 ---
 title: Permissions: who is asked first
-description: See who Boss Man asks when an agent wants to run a command, how to answer a permission card, and how to add a rule.
+seoTitle: AI agent permissions: who approves pushes and deletes
+description: Agents ask before they push, publish or delete. See who is asked first and when a card reaches you.
 group: Set it up your way
 order: 6
 lead: Agents can use Boss Man's tools, read, search and edit files in their own workspace, fetch web pages and run ordinary shell commands without asking. Pushing, publishing, deleting and anything Boss Man cannot place come to you or to the CEO as a card on Decisions.

@@ -1,6 +1,7 @@
 ---
 title: Using checks and check workers (code companies)
-description: For companies whose agents write code. What checks do, when you do not need them, how to set them up, how much memory and processor they use, how to add a check worker on another machine, and what to do when a check is slow or stuck.
+seoTitle: Run checks on AI agent code before it merges
+description: For code companies: what checks do, how to set them up, what they use, adding a check worker elsewhere, and when one is slow or stuck.
 group: Set it up your way
 order: 7
 lead: A check is an automatic test run of your project's code. Boss Man runs one before work goes to review and again before it merges, so broken work never lands. You only need checks if your agents write code.
@@ -89,6 +90,7 @@ The **processor** (CPU) does the actual work. A machine has a number of **cores*
 
 - **Real example:** a check of Boss Man's own project runs up to 4 test programs at once, and at its busiest moments can use up to about 6 cores, with less at other steps. An agent's own program used about 0.01 cores. The processor an agent uses comes from the commands it runs, such as its own tests and builds.
 - **When the processor is busy,** nothing breaks, but everything slows down. Checks share the cores with agents and with each other, so a check that takes 5 minutes on a quiet machine can take 20 when agents are busy too.
+- **A check worker stays within its share by itself.** A worker set to 2 checks of 4 threads gives each check its own set of 4 processor threads, so the checks' tools stay within 8 in all, whatever the machine is (a NAS, a virtual machine or a plain Linux box) and without any setting in its compose file. This keeps normal tools in their set; it is not a hard cap (only the `cpus:` line in the compose file is). It cannot hold back other programs on the same machine, so leave room for what else runs there.
 
 ### Time
 

@@ -48,6 +48,8 @@ export const WRAP_UP_DURING_UPDATE = `${WRAP_UP_ASKED} A runner update is alread
  * AUTO_WRAPUP_TELL_LEAD_MIN before the trial ends. The same clean stop as the owner's ask, so it reads the same.
  */
 export const WRAP_UP_AUTO = "Boss Man is wrapping up every agent for a runner update that starts when the server update's trial ends. Finish the step you are on, commit your work on the ticket branch, write the ticket's state note with the next step, reply to anything pending, then end your turn now. Don't start anything new: no new checks either. If a command you were running was moved to the background, don't wait for a long check: say in the state note that it needs running again. You'll be woken again once it is done, if your run is on a ticket (a run with no ticket is not resumed: say in your last message what is left).";
+/** BOS-3731: the messages that tell a run to wrap up; a run counts as told (wrapTold) when one of them is delivered to it. */
+const WRAP_UP_TEXTS = [WRAP_UP_ASKED, WRAP_UP_AUTO];
 /** BOS-2786: the press (its queuedAt, "" when it has none) the owner cancelled Boss Man's wrap-up for; it is not started again for it. */
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
@@ -146,11 +148,20 @@ export type Hold = {
   forUpdate?: "server" | "runner" | "none";
   /** The still-running-list timeout for the owner's wrap-up ask (BOS-929/988): only a flag, never an automatic stop. */
   wrapNotRespondingAfter?: number;
-  /** runId -> when the owner's wrap-up message went to it (BOS-988), so a drain pass never tells a run twice. */
+  /**
+   * runId -> when the owner's wrap-up message reached the run (BOS-3731): set only when the runner reports
+   * `message_delivered` for it, not when the send is accepted. An agent that can't be steered gets the message at
+   * its next step, so the gap between `wrapSent` and this is what the panel calls "hasn't received it yet".
+   */
   wrapTold?: Record<string, string>;
+  /** runId -> when the wrap-up message was sent to it (BOS-988), so a drain pass never tells a run twice. A hold saved before BOS-3731 has only wrapTold, read as sent. */
+  wrapSent?: Record<string, string>;
   /** runId -> when this hold's own update/settings message went to it, so a later run gets it once too (BOS-988). */
   startTold?: Record<string, string>;
 };
+
+/** BOS-3731: every run the hold sent a message to, with when it was sent (a delivered one keeps its send time). */
+export const wrapAsked = (h: Pick<Hold, "wrapSent" | "wrapTold">): Record<string, string> => ({ ...h.wrapTold, ...h.wrapSent });
 
 export async function getHold(db: Db): Promise<Hold | null> {
   const [row] = await db.select().from(settings).where(eq(settings.key, MAINTENANCE_KEY));
@@ -387,7 +398,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     if (!since) return;
     try {
       const view = h.kind === "wrapup" ? tieView(h.tie, since, { liftsAt: new Date(Date.parse(since) + STANDALONE_WRAPUP_MS).toISOString() }) : tieView(h.tie, since, { swapping: true });
-      const runs = (await liveWorkRuns(db, since, h.wrapTold)).length;
+      const runs = (await liveWorkRuns(db, since, wrapAsked(h))).length;
       const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)));
       // BOS-2933: a wrap-up pressed during a runner update joins that hold with no tie of its own; it is tied to the swap.
       await history.event(h.since, h.kind !== "wrapup" && !h.tie ? "Wrap-up tied to: the runner update (swapping)" : wrapTieWords(h.tie));
@@ -560,7 +571,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       await wakeUpdateWatchers(db, deps.wake, { what: "runner", commit, result: update, started: h ? new Date(h.since) : null, ended: now(), ...(h?.wrapSince ? { wrapUpAt: new Date(h.wrapSince) } : {}) }, deps.log);
     }
     // The agents that wrapped up for the update are woken again, as they were told they would be (BOS-574).
-    if (h && deps.afterHold) await deps.afterHold(new Date(h.wrapSince ?? h.since), Object.keys({ ...h.startTold, ...h.wrapTold })).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
+    if (h && deps.afterHold) await deps.afterHold(new Date(h.wrapSince ?? h.since), Object.keys({ ...h.startTold, ...wrapAsked(h) })).catch((err) => deps.log?.(`waking agents after the update failed: ${(err as Error).message}`));
     // Held wakes were only waiting; one pass starts them.
     await deps.tick();
   }
@@ -580,7 +591,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     const home = { id: homeId };
     // BOS-1377: the runs this card shows are the ones told at wrap-up that are still going; "Stop these" touches only them.
     // BOS-1807: every work run still going is listed and can be stopped from this card, told at wrap-up or not.
-    const told = { ...h.startTold, ...h.wrapTold };
+    const told = { ...h.startTold, ...wrapAsked(h) };
     const shown = await liveWorkRuns(db, h.wrapSince ?? h.since, told);
     const checks = await runnerChecks(db, now());
     // Each stop option shows whenever its work is still going (Brains's point 2), beside "Swap as soon as these finish".
@@ -629,17 +640,33 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
    * run twice (BOS-988). Returns nothing to merge when nobody was told.
    */
   async function tell(text: string, h: Hold, field: "startTold" | "wrapTold"): Promise<Record<string, string>> {
-    const already = h[field] ?? {};
+    // BOS-3731: the owner's wrap-up records who it was SENT to in wrapSent; wrapTold is set later, by the run's message_delivered.
+    const into = field === "wrapTold" ? "wrapSent" : field;
+    const already = field === "wrapTold" ? wrapAsked(h) : (h[field] ?? {});
     // BOS-2577: a run that passed the hold (urgent / fixes-live) is never told to wrap up: it keeps its own prompt line.
     const live = await liveWorkRunIds(true);
     const fresh = live.filter((id) => !already[id]);
     const nowIso = now().toISOString();
     const reached = deps.tellRuns ? await deps.tellRuns(text, fresh).catch((err) => (deps.log?.(`telling running agents to wrap up failed: ${(err as Error).message}`), [])) : (await deps.tellRunning?.(text).catch((err) => (deps.log?.(`telling running agents to wrap up failed: ${(err as Error).message}`), null)), fresh);
-    const told = { ...already };
+    const told = { ...(h[into] ?? {}) };
     for (const id of reached ?? fresh) told[id] = nowIso;
-    // Kept on the saved hold, so a drain pass or another press sees who was already told.
-    await save({ ...h, [field]: told });
+    // Kept on the saved hold, so a drain pass or another press sees who was already told. Read again first: a run's
+    // message_delivered may have set wrapTold while the sends were going out, and a saved copy from before it would drop that.
+    await save({ ...((await getHold(db)) ?? h), [into]: told });
     return told;
+  }
+
+  /**
+   * BOS-3731: the runner reported `message_delivered` for a run. If the text is one of the owner's or Boss Man's wrap-up
+   * messages and the hold is asking for a wrap-up, the run counts as told from now. Nothing else sets `wrapTold`: a send the
+   * runner accepted proves nothing about an agent that can't be steered, whose message waits for its next step.
+   * // leader-only
+   */
+  async function messageDelivered(runId: string, text: string) {
+    if (!WRAP_UP_TEXTS.some((t) => text.startsWith(`Message from Boss Man: ${t}`))) return;
+    const h = await getHold(db);
+    if (!h?.wrapSince || h.wrapTold?.[runId]) return;
+    await save({ ...h, wrapTold: { ...h.wrapTold, [runId]: now().toISOString() } });
   }
 
   /** Tells every work run still going this hold has not told yet, once; the hold was just saved. */
@@ -705,6 +732,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     /** BOS-2408: the past holds, newest first. */
     history: (limit?: number) => history.list(limit),
 
+    /** BOS-3731: a run's message_delivered came in; a wrap-up text counts it as told. */
+    messageDelivered,
+
     /** Turns the hold on. Idempotent: a second call returns the hold that is already on. // leader-only */
     async start(opts: { reason?: string; minutes?: number; kind?: HoldKind; auto?: AutoWrap } = {}): Promise<Hold> {
       const kind = opts.kind ?? "update";
@@ -716,8 +746,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const t = now().toISOString();
           const up: Hold = { ...have, ownerPressedAt: t, auto: { ...have.auto, tellAt: Date.parse(have.auto.tellAt) < Date.parse(t) ? have.auto.tellAt : t } };
           await save(up);
-          const told = await tell(WRAP_UP_ASKED, up, "wrapTold");
-          return { ...up, wrapTold: told };
+          const sent = await tell(WRAP_UP_ASKED, up, "wrapTold");
+          return { ...up, wrapSent: sent };
         }
         // BOS-1955: the image is built and the real drain asks: it takes over the early hold and KEEPS its start, so the
         // hard cap and the "waited too long" clock count from when new work was first held. Its own wait starts now.
@@ -744,9 +774,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const asked = have.wrapSince ?? now().toISOString();
           const up: Hold = { ...have, wrapSince: asked, wrapNotRespondingAfter: WRAPUP_NOT_RESPONDING_MINUTES, forUpdate: "runner" };
           await save(up);
-          const told = await tell(WRAP_UP_DURING_UPDATE, up, "wrapTold");
-          await noteWrap({ ...up, wrapTold: told });
-          return { ...up, wrapTold: told };
+          const sent = await tell(WRAP_UP_DURING_UPDATE, up, "wrapTold");
+          await noteWrap({ ...up, wrapSent: sent });
+          return { ...up, wrapSent: sent };
         }
         // A setting change asked for during an image update: recreate every runner from now on, including any
         // already swapped, since they were made with the old settings. The recreate also puts them on the new image.
@@ -795,7 +825,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // Boss Man's own wrap-up asks agents to finish only from its tellAt (the wrapup pass in step tells them then).
       const later = !!auto && Date.parse(auto.tellAt) > t.getTime();
       const told = later ? {} : kind === "wrapup" ? await tell(said, h, "wrapTold") : await tell(said, h, "startTold");
-      if (kind === "wrapup") await noteWrap({ ...h, wrapTold: told });
+      if (kind === "wrapup") await noteWrap({ ...h, wrapSent: told });
       await deps.notify({
         companyId: null,
         level: "note",
@@ -807,7 +837,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
             : `Nothing new starts in any company. Each runner is ${kind === "settings" ? "recreated with the new settings" : "swapped"} as its company goes idle. If runs are still going after ${minutes} minutes, you will be asked.`,
         link: "#/settings/updates",
       });
-      return kind === "wrapup" ? { ...h, wrapSince: h.since, wrapNotRespondingAfter: WRAPUP_NOT_RESPONDING_MINUTES, wrapTold: told } : { ...h, startTold: told };
+      return kind === "wrapup" ? { ...h, wrapSince: h.since, wrapNotRespondingAfter: WRAPUP_NOT_RESPONDING_MINUTES, wrapSent: told } : { ...h, startTold: told };
     },
 
     /** What the banner shows. */
@@ -868,7 +898,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const wrapSince = h.wrapSince ?? h.since;
       // BOS-2786: under Boss Man's own wrap-up a run not told yet is asked at tellAt, so its line says when, not "asked 0 min ago".
       const askLater = h.auto && Date.parse(h.auto.tellAt) > now().getTime() ? h.auto.tellAt : null;
-      const list = (await liveWorkRuns(db, wrapSince, h.wrapTold)).map((r) => (askLater && !h.wrapTold?.[r.runId] ? { ...r, sinceWrapUpMinutes: 0, askAt: askLater } : r));
+      const asked = wrapAsked(h);
+      const list = (await liveWorkRuns(db, wrapSince, asked)).map((r) => (askLater && !asked[r.runId] ? { ...r, sinceWrapUpMinutes: 0, askAt: askLater } : r));
       return {
         ...base,
         wrapAsked: true,
@@ -932,7 +963,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       if (!h) return false;
       if (h.kind === "wrapup") return self.cancel();
       if (!h.wrapSince) return false;
-      const { wrapSince: _s, wrapNotRespondingAfter: _n, wrapTold: _t, ...rest } = h;
+      const { wrapSince: _s, wrapNotRespondingAfter: _n, wrapTold: _t, wrapSent: _w, ...rest } = h;
       await save(rest);
       await history.event(h.since, "Wrap-up lifted (cancelled by the owner): the update keeps waiting. New runs start again once it is in.");
       return true;
@@ -949,7 +980,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const h = await getHold(db);
       if (!h || !(h.kind === "wrapup" || h.wrapSince)) return { ok: false, reason: "no_wrapup" };
       if (now() < new Date(h.deadline)) return { ok: false, reason: "too_early" };
-      const told = new Set(Object.keys(h.wrapTold ?? {}));
+      const told = new Set(Object.keys(wrapAsked(h)));
       const asked = [...new Set(shown)].filter((id) => told.has(id));
       if (!asked.length) return { ok: true, ids: [], skipped: shown.length };
       const live = await db.select({ id: runs.id }).from(runs).where(and(inArray(runs.id, asked), isNull(runs.endedAt)));
@@ -966,7 +997,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     async stopRuns(runIds: string[], cardRunIds: string[] = []) {
       const h = await getHold(db);
       // `cardRunIds` are the runs the owner's deadline card listed (written by askAtDeadline, never by a request), BOS-1807.
-      const told = new Set([...Object.keys(h?.startTold ?? {}), ...Object.keys(h?.wrapTold ?? {}), ...cardRunIds]);
+      const told = new Set([...Object.keys(h?.startTold ?? {}), ...Object.keys(h ? wrapAsked(h) : {}), ...cardRunIds]);
       const stopped: string[] = [];
       const skipped: string[] = [];
       const going = new Set(await liveWorkRunIds());
@@ -1144,7 +1175,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // never "lift and wait for luck". Every work run still going is stopped with the per-run Stop, then the swap stops
       // waiting for runs and checks (force); a merge being pushed is still waited for below, on its own 20-minute end.
       if (!h.force && t >= drainGoAheadAt(h) && (total > 0 || [...active.values()].some((n) => n > 0))) {
-        const going = await liveWorkRuns(db, h.since, { ...h.startTold, ...h.wrapTold, ...startTold });
+        const going = await liveWorkRuns(db, h.since, { ...h.startTold, ...wrapAsked(h), ...startTold });
         const checksNow = h.ignoreChecks ? [] : await runnerChecks(db, t);
         const ids = going.map((r) => r.runId);
         const { stopped } = await self.stopRuns(ids, ids);
@@ -1189,7 +1220,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           // tickets or step text). The step title is agent-written, so it is wrapped as untrusted.
           const byCompany = new Map<string, string[]>();
           const add = (companyId: string, line: string) => byCompany.set(companyId, [...(byCompany.get(companyId) ?? []), line]);
-          for (const r of live) add(r.companyId, `- ${r.agent ?? "an agent"} (${r.ticket ?? "no ticket"}): running ${r.runningForMinutes} min${r.gotMessage ? "" : ", has not read the wrap-up message (an agent that can't be steered, such as OpenCode, only reads it when its step ends)"}${r.step ? `, inside a tool step for ${r.step.sinceMinutes} min: ${untrusted("tool step", r.step.title)}` : ""}`);
+          for (const r of live) add(r.companyId, `- ${r.agent ?? "an agent"} (${r.ticket ?? "no ticket"}): running ${r.runningForMinutes} min${r.gotMessage ? "" : ", has not received the wrap-up message yet (the runner cancels an agent that can't be steered, such as OpenCode, at its next step, within 2 minutes, so it reads it)"}${r.step ? `, inside a tool step for ${r.step.sinceMinutes} min: ${untrusted("tool step", r.step.title)}` : ""}`);
           for (const c of checksNow) add(c.companyId, `- ${c.kind} check${c.ticket ? ` for ${c.ticket}` : ""} (${c.scope}): running ${c.runningForMinutes} min${c.usuallyMinutes === null ? "" : `, usually ${c.usuallyMinutes} min`}`);
           for (const [companyId, n] of landings) if (n > 0) add(companyId, `- ${n} merge${n === 1 ? "" : "s"} being pushed to main`);
           if (byCompany.size) {

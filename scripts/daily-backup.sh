@@ -28,6 +28,10 @@ SLEEP="${BOSSMAN_DAILY_SLEEP:-3600}"
 
 say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
+# Ends every failure reason below. The backup service runs this script again every 15 minutes, so a failure that fixes itself
+# (a full disk that was cleared) needs nothing from the owner. No quote marks in a reason: it goes into a JSON value in an SQL string.
+RETRY="Boss Man tries again in 15 minutes."
+
 # Write one settings row. $2 is JSON built only from values this script makes (a date, a file name, a number).
 put_setting() { # key json
   psql -X -q -v ON_ERROR_STOP=1 -c "INSERT INTO settings (key, value) VALUES ('$1', '$2'::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" >/dev/null 2>&1
@@ -71,7 +75,7 @@ give_to_folder_owner() { # file
 
 pass() {
   local cur out
-  mkdir -p "$BACKUP_DIR" || { record_failed "The backup folder cannot be created"; return 1; }
+  mkdir -p "$BACKUP_DIR" || { record_failed "The backup folder cannot be created. Check that the disk has free space and that the backup folder is not read-only. $RETRY"; return 1; }
   cur="$(newest)"
   if [[ -n $cur && -z $(find "$cur" -mmin "-$((MAX_HOURS * 60))" 2>/dev/null) ]]; then cur=""; fi
   if [[ -n $cur ]]; then record_ok "$cur" || true; prune; return 0; fi # recent enough: keep the status line right, and the count
@@ -80,13 +84,13 @@ pass() {
   [[ ! -s $out ]] || { record_ok "$out" || true; return 0; }
   rm -f -- "$out.partial"
   if ! dump_to "$out.partial"; then
-    rm -f -- "$out.partial"; record_failed "The database dump failed"; return 1
+    rm -f -- "$out.partial"; record_failed "The database dump failed. Check that the database is running and that the disk has free space. $RETRY"; return 1
   fi
   # An empty dump still gzips to about 20 bytes, so the size of the file proves nothing: look at what is inside.
   if ! { gzip -t "$out.partial" 2>/dev/null && [[ $(gzip -dc "$out.partial" 2>/dev/null | head -c 1 | wc -c) -gt 0 ]]; }; then
-    rm -f -- "$out.partial"; record_failed "The database dump was empty or damaged"; return 1
+    rm -f -- "$out.partial"; record_failed "The database dump was empty or damaged. Check that the database is running and that the disk is not full. $RETRY"; return 1
   fi
-  if ! { chmod 600 "$out.partial" && mv -- "$out.partial" "$out"; }; then rm -f -- "$out.partial"; record_failed "The backup could not be saved"; return 1; fi
+  if ! { chmod 600 "$out.partial" && mv -- "$out.partial" "$out"; }; then rm -f -- "$out.partial"; record_failed "The backup could not be saved. Check that the disk has free space and that the backup folder can be written to. $RETRY"; return 1; fi
   give_to_folder_owner "$out"
   say "Daily backup saved: $out ($(stat -c %s "$out") bytes)"
   record_ok "$out" || say "Saved, but the status line could not be updated"
