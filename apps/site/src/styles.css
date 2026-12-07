@@ -48,6 +48,10 @@ a { color: inherit; text-underline-offset: 3px; }
    not the button's fill. */
 :is(.btn, .flag, .card-label) { --focus: var(--ink); }
 .dark :is(.btn, .flag, .card-label), .top :is(.btn, .flag, .card-label), .window :is(.btn, .flag, .card-label), .promo-frame :is(.btn, .flag, .card-label), .g-code :is(.btn, .flag, .card-label) { --focus: var(--amber); }
+/* The skip link is absolute at the top of the page and, when focused, sits over the dark header bar: it is a body
+   child, not inside .top, so it would otherwise take the light-page ink ring and land on --night at about 1:1. Its
+   ring is amber, which is 9:1 on the bar (BOS-3781). */
+.skip { --focus: var(--amber); }
 .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 40px; }
 .skip { position: absolute; left: 20px; top: -80px; z-index: 10; background: var(--amber); color: var(--ink); padding: 12px 16px; font-weight: 700; }
 .skip:focus { top: 12px; }
@@ -456,6 +460,14 @@ a { color: inherit; text-underline-offset: 3px; }
 .g-nav a, .g-toc a { display: flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 8px; text-decoration: none; color: var(--ink); }
 .g-nav a:hover, .g-toc a:hover { background: var(--board); }
 .g-nav a[aria-current="page"] { background: var(--night); color: var(--chalk); font-weight: 700; }
+/* Dense link lists stack with no gap, so an outline drawn outside a focused row lands on the neighbouring row — a light
+   row next to the dark current-page row has no one ring colour that is 3:1 on both (BOS-3781). These rows get an inset
+   ring drawn inside the row over its own fill instead: ink on a light row (15:1), amber on the dark current-page row
+   (9:1). It reaches the row's own colour, never a neighbour's. */
+.g-nav a:focus-visible, .g-toc a:focus-visible { outline: none; box-shadow: inset 0 0 0 3px var(--ink); }
+/* Only the guide list's current-page row has a dark fill; the "On this page" current link is still on white, so it keeps
+   the ink ring. The dark row gets amber (9:1 on --night). */
+.g-nav a[aria-current="page"]:focus-visible { box-shadow: inset 0 0 0 3px var(--amber); }
 
 .g-main { max-width: 720px; }
 .crumbs { font-size: 15px; color: var(--ink-2); }

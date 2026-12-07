@@ -112,11 +112,11 @@ function focusProbe() {
   };
   // The ring is drawn 3px outside the element (outline-offset 3px), so it sits on the surface behind the element, not
   // on the element's own fill (the reviewer's fault: an amber Install button in the dark header was measured against
-  // its own amber fill, hiding an ink ring on the --night bar at 1:1). Sampling the pixel just past the ring with
-  // elementFromPoint cannot be trusted: a big opaque ancestor with no background (like <header>) catches it even when
-  // the real surface is nested. So take the surface the ring lands on from the geometry: the nearest ancestor whose box
-  // overlaps the ring point and has a real background colour. The element's own box is skipped. Falls back to the
-  // parent chain (a parent with a transparent background is walked up for its colour).
+  // its own amber fill, hiding an ink ring on the --night bar at 1:1; and the skip link, floating over the same bar,
+  // was read against the light page). Sample the real painted surface at the ring point: hide the element so
+  // elementFromPoint cannot return it, find what is actually on top at that point, and walk up from it for the first
+  // real background colour (so a nested dark bar is found, not the body behind it). If nothing solid is over the point,
+  // fall back to the nearest ancestor whose box overlaps it and has a background.
   const background = (el: Element, width: number): Rgb => {
     const box = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
@@ -127,6 +127,20 @@ function focusProbe() {
       const c = parse(getComputedStyle(node).backgroundColor);
       return c.a > 0 ? c : null;
     };
+    const leaf = (start: Element | null): Rgb | null => {
+      for (let e = start; e; e = e.parentElement) {
+        const c = solid(e);
+        if (c) return c;
+      }
+      return null;
+    };
+    const prev = (el as HTMLElement).style.visibility;
+    (el as HTMLElement).style.visibility = "hidden";
+    let hit: Element | null = document.elementFromPoint(x, y);
+    (el as HTMLElement).style.visibility = prev;
+    if (hit === el) hit = el.parentElement;
+    const found = leaf(hit);
+    if (found) return found;
     for (let e = el.parentElement; e; e = e.parentElement) {
       const r = e.getBoundingClientRect();
       if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
@@ -135,10 +149,26 @@ function focusProbe() {
     }
     return { r: 255, g: 255, b: 255, a: 1 };
   };
+  const fill = (el: Element): Rgb => {
+    for (let e: Element | null = el; e; e = e.parentElement) {
+      const c = parse(getComputedStyle(e).backgroundColor);
+      if (c.a > 0) return c;
+    }
+    return { r: 255, g: 255, b: 255, a: 1 };
+  };
   (window as unknown as { ringOf: (el: Element) => { colour: Rgb; width: number; ratio: number } }).ringOf = (el) => {
     const cs = getComputedStyle(el);
+    // A dense list row draws an inset ring (box-shadow inset) inside the row, over the row's own fill, so neighbours
+    // never touch it (BOS-3781): read that ring and measure it against the row's fill. Chromium writes the value
+    // "rgb(...) 0px 0px 0px 3px inset", so the inset word comes last.
+    if (cs.boxShadow && cs.boxShadow.includes("inset")) {
+      const m = /rgba?\([^)]+\)/.exec(cs.boxShadow);
+      const lengths = [...cs.boxShadow.matchAll(/(\d+(?:\.\d+)?)px/g)].map((x) => parseFloat(x[1]));
+      const w = lengths.length >= 4 ? lengths[3] : 0;
+      if (m && w >= 2) return { colour: parse(m[0]), width: w, ratio: contrast(parse(m[0]), fill(el)) };
+    }
+    const width = cs.outlineStyle === "none" ? 0 : parseFloat(cs.outlineWidth) || 0;
     const colour = parse(cs.outlineColor);
-    const width = parseFloat(cs.outlineWidth) || 0;
     return { colour, width, ratio: contrast(colour, background(el, width)) };
   };
 }
@@ -224,8 +254,9 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
   }, 60_000);
 
   // The ring sits outside the element, so an amber Install button in the dark header still needs an amber ring (on the
-  // --night bar), never ink: ink on --night is about 1:1. And the skip link, amber drawn over the light page, needs an
-  // ink ring over the page behind it. Both are read against the surface behind the ring, not the element's own fill.
+  // --night bar), never ink: ink on --night is about 1:1. The skip link floats at the top of the page over the same
+  // dark header bar, so it needs an amber ring there too (its own amber fill is beside the gap, not under the ring).
+  // Both are read against the surface behind the ring, not the element's own fill.
   needsBrowser("the Install button in the dark header and the skip link over the page each keep a ring you can see", async () => {
     const page = await newPage(1667, 1100);
     try {
@@ -246,11 +277,11 @@ describe("A focus ring you can see on light pages and dark ones (BOS-3781)", () 
       // Both are at least 3:1 against the surface the ring is drawn on.
       expect(rings.install.ratio, `install ${JSON.stringify(rings.install)}`).toBeGreaterThanOrEqual(3);
       expect(rings.skip.ratio, `skip ${JSON.stringify(rings.skip)}`).toBeGreaterThanOrEqual(3);
-      // The Install button sits on the dark bar, so its ring is amber (not ink). The skip link is over the light page,
-      // so its ring is ink (not amber).
+      // Both sit over the dark header bar, so both rings are amber (not ink).
       expect(rings.install.colour.r).toBeGreaterThan(200);
       expect(rings.install.colour.b).toBeLessThan(150);
-      expect(rings.skip.colour.r).toBeLessThan(80);
+      expect(rings.skip.colour.r).toBeGreaterThan(200);
+      expect(rings.skip.colour.b).toBeLessThan(150);
     } finally {
       await page.close();
     }
