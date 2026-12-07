@@ -75,6 +75,9 @@ const WAKE_TABLE = {
   // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
   // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
   "host warning": "waiting",
+  // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
+  // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
+  "unbacked promise": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -214,6 +217,7 @@ const CEO_TREATMENT = {
   fault: "immediate",
   "update fault": "immediate",
   "host warning": "immediate",
+  "unbacked promise": "immediate",
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",
