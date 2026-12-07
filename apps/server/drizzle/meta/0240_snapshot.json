@@ -1,5 +1,5 @@
 {
-  "id": "d34da750-6ed8-40b7-b3f4-75c0f9349823",
+  "id": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "prevId": "a4525c95-9146-4ac4-bfce-f99c6728bd56",
   "version": "7",
   "dialect": "postgresql",
@@ -5459,6 +5459,18 @@
           "notNull": true,
           "default": false
         },
+        "signin_state": {
+          "name": "signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signin_checked_at": {
+          "name": "signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -10176,6 +10188,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "agy_signin_state": {
+          "name": "agy_signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_checked_at": {
+          "name": "agy_signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -12181,13 +12205,6 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": false
-        },
-        "gate_pushed": {
-          "name": "gate_pushed",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {
@@ -15365,7 +15382,8 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic"
+        "synthetic",
+        "google"
       ]
     },
     "public.quota_overage_mode": {
