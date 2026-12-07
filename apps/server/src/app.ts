@@ -1097,6 +1097,9 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3632: every open feature's release rule is worked out again each pass, so a feature a ticket's move
     // or a go-live left behind is put right within a minute without anyone stepping in.
     syncOpenFeatures: () => feedback.syncOpenFeatures(),
+    // BOS-3632: this sweep's own system moves (a released ticket) re-check the feature it delivers now, like a
+    // person's or agent's move does, instead of waiting for the next pass.
+    featureHook: (id) => feedback.syncFeature(id),
     // The same sweep settles second opinions whose asker was lost to a restart (BOS-338).
     expireAdvice: () => Promise.all([decisionsSvc.expireAdvice(), decisionsSvc.expireSecondOpinions()]),
     limits: opts.sweepLimits,

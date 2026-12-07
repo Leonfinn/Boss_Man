@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { companies, features, runners, settings, tickets } from "../src/db/schema.js";
+import { companies, features, runners, runs, settings, tickets } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { feedbackService, isDeliveryTicket, liveBaselineOf } from "../src/services/feedback.js";
 
@@ -53,7 +53,10 @@ async function setup(opts: { own?: boolean } = {}) {
   const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
   const feat = async (id: string) => (await db.select().from(features).where(eq(features.id, id)))[0]!;
   const agent = async (agentId: string) => {
-    const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId: randomUUID() });
+    // BOS-513: a run token works only while its own run row is live, so book the run the token belongs to.
+    const runId = randomUUID();
+    await db.insert(runs).values({ id: runId, companyId: co.company.id, agentId, purpose: "work" });
+    const token = await issueRunToken(db, { companyId: co.company.id, agentId, runId });
     const c = new Client({ name: "test", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     clients.push(c);
@@ -404,18 +407,21 @@ describe("the go-live hook (this company puts its own work live)", () => {
     await ctx.db.update(tickets).set({ systemState: "done", goLiveWait: null }).where(eq(tickets.id, t.id));
     expect((await ctx.feedback.syncFeature(f.id))?.status).toBe("released");
   });
+});
 
-  it("BOS-3632 cause 2: marking live a ticket already done still re-checks its feature", async () => {
-    const ceo = await ctx.agent(ctx.co.ceo.id);
+describe("BOS-3632 cause 2: a done ticket going live still re-checks its feature", () => {
+  it("releaseGoLiveWaiters releases the go-live wait of a ticket already done and re-checks its feature", async () => {
     const f = await ctx.feature({ status: "in_progress" });
     // BOS-3513's shape: the ticket was already done when its merge went live (closed before go-live). The feature is
     // still unreleased because nothing re-checked it. releaseGoLive used to return early for a done ticket, skipping onLive.
-    const t = await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: "own", noCode: false });
+    // The home company keeps no go-live record here, so the wait is satisfiable at once.
+    const t = await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: "server", noCode: false });
     expect((await ctx.feat(f.id)).status).toBe("in_progress");
-    const out = textOf(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, markLive: "Their release script put it live", reason: "It is live" } }));
-    expect(out).toContain("Marked live");
+    // The go-live pass the server update and runner hello run.
+    await server.built.review.releaseGoLiveWaiters(ctx.co.company.id);
     // The ticket stayed done (no wake for after-merge checks), but its feature was re-checked and released.
     expect((await ctx.row(t.id)).systemState).toBe("done");
+    expect((await ctx.row(t.id)).goLiveWait).toBeNull();
     expect((await ctx.feat(f.id)).status).toBe("released");
   });
 });
