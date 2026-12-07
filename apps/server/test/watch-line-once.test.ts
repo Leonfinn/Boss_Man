@@ -317,7 +317,9 @@ describe("BOS-2934: one watch, one entry", () => {
 describe("BOS-2934: a check ticket always has an assignee", () => {
   it("the split takes the build's assignee when none is named, and a check left with nobody takes it from the sweep", async () => {
     const c = await setup();
-    const at = new Date();
+    // A fixed instant, not the real clock: the sweep covers every company in the shared test DB, so a real "now" would
+    // drag earlier tests' old watches past their end and warn them here, landing their wakes in this test's list (BOS-3540).
+    const at = new Date("2026-12-01T12:00:00Z");
     const watch = { text: "Over 3 days live, no new stuck alerts appear", after: "merge" as const };
     // Named nobody: the build's own assignee.
     const built = await c.work.createTicket(c.project.id, { title: "Build with a watch", state: "backlog", createdByAgentId: null, acceptanceCriteria: [BEFORE, watch], assigneeAgentId: c.dev.id });
