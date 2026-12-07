@@ -1201,7 +1201,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
       }
       const heldNote = heldEarly.length ? `\n\nNot counted yet: ${heldEarly.map((h) => `"${h}"`).join(", ")} ${heldEarly.length > 1 ? "are checks" : "is a check"} for after the work is live, so the pass was stored as "not yet checked". Report it once the ticket is live.` : "";
-      // BOS-3943: if the mover now holds one or more open reviews on this ticket (e.g. a stand-in review), name them in the tool result.
+      // BOS-3943 (companion to reversing R85's mover-skip): if the mover now holds one or more open reviews on this ticket (e.g. a stand-in review), name them in the tool result.
       let ownReviewNote = "";
       if (state === "review" && !sameState && !beingChecked.held && scope.agentId) {
         const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, scope.companyId));

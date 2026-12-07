@@ -9,7 +9,7 @@ import { openPglite } from "../src/db/client.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { activity, agents, checkJobs, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { handOverReviews, REVIEW_REASON } from "../src/services/review-kinds.js";
+import { dropAnsweredReviewWakes, handOverReviews, REVIEW_REASON, trimAnsweredReviewWake } from "../src/services/review-kinds.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -632,5 +632,80 @@ describe("BOS-3943: mover stand-in wake and non-assignee quick check", () => {
     expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: DIFF.head, requestedBy: null, state: "queued" });
     // No review round opened while Being checked.
     expect(await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).toHaveLength(0);
+  });
+
+  // R85 (kept): the assignee is still never woken for a review of their own ticket.
+  it("never wakes the assignee for their own ticket even after dropping mover-skip (R85 / BOS-3943)", async () => {
+    const c = await setup();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "ceo" }));
+    // Ticket assigned to the CEO, who is also the configured infra reviewer: CEO must NOT be woken as reviewer (R85).
+    const t = await c.ticket({ assigneeAgentId: c.ceo.id, state: "in_progress", risk: "medium" });
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+    await c.scheduler.onTicketReview(t.id, c.ceo.id);
+    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON)));
+    expect(ceoWakes).toHaveLength(0);
+  });
+
+  // BOS-3943 / BOS-3955: a queued stand-in review wake persists across a server restart; before answer it stays live,
+  // and after answer trimAnsweredReviewWake drops it instead of launching a redundant run.
+  it("queued stand-in review wake survives a server restart and is dropped once answered (BOS-3943)", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t = await c.ticket({ assigneeAgentId: dougal!.id, state: "in_progress", risk: "medium" });
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } });
+
+    // Simulate server restart: re-read wake from DB with no in-memory state.
+    const [persisted] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON)));
+    expect(persisted).toBeDefined();
+    expect(["queued", "deferred"]).toContain(persisted!.status);
+    // While still unanswered, the scheduler backstop keeps the wake.
+    expect(await trimAnsweredReviewWake(c.db, persisted!)).toEqual({ dropped: false });
+
+    // Once the review is answered (e.g. directly in DB / prior to launch), trimAnsweredReviewWake drops it.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t.id));
+    expect(await trimAnsweredReviewWake(c.db, persisted!)).toEqual({ dropped: true });
+  });
+
+  // BOS-3943 (optional review note): multi-ticket review wakes trim only the answered ticket's block and keep the rest.
+  it("trims only the answered ticket's block from a multi-ticket review wake in both dropAnsweredReviewWakes and trimAnsweredReviewWake", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t1 = await c.ticket({ assigneeAgentId: dougal!.id, state: "review", risk: "medium" });
+    const t2 = await c.ticket({ assigneeAgentId: dougal!.id, state: "review", risk: "medium" });
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t1.id, kind: "infra", reviewerAgentId: c.ceo.id, round: 1, seq: 1, status: "pending" },
+      { ticketId: t2.id, kind: "infra", reviewerAgentId: c.ceo.id, round: 1, seq: 1, status: "pending" },
+    ]);
+    await c.db.delete(wakes);
+    const note = `- ${t1.id} First ticket (infra)\n- ${t2.id} Second ticket (infra)\n`;
+    const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t2.id, reason: REVIEW_REASON, status: "queued", note }).returning();
+
+    // Answer t1 while t2 stays pending: trimAnsweredReviewWake returns the trimmed note with only t2.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t1.id));
+    const trimmed = await trimAnsweredReviewWake(c.db, { agentId: c.ceo.id, note });
+    expect(trimmed.dropped).toBe(false);
+    expect(trimmed.dropped ? "" : trimmed.note).toContain(t2.id);
+    expect(trimmed.dropped ? "" : trimmed.note).not.toContain(t1.id);
+
+    // dropAnsweredReviewWakes updates the wake row in place, keeping it queued for t2.
+    expect(await dropAnsweredReviewWakes(c.db, c.ceo.id, t1.id)).toBe(1);
+    const [afterOne] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(afterOne!.status).toBe("queued");
+    expect(afterOne!.note).toContain(t2.id);
+    expect(afterOne!.note).not.toContain(t1.id);
+
+    // Answering t2 drops the wake completely.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t2.id));
+    expect(await dropAnsweredReviewWakes(c.db, c.ceo.id, t2.id)).toBe(1);
+    const [afterBoth] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(afterBoth!.status).toBe("dropped");
+    expect(afterBoth!.statusReason).toBe("review already answered");
   });
 });

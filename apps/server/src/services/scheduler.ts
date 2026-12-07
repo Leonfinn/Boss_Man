@@ -2398,7 +2398,7 @@ export function schedulerService(
           result.dropped++;
           continue;
         }
-        // BOS-3943: a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
+        // BOS-3943 (companion to reversing R85's mover-skip): a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
         if (w.reason === REVIEW_REASON) {
           const trimmed = await trimAnsweredReviewWake(db, w);
           if (trimmed.dropped) {
@@ -2715,7 +2715,7 @@ export function schedulerService(
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
     },
 
-    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943). The assignee is still skipped. */
+    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
     async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;

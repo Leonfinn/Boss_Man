@@ -179,7 +179,7 @@ export async function openReviewLines(db: Db, t: Ticket): Promise<string[]> {
 }
 
 /**
- * BOS-3943: a short note for the move's tool result when the agent who moved a ticket to review
+ * BOS-3943 (companion to reversing R85's mover-skip): a short note for the move's tool result when the agent who moved a ticket to review
  * also holds one or more of its open reviews (including a stand-in review). Empty when they hold none.
  */
 export async function moverReviewNote(db: Db, t: Ticket, agentId: string, ref?: string | null): Promise<string> {
@@ -198,7 +198,7 @@ export async function moverReviewNote(db: Db, t: Ticket, agentId: string, ref?: 
 const REVIEW_BLOCK_SPLIT = /^(?=- [0-9a-f-]{36} )/m;
 
 /**
- * BOS-3943: once a reviewer has no pending active review left on `ticketId` (e.g. the mover
+ * BOS-3943 (companion to reversing R85's mover-skip): once a reviewer has no pending active review left on `ticketId` (e.g. the mover
  * submitted their stand-in review in the same run), drop any queued/deferred review wake for that
  * ticket — or strip that ticket's block from a multi-ticket review wake — so no redundant run starts.
  */
@@ -214,13 +214,14 @@ export async function dropAnsweredReviewWakes(db: Db, reviewerAgentId: string | 
   for (const w of rows) {
     const blocks = (w.note ?? "").split(REVIEW_BLOCK_SPLIT).filter((b) => b.trim());
     const kept = blocks.filter((b) => b.match(/^- ([0-9a-f-]{36}) /)?.[1] !== ticketId);
-    if (!kept.length || w.ticketId === ticketId) {
+    if (!kept.length || (!blocks.length && w.ticketId === ticketId)) {
       await db.update(wakes).set({ status: "dropped", statusReason: "review already answered" }).where(eq(wakes.id, w.id));
       touched++;
     } else {
       const next = kept.join("");
-      if (next !== w.note) {
-        await db.update(wakes).set({ note: next }).where(eq(wakes.id, w.id));
+      const nextTicketId = w.ticketId === ticketId ? (kept[0]?.match(/^- ([0-9a-f-]{36}) /)?.[1] ?? null) : w.ticketId;
+      if (next !== w.note || nextTicketId !== w.ticketId) {
+        await db.update(wakes).set({ note: next, ticketId: nextTicketId }).where(eq(wakes.id, w.id));
         touched++;
       }
     }
@@ -229,7 +230,7 @@ export async function dropAnsweredReviewWakes(db: Db, reviewerAgentId: string | 
 }
 
 /**
- * BOS-3943: scheduler backstop before launching a review wake. Drops or trims blocks for tickets
+ * BOS-3943 (companion to reversing R85's mover-skip): scheduler backstop before launching a review wake. Drops or trims blocks for tickets
  * whose review round already exists and leaves no pending active review for this agent. Synthetic
  * wakes whose ticket has no review rows at all are left alone.
  */
