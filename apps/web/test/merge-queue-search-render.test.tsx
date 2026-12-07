@@ -100,12 +100,15 @@ describe.skipIf(!can)("Merge queue search box (BOS-3944, real page)", () => {
         expect(tabs.join(" ")).toContain("3");
         expect(tabs.join(" ")).toContain("2");
 
-        // The search is kept in the address and follows to the other tab.
+        // The search is kept in the address and follows to the other tab. The address is written on the change
+        // event, so wait for it rather than reading it the instant the keystroke lands (a fix for a flake).
         await box.fill("george");
+        await page.waitForFunction(() => location.hash.includes("q=george"), undefined, { timeout: 10_000 });
         expect(page.url()).toContain("q=george");
         await page.getByRole("tab", { name: /Quick checks/ }).click();
         await page.locator("#mq-panel-checks").waitFor();
         expect(await page.locator("#mq-panel-checks [data-merge-queue-search]").count()).toBe(0);
+        await page.waitForFunction(() => location.hash.includes("checks") && location.hash.includes("q=george"), undefined, { timeout: 10_000 });
         expect(page.url()).toContain("checks");
         expect(page.url()).toContain("q=george");
         const checkItems = await page.evaluate(() => [...document.querySelectorAll("#mq-panel-checks article.mq-item")].map((a: Element) => a.textContent ?? ""));
