@@ -1,0 +1,18 @@
+{
+  "/api/companies/c1/spend-report": {
+    "timeZone": "UTC",
+    "days": ["2026-11-19", "2026-11-20", "2026-11-21"],
+    "rows": [
+      { "date": "2026-11-20", "agentId": "a1", "agent": "Bungle - Web Developer", "featureId": null, "feature": null, "projectId": "p1", "project": "Development", "tickets": 2, "micros": 4500000 }
+    ],
+    "totalMicros": 4500000,
+    "pricedCoverage": { "runs": 80, "pricedRuns": 2, "unpricedRuns": 78, "unpricedTokens": 4200000, "unpricedModels": ["ollama/hf:moonshotai/kimi-k2-thinking"] },
+    "models": [
+      { "date": "", "model": "ollama/hf:moonshotai/kimi-k2-thinking", "micros": 0, "planMicros": 0, "payMicros": 0, "runs": 78, "inputTokens": 4200000, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0 },
+      { "date": "", "model": "claude-sonnet", "micros": 4500000, "planMicros": 0, "payMicros": 4500000, "runs": 2, "inputTokens": 1000, "outputTokens": 100, "cacheReadTokens": 0, "cacheWriteTokens": 0 }
+    ],
+    "modelCoverage": {
+      "ollama/hf:moonshotai/kimi-k2-thinking": { "runs": 78, "pricedRuns": 0, "unpricedRuns": 78, "unpricedTokens": 4200000, "unpricedModels": ["ollama/hf:moonshotai/kimi-k2-thinking"] }
+    }
+  }
+}
