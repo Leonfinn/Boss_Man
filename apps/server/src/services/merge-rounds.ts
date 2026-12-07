@@ -13,7 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
-import { mainGen, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -515,7 +515,18 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const trainMerge = async (): Promise<ServerMergeEnd | Early> => {
     // BOS-1435: seats grow with ready check workers; a worker that drops shrinks them, and admit never evicts a seated member.
     // BOS-1803: the background-lane age is re-read on every landing (the owner's save also sets it at once).
-    const { train, created } = trainFor(t.projectId, deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots(), (await queue.laneAge()) * 60_000);
+    const capacity = deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots();
+    const { train, created } = trainFor(t.projectId, capacity, (await queue.laneAge()) * 60_000, await queue.trainUnprovenCap());
+    // BOS-3940: free check slots with nothing queued to use them let more members be unproven (merge-train.ts, capHolds). Read
+    // before each seat check, so tickets waiting for a seat don't sit behind the cap while the line has idle capacity. A read that
+    // fails leaves the cap as it was (no spare).
+    const refreshSpare = async () => {
+      try {
+        setTrainSpare(t.projectId, await queue.spareSlots(t.companyId, capacity));
+      } catch {
+        setTrainSpare(t.projectId, 0);
+      }
+    };
     if (created) {
       // BOS-1289: the first landing after a server start seeds the old order from the merge jobs still live, ordered the way
       // admit orders (tier, then place: BOS-1504), so a background-lane ticket isn't seated right behind the head.
@@ -700,12 +711,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       seat: for (;;) {
         train.join(ticketId, { ...at, headOnly, clash });
         let held = false;
+        await refreshSpare();
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
             await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
           }
           await pause();
+          await refreshSpare();
           {
             const stop = await gone();
             if (stop) return stop;

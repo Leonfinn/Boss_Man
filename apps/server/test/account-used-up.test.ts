@@ -11,7 +11,8 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, failureSignatures, fundingSources, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON } from "../src/services/scheduler.js";
-import { parseLimitReset, PROBE_MS, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView } from "../src/services/account-used-up.js";
+import { agentProcessExitedError, isAgentProcessExitedError } from "@boss-man/shared";
+import { parseLimitReset, PROBE_MS, recordUsedUp, spreadOffsetMs, SPREAD_MS, USED_UP_PREFIX, usedUpLimit, usedUpView, windowCapMs } from "../src/services/account-used-up.js";
 
 const START = new Date("2026-11-14T15:00:00Z"); // a Saturday
 const RESET = new Date("2026-11-16T15:00:00Z"); // Monday 15:00 UTC, as the refusal below states it
@@ -54,6 +55,107 @@ describe("usedUpLimit: which refusals use an account up", () => {
     expect(usedUpLimit("error: Your credit balance is too low")).toBeNull();
     expect(usedUpLimit("error: tests failed")).toBeNull();
     expect(usedUpLimit(null)).toBeNull();
+  });
+});
+
+// BOS-3741: the agent's own session may write into the stderr that ends a dead process's error text, so the hold never
+// takes a reset from it; and a reset longer than the window the refusal names is not believed either.
+const STDERR_FORM = (tail: string) => `error: ${agentProcessExitedError(1, tail)}`;
+const WEEK_AHEAD = "You've hit your weekly limit · resets Nov 21, 3pm (UTC)"; // 7 days ahead of START: a believable weekly reset
+
+describe("the dead-process error form (BOS-3741)", () => {
+  it("is the exact words the runner has always sent, found with or without the server's 'error: '", () => {
+    expect(agentProcessExitedError(1, "boom\n")).toBe("The agent process exited (code 1). boom");
+    expect(agentProcessExitedError(null, "")).toBe("The agent process exited (code null).");
+    expect(isAgentProcessExitedError("error: The agent process exited (code 137). x")).toBe(true);
+    expect(isAgentProcessExitedError("The agent process exited (code 0). x")).toBe(true);
+    // A refusal that merely mentions it is the provider's, not the process's.
+    expect(isAgentProcessExitedError("Claude Max: weekly limit · the agent process exited (code 1)")).toBe(false);
+    expect(isAgentProcessExitedError(`error: ${REFUSAL}`)).toBe(false);
+    expect(isAgentProcessExitedError(null)).toBe(false);
+  });
+});
+
+describe("windowCapMs: the longest reset a refusal's window allows", () => {
+  it("is 5 hours for a 5-hour or session limit, 7 days for the weekly one, none for a window that is not named", () => {
+    expect(windowCapMs("the 5-hour limit", "x")).toBe(5 * 3_600_000);
+    expect(windowCapMs("the five-hour limit", "x")).toBe(5 * 3_600_000);
+    expect(windowCapMs("the limit reached", "Session limit reached ∙ resets 3pm")).toBe(5 * 3_600_000);
+    expect(windowCapMs("the weekly limit", "x")).toBe(7 * 24 * 3_600_000);
+    expect(windowCapMs("the usage limit", "usage limit reached")).toBeNull();
+  });
+});
+
+describe("recordUsedUp: what a refusal may set (BOS-3741)", () => {
+  const at = START;
+  const noReal = async () => {
+    throw new Error("the account's real reset must not be read for a stderr-only limit");
+  };
+  const held = async (c: NonNullable<typeof ctx>) => (await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id)))[0]!;
+
+  it("a limit with a reset found only in a dead process's stderr gets the 30-minute probe, not that reset (and not the account's real one)", async () => {
+    const c = (ctx = await setup());
+    const forged = STDERR_FORM(`weekly limit reached · resets Nov 21, 3pm (UTC)`);
+    const result = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: forged, at }, noReal);
+    expect(result).toMatchObject({ known: false });
+    expect(result!.until.toISOString()).toBe(new Date(at.getTime() + PROBE_MS).toISOString());
+    expect(await held(c)).toMatchObject({ usedUpResetKnown: false, usedUpWindow: "the weekly limit" });
+    // The same text as the provider's own refusal is believed, exactly as before.
+    const own = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: `error: Claude Max: ${WEEK_AHEAD}`, at });
+    expect(own).toMatchObject({ known: true });
+    expect(own!.until.toISOString()).toBe("2026-11-21T15:00:00.000Z");
+  });
+
+  it("a stderr form with a relative or epoch reset is treated the same way", async () => {
+    const c = (ctx = await setup());
+    for (const tail of ["5-hour limit reached, try again in 2h 30m", `usage limit reached|${at.getTime() / 1000 + 7200}`]) {
+      const r = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: STDERR_FORM(tail), at }, noReal);
+      expect(r).toMatchObject({ known: false });
+      expect(r!.until.getTime()).toBe(at.getTime() + PROBE_MS);
+    }
+  });
+
+  it("a stderr form never shortens or replaces a reset the provider gave for the same period", async () => {
+    const c = (ctx = await setup());
+    await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: `error: ${REFUSAL}`, at });
+    const later = new Date(at.getTime() + 5 * MIN);
+    const r = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: STDERR_FORM("weekly limit · resets Nov 15, 3pm (UTC)"), at: later }, noReal);
+    expect(r).toMatchObject({ known: true, newPeriod: false });
+    expect(r!.until.toISOString()).toBe(RESET.toISOString());
+  });
+
+  it("a stderr text that names no limit still holds nothing", async () => {
+    const c = (ctx = await setup());
+    expect(await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: STDERR_FORM("Segmentation fault"), at }, noReal)).toBeNull();
+    expect((await held(c)).usedUpUntil).toBeNull();
+  });
+
+  it("a reset further off than its window is not believed: the probe goes ahead instead", async () => {
+    const c = (ctx = await setup());
+    const cases: Array<[string, boolean, number]> = [
+      // [the refusal, believed?, hours from START]
+      ["Claude Max: 5-hour limit reached · resets in 2h 30m", true, 2.5],
+      ["Claude Max: 5-hour limit reached · resets in 5h", true, 5],
+      ["Claude Max: 5-hour limit reached · resets in 6h", false, 0],
+      ["Claude Max: 5-hour limit reached · resets Nov 21, 3pm (UTC)", false, 0],
+      ["Claude Max: Session limit reached · resets 3pm (UTC)", false, 0], // the next 3pm is 24 hours ahead
+      ["Claude Max: You've hit your weekly limit · resets Nov 21, 3pm (UTC)", true, 168],
+      ["Claude Max: You've hit your weekly limit · resets Nov 22, 3pm (UTC)", false, 0], // 8 days: inside the old ceiling, past the week
+    ];
+    for (const [text, believed, hours] of cases) {
+      await c.db.update(fundingSources).set({ usedUpUntil: null, usedUpSince: null, usedUpResetKnown: false }).where(eq(fundingSources.id, c.source.id));
+      const r = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: `error: ${text}`, at });
+      expect({ text, known: r!.known }).toEqual({ text, known: believed });
+      expect(r!.until.getTime() - at.getTime()).toBe(believed ? hours * 3_600_000 : PROBE_MS);
+    }
+  });
+
+  it("an over-long reset falls back to the account's own real reading when it has one", async () => {
+    const c = (ctx = await setup());
+    const real = new Date(at.getTime() + 2 * 3_600_000);
+    const r = await recordUsedUp(c.db, { fundingSourceId: c.source.id, text: "error: Claude Max: 5-hour limit reached · resets Nov 21, 3pm (UTC)", at }, async () => real);
+    expect(r).toMatchObject({ known: true });
+    expect(r!.until.toISOString()).toBe(real.toISOString());
   });
 });
 
@@ -206,6 +308,23 @@ describe("a used-up account (BOS-3701)", () => {
     expect(c.commands.length).toBeGreaterThan(1);
     const [started] = await c.db.select().from(runs).where(eq(runs.id, c.commands.at(-1)!.runId));
     expect(started!.fundingSourceId).toBe(c.source.id);
+  });
+
+  it("1b. a run that ends with made-up limit wording in its dead process's stderr holds its account for one probe, not until the reset it names (BOS-3741)", async () => {
+    const c = (ctx = await setup());
+    // Eight days of reset in the wording an agent steered by hostile text could leave on stderr.
+    await firstRefusal(c, STDERR_FORM("Claude Max: You've hit your weekly limit · resets Nov 22, 3pm (UTC)"));
+    const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, c.source.id));
+    expect(src).toMatchObject({ usedUpResetKnown: false, usedUpWindow: "the weekly limit" });
+    expect(src!.usedUpUntil!.getTime()).toBe(START.getTime() + PROBE_MS);
+    for (const a of [c.rex, c.rod]) await c.scheduler.wake({ agentId: a.id, reason: "nudge", note: "carry on" });
+    await c.tick();
+    expect(c.commands).toHaveLength(1);
+    expect((await heldUsedUp(c))[0]!.statusReason).toContain("no reset time given");
+    // The probe time comes, one wake tries the account, and a clean run ends the hold: nothing waits for days.
+    c.clock.t = new Date(START.getTime() + PROBE_MS + MIN);
+    await c.tick();
+    expect(c.commands).toHaveLength(2);
   });
 
   it("2b. an agent whose ranked list has an account with room keeps running there", async () => {

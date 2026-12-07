@@ -14,7 +14,7 @@ const FIXED_MENU = [
   "Roadmap",
   "Features",
   "Feedback",
-  "Plan",
+  "Dependencies",
   "Merge queue",
   "Wiki",
   "Agents",
