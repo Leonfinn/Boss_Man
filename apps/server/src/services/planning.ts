@@ -11,6 +11,7 @@ import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
+import { planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 
@@ -179,6 +180,14 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const krs = ids.length ? await db.select().from(keyResults).where(inArray(keyResults.objectiveId, ids)) : [];
       const readings = await readingsFor(db, krs.map((k) => k.id));
       const figures = await milestoneFigures(db, ms, today);
+      // BOS-3953: a plan shown on the Roadmap is read against the live cards and tickets it names, so a card closed since
+      // it was written reads "Out of date". Only the plans that are shown (At risk or Late) are looked up; nothing is stored.
+      const plansShown = new Map<string, string | null>(); // local to one call, gone when it returns
+      for (const m of ms) {
+        if (!m.ceoPlan || !needsCeoPlan(figures(m).status)) continue;
+        const companyId = objs.find((o) => o.id === m.objectiveId)?.companyId;
+        if (companyId) plansShown.set(m.id, await planShown(db, companyId, m.ceoPlan));
+      }
       return cos
         .map((c) => ({
           ...c,
@@ -215,7 +224,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
                     /** BOS-2581: the owner has asked the CEO to plan a remedy when this turns At risk or Late. Off unless turned on. */
                     ceoManagesRisk: m.ceoManagesRisk,
                     /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null otherwise. */
-                    ceoPlan: needsCeoPlan(f.status) ? m.ceoPlan : null,
+                    ceoPlan: needsCeoPlan(f.status) ? (plansShown.get(m.id) ?? m.ceoPlan) : null,
                   };
                 }),
             })),

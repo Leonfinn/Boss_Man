@@ -8,6 +8,7 @@ import type { NotifyInput } from "./notifications.js";
 import { answerWakeTarget } from "./answer-wake-target.js";
 import { heldTicketForAnswer } from "./answer-held-ticket.js";
 import { dropSettledCardWakes } from "./settled-card-wakes.js";
+import { planCardClosedNote, plansNamingCard } from "./plan-refs.js";
 import { applyFenceAnswer, applyFenceUnavailableAnswer, applyGuardAnswer, checkFenceAnswer } from "./fence-default.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
@@ -3975,6 +3976,17 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await markDecisionNotificationRead(db, id, now());
       // BOS-3558: the CEO's queued or held wakes that were only for this card would start a run for nothing.
       await dropSettledCardWakes(db, d.companyId, id, now).catch((err) => log(`answering decision ${id} was saved, but dropping the CEO's wakes for it failed: ${(err as Error).message}`));
+      // BOS-3953: a CEO plan (a milestone's or a ticket's) that names this card is now out of date: the CEO is told once to rewrite or clear it.
+      // A permission card is answered all day and no plan is about one, so only the other kinds are looked up.
+      if (wake && ctx.type !== "permission") {
+        try {
+          const note = planCardClosedNote(id, answer, await plansNamingCard(db, d.companyId, id));
+          const [ceo] = note ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt))) : [];
+          if (ceo && note) await wake({ agentId: ceo.id, reason: "decision answered", priority: 3, note });
+        } catch (err) {
+          log(`answering decision ${id} was saved, but looking for CEO plans that name it failed: ${(err as Error).message}`);
+        }
+      }
 
       // The answer goes on the conversation of every ticket the card was about (BOS-951): the wake that
       // follows is short, so this is where the assignee reads the whole answer and note, whether the card was
