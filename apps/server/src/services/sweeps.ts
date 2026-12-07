@@ -10,6 +10,7 @@ import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERG
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
+import { alertNoBlocker } from "./no-blocker-alert.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -253,6 +254,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (dep.blockerTicketId) {
         const b = blockers.get(dep.blockerTicketId);
         if (!b || b.t.systemState === "done") continue;
+        // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
+        if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
         const idle = t.getTime() - later(b.t.lastActivityAt, runActivity.get(b.t.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to you" : "unassigned";
@@ -2173,6 +2176,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
+      if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
       // After missed work, so its wakes already count against the free slots (BOS-574).
       const idleSlotsResult: { woken: number } = held ? { woken: 0 } : await step<{ woken: number }>("idle slots", () => idleSlots(t), { woken: 0 });
