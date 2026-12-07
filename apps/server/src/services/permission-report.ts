@@ -8,10 +8,10 @@
 //
 // Only what the card already shows the owner leaves here: the title and one-line summary, the ownerWhy line, the
 // answer. Never the command, the tool input or the agent's reason.
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, runs, tickets } from "../db/schema.js";
+import { agents, companies, decisions, permissionDecisions, runs, tickets } from "../db/schema.js";
 
 export const PERMISSION_REPORT_DEFAULT_HOURS = 48;
 export const PERMISSION_REPORT_MAX_HOURS = 168;
@@ -43,16 +43,36 @@ export interface PermissionGroup {
   example: ExampleCard;
 }
 
+/** One card as `list: true` shows it (BOS-3900): only what the owner's card shows, never the command. */
+export interface ListedCard extends ExampleCard {
+  rule: string;
+  route: Route;
+  ownerWhy: string | null;
+  answeredBy: string | null;
+}
+
+/**
+ * The most rows a list returns. A row is at most about 600 characters (a title and summary are one or two lines),
+ * so a full list is under about 200 KB; a week holds about 90 cards today. Past the cap the newest rows are kept
+ * and `listOmitted` says how many older ones were left out.
+ */
+export const PERMISSION_REPORT_LIST_MAX_ROWS = 300;
+
 export interface PermissionReport {
   from: string;
   to: string;
   hours: number;
   total: number;
   groups: PermissionGroup[];
+  /** Only with `list: true`: every card in the window, newest first, at most PERMISSION_REPORT_LIST_MAX_ROWS. */
+  list?: ListedCard[];
+  /** Only with `list: true`: how many older cards the cap left out (0 when none). */
+  listOmitted?: number;
 }
 
 export interface CardRow {
   id: string;
+  answeredBy?: string | null;
   companyId: string;
   company: string;
   status: string;
@@ -81,7 +101,38 @@ export function routeOf(ctx: Ctx): Route {
   return "ceo_escalated";
 }
 
-const hourStart = (d: Date) => new Date(Math.floor(d.getTime() / 3_600_000) * 3_600_000).toISOString();
+function cardOf(r: CardRow): ExampleCard {
+  const e = (r.context as Ctx | null)?.explain;
+  return {
+    cardId: r.id,
+    company: r.company,
+    at: r.createdAt.toISOString(),
+    agent: r.agent,
+    ticket: r.ticket,
+    waitMinutes: r.answeredAt ? Math.round((r.answeredAt.getTime() - r.createdAt.getTime()) / 6000) / 10 : null,
+    status: r.status,
+    answer: r.answer,
+    what: [e?.title, e?.summary].filter(Boolean).join(". "),
+  };
+}
+
+/** Pure: every row as one line of data, newest first, cut at `max` with the number left out. Exported for tests. */
+export function listCards(rows: CardRow[], max = PERMISSION_REPORT_LIST_MAX_ROWS): { list: ListedCard[]; listOmitted: number } {
+  const sorted = [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? -1 : 1));
+  const list = sorted.slice(0, max).map((r): ListedCard => {
+    const ctx = (r.context ?? {}) as Ctx;
+    return {
+      ...cardOf(r),
+      rule: typeof ctx.rule === "string" && ctx.rule ? ctx.rule : "(no rule recorded)",
+      route: routeOf(ctx),
+      ownerWhy: ctx.explain?.ownerWhy ?? null,
+      answeredBy: r.answeredBy ?? null,
+    };
+  });
+  return { list, listOmitted: sorted.length - list.length };
+}
+
+const hourStart =(d: Date) => new Date(Math.floor(d.getTime() / 3_600_000) * 3_600_000).toISOString();
 
 /** Pure: groups the rows (newest example per group). Exported for tests. */
 export function groupCards(rows: CardRow[], from: Date, to: Date, hours: number): PermissionReport {
@@ -106,24 +157,13 @@ export function groupCards(rows: CardRow[], from: Date, to: Date, hours: number)
       if (w) why.set(w, (why.get(w) ?? 0) + 1);
     }
     const newest = g.rows.reduce((a, b) => (b.createdAt > a.createdAt ? b : a));
-    const e = (newest.context as Ctx | null)?.explain;
     return {
       rule: g.rule,
       route: g.route,
       count: g.rows.length,
       perHour: Object.fromEntries(Object.entries(perHour).sort(([a], [b]) => (a < b ? -1 : 1))),
       ownerWhy: [...why.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([text, count]) => ({ text, count })),
-      example: {
-        cardId: newest.id,
-        company: newest.company,
-        at: newest.createdAt.toISOString(),
-        agent: newest.agent,
-        ticket: newest.ticket,
-        waitMinutes: newest.answeredAt ? Math.round((newest.answeredAt.getTime() - newest.createdAt.getTime()) / 6000) / 10 : null,
-        status: newest.status,
-        answer: newest.answer,
-        what: [e?.title, e?.summary].filter(Boolean).join(". "),
-      },
+      example: cardOf(newest),
     };
   });
   out.sort((a, b) => b.count - a.count || (a.rule < b.rule ? -1 : 1));
@@ -131,7 +171,7 @@ export function groupCards(rows: CardRow[], from: Date, to: Date, hours: number)
 }
 
 /** Read-only: owner-tier permission cards created in the last `hours`, across every company. */
-export async function permissionReport(db: Db, opts: { hours?: number; now?: Date } = {}): Promise<PermissionReport> {
+export async function permissionReport(db: Db, opts: { hours?: number; now?: Date; list?: boolean } = {}): Promise<PermissionReport> {
   const hours = Math.min(PERMISSION_REPORT_MAX_HOURS, Math.max(1, Math.floor(opts.hours ?? PERMISSION_REPORT_DEFAULT_HOURS)));
   const to = opts.now ?? new Date();
   const from = new Date(to.getTime() - hours * 3_600_000);
@@ -152,6 +192,15 @@ export async function permissionReport(db: Db, opts: { hours?: number; now?: Dat
   const run = new Map(runRows.map((r) => [r.id, r]));
   const agentName = new Map(agentRows.map((a) => [a.id, a.name]));
   const ticketName = new Map(ticketRows.map((t) => [t.id, ticketRef(t.prefix, t.number)]));
+  // Who answered a card ("owner", "ceo", "judge") is kept in the permission log, not on the card (BOS-3900).
+  const answeredBy = new Map<string, string>();
+  if (opts.list && found.length) {
+    const logged = await db
+      .select({ decisionId: permissionDecisions.decisionId, by: permissionDecisions.answeredBy })
+      .from(permissionDecisions)
+      .where(and(inArray(permissionDecisions.decisionId, found.map((f) => f.d.id)), isNotNull(permissionDecisions.answeredBy)));
+    for (const l of logged) if (l.decisionId && l.by) answeredBy.set(l.decisionId, l.by);
+  }
   const rows: CardRow[] = found.map(({ d, company }) => {
     const r = run.get((d.context as { runId?: string }).runId ?? "");
     return {
@@ -160,6 +209,7 @@ export async function permissionReport(db: Db, opts: { hours?: number; now?: Dat
       company,
       status: d.status,
       answer: d.answer,
+      answeredBy: answeredBy.get(d.id) ?? null,
       createdAt: d.createdAt,
       answeredAt: d.answeredAt,
       agent: (r?.agentId ? agentName.get(r.agentId) : null) ?? (d.context as { alwaysAgent?: { name?: string } }).alwaysAgent?.name ?? null,
@@ -167,7 +217,8 @@ export async function permissionReport(db: Db, opts: { hours?: number; now?: Dat
       context: d.context,
     };
   });
-  return groupCards(rows, from, to, hours);
+  const report = groupCards(rows, from, to, hours);
+  return opts.list ? { ...report, ...listCards(rows) } : report;
 }
 
 export function formatPermissionReport(r: PermissionReport): string {
@@ -177,6 +228,12 @@ export function formatPermissionReport(r: PermissionReport): string {
     for (const w of g.ownerWhy) lines.push(`  why (${w.count}): ${w.text}`);
     const e = g.example;
     lines.push(`  example: ${e.at.slice(0, 16)}Z ${e.company} / ${e.agent ?? "?"} / ${e.ticket ?? "no ticket"} / card ${e.cardId} / wait ${e.waitMinutes ?? "still open"} min / ${e.answer ?? e.status}: ${e.what}`);
+  }
+  if (r.list) {
+    lines.push("", `All cards, newest first (${r.list.length} of ${r.total}${r.listOmitted ? `; ${r.listOmitted} older cards left out by the ${PERMISSION_REPORT_LIST_MAX_ROWS}-row cap` : ""}):`);
+    for (const c of r.list) {
+      lines.push(`${c.at.slice(0, 16)}Z ${c.company} / ${c.agent ?? "?"} / ${c.ticket ?? "no ticket"} / card ${c.cardId} / ${c.rule} [${c.route}] / wait ${c.waitMinutes ?? "still open"} min / ${c.answer ?? c.status}${c.answeredBy ? ` by ${c.answeredBy}` : ""}: ${c.what}${c.ownerWhy ? ` | why: ${c.ownerWhy}` : ""}`);
+    }
   }
   return lines.join("\n");
 }
