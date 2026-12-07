@@ -10,12 +10,13 @@ import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_R
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { OTHER_CARD_HELD, otherTicketCardsNamed, ticketHasOpenCard } from "./services/owner-todo.js";
 import { mirrorLaterReply, noteResultReported } from "./services/owner-result.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
+import { boardWatchEnd, goLiveWaitWords, type GoLiveWait, FEATURE_STATUSES, HORIZONS, IMPORTANCE, planFirstByDefault, portalVerdict, RISK_TIERS, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, stateNoteLine, untrusted, isTaskSize, SIZE_SCALE, type TaskSize } from "@boss-man/shared";
 import { hashToken } from "./auth.js";
 import type { Db } from "./db/client.js";
 import { agents, companies, costEvents, decisions as decisionsTable, engagements as engagementsTable, features, keyResults, milestones, objectives, projects, runs as runsTable, runTokens, ticketDependencies, ticketImages, tickets, wakes, workflowColumns } from "./db/schema.js";
@@ -1443,7 +1444,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
     "tickets",
     {
       description:
-        "Look up your company's tickets. Each has a reference like HOL-12, which you can use anywhere this tool takes a ticketId. find (optional q to search titles and descriptions, or a reference, optional state, optional assignee: an agent's name, exact, any case, optional since: an ISO time, only tickets created at or after it or finished (merged, or done) at or after it, each row's \"since\" says created and/or finished, optional noFeature: true, only tickets with no feature, optional milestone: a milestone's id or exact title, only its tickets, its own or through their feature, open and merged-not-done unless you give a state, each with merged and countsTowardPointsLeft (and notCountedBecause), plus a line with the milestone's points left) lists matches, 40 a page, newest activity first, with their ids and references, createdAt, size (points, or \"no size\"), milestone (id and title, or null; a ticket's own, else its feature's) and feature (id and title, or null); a line after the list gives the total and, when more exist, \"continue with tickets find offset=N\" (pass offset for the next page); read (ticketId) gives one ticket: description (long ones are cut; pass offset to continue), state, assignee, its branch, what it produced (wiki pages, repo files, links) and its recent conversation; file (ticketId, path, optional offset) reads a file from that ticket's work in the repo, such as a document it wrote, even if it was never merged; long files come in parts of 40000 characters; check_log (ticketId, optional jobId, optional offset) without a jobId lists the ticket's failed checks (job id, kind, time, first failing line); with a jobId it reads that job's whole redacted log, kept 14 days.",
+        "Look up your company's tickets. Each has a reference like HOL-12, which you can use anywhere this tool takes a ticketId. find (optional q to search titles and descriptions, or a reference, optional state, optional assignee: an agent's name, exact, any case, optional since: an ISO time, only tickets created at or after it or finished (merged, or done) at or after it, each row's \"since\" says created and/or finished, optional noFeature: true, only tickets with no feature, optional milestone: a milestone's id or exact title, only its tickets, its own or through their feature, open and merged-not-done unless you give a state, each with merged and countsTowardPointsLeft (and notCountedBecause), plus a line with the milestone's points left) lists matches, 40 a page, newest activity first, with their ids and references, createdAt, size (points, or \"no size\"), milestone (id and title, or null; a ticket's own, else its feature's), feature (id and title, or null) and, for watching tickets, watchEndsAt (the Board's watch end date or \"no end date\", plus watchEndDefault: true when using the 14-day default); a line after the list gives the total, when state=watching a count of matching watches with no end date, and when more exist, \"continue with tickets find offset=N\" (pass offset for the next page); read (ticketId) gives one ticket: description (long ones are cut; pass offset to continue), state, assignee, watch end date when watching, its branch, what it produced (wiki pages, repo files, links) and its recent conversation; file (ticketId, path, optional offset) reads a file from that ticket's work in the repo, such as a document it wrote, even if it was never merged; long files come in parts of 40000 characters; check_log (ticketId, optional jobId, optional offset) without a jobId lists the ticket's failed checks (job id, kind, time, first failing line); with a jobId it reads that job's whole redacted log, kept 14 days.",
       inputSchema: { action: z.enum(["find", "read", "file", "check_log"]), q: z.string().max(200).optional(), state: z.enum(STATES).optional(), ticketId: z.string().max(40).optional(), path: z.string().max(500).optional(), offset: z.number().int().min(0).optional(), jobId: z.string().uuid().optional(), assignee: z.string().max(100).optional(), since: z.string().max(40).optional(), noFeature: z.boolean().optional(), milestone: z.string().max(200).optional() },
     },
     async ({ action, q, state, ticketId: given, path, offset, jobId, assignee, since, noFeature, milestone }) => {
@@ -1511,28 +1512,58 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           if (!named.length) return fail(`No agent called "${who}" in your company. Give the name exactly as the board shows it (any case).`);
         }
         const start = offset ?? 0;
+        const checkedTicket = alias(tickets, "checked_ticket");
         const rows = await db
-          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, goLiveWait: tickets.goLiveWait })
+          .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, version: tickets.version, outcome: tickets.outcome, assignee: agents.name, createdAt: tickets.createdAt, finishedAt: sql<Date | null>`case when ${tickets.systemState} = 'done' then ${finishedAtSql} end`, featureId: tickets.featureId, featureTitle: features.title, recurring: tickets.recurring, urgent: tickets.urgent, lastActivityAt: tickets.lastActivityAt, stateNote: tickets.stateNote, stateNoteAt: tickets.stateNoteAt, stateNoteStaleAt: tickets.stateNoteStaleAt, stateNoteStaleReason: tickets.stateNoteStaleReason, size: tickets.size, milestoneId: milestoneOfTicket, milestoneTitle: milestones.title, mergeCommit: tickets.mergeCommit, goLiveWait: tickets.goLiveWait, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
           .from(tickets)
           .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
           .leftJoin(features, eq(features.id, tickets.featureId))
           .leftJoin(milestones, sql`${milestones.id} = ${milestoneOfTicket}`)
+          .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
           .where(where)
           .orderBy(desc(tickets.lastActivityAt))
           .limit(40)
           .offset(start);
         const json = JSON.stringify(
-          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, goLiveWait, ...r }) => {
+          rows.map(({ featureId, featureTitle, finishedAt, recurring, urgent, size, milestoneId, milestoneTitle, mergeCommit, goLiveWait, watchUntil, liveAt, mergedAt, parentMergeCommit, parentWatchUntil, parentLiveAt, parentMergedAt, ...r }) => {
             const out = withNote(ref(r));
             const fin = finishedAt ? new Date(finishedAt) : null;
             const madeSince = sinceAt ? [...(r.createdAt >= sinceAt ? ["created"] : []), ...(fin && fin >= sinceAt ? ["finished"] : [])] : undefined;
             const notCounted = ms ? notInPointsLeft({ size, state: r.state, mergeCommit, goLiveWait }) : null;
             const plan = ms ? { ...(mergeCommit && r.state !== "done" ? { merged: true } : {}), countsTowardPointsLeft: notCounted === null, ...(notCounted ? { notCountedBecause: notCounted } : {}) } : {};
-            return { ...out, size: sizeOut(size), milestone: milestoneOut(milestoneId, milestoneTitle), feature: featureId ? { id: featureId, title: featureTitle } : null, ...plan, ...(recurring ? { recurring: true } : {}), ...(urgent ? { urgent: true } : {}), ...(madeSince ? { since: madeSince } : {}) };
+            const watch = r.state === "watching"
+              ? (() => {
+                  const w = boardWatchEnd(
+                    { mergeCommit, watchUntil, liveAt, mergedAt },
+                    parentMergeCommit ? { mergeCommit: parentMergeCommit, watchUntil: parentWatchUntil, liveAt: parentLiveAt, mergedAt: parentMergedAt } : null,
+                  );
+                  return { watchEndsAt: w.endsAt ? w.endsAt.toISOString() : "no end date", ...(w.endsAt && !w.explicit ? { watchEndDefault: true } : {}) };
+                })()
+              : {};
+            return { ...out, size: sizeOut(size), milestone: milestoneOut(milestoneId, milestoneTitle), feature: featureId ? { id: featureId, title: featureTitle } : null, ...plan, ...watch, ...(recurring ? { recurring: true } : {}), ...(urgent ? { urgent: true } : {}), ...(madeSince ? { since: madeSince } : {}) };
           }),
         );
         const [{ n: total } = { n: 0 }] = await db.select({ n: sql<number>`count(*)::int` }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).leftJoin(features, eq(features.id, tickets.featureId)).where(where);
         const end = start + rows.length;
+        // BOS-3949: when listing Watching tickets, count watches with no end date across the whole matching set (not just this page).
+        let watchLine = "";
+        if (state === "watching") {
+          const allWatching = await db
+            .select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, parentMergeCommit: checkedTicket.mergeCommit, parentWatchUntil: checkedTicket.watchUntil, parentLiveAt: checkedTicket.liveAt, parentMergedAt: checkedTicket.mergedAt })
+            .from(tickets)
+            .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
+            .leftJoin(features, eq(features.id, tickets.featureId))
+            .leftJoin(checkedTicket, eq(checkedTicket.id, tickets.checksTicketId))
+            .where(where);
+          let noDate = 0;
+          let defaulted = 0;
+          for (const w of allWatching) {
+            const we = boardWatchEnd(w, w.parentMergeCommit ? { mergeCommit: w.parentMergeCommit, watchUntil: w.parentWatchUntil, liveAt: w.parentLiveAt, mergedAt: w.parentMergedAt } : null);
+            if (!we.endsAt) noDate++;
+            else if (!we.explicit) defaulted++;
+          }
+          watchLine = `\nWatching end dates: ${noDate} of ${allWatching.length} matching ${allWatching.length === 1 ? "watch has" : "watches have"} no end date${defaulted ? ` (${defaulted} ${defaulted === 1 ? "uses" : "use"} the 14-day default)` : ""}.`;
+        }
         // The milestone's whole open set, whatever the other filters or page, so the line matches the Roadmap's points left.
         let msLine = "";
         if (ms) {
@@ -1545,7 +1576,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
           const unsized = open.filter((t) => notInPointsLeft(t) === "no size").length;
           msLine = `\nMilestone "${ms.title}" (id ${ms.id}): ${counted.reduce((n, t) => n + effectiveSize(t.size), 0)} points left in ${counted.length} sized open tickets${unsized ? `; ${unsized} open ${unsized === 1 ? "ticket has" : "tickets have"} no size and ${unsized === 1 ? "adds" : "add"} nothing` : ""}.${state ? "" : " Done tickets are left out; pass state=done to list them."}`;
         }
-        return text(`${json}\n\nShowing ${rows.length ? `${start + 1} to ${end}` : "none"} of ${total} matching tickets (newest activity first).${end < total ? ` More exist: continue with tickets find offset=${end} (same q, state, assignee, since, noFeature and milestone).` : ""}${msLine}`);
+        return text(`${json}\n\nShowing ${rows.length ? `${start + 1} to ${end}` : "none"} of ${total} matching tickets (newest activity first).${end < total ? ` More exist: continue with tickets find offset=${end} (same q, state, assignee, since, noFeature and milestone).` : ""}${watchLine}${msLine}`);
       }
       if (!ticketId) return fail("Give the ticketId to read.");
       const [row] = await db
@@ -1581,6 +1612,17 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
       // BOS-2907: GitHub's images job per architecture and how far install-images.test.sh got, for Docker-only criteria.
       const imagesLines = await review.imagesJobLines(ticketId, scope.companyId);
       const liveLine = await goLiveLine(db, t);
+      // BOS-3949: the Board's watch end date (or "no end date"), from the same boardWatchEnd helper work.ts uses.
+      const watchLine = t.systemState === "watching"
+        ? await (async () => {
+            const [parent] = !t.mergeCommit && t.checksTicketId
+              ? await db.select({ mergeCommit: tickets.mergeCommit, watchUntil: tickets.watchUntil, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, t.checksTicketId))
+              : [];
+            const w = boardWatchEnd(t, parent);
+            if (!w.endsAt) return "Watch ends: no end date.";
+            return `Watch ends: ${w.endsAt.toISOString().slice(0, 16).replace("T", " ")} UTC${w.explicit ? "" : " (14-day default)"}.`;
+          })()
+        : null;
       // BOS-3123: an unmerged branch that changes GitHub workflows says its new CI steps have not run yet.
       const workflowLine = t.branch && !t.mergeCommit && ["in_progress", "review", "blocked"].includes(t.systemState)
         ? await review.diff(t.id, scope.companyId).then((d) => workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path))), () => "")
@@ -1599,6 +1641,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
         ...(ciLine ? [ciLine] : []),
         ...(imagesLines ?? []),
         ...(liveLine ? [liveLine] : []),
+        ...(watchLine ? [watchLine] : []),
         ...(t.systemState === "blocked" && t.blockedUntil ? [`Blocked until ${t.blockedUntil.toISOString().slice(0, 16).replace("T", " ")} UTC${t.blockedUntilReason ? `: ${t.blockedUntilReason}` : ""}.`] : []),
         t.branch ? `Branch: ${t.branch}${row.repoUrl ? ` in ${row.repoUrl}` : ""}${t.mergeCommit ? `, merged as ${t.mergeCommit}` : ", not merged"}.` : "No branch yet.",
         ...(workflowLine ? [`WARNING: ${workflowLine}`] : []),
