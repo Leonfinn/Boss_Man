@@ -320,6 +320,9 @@ step guard:served-account scripts/check-guards.sh served-account
 # Was 2 until BOS-1924: measured on 19 Nov with all 3 slots busy, the server tests took 1049-1072 s at 2 workers and
 # 520-707 s at 4, and the check peaked at 4.1 GB (2.5-2.8 GB at 2) of its 6.9 GB ceiling.
 export BOSSMAN_TEST_MAX_WORKERS="${BOSSMAN_TEST_MAX_WORKERS:-4}"
+# BOS-3923: server test files that apps/server/test/process-sharing.ts calls safe share a process (less start-up CPU per file).
+# BOSSMAN_TEST_SHARE_PROCESS=0 in the caller's environment gives every file its own process again, as before.
+export BOSSMAN_TEST_SHARE_PROCESS="${BOSSMAN_TEST_SHARE_PROCESS:-1}"
 # /tmp fills with the tests' own scratch (BOS-568), and a check that starts on a full one fails oddly. Say so up front,
 # in the kept log, instead: 64 MB written and read back once per check. A probe that can't finish in 20 s is left as is.
 if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ] && [ -z "${BOSSMAN_SKIP_TMP_PROBE:-}" ]; then
