@@ -200,7 +200,7 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
 
 
 /** The recorded hosts a card may name, for the lint (`lintOwnerSteps`). Falls back to an empty list. */
-export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date }) {
+export function hostFactsService(deps: { dir?: string; log?: (msg: string) => void; db?: Db; now?: () => Date; /** Told the time of each new host report folded in (app.ts writes the `host-report` job heartbeat). */ onNewReport?: (reportedAt: string) => unknown }) {
   const now = deps.now ?? (() => new Date());
   /** Read the host's own record; null when there is none (an older deployer) or it is unreadable. */
   async function read(): Promise<HostRecord | null> {
@@ -254,6 +254,8 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     for (const [k, f] of Object.entries(prev.facts)) if (f.source === "owner" && !(k in reported)) facts[k] = f;
     const rec: HostFactsRecord = { facts, hostName: r.name, reportedAt: at };
     if (JSON.stringify(rec) !== JSON.stringify(prev)) await save(rec);
+    // BOS-3246: a report with a new time is the host-report receipt's heartbeat (job-heartbeats.ts); best effort, never blocks the fold.
+    if (at !== prev.reportedAt) void Promise.resolve(deps.onNewReport?.(at)).catch(() => undefined);
     return rec;
   }
 

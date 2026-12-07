@@ -1555,6 +1555,13 @@
       "when": 1796590592715,
       "tag": "0240_google_subscription",
       "breakpoints": true
+    },
+    {
+      "idx": 241,
+      "version": "7",
+      "when": 1796590592716,
+      "tag": "0241_job_heartbeats",
+      "breakpoints": true
     }
   ]
 }
