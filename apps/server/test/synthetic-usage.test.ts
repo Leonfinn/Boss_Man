@@ -28,6 +28,8 @@ const weekly = (usedPercent: number, nextRegenAt = "2026-11-10T14:00:00.000Z", r
   planWeeklyLimit: { nextRegenAt, percentRemaining: 100 - usedPercent, nextRegenPercent: 2 },
 });
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+/** A section's JSON, past the "name (size chars)[ from char N]:\n\n" header server_status puts before it (BOS-3678). */
+const jsonOfSection = (r: unknown) => JSON.parse(textOf(r).slice(textOf(r).indexOf(":\n\n") + 3));
 
 /** A clock the test moves, so the 5-minute cache and the 30-day prune can be checked without waiting. */
 function setup(opts: { quotaOverage?: "pause" | "urgent" | "all" } = {}) {
@@ -343,11 +345,12 @@ describe("Synthetic usage for the CEO (BOS-239)", () => {
     const c = (ctx = await setup().build());
     await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.source.id });
     const client = await c.mcp();
-    const view = JSON.parse(textOf(await client.callTool({ name: "server_status", arguments: {} })));
-    expect(view.syntheticUsage).toHaveLength(1);
-    expect(view.syntheticUsage[0]).toMatchObject({ name: "Synthetic", reading: { used: 5170, limit: 10_000, measure: "weekly", renewsAt: null, ageSeconds: 0 } });
-    expect(view.syntheticUsage[0].reading.history).toHaveLength(1);
-    expect(view.syntheticUsage[0].agents.map((a: { name: string }) => a.name)).toContain("Engineer");
+    // BOS-3678: the no-section reply is a summary; the plan's quota is read as its own section.
+    const view = jsonOfSection(await client.callTool({ name: "server_status", arguments: { section: "syntheticUsage" } })) as Array<{ name: string; reading: { history: unknown[] }; agents: Array<{ name: string }> }>;
+    expect(view).toHaveLength(1);
+    expect(view[0]).toMatchObject({ name: "Synthetic", reading: { used: 5170, limit: 10_000, measure: "weekly", renewsAt: null, ageSeconds: 0 } });
+    expect(view[0]!.reading.history).toHaveLength(1);
+    expect(view[0]!.agents.map((a: { name: string }) => a.name)).toContain("Engineer");
     expect(JSON.stringify(view)).not.toContain("sk-syn-secret");
     await client.close();
   });

@@ -356,7 +356,7 @@ describe("plain failure reasons", () => {
       const s = updateStatus(base({ status: refusal, previousRun: real, active: { phase: "waiting", what: "Build and update runners", since: iso(-1) } }), null, null, NOW);
       expect(s.tag).toBe("Updating");
       expect(s.say).toBe(`Build and update runners, pressed ${when(iso(-1))}: waiting for the host, it checks every minute.`);
-      expect(s.more).toBe(`Previous attempt: deployed, runner aaaaaaa1, ${when(real.ended)}. Image built.`);
+      expect(s.more).toBe(`Previous attempt: went live, runner update aaaaaaa1, ${when(real.ended)}. Image built.`);
       expect(s.more).not.toMatch(/Try again/);
       expect(s.primary).toBeNull();
     });
