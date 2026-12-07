@@ -21,7 +21,7 @@ You need no scripts and no source code. Run the commands below in the folder wit
 
 Take a new release from **Settings → Server and runner → Updates**: choose **Install** and the version. The steps, and what you see, are in [How updates work](/guides/how-updates-work#on-an-image-install). The runners update with the release, so there is no separate runner update. **Build and update runners** and `scripts/deploy.sh` do not apply to this install.
 
-### Backups made before each update and every day
+### Backups made before each update
 
 An image install makes two kinds of database backup. Both go into the same Docker volume, `boss-man_backups`:
 
