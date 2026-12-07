@@ -153,4 +153,34 @@ describe("a needs-note output option (BOS-3865 acceptance)", () => {
     render(<Decisions decisions={[c]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
     expect(screen.getByLabelText(/Paste your output here/)).toBeTruthy();
   });
+
+  // Rod's must-fix: a pasted or typed hand-over without an output word must still read as a paste, not a question.
+  it.each(["Done, pasted in my note", "I've typed it in my note"])("a pasted or typed hand-over (%s) keeps the paste wording, never 'Type your question'", (opt) => {
+    stub();
+    const c = card({
+      question: "Run the check on the live host and give me what it prints.",
+      options: ["Got it", opt],
+      recommendedOption: opt,
+      context: { type: "owner_todo", target: "server", noteOptions: [opt] },
+    });
+    render(<Decisions decisions={[c]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(screen.queryByText(/Type your question/)).toBeNull();
+    expect(screen.queryByText(/Paste your output here for/)).toBeTruthy();
+  });
+
+  // A plain-note option ("Yes, with a note") gets note wording, never 'Type your question' or a paste prompt.
+  it("a plain-note option reads as a note, not a question or a paste", () => {
+    stub();
+    const opt = "Yes, with a note";
+    const c = card({
+      question: "Keep the trial enabled for another week?",
+      options: ["No", opt],
+      recommendedOption: opt,
+      context: { type: "question", noteOptions: [opt] },
+    });
+    render(<Decisions decisions={[c]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
+    expect(screen.queryByText(/Type your question/)).toBeNull();
+    expect(screen.queryByText(/Paste your output here for/)).toBeNull();
+    expect(screen.getByLabelText(/Leave a note \(only if you press/)).toBeTruthy();
+  });
 });

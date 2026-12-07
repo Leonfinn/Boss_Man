@@ -99,15 +99,24 @@ export function isAskAQuestion(option: string): boolean {
 
 /**
  * BOS-3865: how the note box on a note-taking option is worded. "Paste your output here" only fits an option that really
- * hands over a command's output ("Done, output pasted in my note", "the error is below"). A question or a plain note
- * ("I have a question (in my note)", "Leave a note for Zebedee") gets a box worded after it instead, so it never reads as
- * a paste prompt. The BOS-2798 rule (the option can't be sent with an empty note) is unchanged either way.
+ * hands something over ("Done, output pasted in my note", "Done, I've pasted it", "the error is below"). A question
+ * ("I have a question (in my note)", "Ask a question") gets a box worded for a question; a plain note ("Leave a note for
+ * Zebedee", "Yes, reason in the note") gets a box worded for a note. So the box never reads as a paste prompt when the
+ * option doesn't ask for a paste. The BOS-2798 rule (the option can't be sent with an empty note) is unchanged.
  */
-export type NoteBoxKind = "output" | "question";
+export type NoteBoxKind = "output" | "question" | "note";
+const QUESTION_WORDS = /\b(?:question|ask\b|asking\b)/i;
+// What is pasted or typed: the words that name command output or a link, and the paste/type verbs themselves.
 const OUTPUT_WORDS = /\b(?:output|log|logs|result|results|error|errors|text|code|details|value|link|screenshot)\b/i;
+const PASTE_VERBS = /\b(?:pasted|pasting|paste|typed|entered|written|wrote)\b/i;
+const NOTE_WORDS = /\bnote\b/i;
 export function noteBoxKind(option: string): NoteBoxKind {
-  // A question ("I have a question (in my note)") is never an output hand-over, whatever else it says.
-  if (/\b(?:question|ask\b|asking\b)/i.test(option)) return "question";
-  // Hand over a command's output when the option names what is being pasted; otherwise it is a plain note.
-  return OUTPUT_WORDS.test(option) ? "output" : "question";
+  // A question is never a hand-over, whatever else it says.
+  if (QUESTION_WORDS.test(option)) return "question";
+  // An option that hands something over (the output words, or "pasted"/"typed"/"entered") keeps the paste wording.
+  // Default to "output" for anything else that isn't a plain note, so no hand-over is ever called a question.
+  if (OUTPUT_WORDS.test(option) || PASTE_VERBS.test(option)) return "output";
+  // A plain note ("Leave a note for Zebedee", "Yes, reason in the note") gets note wording, not a paste prompt.
+  if (NOTE_WORDS.test(option)) return "note";
+  return "output";
 }
