@@ -74,7 +74,8 @@ const homeCriteria = ["The hero and the three feature cards fit a 380px phone wi
 await t("home", "New home page layout", "review", des, "medium", { featureId: F.fast.id, acceptanceCriteria: homeCriteria, stateNote: "Ready for review. 1 pass; 2 pass; 3 pass. Checked at desktop and phone widths; the speed check scored 94." });
 await t("focus", "Keyboard focus on the menu", "review", qa, "low", { acceptanceCriteria: ["Tab moves through every menu item in order", "The focused item has a visible outline"], stateNote: "1 pass; 2 pass. Tested with the keyboard only." });
 await t("pricing", "Add a pricing page", "blocked", pm, "medium", { stateNote: "Waiting for the plan to be approved, then it splits into design, build and test." });
-await t("priv", "Privacy page", "done", wri, "trivial", { featureId: F.priv.id });
+// BOS-3759: the Privacy page feature is released (baselined), so its ticket joins no feature; a ticket on it would be refused.
+await t("priv", "Privacy page", "done", wri, "trivial");
 await t("icon", "Favicon and app icon", "done", des, "trivial");
 await t("map", "Sitemap for search engines", "done", dev, "trivial");
 

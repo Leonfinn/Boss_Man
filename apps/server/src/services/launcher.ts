@@ -15,7 +15,7 @@ import type { runnersService } from "./runners.js";
 
 export type LauncherOptions = { url: string; keyFile: string };
 /** `current`: running the image `boss-man-runner:current` points at now (absent from a launcher older than the server). */
-export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string };
+export type LaunchedRunner = { slug: string; state: string; status: string; image: string; current?: boolean; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made, in a few plain words; absent when it worked or from an older launcher. */ packFault?: { reason: string; since: string } };
 
 export class LauncherError extends Error {
   constructor(

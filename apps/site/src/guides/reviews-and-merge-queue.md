@@ -1,6 +1,7 @@
 ---
 title: Reviews and the merge queue
-description: How a change is reviewed by risk level, what the merge queue shows, what happens when a check fails, and how checks after the merge work.
+seoTitle: Reviews and the merge queue for AI agent changes
+description: How approved work waits, runs your checks and merges, and what to do when it fails.
 group: Everyday use
 order: 7
 lead: Every change an agent makes is reviewed by another agent, then checked and merged by Boss Man. The ticket's risk level decides who reviews it and whether you sign it off.
@@ -104,7 +105,7 @@ When the merge line needs your attention, a banner shows at the top of the **Das
 | **Merges are stuck:** and a cause | Nothing is moving and someone has to act. The banner is red. | Do what its **Fix:** line says. |
 | **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one should land, and when the last one landed, for example "17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03". | Nothing. The line clears by itself. |
 | **Paused for a server update** | New checks wait for an update (see above). | Nothing. |
-| **Start brake off** | The start brake is a limit that holds back new work while merges pile up. The merge line has grown for an hour and no limit is set, so new starts are not held. The banner says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** (more in [The board and Decisions](/guides/board-and-decisions#in-progress-limits)). |
+| **Start brake off** | The start brake is a limit that holds back new work while merges pile up. The merge line has grown for an hour and no limit is set, so new starts are not held. The banner says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** ([the in-progress limits](/guides/board-and-decisions#in-progress-limits)). |
 
 How the "Merging, but slowly" time is worked out: from how long a check and the GitHub run usually take, the same figure as the Merge queue page. It says "no estimate yet" until there are enough records. The time covers only the tickets Boss Man itself is checking or merging. Tickets still in review or with an agent or you are counted in the line but get no time, and the banner says so ("the other 7 are still in review or with an agent or you, so no time for those yet"). Boss Man keeps each time it gives and compares it with when those tickets really landed. If the last 10 were off by more than 15 minutes on average, the banner says "no reliable estimate yet" instead of a time.
 
@@ -137,7 +138,7 @@ The ticket goes back to in progress, and the agent is told which command failed.
 
 ## Your sign-off
 
-For high and critical work, a card asks whether to merge after the reviewer approves. It lists the reviews, the last quick check and how many files changed (see [The board and Decisions](/guides/board-and-decisions#the-sign-off-card)). Choose **Approve and merge** or **Send it back**. The ticket also shows in the Your review lane on the board, and under **Needs you** on the Merge queue page.
+For high and critical work, a card asks whether to merge after the reviewer approves. It lists the reviews, the last quick check and how many files changed ([the sign-off card](/guides/board-and-decisions#the-sign-off-card)). Choose **Approve and merge** or **Send it back**. The ticket also shows in the Your review lane on the board, and under **Needs you** on the Merge queue page.
 
 ## After it goes live
 
