@@ -2,6 +2,7 @@ import { and, eq, gte, ne, sql } from "drizzle-orm";
 import { dateIn } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { costEvents, fundingSources, runs, tickets } from "../db/schema.js";
+import { pricedCoverage, type PricedCoverage } from "./cost-check.js";
 
 /** The UTC calendar month containing `t`: the period "this month" and the monthly project cap use. */
 export const monthStartUtc = (t: Date) => new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));
@@ -19,12 +20,13 @@ export async function projectSpendMicros(db: Db, projectId: string, since?: Date
   return Number(r!.micros);
 }
 
-export type PlanUse = { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number };
+export type PlanUse = { provider: string; monthRuns: number; totalRuns: number; monthMicros: number; totalMicros: number; /** BOS-3381: how much of this provider's run money has a price, so the page names the unpriced runs instead of showing $0 (BOS-1563). */ coverage: PricedCoverage };
 
 /**
  * What a project used on subscription (plan) funding sources: runs, and the list-price estimate of the cost events
  * the agent tool reported for them. A provider with runs but no estimate means its tool reported no price, which the
- * page says rather than showing $0 (BOS-1563). Grouped by the source's provider.
+ * page says rather than showing $0 (BOS-1563). Grouped by the source's provider. Each provider also carries
+ * `pricedCoverage` (BOS-3381), the one rule for "which of these runs have no price", so the page never guesses it.
  */
 export async function projectPlanUse(db: Db, projectId: string, monthStart: Date): Promise<PlanUse[]> {
   const runRows = await db
@@ -51,9 +53,18 @@ export async function projectPlanUse(db: Db, projectId: string, monthStart: Date
     .where(and(sql`coalesce(${costEvents.chargedProjectId}, ${costEvents.projectId}, ${tickets.projectId}) = ${projectId}`, eq(fundingSources.kind, "subscription")))
     .groupBy(fundingSources.provider);
   const by: Record<string, PlanUse> = {};
-  const row = (p: string) => (by[p] ??= { provider: p, monthRuns: 0, totalRuns: 0, monthMicros: 0, totalMicros: 0 });
+  const row = (p: string) => (by[p] ??= { provider: p, monthRuns: 0, totalRuns: 0, monthMicros: 0, totalMicros: 0, coverage: { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 } });
   for (const r of runRows) Object.assign(row(r.provider), { monthRuns: Number(r.monthRuns), totalRuns: Number(r.totalRuns) });
   for (const c of costRows) Object.assign(row(c.provider), { monthMicros: Number(c.monthMicros), totalMicros: Number(c.totalMicros) });
+  // BOS-3381: each provider's coverage from the one rule, over the same runs the plan figure counts (this project's
+  // subscription runs on a source of that provider). Read per provider so a "no price reported" guess never stands in
+  // for the real count.
+  for (const p of Object.keys(by)) {
+    by[p]!.coverage = await pricedCoverage(
+      db,
+      sql`${runs.ticketId} in (select ${tickets.id} from ${tickets} where ${tickets.projectId} = ${projectId}) and ${runs.fundingSourceId} in (select ${fundingSources.id} from ${fundingSources} where ${fundingSources.kind} = 'subscription' and ${fundingSources.provider} = ${p})`,
+    );
+  }
   return Object.values(by).sort((a, b) => b.totalRuns - a.totalRuns || a.provider.localeCompare(b.provider));
 }
 

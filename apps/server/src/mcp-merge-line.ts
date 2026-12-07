@@ -33,7 +33,9 @@ export const MERGE_LINE_COLUMNS = ["ticket_id", "at", "event", "hold", "heldMs",
  */
 // BOS-3710: reason = why a cancelled or stuck job ended (empty otherwise; never a command's output), and repeats = how many
 // earlier pre-review passes of the same ticket this job came after (0 for the first). Both are read here, not stored per job.
-export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps", "repeats", "reason"] as const;
+// BOS-3750: tree = the git tree hash the job checked, so a repeat on the exact same code can be counted (empty for a reused
+// request, which makes no job row of its own). Grouped next to scope: a pass is reused only for the same tree, scope and command.
+export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "tree", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps", "repeats", "reason"] as const;
 /**
  * BOS-2763: what "cards" exports, one row per merge or check card (decisions with context.type "check_stuck", raised by
  * raiseMergeStuck and raiseCheckStuck), so a card-routing check (BOS-1875) can be repeated from the export. Read from the
@@ -88,7 +90,7 @@ export function exportRow(r: { ticketId: string | null; at: Date; detail: Record
 }
 
 /** A check job: queued/started/finished are its own times; outcome is its state (queued, running, passed, failed, stuck, cancelled). */
-export function jobRow(j: { ticketId: string; kind: string; scope: string; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null; reason?: string | null }, repeats = 0): JobRow {
+export function jobRow(j: { ticketId: string; kind: string; scope: string; tree?: string | null; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null; reason?: string | null }, repeats = 0): JobRow {
   const ranOn = !j.startedAt ? null : j.workerId ? (j.worker ?? "a check worker") : "company runner";
   let steps: string | null = null;
   try {
@@ -99,7 +101,7 @@ export function jobRow(j: { ticketId: string; kind: string; scope: string; state
   }
   // BOS-3710: only a cancelled or stuck job carries a reason; a passed or failed one leaves it empty (its first failing line is the log's job).
   const why = j.state === "cancelled" || j.state === "stuck" ? (j.reason?.trim() || null) : null;
-  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps, repeats, reason: why };
+  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, tree: j.tree ?? null, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps, repeats, reason: why };
 }
 
 /** A reused request: queued is when it was asked; it never waits or runs; reused is "passed" or "live"; outcome is the answering job's state then. */
@@ -107,7 +109,7 @@ export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record
   const d = r.detail ?? {};
   // A reused request is itself a repeat: it was answered by a pass an earlier job ran, so its reason says which.
   const why = str(d.reused) === "passed" ? "Answered by an earlier pass on the same code, so it never ran." : str(d.reused) === "live" ? "Answered by a check of the same code already in line, so it never ran." : null;
-  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats, reason: why };
+  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), tree: null, queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats, reason: why };
 }
 
 /**
@@ -166,7 +168,7 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
     {
       description:
         `Read-only export of your company's merge-line timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a merge-train ticket that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
-        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish. Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
+        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
         `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised.`,
       inputSchema: {
         since: z.string().min(8).max(40),
@@ -204,7 +206,7 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
       }
       if (what === "check_jobs") {
         const jobs = await db
-          .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull, reason: checkJobs.reason })
+          .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, tree: checkJobs.tree, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull, reason: checkJobs.reason })
           .from(checkJobs)
           .leftJoin(checkWorkers, eq(checkWorkers.id, checkJobs.workerId))
           .where(and(eq(checkJobs.companyId, scope.companyId), gte(checkJobs.queuedAt, from), to ? lt(checkJobs.queuedAt, to) : undefined))
