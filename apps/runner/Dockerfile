@@ -133,17 +133,24 @@ ENV HOME=/home/node \
 # one binary this Debian image needs (it picks glibc/musl and an AVX2 baseline from /proc/cpuinfo, so it
 # stays correct on hosts without AVX2). That postinstall makes its temp folder with mkdtemp() in TMPDIR;
 # give it a folder this user owns, so the build never depends on /tmp being writable in the build sandbox.
-# Put the binary on PATH so the runner's `opencode acp` and its version check find it.
+# Put the binary on PATH so the runner's `opencode acp` and its version check find it. The prefix's `bin`
+# folder is made explicitly: nothing earlier in this image runs a global `npm install` under NPM_CONFIG_PREFIX,
+# so `.npm-global/bin` does not exist here and `ln -sf` into a missing folder exits 1 (that failed the images
+# job on both arches, BOS-3540). The echo lines name the step, so a future failure is readable rather than "exit 1".
 RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
     if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
  && if [ "$WITH_HARNESS" = 1 ]; then \
-      mkdir -p /home/node/opencode-cli /home/node/.opencode-tmp \
+      mkdir -p /home/node/opencode-cli /home/node/.opencode-tmp /home/node/.npm-global/bin \
    && chmod 700 /home/node/.opencode-tmp \
    && cd /home/node/opencode-cli \
    && npm init -y >/dev/null \
+   && echo "installing @opencode/cli@${OPENCODE_VERSION}" \
    && TMPDIR=/home/node/.opencode-tmp npm install --no-audit --no-fund --omit=optional "@opencode/cli@${OPENCODE_VERSION}" \
+   && echo "checking the fetched binary" \
    && test -x /home/node/opencode-cli/node_modules/@opencode/cli/bin/opencode.exe \
+   && echo "linking opencode onto PATH" \
    && ln -sf /home/node/opencode-cli/node_modules/@opencode/cli/bin/opencode.exe /home/node/.npm-global/bin/opencode \
+   && echo "running opencode --version" \
    && opencode --version; \
     else ! command -v claude && ! command -v opencode; fi
 # Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen
