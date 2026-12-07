@@ -17,6 +17,7 @@ import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
+import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -2389,6 +2390,20 @@ export async function buildApp(opts: AppOptions) {
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
+
+    /**
+     * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
+     * booked to a source that can't serve their model and where they went. Once the repair has run, it answers with the
+     * report kept on the guard row (the runs it moved, the ones it left, and before/after counts per source). Before
+     * that (or on an install where it has not started yet) it answers with the same list computed live, as a preview,
+     * with the current counts; nothing is written.
+     */
+    owner.get("/api/run-source-repair", async () => {
+      const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUN_SOURCE_REPAIR_DONE));
+      if (done) return { applied: true, ...(done.value as Record<string, unknown>) };
+      const { rows, stranded } = await findMisBookedRuns(db);
+      return { applied: false, preview: true, moved: rows.length, stranded: stranded.length, runs: rows, left: stranded, before: await sourceCounts(db) };
+    });
 
     // Cost events keep their amounts, but readers use the source's current kind, so a kind change also recounts past spend.
     owner.patch("/api/funding-sources/:id", async (req, reply) => {

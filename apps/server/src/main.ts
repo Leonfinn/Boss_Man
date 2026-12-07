@@ -205,8 +205,9 @@ leader.onPromote(async () => {
   void repriceUnpricedRunsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpriced reprice failed"));
   // BOS-3609: once after this ships, move the runs booked to a source that can't serve their model (a kimi run on a
   // Claude Max card) to the source that did, so they leave the wrong card and count on the right one. Guarded by a
-  // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops.
-  void repairRunSourcesOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
+  // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
+  void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

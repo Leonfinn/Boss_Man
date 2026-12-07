@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, costEvents, runs } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
-import { bestServingSource, findMisBookedRuns, repairRunSources } from "../src/services/run-source-repair.js";
+import { bestServingSource, findMisBookedRuns, repairRunSources, repairRunSourcesOnce } from "../src/services/run-source-repair.js";
 
 let t: TestApp;
 let cookie: string;
@@ -133,5 +133,62 @@ describe("repairRunSources (BOS-3609): a kimi run leaves the Claude card and cou
     expect(found.stranded.map((s) => s.runId)).toEqual([run!.id]);
     await repairRunSources(t.db, { apply: true });
     expect((await t.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.fundingSourceId).toBe(max.id);
+  });
+
+  it("raises one owner note when a run is left with no source that serves its model", async () => {
+    const { id: appCo, ceo } = await company("App Co");
+    const max = (await (await post("/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic" })).json()) as { id: string };
+    await t.db
+      .insert(runs)
+      .values({ companyId: appCo, agentId: ceo, model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max.id, startedAt: new Date() })
+      .returning();
+    const raised: Record<string, unknown>[] = [];
+    await repairRunSourcesOnce(t.db, () => {}, async (input) => {
+      raised.push(input);
+    });
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).toMatchObject({ companyId: appCo, kind: "no_serving_source" });
+    expect(String(raised[0]!.question)).toContain("ollama-cloud/kimi-k3.1-pro");
+  });
+
+  it("does not raise a note when every mis-booked run can be moved", async () => {
+    const { id: appCo, ceo } = await company("App Co");
+    const max = (await (await post("/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic" })).json()) as { id: string };
+    await post("/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    await t.db
+      .insert(runs)
+      .values({ companyId: appCo, agentId: ceo, model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max.id, startedAt: new Date() })
+      .returning();
+    const raised: Record<string, unknown>[] = [];
+    const result = await repairRunSourcesOnce(t.db, () => {}, async (input) => {
+      raised.push(input);
+    });
+    expect(result.moved).toBe(1);
+    expect(raised).toHaveLength(0);
+  });
+
+  it("read-only route previews the mis-booked runs before the repair runs, then answers with the applied report", async () => {
+    const { id: appCo, ceo } = await company("App Co");
+    const max = (await (await post("/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic" })).json()) as { id: string };
+    const ollama = (await (await post("/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json()) as { id: string };
+    await t.db.update(agents).set({ fundingSourceId: max.id }).where(eq(agents.id, ceo));
+    await t.db
+      .insert(runs)
+      .values({ companyId: appCo, agentId: ceo, model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max.id, startedAt: new Date() })
+      .returning();
+    const preview = (await t.app.inject({ method: "GET", url: "/api/run-source-repair", headers: { cookie } })).json() as { applied: boolean; preview: boolean; moved: number; runs: { model: string; fromSource: string; toSource: string }[]; before: Record<string, number> };
+    expect(preview.applied).toBe(false);
+    expect(preview.preview).toBe(true);
+    expect(preview.moved).toBe(1);
+    expect(preview.runs[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fromSource: "Claude Max 1", toSource: "Ollama Cloud" });
+    expect(preview.before["Claude Max 1"]).toBe(1);
+    // It writes nothing: the run is still on the Claude card.
+    expect((await t.db.select().from(runs))[0]!.fundingSourceId).toBe(max.id);
+    await repairRunSourcesOnce(t.db, () => {});
+    const applied = (await t.app.inject({ method: "GET", url: "/api/run-source-repair", headers: { cookie } })).json() as { applied: boolean; moved: number; after: Record<string, number> };
+    expect(applied.applied).toBe(true);
+    expect(applied.moved).toBe(1);
+    expect(applied.after["Ollama Cloud"]).toBe(1);
+    expect(applied.after["Claude Max 1"]).toBe(0);
   });
 });

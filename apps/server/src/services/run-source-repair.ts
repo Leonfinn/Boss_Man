@@ -17,9 +17,13 @@ import { agents, companies, costEvents, fundingSources, runs, settings } from ".
 /** The guard that makes the repair run once, however often the server starts (repriceUnpricedRunsOnce's pattern). */
 export const RUN_SOURCE_REPAIR_DONE = "run_source_repair:bos-3609";
 
+/** A raise of Boss Man's own alert, as the alert ladder takes it (cost-repair.ts's RepairAlert). */
+export type RepairAlert = (input: Record<string, unknown>) => Promise<unknown>;
+
 export type MovedRun = {
   runId: string | null;
   company: string | null;
+  companyId: string | null;
   agent: string | null;
   model: string | null;
   harness: string | null;
@@ -52,7 +56,7 @@ export async function findMisBookedRuns(db: Db): Promise<{ rows: MovedRun[]; str
   // A run's own source, else the source its cost rows were booked to (the served-account fallback). The model is the
   // run's own; the harness is the agent's (a Claude Code agent on an OpenAI model is judged by that harness's rules).
   const rows = await db
-    .select({ runId: runs.id, company: companies.name, agent: agents.name, model: runs.model, harness: agents.agentKind, fundingSourceId: runs.fundingSourceId, agentSourceId: agents.fundingSourceId, bookedId: sql<string | null>`(select ${costEvents.fundingSourceId} from ${costEvents} where ${costEvents.runId} = ${runs.id} order by ${costEvents.occurredAt} limit 1)` })
+    .select({ runId: runs.id, company: companies.name, companyId: companies.id, agent: agents.name, model: runs.model, harness: agents.agentKind, fundingSourceId: runs.fundingSourceId, agentSourceId: agents.fundingSourceId, bookedId: sql<string | null>`(select ${costEvents.fundingSourceId} from ${costEvents} where ${costEvents.runId} = ${runs.id} order by ${costEvents.occurredAt} limit 1)` })
     .from(runs)
     .leftJoin(agents, eq(agents.id, runs.agentId))
     .leftJoin(companies, eq(companies.id, runs.companyId))
@@ -80,7 +84,7 @@ export async function findMisBookedRuns(db: Db): Promise<{ rows: MovedRun[]; str
           ? `the agent's own "Paid from" was ${from.name}`
           : `the run was started on ${from.name}`
       : `only a cost booking named ${from.name}`;
-    const entry: MovedRun = { runId: r.runId, company: r.company, agent: r.agent, model, harness: r.harness, fromSource: from.name, toSource: to?.name ?? "(none)", agentSource: nameOf(r.agentSourceId), why };
+    const entry: MovedRun = { runId: r.runId, company: r.company, companyId: r.companyId, agent: r.agent, model, harness: r.harness, fromSource: from.name, toSource: to?.name ?? "(none)", agentSource: nameOf(r.agentSourceId), why };
     if (to) moved.push(entry);
     else stranded.push(entry);
   }
@@ -88,7 +92,7 @@ export async function findMisBookedRuns(db: Db): Promise<{ rows: MovedRun[]; str
 }
 
 /** The number of runs recorded on each source right now (for the before/after line), by the same "own source, else first booking" rule. */
-async function sourceCounts(db: Db): Promise<Record<string, number>> {
+export async function sourceCounts(db: Db): Promise<Record<string, number>> {
   const sources = await db.select().from(fundingSources);
   const runRows = await db.select({ id: runs.id, sourceId: runs.fundingSourceId }).from(runs);
   // The first booking of each run with no source of its own (oldest cost row wins, as servedAccount does).
@@ -129,8 +133,12 @@ export async function repairRunSources(db: Db, opts: { apply?: boolean } = {}): 
 /**
  * The one-time pass at start (like repriceUnpricedRunsOnce): applies the repair once, guarded by a setting so it
  * never runs twice; a failure leaves the guard unset and is retried on the next start. Never throws.
+ *
+ * A skip is never silent (BOS-3609 review): when the repair leaves a run with no source that serves its model, it
+ * raises one card per company naming the runs and what to do, so the owner reads it rather than only the log. The
+ * moved rows are logged and kept on the guard row whatever happens.
  */
-export async function repairRunSourcesOnce(db: Db, log: (message: string) => void = (m) => console.warn(m)): Promise<{ applied: boolean; moved: number }> {
+export async function repairRunSourcesOnce(db: Db, log: (message: string) => void = (m) => console.warn(m), alert?: RepairAlert): Promise<{ applied: boolean; moved: number }> {
   try {
     const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUN_SOURCE_REPAIR_DONE));
     if (done) return { applied: false, moved: 0 };
@@ -142,9 +150,43 @@ export async function repairRunSourcesOnce(db: Db, log: (message: string) => voi
       for (const r of report.moved) log(`  moved ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → ${r.toSource} (${r.why})`);
       for (const r of report.stranded) log(`  left ${r.runId ?? "(no run)"}: ${r.company ?? "?"} / ${r.agent ?? "?"} / ${r.model ?? "?"} (${r.harness ?? "?"}): ${r.fromSource} → no source serves this model (${r.why})`);
     }
+    // A run left with no serving source is only in the log otherwise. Tell the owner, once per company, so it is seen.
+    if (report.stranded.length) await raiseStrandedNote(report.stranded, log, alert);
     return { applied: true, moved: report.moved.length };
   } catch (err) {
     log(`run-source repair (BOS-3609) failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`);
     return { applied: false, moved: 0 };
+  }
+}
+
+/**
+ * One card per company for the runs the repair could not move (no funding source serves their model). Naming the
+ * agent and model and what to do (add a source that serves it, or move the agent to a model a source serves), so a
+ * stranded run is not silent. Without an `alert` hook it is only logged.
+ */
+async function raiseStrandedNote(stranded: MovedRun[], log: (m: string) => void, alert?: RepairAlert): Promise<void> {
+  const byCompany = new Map<string, MovedRun[]>();
+  for (const r of stranded) if (r.companyId) byCompany.set(r.companyId, [...(byCompany.get(r.companyId) ?? []), r]);
+  for (const [companyId, rows] of byCompany) {
+    const lines = rows.map((r) => `${r.agent ?? "an agent"} (${r.model ?? "an unknown model"})`);
+    const models = [...new Set(rows.map((r) => r.model).filter((m): m is string => !!m))].join(", ");
+    const question = `${rows.length} past run${rows.length === 1 ? "" : "s"} could not be moved to the right funding account: ${lines.join("; ")} ${rows.length === 1 ? "runs a model" : "run models"} none of your funding sources can pay for (${models}). Those runs stay on ${[...new Set(rows.map((r) => r.fromSource))].join(", ")} and count nothing there. Add a funding source that serves ${models} in Settings → Funding, or move the agent to a model your sources serve; the cards are then right and the run is booked correctly next time. Runs booked before the fix are corrected the first time the server starts after the update.`;
+    if (!alert) {
+      log(`run-source repair (BOS-3609): ${rows.length} stranded run${rows.length === 1 ? "" : "s"} for company ${companyId} left; no alert hook, the owner card was not raised.`);
+      continue;
+    }
+    try {
+      await alert({
+        companyId,
+        kind: "no_serving_source",
+        question,
+        from: "ceo",
+        why: "a run on a source that can't serve its model is the owner's to fix (a source or a model), not an agent's",
+        dedupeKey: `no-serving-source-repair:${companyId}`,
+        context: { type: "question", stranded: rows.map((r) => ({ agent: r.agent, model: r.model, from: r.fromSource })) },
+      });
+    } catch (err) {
+      log(`run-source repair (BOS-3609): raising the owner card for company ${companyId} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
