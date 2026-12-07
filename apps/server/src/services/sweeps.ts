@@ -9,7 +9,7 @@ import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max
 import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, ticketRef } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
-import { releaseLeftOverlapHolds } from "./overlap-hold.js";
+import { releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
 import { alertNoBlocker } from "./no-blocker-alert.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
@@ -2189,6 +2189,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-3884: finished work held before review waits in Review, not Blocked: one an older server parked in Blocked moves
+      // there, and one whose hold lifted with no merge signal seen is released.
+      if (!held && opts.releaseUnblocked) await step("held before review", () => settleHeldBeforeReview(db, opts.releaseUnblocked!, () => t), { moved: 0, released: 0 });
       // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
       if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });

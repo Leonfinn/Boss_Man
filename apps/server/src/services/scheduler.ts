@@ -175,7 +175,7 @@ import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
+import { heldBeforeReviewBy, noteOverlapBlockerMerged, overlapHold } from "./overlap-hold.js";
 import { serverCompany } from "./server-company.js";
 
 /**
@@ -2706,8 +2706,10 @@ export function schedulerService(
     async onTicketReview(ticketId: string, byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
+      // BOS-3884: nothing holds it now, so an earlier "held before review" mark ends as its reviews open.
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
+      if (t.reviewHeldAt) await db.update(tickets).set({ reviewHeldAt: null }).where(eq(tickets.id, ticketId));
       const rows = await requestReviews(db, t);
       await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [byAgentId, t.assigneeAgentId], causedByRunId);
     },
@@ -2722,6 +2724,8 @@ export function schedulerService(
      */
     async releaseIfUnblocked(ticketId: string, causedByRunId?: string | null): Promise<boolean> {
       const [cur] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+      // BOS-3884: finished work held before review waits in Review; its release is its own (the same outcomes as from Blocked).
+      if (cur?.systemState === "review" && cur.reviewHeldAt) return this.releaseHeldReview(cur, causedByRunId);
       if (!cur || (cur.systemState !== "backlog" && cur.systemState !== "blocked")) return false;
       // A Blocked ticket uses the one "held in Blocked" rule (DR-061 Q2a, BOS-1532); a date still ahead is left to the parked branch below, which tells the assignee.
       // DR-080 (BOS-3108): the watch holds (merged_watch, check_watch) are not waits here: the ticket goes to Watching below.
@@ -2785,6 +2789,21 @@ export function schedulerService(
       }
       const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: "Boss Man: its last blocker finished", now: now() });
       if (!t?.assigneeAgentId) return false;
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      return true;
+    },
+
+    /**
+     * BOS-3884: a ticket held before review in Review (reviewHeldAt) whose same-files hold has lifted. An unchanged branch with a
+     * passing quick check that merges cleanly opens its reviews with no author run (returnHeldToReview, BOS-3143); anything else
+     * goes to Ready and its assignee is woken once with what to do, as a release from Blocked always did. Other links and cards
+     * are left out on purpose: in Review they hold the merge ("Passed, held"), not the reviews. Returns whether it released.
+     */
+    async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
+      if ((await heldBeforeReviewBy(db, cur.id)).length) return false;
+      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id).catch(() => false))) return true;
+      const t = await systemMoveTicket(db, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() });
+      if (!t?.assigneeAgentId) return !!t;
       await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
       return true;
     },
