@@ -802,7 +802,11 @@ squeeze_files() { # prints the added or changed test files to squeeze (added fir
     done
   done
 }
-if [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+  # BOS-3913: at the merge gate the ticket is already approved, so a SQUEEZE line can't be acted on before merge and the step
+  # never fails the check; it took a median 237 s of a check slot. Pre-review and hand runs still squeeze.
+  echo "SKIP  squeeze (report only): not run at the merge gate, the ticket is already approved; pre-review checks run it"
+elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
   sq_all="$(squeeze_files | { grep . || true; })"
   if [ -n "$sq_all" ]; then
     sq_total=$(grep -c . <<<"$sq_all"); sq_run=0 sq_bad=0 sq_none=0 sq_err=0

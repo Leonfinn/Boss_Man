@@ -943,6 +943,13 @@ notlogged "squeeze " "squeeze after a failed step"
 run 0 "squeeze: off" env CHECK_QUICK_SQUEEZE=0
 notlogged "squeeze " "squeeze off"
 ! grep -q "squeeze (report only)" "$t/out" || fail "squeeze note shown while off"
+# BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK set) the ticket is approved and a SQUEEZE line can't be acted on, so the step
+# is left out with one SKIP line and the verdict stays a pass; the same branch without it (above) still squeezes.
+run 0 "squeeze: merge gate" env BOSSMAN_MERGE_CHECK=1
+notlogged "squeeze " "squeeze at the merge gate"
+grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fail "squeeze merge-gate skip line: $(cat "$t/out")"
+! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"
