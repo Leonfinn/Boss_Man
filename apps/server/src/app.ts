@@ -463,7 +463,7 @@ export async function buildApp(opts: AppOptions) {
     // and quick checks kept starting during one.
     drainPending: async () => {
       const h = await getHold(db);
-      if (!h || !holdBlocksStarts(h, opts.now?.() ?? new Date())) return null;
+      if (!h || !holdBlocksStarts(h, opts.now?.() ?? new Date(), "checks")) return null;
       return h.kind === "wrapup" ? "wrapup" : runnerHoldWait(h);
     },
     scanList: () => privateDetails.forRunner(),

@@ -75,8 +75,14 @@ export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => s
     const startsAt = r.startsAt ?? s?.trialEndsAt ?? null;
     const when = startsAt ? ` for ${at(startsAt)}` : "";
     const trial = s ? ", when the server update's trial ends" : "";
-    const tell = v.tellAt ? (Date.parse(v.tellAt) > now ? ` and asks agents to finish at ${at(v.tellAt)}` : ` and asked agents to finish at ${at(v.tellAt)}`) : "";
-    return out(`Runner update queued${when}${trial}. Boss Man is holding new work and checks since ${at(v.since)}${tell}.`, "It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.");
+    const lift = "It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.";
+    // BOS-3963: before tellAt only checks are held; agents keep working (they are not "finishing") until then.
+    if (v.tellAt && Date.parse(v.tellAt) > now) {
+      const lead = `Runner update queued${when}${trial}. Boss Man is holding new checks since ${at(v.since)}; agents keep working until ${at(v.tellAt)}, when it asks them to finish.`;
+      const checksLeft = checks > 0 ? ` ${checksWord(checks)} still running.` : "";
+      return { banner: `${lead} ${lift}${checksLeft}`, say: `${lead}${checksLeft}`, more: lift };
+    }
+    return out(`Runner update queued${when}${trial}. Boss Man is holding new work and checks since ${at(v.since)}${v.tellAt ? ` and asked agents to finish at ${at(v.tellAt)}` : ""}.`, lift);
   }
 
   // A: tied to nothing. The only state that says no update was waiting, and it has no update line beside it.

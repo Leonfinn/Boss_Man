@@ -1,8 +1,8 @@
 // BOS-2786: a runner update queued behind a server update's trial gets Boss Man's own wrap-up, so the host is quiet when
 // the trial ends without the owner pressing "Ask agents to wrap up". It is the owner's wrap-up (same hold, tie and ends),
-// started by Boss Man: new work and checks are held from the press, running agents are asked to finish
-// AUTO_WRAPUP_TELL_LEAD_MIN before the trial ends, and it lifts by itself when the update is in, fails, is cancelled or
-// the trial is switched back.
+// started by Boss Man: new checks are held from the press, running agents are asked to finish (and new runs held from
+// then: BOS-3963) AUTO_WRAPUP_TELL_LEAD_MIN before the trial ends, and it lifts by itself when the update is in, fails,
+// is cancelled or the trial is switched back.
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import { eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { AUTO_WRAP_EVERY_MS, getHold, WRAP_UP_ASKED, WRAP_UP_AUTO, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN } from "../src/services/update-waits.js";
 
@@ -58,6 +58,8 @@ async function setup() {
     const [t] = await db.insert(tickets).values({ companyId: co.id, projectId: p!.id, title: `T${number}`, number, systemState: "ready", assigneeAgentId: ceo.id, ...o }).returning();
     return t!.id;
   };
+  /** A second agent, so a run can start while the CEO's is still going. */
+  const worker = async (name: string) => (await db.insert(agents).values({ companyId: co.id, name, role: "worker", agentKind: "claude" } as never).returning())[0]!.id;
   const advance = (ms: number) => (offset += ms);
   const maint = () => req("GET", "/api/maintenance").then((r) => r.json());
   const put = (key: string, value: unknown) => db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
@@ -74,11 +76,11 @@ async function setup() {
     advance(AUTO_WRAP_EVERY_MS);
     await built.maintenance.step();
   };
-  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, now: clock };
+  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, now: clock };
 }
 
 describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-2786)", () => {
-  it("queued during the trial: holds new work at once, asks running agents to finish at the lead time, and the swap takes it over at the trial's end", async () => {
+  it("queued during the trial: new runs start until the lead time, then running agents are asked to finish and new work is held, and the swap takes it over at the trial's end", async () => {
     const c = (ctx = await setup());
     // An agent is working when the server update goes on trial.
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "woken by owner" });
@@ -90,21 +92,25 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.pass();
     const h = await getHold(c.db);
     expect(h).toMatchObject({ kind: "wrapup", forUpdate: "runner", auto: { startsAt: trialEnd.toISOString(), tellAt: new Date(trialEnd.getTime() - AUTO_WRAPUP_TELL_LEAD_MIN * MIN).toISOString() } });
-    // Not told yet: the lead time is still ahead. New work is held from now.
+    // Not told yet: the lead time is still ahead. BOS-3963: until then a routine wake still starts a run.
     expect(c.messages).toHaveLength(0);
-    await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", note: "routine" });
-    expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
-    expect((await c.db.select().from(wakes).where(eq(wakes.status, "queued"))).map((w) => w.statusReason)).toContain(WRAPUP_HOLD_REASON);
+    const other = await c.ticket(3);
+    await c.scheduler.wake({ agentId: await c.worker("Zed"), reason: "nudge", ticketId: other, note: "routine" });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
     // The screen says Boss Man is doing it, and when it asks agents to finish.
     const m = (await c.maint()) as { kind: string; wrapTie: { by?: string; tellAt?: string; runner?: { stage: string } } };
     expect(m).toMatchObject({ kind: "wrapup", wrapTie: { by: "boss-man", tellAt: h!.auto!.tellAt, runner: { stage: "queued" } } });
-    // At the lead time the running agent is told, once.
+    // At the lead time both running agents are told, once each.
     c.advance(4 * MIN);
     await c.maintenance.step();
-    expect(c.messages.map((x) => x.text)).toEqual([expect.stringContaining(WRAP_UP_AUTO)]);
+    expect(c.messages.map((x) => x.text)).toEqual([expect.stringContaining(WRAP_UP_AUTO), expect.stringContaining(WRAP_UP_AUTO)]);
     await c.maintenance.step();
-    expect(c.messages).toHaveLength(1);
-    await c.endRun(c.commands[0]!.runId);
+    expect(c.messages).toHaveLength(2);
+    // From the lead time new work is held.
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", note: "routine" });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
+    expect((await c.db.select().from(wakes).where(eq(wakes.status, "queued"))).map((w) => w.statusReason)).toContain(WRAPUP_HOLD_REASON);
+    for (const cmd of c.commands) await c.endRun(cmd.runId);
     // The trial ends; the runner request goes to the host, builds, and the drain takes the wrap-up over and swaps.
     c.advance(11 * MIN);
     await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
@@ -137,6 +143,9 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.queueRunner(trialEnd);
     await c.pass();
     expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: expect.any(Object) });
+    // Past the lead time new work is held.
+    c.advance(5 * MIN);
+    await c.maintenance.step();
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", note: "routine" });
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
     // The host switched the server back in its trial: the deploy wait ends and the queued press is cancelled.
@@ -183,7 +192,7 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     expect((await c.maint()).last).toMatchObject({ title: expect.stringContaining(`within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end`) });
   });
 
-  it("an urgent and a fixes-live wake still start during it; a routine one is held", async () => {
+  it("an urgent and a fixes-live wake still start during it; a routine one is held once agents are asked to finish", async () => {
     const c = (ctx = await setup());
     const urgent = await c.ticket(1, { urgent: true });
     const plain = await c.ticket(2);
@@ -191,12 +200,14 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.onTrial(trialEnd);
     await c.queueRunner(trialEnd);
     await c.pass();
+    c.advance(5 * MIN);
+    await c.maintenance.step();
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "assigned", ticketId: urgent });
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", ticketId: plain, note: "routine" });
     await c.scheduler.tick();
     expect((await c.db.select().from(runs)).map((r) => [r.ticketId, r.passedUpdateHold])).toEqual([[urgent, true]]);
     // The urgent run is never told to wrap up.
-    c.advance(10 * MIN);
+    c.advance(MIN);
     await c.maintenance.step();
     expect(c.messages).toHaveLength(0);
   });
@@ -314,6 +325,69 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.req("POST", "/api/maintenance/cancel", {});
     await c.checks.pump();
     expect((await c.db.select().from(checkJobs)).map((j) => j.state)).toEqual(["running"]);
+  });
+
+  // BOS-3963: before this, the owner's wrap-up stayed on through the whole trial for the queued runner update (stepTie keeps
+  // it for the runner step), so agents sat idle 15 to 19 minutes after go-live in 21 of 32 updates, 30 Nov to 7 Dec.
+  it("the owner's wrap-up for a server update with runners queued after it: agent runs start again at go-live, checks stay held, and the drain starts only at the lead time", async () => {
+    const c = (ctx = await setup());
+    await c.put("check_queue_mode", "server");
+    // "Deploy, then update runners after the trial": the server update waits for a quiet machine; the owner presses wrap-up.
+    const approvedAt = c.now().toISOString();
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "waiting", deadline: new Date(c.now().getTime() + 30 * MIN).toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    expect((await c.req("POST", "/api/maintenance/wrapup", {})).statusCode).toBeLessThan(300);
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", tie: { server: { stage: "approved", joinedLive: false }, runner: { stage: "queued" } } });
+    const zed = await c.worker("Zed");
+    const t1 = await c.ticket(1, { assigneeAgentId: zed });
+    await c.scheduler.wake({ agentId: zed, reason: "assigned", ticketId: t1 });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
+    // The update goes in: live now, on its 15-minute trial.
+    c.advance(5 * MIN);
+    const live = c.now();
+    const trialEnd = new Date(live.getTime() + 15 * MIN);
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.maintenance.step();
+    const h = await getHold(c.db);
+    expect(h).toMatchObject({ kind: "wrapup", forUpdate: "runner", auto: { startsAt: trialEnd.toISOString(), tellAt: new Date(trialEnd.getTime() - AUTO_WRAPUP_TELL_LEAD_MIN * MIN).toISOString() } });
+    expect(h!.ownerPressedAt).toBeUndefined();
+    // Within a minute of go-live the assignment held before go-live starts, and so does a nudge.
+    c.advance(30_000);
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+    const t2 = await c.ticket(2);
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", ticketId: t2, note: "routine" });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+    expect((await c.db.select().from(runs)).map((r) => [r.ticketId, r.passedUpdateHold])).toEqual(expect.arrayContaining([[t1, false], [t2, false]]));
+    // A check is still not handed to the runner: checks stay held under the wrap-up.
+    const [p] = await c.db.select({ id: tickets.projectId }).from(tickets).where(eq(tickets.id, t1));
+    await c.db.insert(checkJobs).values({ companyId: c.co.id, projectId: p!.id, ticketId: t1, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "queued" });
+    await c.checks.pump();
+    expect((await c.db.select().from(checkJobs)).map((j) => j.state)).toEqual(["queued"]);
+    // Nobody is asked to finish before the lead time.
+    await c.maintenance.step();
+    expect(c.messages.filter((m) => m.text.includes(WRAP_UP_AUTO))).toHaveLength(0);
+    // At the lead time (no earlier than AUTO_WRAPUP_TELL_LEAD_MIN before the trial's end) both runs are asked, and new work is held.
+    c.advance(Date.parse(h!.auto!.tellAt) - c.now().getTime());
+    await c.maintenance.step();
+    expect(c.messages.filter((m) => m.text.includes(WRAP_UP_AUTO))).toHaveLength(2);
+    const t3 = await c.ticket(3);
+    await c.scheduler.wake({ agentId: await c.worker("Amy"), reason: "assigned", ticketId: t3 });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
+    expect((await c.db.select().from(wakes).where(eq(wakes.ticketId, t3)))[0]?.statusReason).toBe(WRAPUP_HOLD_REASON);
+  });
+
+  // (Pressed once the server is already live, it stays theirs too: "the owner pressed first" above.)
+  it("the owner's wrap-up stays theirs when the trial ended before the next pass", async () => {
+    const c = (ctx = await setup());
+    const approvedAt = c.now().toISOString();
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "waiting", deadline: new Date(c.now().getTime() + 30 * MIN).toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    // The next pass only comes after the trial window it reports has already closed: nothing to hand over to.
+    const trialEnd = new Date(c.now().getTime() - MIN);
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.maintenance.step();
+    expect((await getHold(c.db))!.auto).toBeUndefined();
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", note: "routine" });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
   });
 
   it("nothing queued, or a queue with no trial in front: Boss Man starts nothing", async () => {

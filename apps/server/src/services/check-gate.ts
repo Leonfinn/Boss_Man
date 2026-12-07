@@ -103,7 +103,7 @@ export function checkGate(db: Db) {
     // BOS-1503 (gap found on BOS-2861): a runner hold (drain, wrap-up, "update now") parks them too, as the check dispatcher keeps
     // every check off the company runner then (its `runnerUp = !drain`). Only a pull-request landing still checks through this gate.
     const held = async () =>
-      (await softHold(db).catch(() => ({ on: false as const }))).on || holdBlocksStarts(await getHold(db).catch(() => null), new Date());
+      (await softHold(db).catch(() => ({ on: false as const }))).on || holdBlocksStarts(await getHold(db).catch(() => null), new Date(), "checks");
     if (queue.some((w) => !w.cancelled) && (await held())) {
       parked ??= setTimeout(() => {
         parked = null;
