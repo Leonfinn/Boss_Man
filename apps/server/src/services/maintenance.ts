@@ -18,7 +18,7 @@ import { updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
-import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
+import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, runnerHoldWait, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
 
 export const MAINTENANCE_KEY = "maintenance";
 
@@ -296,6 +296,17 @@ export const holdBlocksStarts = (hold: Hold | null, at: Date, what: "runs" | "ch
  * owner presses "Ask agents to wrap up" too, or a runner drain takes the hold over, everything is held as before.
  */
 export const autoWrapLetsRunsStart = (hold: Hold, at: Date): boolean => hold.kind === "wrapup" && !!hold.auto && !hold.ownerPressedAt && at.getTime() < Date.parse(hold.auto.tellAt);
+/**
+ * The check dispatcher's `drainPending` (app.ts): which runner hold, if any, keeps new checks off the company runner now.
+ * BOS-1471 (a drain), BOS-2108 (named by its wait, so a worker keeps its quick checks), BOS-2786 (a wrap-up holds every check),
+ * BOS-3963 (asked as "checks": Boss Man's own wrap-up holds checks from its start, though agent runs start until its tellAt).
+ * Here rather than inline in app.ts so the dispatcher's tests run the same rule.
+ */
+export const checkHoldWait = (db: Db, now: () => Date) => async (): Promise<"wrapup" | "owner-force" | "runner-drain" | null> => {
+  const h = await getHold(db);
+  if (!h || !holdBlocksStarts(h, now(), "checks")) return null;
+  return h.kind === "wrapup" ? "wrapup" : runnerHoldWait(h);
+};
 /** BOS-1982: how long "Swap as soon as these finish" holds new work, counted from the answer (it used to have no end). */
 export { SWAP_WHEN_DONE_CAP_MINUTES };
 /** When the hold stops keeping new work out by itself: the cap, or for "swap as soon as these finish" the later of that and its own bound. */

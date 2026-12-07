@@ -37,7 +37,8 @@ async function setup() {
   let offset = 0;
   const clock = () => new Date(Date.now() + offset);
   // No launcher: the swap finishes on the pass after the drain takes over (nothing to recreate).
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: clock, deployerDir: dir, drainReconnectMs: 1000 });
+  const appOpts = { db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: clock, deployerDir: dir, drainReconnectMs: 1000 };
+  const built = await buildApp(appOpts);
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -46,11 +47,20 @@ async function setup() {
   const { company: co, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const reg = (await req("POST", `/api/companies/${co.id}/runner`)).json() as { runnerId: string };
   const [row] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
-  built.runners.connect(reg.runnerId, (cmd) => {
+  const hook = (cmd: RunnerCommand) => {
     if (cmd.type === "run.start") commands.push(cmd);
     if (cmd.type === "run.message") messages.push(cmd);
     return true;
-  }, ["check-jobs", "merge-base"]);
+  };
+  built.runners.connect(reg.runnerId, hook, ["check-jobs", "merge-base"]);
+  /** A server restart: this app closes and a new one starts on the same database and clock; the runner connects again. */
+  let current = built;
+  const restart = async () => {
+    await current.app.close();
+    current = await buildApp(appOpts);
+    current.runners.connect(reg.runnerId, hook, ["check-jobs", "merge-base"]);
+    return current;
+  };
   let seq = 0;
   const endRun = (runId: string) => built.runners.ingest(row!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null } });
   const ticket = async (number: number, o: Partial<typeof tickets.$inferInsert> = {}) => {
@@ -76,7 +86,7 @@ async function setup() {
     advance(AUTO_WRAP_EVERY_MS);
     await built.maintenance.step();
   };
-  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, now: clock };
+  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, restart, now: clock };
 }
 
 describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-2786)", () => {
@@ -388,6 +398,50 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     expect((await getHold(c.db))!.auto).toBeUndefined();
     await c.scheduler.wake({ agentId: c.ceo.id, reason: "nudge", note: "routine" });
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
+  });
+
+  // BOS-3955: a restart partway through the wait. The hand-over lives only in the saved hold row (auto, handedOverAt), so a
+  // server that restarts after it, before the lead time, must still let agent runs start and keep checks held; one that
+  // restarts after the lead time must hold runs and still ask the running agents once, not again.
+  it("a server restart after the hand-over and again after the lead time: runs start, then are held; checks stay held throughout", async () => {
+    const c = (ctx = await setup());
+    await c.put("check_queue_mode", "server");
+    const approvedAt = c.now().toISOString();
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "waiting", deadline: new Date(c.now().getTime() + 30 * MIN).toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    expect((await c.req("POST", "/api/maintenance/wrapup", {})).statusCode).toBeLessThan(300);
+    c.advance(5 * MIN);
+    const trialEnd = new Date(c.now().getTime() + 15 * MIN);
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.maintenance.step();
+    const handed = await getHold(c.db);
+    expect(handed).toMatchObject({ kind: "wrapup", auto: expect.any(Object), handedOverAt: expect.any(String) });
+    // Restart 1: after the hand-over, before the lead time.
+    c.advance(MIN);
+    const s1 = await c.restart();
+    ctx = { ...c, ...s1 };
+    await s1.maintenance.step();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: handed!.auto, handedOverAt: handed!.handedOverAt });
+    const zed = await c.worker("Zed");
+    const t1 = await c.ticket(1, { assigneeAgentId: zed });
+    await s1.scheduler.wake({ agentId: zed, reason: "assigned", ticketId: t1 });
+    expect(await s1.scheduler.tick()).toMatchObject({ launched: 1 });
+    const [p] = await c.db.select({ id: tickets.projectId }).from(tickets).where(eq(tickets.id, t1));
+    await c.db.insert(checkJobs).values({ companyId: c.co.id, projectId: p!.id, ticketId: t1, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "queued" });
+    await s1.checks.pump();
+    expect((await c.db.select().from(checkJobs)).map((j) => j.state)).toEqual(["queued"]);
+    // Restart 2: after the lead time. The running agent is asked once, new runs are held, the check still waits.
+    c.advance(Date.parse(handed!.auto!.tellAt) - c.now().getTime() + MIN);
+    const s2 = await c.restart();
+    ctx = { ...c, ...s2 };
+    await s2.maintenance.step();
+    await s2.maintenance.step();
+    expect(c.messages.filter((m) => m.text.includes(WRAP_UP_AUTO))).toHaveLength(1);
+    const t2 = await c.ticket(2);
+    await s2.scheduler.wake({ agentId: await c.worker("Amy"), reason: "assigned", ticketId: t2 });
+    expect(await s2.scheduler.tick()).toMatchObject({ launched: 0 });
+    expect((await c.db.select().from(wakes).where(eq(wakes.ticketId, t2)))[0]?.statusReason).toBe(WRAPUP_HOLD_REASON);
+    await s2.checks.pump();
+    expect((await c.db.select().from(checkJobs)).map((j) => j.state)).toEqual(["queued"]);
   });
 
   it("nothing queued, or a queue with no trial in front: Boss Man starts nothing", async () => {
