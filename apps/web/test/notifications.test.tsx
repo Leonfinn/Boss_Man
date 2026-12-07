@@ -197,8 +197,12 @@ describe("notifications", () => {
       stubFetch([]);
       const withCounts = { items: [notice("hello")], unread: 150, counts: { level: { ask: 2, note: 148 }, company: { c1: 150 } } };
       const { unmount } = render(<Notifications feed={withCounts} onChanged={() => {}} companies={companies} />);
-      expect(screen.getByRole("button", { name: "Asks, 2 unread" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Notes, more than 99 unread" }).textContent).toContain("99+");
+      // BOS-3805 (WCAG 2.5.3): the spoken name starts with the words on screen ("Asks 2"), then says what the number counts.
+      const asks = screen.getByRole("button", { name: "Asks 2 unread" });
+      expect(asks.textContent).toContain("Asks 2");
+      expect(asks.hasAttribute("aria-label")).toBe(false);
+      const notes = screen.getByRole("button", { name: "Notes 99+ unread" });
+      expect(notes.textContent).toContain("Notes 99+");
       expect(screen.getByRole("button", { name: "Pages" }).textContent).not.toMatch(/\d/);
       unmount();
       render(<Notifications feed={{ items: [notice("hello")], unread: 1 }} onChanged={() => {}} companies={companies} />);

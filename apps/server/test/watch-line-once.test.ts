@@ -100,6 +100,8 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     const closed = await c.row(k1.id);
     expect([closed.systemState, closed.outcome]).toEqual(["done", "completed"]);
     expect(closed.stateNote).toBe(`1 pass: ${OLD_WATCH_NOT_OBSERVED}`);
+    // BOS-3646: the words themselves, with no internal ticket number in them.
+    expect(closed.stateNote).toBe("1 pass: not seen before the watch ended; the merged tests cover it");
     const parent = await c.row(b1.id);
     expect(readVerdicts(parent.acceptanceCriteria as never, parent.stateNote).map((r) => r.verdict)).toEqual(["pass", "pass"]);
     expect((await c.row(k2.id)).systemState).toBe("watching");
@@ -161,6 +163,7 @@ describe("BOS-2934: old runner-blind criteria finish instead of watching for eve
     expect([o.systemState, o.outcome]).toEqual(["done", "completed"]);
     expect(o.stateNote).toContain(`2 pass: ${RUNNER_BLIND_CLOSED}`);
     expect((await c.row(oldCheck.id)).stateNote).toBe(`1 pass: ${RUNNER_BLIND_CLOSED}`);
+    expect(RUNNER_BLIND_CLOSED).toBe("can't be seen from the runner; the merged tests cover it");
     expect((await c.row(oldCheckBuild.id)).systemState).toBe("done");
     const f = await c.row(fresh.id);
     expect(f.systemState).toBe("done");

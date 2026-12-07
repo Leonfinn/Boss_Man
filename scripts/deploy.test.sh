@@ -96,6 +96,8 @@ if PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$two" >"$t/
 grep -q "^  f$" "$t/unread.out" || { echo "FAIL: f not listed"; exit 1; }
 grep -q "^  scripts$" "$t/unread.out" || { echo "FAIL: unreadable files not listed"; cat "$t/unread.out"; exit 1; }
 grep -q "chmod go+r" "$t/unread.out" || { echo "FAIL: no fix printed"; exit 1; }
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$t/unread.out" || { echo "FAIL: the unreadable-files message still mentions umask"; exit 1; }
 [[ ! -s $FAKE_LOG ]] || { echo "FAIL: ran docker despite unreadable files"; exit 1; }
 [[ $(git rev-parse HEAD) == "$one" ]] || { echo "FAIL: moved the checkout despite unreadable files"; exit 1; }
 ls "$t"/backups/bossman-*.sql.gz >/dev/null 2>&1 && { echo "FAIL: made a backup despite unreadable files"; exit 1; }

@@ -254,6 +254,8 @@ const WALK_TIMEOUT_MS = 150_000;
 const TICK_S = 0.016;
 const REST_S = 0.3;
 const lastStamp = new WeakMap<object, number>();
+/** How long the page's scroll position must hold still, in real time, before a wheel's move counts as finished. */
+const SETTLE_MS = 400;
 
 /** Until a gesture spanning `span` seconds and ending now would open REST_S after the page's last tick (usually already so: settling takes longer). */
 async function waitUntilRested(page: Page, span: number): Promise<void> {
@@ -295,23 +297,29 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     stamp += TICK_S;
   }
   // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way):
-  // until the position stops changing for 3 reads in a row after it first moved.
+  // until the position has held still for SETTLE_MS of real time after it first moved. It was "3
+  // reads in a row", 150 ms: on a starved runner the animation can pause longer than that between
+  // frames, and the read then caught it part way (338 px against 359, 6 Dec, BOS-3828).
   try {
     await page.waitForFunction(
-      ([y0, l0]: [number, number]) => {
-        const w = window as unknown as { __wheelSeen?: string[] };
+      ([y0, l0, settleMs]: [number, number, number]) => {
+        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
         const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
         if (now === `${y0},${l0}`) return false;
-        const seen = (w.__wheelSeen = [...(w.__wheelSeen ?? []), now].slice(-3));
-        return seen.length === 3 && seen.every((s) => s === now);
+        const t = performance.now();
+        if (!w.__wheelHeld || w.__wheelHeld.at !== now) {
+          w.__wheelHeld = { at: now, since: t };
+          return false;
+        }
+        return t - w.__wheelHeld.since >= settleMs;
       },
-      [before.y, before.left],
+      [before.y, before.left, SETTLE_MS],
       { timeout: 10_000, polling: 50 },
     );
   } catch {
     /* fall through to the read below */
   }
-  await page.evaluate(() => { delete (window as unknown as { __wheelSeen?: string[] }).__wheelSeen; });
+  await page.evaluate(() => { delete (window as unknown as { __wheelHeld?: unknown }).__wheelHeld; });
   const after = await read(page);
   return { moved: { y: after.y - before.y, left: after.left - before.left }, under };
 }
@@ -407,14 +415,23 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
     }
   });
 
-  it.each([
-    { label: "full board, owner's desktop", size: desktop, short: false },
-    { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
-    // The owner's desktop width in a Safari window shorter than the page (the BOS-3685 screenshot's
-    // window was 1145 px; shorter still here so even the one-card board can be scrolled down).
-    { label: "short filtered board, owner's desktop", size: { width: desktop.width, height: 600 }, short: true },
-    { label: "short filtered board, owner's foldable", size: { width: 1667, height: 600 }, short: true },
-  ])("sideways still works ($label), at the top and scrolled down: swipes, shift+wheel and the scrollbar reach the columns past the edge, and the page stays put", async ({ size, short }) => {
+  // One test per board and per page position (BOS-3828): one test for both positions was ~50 wheel
+  // turns, 20 s here but over the 150 s limit on a busy GitHub runner (the 6 Dec main run timed out;
+  // on one CPU shared with 9 busy loops it takes 83 s). Half the turns each keeps the same
+  // coverage and the same limit.
+  it.each(
+    [
+      { label: "full board, owner's desktop", size: desktop, short: false },
+      { label: "full board, owner's foldable", size: { width: 1667, height: 724 }, short: false },
+      // The owner's desktop width in a Safari window shorter than the page (the BOS-3685 screenshot's
+      // window was 1145 px; shorter still here so even the one-card board can be scrolled down).
+      { label: "short filtered board, owner's desktop", size: { width: desktop.width, height: 600 }, short: true },
+      { label: "short filtered board, owner's foldable", size: { width: 1667, height: 600 }, short: true },
+    ].flatMap((b) => [
+      { ...b, where: "at the top", down: false },
+      { ...b, where: "scrolled down", down: true },
+    ]),
+  )("sideways still works ($label), $where: swipes, shift+wheel and the scrollbar reach the columns past the edge, and the page stays put", async ({ size, short, down }) => {
     // Why the BOS-1915 version missed BOS-3685 ("I need to be right at the top"):
     //  - it only tried sideways input with the page at the top, over one card of a full board;
     //  - it sent each swipe as one big clean tick. A real swipe wobbles: it opens with, or passes
@@ -436,7 +453,7 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
       const m = await page.evaluate(() => { const b = document.querySelector(".board-scroll") as HTMLElement; return { maxLeft: b.scrollWidth - b.clientWidth, maxY: document.documentElement.scrollHeight - window.innerHeight }; });
       expect(m.maxLeft, "the columns must run off the right edge, as the owner's do").toBeGreaterThan(100);
       expect(m.maxY, "the page must be scrollable, so 'scrolled down' is a real position").toBeGreaterThan(40);
-      for (const y of [0, Math.min(400, Math.round(m.maxY / 2))]) {
+      for (const y of [down ? Math.min(400, Math.round(m.maxY / 2)) : 0]) {
         for (const area of ["card", "lane header", "empty lane text", "below a short lane"] as const) {
           await setScroll(page, { y, left: 0 });
           const p = await areaPoint(page, area);

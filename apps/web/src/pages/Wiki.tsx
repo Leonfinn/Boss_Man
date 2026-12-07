@@ -67,6 +67,10 @@ function Editor({ draftKey, initial, folders, onSave, onCancel, saveLabel }: { d
   // The page being written is kept in this browser (BOS-773), so a reload or an update swap doesn't
   // take it; it goes once the page is saved or the owner cancels on purpose.
   const [fields, setFields, resetDraft, restored] = useFormDraft<Draft>(draftKey, initial);
+  // The editor replaces the button that opened it, so focus would fall to the page top (BOS-3803):
+  // put it in the title box when the editor opens, and Escape cancels like the Cancel button.
+  const titleRef = useRef<HTMLInputElement>(null);
+  useEffect(() => titleRef.current?.focus(), []);
   const { title, folder, body } = fields;
   const setTitle = (v: string) => setFields({ ...fields, title: v });
   const setFolder = (v: string) => setFields({ ...fields, folder: v });
@@ -81,7 +85,7 @@ function Editor({ draftKey, initial, folders, onSave, onCancel, saveLabel }: { d
       .catch((err: Error) => setError(err.message));
   };
   return (
-    <form className="card wiki-editor" onSubmit={submit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <form className="card wiki-editor" onSubmit={submit} onKeyDown={(e) => e.key === "Escape" && !e.defaultPrevented && onCancel()} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {restored && (
         <p className="muted" role="status" style={{ margin: 0, fontSize: 13 }}>
           Draft restored. It stays in this browser until you save the page or discard it.{" "}
@@ -92,7 +96,7 @@ function Editor({ draftKey, initial, folders, onSave, onCancel, saveLabel }: { d
       )}
       <div className="field">
         <label htmlFor="wiki-title">Title</label>
-        <input id="wiki-title" value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
+        <input ref={titleRef} id="wiki-title" value={title} maxLength={200} onChange={(e) => setTitle(e.target.value)} />
       </div>
       <div className="field">
         <label htmlFor="wiki-folder">Folder</label>
@@ -227,6 +231,13 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
     headingAt(bodyRef.current, e.index)?.scrollIntoView({ block: "start" });
     window.history.replaceState(window.history.state, "", sectionHash(companyId, p.slug, e.id));
   };
+  // The button the editor replaces: focus goes into the editor on open and back here when it closes (BOS-3803).
+  const editBtn = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  useEffect(() => {
+    if (wasEditing.current && !editing) editBtn.current?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
   const [copied, setCopied] = useState<{ id: string; ok: boolean; link: string; title: string } | null>(null);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(copiedTimer.current), []);
@@ -333,7 +344,7 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
           </p>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-start" }}>
-          <button type="button" className="btn" onClick={() => setEditing(true)}>
+          <button ref={editBtn} type="button" className="btn" onClick={() => setEditing(true)}>
             Edit
           </button>
           <CopyLinkButton />
