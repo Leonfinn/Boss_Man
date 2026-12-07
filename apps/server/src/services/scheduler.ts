@@ -2395,7 +2395,8 @@ export function schedulerService(
       let passTickets = await readPassTickets(passTicketIds);
       let passAgents = await readPassAgents(passAgentIds);
       const passCompanies = new Map(passCompanyIds.length ? (await db.select({ id: companies.id, prefix: companies.ticketPrefix }).from(companies).where(inArray(companies.id, passCompanyIds))).map((c) => [c.id, c]) : []);
-      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r.id]) : []);
+      // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -2656,7 +2657,7 @@ export function schedulerService(
           // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
           // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
           // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
-          const agyState = source?.provider === "google" ? await companyAgyState(w.companyId) : null;
+          const agyState = source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
           if (source?.provider === "google" && agyState !== "signed_in") {
             await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
             continue;
@@ -2719,7 +2720,7 @@ export function schedulerService(
           }
           onSource = usedUpProbe.id;
         }
-        const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId) ?? null });
+        const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
         if (!("early" in launched)) {
           changedAgents.add(w.agentId);
