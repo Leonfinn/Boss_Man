@@ -42,6 +42,8 @@ export const SUPPLY_DUE_MIN = 10;
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** BOS-3957: one idle builder as a card records them: when their wait was first seen, and how many of their own tickets sat in Review. */
+export type IdleBuilder = { name: string; idleSince: string; ownInReview: number };
 export type SupplyReading = { demand: string[]; supply: number; inReview: number };
 
 /** The company's gap right now: the names of the builders with nothing to do, and the Ready tickets that could start for them. */
@@ -87,7 +89,36 @@ export async function readSupply(db: Db, companyId: string, at: Date): Promise<S
   return { demand, supply, inReview: n };
 }
 
-type SupplyRef = { demand?: string[]; supply?: number; inReview?: number };
+/**
+ * BOS-3957: the idle builders as the card records them: each idle builder's own tickets sitting in Review, counted per builder.
+ * BOS-3898 could not measure how long a developer sat idle or whether their own work was waiting in Review, because no record
+ * kept either. `idleSince` is when this pass first saw the builder idle (the episode's start), so it is a floor, not a guess.
+ */
+export async function readIdleBuilders(db: Db, companyId: string, at: Date): Promise<IdleBuilder[]> {
+  const r = await readSupply(db, companyId, at);
+  return idleBuildersFor(db, companyId, r.demand, at);
+}
+
+/** The same reading given the demand's names already known (startSupplyKinds has just read them), so it costs one grouped count. */
+async function idleBuildersFor(db: Db, companyId: string, demand: string[], at: Date): Promise<IdleBuilder[]> {
+  if (!demand.length) return [];
+  const names = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.name, demand)));
+  if (!names.length) return [];
+  // Per builder: their own review tickets, counted in one grouped query so each idle name carries its own number.
+  const counts = await db
+    .select({ id: tickets.assigneeAgentId, n: sql<number>`count(*)::int` })
+    .from(tickets)
+    .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "review"), inArray(tickets.assigneeAgentId, names.map((a) => a.id))))
+    .groupBy(tickets.assigneeAgentId);
+  const byId = new Map<string, number>(counts.filter((c) => c.id).map((c) => [c.id as string, c.n]));
+  const idleSince = at.toISOString();
+  return demand.map((name) => {
+    const a = names.find((x) => x.name === name);
+    return { name, idleSince, ownInReview: a ? (byId.get(a.id) ?? 0) : 0 };
+  });
+}
+
+type SupplyRef = { demand?: string[]; supply?: number; inReview?: number; builders?: IdleBuilder[] };
 
 export const SUPPLY_RULES: Record<SupplyKind, ExpectRule> = {
   // Supply below demand for 10 minutes: the product manager refills Ready; the CEO hears only if it is still open at 30 minutes.
@@ -169,7 +200,7 @@ export async function startSupplyKinds(db: Db, at: Date): Promise<SupplyStart[]>
     if (card) continue;
     // A new episode replaces the answered one, so the answered row stops counting as the latest.
     if (episodes.length) await db.update(expectations).set({ metAt: at }).where(inArray(expectations.id, episodes.map((e) => e.id)));
-    out.push({ companyId, kind: "ready-supply-low", subject: companyId, ref: { demand: r.demand, supply: r.supply, inReview: r.inReview } satisfies SupplyRef, startedAt: at });
+    out.push({ companyId, kind: "ready-supply-low", subject: companyId, ref: { demand: r.demand, supply: r.supply, inReview: r.inReview, builders: await idleBuildersFor(db, companyId, r.demand, at) } satisfies SupplyRef, startedAt: at });
   }
   return out;
 }
