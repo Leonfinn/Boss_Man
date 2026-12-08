@@ -23,7 +23,7 @@ export const RUNNER_ADDONS: RunnerAddon[] = [
     id: "webkit",
     title: "WebKit (Playwright)",
     summary:
-      "Safari's engine, headless, for Safari-style checks: playwright screenshot -b webkit --device \"iPhone 13\" <url> <file.png>, or a Node script using require(\"playwright\").webkit. Close to Safari but not Safari itself (Linux fonts, no Apple-only behaviour).",
+      "Safari's engine, headless, for Safari-style checks. Agents run it as: playwright screenshot -b webkit --device \"iPhone 13\" <url> <file.png>, or a Node script using require(\"playwright\").webkit. Close to Safari but not Safari itself (Linux fonts, no Apple-only behaviour).",
     npm: "playwright",
     version: "1.64.1",
     licence: "Apache-2.0",

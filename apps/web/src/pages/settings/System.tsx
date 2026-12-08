@@ -221,12 +221,35 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
   );
 }
 
-/** BOS-3455: the database's biggest tables, so a growing database says what grew. */
+/** BOS-3981: what a database table holds, in the owner's words. Anything else falls to "other records". */
+const TABLE_WORDS: Record<string, string> = {
+  decisions: "decision cards",
+  runs: "runs",
+  check_jobs: "check records",
+  runner_events: "runner messages",
+  notifications: "notifications",
+  tickets: "tickets",
+  companies: "companies",
+  agents: "agents",
+  settings: "settings",
+  skills: "skills",
+  feedback: "feedback",
+  features: "features",
+  wiki_pages: "wiki pages",
+  engagement_messages: "engagement messages",
+  ticket_replies: "ticket replies",
+  ticket_images: "attachments on tickets",
+};
+export function tableWords(name: string): string {
+  return TABLE_WORDS[name] ?? "other records";
+}
+
+/** BOS-3455: the database's biggest tables, so a growing database says what grew. BOS-3981: in the owner's words, not the table names. */
 export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
   if (!tables?.length) return null;
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
-      Biggest tables now: {tables.map((t) => `${t.name} ${healthGb(t.bytes)}`).join(", ")}.
+      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}`).join(", ")}.
     </p>
   );
 }
@@ -1279,7 +1302,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
           <label htmlFor="check-lane-age">Background checks give way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
           <input id="check-lane-age" type="number" min={0} max={MAX_LANE_AGE_MINUTES} value={v.laneAge} onChange={(e) => setEdit({ ...v, laneAge: e.target.value })} style={{ width: 80 }} />
           <p className="muted" style={{ fontSize: 14 }}>
-            Approved work from background-lane agents lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
+            Approved work from agents that do background work lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
           </p>
         </div>
       )}
