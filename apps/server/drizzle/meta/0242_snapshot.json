@@ -1,5 +1,5 @@
 {
-  "id": "8a753913-04f2-44f0-8056-75e82dd41653",
+  "id": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "prevId": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "version": "7",
   "dialect": "postgresql",
@@ -2647,7 +2647,7 @@
           "name": "company_id",
           "type": "uuid",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true
         },
         "project_id": {
           "name": "project_id",
@@ -2819,7 +2819,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "set null",
+          "onDelete": "cascade",
           "onUpdate": "no action"
         },
         "cost_events_project_id_projects_id_fk": {
@@ -8803,6 +8803,13 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "brief_auto": {
+          "name": "brief_auto",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "created_at": {
           "name": "created_at",

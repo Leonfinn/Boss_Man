@@ -1566,8 +1566,15 @@
     {
       "idx": 242,
       "version": "7",
-      "when": 1796609929627,
-      "tag": "0242_cost_events_keep_deleted_company",
+      "when": 1796688155912,
+      "tag": "0242_project_brief_auto",
+      "breakpoints": true
+    },
+    {
+      "idx": 243,
+      "version": "7",
+      "when": 1796734084995,
+      "tag": "0243_cost_events_keep_deleted_company",
       "breakpoints": true
     }
   ]

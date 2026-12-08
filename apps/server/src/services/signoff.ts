@@ -10,6 +10,7 @@ import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ti
 import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
 import { evaluate, latestRows } from "./review-kinds.js";import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
+import { overlapHold } from "./overlap-hold.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -336,6 +337,9 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
     if (opened && now.getTime() - opened.at.getTime() < 10 * 60_000) return null;
     const [open] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), inArray(reviewRequests.status, ["pending", "approved"]))).limit(1);
     if (open || (await derivedSignoff(db, t)).state === "waiting") return null;
+    // BOS-3893: no review is open, so the same-files hold (which runs just before reviews open) may still be due: run it before
+    // any card. A ticket it parks in Blocked needs no owner card.
+    if ((await overlapHold(db, t.id, { now: () => now })).held) return null;
   }
   // The runner is asked for the head only now, for a ticket that really gets a card, so the card follows the head rules.
   const head = headOf ? await headOf(t.id).catch(() => null) : null;
