@@ -124,8 +124,24 @@ describe("test 13: after the server is done, the rest of the release moves", () 
     expect(s.daemon.find("test-updater-guardcheck")).toBeUndefined();
     expect(s.state.get().helpers.status).toBe("pending");
     expect(s.state.get().helpers.note).toMatch(/network guard did not pass/);
+    expect(s.state.get().helpers.note).toMatch(/launcher and network guard were not moved/);
+    expect(s.state.get().helpers.note).not.toMatch(/helpers were not moved|exited with/);
     // The failed guard is never named in release-current: runners started later keep the guard they had.
     expect(readReleaseCurrent(s.cfg)).toBeNull();
+  });
+
+  test("a move that fails unexpectedly says the launcher and network guard keep running as they were", async () => {
+    const s = await setup({ cfg: HELPER_CFG });
+    s.daemon.addLauncher("0.0.9");
+    const real = s.deps.docker.createServer.bind(s.deps.docker);
+    s.deps.docker.createServer = async (name, spec, kind) => {
+      if (name.includes("launcher-next")) throw new Error("boom");
+      return real(name, spec, kind);
+    };
+    await runMove(s.deps, ins());
+    expect(s.state.get().helpers.status).toBe("pending");
+    expect(s.state.get().helpers.note).toBe("The launcher and network guard could not be moved; they keep running as they were. It is tried again by itself.");
+    expect(s.state.get().helpers.note).not.toMatch(/helpers/);
   });
 
   test("two helper moves at once (a retry tick while a move waits for a busy launcher): only one runs", async () => {
@@ -316,11 +332,11 @@ describe("the launcher's create allow-list", () => {
     const { body, allow } = await spec();
     const b = clone(body);
     mutate(b);
-    expect(() => assertSafeServerCreate(b, allow)).toThrow(/refused to create/);
+    expect(() => assertSafeServerCreate(b, allow)).toThrow(/refused an unsafe step/);
   });
 
   test("a server colour can still not hold the socket or the launcher's volumes", async () => {
     const { s, body, allow } = await spec();
-    expect(() => assertSafeServerCreate(body, { ...allow, kind: "colour", volumes: [...s.cfg.swap.serverMounts.map((m) => m.source)] })).toThrow(/refused to create/);
+    expect(() => assertSafeServerCreate(body, { ...allow, kind: "colour", volumes: [...s.cfg.swap.serverMounts.map((m) => m.source)] })).toThrow(/refused an unsafe step/);
   });
 });

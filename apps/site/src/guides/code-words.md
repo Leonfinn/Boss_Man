@@ -1,7 +1,8 @@
 ---
 title: Code words for owners
 navTitle: Code words
-description: Repo, branch, merge and pull request in plain words, with a picture, and how to choose between "Merge into the default branch" and "Open a pull request" in the setup wizard.
+seoTitle: Boss Man code words: the labels on tickets and cards
+description: What the short labels and states you see on tickets, cards and logs mean.
 group: Questions
 order: 14
 lead: Only for companies whose agents work on code. Four words come up again and again, repo, branch, merge and pull request, and this page explains each in a sentence or two.

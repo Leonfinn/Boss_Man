@@ -123,6 +123,17 @@ describe("build", () => {
     for (const m of read("guides/troubleshooting.html").matchAll(/>From: <a href="(\/guides\/[a-z0-9-]+)/g)) expect(existsSync(path.join(dist, `${m[1].slice(1)}.html`))).toBe(true);
   });
 
+  it("names each glossary link by its guide, not a 'Guide N' number nobody sees, and keeps the terms A to Z under each letter", () => {
+    const md = readFileSync(new URL("../src/guides/glossary.md", import.meta.url), "utf8");
+    expect(md.match(/\[Guide \d+\]/g) ?? []).toEqual([]);
+    for (const section of md.split(/^## /m).slice(1)) {
+      const terms = [...section.matchAll(/^- \*\*([^*]+)\*\*/gm)].map((m) => m[1]);
+      // Word by word, as a dictionary sorts: "Check worker" before "Checks before merging".
+      const sorted = [...terms].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+      expect(terms, `glossary letter ${section.slice(0, 1)}`).toEqual(sorted);
+    }
+  });
+
   it("builds the Boss Man vs Paperclip page with its dated table, and links it from the FAQ and the Paperclip guide (BOS-3605)", () => {
     const html = read("boss-man-vs-paperclip.html");
     expect(html).toContain("<h1>Boss Man vs Paperclip: self-hosted AI agent tools compared</h1>");
@@ -309,7 +320,7 @@ describe("What's new page", () => {
     const first = /^## (.+)$/m.exec(source)![1];
     expect(html).toContain("<h1>What's new</h1>");
     expect(html).toContain(`<h2 id="${first.toLowerCase().replace(/ /g, "-")}">${first}</h2>`);
-    expect(html).toContain(`Latest entry: ${first}.`);
+    expect(html).toContain(`<meta name="description" content="Release notes for Boss Man, newest first: new features, fixes and changes to how it installs and updates.">`);
     expect(html).not.toContain("# What's new in Boss Man");
     expect(html).not.toMatch(/release step|<!--/i);
     expect(html).toContain('href="/guides/updates-and-backups"');
@@ -516,6 +527,29 @@ describe("check", () => {
     expect(problems).toContain("about.html: has a noindex robots tag on a public page");
     expect(problems.some((p) => /whats-new\.html: same title as about\.html/.test(p))).toBe(true);
     expect(problems.some((p) => /404\.html: has a noindex/.test(p))).toBe(false);
+  });
+
+  it("fails on a title over 60 characters and a description over 160, so search results are not cut off", () => {
+    const longTitle = "A".repeat(61);
+    const longDescription = "D".repeat(161);
+    const undo = edit("about.html", (h) =>
+      h
+        .replace(/<title>[^<]*<\/title>/, `<title>${longTitle}</title>`)
+        .replace(/<meta name="description"[^>]*content="[^"]*"\s*\/?>/, `<meta name="description" content="${longDescription}">`),
+    );
+    const problems: string[] = checkSite(dist);
+    undo();
+    expect(problems).toContain("about.html: title is 61 characters, over the 60 limit");
+    expect(problems).toContain("about.html: description is 161 characters, over the 160 limit");
+  });
+
+  it("fails on a public page that no other page links to (an orphan), but not on the 404", () => {
+    const orphan = path.join(dist, "orphan-page.html");
+    writeFileSync(orphan, read("about.html"));
+    const problems: string[] = checkSite(dist);
+    rmSync(orphan);
+    expect(problems).toContain("orphan-page.html: no other page links to it (an orphan page)");
+    expect(problems.some((p) => /404\.html: no other page links to it/.test(p))).toBe(false);
   });
 
   it("catches a robots.txt that blocks search engines, is missing, or ignores the sitemap", () => {

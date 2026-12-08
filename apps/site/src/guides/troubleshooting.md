@@ -1,7 +1,8 @@
 ---
 title: Troubleshooting
 navTitle: Troubleshooting
-description: Fixes for the things that most often go wrong when you install, run and update Boss Man, each with the guide it comes from.
+seoTitle: Boss Man troubleshooting: common problems and fixes
+description: Fixes for the most common install and runtime problems, by symptom.
 group: Questions
 order: 13
 lead: Find what you see in the list below. Each entry gives the fix and the guide it comes from.
@@ -11,7 +12,9 @@ This page is for you if something in Boss Man is not working and you want the fi
 
 **Which install do you have?** The commands differ between the two kinds of install, and each entry says which it is for.
 
-- **Image install** (your folder holds `images.env` and `docker-compose.images.yml`): run every command in that folder. Your settings are in `images.env`, and the start command is `docker compose --env-file images.env -f docker-compose.images.yml up -d`. The updater makes the server itself, as a container called `server-blue` or `server-green`, so `docker compose logs server` does not find it: use `docker logs --tail 100 server-blue` (or `server-green`). This lists every container of the install: `docker ps --filter label=com.bossman.install=boss-man --format '{{.Names}}  {{.Status}}'`. An image install has no `scripts/` folder and no `.env`, so a fix that names them does not apply to it.
+- **Image install** (your folder holds `images.env` and `docker-compose.images.yml`): run every command in that folder. Your settings are in `images.env`, and the start command is `docker compose --env-file images.env -f docker-compose.images.yml up -d`. The updater makes the server itself, as a container called `boss-man-server-blue` or `boss-man-server-green`, so `docker compose logs server` does not find it: use `docker logs --tail 100 boss-man-server-blue` (or `boss-man-server-green`). An image install has no `scripts/` folder and no `.env`, so a fix that names them does not apply to it.
+
+  An older install, made before the containers were given the `boss-man-` start, keeps the short names `server-blue`, `server-green` and `updater`. So copy the name from the list: `docker ps --filter label=com.bossman.install=boss-man --format '{{.Names}}  {{.Status}}'` shows every container of the install.
 - **Build-from-source install**: the commands use `$B`, the install folder from [Build from source](/guides/install-boss-man#build-from-source), step 1. If you opened a new shell, set it again first, for example `B=/opt/boss-man`. Run every `docker compose` command from `$B/src`.
 
 If your problem is not here, open an issue on GitHub and say which step of which guide you are on.
@@ -22,9 +25,9 @@ If your problem is not here, open an issue on GitHub and say which step of which
 
 On an image install, see the "If something goes wrong" part of your machine's install page instead (pick it under [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on)): the usual cause is running a command outside the folder with `images.env`.
 
-On a build-from-source install: you are not in `$B/src`, or [Guide 2](/guides/install-boss-man) step 3 or 4 is not finished. Run `cd $B/src && ls -a . secrets`. You need `.env`, `secrets/master.key` and `secrets/runner-app-co.token`. Also check `.env` has a `BOSSMAN_DATA` line: without one, Compose gives no error and uses `/srv/boss-man/data` instead.
+On a build-from-source install: you are not in `$B/src`, or [Install Boss Man](/guides/install-boss-man) step 3 or 4 is not finished. Run `cd $B/src && ls -a . secrets`. You need `.env`, `secrets/master.key` and `secrets/runner-app-co.token`. Also check `.env` has a `BOSSMAN_DATA` line: without one, Compose gives no error and uses `/srv/boss-man/data` instead.
 
-From: [Guide 2](/guides/install-boss-man).
+From: [Install Boss Man](/guides/install-boss-man).
 
 ### The port is already in use.
 
@@ -33,16 +36,16 @@ Run `ss -tlnp | grep -E ':3100\b'`. If it prints nothing, the port is free. If i
 - **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Not yet confirmed on a real image install.
 - **Build-from-source install:** change `BOSSMAN_HOST_PORT` in `$B/src/.env` to the free port and run `docker compose up -d`.
 
-From: [Guide 2](/guides/install-boss-man).
+From: [Install Boss Man](/guides/install-boss-man).
 
 ### The server does not start, or the page says Boss Man is offline.
 
 Boss Man updates its database by itself when the server starts. If the log shows a database update failed, do not edit the database by hand.
 
-- **Image install:** list the containers with `docker ps --filter label=com.bossman.install=boss-man --format '{{.Names}}  {{.Status}}'`. If `server-blue` or `server-green` is there, read its log with `docker logs --tail 100 server-blue` (or `server-green`). If neither is there, the updater's log says what it is waiting for: `docker compose --env-file images.env -f docker-compose.images.yml logs --tail 30 updater`.
+- **Image install:** list the containers with `docker ps --filter label=com.bossman.install=boss-man --format '{{.Names}}  {{.Status}}'`. If `boss-man-server-blue` or `boss-man-server-green` is there (an older install shows `server-blue` or `server-green`), read its log with `docker logs --tail 100 boss-man-server-blue`, using the name the list shows. If neither is there, the updater (`boss-man-updater`, or `updater` on an older install) has a log that says what it is waiting for: `docker compose --env-file images.env -f docker-compose.images.yml logs --tail 30 updater`.
 - **Build-from-source install:** read the server's log with `docker compose logs --tail 100 server`, and check the database is healthy with `docker compose ps`. If a database update failed, keep the log, and restore the backup from before the update (see "An update damaged my data" below).
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ## Logging in
 
@@ -55,13 +58,13 @@ On plain `http://`, Boss Man needs the setting `BOSSMAN_INSECURE_COOKIES=1`.
 
 On both, open the page with the same address every time, because the login only works on the address you logged in with.
 
-From: [Guide 2](/guides/install-boss-man).
+From: [Install Boss Man](/guides/install-boss-man).
 
 ### I want to reach Boss Man from outside my home.
 
 Do not forward the web port on your router. Use the Tailscale add-on, which gives Boss Man an HTTPS address that only your own devices can reach.
 
-From: [Guide 2](/guides/install-boss-man) and [Guide 9](/guides/add-ons).
+From: [Install Boss Man](/guides/install-boss-man) and [Add-ons](/guides/add-ons).
 
 ## The runner
 
@@ -76,13 +79,13 @@ Open **Settings > Server and runner** and find **Runner**.
 
 To see what the runner says, run `docker ps -a --filter label=boss-man.company=<slug>` and then `docker logs --tail 50 <container name from that list>`. The name starts with `boss-man` and ends in `-runner-<slug>`; an install with its own project name has more in the middle, so copy the name from the list. The settings page shows the exact `docker ps` command for your company.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### The runner's log says `getaddrinfo ENOTFOUND server`.
 
-The runner could not reach the server, usually because the server was restarting. You do not need to do anything. The runner keeps trying, waiting up to 30 seconds between tries. If it never connects, check the server is running: on an image install with the container list at the top of this page, on a build-from-source install with `docker compose ps`.
+That means the runner could not find the server by name, usually because the server was restarting. You do not need to do anything. The runner keeps trying, waiting up to 30 seconds between tries. If it never connects, check the server is running: on an image install with the container list at the top of this page, on a build-from-source install with `docker compose ps`.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### A runner add-on says Not installed or Not working.
 
@@ -92,11 +95,11 @@ Check **Settings > Server and runner > Runner > Add-ons**. For Not installed, ti
 
 If the boxes are locked and say **Can't tell which add-ons are on yet**, the runner is offline and nothing has been built or saved yet. Wait for the runner to connect; the boxes then unlock. Saving before that could drop add-ons you set in `.env`.
 
-From: [Guide 9](/guides/add-ons).
+From: [Add-ons](/guides/add-ons).
 
 ### The runner stops with "Set BOSSMAN_RUNNER_TOKEN_FILE...".
 
-This only happens if you run the runner without the launcher, which the guides do not do. An image install always has the launcher on, so this is for a build-from-source install. Turn the launcher on (`COMPOSE_PROFILES=launcher` and `BOSSMAN_LAUNCHER=1` in `.env`, as [Guide 2](/guides/install-boss-man) sets), and Boss Man gives each runner its token.
+This only happens if you run the runner without the launcher, which the guides do not do. An image install always has the launcher on, so this is for a build-from-source install. Turn the launcher on (`COMPOSE_PROFILES=launcher` and `BOSSMAN_LAUNCHER=1` in `.env`, as [Install Boss Man](/guides/install-boss-man) sets), and Boss Man gives each runner its token.
 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
@@ -106,67 +109,67 @@ From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-trou
 
 Use **I have top-up credit**. Leave **Can trigger the hold: Weekly credit allowance** ticked. Unticking it removes the hold completely: Boss Man then never pauses that plan, and there's no notification when work starts spending top-up credit. With **I have top-up credit** you choose how far work carries on (urgent only, or all work), you're told once a week when top-up credit starts being used, and you can switch back to **Hold everything at the limit** in one step when the credit is gone. Untick the trigger only if you never want Synthetic's reading to pause anything.
 
-From: [Guide 5](/guides/agents-and-models).
+From: [Agents and models](/guides/agents-and-models).
 
 ### OpenCode agents on Synthetic stop starting, and I got "Routine work paused".
 
 The plan's weekly credits reached your hold level (95% unless you changed it). Chats, reviews and Infinite-mode agents still run, and so do urgent tickets until the limit. Routine work starts again by itself once credits come back (2% at a time). If your Synthetic account has paid top-up credit, open **Settings > Funding** and set **I have top-up credit** on the plan's card to **Keep all work running on top-up credit**. To pause later instead, raise **Hold routine work at**.
 
-From: [Guide 5](/guides/agents-and-models).
+From: [Agents and models](/guides/agents-and-models).
 
 ### OpenCode agents on Synthetic fail even though Boss Man didn't pause them.
 
 The weekly credits are used up and either the account has no top-up credit or it has run out. Boss Man can't see the top-up balance, so check it at synthetic.new. If the account has no top-up credit, set **I have top-up credit** back to **Hold everything at the limit**.
 
-From: [Guide 5](/guides/agents-and-models).
+From: [Agents and models](/guides/agents-and-models).
 
 ### I gave the CEO a ticket and nothing happens.
 
 Open **Agents** and check the agent is not paused. Then check that **Settings > Server and runner** says the runner is **Connected**. When it works, a run shows under **Activity > Runs** in the sidebar within a minute or two.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### Nothing starts in any company.
 
 Look at the top of the page. A banner shows if all work is stopped, if agents were asked to wrap up, or if an update is pending. "All work is stopped" means someone chose **Stop all work**: choose **Resume** on the banner. Also check **Settings > Team and CEO** in case the company is paused.
 
-From: [Guide 12](/guides/stopping-work#if-something-goes-wrong).
+From: [Stopping work](/guides/stopping-work#if-something-goes-wrong).
 
 ### An agent is doing the wrong thing and I want it to stop now.
 
 Open its ticket and choose the red **Stop** button, or open the run from **Runs** and choose **Stop run**. Anything it has not saved is lost. Then choose **Pause** on its row on the **Agents** page so it does not start again.
 
-From: [Guide 12](/guides/stopping-work#example-one-agent-is-doing-the-wrong-thing).
+From: [Stopping work](/guides/stopping-work#example-one-agent-is-doing-the-wrong-thing).
 
 ### An agent didn't answer my chat message.
 
 You do not need to resend it. If an agent's chat run ends without a reply, the chat says so and why it stopped, and the agent is asked again once, straight away. If that run also ends without a reply, the chat says your message is kept, and you get a notification. The agent's next chat run answers it; sending another message starts one.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### The git token is refused.
 
 Choose **Check the token against** your project. It tells you what your git host said:
 
-- "The host refused the token (HTTP 401)." or "The host refused the token (HTTP 403).": the token is wrong, has expired or lacks permission. Make a new one.
+- "The host refused the token (HTTP 401)." or "The host refused the token (HTTP 403).": the website said "not allowed". The token is wrong, has expired or lacks permission. Make a new one.
 - "The token can't see the repo": check the owner and name in **Git repo**, and that the token can reach that repository.
-- "The token can read the repo but not push to it": give the token write permission. On GitHub that is Contents, Pull requests and Workflows set to read and write, and Actions set to read-only so Boss Man can read CI results. On Gitea it is repository Read and Write.
+- "The token can read the repo but not push to it": give the token write permission. On GitHub that is Contents, Pull requests, Workflows and Actions all set to read and write (Actions lets Boss Man read CI results). On Gitea it is repository Read and Write.
 
 For a Gitea server on your own network, also check the Boss Man machine can reach it.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### The Claude token is refused.
 
 Boss Man removes any spaces and line breaks from the token by itself, but it refuses a token with quote marks in it ("paste the token without quotes"). Run `claude setup-token` again and paste only the token, with no quote marks. Then choose **Check with Claude**. This needs the runner to be **Connected**, because Claude Code on the runner makes the check.
 
-From: [Guide 3](/guides/first-company-and-ticket).
+From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### The Model list is empty.
 
 Choose **Refresh models**. You can also choose **Other…** and type the model name yourself.
 
-From: [Guide 5](/guides/agents-and-models).
+From: [Agents and models](/guides/agents-and-models).
 
 ## Reviews and merging
 
@@ -174,31 +177,32 @@ From: [Guide 5](/guides/agents-and-models).
 
 Boss Man's check failed before merging. The agent is told which command failed and fixes it by itself. Boss Man also sends a ticket back if it has merge conflicts, or if it changed nothing and is not marked **Doesn't need code changes**. For research, wiki or docs work, tick that box on the ticket page.
 
-From: [Guide 4](/guides/board-and-decisions) and [Guide 7](/guides/reviews-and-merge-queue).
+From: [The board and Decisions](/guides/board-and-decisions) and [Reviews and the merge queue](/guides/reviews-and-merge-queue).
 
 ### Boss Man stopped a ticket and asks me what to do.
 
 The ticket went round in circles: the same review finding came back three times, it had more than three review rounds, or the same failure happened three times in two hours. Boss Man first asks the CEO or the Scrum Master. If they do not settle it, a card comes to you. Read the card on **Decisions** and choose an option, such as **Send it back anyway** or **Stop work on it**.
 
-From: [Guide 7](/guides/reviews-and-merge-queue).
+From: [Reviews and the merge queue](/guides/reviews-and-merge-queue).
 
 ## Notifications
 
 ### The test notification does not reach my phone.
 
-Phone notifications need ntfy and Tailscale, which only a build-from-source install can run so far (see [Phone notifications](/guides/phone-notifications)). On an image install, browser notifications still work.
+Phone notifications need ntfy and Tailscale. A build-from-source install and an image install each have their own steps in [Phone notifications](/guides/phone-notifications#on-an-image-install): follow the ones for your install, and check you did not skip one. Browser notifications work without any of this.
 
 - If you cannot see **Send a test to my phone**, save the ntfy settings first. The button shows after you save.
-- Check ntfy is running with `docker compose -p boss-man-ntfy ps`.
-- Check Boss Man's server is on the `edge` network that the Tailscale add-on set up. Phone notifications need Tailscale first.
+- Check ntfy is running with `docker compose -p boss-man-ntfy ps`. It is its own project, so this works on both kinds of install.
+- **Build-from-source install:** check Boss Man's server is on the private network (`edge`) that the Tailscale add-on set up. Phone notifications need Tailscale first.
+- **Image install:** `ntfy` and `tailscale` should both show `healthy`. If they do not, go back to the steps under "On an image install" and check the `NTFY_BASE_URL` line in `images.env`.
 
-From: [Guide 8](/guides/phone-notifications).
+From: [Phone notifications](/guides/phone-notifications).
 
 ### Notifications reach my iPhone late.
 
-This fix is only for iPhones, on a build-from-source install with ntfy set up. Android phones do not need it. iPhones need a wake-up sent through ntfy.sh. Add `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh` to `.env` and run the ntfy start command from [Guide 8](/guides/phone-notifications) again. ntfy.sh only receives the message ID, not the text.
+This fix is only for iPhones, with ntfy set up. Android phones do not need it. iPhones need a wake-up sent through ntfy.sh. Add `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh` to `.env` (on an image install, to `images.env`) and run the ntfy start command again: the one in [Phone notifications](/guides/phone-notifications#send-notifications-to-your-phone) for a build-from-source install, or step 3 under [On an image install](/guides/phone-notifications#on-an-image-install). ntfy.sh only receives the message ID, not the text.
 
-From: [Guide 8](/guides/phone-notifications).
+From: [Phone notifications](/guides/phone-notifications).
 
 ### An urgent push didn't break through Focus.
 
@@ -211,13 +215,13 @@ On an iPhone, the current ntfy app may not break through a Focus, even for urgen
 
 The full steps are in [Urgent pushes on iPhone](/guides/phone-notifications#urgent-pushes-on-iphone).
 
-From: [Guide 8](/guides/phone-notifications).
+From: [Phone notifications](/guides/phone-notifications).
 
 ### Some notifications never reach my phone.
 
 Check **Notifications > How you're told**. During **Quiet hours**, pages and asks become flags, which do not go to your phone. **Per agent, per hour** turns an agent's flags and pages into notes after 6 in an hour. **Send to my phone** sets what reaches your phone: **Urgent only** (the default) or **All decisions**.
 
-From: [Guide 8](/guides/phone-notifications).
+From: [Phone notifications](/guides/phone-notifications).
 
 ## Updates and backups
 
@@ -225,45 +229,64 @@ From: [Guide 8](/guides/phone-notifications).
 
 The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was. The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
 
-From: [Guide 10](/guides/updates-and-backups#on-an-image-install).
+From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
 ### `scripts/deploy.sh` says the server is not healthy.
 
 This is for a build-from-source install. The script stops and prints the commands to go back. Run `scripts/deploy.sh --rollback` to put the previous code back. This does not touch the database. To see why, run `docker compose logs --tail 100 server`.
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### The runner update seems to take a long time.
 
 On an image install there is no separate runner update: a working runner moves to the new release the next time it restarts. The rest of this entry is for a build-from-source install.
 
-Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings > Server and runner > Updates**. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, new work starts again 90 minutes after the update began, and the swap waits for each company to go quiet. If you ran `scripts/update-runner.sh` yourself, nothing moves until you choose **Update runners (finish runs first)** there. With the host deployer set up, that button is under **For a hand-built runner image**. To stop, choose **Cancel the runner update**. To undo a finished update, run `scripts/update-runner.sh --rollback`. To get agents to stop sooner, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)).
+Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings > Server and runner > Updates**.
 
-From: [Guide 10](/guides/updates-and-backups).
+1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, new work starts again 90 minutes after the update began, and the swap waits for each company to go quiet.
+2. To get agents to stop sooner, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To stop the update, choose **Cancel the runner update**.
+3. If you ran `scripts/update-runner.sh` yourself, nothing moves until you choose **Update runners (finish runs first)** there. With the host deployer set up, that button is under **For a hand-built runner image**. To undo a finished update, run `scripts/update-runner.sh --rollback`.
+
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update from the web page does not apply a change.
 
-This is about the host deployer, so it is for a build-from-source install. A server deploy updates the server only, never the runners. To update them, choose **Build and update runners**. The host deployer also will not apply changes to Compose files, `deploy/`, Dockerfiles, `.env` files, `.npmrc`, `.dockerignore` or the deploy scripts (`deploy.sh`, `rebuild-live.sh`, `update-runner.sh`, `host-deployer.sh` and `install-deployer.sh`). Boss Man shows a card for these: choose **Approve** to get a to-do with the steps, then run them on the machine. The add-on files `deploy/penpot.yml`, `deploy/ntfy.yml` and `deploy/ntfy-bluegreen.yml` are the exception: a change to them does not stop a deploy, but Boss Man does not restart Penpot or ntfy either. To apply one, run that add-on's start command again ([Guide 8](/guides/phone-notifications) for ntfy, [Guide 9](/guides/add-ons) for Penpot).
+This is about the host deployer, so it is for a build-from-source install. A server deploy updates the server only, never the runners. To update them, choose **Build and update runners**. The host deployer also will not apply changes to Compose files, `deploy/`, Dockerfiles, `.env` files, `.npmrc`, `.dockerignore` or the deploy scripts (`deploy.sh`, `rebuild-live.sh`, `update-runner.sh`, `host-deployer.sh` and `install-deployer.sh`). Boss Man shows a card for these: choose **Approve** to get a to-do with the steps, then run them on the machine. The add-on files `deploy/penpot.yml`, `deploy/ntfy.yml` and `deploy/ntfy-bluegreen.yml` are the exception: a change to them does not stop a deploy, but Boss Man does not restart Penpot or ntfy either. To apply one, run that add-on's start command again ([Phone notifications](/guides/phone-notifications) for ntfy, [Add-ons](/guides/add-ons) for Penpot).
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
 On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are not written yet, so do not delete any volume; keep a copy of the backups as [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update) shows.
 
-On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Guide 10](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
+On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### The restore says the database is "being accessed by other users".
 
 This is for a build-from-source install. The server is still running. Run `docker compose stop server`, then run the restore step again.
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### The disk is filling up.
 
-Check with `docker system df`, and with `df -h $B` on a build-from-source install (an image install keeps everything in Docker volumes, so `docker system df` covers it). With the host deployer set up, **Settings > Server and runner > Updates** shows the same Docker figures under **Server health**, read once a day: **Images**, **Rebuild leftovers** (pieces kept to speed up building an update, safe to clear), **Volumes** and **Containers**, each with its 7-day change and how much can be freed. Above those, **Where the … used goes** lists every part Boss Man can measure so that the lines add up to the used figure: Docker's four parts, the runner's folders that sit on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**), and **Daily database backups**, plus **Reserved by the filesystem** (space the disk keeps back for the system administrator, which counts as used because it is not available). The last line before the total, **Not itemised**, is the used space minus those: the host's own files, other apps on the same disk, the update backups and any Boss Man folder that is not measured yet. When more than a quarter of the used space is not itemised the card says so. If the parts ever come to more than the used figure (they were read at different times), the line reads **Overlap** instead. A part a host keeps in a Docker volume is not added a second time, and the database and any runner on another disk are listed apart for that reason. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update. When the disk fills fast, the daily warning on **Decisions** names the part that grew most, for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed". That last figure is for the whole part, not only this week's growth. **Settings > Server and runner > Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings > Server and runner > Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher. Boss Man also clears the workspaces of tickets that finished more than 7 days ago. Before it clears one, it keeps any uncommitted work as a patch, and the ticket's branch stays. Building runner images also uses space, so check `docker system df` before you remove anything.
+**What to check first.** Run `docker system df`. On a build-from-source install, also run `df -h $B`. An image install keeps everything in Docker volumes, so `docker system df` covers it. Building runner images also uses space, so look at these figures before you remove anything.
+
+**What Boss Man shows.** With the host deployer set up, **Settings > Server and runner > Updates** has a **Server health** card, read once a day. It shows Docker's four parts, each with its change over 7 days and how much can be freed:
+
+- **Images**
+- **Rebuild leftovers** (pieces kept to speed up building an update, safe to clear)
+- **Volumes**
+- **Containers**
+
+Above them, **Where the … used goes** adds the runner's folders on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**) and **Daily database backups**. Whatever it cannot measure shows as **Not itemised**: the host's own files and other apps on the same disk. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update.
+
+**When the disk fills fast.** The daily warning on **Decisions** names the part that grew most, for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed". The last figure is for the whole part, not only this week's growth.
+
+**What Boss Man does about runner workspaces.** **Settings > Server and runner > Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings > Server and runner > Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher.
+
+Boss Man also clears the workspaces of tickets that finished more than 7 days ago. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
@@ -273,7 +296,7 @@ On an image install they are in the Docker volume `boss-man_backups`, which keep
 
 On a build-from-source install they are in the install folder, `$B`, next to `src`, unless you set `BOSSMAN_BACKUP_DIR` in `.env`. The start of each file name says which script made it: `bossman-` (before each update), `rebuild-`, `restore-test-` or `penpot-`.
 
-From: [Guide 10](/guides/updates-and-backups).
+From: [Updating and backups](/guides/updates-and-backups).
 
 ### Older backups can be read by every user on the machine.
 
@@ -291,6 +314,6 @@ From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-trou
 
 ### I cannot make a Penpot account.
 
-This is for a build-from-source install, which is the only one that can start Penpot so far. Sign-up is off. Add `PENPOT_REGISTRATION=enable` to `.env`, start Penpot again with the command in [Guide 9](/guides/add-ons), and make the accounts. Then delete the line and start Penpot again, so nobody else can sign up.
+This is for a build-from-source install, which is the only one that can start Penpot so far. Sign-up is off. Add `PENPOT_REGISTRATION=enable` to `.env`, start Penpot again with the command in [Add-ons](/guides/add-ons), and make the accounts. Then delete the line and start Penpot again, so nobody else can sign up.
 
-From: [Guide 9](/guides/add-ons).
+From: [Add-ons](/guides/add-ons).

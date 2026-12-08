@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on TrueNAS SCALE
-description: Take a TrueNAS SCALE machine to the Boss Man web page, from ready-made images: the shell, a folder on a storage pool, two files, the keys, start, and your owner account.
+seoTitle: Install Boss Man on TrueNAS SCALE, step by step
+description: Run a self-hosted AI agent team on TrueNAS SCALE: where to open the shell, what to run and how to check it worked.
 group: Start here
 order: 2
 lead: This page takes you from TrueNAS SCALE to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
