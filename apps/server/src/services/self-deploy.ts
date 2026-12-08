@@ -1330,8 +1330,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (c.infra || c.ownerOpenedAt || !c.fromCommit || c.fromCommit.toLowerCase() === live) continue;
       const summary =
         c.commit.toLowerCase() === live
-          ? `Closed the Deploy card for ${short(c.commit)}: that version is already live.`
-          : `Closed the Deploy card for ${short(c.fromCommit)} -> ${short(c.commit)}: an update went in since it was raised and ${short(live)} runs now. A new card lists only what is newer.`;
+          ? `Closed the server update card: that update is already live (version ${short(live)}).`
+          : `Closed the server update card: a newer update went in since it was raised (version ${short(live)} runs now). A new card lists only what is newer.`;
       await stampCardEnd(db, d.id, { result: "replaced", message: summary });
       await withdrawOpen(d.id);
       await record(db, { companyId: d.companyId, kind: "decision_withdrawn", summary, at: new Date() });

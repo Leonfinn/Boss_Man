@@ -2022,8 +2022,13 @@ describe("no second Deploy card while an approved server update is on its way (B
     await c.selfDeploy.sync();
     const [gone] = await c.db.select().from(decisions).where(eq(decisions.id, old!.id));
     expect(gone).toMatchObject({ status: "withdrawn" });
-    expect((gone!.context as { result?: { message: string } }).result?.message).toContain(`${D.slice(0, 8)} runs now`);
-    expect((await c.db.select().from(activity)).some((a) => a.summary.includes(`Closed the Deploy card for ${A.slice(0, 8)} -> ${B.slice(0, 8)}`))).toBe(true);
+    const msg = (gone!.context as { result?: { message: string } }).result?.message ?? "";
+    expect(msg).toContain("Closed the server update card:");
+    expect(msg).toContain(`version ${D.slice(0, 8)} runs now`);
+    expect(msg).not.toContain("->");
+    expect(msg).not.toMatch(/Deploy card/);
+    expect(msg.match(/\b[0-9a-f]{8}\b/gi) ?? []).toHaveLength(1);
+    expect((await c.db.select().from(activity)).some((a) => a.summary.includes("Closed the server update card:") && a.summary.includes(`version ${D.slice(0, 8)} runs now`) && !a.summary.includes("->"))).toBe(true);
     const open = await c.open();
     expect(open).toHaveLength(1);
     expect(open[0]!.id).not.toBe(old!.id);
