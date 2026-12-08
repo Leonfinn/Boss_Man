@@ -10,9 +10,11 @@
 //   - update holds: one update_holds row per runner-update hold, kept after the hold itself is gone
 //     (update-hold-history.ts); the minutes a day held new starts is the UNION of their intervals, so two holds
 //     that overlap count once.
-// No new per-request logging: the figures are read from those records and kept as one settings row per company
-// holding at most UPDATE_IMPACT_KEEP_DAYS (30) daily entries (a few KB). refresh() recomputes the window and prunes
-// older entries in the same pass, so this record never grows without limit.
+// No new per-request logging: the figures are read from those records and kept as one settings row per company.
+// Size ceiling: at most UPDATE_IMPACT_KEEP_DAYS (30) daily entries, five small numbers each, about 5 KB per company.
+// writeStored() slices to the newest 30 and drops anything outside the window, so the row cannot grow past that
+// ceiling; nothing needs to alert on it because the pruning is structural. refresh() recomputes the window and prunes
+// older entries in the same pass.
 import { and, eq, gte, isNull, lt, or } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, settings, updateHolds } from "../db/schema.js";
