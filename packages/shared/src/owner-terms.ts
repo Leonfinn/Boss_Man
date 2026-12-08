@@ -209,7 +209,7 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     id: "being-checked",
     term: "Being checked",
     meaning: "The work is in Review but its quick check is queued or running. Reviewers are asked once the check passes, so nothing here waits for you.",
-    pattern: /\bbeing checked\b/i,
+    pattern: /(?<!live, )\bbeing checked\b/i,
   },
   {
     // BOS-3711: an approved change on its way into the code, once the reviewers have passed it.
