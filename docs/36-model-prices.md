@@ -55,6 +55,22 @@ where Ollama's own page says $2.
 - Roll back: revert the commit. The `model_prices` table can stay unused; costs already written are ordinary
   `list_estimate` rows.
 
+## In real use: day 1, restarts, a week on, owner away
+
+Nobody repeats a step: no owner step, daily or otherwise.
+
+- **Day 1.** The first run on an unpriced model gets its price read before the cost is saved, earlier unpriced runs of
+  that model are costed, and Funding's "Prices used" fold shows each price's source and read time.
+- **Restarts and updates.** Pending retries and the "daily read due" time are stored in the database (`model_prices`,
+  `model_prices_refresh`), so a server restart or update neither loses a retry nor re-reads early. The reads come from the
+  server, so a runner rebuild changes nothing and no network-guard line exists to lose.
+- **A week on.** The daily read runs about 7 times. A price that moved more than 2x is held, the old price keeps being
+  used, and the CEO gets one card; the same figure read again the next day raises nothing new (same card key), and
+  `keep` stops it being held again.
+- **Owner away.** Nothing waits on the owner. A lookup that fails every retry raises one CEO card with the reason; the
+  CEO, not the owner, sees it and the card closes by itself when a price is later stored. The held-price card is also the
+  CEO's, decided with `model_prices`; it is not phone-approvable.
+
 ## When a source changes shape
 
 Every parser reads by header names and refuses a price of zero (except OpenRouter's free models), a negative one or one
