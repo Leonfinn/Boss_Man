@@ -4,8 +4,9 @@ import { eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkJobs, decisions, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { dashboardService, runResult } from "../src/services/dashboard.js";
+import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -62,6 +63,19 @@ describe("dashboard (R74)", () => {
     expect(data.ticketsByDay.at(-1)).toMatchObject({ in_progress: 1, blocked: 1, backlog: 1 });
     expect(data.recentTickets.map((t: { id: string }) => t.id)).toContain(a.id);
   });
+  // BOS-3652: each card shows the agent's current setup (its saved model and the account that pays for it),
+  // not the model its last run happened to use, and an agent with no model set carries null so the card shows no line.
+  it("each agent card carries its current model setup, and null when none is set", async () => {
+    const c = (ctx = await setup());
+    const sub = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await c.db.update(agents).set({ model: "claude-opus-5-5", fundingSourceId: sub.id }).where(eq(agents.id, c.worker.id));
+    const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as {
+      agents: Array<{ id: string; name: string; model?: string | null; agentKind?: string | null; provider?: string | null; funding?: string | null }>;
+    };
+    expect(data.agents.find((a) => a.id === c.worker.id)).toMatchObject({ model: "claude-opus-5-5", agentKind: "claude", provider: "anthropic", funding: "Claude Max" });
+    // Every other agent in this fixture has no model: null, never undefined or an empty string.
+    expect(data.agents.filter((a) => a.id !== c.worker.id).every((a) => a.model === null)).toBe(true);
+  });
   // BOS-3162: Recent tasks tags a repeating job parked to a date with that date, not "Blocked"; a real block or a past date stays plain.
   it("recent tasks carry the parked-until date only for a repeating job parked to a date still ahead", async () => {
     const c = (ctx = await setup());
@@ -106,6 +120,24 @@ describe("dashboard (R74)", () => {
     await c.emit({ type: "run.cost", runId: second.runId, fundingSourceId: payg.id, costMicrosDelta: 2_500_000, model: "claude-opus-5-5" });
     stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats;
     expect(stats).toMatchObject({ monthCostMicros: 2_500_000, monthSubscriptionRuns: 1 });
+  });
+  // BOS-3381 review: the "Spent" coverage must count the same runs as the money total, so a subscription run on an
+  // unpriced model (not money, R67) does not raise a false "no price" note beside a correct API figure.
+  it("leaves subscription runs out of the Spent coverage, and names an unpriced money run", async () => {
+    const c = (ctx = await setup());
+    const [sub] = await c.db.insert(fundingSources).values({ name: "Synth", kind: "subscription", provider: "synthetic" }).returning();
+    const [payg] = await c.db.insert(fundingSources).values({ name: "API", kind: "api_payg", provider: "anthropic" }).returning();
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Money run", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    const run = c.starts()[0]!;
+    await c.emit({ type: "run.cost", runId: run.runId, fundingSourceId: payg!.id, costMicrosDelta: 2_500_000, model: "claude-opus-5-5" });
+    await c.emit({ type: "run.ended", runId: run.runId, stopReason: "end_turn", error: null });
+    // An unpriced money run: named in the coverage. A subscription run on an unpriced model: not money, so not named.
+    await c.db.insert(runs).values({ companyId: c.company.id, fundingSourceId: payg!.id, model: "brand-new-model", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date(), inputTokens: 1000, outputTokens: 0 });
+    await c.db.insert(runs).values({ companyId: c.company.id, fundingSourceId: sub!.id, model: "synthetic-x", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    const stats = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json().stats as { monthCostCoverage: { unpricedRuns: number; unpricedModels: string[] } };
+    expect(stats.monthCostCoverage.unpricedRuns).toBe(1);
+    expect(stats.monthCostCoverage.unpricedModels).toEqual(["brand-new-model"]);
   });
   // BOS-672: the latest run comes from one index read per agent, and the day charts are counted in SQL by UTC day.
   it("picks each agent's newest run and counts runs on the UTC day they ended", async () => {

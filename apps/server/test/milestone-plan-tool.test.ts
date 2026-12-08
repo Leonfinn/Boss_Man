@@ -9,6 +9,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { decisions, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -75,9 +76,9 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
 
   it("set_plan is accepted on a milestone At risk only because a ticket waits on the owner's card, as list shows it (BOS-2627)", async () => {
     const c = await agent();
-    // Due well out with an estimate, so the only reason for At risk is the open card the ticket waits on.
     const o = (await ctx.req("POST", `/api/companies/${ctx.company.id}/objectives`, { title: "Owner waits", priority: 2 })).json() as { id: string };
-    const m = (await ctx.req("POST", `/api/objectives/${o.id}/milestones`, { title: "Card bound", targetDate: "2026-12-30" })).json() as { id: string };
+    // BOS-3564: due a year out from now, so the only reason for At risk is the open card (a literal date would expire).
+    const m = (await ctx.req("POST", `/api/objectives/${o.id}/milestones`, { title: "Card bound", targetDate: daysFromToday(365) })).json() as { id: string };
     const made = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Waiting on the owner", milestoneId: m.id, state: "ready" })).json() as { id: string };
     await ctx.db.update(ticketsTable).set({ size: 1 }).where(eq(ticketsTable.id, made.id));
     const [d] = await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "question", question: "Do it this way?", options: ["Yes", "No"], recommendedOption: "Yes", raisedByAgentId: ctx.ceo.id }).returning();

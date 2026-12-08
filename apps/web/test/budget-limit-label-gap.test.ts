@@ -1,6 +1,6 @@
 // @vitest-environment node
-// BOS-1896: Funding → Budgets → Spending limit. At the owner's Brave profile (1667 wide) the label
-// "Spending limit per month (USD)" touched its input with no gap. This renders the real page in
+// BOS-1896: Funding → Caps per project → Cap. At the owner's Brave profile (1667 wide) the label
+// "Cap per month (USD)" touched its input with no gap. This renders the real page in
 // Chromium at the recorded profile and measures the space between the label and its input.
 // Skipped, not failed, where no browser or Vite is installed (the runner and CI have both).
 import { readFileSync } from "node:fs";
@@ -35,7 +35,7 @@ afterAll(async () => {
   await vite?.close();
 });
 
-describe.skipIf(!browser || !vite)("Spending limit row (BOS-1896)", () => {
+describe.skipIf(!browser || !vite)("Cap row (BOS-1896)", () => {
   it("keeps a gap between the label and its input at the owner's 1667 px profile", async () => {
     const page = await browser!.newPage({
       viewport: { width: brave.width, height: brave.units.vh },
@@ -48,7 +48,7 @@ describe.skipIf(!browser || !vite)("Spending limit row (BOS-1896)", () => {
       await page.waitForSelector("text=Costliest tasks", { timeout: 15_000 });
 
       const label = page.locator('label[for^="limit-usd-"]').first();
-      const input = page.getByLabel("Spending limit per month (USD)").first();
+      const input = page.getByLabel("Cap per month (USD)").first();
       await input.scrollIntoViewIfNeeded();
 
       const l = await label.boundingBox();

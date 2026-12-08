@@ -1,6 +1,7 @@
 ---
 path: /self-hosted-ai-agent-tools-compared
 title: Self-hosted AI agent orchestration tools compared
+seoTitle: Self-hosted AI agent orchestration tools compared
 navTitle: Self-hosted AI agent tools compared
 description: Six self-hosted AI agent orchestration tools side by side: Paperclip, OpenHands, CrewAI, AgentDesk, agentboard and Boss Man, and what each one is for.
 group: Questions

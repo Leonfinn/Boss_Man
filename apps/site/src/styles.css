@@ -34,7 +34,24 @@ h1, h2 { font-family: var(--display); font-stretch: 112%; font-weight: 750; line
 h3 { font-family: var(--display); font-stretch: 100%; font-weight: 650; font-size: 22px; line-height: 1.25; }
 p { text-wrap: pretty; }
 a { color: inherit; text-underline-offset: 3px; }
-:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 4px; }
+/* The focus ring is drawn 3px outside the element, so it sits on the surface behind the element, not on the element's
+   own fill: the surface decides the colour. On light paper the ring is ink (15.8:1 on --board), because amber there is
+   only 1.6:1; on a dark section, the dark header or a dark code panel it is amber, which is 9:1 on --night (WCAG
+   1.4.11 asks for 3:1, BOS-3781). */
+:root { --focus: var(--ink); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 4px; }
+.dark, .top, .g-code, .window, .promo-frame { --focus: var(--amber); }
+/* A filled amber control draws its ring over whatever it sits on, not over its own fill: an amber ring on the amber
+   button is 1:1. So a button takes the surface colour of the section it is in — ink on a light page, amber on the dark
+   header or a dark section. This is the reviewer's fault: an `.btn { --focus: ink }` rule used to win over `.top` here,
+   which left an ink ring on the --night header bar at 1:1 (BOS-3781). These selectors carry the section's surface,
+   not the button's fill. */
+:is(.btn, .flag, .card-label) { --focus: var(--ink); }
+.dark :is(.btn, .flag, .card-label), .top :is(.btn, .flag, .card-label), .window :is(.btn, .flag, .card-label), .promo-frame :is(.btn, .flag, .card-label), .g-code :is(.btn, .flag, .card-label) { --focus: var(--amber); }
+/* The skip link is absolute at the top of the page and, when focused, sits over the dark header bar: it is a body
+   child, not inside .top, so it would otherwise take the light-page ink ring and land on --night at about 1:1. Its
+   ring is amber, which is 9:1 on the bar (BOS-3781). */
+.skip { --focus: var(--amber); }
 .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 40px; }
 .skip { position: absolute; left: 20px; top: -80px; z-index: 10; background: var(--amber); color: var(--ink); padding: 12px 16px; font-weight: 700; }
 .skip:focus { top: 12px; }
@@ -45,6 +62,9 @@ a { color: inherit; text-underline-offset: 3px; }
 /* Header */
 .top { background: var(--night); color: var(--chalk); }
 .top .wrap { display: flex; align-items: center; gap: 32px; min-height: 76px; }
+/* The Menu button is first in the page (phone reading order, BOS-3781) but sits at the right on a wide screen. */
+.top nav { order: 2; }
+.top .menu { order: 3; }
 .brand { display: flex; align-items: center; gap: 12px; font-family: var(--display); font-stretch: 112%; font-weight: 750; font-size: 22px; text-decoration: none; }
 .brand img { width: 40px; height: 40px; border-radius: 10px; }
 .top nav { margin-left: auto; display: flex; align-items: center; gap: 4px; }
@@ -94,6 +114,23 @@ a { color: inherit; text-underline-offset: 3px; }
 .stage .card-shot img { border-radius: 14px; }
 .stage .card-label { position: absolute; left: 22px; top: -18px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 15px; padding: 4px 12px; border-radius: 6px; }
 .caption { font-size: 15px; color: var(--chalk-2); padding: 16px 0 40px; }
+
+/* The promo video (BOS-3693): the silent loop near the top, the full video only when asked for. */
+.promo { margin-top: 48px; max-width: 960px; }
+.promo-frame { position: relative; border-radius: 14px; overflow: hidden; background: #0f151d; box-shadow: 0 -2px 0 var(--line-dark), 0 30px 80px rgba(5, 9, 15, 0.55); }
+.promo-frame video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+.promo-frame video[hidden] { display: none; }
+.promo-caption { padding: 14px 0 0; }
+.promo-watch { font: inherit; color: var(--chalk); background: none; border: 0; padding: 0; text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); text-underline-offset: 3px; cursor: pointer; }
+.promo-watch:hover { color: #fff; }
+.promo-play { display: none; }
+/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks. */
+@media (prefers-reduced-motion: reduce) {
+  .promo-loop { display: none; }
+  .promo-play { display: grid; place-items: center; position: absolute; inset: 0; margin: auto; width: 96px; height: 96px; border: 0; border-radius: 50%; background: var(--amber); cursor: pointer; }
+  .promo-play::before { content: ""; width: 0; height: 0; margin-left: 8px; border-style: solid; border-width: 18px 0 18px 28px; border-color: transparent transparent transparent var(--ink); }
+  .promo-play:hover { background: #f5c97f; }
+}
 
 /* Section rhythm */
 .band { padding: 104px 0 112px; overflow-x: clip; } /* the install head's glow reaches past the screen edge on a phone: this was the 5 px sideways scroll the design note asked to find */
@@ -319,7 +356,11 @@ a { color: inherit; text-underline-offset: 3px; }
 @media (max-width: 760px) {
   .top .wrap { min-height: 64px; gap: 12px; }
   .top .wrap { flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; }
-  .top nav { margin-left: 0; flex-wrap: wrap; }
+  /* The button is first in the page so Enter lands on the first link; on a phone it sits after the brand. The open
+     panel is position: absolute, so where it sits in the flex order does not move it. */
+  .top .brand { order: 1; }
+  .top .menu { order: 2; }
+  .top nav { order: 3; margin-left: 0; flex-wrap: wrap; }
   .js .top nav { display: none; }
   .js .menu { display: inline-flex; margin-left: auto; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 10px; border: 2px solid var(--line-dark); background: transparent; color: var(--chalk); font: inherit; font-weight: 700; font-size: 16px; }
   /* Open menu: a panel under the header, one big row per link, Install last and full width. The page stays put. */
@@ -407,7 +448,13 @@ a { color: inherit; text-underline-offset: 3px; }
 
 .guide-page { background: var(--paper); }
 .guide { display: grid; grid-template-columns: 240px minmax(0, 1fr) 220px; gap: 56px; padding-top: 48px; padding-bottom: 96px; max-width: 1360px; }
+/* The list is taller than most windows (38 guides), so it is kept within the window and scrolls, like a table on a
+   phone: its inner scroll box carries tabindex="0" and a name so it can be reached and read by keyboard (BOS-3781).
+   The scroll box is a div inside the <details>, not the <details> itself: a closed <details> hides the div, so on a
+   phone the summary is the only stop before the first link (no extra focusable stop), and the summary keeps its
+   expanded/collapsed state for screen readers. */
 .g-nav { position: sticky; top: 24px; align-self: start; font-size: 16px; }
+.g-nav .g-scroll { max-height: calc(100vh - 48px); overflow-y: auto; }
 .g-toggle summary { display: none; }
 .g-group { font-family: var(--display); font-weight: 650; font-size: 14px; color: var(--ink-2); margin: 24px 0 6px; }
 .g-nav .g-group:first-of-type { margin-top: 0; }
@@ -415,6 +462,14 @@ a { color: inherit; text-underline-offset: 3px; }
 .g-nav a, .g-toc a { display: flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 8px; text-decoration: none; color: var(--ink); }
 .g-nav a:hover, .g-toc a:hover { background: var(--board); }
 .g-nav a[aria-current="page"] { background: var(--night); color: var(--chalk); font-weight: 700; }
+/* Dense link lists stack with no gap, so an outline drawn outside a focused row lands on the neighbouring row — a light
+   row next to the dark current-page row has no one ring colour that is 3:1 on both (BOS-3781). These rows get an inset
+   ring drawn inside the row over its own fill instead: ink on a light row (15:1), amber on the dark current-page row
+   (9:1). It reaches the row's own colour, never a neighbour's. */
+.g-nav a:focus-visible, .g-toc a:focus-visible { outline: none; box-shadow: inset 0 0 0 3px var(--ink); }
+/* Only the guide list's current-page row has a dark fill; the "On this page" current link is still on white, so it keeps
+   the ink ring. The dark row gets amber (9:1 on --night). */
+.g-nav a[aria-current="page"]:focus-visible { box-shadow: inset 0 0 0 3px var(--amber); }
 
 .g-main { max-width: 720px; }
 .crumbs { font-size: 15px; color: var(--ink-2); }
@@ -515,6 +570,7 @@ a { color: inherit; text-underline-offset: 3px; }
 @media (max-width: 760px) {
   .guide { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 20px; }
   .g-nav { position: static; }
+  .g-nav .g-scroll { max-height: none; overflow-y: visible; }
   .g-toggle summary { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 0 16px; border-radius: 10px; border: 2px solid var(--line-light); font-weight: 700; cursor: pointer; }
   .g-toggle[open] summary { margin-bottom: 16px; }
   .g-main h1 { font-size: 34px; }

@@ -69,6 +69,7 @@ import {
   ATTACH_FIRST,
   attachmentIds,
   NOTE_FIRST,
+  ASK_A_QUESTION,
   handOverRefusal,
   optionNeeds,
   type OptionNeedFlags,
@@ -291,6 +292,12 @@ export type DecisionContext =
   | { type: "goal_check"; featureId: string }
   /** A feature held off the portal (the security guess or a keep-off mark): the owner keeps it off or publishes it (BOS-1358). */
   | { type: "feature_portal_hold"; featureId: string }
+  /**
+   * BOS-3690: a report the owner asked for in chat has closed, and Boss Man puts a plain "Got it" card in their
+   * queue naming the ticket, the page it wrote and any follow-ups. Boss Man raises it itself (no agent), owner-only,
+   * so the owner reads it and the CEO can never answer or withdraw it while its ticket is open.
+   */
+  | { type: "report_ready"; ticketId: string; ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; raisedAt?: string }
   /**
    * An approved decision whose next step is the owner's own (BOS-122): a deploy whose target has to be
    * applied by hand. It stays open as a to-do on the owner's queue until they mark it done or the live
@@ -1220,7 +1227,7 @@ function sameAsk(a: { toolTitle?: string | null; toolInput?: string }, b: { titl
   return (a.toolTitle ?? null) === (b.title ?? null) && a.toolInput === b.fingerprint;
 }
 
-type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<unknown>;
+type WakeHook = (input: { agentId: string; reason: string; ticketId?: string | null; note?: string | null; priority?: number; replyLane?: boolean; batch?: boolean }) => Promise<unknown>;
 
 type EngagementHook = (engagementId: string, approved: boolean) => Promise<unknown>;
 type DeployHook = (deployId: string, approved: boolean) => Promise<unknown>;
@@ -1558,11 +1565,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function validate(d: typeof decisions.$inferSelect, answer: string, extra: AnswerExtra) {
     const ctx = d.context as DecisionContext;
     if (ctx.type === "self_deploy" && (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS)) {
-      if (!selfDeploy) throw new AnswerError("Self-deploy is not set up on this install.");
+      if (!selfDeploy) throw new AnswerError("Updates from this page aren't set up on this install. The install guide has the steps.");
       await selfDeploy.check(ctx);
       // One server update at a time (BOS-420): one already waiting for a quiet machine, or in its window, holds the line.
       const w = ctx.target === "server" ? await deployWait?.get() : null;
-      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is in its standby window. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
+      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is still on trial. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
     }
     if (ctx.type === "owner_todo" && answer === QUIET_FIRST) {
       if (!deployWait) throw new AnswerError("The quiet-machine wait is not set up on this install.");
@@ -1663,7 +1670,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         })
         .onConflictDoNothing()
         .returning({ question: decisions.question });
-      if (row) await tellCeo(d.companyId, row.question);
+      if (row) await tellCeo(d.companyId, row.question, undefined, { batch: true });
       return;
     }
     await writeLesson(db, { companyId: d.companyId, projectId: ctx.projectId, projectName: ctx.projectName }, text);
@@ -1690,7 +1697,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         })
         .onConflictDoNothing()
         .returning({ id: decisions.id, question: decisions.question });
-      if (row) await tellCeo(d.companyId, row.question);
+      if (row) await tellCeo(d.companyId, row.question, undefined, { batch: true });
       return;
     }
     const dropped = replacedLesson(answer);
@@ -1802,9 +1809,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     return (ev.payload as { fenced?: boolean }).fenced === true;
   }
 
-  async function tellCeo(companyId: string, question: string, agentId?: string) {
+  /** `batch` (BOS-3703): the card is a lesson, which can wait in the CEO's batch; every other card the CEO is told of at once. */
+  async function tellCeo(companyId: string, question: string, agentId?: string, opts?: { batch?: boolean }) {
     const [ceo] = agentId ? [{ id: agentId }] : await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo")));
-    if (ceo && wake) await wake({ agentId: ceo.id, reason: "decision", note: `A decision is waiting for you: ${question}\nUse the decisions tool to read it and answer.` });
+    if (ceo && wake) await wake({ agentId: ceo.id, reason: "decision", ...(opts?.batch ? { batch: true } : {}), note: `A decision is waiting for you: ${question}\nUse the decisions tool to read it and answer.` });
   }
 
   /**
@@ -3859,6 +3867,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (!known.length) throw new AnswerError(`${ATTACH_FIRST}: "${shortLabel(answer)}" says a screenshot comes with it. Paste or attach it on the card, then press it again.`);
       }
       if (need === "note" && !extra.note?.trim()) throw new AnswerError(`${NOTE_FIRST}: "${shortLabel(answer)}" says the answer is in the note. Paste or write it in the note box on the card, then press it again.`);
+      // BOS-3865: the report card's "Ask a question" is only taken with the question itself; on that info-only card
+      // the note carries it, so it is required whatever screen or tool presses the option.
+      if ((d.context as DecisionContext).type === "report_ready" && answer === ASK_A_QUESTION && !extra.note?.trim()) throw new AnswerError("Write your question first, then send it.");
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;
@@ -4047,10 +4058,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         delivered = send(ctx.runnerId, { type: "permission.decide", runId: ctx.runId, requestId: ctx.requestId, verdict: allowed ? "allow" : "deny" });
         const [asked] = await db.select({ agentId: runs.agentId, ticketId: runs.ticketId }).from(runs).where(eq(runs.id, ctx.runId));
         permLog.answer({ companyId: d.companyId, runId: ctx.runId, agentId: asked?.agentId ?? null, ticketId: asked?.ticketId ?? null, decisionId: id, answeredBy: extra.settledByJudge ? "judge" : extra.settledBy ? "ceo" : "owner", answer });
+        // BOS-3688: a connected runner takes the verdict ("delivered") even when the run it names has ended and nothing waits
+        // for it, so a plan card's run having ended is read from the run, never from the send. Without this the assignee's own
+        // plan card, answered after its run ended, queued no wake and the ticket sat Ready until the missed-work sweep.
+        if (ctx.plan && permRun?.endedAt) planRunEnded = true;
         if (!delivered && permRun?.endedAt) {
           // The agent has finished, so there is nothing to deliver to: record that and don't alarm the owner (BOS-342).
           await db.update(decisions).set({ context: mergeContext({ ...(repeatsNow ? { repeats: repeatsNow } : {}), delivered: "run_ended" }) }).where(eq(decisions.id, id));
-          planRunEnded = !!ctx.plan;
         } else if (!delivered) {
           // Never fail silently (R22): flag it, and re-send when the runner reconnects.
           await db.update(decisions).set({ context: mergeContext({ repeats: repeatsNow, delivered: false }) }).where(eq(decisions.id, id));
@@ -4379,7 +4393,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         try {
           const [pt] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, merged: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ctx.ticketId));
           const woken = unblocked.some((u) => u.id === ctx.ticketId && u.assigneeAgentId && u.assigneeAgentId !== d.raisedByAgentId);
-          if (pt?.assignee && !woken && pt.state !== "done" && !pt.merged) {
+          // BOS-3688: a ticket another open card still holds stays Blocked; that card's answer releases it and wakes the assignee then.
+          if (pt?.assignee && !woken && pt.state !== "done" && pt.state !== "blocked" && !pt.merged) {
             const who = extra.by === "ceo" ? "The CEO settled" : "The owner answered";
             const approved = answer === ALLOW || answer === APPROVE_PLAN;
             await wake({

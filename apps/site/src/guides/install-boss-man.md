@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man
-description: Pick the machine you are installing on, TrueNAS SCALE, Proxmox or another Linux machine, and follow one page with only its steps. Building from source is the second option.
+seoTitle: Install Boss Man: self-hosted AI agents with Docker
+description: Download two release files and run three Docker commands. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
@@ -18,7 +19,7 @@ Coming from Paperclip? Install Boss Man first, then follow [Moving a company fro
 ## Which machine are you installing on?
 
 - **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Version 24.10 or newer.
-- **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. An LXC container is not supported yet.
+- **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) is not supported yet; use a full virtual machine.
 - **[Any other Linux machine with Docker](/guides/install-on-linux).** A server, a mini PC, a cloud server or a virtual machine you made some other way, running Ubuntu, Debian or another 64-bit Linux.
 
 Each page takes about 5 minutes of your own time once Docker is installed.
@@ -35,7 +36,7 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 | Disk | 100 GB free, on an SSD | 250 GB or more, on an SSD or NVMe drive |
 | CPU | 4 cores, 64-bit (x86-64, or arm64 for the image install) | 8 cores or more |
 
-**How memory is shared.** Each company gets one [runner](/guides/the-runner), the container its agents work in. Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 3 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 11 GB. Boss Man always leaves 2 GB of the machine for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
+**How memory is shared.** Each company gets one [runner](/guides/the-runner), the sealed-off space its agents work in (a Docker container). Boss Man gives each runner 2 GB, plus 1 GB for each agent that may run at once, plus 3 GB for each [check](/guides/checks-and-check-workers). With the defaults (6 agents and 1 check) that is 11 GB. Boss Man always leaves 2 GB of the machine for its server and database, so on a smaller machine the runner gets less. If the runner gets under 4 GB, Boss Man warns you to run fewer agents. You set both numbers in **Settings → Server and runner → Limits and checks**, under **Agents at once** and **Checks at once**, and the **Checks** section there shows what the runner gets and why.
 
 **More than one company.** Each runner is sized from the whole machine, but a runner with no work uses almost no memory. Add memory for the companies that will be busy at the same time.
 
@@ -73,14 +74,14 @@ The commands are for a root shell. On a normal Linux machine, run them as root o
 
 ### 1. Choose a folder
 
-Set a shell variable for the folder where Boss Man keeps everything. `/opt/boss-man` is an example.
+Pick the folder where Boss Man keeps everything; `/opt/boss-man` is an example. The first line below gives that folder a short name, `B`. The name lasts until you close the terminal.
 
 ```sh Run on the Linux machine, as root
 B=/opt/boss-man
 mkdir -p $B
 ```
 
-Set `B` again if you open a new shell.
+If you open a new terminal, type the `B=` line again.
 
 ### 2. Get the code
 
@@ -98,7 +99,7 @@ If you install from a private copy of the repository, use a read-only deploy key
 
 ### 3. Make the folders and the master key
 
-The server and runners run as user ID 1000, so the folders they write to must belong to user 1000.
+The server and runners run as the account numbered 1000, so the folders they write to must belong to that account.
 
 ```sh Run on the Linux machine, as root
 mkdir -p $B/data/companies $B/src/secrets
@@ -113,7 +114,7 @@ openssl rand -base64 32 > $B/src/secrets/master.key && chown 1000:1000 $B/src/se
 
 Copy `master.key` somewhere safe off the machine now. Without it, Boss Man cannot read your stored secrets again.
 
-Docker Compose will not start while a secret file it names is missing, so make an empty runner token file:
+Make an empty file named `runner-app-co.token`. Docker will not start without it, and Boss Man fills it in later:
 
 ```sh Run on the Linux machine, as root
 touch $B/src/secrets/runner-app-co.token && chown 1000:1000 $B/src/secrets/runner-app-co.token && chmod 600 $B/src/secrets/runner-app-co.token
@@ -147,7 +148,7 @@ What the settings do:
 - `BOSSMAN_LAUNCHER=1` lets Boss Man start each company's runner for you
 - `BOSSMAN_BIND` shows the web page on that address only
 - `BOSSMAN_HOST_PORT` is the port you type in the browser
-- `BOSSMAN_INSECURE_COOKIES=1` lets you log in over plain `http://` on your home network (remove it once you use HTTPS)
+- `BOSSMAN_INSECURE_COOKIES=1` lets you sign in on a page that is not encrypted (plain `http://`) on your home network (remove it once you use HTTPS)
 
 ### 5. Build and start
 

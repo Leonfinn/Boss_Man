@@ -6,11 +6,11 @@ import { and, desc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, companies, decisions, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
+import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
-import { evaluate, latestRows } from "./review-kinds.js";
-import { effectivePolicy } from "./review-policy.js";
+import { evaluate, latestRows } from "./review-kinds.js";import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
+import { overlapHold } from "./overlap-hold.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
@@ -323,16 +323,34 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
   const [noOne] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), eq(reviewRequests.status, "pending"), isNull(reviewRequests.reviewerAgentId))).limit(1);
   if (!noOne) {
     if (t.pullRequestUrl || now.getTime() - t.stateChangedAt.getTime() < 10 * 60_000) return null;
+    // BOS-3875: the grace runs from when the reviews were free to open, not from the move to review. A ticket held for its
+    // quick check can sit in review far longer than 10 minutes; the moment its check passes (or a same-files hold is about
+    // to be placed) it has no review rows yet, and the sweep used to read that as "no agent can review it".
+    const [held] = await db.select({ id: reviewHolds.id }).from(reviewHolds).where(and(eq(reviewHolds.ticketId, t.id), eq(reviewHolds.status, "open"))).limit(1);
+    if (held) return null;
+    const [opened] = await db
+      .select({ at: activity.at })
+      .from(activity)
+      .where(and(eq(activity.ticketId, t.id), eq(activity.kind, "check_passed_review_opened")))
+      .orderBy(desc(activity.at))
+      .limit(1);
+    if (opened && now.getTime() - opened.at.getTime() < 10 * 60_000) return null;
     const [open] = await db.select({ id: reviewRequests.id }).from(reviewRequests).where(and(eq(reviewRequests.ticketId, t.id), inArray(reviewRequests.status, ["pending", "approved"]))).limit(1);
     if (open || (await derivedSignoff(db, t)).state === "waiting") return null;
+    // BOS-3893: no review is open, so the same-files hold (which runs just before reviews open) may still be due: run it before
+    // any card. A ticket it parks in Blocked needs no owner card.
+    if ((await overlapHold(db, t.id, { now: () => now })).held) return null;
   }
   // The runner is asked for the head only now, for a ticket that really gets a card, so the card follows the head rules.
   const head = headOf ? await headOf(t.id).catch(() => null) : null;
+  // BOS-3875: say which rule left each listed reviewer out (pickFromList records it as the review's fallback note).
+  const [fb] = await db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "review_fallback"))).orderBy(desc(activity.at)).limit(1);
+  const why = fb ? ` Why: ${fb.summary}.` : "";
   const id = await raiseSignoffCard(db, t, {
     reviewer: "the owner",
     reviewerAgentId: null,
     head,
-    question: `Merge "${t.title}"? No agent can review it, so it is yours to approve. It is rated ${riskOf(t.risk)} risk. Choose "${APPROVE_MERGE}" to land it, or "Send it back".`,
+    question: `Merge "${t.title}"? No agent can review it, so it is yours to approve.${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${APPROVE_MERGE}" to land it, or "Send it back".`,
     clearWhen: [{ kind: "noReviewerGone", ticketId: t.id }],
   });
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_restored", summary: "No agent can review this ticket, so Boss Man raised a card for the owner to approve it or send it back." });

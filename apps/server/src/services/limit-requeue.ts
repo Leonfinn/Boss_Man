@@ -62,12 +62,14 @@ export function limitRequeue(db: Db, deps: { now: () => Date }) {
         const d = p.detail as { window?: string; until?: string } | null;
         return d?.window === key && d.until && new Date(d.until).getTime() > at.getTime();
       });
-      const [src] = await db.select({ name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.id, sourceId));
+      const [src] = await db.select({ name: fundingSources.name, usedUpUntil: fundingSources.usedUpUntil }).from(fundingSources).where(eq(fundingSources.id, sourceId));
       const account = src?.name ?? named.name;
       if (sameWindow) return { outcome: "second_refusal", fundingSourceId: sourceId, account, window: named.window };
       const [w] = await db.select().from(wakes).where(eq(wakes.runId, runId));
       if (!w) return { outcome: "not_a_limit" };
-      const until = real ?? new Date(at.getTime() + FALLBACK_MS);
+      // BOS-3701: the account's used-up hold (the reset the refusal stated, or the next probe) when it has one.
+      const held = src?.usedUpUntil && src.usedUpUntil.getTime() > at.getTime() ? src.usedUpUntil : null;
+      const until = held ?? real ?? new Date(at.getTime() + FALLBACK_MS);
       const reason = `${LIMIT_HELD_PREFIX} waiting for ${account} until ${until.toISOString().slice(0, 16).replace("T", " ")} UTC`;
       const [made] = await db
         .insert(wakes)
