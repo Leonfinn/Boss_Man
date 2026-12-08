@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, decisions, detectorTallies, projects, settings, tickets, wakes } from "../src/db/schema.js";
 import { QUICK_CEILING_MIN } from "../src/services/check-queue.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
-import { HELD_ALL_COMPANIES, HELD_BACKGROUND } from "../src/services/fair-share.js";
+import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND } from "../src/services/fair-share.js";
 import { HOLD_REASON, MAINTENANCE_KEY } from "../src/services/maintenance.js";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
@@ -77,9 +77,10 @@ describe("update holds and stuck-work findings (BOS-3937)", () => {
     // Queue 25 held wakes (more than the 20-an-hour cap) across concurrency-limit and update-pending reasons plus an overdue quick check.
     const t1 = await ctx.ticket("Held quick check");
     await ctx.quickJob(t1.id, new Date(clock.getTime() - (QUICK_CEILING_MIN + 5) * MIN));
+    await ctx.heldWake({ statusReason: HELD_AGENT });
     await ctx.heldWake({ statusReason: HELD_ALL_COMPANIES });
     await ctx.heldWake({ statusReason: HELD_BACKGROUND });
-    for (let i = 0; i < 23; i++) await ctx.heldWake({ statusReason: `${HOLD_REASON} ${i}` });
+    for (let i = 0; i < 22; i++) await ctx.heldWake({ statusReason: `${HOLD_REASON} ${i}` });
 
     await ctx.built.ledger.pass();
     ctx.advance(20);
