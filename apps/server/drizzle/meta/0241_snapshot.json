@@ -1,5 +1,5 @@
 {
-  "id": "b4bac6f0-ad19-497d-8ac9-ad7e612dc5ca",
+  "id": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "prevId": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "version": "7",
   "dialect": "postgresql",
@@ -14313,13 +14313,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",
           "type": "uuid",
@@ -14507,6 +14500,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "ticket_id": {
+          "name": "ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14587,6 +14586,19 @@
           "tableTo": "runs",
           "columnsFrom": [
             "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "wiki_revisions_ticket_id_tickets_id_fk": {
+          "name": "wiki_revisions_ticket_id_tickets_id_fk",
+          "tableFrom": "wiki_revisions",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "ticket_id"
           ],
           "columnsTo": [
             "id"

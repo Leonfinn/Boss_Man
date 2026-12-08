@@ -1560,7 +1560,14 @@
       "idx": 241,
       "version": "7",
       "when": 1796590592716,
-      "tag": "0241_company_lessons",
+      "tag": "0241_wiki_revision_ticket",
+      "breakpoints": true
+    },
+    {
+      "idx": 242,
+      "version": "7",
+      "when": 1796688405767,
+      "tag": "0242_company_lessons",
       "breakpoints": true
     }
   ]

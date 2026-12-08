@@ -1581,11 +1581,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function validate(d: typeof decisions.$inferSelect, answer: string, extra: AnswerExtra) {
     const ctx = d.context as DecisionContext;
     if (ctx.type === "self_deploy" && (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS)) {
-      if (!selfDeploy) throw new AnswerError("Self-deploy is not set up on this install.");
+      if (!selfDeploy) throw new AnswerError("Updates from this page aren't set up on this install. The install guide has the steps.");
       await selfDeploy.check(ctx);
       // One server update at a time (BOS-420): one already waiting for a quiet machine, or in its window, holds the line.
       const w = ctx.target === "server" ? await deployWait?.get() : null;
-      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is in its standby window. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
+      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is still on trial. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
     }
     if (ctx.type === "owner_todo" && answer === QUIET_FIRST) {
       if (!deployWait) throw new AnswerError("The quiet-machine wait is not set up on this install.");
