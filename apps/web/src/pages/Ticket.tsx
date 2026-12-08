@@ -636,7 +636,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
       setDiff(null);
       setDiff(await api<WorkspaceDiff>(`/api/tickets/${id}/diff${which === "last_turn" ? "?range=last_turn" : ""}`));
     } catch (err) {
-      setDiffError(err instanceof ApiError && err.status === 409 ? `${err.message} The diff comes from the runner that holds the task's worktree.` : (err as Error).message);
+      setDiffError(err instanceof ApiError && err.status === 409 ? `${err.message} The changes come from the runner that holds this ticket's working copy.` : (err as Error).message);
     }
   };
   // Approval lands in the background; poll its status quickly while it runs, and slowly otherwise
@@ -1159,7 +1159,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
                   </span>
                 ) : (
                   <span>
-                    Approved. Running the pre-merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
+                    Approved. Running the merge check{landing.command ? ` (${landing.command})` : ""}; this can take several minutes. Elapsed: {elapsed(now - Date.parse(landing.startedAt))}.
                   </span>
                 )
               ) : (

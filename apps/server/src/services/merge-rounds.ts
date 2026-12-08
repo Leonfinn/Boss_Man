@@ -13,7 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
-import { mainGen, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -309,7 +309,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // BOS-1833: a hold set after the attempt began (a merge-check fix hold, a card, a waits-on link) still applies to a
           // check that has not started. refuseIfHeld ran only at the attempt's start, so a check waiting for a slot, or queued
           // again after main moved, used to start under a hold (18 Nov: BOS-1774, BOS-1669, BOS-1670). A running check is left
-          // alone: stopping it wastes work and the hold still stops the merge before it lands.
+          // alone: stopping it wastes work. Its hold is read again just before the push (heldBeforePush, BOS-3888): until then a
+          // link added while a check ran was only read on a failure, so a passing check pushed past it.
           if (cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
@@ -404,11 +405,18 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     if (window) throw window;
   };
   /**
-   * BOS-3211: a release window that opened while this merge's check ran still stops a workflow-file change before it
-   * reaches main: the push is the moment a Release's docs-check record would be spoiled. Held, the attempt ends as
-   * "Passed, held" and the window's close starts it again.
+   * The last read before the push, after the check (and GitHub CI) passed. Held, the attempt ends as "Passed, held" with the
+   * approvals kept and nothing pushed.
+   * BOS-3888: a waits-on link (or merge-check fix hold) added while the check ran is read here. A running check is left alone
+   * (BOS-1833) because the hold stops the merge before it lands, but this was the only place that could, and it read only the
+   * window: on 6 Dec BOS-3381 was linked to wait for BOS-3379 mid-check and merged anyway. The cost is accepted: the pass is
+   * wasted if main moves before the hold lifts, and the merge is checked again.
+   * BOS-3211: a release window that opened while the check ran still stops a workflow-file change before it reaches main: the
+   * push is the moment a Release's docs-check record would be spoiled. The window's close starts the attempt again.
    */
   const heldBeforePush = async () => {
+    const waiting = await holdForWaits(ticketId);
+    if (waiting) throw waiting;
     const window = await holdForWindow(ticketId);
     if (window) throw window;
   };
@@ -515,7 +523,18 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const trainMerge = async (): Promise<ServerMergeEnd | Early> => {
     // BOS-1435: seats grow with ready check workers; a worker that drops shrinks them, and admit never evicts a seated member.
     // BOS-1803: the background-lane age is re-read on every landing (the owner's save also sets it at once).
-    const { train, created } = trainFor(t.projectId, deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots(), (await queue.laneAge()) * 60_000);
+    const capacity = deps.checkCapacity ? await deps.checkCapacity(t.companyId) : await queue.slots();
+    const { train, created } = trainFor(t.projectId, capacity, (await queue.laneAge()) * 60_000, await queue.trainUnprovenCap());
+    // BOS-3940: free check slots with nothing queued to use them let more members be unproven (merge-train.ts, capHolds). Read
+    // before each seat check, so tickets waiting for a seat don't sit behind the cap while the line has idle capacity. A read that
+    // fails leaves the cap as it was (no spare).
+    const refreshSpare = async () => {
+      try {
+        setTrainSpare(t.projectId, await queue.spareSlots(t.companyId, capacity));
+      } catch {
+        setTrainSpare(t.projectId, 0);
+      }
+    };
     if (created) {
       // BOS-1289: the first landing after a server start seeds the old order from the merge jobs still live, ordered the way
       // admit orders (tier, then place: BOS-1504), so a background-lane ticket isn't seated right behind the head.
@@ -700,12 +719,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       seat: for (;;) {
         train.join(ticketId, { ...at, headOnly, clash });
         let held = false;
+        await refreshSpare();
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
             await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
           }
           await pause();
+          await refreshSpare();
           {
             const stop = await gone();
             if (stop) return stop;

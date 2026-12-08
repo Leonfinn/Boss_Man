@@ -114,7 +114,7 @@ docker system df
 
 **Settings > Server and runner > Runner** shows the runner's **Workspaces** size. Each company has a disk cap (20 GB by default); Boss Man tells you once a day when a company is over it, and it releases the workspaces of tickets that were finished a while ago (7 days by default). Builds of the runner image also use space. Check `docker system df` before removing anything.
 
-The runner also watches the free space on its workspace disk, whatever fills it (images, the pnpm store, logs, other files). Below the warning level you get one card a day naming the space left and what Boss Man's own files use most. Below the hard floor the runner holds new agent runs and checks instead of letting them fail with "no space left": the run or check says "Runner disk almost full: N MB free; free space and it restarts on its own", work already running carries on, and held work starts again by itself once space is back; there is nothing to press. Set these on the runner (read at start):
+The runner also watches the free space on its workspace disk, whatever fills it (images, the pnpm store, logs, other files). Below the warning level you get one card a day naming the space left and what Boss Man's own files use most. Below the hard floor the runner holds new agent runs and checks instead of letting them fail with "no space left": the run or check says "The runner's disk is almost full (N MB left), so new work waits", work already running carries on, and held work starts again by itself once space is back; there is nothing to press. Set these on the runner (read at start):
 
 | Variable | What it does | Default |
 | --- | --- | --- |

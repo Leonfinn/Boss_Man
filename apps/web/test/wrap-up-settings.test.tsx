@@ -123,6 +123,20 @@ describe("Ask agents to wrap up in the Updates card", () => {
     expect(items[0]!.querySelector(".tag")?.getAttribute("title")).toContain("use Stop this run");
   });
 
+  // BOS-3731: a run counts as told only when the runner reports the message delivered; until then the line says so.
+  it("says a run hasn't received the wrap-up message yet, until the server reports it delivered (BOS-3731)", async () => {
+    mount(
+      wrapOn({
+        notRespondingAfter: 30,
+        runsList: [run({ runId: "r1", agent: "Zippy", sinceWrapUpMinutes: 3, gotMessage: false }), run({ runId: "r2", agent: "Kit", sinceWrapUpMinutes: 3, gotMessage: true })],
+      }),
+    );
+    const items = (await screen.findByTestId("wrapup-runs")).querySelectorAll("li");
+    expect(items[0]!.textContent).toContain("asked to wrap up 3 min ago, hasn't received the message yet");
+    expect(items[1]!.textContent).toContain("asked to wrap up 3 min ago");
+    expect(items[1]!.textContent).not.toContain("hasn't received");
+  });
+
   it("an older server without step details still shows Working", async () => {
     mount(wrapOn({ notRespondingAfter: 30 }));
     expect((await screen.findByTestId("wrapup-runs")).textContent).toContain("Working");

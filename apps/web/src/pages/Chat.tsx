@@ -75,7 +75,7 @@ export function UpdateNote({ m }: { m: Maintenance | null }) {
   if (!m.chatOpen)
     return (
       <p className="banner" role="status">
-        {`${m.kind === "settings" ? "Restarting the runners with the new setting" : "Swapping the runners to the new version"} now, usually under a minute${m.chatBackBy ? ` (chat answers again by ${atTime(m.chatBackBy)} at the latest)` : ""}. New messages are saved and answered then.`}
+        {`${m.kind === "settings" ? "Restarting the runners with the new setting" : "Swapping the runners to the update"} now, usually under a minute${m.chatBackBy ? ` (chat answers again by ${atTime(m.chatBackBy)} at the latest)` : ""}. New messages are saved and answered then.`}
       </p>
     );
   if (m.kind === "building")

@@ -6,7 +6,7 @@ import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
-import { probeGuardWhenReady } from "./guard-probe.js";
+import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
 import { platformReport } from "./platform.js";
 import { applyCheckSlots, checkQueueDirs, pnpmStoreDir, pruneStores, runnerFence, sandboxSelfTest } from "./fence.js";
 import { harnessVersions } from "./harness-versions.js";
@@ -19,6 +19,7 @@ import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpenco
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
+import { Antigravity } from "./antigravity.js";
 import { assertSeparateStore, gateStoreDir, storeEnv } from "./store.js";
 import { safeRunnerToken } from "./token.js";
 import { Workspaces } from "./workspace.js";
@@ -126,7 +127,17 @@ function claudePackAdapterVersion(): string | undefined {
     return undefined;
   }
 }
+// BOS-3379: Google's agy tool. Nothing is downloaded and no reading is taken until the owner signs in to Google from
+// Settings → Funding; after that it is read every 10 minutes. A run folder left by a crash holds an old run token: cleared.
+const antigravity = new Antigravity({
+  root: path.join(dataDir, "antigravity"),
+  emit: (reading) => connection.emit(reading),
+  emitModels: (models) => connection.emit({ type: "runner.models", agentKind: "antigravity", models }),
+  log,
+});
+antigravity.clearRunDirs();
 const sessions = new SessionManager({
+  antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
   emit: (event) => connection.emit(event),
@@ -139,7 +150,7 @@ const sessions = new SessionManager({
   workspaces,
   uploadCheckBundle: (jobId, file, meta) => uploadCheckBundle(httpBase, token, jobId, file, meta),
   reply: (requestId, result) => connection.reply(requestId, result),
-  checkClaude: (credentials) => checkClaude(credentials),
+  checkClaude: (credentials) => checkClaude(credentials, claudePack.ready && claudePack.dir ? { adapterBin: adapterBin(claudePack.dir) } : {}),
   coordDir,
   checkJobs,
   diskGuard,
@@ -177,6 +188,7 @@ connection = new RunnerConnection({
 const interrupted = sessions.recoverInterrupted();
 if (interrupted.length) log(`reported ${interrupted.length} interrupted run(s) for recovery`);
 connection.start();
+if (antigravity.installed()) antigravity.startTimer();
 // The network guard proves itself: a connect to our own gateway must be refused at once (DR-049 point 2).
 // Reported with the sandbox report at start and every 5 minutes.
 // BOS-1362: the launcher connects the runner's network only after the guard loads, so the first probe waits
@@ -188,9 +200,11 @@ const reportGuard = async () => {
   guardProbing = true;
   try {
     sandbox.guard = await probeGuardWhenReady();
-    log(`network guard: ${sandbox.guard.state} (${sandbox.guard.reason}, ${sandbox.guard.ms} ms)`);
+    // The raw error code belongs here, in the container log, not in the reason the owner reads.
+    log(`network guard: ${sandbox.guard.state} (${sandbox.guard.reason}, ${sandbox.guard.errno ? `error ${sandbox.guard.errno}, ` : ""}${sandbox.guard.ms} ms)`);
   } catch (err) {
-    sandbox.guard = { state: "absent", reason: `probe failed: ${(err as Error).message}`.slice(0, 200), errno: null, ms: 0 };
+    log(`network guard probe failed: ${(err as Error).message}`.slice(0, 300));
+    sandbox.guard = { state: "absent", reason: GUARD_REASONS.couldNotRun, errno: null, ms: 0 };
   }
   guardProbing = false;
   connection.emit({ type: "runner.sandbox", report: sandbox });

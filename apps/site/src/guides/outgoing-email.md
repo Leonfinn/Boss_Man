@@ -1,9 +1,10 @@
 ---
 title: Outgoing email
-description: Let Boss Man send email through Proton Mail or Cloudflare Email Service, with the SPF, DKIM and DMARC records that keep it out of spam, then have feedback portal visitors confirm their posts by email.
+seoTitle: Set up outgoing email in Boss Man
+description: Set up the email Boss Man sends, such as confirmations for feedback portal posts.
 group: Set it up your way
 order: 11
-lead: Boss Man can send email through any mail service that offers authenticated SMTP. This guide sets it up with Proton Mail or Cloudflare Email Service, adds the DNS records that keep the mail out of spam, and sends a test.
+lead: Boss Man can send email through any mail service that offers SMTP (the standard way a program sends email) with a sign-in. This guide sets it up with Proton Mail or Cloudflare Email Service, adds the DNS records that keep the mail out of spam, and sends a test.
 time: About 30 minutes, plus time for DNS changes to spread. You need your own domain and access to its DNS settings.
 ---
 
@@ -29,7 +30,7 @@ Both work with Boss Man. Pick the one that fits how your domain already handles 
 |---|---|---|
 | Plan | Any paid Proton Mail plan with a custom domain | Workers Paid. Sending is in beta |
 | Server | `smtp.protonmail.ch` | `smtp.mx.cloudflare.net` |
-| Port and security | 587, STARTTLS | 465, TLS from the start |
+| Port and security | 587, STARTTLS (starts plain, then switches to encrypted) | 465, TLS from the start |
 | Username | The address the token belongs to | The word `api_token` |
 | Password | An SMTP token, one per address | A Cloudflare API token |
 | Works beside Cloudflare Email Routing on the same domain | No: see [the one-MX catch](#the-one-mx-catch) | Yes |
@@ -218,7 +219,7 @@ If no email arrives, check the visitor's spam folder, then send yourself a test 
 
 ## A portal behind a reverse proxy
 
-Read this if visitors reach your portal through a reverse proxy, such as Nginx Proxy Manager, Caddy, Traefik or Cloudflare.
+Read this if visitors reach your portal through a reverse proxy (a web server that sits in front of the portal and passes visitors on to it), such as Nginx Proxy Manager, Caddy, Traefik or Cloudflare.
 
 The portal limits how much each visitor can send, counted by their address (120 page loads a minute, and 40 posts, comments or votes an hour). Behind a proxy, every visitor seems to come from the proxy's address, so they all share one limit. Two server settings fix that:
 

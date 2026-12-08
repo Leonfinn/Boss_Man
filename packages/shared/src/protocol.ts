@@ -4,6 +4,7 @@
 // reconnect. The server stores events idempotently by (runner, seq).
 import { z } from "zod";
 import { RUN_MESSAGE_MAX } from "./owner-message.js";
+import { FOLDER_KEYS } from "./folder-ceilings.js";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -11,6 +12,16 @@ export const PROTOCOL_VERSION = 1;
 export const HEARTBEAT_MS = 15_000;
 
 const Uuid = z.string().uuid();
+
+/** One window of Google's Antigravity allowance on the wire (BOS-3379); `resetsAt` is ISO or null. */
+const AgyWindowWire = z.object({
+  group: z.enum(["gemini", "partner"]),
+  window: z.enum(["five_hour", "weekly"]),
+  remainingFraction: z.number().min(0).max(1),
+  resetsAt: z.string().max(40).nullable(),
+});
+/** The one-time code the owner pastes from Google's sign-in page (BOS-3379). Relayed to agy's prompt; never stored. */
+export const AGY_CODE_MAX = 2000;
 
 export const GuardReport = z.object({
   /** on: a connect to the runner's own default gateway was refused at once with EHOSTUNREACH (the guard). absent: it connected, timed out, was refused or there was no gateway. */
@@ -59,8 +70,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
+   * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),
@@ -101,6 +114,21 @@ export const RunnerEvent = z.discriminatedUnion("type", [
       .optional(),
   }),
   z.object({ type: z.literal("runner.log"), level: z.enum(["info", "warn", "error"]), message: z.string() }),
+  /**
+   * BOS-3379: the runner's reading of Google's agy tool, every 10 minutes once agy is installed and after a sign-in or a
+   * failed Google run. `signedIn` is agy's own answer ("unknown" when it couldn't be read); `windows` is what
+   * `agy usage` says is LEFT per model group. Never carries the sign-in itself, a link or a code.
+   */
+  z.object({
+    type: z.literal("runner.antigravity"),
+    version: z.string().max(60).nullable(),
+    signedIn: z.union([z.boolean(), z.literal("unknown")]),
+    windows: z.array(AgyWindowWire).max(8),
+    readAt: z.string().max(40),
+    error: z.string().max(300).optional(),
+    /** The owner pressed Sign out on this runner and hasn't signed in since: not signed in is expected, not a lapse. */
+    ownerSignedOut: z.boolean().optional(),
+  }),
   // The models an agent kind offers, from its ACP session's model option (R60).
   z.object({
     type: z.literal("runner.models"),
@@ -121,7 +149,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3455: the size of each folder the runner keeps on the host's disk, whole (not only ticket workspaces), and whether the
      * folder is a Docker volume (then `docker system df` already counts it) or a plain host folder (then nothing else does).
      * Measured every few hours, not every pass; absent from an older runner. */
-    folders: z.array(z.object({ key: z.enum(["workspaces", "runnerData", "claude", "opencode"]), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
+    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
@@ -343,7 +371,17 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Prove the company's Claude setup-token works with one tiny prompt (R58). The runner fetches the token itself. */
   z.object({ type: z.literal("credential.check"), requestId: z.string() }),
   /** Ask an agent kind for its model list without sending a prompt: a throwaway ACP session, closed at once. */
-  z.object({ type: z.literal("models.probe"), requestId: z.string(), agentKind: z.enum(["claude", "codex", "opencode"]) }),
+  z.object({ type: z.literal("models.probe"), requestId: z.string(), agentKind: z.enum(["claude", "codex", "opencode", "antigravity"]) }),
+  /**
+   * BOS-3379, Google's agy tool. `signin.start` installs the pinned agy if it isn't there, starts agy's own
+   * `agy acp --login` and replies with Google's sign-in link; `signin.code` writes the owner's one-time code to that
+   * waiting process and replies when agy exits (signed in or not). The runner never logs the code; the server never
+   * stores it. `signout` uses agy's own sign-out; `usage` takes a reading now and replies with it.
+   */
+  z.object({ type: z.literal("antigravity.signin.start"), requestId: z.string() }),
+  z.object({ type: z.literal("antigravity.signin.code"), requestId: z.string(), code: z.string().min(1).max(AGY_CODE_MAX) }),
+  z.object({ type: z.literal("antigravity.signout"), requestId: z.string() }),
+  z.object({ type: z.literal("antigravity.usage"), requestId: z.string() }),
   /** Check the runner's add-ons (docs/12); answered with AddonReport[]. Sent only to runners with the "addons" feature. */
   z.object({ type: z.literal("addons.check"), requestId: z.string() }),
   /**
@@ -365,8 +403,11 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * turn is stopped first. The max leaves room for the prefix the server adds to a longest-allowed owner message (BOS-502).
    * With steer, an agent that supports ACP steering gets it inside the running turn instead, without a cancel (BOS-1016);
    * others queue it as usual. Optional, so either side can be older.
+   * With atNextStep (BOS-3731), an agent that can NOT be steered gets the message at its next step instead of when its
+   * whole job ends: the runner waits until no tool call is open (at most 2 minutes), sends session/cancel once, and the
+   * queued text runs as the next turn of the same session. An agent that can be steered ignores it.
    */
-  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional() }),
+  z.object({ type: z.literal("run.message"), runId: Uuid, text: z.string().min(1).max(RUN_MESSAGE_MAX), interrupt: z.boolean(), steer: z.boolean().optional(), atNextStep: z.boolean().optional() }),
   z.object({ type: z.literal("permission.decide"), runId: Uuid, requestId: z.string(), verdict: z.enum(["allow", "deny"]) }),
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
@@ -457,7 +498,9 @@ export const RunnerMessage = z.discriminatedUnion("type", [
 export type RunnerMessage = z.infer<typeof RunnerMessage>;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "migration-adopt", "antigravity"] as const;
+/** BOS-3379: the server sends Google sign-ins, readings and Google runs only to a runner whose hello lists this. */
+export const ANTIGRAVITY_FEATURE = "antigravity";
 
 /** Server → runner. */
 export const ServerMessage = z.discriminatedUnion("type", [

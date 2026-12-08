@@ -25,7 +25,7 @@ export function judgeReportRoutes(owner: FastifyInstance, db: Db, deps: { now?: 
     const now = deps.now ? deps.now() : new Date();
     const to = q.to ?? now;
     const from = q.from ?? new Date(to.getTime() - q.days * 86_400_000);
-    if (from >= to) return reply.code(400).send({ error: "bad_range" });
+    if (from >= to) return reply.code(400).send({ error: "bad_range", message: "The start date must be before the end date." });
     const report = await judgeReport(db, { from, to, companyId: id });
     // The text form is what the CLI prints, so a check can compare the two. The JSON is the whole tally.
     return { report, text: formatReport(report) };
