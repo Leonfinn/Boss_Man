@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { DEFAULT_REVIEW_POLICY, afterMergeLint, cardAnswerLine, carriedCriteria, carryFailedOver, criteriaForCard, criterionText, failedAfterMerge, isAfterMerge, mentionsCriterion, missingVerdicts, readCriteria, readVerdicts, unreportedAfterMerge } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkTicketLinks, companies, decisions, projects, reviewRequests, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkTicketLinks, companies, decisions, projects, reviewRequests, runs, settings, ticketDependencies, ticketImages, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { landingText } from "../src/services/review.js";
 import { type OpenCheck, holdableUnreported, reportFoldedChecks, tiedCriteria, unreportedUntied } from "../src/services/after-merge-check-tickets.js";
@@ -465,6 +465,70 @@ describe("after-merge criteria", () => {
       expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: OPTIONS[0] })).statusCode).toBe(200);
       const recorded = await ctx.row(t.id);
       expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("pass");
+    });
+
+    // Infra review of BOS-3922: the ladder's ticket is a merged one, so an owner answer that released nothing dropped the wake.
+    const answeredWakes = async (agentId: string) => (await ctx.db.select().from(wakes).where(eq(wakes.agentId, agentId))).filter((x) => x.reason === "decision answered");
+
+    it("a merged ticket in watching, escalated to the owner: the owner's Pass records the verdict and wakes the assignee on it", async () => {
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+      const card = await raiseFor(t.id, SHOT_Q, OPTIONS);
+      expect((await ceoCall({ action: "escalate", id: card.id, triedFirst: "Read the page; only the owner's own screen shows their true width." })).isError).not.toBe(true);
+      expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: OPTIONS[0] })).statusCode).toBe(200);
+      const recorded = await ctx.row(t.id);
+      expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("pass");
+      const w = await answeredWakes(ctx.dev.id);
+      expect(w.map((x) => x.ticketId)).toEqual([t.id]);
+      // The owner's own answer carries no "CEO's answer records no verdict" line.
+      expect(w[0]!.note ?? "").not.toContain("records no verdict");
+    });
+
+    it("an owner answer that records nothing (a none option, or free text) still wakes the assignee on the held ticket", async () => {
+      const THREE = [...OPTIONS, "I can't tell from this screenshot"];
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+      const none = await raiseFor(t.id, SHOT_Q, THREE);
+      expect((await ceoCall({ action: "escalate", id: none.id, triedFirst: "Read the page; only the owner's own screen shows their true width." })).isError).not.toBe(true);
+      expect((await ctx.req("POST", `/api/decisions/${none.id}/answer`, { answer: THREE[2] })).statusCode).toBe(200);
+      expect((await answeredWakes(ctx.dev.id)).map((x) => x.ticketId)).toEqual([t.id]);
+      const recorded = await ctx.row(t.id);
+      expect(unreportedAfterMerge(readCriteria(recorded.acceptanceCriteria), recorded.stateNote)).toEqual([SHOT.text]);
+    });
+
+    it("an owner's free-text answer on an escalated card still wakes the assignee on the held ticket", async () => {
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+      const card = await raiseFor(t.id, SHOT_Q, OPTIONS);
+      expect((await ceoCall({ action: "escalate", id: card.id, triedFirst: "Read the page; only the owner's own screen shows their true width." })).isError).not.toBe(true);
+      expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Looks fine to me, but check the narrow one too", custom: true })).statusCode).toBe(200);
+      expect((await answeredWakes(ctx.dev.id)).map((x) => x.ticketId)).toEqual([t.id]);
+    });
+
+    it("a ticket reassigned after the card was raised: the CEO's reading wakes the current assignee with the no-verdict line", async () => {
+      const other = (await ctx.req("POST", `/api/companies/${ctx.co.company.id}/agents`, { name: "Dev Two" })).json() as { id: string };
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+      const card = await raiseFor(t.id, SHOT_Q, OPTIONS);
+      await ctx.db.update(tickets).set({ assigneeAgentId: other.id }).where(eq(tickets.id, t.id));
+      // The raiser worked the ticket before it moved on (without a run of theirs on it, the table wakes the raiser as a peer).
+      await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: t.id, outcome: "end_turn", endedAt: new Date() });
+      expect((await ceoCall({ action: "answer", id: card.id, answer: OPTIONS[0]!, note: "The attached screenshot shows the conflict message at 1667px; read it myself." })).isError).not.toBe(true);
+      const w = await answeredWakes(other.id);
+      expect(w.map((x) => x.ticketId)).toEqual([t.id]);
+      expect(w[0]!.note ?? "").toContain("records no verdict on the criterion");
+      const recorded = await ctx.row(t.id);
+      expect(unreportedAfterMerge(readCriteria(recorded.acceptanceCriteria), recorded.stateNote)).toEqual([SHOT.text]);
+    });
+
+    it("the CEO's handled route (after the owner asks for advice) records no verdict either, and the raiser is told", async () => {
+      const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+      const card = await raiseFor(t.id, SHOT_Q, OPTIONS);
+      expect((await ceoCall({ action: "escalate", id: card.id, triedFirst: "Read the page; only the owner's own screen shows their true width." })).isError).not.toBe(true);
+      expect((await ctx.req("POST", `/api/decisions/${card.id}/ask-advice`, {})).statusCode).toBe(200);
+      const handled = await ceoCall({ action: "advise", id: card.id, outcome: "handled", answer: OPTIONS[0]!, summary: "Read the attached screenshot myself: the conflict message shows at 1667px." });
+      expect(handled.isError, textOf(handled)).not.toBe(true);
+      const recorded = await ctx.row(t.id);
+      expect(unreportedAfterMerge(readCriteria(recorded.acceptanceCriteria), recorded.stateNote)).toEqual([SHOT.text]);
+      const w = await answeredWakes(ctx.dev.id);
+      expect(w.map((x) => x.ticketId)).toEqual([t.id]);
+      expect(w[0]!.note ?? "").toContain("records no verdict on the criterion");
     });
 
     it("a criterion card marked ownerOnly (a real sign-off) stays on the owner's queue", async () => {
