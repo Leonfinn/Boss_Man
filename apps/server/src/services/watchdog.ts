@@ -382,6 +382,16 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       else withOwner.add(id!);
     }
     if (stalls.length) for (const r of await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(inArray(reviewRequests.id, stalls))) withOwner.add(r.ticketId);
+    // BOS-4005: a plan-first ticket waits on its approver only while an open plan card exists; one with no plan yet
+    // (or sent back with "Keep planning") waits on its assignee and must still be checked by the in-progress rules.
+    const openPlanCards = new Set(
+      (await db
+        .select({ ticketId: sql<string | null>`${decisions.context}->>'ticketId'` })
+        .from(decisions)
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'plan' = 'true'`, sql`${decisions.context}->>'type' in ('permission', 'question')`)))
+        .map((d) => d.ticketId)
+        .filter((id): id is string => !!id),
+    );
     // Send-backs count only from when the ticket's last review hold ended (BOS-1167): a hold is a deliberate stop.
     const holdEnds = new Map<string, number>();
     for (const h of await db.select({ ticketId: reviewHolds.ticketId, closedAt: reviewHolds.closedAt }).from(reviewHolds).where(and(inArray(reviewHolds.ticketId, ids), isNotNull(reviewHolds.closedAt))))
@@ -542,7 +552,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       // Waiting for go-live (BOS-1021) is a plan, not a stall; after GO_LIVE_WAIT_MAX_MS nobody may have deployed, so it counts again.
       // DR-080 step B: a watching ticket is skipped by state in watchdog-rules; no derived "watching" flag is sent.
       scheduled: !!r.monitorAt || (!!r.goLiveWait && !!r.goLiveWaitSince && Date.now() - r.goLiveWaitSince.getTime() < GO_LIVE_WAIT_MAX_MS) || (!!r.assigneeAgentId && waiting.has(`${r.assigneeAgentId}:${r.id}`)),
-      awaitingPlan: r.planFirst && !r.planApprovedAt,
+      awaitingPlan: r.planFirst && !r.planApprovedAt && openPlanCards.has(r.id),
       withOwner: withOwner.has(r.id),
       mergeWaiting: mergeWaiting.has(r.id),
       held: heldIds.has(r.id),
