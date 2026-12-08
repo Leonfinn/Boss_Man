@@ -524,7 +524,13 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .by-company li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 /* The figures keep their width; the name takes what is left, and only drops to its own line when it can't fit in one. */
 .by-company li > span:first-child { flex: 1 1 12ch; min-width: 0; }
-.by-company li > span:last-child { flex: none; }
+.by-company li > span.mono { flex: none; }
+/* The four-way token split under a figure (BOS-3593): its own line, wrapping inside the card rather than widening it. */
+/* "Who used it" rows: the name, then the figures at the right, the split on its own line (the name and figure ran together). */
+details.weeks ul:has(> li > .tk-split) { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
+details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.day-split { list-style: none; margin: 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+.tk-split { display: block; flex: 1 0 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
 .big { font-family: var(--display); font-weight: 700; font-size: 32px; line-height: 1.15; }
 .big small { font-family: var(--sans); font-size: 15px; font-weight: 500; color: var(--muted); }
