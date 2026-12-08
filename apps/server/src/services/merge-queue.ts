@@ -163,6 +163,11 @@ export const RECENT_LIMIT = 10;
 export const RUNNING_LIMIT_MS = 60 * 60_000;
 /** A ticket in review, approved and waiting to merge for longer than this is flagged as stuck. */
 export const WAITING_LIMIT_MS = 60 * 60_000;
+/**
+ * BOS-4010: a merge the restart cap holds is marked stuck only this long after the cap's own limit, so the resume pass (every
+ * 10 s in main.ts) has time to start it first, and the merge-jam alert never flags the owner in that gap.
+ */
+export const RESTART_CAP_STUCK_GRACE_MS = 2 * 60_000;
 
 /** Who is acting on a stuck item, in the owner's words. */
 export type ActorKind = "agent" | "ceo" | "owner" | "system";
@@ -539,8 +544,8 @@ export function mergeQueueService(
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
     runnerUpdateOn?: () => Promise<boolean>;
-    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart; BOS-4010: since when (ms), or null. */
-    restartCapHeld?: (ticketId: string) => number | null;
+    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart; BOS-4010: since when (ms) and the cap's hold limit (sweeps.ts restartCapMaxHoldMs), or null. */
+    restartCapHeld?: (ticketId: string) => { since: number; limitMs: number } | null;
     /** BOS-2786: a wrap-up (the owner's or Boss Man's own) is holding new checks. */
     wrapUpOn?: () => Promise<boolean>;
     /** BOS-1486: whether the launcher is on, so the screen may point at Start runner in Settings. */
@@ -1003,18 +1008,19 @@ export function mergeQueueService(
         }
         // BOS-3950: after a server restart only a few merges start again at once; this one has not started, and a free slot
         // does not change that. Said from the cap's own list, so it can't fall through to "next in line for a check… a slot is free".
-        // BOS-4010: the cap holds a merge at most an hour (sweeps.ts restartCapMaxHoldMs); held longer, the row says stuck, since
-        // on 8 Dec this line said "nothing to do" for over 5 hours.
-        const capSince = deps.restartCapHeld?.(r.id) ?? null;
-        if (capSince !== null) {
+        // BOS-4010: the cap holds a merge at most its limit (sweeps.ts restartCapMaxHoldMs, an hour), then the resume pass (every
+        // 10 s) starts it. Held past the limit plus RESTART_CAP_STUCK_GRACE_MS, that pass failed to, so the row says stuck: on 8 Dec
+        // this line said "nothing to do" for over 5 hours. The grace keeps the 10 s before the pass from flagging the owner.
+        const cap = deps.restartCapHeld?.(r.id) ?? null;
+        if (cap !== null) {
           blockerOf.set(r.id, "Merges that restarted after the server update go first, a few at a time.");
-          const capStuck = t.getTime() - capSince > WAITING_LIMIT_MS;
+          const capStuck = t.getTime() - cap.since > cap.limitMs + RESTART_CAP_STUCK_GRACE_MS;
           waiting.push({
             ...base,
             state: "waiting_for_slot",
             label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
             stuck: capStuck,
-            next: capStuck ? "It has waited over an hour; Boss Man starts it on its next pass and raises a card about the restart limit." : "Boss Man starts it by itself; nothing to do.",
+            next: capStuck ? "It has waited past the restart limit's hour and did not start by itself. Retry the merge on the ticket to start it now." : "Boss Man starts it by itself; nothing to do.",
             actor: "system",
             decisionId: null,
           });

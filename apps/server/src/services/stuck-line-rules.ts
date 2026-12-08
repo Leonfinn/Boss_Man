@@ -391,7 +391,9 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
   }),
   // BOS-4010: after a server start the restart cap (sweeps.ts resumeMergesOnPromotion) held an approved merge for over
   // RESTART_CAP_MAX_HOLD_MIN. Boss Man has started it anyway by then, so the card reports a cap that did not free its places,
-  // for the infra engineer to look at; it closes when the ticket merges.
+  // for the infra engineer to look at; it closes when the ticket merges. That is meant: the card's words name the restarted merges
+  // that held the places when it was raised (sweeps.ts raiseCapHeld), and the merge line keeps their rows, so a card that closed
+  // before anyone read it loses nothing, and a self-healed hold does not climb the ladder to the CEO and owner.
   "restart-cap-held": eventRule({
     actByMin: 60,
     fixer: "infra",

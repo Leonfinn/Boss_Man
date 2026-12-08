@@ -10,6 +10,7 @@ import { createLeader } from "../src/leader.js";
 import { lineEvent, recordTakeover, takeoverCause } from "../src/services/merge-line.js";
 import { MAINTENANCE_KEY } from "../src/services/maintenance.js";
 import { trainFor } from "../src/services/merge-train.js";
+import { mergeQueueService, RESTART_CAP_STUCK_GRACE_MS } from "../src/services/merge-queue.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
@@ -216,6 +217,29 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     expect(fault[0]!.question).toContain(`"Held by the restart cap" waited`);
     expect(fault[0]!.question).toContain("to restart after the server took charge");
     expect(cards.some((d) => d.dedupeKey === `merge-stuck:${first.id}`)).toBe(false);
+  }, TIMEOUT);
+
+  it("the Merges tab says a held merge is stuck only past the cap's own limit plus the grace, read from one value (BOS-4010)", async () => {
+    const c = await setup({ resumeRestartsAtOnce: 1, restartCapMaxHoldMs: 60 * MIN });
+    c.connect();
+    c.behave.merge = () => new Promise<void>(() => {});
+    await c.approved(30 * MIN);
+    const held = await c.approved(29 * MIN);
+    expect(await c.built.sweeps.resumeMergesOnPromotion(new Date())).toEqual({ started: 1, waiting: 1, capped: 1 });
+    // The tab reads the sweep's own limit: there is no second hour to drift from it.
+    const cap = c.built.sweeps.heldByRestartCapSince(held.id)!;
+    expect(cap.limitMs).toBe(c.built.sweeps.limits.restartCapMaxHoldMs);
+    let clock = cap.since;
+    const tab = mergeQueueService(c.db, { runningMerges: () => c.built.review.runningMerges(), limit: async () => 1, restartCapHeld: (id) => c.built.sweeps.heldByRestartCapSince(id), now: () => new Date(clock) });
+    const row = async () => (await tab.get(c.company.id)).waiting.find((w) => w.ticketId === held.id)!;
+    for (const at of [0, 60 * MIN, 60 * MIN + RESTART_CAP_STUCK_GRACE_MS]) {
+      clock = cap.since + at;
+      expect(await row()).toMatchObject({ state: "waiting_for_slot", stuck: false, next: "Boss Man starts it by itself; nothing to do." });
+    }
+    clock = cap.since + 60 * MIN + RESTART_CAP_STUCK_GRACE_MS + 1;
+    const late = await row();
+    expect(late).toMatchObject({ state: "waiting_for_slot", stuck: true });
+    expect(late.next).toMatch(/past the restart limit's hour and did not start by itself/);
   }, TIMEOUT);
 
   it("the stuck-merge sweep does not restart the merges the cap is holding back", async () => {

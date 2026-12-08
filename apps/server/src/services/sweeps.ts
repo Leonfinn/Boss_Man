@@ -199,7 +199,7 @@ const endedByItself = (outcome: string | null) => !!outcome && endedNormally(out
 const ago = (ms: number) => ageWords(ms);
 const later = (a: Date | null | undefined, b: Date | null | undefined) => (!a ? (b ?? null) : !b || a > b ? a : b);
 
-export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?: () => Date; wake: (input: WakeInput) => Promise<unknown>; /** Closes every card whose conditions have cleared (DR-016, BOS-470). */ clearAlerts?: () => Promise<number>; /** Raises the CEO card for each roadmap feature with no open ticket (BOS-595); without it that sweep does nothing. */ featuresWithoutTickets?: () => Promise<number>; isConnected: (runnerId: string) => boolean; /** The runner connected only just now, so its queued runs are still starting (BOS-331). */ runnerSettling?: (runnerId: string) => boolean; /** When the runner's current process was seen to start after a restart, if it was (BOS-579). */ runnerRestartedAt?: (runnerId: string) => Date | null; endRun: (runId: string, outcome: string, at: Date, how?: { interrupted?: boolean }) => Promise<unknown>; /** How many more work runs the company could start now (BOS-574); without it the idle-slot sweep does nothing. */ freeSlots?: (companyId: string) => Promise<number>; /** Queues a wake as given, never merged into another or steered into a live run (BOS-480). */ requeue?: (input: WakeInput) => Promise<unknown>; /** Tells the runner to drop a run it may still be setting up. */ cancelOnRunner?: (runnerId: string, runId: string) => unknown; endUnconfirmedCancels: (t: Date) => Promise<unknown>; /** Stops a run through the Stop button's cancel, with the reason it ends under (the run time limit, BOS-846); without it that sweep does nothing. */ cancelRun?: (runId: string, reason: string) => Promise<unknown>; expireAdvice?: () => Promise<unknown>; retryLand?: (ticketId: string) => Promise<unknown>; /** BOS-1647: records the merge of a ticket whose approved head is already in the default branch; false when it isn't there. Without it that sweep does nothing. */ recordLanded?: (ticketId: string) => Promise<boolean>; /** Ends Boss Man's own merge holds whose waits are merged and live, and starts those merges (BOS-1173). */ releaseHolds?: () => Promise<unknown>; /** Withdraws a review round with no verdicts opened on code an earlier round passed (BOS-1173). */ withdrawRepeatRounds?: (judged: Set<string>) => Promise<unknown>; /** Starts an approved merge again when a server takes charge (DR-026). */ resumeLand?: (ticketId: string, adopt?: { commit: string; tree: string }) => Promise<unknown>; /** Releases a backlog or blocked ticket whose blockers are all done (BOS-603); true if it did something. */ releaseUnblocked?: (ticketId: string) => Promise<boolean>; /** True while a merge for the ticket is running and alive (BOS-362). */ landingActive?: (ticketId: string) => boolean; /** True only while a merge for the ticket is actually running in this process (BOS-1371: the cap counts these, not the alive-beat that outlives a finished merge). */ landingRunning?: (ticketId: string) => boolean; /** The files the ticket's branch would clash with on the default branch; null when that can't be told (BOS-426). */ branchClash?: (ticketId: string) => Promise<string[] | null>; expireSkills?: () => Promise<unknown>; /** Raises a stalled run or review on the alert ladder (BOS-119). */ alert: (input: AlertInput) => Promise<{ id: string } | null>; /** DR-085 (BOS-3249): raises a detector's card through the ledger's one fault writer, with a fault key; without it that step uses `alert`. */ fault?: (kind: string, input: AlertInput) => Promise<{ id: string } | null>; /** The owner's unanswered ticket messages (BOS-425): the 5-minute re-wake and the 10-minute stand-in. */ ownerReplies?: (t: Date) => Promise<{ rewoken: number; standIns: number }>; /** The head commit of a ticket's branch on its runner, for telling a run that committed from one that did not (BOS-612). Throws or returns null when it can't be read. */ branchHead?: (ticketId: string) => Promise<string | null>; /** Whether the owner's sign-off on an earlier commit still covers the branch head (BOS-734); null when the runner can't say. */ signoffCovers?: (ticketId: string, signed: string, head?: string) => Promise<SignoffCover | null>; /** Withdraws a card for older code and sends the ticket back for a new review (BOS-734). */ signoffWithdraw?: (ticketId: string, cardHead: string, head: string, why: string) => Promise<unknown>; /** The priority watch (BOS-1514): urgent tickets with no next step under way; without it that sweep does nothing. */ priorityWatch?: () => Promise<unknown>;   /** The merge stall alarm (BOS-1515): an empty train seat or no landing while tickets wait; without it that sweep does nothing. */ mergeStall?: () => Promise<unknown>; /** BOS-2581: a managed milestone turning At risk or Late wakes its CEO once; without it that step does nothing. */ milestoneRisk?: () => Promise<unknown>; /** BOS-2863: event checks past their end date close as "not observed"; those ending within a day warn their assignee; without it that step does nothing. */ eventChecks?: () => Promise<unknown>;/** R46: the idle check slot alarm (a free slot not taking a queued job); without it that sweep does nothing. */ checkIdle?: () => Promise<unknown>; /** BOS-1906: settles tickets "Being checked" whose check has ended; without it that sweep does nothing. */ checkHold?: () => Promise<unknown>; /** The merge line jam alerts (BOS-766); without it that sweep does nothing. */ mergeJam?: () => Promise<{ alerted: number; reminded: number; cleared: number }>; /** Where a failing background step is logged (BOS-2160). */ log?: (message: string) => void; /** BOS-2555: the owner's feed, for a card answer whose result never reached them; without it that step logs and wakes the CEO only. */ notify?: (n: NotifyInput) => Promise<unknown>; /** The company Boss Man's own cards go to; without it a step that keeps failing is logged but raises no card (BOS-2160). */ homeCompany?: () => Promise<string | null>; /** BOS-3345: raises a detector's card through the stuck-work ledger (stuck-ledger.ts raiseDetected): the unreleased review hold and "nothing is running". Without it those two steps do nothing. */ detected?: (input: DetectedFault) => Promise<unknown>; /** BOS-4010: raises a merge-line fault through the stuck-work ledger (ledger.found); without it a merge the restart cap held too long still starts, with no card. */ lineFault?: LineFound }) {
+export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?: () => Date; wake: (input: WakeInput) => Promise<unknown>; /** Closes every card whose conditions have cleared (DR-016, BOS-470). */ clearAlerts?: () => Promise<number>; /** Raises the CEO card for each roadmap feature with no open ticket (BOS-595); without it that sweep does nothing. */ featuresWithoutTickets?: () => Promise<number>; isConnected: (runnerId: string) => boolean; /** The runner connected only just now, so its queued runs are still starting (BOS-331). */ runnerSettling?: (runnerId: string) => boolean; /** When the runner's current process was seen to start after a restart, if it was (BOS-579). */ runnerRestartedAt?: (runnerId: string) => Date | null; endRun: (runId: string, outcome: string, at: Date, how?: { interrupted?: boolean }) => Promise<unknown>; /** How many more work runs the company could start now (BOS-574); without it the idle-slot sweep does nothing. */ freeSlots?: (companyId: string) => Promise<number>; /** Queues a wake as given, never merged into another or steered into a live run (BOS-480). */ requeue?: (input: WakeInput) => Promise<unknown>; /** Tells the runner to drop a run it may still be setting up. */ cancelOnRunner?: (runnerId: string, runId: string) => unknown; endUnconfirmedCancels: (t: Date) => Promise<unknown>; /** Stops a run through the Stop button's cancel, with the reason it ends under (the run time limit, BOS-846); without it that sweep does nothing. */ cancelRun?: (runId: string, reason: string) => Promise<unknown>; expireAdvice?: () => Promise<unknown>; retryLand?: (ticketId: string) => Promise<unknown>; /** BOS-1647: records the merge of a ticket whose approved head is already in the default branch; false when it isn't there. Without it that sweep does nothing. */ recordLanded?: (ticketId: string) => Promise<boolean>; /** Ends Boss Man's own merge holds whose waits are merged and live, and starts those merges (BOS-1173). */ releaseHolds?: () => Promise<unknown>; /** Withdraws a review round with no verdicts opened on code an earlier round passed (BOS-1173). */ withdrawRepeatRounds?: (judged: Set<string>) => Promise<unknown>; /** Starts an approved merge again when a server takes charge (DR-026). */ resumeLand?: (ticketId: string, adopt?: { commit: string; tree: string }) => Promise<unknown>; /** Releases a backlog or blocked ticket whose blockers are all done (BOS-603); true if it did something. */ releaseUnblocked?: (ticketId: string) => Promise<boolean>; /** True while a merge for the ticket is running and alive (BOS-362). */ landingActive?: (ticketId: string) => boolean; /** True only while a merge for the ticket is actually running in this process (BOS-1371: the cap counts these, not the alive-beat that outlives a finished merge). */ landingRunning?: (ticketId: string) => boolean; /** The files the ticket's branch would clash with on the default branch; null when that can't be told (BOS-426). */ branchClash?: (ticketId: string) => Promise<string[] | null>; expireSkills?: () => Promise<unknown>; /** Raises a stalled run or review on the alert ladder (BOS-119). */ alert: (input: AlertInput) => Promise<{ id: string } | null>; /** DR-085 (BOS-3249): raises a detector's card through the ledger's one fault writer, with a fault key; without it that step uses `alert`. */ fault?: (kind: string, input: AlertInput) => Promise<{ id: string } | null>; /** The owner's unanswered ticket messages (BOS-425): the 5-minute re-wake and the 10-minute stand-in. */ ownerReplies?: (t: Date) => Promise<{ rewoken: number; standIns: number }>; /** The head commit of a ticket's branch on its runner, for telling a run that committed from one that did not (BOS-612). Throws or returns null when it can't be read. */ branchHead?: (ticketId: string) => Promise<string | null>; /** Whether the owner's sign-off on an earlier commit still covers the branch head (BOS-734); null when the runner can't say. */ signoffCovers?: (ticketId: string, signed: string, head?: string) => Promise<SignoffCover | null>; /** Withdraws a card for older code and sends the ticket back for a new review (BOS-734). */ signoffWithdraw?: (ticketId: string, cardHead: string, head: string, why: string) => Promise<unknown>; /** The priority watch (BOS-1514): urgent tickets with no next step under way; without it that sweep does nothing. */ priorityWatch?: () => Promise<unknown>;   /** The merge stall alarm (BOS-1515): an empty train seat or no landing while tickets wait; without it that sweep does nothing. */ mergeStall?: () => Promise<unknown>; /** BOS-2581: a managed milestone turning At risk or Late wakes its CEO once; without it that step does nothing. */ milestoneRisk?: () => Promise<unknown>; /** BOS-2863: event checks past their end date close as "not observed"; those ending within a day warn their assignee; without it that step does nothing. */ eventChecks?: () => Promise<unknown>;/** R46: the idle check slot alarm (a free slot not taking a queued job); without it that sweep does nothing. */ checkIdle?: () => Promise<unknown>; /** BOS-1906: settles tickets "Being checked" whose check has ended; without it that sweep does nothing. */ checkHold?: () => Promise<unknown>; /** The merge line jam alerts (BOS-766); without it that sweep does nothing. */ mergeJam?: () => Promise<{ alerted: number; reminded: number; cleared: number }>; /** Where a failing background step is logged (BOS-2160). */ log?: (message: string) => void; /** BOS-2555: the owner's feed, for a card answer whose result never reached them; without it that step logs and wakes the CEO only. */ notify?: (n: NotifyInput) => Promise<unknown>; /** The company Boss Man's own cards go to; without it a step that keeps failing is logged but raises no card (BOS-2160). */ homeCompany?: () => Promise<string | null>; /** BOS-3345: raises a detector's card through the stuck-work ledger (stuck-ledger.ts raiseDetected): the unreleased review hold and "nothing is running". Without it those two steps do nothing. */ detected?: (input: DetectedFault) => Promise<unknown>; /** BOS-4010: raises a merge-line fault through the stuck-work ledger (ledger.found); without it a merge the restart cap held too long still starts, with no card. */ lineFault?: LineFound; /** BOS-4010: whether a ticket's landing waits for a merge-train seat; defaults to the server's own trains (merge-train.ts). */ waitingForSeat?: (ticketId: string) => boolean }) {
   const limits = { ...DEFAULT_SWEEP_LIMITS, ...opts.limits };
   const now = opts.now ?? (() => new Date());
   // Repeat review rounds already judged this server run (BOS-1173), so the runner isn't asked about each one every minute.
@@ -934,9 +934,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const list = (await approvedUnmerged()).filter((x) => x.approvedAt < promotedAt.getTime() && !resumed.has(x.id));
     list.sort((a, b) => checkPriority(a) - checkPriority(b) || a.approvedAt - b.approvedAt);
     // Held-back tickets are re-listed by this pass, so a ticket that left the list (failed by another route, landed) is not kept from the stuck sweep.
-    // BOS-4010: each keeps the time it was first held, so the hour's limit below runs from then, not from this pass.
-    const heldBefore = new Map(heldByCap);
     heldByCap.clear();
+    // BOS-4010: the hour's clock (capClock) is kept apart from this pass's list, so a runner blip or a failed start below does not
+    // reset it. A ticket that left the list (landed, failed by another route) drops its clock.
+    const listed = new Set(list.map((x) => x.id));
+    for (const id of [...capClock.keys()]) if (!listed.has(id)) capClock.delete(id);
     let started = 0;
     let waiting = 0;
     let capped = 0;
@@ -945,18 +947,23 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // BOS-4010: nor while it waits for a merge-train seat. That wait holds no check slot either, and on a busy day it lasts hours: on
     // 8 Dec the 4 places were held by merges queued for a seat, while approvals made after the update joined the train past them.
     let restarting = 0;
+    const holders: string[] = [];
     for (const id of resumed) {
       const at = restartedFull.get(id);
       if (at === undefined || !opts.landingRunning?.(id)) continue;
-      if (waitingForSeat(id)) continue;
+      if (seatWait(id)) continue;
       if (await checkPassedSince(db, id, new Date(at)).catch(() => false)) continue;
       restarting++;
+      holders.push(id);
     }
     const t = now().getTime();
     for (const ticket of list) {
       const companyRunners = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, ticket.companyId));
       if (!companyRunners.some((r) => opts.isConnected(r.id))) {
         waiting++;
+        // BOS-4010: a merge the cap was already holding keeps its clock while the runner is away, and still counts as capped, so
+        // main.ts keeps asking past its 30 minutes and the hour's start and card still happen once the runner is back.
+        if (capClock.has(ticket.id)) capped++;
         continue;
       }
       // A merge whose check job is still queued or running on the runner is picked up, not started over (BOS-1371).
@@ -968,42 +975,67 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         .limit(1);
       // BOS-4010: the cap only staggers the restarts. A merge it has held for the limit (an hour) starts anyway, and the fault
       // below says the cap kept its places too long, so a counting fault shows within the hour, not after the loop's 6 hours.
-      const heldSince = heldBefore.get(ticket.id) ?? t;
-      const overdue = t - heldSince >= limits.restartCapMaxHoldMs;
+      const heldSince = capClock.get(ticket.id);
+      const overdue = heldSince !== undefined && t - heldSince >= limits.restartCapMaxHoldMs;
       if (!live && restarting >= limits.resumeRestartsAtOnce && !overdue) {
         waiting++;
         capped++;
-        heldByCap.set(ticket.id, heldSince);
+        const since = heldSince ?? t;
+        capClock.set(ticket.id, since);
+        heldByCap.set(ticket.id, since);
         continue;
       }
-      heldByCap.delete(ticket.id);
-      // Wall clock, taken before the start, not now(): it is compared with the merge-line rows' own times, and a quick merge may pass its check before resumeLand returns.
-      const startedAtMs = Date.now();
+      // BOS-4010: held for the limit (an hour). The card is raised before the start, so a start that fails below still reports
+      // it; it names the restarted merges that held the places at this moment, so it says everything even if it closes on the merge.
+      if (overdue) await raiseCapHeld(ticket, heldSince!, t, holders);
+      // Taken just before the start: it is compared with the merge-line rows' own times, and a quick merge may pass its check before resumeLand returns.
+      const startedAtMs = now().getTime();
       const ok = await opts.resumeLand(ticket.id, live ? { commit: live.commit, tree: live.tree } : undefined).then(() => true, () => false);
-      if (!ok) continue;
+      if (!ok) {
+        // BOS-4010: a failed start keeps the merge's clock and keeps the loop asking; the next pass tries it again.
+        waiting++;
+        if (capClock.has(ticket.id)) capped++;
+        continue;
+      }
+      capClock.delete(ticket.id);
       started++;
       resumed.add(ticket.id);
       if (!live) {
         restarting++;
         restartedFull.set(ticket.id, startedAtMs);
+        holders.push(ticket.id);
       }
       await record(db, { companyId: ticket.companyId, ticketId: ticket.id, kind: "merge_check_lock_wait", summary: live ? "The server restarted, but this merge's check is still running, so the merge carries on with it. Nothing to do." : "The server restarted during this merge, so it was started again. Nothing to do." });
-      if (heldBefore.has(ticket.id) && overdue) {
-        const mins = Math.round((t - heldSince) / 60_000);
-        const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
-        const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man started it at ${hhmm(t)}; nothing needs retrying. The limit should free a place as soon as a restarted merge waits for a merge-train seat or passes its check; read the merge line (merge_line_records) for the restarted merges since then to see which one kept its place.`;
-        await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
-      }
     }
     return { started, waiting, ...(capped ? { capped } : {}) };
+  }
+
+  /** BOS-4010: the restart-cap-held fault for a merge the cap held for the limit; raised once per ticket. */
+  async function raiseCapHeld(ticket: { id: string; title: string; companyId: string }, heldSince: number, t: number, holders: string[]) {
+    const mins = Math.round((t - heldSince) / 60_000);
+    const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+    const named = holders.length
+      ? await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, holders)).catch(() => [])
+      : [];
+    const who = named.length ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.` : "No restarted merge was holding a place at that moment.";
+    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge line (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
+    await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
   }
   // shortcut: lost on restart, harmless because a restarted server retrying a merge once more is safe: a merge already done is found and closes the ticket.
   // BOS-3950: each value is when the merge was restarted, so only a check pass after that moment frees its place under the cap.
   const restartedFull = new Map<string, number>();
   // BOS-1371: merges held back by the restart cap. The 30-minute stuck sweep leaves them alone, or it would restart them all at once and undo the cap.
-  // BOS-4010: each value is when the cap first held the merge (ms), for the hour's limit and the Merges tab's "stuck".
+  // BOS-4010: each value is when the cap first held the merge (ms), for the Merges tab's "stuck". Only the merges this pass held.
   // shortcut: lost on restart, harmless because a restarted server runs the resume pass afresh and the stuck sweep then covers them as before.
   const heldByCap = new Map<string, number>();
+  // BOS-4010: when the cap first held each merge not yet started (ms), for the hour's limit. Unlike heldByCap it survives a pass
+  // where the runner is away or the start fails, and is dropped once the merge starts or leaves the approved list.
+  // shortcut: in memory, so a server restart starts the hour again. That is meant: a new server start begins a new restart
+  // series (every place is free again and the list is sorted afresh), so the hour counts from the start that holds the merge.
+  // A server restarting more than once an hour shows on its own in the merge line's takeover rows.
+  const capClock = new Map<string, number>();
+  // BOS-4010: whether a restarted merge waits for a merge-train seat (merge-train.ts); a test may pass its own.
+  const seatWait = opts.waitingForSeat ?? waitingForSeat;
 
   // BOS-1647: when each ticket's branch was last looked up against the default branch, so a pass asks the runner about it at most every 30 minutes.
   // shortcut: lost on restart, harmless because a restarted server just looks once more.
@@ -2151,9 +2183,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     limits,
     resumeMergesOnPromotion,
     // The resume loop gave up: merges it still held back go back to the stuck-merge sweep, which retries or alerts.
-    releaseHeldMerges: () => heldByCap.clear(),
-    /** BOS-3950: whether the restart cap is holding this merge back, so the Merges tab can say so; BOS-4010: when the restart cap first held this merge back (ms), or null when it isn't holding it. */
-    heldByRestartCapSince: (ticketId: string): number | null => heldByCap.get(ticketId) ?? null,
+    releaseHeldMerges: () => (heldByCap.clear(), capClock.clear()),
+    /**
+     * BOS-3950: whether the restart cap is holding this merge back, so the Merges tab can say so. BOS-4010: when it first held it
+     * (ms) and the hold limit (limits.restartCapMaxHoldMs), the one value the tab's "stuck" is measured against; null when not held.
+     */
+    heldByRestartCapSince: (ticketId: string): { since: number; limitMs: number } | null => {
+      const since = heldByCap.get(ticketId);
+      return since === undefined ? null : { since, limitMs: limits.restartCapMaxHoldMs };
+    },
     resumeAfterUpdate,
     /** One pass of every sweep. Safe to call often. */
     run: async (_noProgressRun: (t: Date) => Promise<{ raised: number }> = (t) => noProgress.run(t)): Promise<Pass> => {
