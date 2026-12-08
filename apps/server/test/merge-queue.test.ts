@@ -620,6 +620,31 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       expect(none.state).toBe("waiting_for_check_capacity");
     });
 
+    // BOS-4023: BOS-4010's failed check (8 Dec 21:42) was shown as "its check passed at 21:42" while the seat waited on the seat ahead.
+    it("never says its check passed for a merge check that failed or was cancelled", async () => {
+      const c = (ctx = await setup());
+      const id = await waitingMerge(c);
+      const landing = new Date(Date.now() - 40 * 60_000);
+      const ciSince = new Date(Date.now() - 12 * 60_000);
+      const job = { companyId: c.company.id, projectId: c.project.id, ticketId: id, kind: "merge", scope: "full", commit: "a".repeat(40), tree: "a".repeat(40), startedAt: new Date("2026-12-08T21:30:00Z") };
+      const labelNow = async () => {
+        const service = svc(c, {
+          runningMerges: () => [{ ticketId: id, startedAt: landing.toISOString(), startedBy: "the merge gate", phase: "checking" as const, ci: { since: ciSince.toISOString(), waiting: ["check"] } }],
+          runningChecks: async () => [],
+          queueStatus: async () => ({ mode: "server", slots: 2, running: 0, waiting: 0 }),
+          queueDetail: detail(0),
+        });
+        return (await service.get(c.company.id)).waiting.find((w) => w.ticketId === id)!.label;
+      };
+      await c.db.insert(checkJobs).values({ ...job, state: "failed", endedAt: new Date("2026-12-08T21:42:27Z") } as never);
+      const failed = await labelNow();
+      expect(failed).toContain("its check failed at 21:42; waiting on the seat ahead before it is retried or restacked");
+      expect(failed).not.toMatch(/passed/);
+      // A later cancelled check (superseded) is neither: the clause is left out rather than naming a pass.
+      await c.db.insert(checkJobs).values({ ...job, state: "cancelled", endedAt: new Date("2026-12-08T21:50:00Z") } as never);
+      expect(await labelNow()).not.toMatch(/its check (passed|failed)/);
+    });
+
     // BOS-1871: the held-fix stall alarm read the CI wait only on running rows, so a fix waiting on GitHub CI was timed as
     // "approved, waiting to land" from its approval.
     it("times a held fix that waits for GitHub CI by that wait, not by its approval", async () => {

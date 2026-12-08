@@ -9,6 +9,14 @@ describe("ciWaitLabel (BOS-2137)", () => {
     expect(ciWaitLabel({ minutes: 12, waiting: [] })).toBe("waiting for GitHub CI on its merge copy, 12 min so far");
   });
 
+  it("says failed, never passed, for a failed check (BOS-4023)", () => {
+    const at = Date.parse("2026-12-08T21:42:27Z");
+    expect(ciWaitLabel({ minutes: 5, waiting: [], checkEnd: { at, passed: true } })).toBe("waiting for GitHub CI on its merge copy, 5 min so far (its check passed at 21:42)");
+    expect(ciWaitLabel({ minutes: 5, waiting: [], checkEnd: { at, passed: false } })).toBe(
+      "waiting for GitHub CI on its merge copy, 5 min so far (its check failed at 21:42; waiting on the seat ahead before it is retried or restacked)",
+    );
+  });
+
   it("a change only under .github/workflows/ says GitHub runs every job (BOS-2605)", () => {
     expect(workflowOnlyChange([".github/workflows/release.yml"])).toBe(true);
     expect(workflowOnlyChange([".github/workflows/release.yml", "docs/a.md"])).toBe(false);

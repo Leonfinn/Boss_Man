@@ -67,17 +67,39 @@ async function fixPickupWords(db: Db, ticketId: string, assignee: string | null)
   return `being fixed by ${name} (started ${String(run.at.getUTCHours()).padStart(2, "0")}:${String(run.at.getUTCMinutes()).padStart(2, "0")} UTC)`;
 }
 
-/** BOS-2605: when the latest ended merge check of each ticket finished (ms), for "its check passed at HH:MM". Missing: none ended yet, or a read error. */
-export async function endedMergeAt(db: Db, ticketIds: string[]): Promise<Map<string, number>> {
-  const out = new Map<string, number>(); // not state: a per-call local result.
+/** BOS-4023: how a ticket's latest ended merge check finished (ms) and whether it passed. */
+export type MergeCheckEnd = { at: number; passed: boolean };
+
+/**
+ * BOS-4023: the words for how a merge check ended, one place for every screen. A passed check says "passed"; a failed one never
+ * does: a back seat of the merge train whose check failed waits for the seats ahead before the failure is attributed to it
+ * (merge-train.ts `failure`), so it says what it waits for.
+ */
+export function checkEndWords(end: MergeCheckEnd): string {
+  const at = new Date(end.at).toISOString().slice(11, 16);
+  return end.passed ? `its check passed at ${at}` : `its check failed at ${at}; waiting on the seat ahead before it is retried or restacked`;
+}
+
+/**
+ * BOS-2605: when the latest ended merge check of each ticket finished (ms), for "its check passed at HH:MM". BOS-4023: with
+ * whether it passed. A check that ended in neither pass nor fail (cancelled, stuck) is left out, so no screen says "passed" for it.
+ * Missing: none ended yet, or a read error.
+ */
+export async function endedMergeAt(db: Db, ticketIds: string[]): Promise<Map<string, MergeCheckEnd>> {
+  const out = new Map<string, MergeCheckEnd>(); // not state: a per-call local result.
   if (!ticketIds.length) return out;
   try {
     const rows = await db
-      .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
+      .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt, state: checkJobs.state })
       .from(checkJobs)
       .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.ticketId, ticketIds), isNotNull(checkJobs.startedAt), isNotNull(checkJobs.endedAt)))
       .orderBy(desc(checkJobs.endedAt));
-    for (const r of rows) if (r.endedAt && !out.has(r.ticketId)) out.set(r.ticketId, r.endedAt.getTime());
+    const seen = new Set<string>(); // not state: a per-call local result.
+    for (const r of rows) {
+      if (!r.endedAt || seen.has(r.ticketId)) continue;
+      seen.add(r.ticketId);
+      if (r.state === "passed" || r.state === "failed") out.set(r.ticketId, { at: r.endedAt.getTime(), passed: r.state === "passed" });
+    }
   } catch {
     // A failed read only drops the clause.
   }
@@ -421,8 +443,8 @@ export function carriedNoteText(note: string | null | undefined): string {
  * BOS-1871: the words for a landing that waits only for GitHub CI on its merge copy, e.g. "waiting for GitHub CI (check), 12 min
  * so far". Written where that wait is decided (the landing's own CI marker), so the screen can't fall through to "next in line".
  */
-export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkPassedMs?: number }): string {
-  const passed = ci.checkPassedMs === undefined ? "" : ` (its check passed at ${new Date(ci.checkPassedMs).toISOString().slice(11, 16)})`;
+export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkEnd?: MergeCheckEnd }): string {
+  const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
   return `waiting for GitHub CI on its merge copy${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
 }
 
@@ -834,8 +856,8 @@ export function mergeQueueService(
         if (ci) {
           const since = new Date(ci.since);
           const [files] = await db.select({ f: tickets.diffFiles }).from(tickets).where(eq(tickets.id, r.id));
-          const passedAt = (await endedMergeAt(db, [r.id])).get(r.id);
-          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, workflowOnly: workflowOnlyChange(files?.f ?? []), ...(passedAt !== undefined ? { checkPassedMs: passedAt } : {}) });
+          const checkEnd = (await endedMergeAt(db, [r.id])).get(r.id);
+          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, workflowOnly: workflowOnlyChange(files?.f ?? []), ...(checkEnd !== undefined ? { checkEnd } : {}) });
           sinceOf.set(r.id, since.toISOString());
           waiting.push({
             ticketId: r.id,
