@@ -1,6 +1,7 @@
 ---
 title: Your first company and task
-description: Use the setup wizard to create a company, say what your team works on, connect your Claude account, start a first task and hire your first agent. Code is optional.
+seoTitle: Your first AI agent company and task in Boss Man
+description: Name your company, choose documents or code, connect Claude and give the CEO agent its first task.
 group: Start here
 order: 3
 lead: This guide uses the setup wizard to create a company, connect your Claude account and start a first task. A team that works on documents and research sees six steps. A team that works on code sees two more. You can skip any step.

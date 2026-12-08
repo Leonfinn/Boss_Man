@@ -1,6 +1,7 @@
 ---
 title: Agents and models
-description: Choose an agent program, add an AI account, hire an agent, and pick its model and thinking level.
+seoTitle: Choose a model for each AI agent: Claude, Codex, OpenCode
+description: Pick Claude Code, Codex or OpenCode per agent, use a plan or API key, and handle plan limits.
 group: Set it up your way
 order: 5
 lead: Each agent runs one of four agent programs, with a model and a thinking level you choose. This guide covers the AI accounts you can use and how to set each agent up.
@@ -12,7 +13,7 @@ lead: Each agent runs one of four agent programs, with a model and a thinking le
 
 | Agent program | Accounts it can use |
 |---|---|
-| Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, an LLM gateway such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
+| Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, a service that passes your requests on to Claude, such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
 | Codex | an OpenAI API key, or a ChatGPT plan |
 | OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, an Ollama Cloud or Synthetic plan, or another OpenAI-compatible service |
 | Antigravity (Google) | a Google AI subscription only, signed in on the runner (see [Google AI subscription](#google-ai-subscription-antigravity)) |
@@ -34,7 +35,7 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI) has a usage allowance. Boss Man calls the pause near the end of it the quota hold. An API key has no hold: its runs just start.
+A plan (Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
 
 Each plan's card on **Settings > Funding** has the hold settings, under **When the subscription is nearly used up**:
 
@@ -52,7 +53,7 @@ In the choices below, urgent work means tickets marked **Priority 1**.
 
 Chats and reviews always carry on. Use the default if the account has no extra usage or top-up credit. Boss Man can't see your extra-usage balance, so set a spending limit in your Claude account.
 
-Agents on Synthetic's Infinite mode (`infinite:` models) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
+Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
 ## Several Claude plans
 
@@ -78,7 +79,7 @@ Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key a
 
 The Funding page shows how much of the plan's weekly credits are used. Credits come back 2% at a time. Boss Man reads this at most every 5 minutes. You get a notification at 60%, 80% and 92% used.
 
-The quota hold works as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). If your Synthetic account has paid top-up credit, Synthetic spends it once the weekly credits are used. Choose what happens then under **I have top-up credit** on the plan's card. With **Keep all work running on top-up credit**, you get one notification a week when work starts drawing on top-up credit.
+The pause works as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). If your Synthetic account has paid top-up credit, Synthetic spends it once the weekly credits are used. Choose what happens then under **I have top-up credit** on the plan's card. With **Keep all work running on top-up credit**, you get one notification a week when work starts drawing on top-up credit.
 
 Synthetic doesn't tell Boss Man the top-up balance, so Boss Man can't show it or stop before it runs out. Check it at synthetic.new. When it runs out, Synthetic refuses the runs.
 

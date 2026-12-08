@@ -22,6 +22,9 @@ export const CI_TIMING = {
  * is tried once more by itself, and a second time the CEO gets a card (ci-gave-up in merge-ci-step.ts). Before, only the
  * 90-minute ceiling above applied, and it restarts after GitHub's one retry or a time-out re-run (BOS-1733, BOS-3114), so a
  * stale "running" run held a seat, and the line behind it, for hours (4 Dec, BOS-3381).
+ * BOS-3952: 30 minutes is now only the floor and the fallback. GitHub's own run took 30 to 49 minutes on 7 Dec, so the merge gate
+ * sets `timing.afterGatePassMs` from GitHub's recent runs on main (ci-wait-budget.ts, 30 to 60 minutes) and only keeps this when
+ * those runs can't be read.
  */
 export const CI_AFTER_GATE_PASS_MS = 30 * 60_000;
 export type CiTiming = typeof CI_TIMING & { afterGatePassMs?: number };

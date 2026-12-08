@@ -77,7 +77,7 @@ import { cleanSummary, SUMMARY_MAX } from "./services/phone-approve.js";
 import { getStandingRules, STANDING_RULES_MAX, StandingRulesError } from "./services/standing-rules.js";
 import { sectionPart, serverStatusSummary, type serverStatusService } from "./services/server-status.js";
 import { ADDONS, type AddonFacts } from "./services/addons.js";
-import { CAP, criteriaWarning, criterionArg, criterionAt, criterionLines, cut, fail, findProject, FIXES_LIVE_HELP, managerIn, REF, refsOf, stagingTexts, stagingWarning, STATES, text, thinTicketWarning, TREE_REASON, TREE_ROOT_LINE, treeRefusal, urgentHeldMessage, withNote, type Scope } from "./mcp-common.js";
+import { CAP, criteriaWarning, criterionArg, criterionAt, criterionLines, cut, fail, findProject, FIXES_LIVE_HELP, managerIn, REF, refsOf, stagingTexts, stagingWarning, STATES, text, thinTicketWarning, TREE_REASON, TREE_ROOT_LINE, treeRefusal, unbackedPromise, unbackedPromiseHeld, urgentHeldMessage, withNote, type Scope } from "./mcp-common.js";
 import { registerClearCheck, registerScheduleCheck, registerTicketAdmin, registerTicketMoves } from "./mcp-tickets.js";
 import { recordFaultPlan } from "./services/stuck-ledger.js";
 import { registerAgentAdminTools } from "./mcp-agent-admin.js";
@@ -93,6 +93,7 @@ import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
+import { registerAgentSetup } from "./mcp-agent-setup.js";
 import { registerCompanySettings } from "./mcp-company-settings.js";
 import type { Embedder } from "./services/wiki-semantic.js";
 
@@ -275,6 +276,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerPermissionReport(server, db, scope);
   registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
+  registerAgentSetup(server, db, scope);
   return server;
 }
 
@@ -390,15 +392,18 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
   server.registerTool(
     "ticket_reply",
     {
-      description: "Write on a ticket's conversation, where the owner talks to the agents working it. Use it to answer the owner's messages there, or to tell them something about the ticket. Name a wiki page as [[slug]] so the owner can open it with one click. For anything you need the owner to decide or do (including closing a ticket you can't), use raise_decision with blocksTicketId instead: a reply doesn't reach their queue or the Your review lane on the board. Ask the owner only after you have tried every way to do it yourself. A reply that asks the owner to act is not posted until an open decision on this ticket covers it (or, for steps after go-live, the ticket's ownerSetup is set); a status-only reply that trips this can be sent again with notAnAsk true. The owner is not a developer: start with 1 to 3 plain sentences (what changed for them and whether they need to do anything), then a line \"Details:\" followed by the technical report (files, commits, tests).",
-      inputSchema: { ticketId: z.string().uuid(), text: z.string().min(1).max(8000), notAnAsk: z.boolean().optional().describe("Send a reply that only reports status and asks nothing of the owner, even though its wording looks like an ask. Without it, a reply that asks the owner to act is held (not posted) until an open decision on this ticket covers it."), quotesUrgent: QUOTES_URGENT, closesOwnerLoop: z.boolean().optional().describe("After the owner answered a card about this ticket and had its result, your later replies here (and the CEO's) go into their chat for 24 hours, corrections included. Set this on the last word once the matter is settled: it is posted there too, then later replies stay on the ticket.") },
+      description: "Write on a ticket's conversation, where the owner talks to the agents working it. Use it to answer the owner's messages there, or to tell them something about the ticket. Name a wiki page as [[slug]] so the owner can open it with one click. For anything you need the owner to decide or do (including closing a ticket you can't), use raise_decision with blocksTicketId instead: a reply doesn't reach their queue or the Your review lane on the board. Ask the owner only after you have tried every way to do it yourself. A reply that asks the owner to act is not posted until an open decision on this ticket covers it (or, for steps after go-live, the ticket's ownerSetup is set); a status-only reply that trips this can be sent again with notAnAsk true. CEO only (BOS-3550): a reply that promises later work (\"I'll make sure…\", \"a follow-up will…\", \"I'll file…\") is not posted unless this run created a ticket or the reply names one (BOS-n); a reply that only looks like a promise can be sent again with notAPromise true. The owner is not a developer: start with 1 to 3 plain sentences (what changed for them and whether they need to do anything), then a line \"Details:\" followed by the technical report (files, commits, tests).",
+      inputSchema: { ticketId: z.string().uuid(), text: z.string().min(1).max(8000), notAnAsk: z.boolean().optional().describe("Send a reply that only reports status and asks nothing of the owner, even though its wording looks like an ask. Without it, a reply that asks the owner to act is held (not posted) until an open decision on this ticket covers it."), quotesUrgent: QUOTES_URGENT, notAPromise: z.boolean().optional().describe("CEO only: send a reply that does not promise later work, even though its wording looks like a promise (a description, a quote, something already done). Without it, a CEO reply that promises follow-up work is held until this run has created a ticket or the reply names one."), closesOwnerLoop: z.boolean().optional().describe("After the owner answered a card about this ticket and had its result, your later replies here (and the CEO's) go into their chat for 24 hours, corrections included. Set this on the last word once the matter is settled: it is posted there too, then later replies stay on the ticket.") },
     },
-    async ({ ticketId, text: body, notAnAsk, quotesUrgent, closesOwnerLoop }) => {
+    async ({ ticketId, text: body, notAnAsk, quotesUrgent, notAPromise, closesOwnerLoop }) => {
       // BOS-3695: the settled-facts lint over the reply too, before it posts: the next wrong line is often written here.
       const settledText = settledFactRefusal([body], { how: "ticket" });
       if (settledText) return fail(settledText);
       const urgentHold = quotesUrgent === true ? null : await ceoUrgentHold(db, scope, body, ticketId);
       if (urgentHold) return fail(urgentHold);
+      // BOS-3550: a CEO's promise of later work is held until this run created a ticket for it or the reply names one.
+      const promise = notAPromise === true ? null : await unbackedPromise(db, scope, body);
+      if (promise) return fail(unbackedPromiseHeld(promise));
       const factHold = await ownerFactHeldLive(db, scope.companyId, gitTokenProbe, [body]); // BOS-1596, R34
       if (factHold) return fail(factHold);
       const receiptHold = ownerTextReceiptRefusal(body); // BOS-2741 (R2)
@@ -564,7 +569,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       // BOS-1797 (R48): a question Boss Man's record answers. Settled and fresh: refused with the value, unless
       // stillNeeded says why the record may be wrong. Stale, or raised anyway: the card carries the record line at its
       // head and goes to the CEO first. Read from the question and options only: steps are what the owner does.
-      const recordAnswer = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons }, [question, ...options]);
+      const recordAnswer = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [question, ...options]);
       if (recordAnswer?.kind === "settled" && !stillNeeded?.trim()) return fail(recordAnswer.message);
       const recordLine = recordAnswer ? recordHeadLine(recordAnswer, stillNeeded) : "";
       if (holdsMerge && !blocksTicketId) return fail("holdsMerge holds a ticket's merge, so it goes with blocksTicketId set to that ticket.");
@@ -1107,7 +1112,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       }
       // BOS-1797: a notification that asks the owner something Boss Man's record already answers is refused with the value.
       if (!input.stillNeeded?.trim()) {
-        const answered = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons }, [input.title, input.body]);
+        const answered = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [input.title, input.body]);
         if (answered?.kind === "settled") return fail(`Not sent. Boss Man already knows the answer to what this asks: ${answered.line}. Use that rather than asking the owner. If you believe the record is out of date, send it again with stillNeeded saying why.`);
       }
       const link = input.link ?? (input.ticketId ? `#/tickets/${input.ticketId}` : `#/runs/${scope.runId}`);
@@ -1801,6 +1806,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team, work }, scope);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
+  registerAgentSetup(server, db, scope);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
   const workFail = (err: unknown) => {
     if (err instanceof WorkError) return fail(err.message);

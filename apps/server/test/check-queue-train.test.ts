@@ -182,7 +182,9 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     expect(await s.state(young)).toBe("queued");
   });
 
-  it("keeps the DR-056 order on a one-slot machine, so the train can't take the only slot from aged quick checks", async () => {
+  // BOS-3932 replaced the DR-056 rule that an aged quick check went in queue-time order with the merges: on a one-slot machine a
+  // merge check now starts first, and a quick check that has waited QUICK_STARVE_MS still goes before it (no starving).
+  it("starts a merge before a 20-minute-old quick check on a one-slot machine, but not before one that waited an hour", async () => {
     const s = await setup({ slots: 1 });
     const old = await s.ticket();
     await s.job(old, { kind: "pre_review", scope: "quick", minutesAgo: 20 });
@@ -190,8 +192,11 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     const tr = s.train();
     tr.join(member, { priority: 1, place: 1 });
     expect(tr.seated(member)).toBe(true);
-    expect(await s.waiting()).toEqual([old, member]);
-    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([old]);
+    expect(await s.waiting()).toEqual([member, old]);
+    const starved = await s.ticket();
+    await s.job(starved, { kind: "pre_review", scope: "quick", minutesAgo: 61 });
+    expect(await s.waiting()).toEqual([starved, member, old]);
+    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([starved]);
   });
 
   it("changes nothing with the switch off, or with no train in this process", async () => {

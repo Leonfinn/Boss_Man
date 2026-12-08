@@ -114,7 +114,7 @@ export const CLAIM_PHRASES = settledFact("who-is-acting").banned;
 
 export const CLAIM_ALLOWED: Allowed[] = [
   { file: "web/src/pages/Ticket.tsx", text: "the reviewer has been told that", why: "the review request carries the missing criteria in the same step that shows this; it names no one as acting" },
-  { file: "web/src/pages/ProjectBudget.tsx", text: "The CEO has been told", why: "an out-of-band cost raises the CEO's cost alert in the same pass that marks the run (cost-check.ts raiseCostAlert); it says the alert went out, not that anyone is acting" },
+  { file: "web/src/pages/ProjectBudgetBlock.tsx", text: "The CEO has been told", why: "an out-of-band cost raises the CEO's cost alert in the same pass that marks the run (cost-check.ts raiseCostAlert); it says the alert went out, not that anyone is acting" },
   { file: "server/src/mcp-decisions.ts", text: "", why: "the decisions tool's description and replies, read by agents, not shown on an owner screen" },
   { file: "server/src/services/owner-todo.ts", text: "", why: "a refusal sent to the agent who wrote the note, not an owner screen" },
   { file: "server/src/services/review-common.ts", text: "The CEO has been told", why: "the merge gate's foreign-files result, written when its card goes to the CEO in the same step; not a claim that anyone is acting" },

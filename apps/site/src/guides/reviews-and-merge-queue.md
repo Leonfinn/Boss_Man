@@ -1,6 +1,7 @@
 ---
 title: Reviews and the merge queue
-description: How a change is reviewed by risk level, what the merge queue shows, what happens when a check fails, and how checks after the merge work.
+seoTitle: Reviews and the merge queue for AI agent changes
+description: How approved work waits, runs your checks and merges, and what to do when it fails.
 group: Everyday use
 order: 7
 lead: Every change an agent makes is reviewed by another agent, then checked and merged by Boss Man. The ticket's risk level decides who reviews it and whether you sign it off.
@@ -18,7 +19,7 @@ lead: Every change an agent makes is reviewed by another agent, then checked and
 | High | you | Senior developer | yes |
 | Critical | you | Senior developer | yes |
 
-If the company has no senior developer, the CEO reviews instead. A ticket with no risk level counts as medium. High and critical work also runs the project's deeper check before merging, and gets a security review, by the CEO unless you name someone else.
+If the company has no senior developer, the CEO reviews instead. A ticket with no risk level counts as medium. High and critical work also runs the project's slower, fuller check before merging, and gets a security review, by the CEO unless you name someone else.
 
 The table is a starting point. In **Settings > Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
 
@@ -45,8 +46,8 @@ Once every reviewer approves, the ticket moves to Approved, merging, and joins t
 The top of the page says what needs attention, as coloured labels you can choose:
 
 - **2 for you to answer**: work that waits on your answer
-- **Main is red: 3 checks on hold**: the main branch really is failing its check, so new checks wait (see [Quick checks](#quick-checks))
-- **Merges are held: 2 approved tickets are held behind BOS-123**: a fix for main is marked and on its way, so approved tickets wait until it is merged and live. The label names the fix. Main is not shown as red in this case.
+- **Main is red: 3 checks on hold**: main, the project's main version of the code, really is failing its check, so new checks wait (see [Quick checks](#quick-checks))
+- **Merges are held: 2 approved tickets are held behind FERN-8**: a fix for main is marked and on its way, so approved tickets wait until it is merged and live. The label names the fix. Main is not shown as red in this case.
 - **1 with a failed check**: a merge check failed and Boss Man is trying again
 - **1 not moved for over an hour**: work that has not moved for over an hour
 
@@ -59,7 +60,7 @@ Each tab shows a count: **Merges** counts the approved work in the merge line, a
 The **Merges** tab shows:
 
 - **Needs you**: only when something waits on you. Each item has a button straight to its card, such as **Open the sign-off** or **Open the stopped check**.
-- **Running now**: the merges being checked, and how many merge slots are busy, for example "1 of 2 merge slots busy". A check running for over an hour is marked **over an hour**.
+- **Running now**: the merges being checked, and how many are running at once, for example "1 of 2 merge slots busy" (the app calls each place for a merge a slot). A check running for over an hour is marked **over an hour**.
 - **Waiting to merge**: in the order they will go, Priority 1 work first, then the longest wait. Choose **Move to front** to put a waiting merge next in line.
 - **Recently finished**: the last three, each marked **merged** or **check failed**. Choose **Show 2 more** (or however many there are) to see the rest.
 
@@ -76,17 +77,19 @@ Each row in Waiting to merge has one state word:
 
 The row then says what is happening and who is acting. If a card holds the work, the row names the card and who raised it, with a link to open it.
 
-Work from background agents (an agent whose job title includes "Background", such as a Background Developer) lets newer ordinary work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings > Server and runner > Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
+Work from background agents (slow, low-priority jobs; an agent counts as one when its job title includes "Background", such as a Background Developer) lets newer everyday work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings > Server and runner > Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
 
 ### The landing turn
 
-While a passed change waits to land, other changes can reach main first. If they touch the same files, the change is rebuilt and checked again. A change rebuilt twice this way gets the project's **landing turn**: for up to an hour, other passed changes wait to land so it can go first. Their checks carry on meanwhile.
+A landing turn is a short head start for a change that keeps losing its place in the line.
 
-A ticket waiting behind a turn says so in its history, for example: "Merge line: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is rebuilt and checked again at once, and its history says so. You do not need to do anything.
+While a passed change waits to land (to be added to main), other changes can reach main first. If they touch the same files, the change is built again on top of the newer main and checked again. A change rebuilt twice this way gets the project's **landing turn**: for up to an hour, other passed changes wait to land so it can go first. Their checks carry on meanwhile.
+
+A ticket waiting behind a turn says so in its history, for example: "Merge line: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
 
 Two settings in the **Checks** box under **Settings > Server and runner > Limits and checks** control this. Both are on by default:
 
-- **Land passed merges when main moved elsewhere**: a passed change lands even though main moved, as long as main's newer changes touch none of its files and none of the project's dependency, build, CI or migration files. Main's own CI checks the result. Turn it off to test every change again whenever main moves.
+- **Land passed merges when main moved elsewhere**: a passed change lands even though main moved, as long as main's newer changes touch none of its files and none of the project's files that list its parts, set up its build, set up GitHub's checks or change its database. GitHub's own automatic checks then run on the result on main. Turn it off to test every change again whenever main moves.
 - **Landing turn**: how many minutes a turn lasts, from 0 to 240 (60 by default). 0 turns landing turns off. Choose **Save landing turn**.
 
 ### Wait for GitHub CI
@@ -100,9 +103,11 @@ When the merge line needs your attention, a banner shows at the top of the **Das
 | Banner | What it means | What to do |
 |---|---|---|
 | **Merges are stuck:** and a cause | Nothing is moving and someone has to act. The banner is red. | Do what its **Fix:** line says. |
-| **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one is expected to land (worked out from how long a check and the GitHub run usually take, the same figure as the Merge queue page; it says "no estimate yet" until there are enough records), and when the last one landed. The time covers only the tickets Boss Man itself is checking or merging; tickets still in review or with an agent or you are counted in the line but get no time, and the banner says so ("the other 7 are still in review or with an agent or you, so no time for those yet"). Boss Man keeps each time it gives and compares it with when those tickets really landed; if the last 10 were off by more than 15 minutes on average, the banner says "no reliable estimate yet" instead of a time. For example: "Merging, but slowly: 17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03." | Nothing. The line clears by itself. |
+| **Merging, but slowly:** | Merges land, but the line is long, so the wait is long. The banner is calm, not red. It says how many are waiting, about when the last one should land, and when the last one landed, for example "17 for Boss Man to merge, the last one expected by about 22:40, last landed 19:03". | Nothing. The line clears by itself. |
 | **Paused for a server update** | New checks wait for an update (see above). | Nothing. |
-| **Start brake off** | The merge line has grown for an hour and new starts are not held. It says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** ([Guide 4](/guides/board-and-decisions#in-progress-limits)). |
+| **Start brake off** | The start brake is a limit that holds back new work while merges pile up. The merge line has grown for an hour and no limit is set, so new starts are not held. The banner says how many merges are waiting and suggests a limit, for example "Start brake off, 24 waiting; suggested limit 12". | Choose **Open Settings** and set **Hold new starts while this many merges are waiting** ([the in-progress limits](/guides/board-and-decisions#in-progress-limits)). |
+
+How the "Merging, but slowly" time is worked out: from how long a check and the GitHub run usually take, the same figure as the Merge queue page. It says "no estimate yet" until there are enough records. The time covers only the tickets Boss Man itself is checking or merging. Tickets still in review or with an agent or you are counted in the line but get no time, and the banner says so ("the other 7 are still in review or with an agent or you, so no time for those yet"). Boss Man keeps each time it gives and compares it with when those tickets really landed. If the last 10 were off by more than 15 minutes on average, the banner says "no reliable estimate yet" instead of a time.
 
 On each ticket, Boss Man runs the check you chose for the project under **Before merging, Boss Man will**. If it passes, Boss Man merges the branch or opens a pull request, as your project is set. If you chose **Nothing: merge after review only**, it merges straight after the review.
 
@@ -119,11 +124,11 @@ When the main branch is really failing its check (main is red), new checks are *
 
 When main is not red but a marked fix for it is on its way, the banner starts "Merges are held." instead. It says how many approved tickets are held until the fix is merged and live, and links to the fix. Checks that fix main, and merges already running, carry on.
 
-When nothing is queued, the tab says "No quick checks queued." and how many slots are free.
+When nothing is queued, the tab says "No quick checks queued." and how many places to run a check are free.
 
-If a check slot is free but a queued check is not taking it, the tab says **Idle check capacity.** and which machine it is, which check and why. If it lasts 5 minutes, the CEO is told. If it lasts 30 minutes, Boss Man sends you a notification. A slot that is idle for a reason you already know about, such as a server update, is listed without the alert.
+If a place to run a check is free but a queued check is not taking it, the tab says **Idle check capacity.** and which machine it is, which check and why. If it lasts 5 minutes, the CEO is told. If it lasts 30 minutes, Boss Man sends you a notification. A free place that is idle for a reason you already know about, such as a server update, is listed without the alert.
 
-The line at the top says how many check slots are busy, for example "1 of 4 check slots busy, shared with merge checks". Quick checks and merge checks take turns on the same slots. You set the number under **Settings > Server and runner > Limits and checks**, in **Checks at once**. The tab is read-only.
+The line at the top says how many are busy, for example "1 of 4 check slots busy, shared with merge checks" (the app calls each place a slot). Quick checks and merge checks take turns in the same places. You set the number under **Settings > Server and runner > Limits and checks**, in **Checks at once**. The tab is read-only.
 
 How checks use your machine's memory and processor, and how to add a second machine for them, is in [Using checks and check workers](/guides/checks-and-check-workers#how-much-machine-power-checks-need).
 
@@ -133,15 +138,15 @@ The ticket goes back to in progress, and the agent is told which command failed.
 
 ## Your sign-off
 
-For high and critical work, a card asks whether to merge after the reviewer approves. It lists the reviews, the last quick check and how many files changed ([Guide 4](/guides/board-and-decisions#the-sign-off-card)). Choose **Approve and merge** or **Send it back**. The ticket also shows in the Your review lane on the board, and under **Needs you** on the Merge queue page.
+For high and critical work, a card asks whether to merge after the reviewer approves. It lists the reviews, the last quick check and how many files changed ([the sign-off card](/guides/board-and-decisions#the-sign-off-card)). Choose **Approve and merge** or **Send it back**. The ticket also shows in the Your review lane on the board, and under **Needs you** on the Merge queue page.
 
 ## After it goes live
 
-Some Done when lines can only be checked on the running system, such as "the health check returns 200". When you write the ticket, or later on the ticket page, tick those lines under **On a real host (checked after merge)**. The ticket page then marks them "on a real host, checked after merge". Reviewers skip these lines, so they never hold up a review.
+Some Done when lines can only be checked on the running system, such as "the web page answers". When you write the ticket, or later on the ticket page, tick those lines under **On a real host (checked after merge)**. The ticket page then marks them "on a real host, checked after merge". Reviewers skip these lines, so they never hold up a review.
 
 After the merge, the ticket stays open until each of these checks has a pass or fail:
 
-1. If the change is not live yet, the ticket waits in **Blocked**. A change to tests, the `docs/` folder, top-level notes such as `README.md`, or GitHub CI only counts as live as soon as it merges, so it never waits for a server update. The ticket page says what it waits for, such as "waiting for go-live: the server update". On the board it shows **Not counted: merged, waiting to go live**, so it does not take one of the agent's in-progress places.
+1. If the change is not live yet, the ticket waits in **Watching**, not in Blocked. A change to tests, the `docs/` folder, top-level notes such as `README.md`, or GitHub's own automatic checks only counts as live as soon as it merges, so it never waits for a server update. The ticket page says what it waits for, such as "waiting for go-live: the server update". A ticket in Watching does not take one of the agent's in-progress places.
 2. When the change is live, Boss Man moves the ticket to **In progress** and wakes the agent to make the checks.
 3. The agent reports pass or fail for each one, then closes the ticket. It cannot close it before then.
 
