@@ -120,26 +120,26 @@ describe("urgent and moved-to-front quick checks (BOS-1519)", () => {
     return { ticketId: t!.id, jobId: job.id };
   }
 
-  it("an urgent quick check queued just now sorts ahead of older aged quick checks and ordinary merges", async () => {
+  // BOS-3932: a merge check starts before every other pre-review check; urgency now ranks only among the pre-review checks.
+  it("an urgent quick check goes first among the quick checks, but after a queued merge", async () => {
     const s = await setup();
     const aged1 = await quick(s, { minutesAgo: 40 });
     const aged2 = await quick(s, { minutesAgo: 20 });
     const merge = await s.merge({ minutesAgo: 30 });
     const fresh = await quick(s, { minutesAgo: 1 });
     const urgent = await quick(s, { minutesAgo: 0, urgent: true });
-    // Urgent joins the with-merges group at once and is top tier there; the fresh ordinary one keeps DR-056's place, last.
-    expect(await s.order()).toEqual([urgent.ticketId, aged1.ticketId, merge.ticketId, aged2.ticketId, fresh.ticketId]);
-    // Clearing urgency puts it back below the aged group until it ages itself (it was queued after `fresh`).
+    expect(await s.order()).toEqual([merge.ticketId, urgent.ticketId, aged1.ticketId, aged2.ticketId, fresh.ticketId]);
+    // Clearing urgency puts it back by its queue time (it was queued after `fresh`).
     await s.db.update(tickets).set({ urgent: false }).where(eq(tickets.id, urgent.ticketId));
-    expect(await s.order()).toEqual([aged1.ticketId, merge.ticketId, aged2.ticketId, fresh.ticketId, urgent.ticketId]);
+    expect(await s.order()).toEqual([merge.ticketId, aged1.ticketId, aged2.ticketId, fresh.ticketId, urgent.ticketId]);
   });
 
-  it("ordinary quick checks keep DR-056's order: fresh ones wait below the aged ones", async () => {
+  it("ordinary quick checks follow the merges, oldest first", async () => {
     const s = await setup();
     const fresh = await quick(s, { minutesAgo: 2 });
     const aged = await quick(s, { minutesAgo: 15 });
     const merge = await s.merge({ minutesAgo: 12 });
-    expect(await s.order()).toEqual([aged.ticketId, merge.ticketId, fresh.ticketId]);
+    expect(await s.order()).toEqual([merge.ticketId, aged.ticketId, fresh.ticketId]);
   });
 
   it("Move to front puts a queued quick check next, and logs it as a quick check", async () => {
@@ -147,10 +147,10 @@ describe("urgent and moved-to-front quick checks (BOS-1519)", () => {
     const aged = await quick(s, { minutesAgo: 30 });
     const merge = await s.merge({ minutesAgo: 25 });
     const fresh = await quick(s, { minutesAgo: 1 });
-    expect(await s.order()).toEqual([aged.ticketId, merge.ticketId, fresh.ticketId]);
+    expect(await s.order()).toEqual([merge.ticketId, aged.ticketId, fresh.ticketId]);
     const moved = await s.q.moveToFront(s.co.id, fresh.ticketId, "Sam", "needed now");
     expect(moved?.id).toBe(fresh.jobId);
-    expect(await s.order()).toEqual([fresh.ticketId, aged.ticketId, merge.ticketId]);
+    expect(await s.order()).toEqual([fresh.ticketId, merge.ticketId, aged.ticketId]);
     const rows = (await s.q.list(s.co.id)).rows;
     expect(rows.find((r) => r.ticketId === fresh.ticketId)!.why).toBe("moved to front by Sam");
     const log = await s.db.select().from(activity).where(eq(activity.ticketId, fresh.ticketId));
@@ -171,21 +171,21 @@ describe("urgent and moved-to-front quick checks (BOS-1519)", () => {
     expect(await s.q.moveToFront(s.co.id, q1.ticketId, "Sam")).toBeNull();
   });
 
-  // BOS-2105: a full pre-review check (request_check scope full) was never in the with-merges group, so it waited behind every
-  // merge and aged quick check however long it had waited, and urgency did nothing. It now ages and ranks like a quick check.
-  it("a full pre-review check ages into the merge line, and an urgent one joins it at once", async () => {
+  // BOS-2105: a full pre-review check (request_check scope full) ranks like a quick check among the pre-review checks.
+  // BOS-3932: and, like them, after every merge.
+  it("a full pre-review check ranks with the quick checks, after the merges, and an urgent one first among them", async () => {
     const s = await setup();
     const merge = await s.merge({ minutesAgo: 20 });
     const agedQuick = await quick(s, { minutesAgo: 15 });
     const full = await quick(s, { minutesAgo: 30, scope: "full" });
     const fresh = await quick(s, { minutesAgo: 1 });
-    // Waited 30 minutes: it sorts by queue time with the merges, ahead of the newer merge and aged quick check.
-    expect(await s.order()).toEqual([full.ticketId, merge.ticketId, agedQuick.ticketId, fresh.ticketId]);
-    // Queued just now and not urgent: it waits below the aged group, as a fresh quick check does.
-    await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, full.jobId));
+    // Waited 30 minutes: ahead of the newer quick checks, behind the merge.
+    expect(await s.order()).toEqual([merge.ticketId, full.ticketId, agedQuick.ticketId, fresh.ticketId]);
+    // Queued a minute ago and not urgent: it waits after the aged quick check, as a fresh one does.
+    await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 30_000) }).where(eq(checkJobs.id, full.jobId));
     expect((await s.order()).slice(0, 2)).toEqual([merge.ticketId, agedQuick.ticketId]);
-    // Urgent: top tier in the with-merges group from the moment it is queued.
+    // Urgent: top tier among the pre-review checks, still behind the merge.
     await s.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, full.ticketId));
-    expect(await s.order()).toEqual([full.ticketId, merge.ticketId, agedQuick.ticketId, fresh.ticketId]);
+    expect(await s.order()).toEqual([merge.ticketId, full.ticketId, agedQuick.ticketId, fresh.ticketId]);
   });
 });
