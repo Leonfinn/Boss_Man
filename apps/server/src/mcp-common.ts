@@ -235,6 +235,16 @@ export const unbackedPromiseHeld = (sentence: string) =>
 /** What a CEO's chat reply gets under it when it promises follow-up work with no ticket behind it. The reply is already the run's closing message, so it is not held (BOS-3550). */
 export const UNBACKED_PROMISE_CHAT_NOTE = "Boss Man check: this reply promises later work, but this run created no ticket and the reply names none, so nothing yet makes it happen. Ask for a ticket, or have the CEO create one.";
 
+/** The same note once the CEO has been woken to file the ticket (BOS-3565). Starts like the plain one. */
+export const UNBACKED_PROMISE_CHAT_NOTE_WOKEN = "Boss Man check: this reply promises later work, but this run created no ticket and the reply names none, so nothing yet makes it happen. Boss Man has woken the CEO to file the ticket.";
+
+/** BOS-3565: the wake that tells the CEO its closed chat reply promised work no ticket backs. Placed in wake-classes.ts (waiting, immediate). */
+export const UNBACKED_PROMISE_REASON = "unbacked promise";
+
+/** What the woken CEO reads: the promise sentence in its own words, and what to do. */
+export const unbackedPromiseWakeNote = (sentence: string) =>
+  `Your last chat reply to the owner promised later work ("${sentence}"), but that run created no ticket and the reply named none, so nothing makes the work happen. Create the ticket now with create_ticket for what you promised (right project, assignee, size and criteria as usual), then end your run. Do not write to the owner again unless the ticket changes what they were told. If the sentence was not a promise (a description, a quote, something already done), do nothing and end your run.`;
+
 /** One line per criterion with the author's verdict, the after-merge ones marked so they read as skippable (DR-024 #5). */
 export function criterionLines(criteria: readonly Criterion[], note: string | null): string[] {
   return readVerdicts(criteria, note).map((r, i) => `- [${r.verdict ?? "not reported"}] ${r.criterion}${isAfterMerge(criteria[i]!) ? " (checked after merge; don't fail the review on it)" : ""}`);
