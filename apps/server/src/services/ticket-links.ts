@@ -55,6 +55,7 @@ export { ticketBlockerOpenSql } from "./blocker-sql.js";
  * `mergeCommit` before `closeAfterMerge` sets `mergedAt` and releases dependents), so `now`; otherwise `stateChangedAt`.
  */
 export async function lastBlockerFinishedAt(db: Db, ticketIds: string[], now: Date): Promise<Map<string, Date>> {
+  // not state: a local built and returned per call.
   const out = new Map<string, Date>();
   if (!ticketIds.length) return out;
   const rows = await db
