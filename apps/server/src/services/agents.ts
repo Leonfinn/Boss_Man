@@ -15,7 +15,7 @@ import { shrinkPicture } from "./picture-shrink.js";
 import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
-import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
+import { coverageFromRows, pendingPrices, type PricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
 
 export class AgentError extends Error {
@@ -785,7 +785,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
         .from(runs)
         .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`))
         .groupBy(runs.agentId, runs.costCheck, runs.model);
-      const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId));
+      const pending = await pendingPrices(db); // BOS-3485: prices being looked up read "price being looked up", not "no price known"
+      const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId), pending);
       return rows
         .map(({ a, funding, fundingKind }) => {
           const working = live.find((r) => r.agentId === a.id && isWorkingRun(r));

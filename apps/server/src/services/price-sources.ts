@@ -209,13 +209,13 @@ export const PAGE_TIMEOUT_MS = 10_000;
  * Reads one fixed https address with a time limit and a size limit, sending nothing but a plain GET (no key, no cookie).
  * A redirect to another host is refused: the address that answered must be the one asked.
  */
-export const fetchPage: Fetcher = async (url) => {
+export const makeFetchPage = (fetchImpl?: typeof fetch): Fetcher => async (url) => {
   const u = new URL(url);
   if (u.protocol !== "https:") throw new PriceSourceError(`${url} is not https`);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), PAGE_TIMEOUT_MS);
   try {
-    const res = await fetch(url, { signal: ctl.signal, headers: { "user-agent": "Boss-Man price reader", accept: "text/html,text/markdown,application/json" }, redirect: "follow" });
+    const res = await (fetchImpl ?? fetch)(url, { signal: ctl.signal, headers: { "user-agent": "Boss-Man price reader", accept: "text/html,text/markdown,application/json" }, redirect: "follow" });
     if (new URL(res.url || url).hostname !== u.hostname) throw new PriceSourceError(`${u.hostname} sent the request to another host`);
     if (!res.ok) throw new PriceSourceError(`${u.hostname} answered ${res.status}`);
     const length = Number(res.headers.get("content-length") ?? 0);
@@ -231,3 +231,6 @@ export const fetchPage: Fetcher = async (url) => {
     clearTimeout(timer);
   }
 };
+
+/** The reader over the global fetch (read at call time, so a test's stub is seen). */
+export const fetchPage: Fetcher = makeFetchPage();

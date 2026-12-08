@@ -5,7 +5,7 @@
 import { and, desc, eq, gt, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, priceKey, priceProviderOf, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, runs, settings, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, fundingSources, modelPrices, runs, settings, tickets } from "../db/schema.js";
 import { fetchedPriceFor, modelPriceRow } from "./model-price-read.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
@@ -390,7 +390,22 @@ export type PricedCoverage = {
   unpricedModels: string[];
   /** The unpriced runs' tokens, so a subscription card can still say how much work they were. */
   unpricedTokens: number;
+  /**
+   * BOS-3485: those of `unpricedModels` whose published price is being looked up now (a lookup failed and will be
+   * retried), so the screens say "price being looked up" and not "no price known". Missing from an older server.
+   */
+  lookingUp?: string[];
 };
+
+/** The prices whose lookup is pending (provider and key), read once per request and handed to `coverageFromRows`. */
+export type PendingPrices = ReadonlyArray<{ provider: string; model: string }>;
+
+export async function pendingPrices(db: Pick<Db, "select">): Promise<PendingPrices> {
+  return db.select({ provider: modelPrices.provider, model: modelPrices.model }).from(modelPrices).where(eq(modelPrices.status, "pending"));
+}
+
+/** Whether a run's model (as the run recorded it) is one of the prices being looked up. */
+export const isLookingUp = (model: string, pending: PendingPrices): boolean => pending.some((p) => priceKey(p.provider, model) === p.model);
 
 /**
  * The coverage of a run-derived money total (BOS-3381): runs, the priced/unpriced split, the unpriced models and their
@@ -405,14 +420,14 @@ export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Pro
     .from(runs)
     .where(where)
     .groupBy(runs.model, runs.costCheck);
-  return coverageFromRows(rows);
+  return coverageFromRows(rows, rows.some((r) => isUnpricedCheck(r.check)) ? await pendingPrices(db) : []);
 }
 
 /**
  * The same coverage from rows already grouped by `(model, costCheck)` with a count and token sum, so a caller that reads
  * many groups in one query (the Agents page, one row per agent and check) can still use the one rule instead of a copy.
  */
-export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>): PricedCoverage {
+export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>, pending: PendingPrices = []): PricedCoverage {
   const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
   for (const r of rows) {
     const n = Number(r.n);
@@ -426,6 +441,9 @@ export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; che
     }
   }
   out.unpricedModels.sort();
+  // BOS-3485: only added when a model's price is being looked up, so every other figure keeps its old shape.
+  const looking = out.unpricedModels.filter((m) => isLookingUp(m, pending));
+  if (looking.length) out.lookingUp = looking;
   return out;
 }
 

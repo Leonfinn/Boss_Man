@@ -419,7 +419,90 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     return db.select().from(modelPrices).where(isNotNull(modelPrices.heldInputPerM)).orderBy(desc(modelPrices.heldAt));
   }
 
-  return { ensure, beforeRunEvent, retryDue, sweepUnpriced, refreshAll, refreshIfDue, tick, decideHeld, list, listHeld };
+  /** What the Funding page's "Prices used" fold shows: each price with its source and times, and when the daily read last ran. */
+  async function view(): Promise<ModelPricesView> {
+    const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PRICE_REFRESH_KEY));
+    const at = (last?.value as { at?: string } | undefined)?.at;
+    return { refreshedAt: at && Number.isFinite(Date.parse(at)) ? at : null, prices: (await list()).map(priceView) };
+  }
+
+  return { ensure, beforeRunEvent, retryDue, sweepUnpriced, refreshAll, refreshIfDue, tick, decideHeld, list, listHeld, view };
+}
+
+export type ModelPriceView = {
+  provider: string;
+  providerName: string;
+  model: string;
+  /** "applied" (in use), "held" (a new price waits for the CEO), "pending" (being looked up), "failed" (no price known). */
+  status: "applied" | "held" | "pending" | "failed";
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  /** The address the price was read from and what kind of source it is. */
+  source: string | null;
+  sourceKind: string | null;
+  fetchedAt: string | null;
+  lastCheckedAt: string | null;
+  /** A newer price that moved by more than 2x and was not applied. */
+  held: { input: number; output: number; source: string | null; at: string | null } | null;
+  lastError: string | null;
+  nextTryAt: string | null;
+};
+export type ModelPricesView = { refreshedAt: string | null; prices: ModelPriceView[] };
+
+const iso = (d: Date | null) => (d ? d.toISOString() : null);
+
+export function priceView(r: Row): ModelPriceView {
+  return {
+    provider: r.provider,
+    providerName: providerLabel(r.provider),
+    model: r.model,
+    status: r.status as ModelPriceView["status"],
+    input: r.inputPerM,
+    output: r.outputPerM,
+    cacheRead: r.cacheReadPerM,
+    source: r.sourceUrl ? sourceLabel(r.sourceUrl) : null,
+    sourceKind: r.sourceKind,
+    fetchedAt: iso(r.fetchedAt),
+    lastCheckedAt: iso(r.lastCheckedAt),
+    held: r.heldInputPerM !== null && r.heldOutputPerM !== null ? { input: r.heldInputPerM, output: r.heldOutputPerM, source: r.heldSourceUrl ? sourceLabel(r.heldSourceUrl) : null, at: iso(r.heldAt) } : null,
+    lastError: r.lastError,
+    nextTryAt: iso(r.nextTryAt),
+  };
 }
 
 export type ModelPrices = ReturnType<typeof modelPricesService>;
+
+/** The companies whose runs in the last 30 days used this price's model on a dollar-measured source: the ones a held price concerns. */
+export async function companiesUsingPrice(db: Db, price: { provider: string; key: string }): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ companyId: runs.companyId, model: runs.model, provider: fundingSources.provider })
+    .from(runs)
+    .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+    .where(and(inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(Date.now() - 30 * 86_400_000)), isNotNull(runs.model)))
+    .limit(2000);
+  const out = new Set<string>();
+  for (const r of rows) {
+    if (!r.model) continue;
+    const provider = priceProviderOf(r.provider, r.model);
+    if (provider === price.provider && priceKey(provider, r.model) === price.key) out.add(r.companyId);
+  }
+  return [...out];
+}
+
+const perM = (n: number) => `$${Number(n.toFixed(4))}`;
+
+/** The CEO's card for a held price (one per company, provider and model; a repeat folds into it). */
+export function heldPriceCard(companyId: string, h: PriceHeld): Record<string, unknown> {
+  const was = h.previous ? `${perM(h.previous.input)} in / ${perM(h.previous.output)} out` : "no earlier figure";
+  return {
+    companyId,
+    kind: "price_change_held",
+    question: `${providerLabel(h.provider)}'s published price for ${h.key} moved by more than 2x: it was ${was} per million tokens (${h.previousFrom}) and ${sourceLabel(h.sourceUrl)} now says ${perM(h.proposed.input)} in / ${perM(h.proposed.output)} out. Boss Man did not apply it: runs are still costed at the old price, so the figures stay as they were. Check the provider's page, then decide with the model_prices tool: action "apply" puts the new price in use and costs any unpriced runs at it, action "keep" leaves the old price (the same figure is not held again). No action is needed from the owner. This closes by itself once you have decided, or the provider's price comes back within 2x.`,
+    from: "ceo",
+    why: "a price that jumped by more than 2x is more likely a misreading of the page than a real change, so the CEO checks it before it changes any cost figure",
+    dedupeKey: `price-held:${h.provider}:${h.key}`,
+    clearWhen: [{ kind: "priceHeldGone", provider: h.provider, model: h.key }],
+    context: { type: "question" },
+  };
+}

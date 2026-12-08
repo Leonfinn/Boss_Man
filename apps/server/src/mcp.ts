@@ -96,6 +96,8 @@ import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
 import { registerAgentSetup } from "./mcp-agent-setup.js";
 import { registerCompanySettings } from "./mcp-company-settings.js";
+import { registerModelPrices } from "./mcp-model-prices.js";
+import type { ModelPrices } from "./services/model-prices.js";
 import type { Embedder } from "./services/wiki-semantic.js";
 
 export { TREE_REASON, TREE_ROOT_LINE };
@@ -211,6 +213,8 @@ export type Services = {
   afterHoldRelease?: (hold: OwnerHold) => Promise<string | null>;
   /** The company's embedder for owner-answer meaning search (BOS-1593); absent or null: word search alone. */
   ownerAnswerEmbedder?: (companyId: string) => Promise<Embedder | null>;
+  /** BOS-3485: the CEO's `model_prices` tool decides a held price; absent where model prices are not wired. */
+  modelPrices?: Pick<ModelPrices, "listHeld" | "decideHeld">;
   /** The company's embedder for meaning search over tickets and the CEO's advice (BOS-2116); absent or null: word search alone. */
   ticketEmbedder?: (companyId: string) => Promise<Embedder | null>;
   /** security_alert (BOS-1931) and github_reply (BOS-1933): the GitHub watcher's service, which makes the GitHub call; absent: the tools aren't registered. */
@@ -276,6 +280,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerGithubReply(server, services.githubWatch, scope);
   registerPermissionReport(server, db, scope);
   registerCompanySettings(server, db, scope);
+  if (services.modelPrices) registerModelPrices(server, db, services.modelPrices, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
   return server;

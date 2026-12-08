@@ -789,7 +789,8 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     async unpricedRuns(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
       const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
-      return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
+      // BOS-3485: the models whose price is being looked up now are named apart, so the card says "price being looked up".
+      return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens, ...(c.lookingUp ? { lookingUp: c.lookingUp } : {}) };
     },
 
     /**
