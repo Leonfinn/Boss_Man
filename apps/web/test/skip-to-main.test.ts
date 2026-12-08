@@ -47,6 +47,29 @@ async function firstTab(page: Page) {
   });
 }
 
+/**
+ * BOS-3979: wait until the app has finished swapping pages, so the next Tab is measured on the settled page and not mid
+ * render. A lazy page (BOS-1843) shows a PageLoading placeholder ("Loading…", role="status") in `main` until its chunk
+ * has loaded and React has mounted it; that placeholder and the page's own remount (its key changes on a route move) are
+ * the gap a fixed sleep used to guess at. Resolve only when the placeholder is gone and both the page and the shell's
+ * skip link are in the DOM, then one animation frame so the browser has painted the new page.
+ */
+async function settled(page: Page) {
+  await page.waitForFunction(
+    () => {
+      const main = document.getElementById("main-content");
+      if (!main || !document.querySelector("a.skip-link")) return false;
+      // The Suspense placeholder a lazy page (BOS-1843) draws while its chunk loads is a role="status" saying "Loading…".
+      // While one is inside the page, or nothing has rendered into it yet, the page is still swapping.
+      const loading = Array.from(main.querySelectorAll('[role="status"]')).some((el) => /^Loading/.test((el.textContent ?? "").trim()));
+      return !loading && main.childElementCount > 0;
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+}
+
 /** Which element has focus, as a short label, and whether it is inside the page (main) rather than the menu (nav). */
 async function focusWhere(page: Page) {
   return page.evaluate(() => {
@@ -124,22 +147,27 @@ describe.skipIf(skip)("BOS-3624 Skip to main content (rendered on the real page)
       } finally {
         await page.close();
       }
-    }, 60_000);
+    }, 120_000);
   }
 
   it("works on a ticket page and on Settings as well as the board", async () => {
-    for (const hash of ["#/tickets/t1", "#/settings/c1"]) {
-      const page = await openApp(browser!, server!, { width: 1667, height: 724, sideCollapsed: false, hash: "#board/p1" });
-      try {
+    // One page for both routes: the skip link and the shell live outside the page, so they survive the hash move, and
+    // opening the board once instead of twice halves this test's time on a slow runner (BOS-3979). Both routes still
+    // check the first Tab is the skip link; only the page swaps between them.
+    const page = await openApp(browser!, server!, { width: 1667, height: 724, sideCollapsed: false, hash: "#board/p1" });
+    try {
+      for (const hash of ["#/tickets/t1", "#/settings/c1"]) {
         await page.evaluate((h: string) => (window.location.hash = h), hash);
-        await page.waitForTimeout(400);
+        // BOS-3979: the old `waitForTimeout(400)` pressed Tab before the lazy ticket/settings page had mounted on a slow
+        // GitHub `check` runner, so the first Tab didn't land on the skip link. Wait for the page to actually settle.
+        await settled(page);
         const skipEl = await firstTab(page);
         expect(skipEl?.text, `${hash}: first Tab is the skip link`).toBe("Skip to main content");
-      } finally {
-        await page.close();
       }
+    } finally {
+      await page.close();
     }
-  }, 60_000);
+  }, 120_000);
 
   it("adds nothing to the page: the board paints the same with the link present", async () => {
     const page = await openApp(browser!, server!, { width: 1667, height: 724, sideCollapsed: false, hash: "#board/p1" });
@@ -162,5 +190,5 @@ describe.skipIf(skip)("BOS-3624 Skip to main content (rendered on the real page)
     } finally {
       await page.close();
     }
-  }, 60_000);
+  }, 120_000);
 });
