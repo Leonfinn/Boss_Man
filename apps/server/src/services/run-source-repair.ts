@@ -165,6 +165,7 @@ export async function repairRunSourcesOnce(db: Db, log: (message: string) => voi
  * stranded run is not silent. Without an `alert` hook it is only logged.
  */
 async function raiseStrandedNote(stranded: MovedRun[], log: (m: string) => void, alert?: RepairAlert): Promise<void> {
+  // not state: a local grouping for this one pass over the stranded runs, not kept between calls.
   const byCompany = new Map<string, MovedRun[]>();
   for (const r of stranded) if (r.companyId) byCompany.set(r.companyId, [...(byCompany.get(r.companyId) ?? []), r]);
   for (const [companyId, rows] of byCompany) {
