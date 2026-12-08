@@ -17,7 +17,7 @@ import { priorityGroup } from "./priority-group.js";
 import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
-import { leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
+import { atWords, leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
 import { sh, step, type HostFacts, type SelfDeployFacts } from "./steps.js";
 import { getHold, runnerCardHold } from "./maintenance.js";
 import { stampCardEnd } from "./card-end.js";
@@ -95,11 +95,13 @@ const Available = z.object({
 });
 export type Available = z.infer<typeof Available>;
 
+export const DEPLOY_STATUS_RESULTS = ["running", "deployed", "nothing_new", "rejected", "failed", "partial", "rolled_back"] as const;
+
 const Status = z.object({
   id: z.string(),
   // "restart": the Settings button (BOS-647), a fresh copy of the commit that already runs.
   target: z.enum(["server", "runner", "restart"]),
-  result: z.enum(["running", "deployed", "nothing_new", "rejected", "failed", "partial", "rolled_back"]),
+  result: z.enum(DEPLOY_STATUS_RESULTS),
   message: z.string(),
   from_commit: z.string(),
   to_commit: z.string(),
@@ -114,6 +116,68 @@ const Status = z.object({
   runner_changed: z.string().optional(),
 });
 export type DeployStatus = z.infer<typeof Status>;
+
+/** BOS-3980: plain-words outcome for each deploy result the server stores (never a raw enum code). */
+export const DIAGNOSIS_RESULT_WORDS: Record<DeployStatus["result"], string> = {
+  rolled_back: "was switched back",
+  partial: "only half finished",
+  failed: "failed",
+  rejected: "was refused",
+  nothing_new: "made no change",
+  running: "did not finish",
+  deployed: "had a problem",
+};
+
+/** BOS-3980: plain title for the diagnosis ticket Boss Man opens after a broken update (no result code, no commit code). */
+export function diagnosisTitle(target: "server" | "runner", result: DeployStatus["result"]): string {
+  const what = target === "server" ? "server update" : "runner update";
+  return `Find out why the ${what} ${DIAGNOSIS_RESULT_WORDS[result]}`;
+}
+
+/** BOS-3980: plain-words title for an update notification, naming the update by what is in it or when it ran; a short code may follow once as a detail. */
+export function updateNoticeTitle(s: DeployStatus, ctx?: DecisionContext): string {
+  const what = s.target === "runner" ? "The runners" : "Boss Man";
+  const kind = s.target === "runner" ? "runner update" : "server update";
+  const whenMs = Date.parse(s.ended || s.started);
+  const when = Number.isFinite(whenMs) ? atWords(new Date(whenMs)) : null;
+  const code = s.to_commit ? short(s.to_commit) : null;
+  const newer = ctx?.type === "self_deploy" && s.target === "server" && !!s.to_commit && s.to_commit !== ctx.commit;
+  const count =
+    ctx?.type === "self_deploy" && !newer
+      ? (ctx.update?.total || ctx.changes?.length || ctx.tickets?.length || 0)
+      : 0;
+  const described =
+    count > 0
+      ? `${kind} with ${count} ${count === 1 ? "change" : "changes"}`
+      : when
+        ? `${kind} from ${when}`
+        : kind;
+  if (s.target === "restart") {
+    if (s.result === "rejected") return "Restart refused";
+    const detail = when ? `${when}${code ? `, ${code}` : ""}` : `current version${code ? `, ${code}` : ""}`;
+    if (s.result === "deployed") return `Boss Man restarted (${detail})`;
+    if (s.result === "rolled_back") return `Restart switched back (${detail})`;
+    return `Restart failed (${detail})`;
+  }
+  if (s.target === "runner" && s.result === "rejected") {
+    const detail = when ? `${when}${code ? `, ${code}` : ""}` : `current version${code ? `, ${code}` : ""}`;
+    return `Runner update not started (${detail})`;
+  }
+  if (s.result === "deployed" && s.target === "runner") {
+    const detail = count > 0 ? `${count} ${count === 1 ? "change" : "changes"}` : when ?? "current version";
+    return `New runner image ready (${detail}${code ? `, ${code}` : ""}); update waiting for runs to finish`;
+  }
+  if (s.result === "deployed") {
+    if (count > 0) return `${what} updated with ${count} ${count === 1 ? "change" : "changes"}${code ? ` (${code})` : ""}`;
+    if (when) return `${what} updated (${when}${code ? `, ${code}` : ""})`;
+    return `${what} updated (${kind}${code ? `, ${code}` : ""})`;
+  }
+  if (s.result === "nothing_new") return `${what} was already up to date`;
+  if (s.result === "rejected") return `Update refused: ${described}${code ? ` (${code})` : ""}`;
+  if (s.result === "rolled_back") return `Update failed: ${described} was switched back${code ? ` (${code})` : ""}`;
+  if (s.result === "partial") return `Update failed: ${described} only half finished${code ? ` (${code})` : ""}`;
+  return `Update failed: ${described}${code ? ` (${code})` : ""}`;
+}
 
 /** outbox/staging-lane.json (BOS-1472): whether the host's staging lane is on. The shell writes every value as a string. */
 const StagingLane = z.object({ configured: z.string(), /** The repository the staging checkout follows (credentials dropped): only a company whose project is this repository may use the lane. */ origin: z.string().optional() });
@@ -400,8 +464,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     try {
       const ceo = await homeCeo();
       if (!ceo || !deps.wake) return "";
-      const what = s.target === "server" ? "server update" : "runner update";
-      const how = s.result === "rolled_back" ? "was switched back" : s.result === "partial" ? "only half finished" : "failed";
+      const targetKind: "server" | "runner" = s.target === "server" ? "server" : "runner";
+      const what = targetKind === "server" ? "server update" : "runner update";
+      const how = DIAGNOSIS_RESULT_WORDS[s.result];
+      const whenMs = Date.parse(s.ended || s.started);
+      const when = atWords(Number.isFinite(whenMs) ? new Date(whenMs) : hold.createdAt);
       const hostNames = (await deps.hosts?.().catch(() => []))?.map((h) => h.name).filter(Boolean) ?? [];
       const facts = [
         `What: the ${what} ${s.target === "server" ? "to" : "built from"} ${s.to_commit || "an unknown commit"} ${how} (result "${s.result}").`,
@@ -417,14 +484,19 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const projectId = await diagnosisProject(ceo.companyId);
         const who = await diagnoser(ceo.companyId, ceo);
         if (projectId) {
+          // BOS-3980: plain owner paragraph first; all internal names, tool instructions, full commits and ISO times below "For the agent:".
+          const ownerPara = `The ${what} ${how} on ${when}. Boss Man opened this ticket by itself and is holding the next ${what} card until we know why it happened and whether trying again is safe. Nothing is needed from you right now.`;
           const body = [
+            ownerPara,
+            "",
+            "For the agent:",
             `Boss Man opened this ticket by itself: the ${what} ${how}, and the next ${what} card is held off the owner's queue until the cause is known. The Updates panel names you and this ticket, and says work has started only once your run has.`,
             "",
             facts,
             "",
             `Do: read server_status, find the cause, and release the hold with the deploy tool (action release_hold, outcome retry_safe or do_not_retry, ownerText in plain words for the owner). You may release it because this ticket is linked to the hold. Tell the owner on this ticket what went wrong.`,
           ].join("\n");
-          const t = await deps.createTicket(projectId, { title: `Diagnose the failed ${what} (${short(s.to_commit || hold.commit)}, ${s.result})`, body, assigneeAgentId: who.id, urgent: true, risk: "medium", state: "ready" });
+          const t = await deps.createTicket(projectId, { title: diagnosisTitle(targetKind, s.result), body, assigneeAgentId: who.id, urgent: true, risk: "medium", state: "ready" });
           // Linked only if nothing linked it meanwhile (the CEO's link_hold wins).
           if (await linkNewDiagnosis(db, hold.id, t.id)) ticketId = t.id;
           else ticketId = (await currentHold(db, hold.subject as HoldSubject))?.ticketId ?? t.id;
@@ -988,10 +1060,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
     if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
-    // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt. BOS-3720: on a
+    // BOS-835 / BOS-3980: merge checks run in the runner, so they keep the old code until the runners are rebuilt. BOS-3720: on a
     // one-click Deploy card the question's own "Choose … after the trial" sentence says this, so it isn't repeated here
     // (and never "Boss Man asks you about it after this update's trial", which was the misleading line the owner saw).
-    if (infra && a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
+    if (infra && a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where merge checks run. Until you ${RUNNER_STEP}, merge checks keep running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -1042,7 +1114,13 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
     const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...((infra ? a?.runnerChanged : deployRunnersNeeded) && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
-    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${infra && a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
+    const changeCount = update?.total ?? 0;
+    const ready =
+      changeCount > 0
+        ? `${changeCount} ${changeCount === 1 ? "change is" : "changes are"} ready${migrations ? ` (including ${migrations} database migration${migrations === 1 ? "" : "s"})` : ""}`
+        : n > 0
+          ? `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}`
+          : "An update is ready";
     // The heading is the card's first paragraph, so the card, its phone push and the CEO's view all lead with it.
     const lead = urgent ? `${urgent.heading}.\n\n` : "";
     // The tickets this update carries, in the owner's words (BOS-683, DR-036): the new card lists them, so
@@ -1055,10 +1133,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       lead +
       holdLead +
       (target === "runner"
-        ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
+        ? `Update the runners now?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
-          ? `Apply update ${short(commit)} on the machine that runs Boss Man?\n\nPressing Approve doesn't change anything yet: it puts the commands on your queue as the next card, and you run them on that machine yourself.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
-          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${deployRunnersNeeded ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Choose "${DEPLOY_AND_RUNNERS}" to have Boss Man start that by itself once this update's trial is over, so you don't have to come back for it.` : "\n\nRunners don't need updating for this one."}`);
+          ? `Apply this update on the machine that runs Boss Man?\n\nPressing Approve doesn't change anything yet: it puts the commands on your queue as the next card, and you run them on that machine yourself (version ${short(commit)}).${pair.afterPhone ? ` This is for after the phone update: deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
+          : `Update Boss Man now? ${ready}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${deployRunnersNeeded ? `\n\nAfter this, ${RUNNER_STEP}: merge checks keep running the old code until you do. Choose "${DEPLOY_AND_RUNNERS}" to have Boss Man start that by itself once this update's trial is over, so you don't have to come back for it.` : "\n\nRunners don't need updating for this one."}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
@@ -1090,7 +1168,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       // approval of an older card would still deploy the newest checked commit, but two cards for one update only confuse.)
       // Free each one's dedupe key, as every other withdraw does, or a later offer for the same commit is silently dropped (Freddy).
       // BOS-739: each leaves a notice where it was, naming this card to follow instead.
-      const label = infra ? `Apply update ${short(commit)} on the machine that runs Boss Man` : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}`;
+      const label = infra ? "Apply this update on the machine that runs Boss Man" : "Update Boss Man now";
       // BOS-2783: a hand card whose server part is live already isn't covered by the newer card's code alone: its notice
       // says which of its steps outside the server are still to do (they are on their own card), or that none are.
       // BOS-2901: a phone card and the hand card that follows it are two cards for one stretch of main, kept side by side.
@@ -1117,7 +1195,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         .from(decisions)
         .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'owner_todo'`, sql`${decisions.context}->>'target' = 'server'`));
       const includes = carried.length ? ` It includes ${carried.join("; ")}.` : "";
-      const newerLabel = `Apply update ${short(commit)} on the machine that runs Boss Man`;
+      const newerLabel = "Apply this update on the machine that runs Boss Man";
       for (const t of todos) {
         const c = t.context as Extract<DecisionContext, { type: "owner_todo" }>;
         // A phone card is for an earlier commit than the hand to-do it sits beside: it does not cover it (BOS-2901).
@@ -1608,20 +1686,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // The host writes an empty id when it refused a file it could not read.
     const [d] = z.string().uuid().safeParse(s.id).success ? await db.select().from(decisions).where(eq(decisions.id, s.id)) : [];
     const ctx = d?.context as DecisionContext | undefined;
-    const what = s.target === "runner" ? "The runners" : "Boss Man";
-    // A runner "deploy" now only builds the image and asks for the drain; the swap's own result is reported by the drain (maintenance.ts).
-    // A refused runner update is not a failure and needs nothing from the owner (the message says why): a quiet note, not a flag.
     const runnerRefused = s.target === "runner" && s.result === "rejected";
-    const restart = s.target === "restart";
-    const title = restart
-      ? s.result === "deployed"
-        ? `Boss Man restarted (${short(s.to_commit)})`
-        : s.result === "rejected"
-          ? "Restart refused"
-          : s.result === "rolled_back"
-            ? `Restart switched back (${short(s.to_commit)})`
-            : `Restart failed (${short(s.to_commit)})`
-      : runnerRefused ?`Runner update not started (${short(s.to_commit)})` : s.result === "deployed" && s.target === "runner" ? `New runner image ready (${short(s.to_commit)}); update waiting for runs to finish` : s.result === "deployed" ? `${what} updated to ${short(s.to_commit)}` : s.result === "nothing_new" ? `${what} was already up to date` : `Update ${s.result === "rejected" ? "refused" : "failed"}: ${short(s.to_commit)}`;
+    const title = updateNoticeTitle(s, ctx);
     const changes = s.result === "deployed" && ctx?.type === "self_deploy" ? (ctx.changes ?? []) : [];
     // BOS-753: a newer checked commit than the card's went out, so the card's list is only part of what changed.
     const newer = ctx?.type === "self_deploy" && s.target === "server" && !!s.to_commit && s.to_commit !== ctx.commit;
@@ -2302,7 +2368,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         if (r) {
           // BOS-739: leave a notice where the card was, so an owner part-way through its steps knows why
           // it closed (the update went live by itself), and its steps stay readable with it.
-          await leaveClosedNotice(db, r.id, liveNotice({ commit: a.deployed, liveAt, steps: ctx.steps, now: new Date(), ...(left ? { left } : {}) }), { notify: deps.notify });
+          const changeCount = ctx.update?.total ?? 0;
+          const label = changeCount > 0 ? `${changeCount} ${changeCount === 1 ? "change" : "changes"}` : undefined;
+          await leaveClosedNotice(db, r.id, liveNotice({ commit: a.deployed, liveAt, ...(label ? { label } : {}), steps: ctx.steps, now: new Date(), ...(left ? { left } : {}) }), { notify: deps.notify });
           cleared++;
         }
       }
@@ -2376,7 +2444,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         const cards = await openFor("server");
         // BOS-2783: a hand card's notice says which of its steps outside the server are still to do, or that none are.
         const left = cards.some((d) => (d.context as SelfDeployContext).infra) ? await handLeftNote(a) : undefined;
-        for (const d of cards) await withdrawOpen(d.id, (steps) => liveNotice({ commit: a.deployed, liveAt, steps, now: new Date(), ...(left ? { left } : {}) }));
+        for (const d of cards) {
+          const c = d.context as SelfDeployContext;
+          const changeCount = c.update?.total || c.changes?.length || 0;
+          const label = changeCount > 0 ? `${changeCount} ${changeCount === 1 ? "change" : "changes"}` : undefined;
+          await withdrawOpen(d.id, (steps) => liveNotice({ commit: a.deployed, liveAt, ...(label ? { label } : {}), steps, now: new Date(), ...(left ? { left } : {}) }));
+        }
         return woken;
       }
       // BOS-3238 (1 Dec, the second time): an approved server update that is waiting for a quiet machine, sent to the host or held
