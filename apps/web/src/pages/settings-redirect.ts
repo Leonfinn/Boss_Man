@@ -7,6 +7,27 @@ export const SETTINGS_PAGE_IDS: readonly SettingsPage[] = ["company", "notificat
 /** The address of a Settings page: its own URL for a company, else the menu. */
 export const settingsPath = (companyId: string | undefined, page: SettingsPage) => (companyId ? `settings/${companyId}/${page}` : "settings");
 
+/** Each Settings page's name in the browser tab and the page title (BOS-3806): "Settings: Funding · Fernleaf". */
+export const SETTINGS_PAGE_TITLES: Readonly<Record<SettingsPage, string>> = {
+  funding: "Funding",
+  secrets: "Secrets",
+  account: "Account",
+  notifications: "Notifications",
+  tools: "Tools and deploys",
+  reviews: "Reviews",
+  team: "Team and CEO",
+  watchdog: "Watchdog",
+  permissions: "Permissions",
+  updates: "Updates",
+  limits: "Limits and checks",
+  runner: "Runner",
+  email: "Email",
+  server: "This server",
+  devices: "Devices and privacy",
+  transfer: "Import and export",
+  company: "Purpose and toggles",
+};
+
 /**
  * The old Settings addresses and anchors, kept working forever (BOS-1018 build notes). A route as the URL reader
  * makes it (`useRoute` splits on "/"), answered with the address that replaces it, or null for one that still works.
