@@ -34,8 +34,13 @@ case "$3" in
             [ "$n" -ge "${FAKE_LAG:-0}" ] || { echo "ERROR: $ref: not found" >&2; exit 1; } ;;
           esac
           printf '{"digest":"%s"}\n' "$d" ;;
-        '{{json .SBOM}}') if [ -n "${FAKE_SBOM:-}" ]; then echo "$FAKE_SBOM"; else echo '{"linux/amd64":{"x":1},"linux/arm64":{"x":1}}'; fi ;;
-        '{{json .Provenance}}') echo '{"linux/amd64":{"x":1},"linux/arm64":{"x":1}}' ;;
+        # FAKE_BLOB_FAIL=n: the first n attestation reads fail as a ghcr.io blob download can (BOS-3988).
+        '{{json .SBOM}}'|'{{json .Provenance}}')
+          if [ -n "${FAKE_BLOB_FAIL:-}" ]; then
+            n=0; [ ! -f "$FAKE_STATE/blob_reads" ] || n=$(cat "$FAKE_STATE/blob_reads"); echo $((n + 1)) >"$FAKE_STATE/blob_reads"
+            [ "$n" -ge "$FAKE_BLOB_FAIL" ] || { echo 'ERROR: template: :1:7: executing "" at <.Provenance>: error calling Provenance: failed to copy: httpReadSeeker: failed open' >&2; exit 1; }
+          fi
+          if [ "$6" = '{{json .SBOM}}' ] && [ -n "${FAKE_SBOM:-}" ]; then echo "$FAKE_SBOM"; else echo '{"linux/amd64":{"x":1},"linux/arm64":{"x":1}}'; fi ;;
         # The image config per platform; its revision label comes from a rev_ file beside the reference (none: no label).
         '{{json .Image}}')
           [ -f "$FAKE_STATE/$(key "$ref")" ] || { echo "ERROR: not found" >&2; exit 1; }
@@ -102,6 +107,14 @@ run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P verify
 if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t FAKE_NO_SIG=1 $P verify boss-man-server "$D1" 2>/dev/null; then fail "no signature must fail"; fi
 if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t FAKE_SBOM='{"linux/amd64":{"x":1}}' $P verify boss-man-server "$D1" 2>"$S/err"; then fail "an SBOM missing for arm64 must fail"; fi
 grep -q "SBOM for linux/arm64" "$S/err" || fail "the missing SBOM must be named"
+# BOS-3988: an attestation blob download that fails twice is read again, so verify passes; one that never works fails, naming it.
+rm -f "$S/state/blob_reads"
+run "$V" FAKE_BLOB_FAIL=2 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" >/dev/null 2>"$S/err" || fail "verify must retry a failed attestation read: $(cat "$S/err")"
+[ "$(grep -c 'cannot be read yet' "$S/err")" = 2 ] || fail "each attestation retry must be logged: $(cat "$S/err")"
+rm -f "$S/state/blob_reads"
+if run "$V" FAKE_BLOB_FAIL=99 PUBLISH_READ_TRIES=3 PUBLISH_READ_STEP=0 $P verify boss-man-server "$D1" 2>"$S/err"; then fail "an attestation that never reads must fail"; fi
+grep -q "still cannot be read after 3 tries" "$S/err" || fail "the failure must say it ran out of tries: $(cat "$S/err")"
+rm -f "$S/state/blob_reads"
 
 # release.json: digest per image and per architecture, both registries agree.
 for n in server launcher netguard; do echo "$D1" >"$S/state/ghcr.io_me_boss-man-${n}_sha-0123456789ab"; echo "$D1" >"$S/state/docker.io_me2_boss-man-${n}_sha-0123456789ab"; done

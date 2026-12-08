@@ -69,6 +69,7 @@ import {
   ATTACH_FIRST,
   attachmentIds,
   NOTE_FIRST,
+  ASK_A_QUESTION,
   handOverRefusal,
   optionNeeds,
   type OptionNeedFlags,
@@ -3888,6 +3889,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (!known.length) throw new AnswerError(`${ATTACH_FIRST}: "${shortLabel(answer)}" says a screenshot comes with it. Paste or attach it on the card, then press it again.`);
       }
       if (need === "note" && !extra.note?.trim()) throw new AnswerError(`${NOTE_FIRST}: "${shortLabel(answer)}" says the answer is in the note. Paste or write it in the note box on the card, then press it again.`);
+      // BOS-3865: the report card's "Ask a question" is only taken with the question itself; on that info-only card
+      // the note carries it, so it is required whatever screen or tool presses the option.
+      if ((d.context as DecisionContext).type === "report_ready" && answer === ASK_A_QUESTION && !extra.note?.trim()) throw new AnswerError("Write your question first, then send it.");
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;
