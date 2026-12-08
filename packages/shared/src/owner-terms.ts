@@ -197,6 +197,41 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
     pattern: /\blanding turn\b/i,
   },
+  {
+    // BOS-3711: the review state as the owner reads it on every screen — the Board lane, a ticket's page and search.
+    id: "in-review",
+    term: "In review",
+    meaning: "The work is finished and now waits for its reviewers to read it. It reads the same on the Board, on the task's own page and in search.",
+    pattern: /\bin review\b/i,
+  },
+  {
+    // BOS-3711: the brief time in Review before the reviewers are asked, while the quick check runs.
+    id: "being-checked",
+    term: "Being checked",
+    meaning: "The work is in Review but its quick check is queued or running. Reviewers are asked once the check passes, so nothing here waits for you.",
+    pattern: /\bbeing checked\b/i,
+  },
+  {
+    // BOS-3711: an approved change on its way into the code, once the reviewers have passed it.
+    id: "approved-merging",
+    term: "Approved, merging",
+    meaning: "The reviewers passed the work, and it is now being merged into the code. It moves on by itself and needs nothing from you.",
+    pattern: /\bapproved,? merging\b/i,
+  },
+  {
+    // BOS-3711: an approved change held from merging until what it waits on goes in.
+    id: "passed-held",
+    term: "Passed, held",
+    meaning: "The reviewers passed the work, but it is held back from merging until something it waits on is done. It merges by itself once that is in.",
+    pattern: /\bpassed,? held\b/i,
+  },
+  {
+    // BOS-3711: a task whose next step is the owner's, whichever stored state it is in.
+    id: "waiting-for-you",
+    term: "Waiting for you",
+    meaning: "The task's next step is yours: it waits for you to answer a card, do a step or sign it off. It says this on every screen, not just the Decisions page.",
+    pattern: /\bwaiting for you\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
