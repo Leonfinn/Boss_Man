@@ -1,5 +1,5 @@
 {
-  "id": "b9f87fdc-5d9a-46f3-8fb5-29ac1168b170",
+  "id": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "prevId": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "version": "7",
   "dialect": "postgresql",
@@ -8804,15 +8804,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "brief_auto": {
+          "name": "brief_auto",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "brief_auto": {
-          "name": "brief_auto"
         }
       },
       "indexes": {},
@@ -10369,12 +10373,6 @@
         },
         "context_size": {
           "name": "context_size",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "first_call_input_tokens": {
-          "name": "first_call_input_tokens",
           "type": "integer",
           "primaryKey": false,
           "notNull": false
