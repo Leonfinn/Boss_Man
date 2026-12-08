@@ -43,8 +43,8 @@ const held = { hold: { id: "h", ticketId: "h1", system: false, label: "waits on 
 // one being checked (a lane that renders LEFT of the plain lane), the owner's review ticket in the review state (hoisted to
 // the first lane), and — to guard the count — a Blocked ticket that also waits on the owner but is NOT in review.
 // r1 (plain lane), m1 (merging), h1 (held), c1 (being checked), y1 (Your review: waiting on the owner, in review), and the
-// Blocked b1 which also waits on the owner but is NOT in review — so the count must be 5, not 6. The empty-text and "→"
-// direction checks in the main assertion use a sibling-only variant, because with r1 in the base lane the lane is not empty.
+// Blocked b1 which also waits on the owner but is NOT in review — so the count must be 5, not 6. The empty-text and "← / →"
+// checks and the search-hide checks use variants without r1, so the plain lane is empty while review tickets exist.
 const board = (extra: Record<string, unknown> = {}) => ({
   project: (API["/api/projects/p1/board"] as { project: unknown }).project,
   workingAgents: 0,
@@ -52,6 +52,7 @@ const board = (extra: Record<string, unknown> = {}) => ({
   columns: [
     col(0, "blocked", "Blocked", [otherTicket("b1", 10, "blocked", { blockedBy: [], waitingOnOwner: true })]),
     col(1, "review", "Review", [
+      reviewTicket("r1", 1, "awaiting_review"),
       reviewTicket("m1", 2, "merging"),
       reviewTicket("h1", 3, "held", held),
       reviewTicket("c1", 4, "checking"),
@@ -77,6 +78,7 @@ type Measured = {
   laneText: string;
   onBoard: string[];
   overlaps: boolean;
+  cardOverlaps: boolean;
   hintInside: boolean;
   hintOverflow: number;
   clipped: boolean;
@@ -86,7 +88,7 @@ const measure = (): Measured => {
   const intersects = (a: DOMRect, b: DOMRect) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   const lane = Array.from(document.querySelectorAll("section.lane")).find((s) => s.querySelector("h2")?.textContent === "In review") as HTMLElement | null;
   const onBoard = Array.from(document.querySelectorAll(".board-scroll [data-ticket-id]")).map((e) => e.getAttribute("data-ticket-id") ?? "");
-  if (!lane) return { count: "", hintText: "", empty: "", laneText: "", onBoard, overlaps: false, hintInside: false, hintOverflow: 0, clipped: false };
+  if (!lane) return { count: "", hintText: "", empty: "", laneText: "", onBoard, overlaps: false, cardOverlaps: false, hintInside: false, hintOverflow: 0, clipped: false };
   const title = lane.querySelector(".lane-title") as HTMLElement | null;
   const count = title?.querySelector(".mono")?.textContent ?? "";
   const hint = lane.querySelector('[data-testid="lane-review-elsewhere"]') as HTMLElement | null;
@@ -97,6 +99,9 @@ const measure = (): Measured => {
   const emptyBox = emptyEl?.getBoundingClientRect();
   // Real overlap test (a tautology on line height, as the first draft had, can never fail).
   const overlaps = !!hintBox && ((!!titleBox && intersects(hintBox, titleBox)) || (!!emptyBox && intersects(hintBox, emptyBox)));
+  // Criterion 2: with a ticket in the plain lane, the hint must not overlap the first card of the lane.
+  const firstCard = lane.querySelector(".ticket") as HTMLElement | null;
+  const cardOverlaps = !!hintBox && !!firstCard && intersects(hintBox, firstCard.getBoundingClientRect());
   const hintStyle = hint ? getComputedStyle(hint) : null;
   const linePx = hintStyle ? parseFloat(hintStyle.lineHeight) || (parseFloat(hintStyle.fontSize) || 12) * 1.3 : 0;
   const clipped = !!hintBox && hintBox.height > 0 && linePx > 0 && hintBox.height < linePx - 0.5;
@@ -107,10 +112,19 @@ const measure = (): Measured => {
     laneText: lane.textContent ?? "",
     onBoard,
     overlaps,
+    cardOverlaps,
     hintInside: !hintBox || (hintBox.left >= laneBox.left - 0.5 && hintBox.right <= laneBox.right + 0.5),
     hintOverflow: hint ? hint.scrollWidth - hint.clientWidth : 0,
     clipped,
   };
+};
+
+// A board whose review tickets are only in the sibling lanes (plain lane empty), for the empty-text and search-hide checks.
+const siblingOnlyBoard = () => {
+  const b = board();
+  const reviewCol = b.columns[1] as { tickets: Array<{ id: string }> };
+  reviewCol.tickets = reviewCol.tickets.filter((t) => t.id !== "r1");
+  return b;
 };
 
 // The owner's recorded screens (devices tool): Brave 1667px touch and Safari 1550px mouse, plus the phone width the ticket
@@ -143,18 +157,19 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
         });
         const r = await page.evaluate(measure);
 
-        // Every seeded ticket renders somewhere on the board (criterion 2).
-        for (const id of ["m1", "h1", "c1", "y1"]) expect(r.onBoard).toContain(id);
+        // Every seeded ticket renders somewhere on the board (criterion 2: one waiting on its reviewer, one merging, one held).
+        for (const id of ["r1", "m1", "h1", "c1", "y1"]) expect(r.onBoard).toContain(id);
 
-        // The header counts every review-state sibling (m1, h1, c1, y1). The Blocked b1 waits on the owner but is NOT in
-        // review, so it must not be counted here (that was the review's finding 1: the count would have been 5).
-        expect(r.count).toBe("4");
+        // The header counts every review-state sibling plus r1 in the plain lane (m1, h1, c1, y1, r1). The Blocked b1 waits on
+        // the owner but is NOT in review, so it must not be counted here (that was the review's finding 1).
+        expect(r.count).toBe("5");
 
-        // The hint names each side: Being checked and Your review sit to the LEFT (←), merging and held to the RIGHT (→).
-        expect(r.hintText).toContain("0 waiting for review");
+        // The hint names each side: Being checked and Your review sit to the LEFT (←), merging and held to the RIGHT (→),
+        // and r1 is the "1 waiting for review" in the plain lane itself.
+        expect(r.hintText).toContain("1 waiting for review");
         expect(r.hintText).toContain("1 being checked");
         expect(r.hintText).toContain("1 in Your review");
-        expect(r.hintText).toMatch(/← · 0 waiting for review/);
+        expect(r.hintText).toMatch(/← · 1 waiting for review/);
         expect(r.hintText).toContain("→ 1 merging · 1 held");
         // Direction: the left-side group ends with ← before the base count, and the right group starts with →.
         const leftArrowAt = r.hintText.indexOf("←");
@@ -172,6 +187,8 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
         expect(r.hintOverflow).toBeLessThanOrEqual(1);
         expect(r.clipped).toBe(false);
         expect(r.overlaps).toBe(false);
+        // r1 is in the plain lane, so a card is present: the hint must not sit on top of it (criterion 2).
+        expect(r.cardOverlaps).toBe(false);
 
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) {
@@ -187,7 +204,7 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
 
   it("phone-380: with the base lane empty, the empty text names both sides instead of 'Nothing to review'", async () => {
     // No r1 here: every review ticket is in a sibling lane, so the plain lane is empty but review tickets exist.
-    const page = await open(380, 800, true, board());
+    const page = await open(380, 800, true, siblingOnlyBoard());
     try {
       const r = await page.evaluate(measure);
       expect(r.laneText).not.toContain("Nothing to review");
@@ -203,13 +220,7 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
     // Review tickets exist only in sibling lanes (base In review empty), and a search matching none hides them all, so the
     // plain lane's own tickets and its sibling count are both empty — the case the review said fell through to "Nothing to
     // review" (Board.tsx:1614-1630). The sibling-only board is built first so the fallthrough is real.
-    const siblingOnly = board();
-    (siblingOnly.columns[1] as { tickets: unknown[] }).tickets = [
-      reviewTicket("m1", 2, "merging"),
-      reviewTicket("h1", 3, "held", held),
-      reviewTicket("c1", 4, "checking"),
-    ];
-    const page = await open(380, 800, true, siblingOnly);
+    const page = await open(380, 800, true, siblingOnlyBoard());
     try {
       await page.evaluate(() => {
         const input = document.querySelector(".board-search") as HTMLInputElement | null;
@@ -227,6 +238,23 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
       const r = await page.evaluate(measure);
       expect(r.laneText).not.toContain("Nothing to review");
       expect(r.empty).toMatch(/No review tasks match your search or filters/);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  it("desktop-1440: a truly empty In review column (no review tickets, no search or filters) says 'Nothing to review'", async () => {
+    // The review's Bug 1: laneList always emits the merging/mine sibling lanes even when empty, so the plain lane must NOT
+    // read "No review tasks match your search or filters" when nothing is in review and no filter is set.
+    const empty = board();
+    (empty.columns[1] as { tickets: unknown[] }).tickets = [];
+    const page = await open(1440, 900, false, empty);
+    try {
+      const r = await page.evaluate(measure);
+      expect(r.count).toBe("0");
+      expect(r.empty).toContain("Nothing to review");
+      expect(r.empty).not.toContain("No review tasks match");
+      expect(r.laneText).not.toContain("No review tasks match");
     } finally {
       await page.close();
     }

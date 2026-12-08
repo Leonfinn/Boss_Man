@@ -1087,8 +1087,14 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   // cards off-screen. So for each review column, count what sits in its sibling lanes, so its own header can say where the
   // rest are instead of a bare "Nothing to review".
   const reviewElsewhere = new Map<string, { merging: number; held: number; checking: number; yours: number }>();
+  // BOS-3971: every review ticket in the column, search/filters aside, so an empty-looking lane can tell "no match" (a
+  // search hid real review tickets) from "Nothing to review" (the project genuinely has none).
+  const reviewRaw = new Map<string, number>();
   for (const lane of lanes) {
-    if (lane.col.systemState !== "review" || !(lane.merging || lane.held || lane.checking || lane.mine)) continue;
+    if (lane.col.systemState !== "review") continue;
+    // The "Your review" lane carries waitingOnOwner tickets from every column, so count only the review-state ones here.
+    reviewRaw.set(lane.col.id, (reviewRaw.get(lane.col.id) ?? 0) + (lane.mine ? lane.tickets.filter((t) => t.systemState === "review").length : lane.tickets.length));
+    if (!(lane.merging || lane.held || lane.checking || lane.mine)) continue;
     const cur = reviewElsewhere.get(lane.col.id) ?? { merging: 0, held: 0, checking: 0, yours: 0 };
     const n = lane.tickets.filter(passes).length;
     if (lane.merging) cur.merging += n;
@@ -1511,9 +1517,11 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             // checked, the owner's review) so its header can name them rather than read "Nothing to review".
             const isReviewBase = col.systemState === "review" && !mine && !merging && !held && !checking && !parkedUntil;
             const elsewhere = isReviewBase ? reviewElsewhere.get(col.id) : undefined;
-            // BOS-3971: every ticket in this review column, search/filters aside, so the empty text can say review tickets
-            // exist (hidden by a search) rather than fall through to "Nothing to review".
-            const reviewLooksEmpty = isReviewBase && (tickets.length > 0 || !!elsewhere);
+            const reviewElsewhereCount = elsewhere ? elsewhere.merging + elsewhere.held + elsewhere.checking + elsewhere.yours : 0;
+            // BOS-3971: a ticket in this review column or its sibling lanes, search/filters aside, so the empty text can say
+            // review tickets exist (hidden by a search) rather than fall through to "Nothing to review". The base lane's own
+            // tickets are the plain ones; the sibling lanes emit even when empty, so count their real tickets too.
+            const reviewLooksEmpty = isReviewBase && (reviewRaw.get(col.id) ?? 0) > 0;
             // BOS-3971: Being checked renders BEFORE the plain In review lane, and "Your review" (a ticket in the review
             // state waiting on the owner) is hoisted to the first lane when it has cards. So name the left-side ones to the
             // left and the right-side ones to the right; a single "→" sent phone users the wrong way.
@@ -1533,7 +1541,6 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
               : [];
             const elsewhereParts = [...leftParts, ...rightParts];
             const rightSuffix = rightParts.length ? ` → ${rightParts.join(" · ")}` : "";
-            const reviewElsewhereCount = elsewhere ? elsewhere.merging + elsewhere.held + elsewhere.checking + elsewhere.yours : 0;
             const renderCard = (t: (typeof shown)[number]) => (
               <TicketCard
                 key={t.id}
@@ -1649,7 +1656,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     </button>
                   </p>
                 ) : (
-                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && elsewhereParts.length > 0 ? `Nothing is waiting for a reviewer right now.${leftParts.length ? ` ${leftParts.join(" · ")} ←` : ""}${rightParts.length ? ` ${rightParts.join(" · ")} →` : ""}` : reviewLooksEmpty ? "No review tasks match your search or filters." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
+                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && reviewElsewhereCount > 0 ? `Nothing is waiting for a reviewer right now.${leftParts.length ? ` ${leftParts.join(" · ")} ←` : ""}${leftParts.length && rightParts.length ? " ·" : ""}${rightParts.length ? ` ${rightParts.join(" · ")} →` : ""}` : reviewLooksEmpty ? "No review tasks match your search or filters." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
                 )}
                 {done ? (
                   <>

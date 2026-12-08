@@ -47,7 +47,7 @@ describe("BOS-3971: every ticket in review reaches the board", () => {
     expect(columns.find((col) => col.systemState === "review")!.tickets.map((x) => x.id)).toContain(t.id);
   });
 
-  it("approved/merging, held and being-checked tickets each carry the stage the page places them by", async () => {
+  it("approved/merging and held tickets each carry the stage the page places them by", async () => {
     ctx = await setup();
     const c = ctx;
     const merging = await c.inReview("Approved, merging");
