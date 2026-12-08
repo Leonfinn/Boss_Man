@@ -57,6 +57,15 @@ describe("plain error messages (BOS-342)", () => {
   });
 });
 
+describe("a code with no words (BOS-3640)", () => {
+  it("is a sentence with the code only as a reference at the end", async () => {
+    reply(409, JSON.stringify({ error: "some_new_code" }));
+    const e = await failure();
+    expect(e.message).not.toBe("some_new_code");
+    expect(e.message).toMatch(/^Something went wrong \(code 409\)\. .*Reference: some_new_code\.$/);
+  });
+});
+
 describe("plainStatus", () => {
   it.each([502, 503, 504])("says a %i is a restart or version switch, so try the button again", (status) => {
     expect(plainStatus(status)).toMatch(/restarting or switching versions/);
