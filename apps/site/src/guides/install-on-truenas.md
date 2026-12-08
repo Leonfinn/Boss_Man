@@ -13,6 +13,7 @@ Not yet confirmed on a real TrueNAS machine for this install, including the one 
 
 {{> install/what-you-need}}
 - TrueNAS SCALE 24.10 or newer, which already has Docker, and a storage pool to put Boss Man's folder on.
+- at least 8 GB of memory (16 GB for the default settings). Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
 ### 1. Open the shell
 

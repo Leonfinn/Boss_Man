@@ -16,6 +16,9 @@ import { activity, decisions, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { knownDiffFiles } from "./review-holds.js";
 import { namedFiles } from "./main-ci.js";
+import { isShellTest, repoRelative, SAFE_TEST_PATH } from "./ci-flake.js";
+import { failingTestFiles } from "./main-rerun.js";
+import { suspectMain } from "./main-rot.js";
 import type { LineFound } from "./stuck-line-rules.js";
 
 export const CHECK_FAILURE_KIND = "check_failure_key";
@@ -25,7 +28,8 @@ export const SHARED_WINDOW_MS = 2 * 3_600_000;
 export const SHARED_TICKETS = 2;
 
 export type FailureSource = "gate_check" | "github_ci" | "pre_review" | "main_ci";
-export type FailureKey = { key: string; files: string[] };
+/** `tests` (BOS-3567): the failing test files as repo paths, for the main re-run (main-rot.ts). Absent when none is named. */
+export type FailureKey = { key: string; files: string[]; tests?: string[] };
 
 const KEY_LINE_MAX = 160;
 
@@ -36,7 +40,7 @@ const stepName = (s: string) => s.replace(/\s*\(exit \d+\)\s*$/i, "").trim().toL
  * The key of a failed check from its log: the first failed step and the first line that says what went wrong, normalised so
  * numbers, ids and temp paths do not split one fault into many. Null when the log names neither (nothing to match on).
  */
-export function logFailureKey(output: string): FailureKey | null {
+export function logFailureKey(output: string, jobId?: string | null): FailureKey | null {
   const facts = checkLogFacts(output);
   const step = facts.steps[0] ? stepName(facts.steps[0]) : null;
   // The first line that says what went wrong: a failing test, else the first error-looking line that is not a step header.
@@ -44,7 +48,8 @@ export function logFailureKey(output: string): FailureKey | null {
   if (!step && !errorLine) return null;
   const line = errorLine ? normaliseFailure(errorLine).slice(0, KEY_LINE_MAX) : "";
   const files = [...new Set([...facts.files, ...namedFiles(failingLines(output, 40))])].slice(0, 20);
-  return { key: `check-step:${step ?? "check"}:${line}`, files };
+  const tests = failingTestFiles(output, jobId);
+  return { key: `check-step:${step ?? "check"}:${line}`, files, ...(tests.length ? { tests } : {}) };
 }
 
 /** GitHub's failing job at the gate: workflow, job and step (as the main-CI watcher keys them), plus the first failing test when known. */
@@ -54,7 +59,9 @@ export function ciBaseKey(workflow: string | undefined, job: string, step: strin
 export function ciFailureKey(f: { workflow?: string; job: string; step?: string; test?: string | null; paths?: string[] | null; lines?: string[] }): FailureKey {
   const test = f.test ? ` > ${normaliseFailure(f.test).slice(0, KEY_LINE_MAX)}` : "";
   const files = [...new Set([...(f.paths ?? []), ...namedFiles(f.lines ?? [])])].slice(0, 20);
-  return { key: `${ciBaseKey(f.workflow, f.job, f.step)}${test}`, files };
+  // BOS-3567: GitHub's annotations give repo paths, so its failing test files can be re-run on main as they are.
+  const tests = [...new Set((f.paths ?? []).map(repoRelative))].filter((p) => SAFE_TEST_PATH.test(p) && !isShellTest(p)).slice(0, 20);
+  return { key: `${ciBaseKey(f.workflow, f.job, f.step)}${test}`, files, ...(tests.length ? { tests } : {}) };
 }
 
 /** Whether a repo path is the file a log named (by path suffix: logs often print `test/a.test.ts` for `apps/server/test/a.test.ts`). */
@@ -70,6 +77,12 @@ export async function branchOwnsFailure(db: Db, ticketId: string, failingFiles: 
   const changed = await knownDiffFiles(db, ticketId);
   if (!changed) return true;
   return changed.some((p) => failingFiles.some((f) => sameFile(p, f)));
+}
+
+/** Whether this check job's failure is already recorded for the ticket (BOS-3567: a held ticket is settled again every sweep). */
+export async function failureRecorded(db: Db, ticketId: string, jobId: string): Promise<boolean> {
+  const [had] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, CHECK_FAILURE_KIND), sql`${activity.detail}->>'jobId' = ${jobId}`)).limit(1);
+  return !!had;
 }
 
 type Row = { ticketId: string; files: string[]; jobId: string | null; at: Date; source: string };
@@ -106,7 +119,10 @@ export async function noteCheckFailure(
   f: FailureKey & { source: FailureSource; jobId?: string; at?: Date; /** Whether to raise or hold; false records the failure only (the pre-review bounce). */ judge?: boolean },
 ): Promise<SharedOutcome> {
   const at = f.at ?? new Date();
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.jobId ? { jobId: f.jobId } : {}) }, at });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: CHECK_FAILURE_KIND, summary: `A check failed: ${f.key.slice(0, 200)}`, detail: { key: f.key, source: f.source, files: f.files, ...(f.tests?.length ? { tests: f.tests } : {}), ...(f.jobId ? { jobId: f.jobId } : {}) }, at });
+  // BOS-3567 rule A: a second ticket failing the same test file neither branch changes re-runs it on main's tip. Whatever the key
+  // (the first failing line may differ), and for every source, the pre-review bounce included. A failure here never stops the rest.
+  if (f.tests?.length) await suspectMain(db, t, f.tests, at).catch((err: Error) => console.warn(`main re-run for ${t.id}: ${err.message}`));
   if (f.judge === false || !deps.fault) return null;
   // This ticket's own branch changed the failing file: it is its failure, whatever the others say.
   if (await branchOwnsFailure(db, t.id, f.files)) return null;

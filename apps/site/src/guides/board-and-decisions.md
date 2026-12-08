@@ -11,13 +11,14 @@ lead: The board shows every ticket in a project. Decisions shows everything that
 
 ## The board's columns
 
-Open **Projects** and choose a project. Tickets sit in six columns:
+Open **Projects** and choose a project. Tickets sit in up to seven columns:
 
 - **Backlog**: written but not started
 - **Ready**: ready for an agent to pick up
 - **In progress**: an agent is working on it
 - **Blocked**: waiting, with nothing to work on yet (see [What Blocked means](#what-blocked-means))
-- **Review**: waiting for review or merging
+- **Watching**: merged work that waits for its after-merge checks (see [What Watching means](#what-watching-means)). It shows only when something is in it.
+- **In review**: waiting for review or merging
 - **Done**: merged or closed
 
 ![A close-up of the Boss Man board with tickets in its columns, from Backlog on the left to Done on the right.](/img/board-crop.webp =2400x875 "The board. New tasks wait in Backlog until they can start, then move right as agents work on them.")
@@ -35,11 +36,16 @@ Blocked holds every ticket that is only waiting. A ticket can be Blocked when:
 - it waits on another ticket
 - a card on Decisions is open for it, including a plan card
 - it waits until a set date and time
-- it is merged and its after-merge checks wait for the change to go live
 
-A plan card moves its ticket to Blocked by itself. When the plan is answered, the ticket is free to carry on. A merged ticket that waits to go live also moves to Blocked, and goes back to In progress when it is live and the checks can be made.
+A plan card moves its ticket to Blocked by itself. When the plan is answered, the ticket is free to carry on.
 
 An agent cannot move a ticket to Blocked unless one of these is true. Blocked tickets never count towards the in-progress limits.
+
+## What Watching means
+
+A ticket whose change is merged, but which still has checks that can only be made once the change is running, waits in **Watching**. Nothing is blocked: the work is done and Boss Man is waiting to see it live. When the change is live, the ticket goes back to In progress and its agent makes the checks.
+
+The Watching column shows only when a ticket is in it, and goes away when it is empty. A ticket in Watching never counts towards the in-progress limits.
 
 ## In-progress limits
 
@@ -50,21 +56,20 @@ An in-progress limit stops agents starting more work than they can finish. Open 
 
 Leave a box empty for no limit.
 
-You can also hold new starts while the merge line or the quick-check queue is long: **Hold new starts while this many merges are waiting** and **Hold new starts while this many quick checks are queued**. Both are off by default. If the merge line grows for an hour with no merge limit set, the merge banner says "Start brake off" and suggests a number ([Guide 7](/guides/reviews-and-merge-queue#the-merge-banner)).
+You can also hold new starts while the merge line or the quick-check queue is long: **Hold new starts while this many merges are waiting** and **Hold new starts while this many quick checks are queued**. Both are off by default. If the merge line grows for an hour with no merge limit set, the merge banner says "Start brake off" and suggests a number. The start brake is the limit that holds back new work while merges pile up. More in [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-banner).
 
-When an agent is at its limit, a new ticket for it waits in Ready. Its note says, for example, "Waiting: Soo is at the limit of 2 in-progress tickets; starts when one finishes." It starts by itself when one of that agent's tickets moves to Review, Done or Blocked.
+When an agent is at its limit, a new ticket for it waits in Ready. Its note says, for example, "Waiting: Soo is at the limit of 2 in-progress tickets; starts when one finishes." It starts by itself when one of that agent's tickets moves to In review, Done or Blocked.
 
 The limit never holds work that was already started, such as a ticket sent back with changes requested. A **Priority 1** ticket may start even when the agent is at its limit.
 
 Some tickets in In progress cannot move, so they do not count. Each one shows the reason on the board:
 
-- **Not counted: waits on** a ticket, with that ticket's reference
-- **Not counted: plan with owner**, when its plan waits for approval
-- **Not counted: merged, waiting to go live**
+- **Not counted in "in progress": waits on** a ticket, with that ticket's reference
+- **Not counted in "in progress": plan with owner**, when its plan waits for approval
 
 ## The three review lanes
 
-The Review column splits into three lanes:
+The In review column splits into three lanes:
 
 - **Awaiting review**: an agent has finished and asked for review
 - **Approved, merging**: every reviewer approved, and Boss Man is checking and merging it
@@ -82,7 +87,7 @@ If the ticket waits on cards from you, they are listed at the top under "Waiting
 
 On the ticket page you can also:
 
-- tick **Priority 1**. The ticket goes first in the check queue and the merge line, and keeps running when a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
+- tick **Priority 1**. The ticket goes first in the check queue and the merge line, and keeps running when other work is paused because a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
 - tick **Doesn't need code changes** for research, wiki or docs work, so it can close with no change to the repository
 - under **After it goes live**, write what you must do once the change is live, one step per line. When the change is live, a card on Decisions brings these steps to you. It names the ticket that went live, says why the steps matter and what happens if you skip them, then lists the steps.
 
@@ -103,7 +108,7 @@ Cards are newest first, with these exceptions:
 Small labels at the top of a card say why it matters:
 
 - **Moss is waiting on you**: the agent named is paused until you answer
-- **Holds up BOS-12**: the ticket this card blocks, with **+2 more** if it blocks others too
+- **Holds up FERN-8**: the ticket this card blocks, with **+2 more** if it blocks others too
 - **Due 14 Nov**: the date the answer is due
 
 A card with none of these labels holds nothing up. The labels do not change the order.

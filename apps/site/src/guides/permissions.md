@@ -1,7 +1,7 @@
 ---
-title: Permissions and the CEO-first rule
+title: Permissions: who is asked first
 seoTitle: AI agent permissions: who approves pushes and deletes
-description: Agents ask before they push, publish or delete. How the CEO-first rule works and when a card reaches you.
+description: Agents ask before they push, publish or delete. See who is asked first and when a card reaches you.
 group: Set it up your way
 order: 6
 lead: Agents can use Boss Man's tools, read, search and edit files in their own workspace, fetch web pages and run ordinary shell commands without asking. Pushing, publishing, deleting and anything Boss Man cannot place come to you or to the CEO as a card on Decisions.
@@ -14,14 +14,14 @@ This guide explains who is asked and how to add a rule.
 Boss Man checks every request an agent makes, whether it is a command, a file change or a tool, in this order:
 
 1. **Network guard.** Requests to addresses agents must not reach, such as your home network or the Boss Man machine, are refused. No rule can lift this.
-2. **Built-in guards.** Pushing, publishing and destructive commands come to you. Deleting the agent's own entries directly in /tmp runs at once. You can turn this off under **Settings > Permissions**, in **Cleaning up temp files**. Other deletes in /tmp, and deletes in the agent's own folder (its working copy of the project), go to the CEO first. If the agent has no working copy of its own, that delete comes to you. Removing Boss Man's own entries in /tmp, such as a check slot, goes to the CEO.
+2. **Built-in guards.** Pushing, publishing and destructive commands come to you. Deleting the agent's own entries directly in the shared temporary folder (`/tmp`) runs at once. You can turn this off under **Settings > Permissions**, in **Cleaning up temp files**. Other deletes in /tmp, and deletes in the agent's own folder (its working copy of the project), go to the CEO first. If the agent has no working copy of its own, that delete comes to you.
 3. **Your rules.** Your **Deny** rules refuse a request, even one a guard caught. Then your **Allow**, **Ask the CEO** and **Ask me** rules are checked in the order shown on the Rules page, and the first one that matches decides. An Ask rule can change who is asked about a guarded request. An Allow rule cannot let a guarded request run, apart from the **Always allow commands that only work in /tmp** switch (off by default).
 4. **Built-in allows.** These run at once, with no card: Boss Man's own tools; reading, searching and editing files; fetching web pages; and any other shell command. Ask rules do not apply to anything on this list.
 5. **No match.** A command, or a tool Boss Man does not recognise, goes to the CEO first. A delete, a move, or a request that names a path comes straight to you.
 
 ![A flow chart of the five checks, in order, that decide whether Boss Man refuses a request, runs it, or asks the CEO or you.](/img/who-is-asked.svg =1160x670 narrow=/img/who-is-asked-narrow.svg:360x1590 "Who is asked when an agent wants to run a command.")
 
-This is the CEO-first rule. The CEO has five minutes to settle a request. If it does not, the card moves to you, marked "Boss Man tried the CEO first". A request from the CEO itself always comes to you. If the company has no CEO, or the CEO is paused, requests come straight to you.
+So the CEO is asked first. The CEO has five minutes to settle a request. If it does not, the card moves to you, marked "Boss Man tried the CEO first". A request from the CEO itself always comes to you. If the company has no CEO, or the CEO is paused, requests come straight to you.
 
 A request does not wait for ever. If nobody answers within 10 minutes, the agent's runner gives up and treats the request as denied.
 
@@ -69,5 +69,5 @@ Standing rules are different. They are a block of text, up to 6,000 characters, 
 Your standing rules add to Boss Man's built-in rules. You can't remove or edit those, and they don't use any of your 6,000 characters. Every agent reads them in every company:
 
 - the safety rules, such as never writing a token into a file;
-- five working rules: say when a fix is only a stopgap, never sit in In progress while waiting, say whether a step on an outside website or tool was really checked, treat a reply such as "accepted" from an outside service as received rather than done, and finish work before starting more (at most 2 tickets in progress at once);
+- five working rules: say when a fix is only a temporary workaround (a stopgap), never sit in In progress while waiting, say whether a step on an outside website or tool was really checked, treat a reply such as "accepted" from an outside service as received rather than done, and finish work before starting more (at most 2 tickets in progress at once);
 - four code rules, when **Starter rules: the code rules** is on in **Settings → Company → Purpose and toggles**. The Code purpose turns it on. They cover scratch copies of the code, branches, failed checks that the change didn't cause, and what to run before review.
