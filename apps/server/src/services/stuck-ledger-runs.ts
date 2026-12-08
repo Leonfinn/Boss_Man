@@ -89,6 +89,8 @@ function causeOf(w: { statusReason: string; agentId: string }): string {
 const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
 /** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
 const BUSY_RECHECK_MS = 15 * 60_000;
+/** BOS-4001: how long after an agent's run ends a wake still marked "busy" is taken as the hold just lifting, not a stall. */
+const BUSY_FREED_GRACE_MS = 5 * 60_000;
 /** BOS-3714: the grace stuck-ledger.ts WAIT_END_GRACE_MS gives an update wait past its end (a copy: this file imports only its types). */
 const UPDATE_END_GRACE_MS = 5 * 60_000;
 
@@ -216,7 +218,20 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (!w) return "that wake is gone";
       if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
       if (!w.statusReason) return "the hold was lifted";
-      return BY_DESIGN_HOLD(w.statusReason) ? "the hold is by design (quiet or working hours)" : null;
+      if (BY_DESIGN_HOLD(w.statusReason)) return "the hold is by design (quiet or working hours)";
+      // BOS-4001: the agent started a run on the wake's ticket after the wake was held. The scheduler may have served the ticket
+      // through another wake (or a newer copy of this one) and left this row queued behind the agent's next run; the work the wake
+      // asked for has begun, so a stale "held" row is not a stall. A run that began before the wake was held is the one that
+      // held it, and does not count.
+      if (w.ticketId) {
+        const [ran] = await db
+          .select({ id: runs.id })
+          .from(runs)
+          .where(and(eq(runs.agentId, w.agentId), eq(runs.ticketId, w.ticketId), gte(runs.startedAt, w.createdAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`))
+          .limit(1);
+        if (ran) return "the agent has run on the ticket since the wake was held";
+      }
+      return null;
     },
     // BOS-3714: the holds Boss Man already explains are not stalls while they last. On 2-5 Dec 12 of the 14 held wakes were
     // held only because their agent was busy, and 1,164 finds were raised. Each cause has its own end, and its own alert past it.
@@ -233,7 +248,18 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
           .innerJoin(companies, eq(companies.id, runs.companyId))
           .where(and(eq(runs.agentId, w.agentId), isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`));
         const ends = live.map((r) => (r.limit ? r.startedAt.getTime() + r.limit * 60_000 : now.getTime() + BUSY_RECHECK_MS)).filter((e) => e > now.getTime());
-        return ends.length ? { cause: "its agent is busy with a run inside its time limit", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) } : null;
+        if (ends.length) return { cause: "its agent is busy with a run inside its time limit", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) };
+        // BOS-4001: no run is live now but one ended a moment ago. The wake row still carries the scheduler's last word ("busy")
+        // until its next pass starts it, so the hold has just lifted rather than stalled. Past the grace, a wake still marked busy
+        // with nobody running is the real stall and raises.
+        const [last] = await db
+          .select({ endedAt: runs.endedAt })
+          .from(runs)
+          .where(and(eq(runs.agentId, w.agentId), isNotNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`))
+          .orderBy(desc(runs.endedAt))
+          .limit(1);
+        const freeUntil = last?.endedAt ? last.endedAt.getTime() + BUSY_FREED_GRACE_MS : 0;
+        return freeUntil > now.getTime() ? { cause: "its agent's run has just ended, so the wake starts on the scheduler's next pass", until: new Date(freeUntil) } : null;
       }
       // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
       if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
@@ -265,7 +291,10 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     async words(db, row) {
       const ref = row.subjectRef as Partial<HeldRef>;
       const who = ref.agentId ? (await agentFacts(db, ref.agentId))?.name : null;
-      return `A wake for ${who ?? "an agent"} (${ref.wakeReason ?? "a wake"}${ref.ticketId ? ` on ${await titleOf(db, ref.ticketId)}` : ""}) has been held since ${hhmm(row.startedAt)}: ${ref.statusReason ?? "no reason recorded"}.`;
+      // BOS-4001: the hold as it stands now. The reason stored when the row started can be hours old (a wake held "busy" that
+      // the scheduler has since moved to another hold), and a card must not name a cause that no longer holds it.
+      const [now] = UUID.test(row.subject) ? await db.select({ statusReason: wakes.statusReason }).from(wakes).where(eq(wakes.id, row.subject)) : [];
+      return `A wake for ${who ?? "an agent"} (${ref.wakeReason ?? "a wake"}${ref.ticketId ? ` on ${await titleOf(db, ref.ticketId)}` : ""}) has been held since ${hhmm(row.startedAt)}: ${now?.statusReason ?? ref.statusReason ?? "no reason recorded"}.`;
     },
     ticketOf: async () => null,
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),

@@ -471,6 +471,63 @@ describe("wake-held-long (criterion 6)", () => {
     expect(cards[0]!.question).toContain("this agent is busy");
   });
 
+  // BOS-4001, the 8 Dec 10:15 card: a wake held "busy" since 09:59, the agent's run ended and another run on the same ticket
+  // started at 10:08, replied and parked it; the held row was still queued when the 15-minute look came, and the card went out.
+  it("a wake still marked busy after the agent ran on its ticket raises nothing", async () => {
+    const t = await ctx.ticket("Old card check", "blocked");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: new Date(clock.getTime() - 5 * 60_000), endedAt: new Date(clock.getTime() + 8 * 60_000) });
+    await hold({ ticketId: t.id, reason: "checking an old card" });
+    await ctx.built.ledger.pass();
+    ctx.advance(8);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: clock, endedAt: new Date(clock.getTime() + 4 * 60_000), outcome: "ended" });
+    ctx.advance(7);
+    await ctx.built.ledger.pass();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a run on the ticket that began before the wake was held does not meet it", async () => {
+    const t = await ctx.ticket("Old card check", "blocked");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: new Date(clock.getTime() - 20 * 60_000), endedAt: new Date(clock.getTime() - 10 * 60_000), outcome: "ended" });
+    await hold({ ticketId: t.id });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("a wake marked busy just after its agent's run ended raises nothing yet; with nobody running past the grace it raises", async () => {
+    await hold();
+    await ctx.built.ledger.pass();
+    ctx.advance(13);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: new Date(clock.getTime() - 60 * 60_000), endedAt: clock, outcome: "ended" });
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The run ended 2 minutes ago: the hold has just lifted. Five minutes after it ended, still marked busy, it is a stall.
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("this agent is busy");
+  });
+
+  it("the card names the hold as it stands when it is raised, not the one stored when the wake was first seen", async () => {
+    const [w] = await hold();
+    await ctx.built.ledger.pass();
+    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+    expect(cards[0]!.question).not.toContain("this agent is busy");
+  });
+
   it("a held wake's second find folds into the open card and is counted as found, not raised", async () => {
     await hold();
     await hold({ reason: "idle slot" });
