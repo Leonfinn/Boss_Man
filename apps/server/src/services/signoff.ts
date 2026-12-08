@@ -6,8 +6,8 @@ import { and, desc, eq, gt, gte, inArray, isNull, sql } from "drizzle-orm";
 import { mergeContext } from "./decision-context.js";
 import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
-import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
+import { activity, agents, companies, decisions, projects, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
+import { APPROVE_MERGE, SIGNOFF_SEND_BACK, signoffWords, supersedeSignoffs } from "./decisions.js";
 import { evaluate, latestRows } from "./review-kinds.js";import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
@@ -170,9 +170,10 @@ export async function signoffHistory(db: Db, ticketId: string, limit = 5): Promi
  * transaction, so a crash can't leave a card without its hold or a hold without its card. The card closes
  * itself once the ticket stops waiting on the sign-off (`signoffNotWaiting`, DR-021).
  */
-export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string; reviewerAgentId: string | null; head?: string | null; /** How many files the branch changes at that head (BOS-1236); kept on the card so listing it needs no runner call. */ files?: number; earlier?: SignedOff | null; /** Why this replaces an earlier card for older code (BOS-734). */ changed?: string; /** Why the owner has to approve this one whatever its risk (BOS-1094), e.g. it changes scripts/check-all.sh. */ because?: string; /** A real conflict with a branch ahead in the merge line (BOS-1411): one line on the card, never a hold. */ conflictsBecause?: string; /** BOS-2582: the whole question, for a ticket no agent can review (the default says a reviewer approved it). */ question?: string; /** BOS-2582: what closes the card, when it isn't "the ticket stops waiting on a sign-off". */ clearWhen?: Array<{ kind: string; [k: string]: unknown }> }): Promise<string> {
+export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string; reviewerAgentId: string | null; head?: string | null; /** How many files the branch changes at that head (BOS-1236); kept on the card so listing it needs no runner call. */ files?: number; earlier?: SignedOff | null; /** Why this replaces an earlier card for older code (BOS-734). */ changed?: string; /** Why the owner has to approve this one whatever its risk (BOS-1094), e.g. it changes scripts/check-all.sh. */ because?: string; /** A real conflict with a branch ahead in the merge line (BOS-1411): one line on the card, never a hold. */ conflictsBecause?: string; /** BOS-2582: the whole question, for a ticket no agent can review (the default says a reviewer approved it). */ question?: string; /** BOS-2582: what closes the card, when it isn't "the ticket stops waiting on a sign-off". */ clearWhen?: Array<{ kind: string; [k: string]: unknown }>; /** BOS-4017: the approve/send-back words; the default promises a merge. */ options?: string[] }): Promise<string> {
   const earlier = o.earlier ? `\n\nYou approved an earlier version (${o.earlier.head.slice(0, 8)}) on ${hhmm(new Date(o.earlier.at))}; the code has changed since.` : o.changed ? `\n\nThis replaces an earlier card: since then the branch changed (${o.changed}).` : "";
   const conflict = o.conflictsBecause ? `\n\n${o.conflictsBecause}` : "";
+  const options = o.options ?? [APPROVE_MERGE, "Send it back"];
   return db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
     await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() });
@@ -182,8 +183,8 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
         companyId: t.companyId,
         kind: "approval",
         question: o.question ?? `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`,
-        options: [APPROVE_MERGE, "Send it back"],
-        recommendedOption: APPROVE_MERGE,
+        options,
+        recommendedOption: options[0]!,
         raisedByAgentId: o.reviewerAgentId,
         tier: "owner",
         dedupeKey: `risk-review:${t.id}:${Date.now()}`,
@@ -302,6 +303,16 @@ export async function sweepMissingSignoffs(db: Db, tellCeo?: (companyId: string,
 }
 
 /**
+ * BOS-4017: the approve/send-back words a sign-off card uses for this ticket. A project with no code repo has nothing
+ * to merge, so its card asks to "Approve this work?" and offers "Approve", never "Approve and merge".
+ */
+export async function noRepoSignoff(db: Db, t: Ticket): Promise<{ noRepo: boolean; approve: string; options: string[]; question: (title: string) => string }> {
+  const [p] = await db.select({ repoUrl: projects.repoUrl }).from(projects).where(eq(projects.id, t.projectId));
+  const noRepo = !p?.repoUrl;
+  return { noRepo, ...signoffWords(noRepo) };
+}
+
+/**
  * BOS-2582 (DR-021 amended): a ticket in review that no agent can review is the owner's, and an owner task always has a
  * card. This raises the one card for it (the same "Merge it, or send it back?" kind: "Approve and merge" lands it as the
  * owner, "Send it back" sends it back), when the board would show it as "No agent can review this" and nothing else holds
@@ -346,11 +357,14 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
   // BOS-3875: say which rule left each listed reviewer out (pickFromList records it as the review's fallback note).
   const [fb] = await db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "review_fallback"))).orderBy(desc(activity.at)).limit(1);
   const why = fb ? ` Why: ${fb.summary}.` : "";
+  // BOS-4017: with no code repo there is nothing to merge, so the card asks to approve the work, not to merge it.
+  const words = await noRepoSignoff(db, t);
   const id = await raiseSignoffCard(db, t, {
     reviewer: "the owner",
     reviewerAgentId: null,
     head,
-    question: `Merge "${t.title}"? No agent can review it, so it is yours to approve.${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${APPROVE_MERGE}" to land it, or "Send it back".`,
+    question: `${words.question(t.title)} No agent can review it, so it is yours to approve.${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${words.approve}" to ${words.noRepo ? "finish it" : "land it"}, or "${SIGNOFF_SEND_BACK}".`,
+    options: words.options,
     clearWhen: [{ kind: "noReviewerGone", ticketId: t.id }],
   });
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_restored", summary: "No agent can review this ticket, so Boss Man raised a card for the owner to approve it or send it back." });

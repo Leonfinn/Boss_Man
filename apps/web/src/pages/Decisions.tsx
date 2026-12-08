@@ -135,6 +135,8 @@ export function effectOf(d: Decision, option: string, alwaysWho = "any agent"): 
   }
   if (type === "risk_review") {
     const builder = d.context?.builder ?? "the builder";
+    // BOS-4017: a ticket in a project with no code repo has nothing to merge, so its card says "Approve".
+    if (option === "Approve" && !d.options.includes("Approve and merge")) return `Boss Man finishes the work in the same press. It has no code to merge.`;
     if (option === "Approve and merge") return `Boss Man runs the full check and merges it. If the check fails, it goes back to ${builder}, not to you.`;
     if (option === "Send it back") return `It goes back to ${builder} with your note. The reviews start again when it comes back.`;
   }

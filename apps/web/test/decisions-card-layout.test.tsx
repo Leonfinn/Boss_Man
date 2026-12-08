@@ -58,6 +58,13 @@ describe("the line under each button", () => {
     expect(screen.getByLabelText('Note for Parsley, sent with "Send it back"')).toBeTruthy();
   });
 
+  it("a sign-off card for a project with no code repo (BOS-4017) says it finishes the work, never a merge", () => {
+    show(decision({ options: ["Approve", "Send it back"], recommendedOption: "Approve", context: { type: "risk_review", ticketId: "t1", builder: "Parsley" } }));
+    expect(screen.getByText("Boss Man finishes the work in the same press. It has no code to merge.")).toBeTruthy();
+    expect(screen.queryByText(/runs the full check and merges it/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve, recommended" })).toBeTruthy();
+  });
+
   it("a lesson card has a note box for the reason or the corrected lesson, and a plain question has none", () => {
     show(decision({ kind: "question", question: "Add this lesson to App's brief?", options: ["Add", "Edit", "Don't add it"], recommendedOption: "Add", context: { type: "question" } }));
     expect(screen.getByLabelText("Your one-line reason, or the corrected lesson (needed for Edit)")).toBeTruthy();
