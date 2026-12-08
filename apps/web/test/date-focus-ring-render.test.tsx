@@ -12,6 +12,12 @@ import { afterAll, describe, expect, it } from "vitest";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
+// Where a browser is promised, a missing one must fail rather than skip: the merge gate (BOSSMAN_MERGE_CHECK) and
+// the CI web-browser job (BOSSMAN_REQUIRE_BROWSER=1, which installs WebKit and a Chromium) run it strictly. On a
+// bare dev machine a missing browser skips instead. CI never installs Firefox, so a Firefox test registered there
+// would skip and the job's "none skipped" step would fail (BOS-3843): Firefox is only registered where it launches.
+const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER);
+
 // The ring's colour in styles.css: --accent-dark (#4b67c9).
 const RING = [75, 103, 201] as const;
 
@@ -132,7 +138,15 @@ async function drawn(page: Page, name: string, id: keyof typeof BEFORE) {
 
 const ringSides = [{ name: "left", key: "left" }, { name: "right", key: "right" }, { name: "top", key: "top" }, { name: "bottom", key: "bottom" }] as const;
 
-describe.skipIf(!webkit)("BOS-3843: a date box shows its keyboard focus ring in WebKit", () => {
+// WebKit is the engine the fix is for, and CI supplies it: a missing WebKit fails under the merge gate or CI, and
+// only skips on a bare dev machine.
+describe.skipIf(!webkit && !strict)("BOS-3843: a date box shows its keyboard focus ring in WebKit", () => {
+  if (!webkit) {
+    it("a WebKit is supplied where a browser is promised", () => {
+      expect(strict, "no WebKit could be launched; the merge gate and CI must supply one").toBe(false);
+    });
+    return;
+  }
   const cases = [
     { name: "chat-go-to-date", body: CHAT, id: "chat-date" as const },
     { name: "roadmap-milestone-date", body: ROADMAP, id: "ms-d-1" as const },
@@ -155,10 +169,19 @@ describe.skipIf(!webkit)("BOS-3843: a date box shows its keyboard focus ring in 
   }
 });
 
-describe.runIf(chromium || firefox)("BOS-3843: Chromium and Firefox date boxes are unchanged", () => {
+// Chromium is supplied in CI and shares the ring path the fix must not change: a missing Chromium fails under strict.
+// Firefox is only registered where it actually launches, because CI never installs it and a registered Firefox test
+// there would skip and fail the job's "none skipped" step (BOS-3843). Chromium alone proves the unchanged ring.
+describe("BOS-3843: Chromium and Firefox date boxes are unchanged", () => {
   for (const [engine, b] of [["Chromium", chromium], ["Firefox", firefox]] as const) {
-    it.skipIf(!b)(`${engine}: Chat's Go to date still paints the same ring, same style and values`, async () => {
-      const page = await b!.newPage({ viewport: { width: 900, height: 400 }, deviceScaleFactor: 2 });
+    // Firefox: register only if it launched. Chromium: register always, and fail under strict if it is missing.
+    if (engine === "Firefox" && !b) continue;
+    it(`${engine}: Chat's Go to date still paints the same ring, same style and values`, async () => {
+      if (!b) {
+        expect(strict, "no Chromium could be launched; the merge gate and CI must supply one").toBe(false);
+        return;
+      }
+      const page = await b.newPage({ viewport: { width: 900, height: 400 }, deviceScaleFactor: 2 });
       try {
         await page.setContent(doc(CHAT), { waitUntil: "load" });
         const r = await drawn(page, `${engine}-chat-go-to-date`, "chat-date");
@@ -171,9 +194,13 @@ describe.runIf(chromium || firefox)("BOS-3843: Chromium and Firefox date boxes a
     }, 30_000);
   }
 
-  it.skipIf(!chromium && !firefox)("the outline adds no size: the box's layout is the same focused and unfocused, in both engines", async () => {
-    for (const [, b] of [["Chromium", chromium], ["Firefox", firefox]] as const) {
-      if (!b) continue;
+  it("the outline adds no size: the box's layout is the same focused and unfocused", async () => {
+    const engines: Browser[] = [chromium, firefox].filter((b): b is Browser => b !== null);
+    if (!engines.length) {
+      expect(strict, "no Chromium could be launched; the merge gate and CI must supply one").toBe(false);
+      return;
+    }
+    for (const b of engines) {
       const page = await b.newPage({ viewport: { width: 900, height: 400 }, deviceScaleFactor: 2 });
       try {
         await page.setContent(doc(CHAT), { waitUntil: "load" });
