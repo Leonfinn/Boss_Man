@@ -131,6 +131,29 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Screen readers: the Apply buttons and "More about this" folds in Settings → Company and Settings → Notifications say which row they belong to. Password errors in Settings → Account are read out with their field. The Notifications filter buttons, the Watchdog tag and the panels in Settings → Runner also read properly. The **Undo** link on the "added to shortcuts" pop-up is easier to read.
 - Adding a second account in the setup guide now ends with a plain sentence naming the new account. It never changes which account pays for the CEO unless you chose that.
 - Plainer messages: a failed daily backup on an image install says what to do and that it tries again in 15 minutes, and a failed update switch-back says what to do next.
+- Board: the columns scroll sideways again from anywhere on the page, not only when the page is scrolled to the top, and the sideways scrollbar stays within reach.
+- Settings → Server and runner → Runner: the launcher's state is now in plain words: "off", "starting again", "paused until the guard works" or "can't run on this machine".
+- If Claude Code could not be installed on a runner, the Runner page now says so, with the reason. Claude agents can't run on that runner until it is installed; Codex and OpenCode agents are not affected. Press **Reconnect runner** to try the install again. The host needs to reach the internet for it.
+- When a step of the install, update or setup scripts fails, the message now says what to do next. So do the "backup overdue" card and the backup line in Settings → Server and runner → This server → This host.
+- Keyboard and screen readers: the Chat page has a heading and named parts. On a phone, a project's **Month by month** spend table can now be reached with the Tab key.
+
+## 5 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Every page you see after you log in now has a **Skip to main content** link. Press Tab once at the top of a page to see it, so the keyboard no longer has to pass every menu item first.
+- Keyboard: the Search window and the Board's Filter panel keep the Tab key inside them, and Escape puts you back on the Search or Filter button. Screen readers read the Board's Kanban tab and a decision card's "being re-checked" list properly.
+- A ticket page's long title, such as a file path or a link, now wraps inside the heading instead of pushing the page sideways.
+- The Features page shows whole feature titles and whole driver names, over as many lines as they need, instead of cutting them with "…". A Board card no longer cuts its feature name short either.
+- Settings → Server and runner → Updates → Server health: the disk card's figures and their units are no longer cut off on the right.
+- Chat on a phone: the message box sits at the bottom of the chat card again, with no large empty gap below it. The agent's name in the chat header shows in full, and wraps if it is long.
+- Agents page: you can now pick an Ollama model for an agent, including models your own Ollama has downloaded, and changing an agent to one is no longer refused. An Ollama Cloud model is saved as paid from your Ollama account, not OpenRouter.
+- When a funding account is used up, Boss Man holds its agents' work until the account resets, instead of failing it. You get one alert that names the account and the reset time. The work starts again by itself after the reset. To keep work going sooner, move agents to an account with room on the Agents page.
+- Skills page: **Remove** takes a skill out of the library once no agent has it, after asking you first. A skill an agent still has can't be removed, and the message says who has it. A skill whose description is folded over several lines now shows the whole description.
+- Plainer words: the Merge queue says "a place in the merge line" and "background work", and the stuck-merges banner and the Purpose switch say "merge line" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
+- Fewer false alarms: a merge whose check has passed and is only waiting to land no longer raises a "no merge check started" alarm.
+- Website: the home page shows a short silent promo loop near the top, and **Watch the full video** plays the full silent video. New pages: "Boss Man vs Paperclip" and "Run a team of Claude Code agents". The "Checks and check workers" guide now covers what checks do, how to set them up and the machine power they need.
+- Website: the Linux and Proxmox install guides now start with one pasted command. It downloads the newest release's files, makes the keys, starts Boss Man and prints the link to open. It needs a release that includes the install script; with an older release it stops at once, and the guide's "Do it by hand" steps still work.
 
 ## 4 December 2026
 
