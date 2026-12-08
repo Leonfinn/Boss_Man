@@ -77,7 +77,10 @@ export const OWNER_FORMS: readonly OwnerForm[] = [
     name: "Secrets → Add",
     names: ["secret", "credential", "add a secret", "add a credential"],
     required: [{ label: "Variable name" }, { label: "Value", secret: true }],
-    notChecked: [{ label: "Add", why: "the kind picker only pre-fills Variable name, which the step must give anyway; and \"add\" is the step's own verb" }],
+    notChecked: [
+      { label: "Add", why: "the kind picker only pre-fills Variable name, which the step must give anyway; and \"add\" is the step's own verb" },
+      { label: "Ends on", why: "only required once the owner ticks \"This secret expires\" (BOS-4012); a secret with no end date is the default, so a step need not give one" },
+    ],
     source: { file: "apps/web/src/pages/settings/Credentials.tsx", start: '<label htmlFor="cred-kind">' },
   },
   // Not listed: Funding → Add funding source. Its values (which plan, which provider, its name) are the owner's own
