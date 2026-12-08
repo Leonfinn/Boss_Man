@@ -19,12 +19,12 @@ import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
-import type { ActiveWait } from "./update-waits.js";
+import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 
 export const RUN_KINDS = ["plan-approved-no-run", "run-ended-nothing-next", "slot-free-work-startable", "wake-held-long", "owner-answer-no-result"] as const;
 export type RunKind = (typeof RUN_KINDS)[number];
 /** A start the reconcile wants written, with its own deadline length where it differs from the kind's. */
-export type RunStart = Omit<StartInput, "kind"> & { kind: RunKind; dueAfterMin?: number };
+export type RunStart = Omit<StartInput, "kind"> & { kind: RunKind; dueAfterMin?: number; dueAt?: Date };
 
 const LOOKBACK_MS = 24 * 3_600_000;
 const UUID = /^[0-9a-f-]{36}$/i;
@@ -80,13 +80,15 @@ async function infraId(db: Db, companyId: string): Promise<string | null> {
 }
 
 type RunRef = { ticketId?: string | null; agentId?: string | null; outcome?: string | null; acted?: string };
-type HeldRef = { cause: string; wakeReason: string; agentId: string; ticketId: string | null; statusReason: string };
+type HeldRef = { cause: string; wakeReason: string; agentId: string; ticketId: string | null; statusReason: string; graceMin?: number };
 
 /** The hold a wake sits in, as one cause: many held wakes of one cause make one fault. */
 function causeOf(w: { statusReason: string; agentId: string }): string {
   return w.statusReason === HELD_BUSY_AGENT ? `busy-agent:${w.agentId}` : w.statusReason.replace(/\d+/g, "#").slice(0, 120);
 }
 const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+/** BOS-3714 / BOS-3937: the `knownCause` label written when an active update hold explains a held wake. */
+const UPDATE_KNOWN_CAUSE = "an update is in progress, inside its own end time";
 /** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
 const BUSY_RECHECK_MS = 15 * 60_000;
 /** BOS-3714: the grace stuck-ledger.ts WAIT_END_GRACE_MS gives an update wait past its end (a copy: this file imports only its types). */
@@ -233,14 +235,19 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
           .innerJoin(companies, eq(companies.id, runs.companyId))
           .where(and(eq(runs.agentId, w.agentId), isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`));
         const ends = live.map((r) => (r.limit ? r.startedAt.getTime() + r.limit * 60_000 : now.getTime() + BUSY_RECHECK_MS)).filter((e) => e > now.getTime());
-        return ends.length ? { cause: "its agent is busy with a run inside its time limit", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) } : null;
+        if (ends.length) return { cause: "its agent is busy with a run inside its time limit", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) };
       }
       // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
       if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
-      // An update still inside its own end: past it, update-wait-overdue raises and this joins it (joinKey).
-      if (isUpdateHold(reason)) {
-        const ends = (await waits()).map((x) => Date.parse(x.endsAt) + UPDATE_END_GRACE_MS).filter((e) => e > now.getTime());
-        return ends.length ? { cause: "an update is in progress, inside its own end time", until: new Date(Math.max(...ends)) } : null;
+      // BOS-3714 / BOS-3937: an update hold blocking agent runs (runner drain, wrap-up, or server update soft hold), still
+      // inside its own end time. Past it, update-wait-overdue raises and this joins it (joinKey). Checking `waits()` directly
+      // covers server updates too (which cap concurrency rather than writing "update pending") and wakes held before the hold began.
+      if (isUpdateHold(reason) || w.reason !== CHAT_WAKE) {
+        const ends = (await waits())
+          .filter((x) => isUpdateHold(reason) || blocksClass(x.kind, "agent-run"))
+          .map((x) => Date.parse(x.endsAt) + UPDATE_END_GRACE_MS)
+          .filter((e) => e > now.getTime());
+        if (ends.length) return { cause: UPDATE_KNOWN_CAUSE, until: new Date(Math.max(...ends)) };
       }
       return null;
     },
@@ -253,7 +260,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     // A fault already open for the same update hold takes this one in (evidence added, nobody woken).
     async joinKey(db, row) {
       const ref = row.subjectRef as Partial<HeldRef>;
-      if (!ref.statusReason || !isUpdateHold(ref.statusReason)) return null;
+      if (!ref.statusReason || (!isUpdateHold(ref.statusReason) && ref.wakeReason === CHAT_WAKE)) return null;
       const [open] = await db
         .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
         .from(decisions)
@@ -446,11 +453,31 @@ async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => P
 }
 
 /**
- * Held wakes (queued or deferred with a reason that is not by design), from when each was created. A wake held by an update
- * waits at least as long as that update's own expected end, so the update wait's fault (raised then) is the one it joins.
+ * Held wakes (queued or deferred with a reason that is not by design), from when each was created.
+ * BOS-3937: while an update hold blocks agent runs, `knownCause` holds off raising; when the hold lifts, time held under
+ * it does not count against waiting wakes (every open wake-held-long deadline is measured from the hold's end plus its
+ * normal grace, so the backlog does not all fire on the first pass after).
  */
 async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>) | undefined): Promise<RunStart[]> {
-  const updateEnd = waits ? Math.max(0, ...(await waits()).map((w) => Date.parse(w.expectedAt))) : 0;
+  const liveWaits = waits ? await waits() : [];
+  const agentHeld = liveWaits.some((w) => blocksClass(w.kind, "agent-run"));
+  const { floor: holdFloor, justEnded } = await trackUpdateHoldFloor(db, "agent-run", agentHeld, at);
+  if (justEnded) {
+    const openRows = await db
+      .select()
+      .from(expectations)
+      .where(and(eq(expectations.kind, "wake-held-long"), isNull(expectations.metAt), isNull(expectations.faultId), lte(expectations.startedAt, at)));
+    for (const row of openRows) {
+      const ref = (row.subjectRef ?? {}) as Partial<HeldRef> & { knownCause?: string };
+      const covered = ref.wakeReason !== CHAT_WAKE || (!!ref.statusReason && isUpdateHold(ref.statusReason));
+      if (!covered) continue;
+      const graceMin = typeof ref.graceMin === "number" ? ref.graceMin : ref.wakeReason === CHAT_WAKE ? 5 : 15;
+      const fromHoldEnd = new Date(at.getTime() + graceMin * 60_000);
+      const nextDue = ref.knownCause === UPDATE_KNOWN_CAUSE ? fromHoldEnd : new Date(Math.max(row.dueAt.getTime(), fromHoldEnd.getTime()));
+      const nextRef = ref.knownCause === UPDATE_KNOWN_CAUSE ? { ...ref, knownCause: undefined } : ref;
+      await db.update(expectations).set({ dueAt: nextDue, subjectRef: nextRef }).where(eq(expectations.id, row.id));
+    }
+  }
   const rows = await db
     .select({ w: wakes, urgent: tickets.urgent })
     .from(wakes)
@@ -460,10 +487,11 @@ async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>)
   for (const { w, urgent } of rows) {
     const reason = w.statusReason!;
     if (BY_DESIGN_HOLD(reason)) continue;
-    const ref: HeldRef = { cause: causeOf({ statusReason: reason, agentId: w.agentId }), wakeReason: w.reason, agentId: w.agentId, ticketId: w.ticketId, statusReason: reason };
     const own = urgent || w.reason === CHAT_WAKE ? 5 : 15;
-    const untilUpdateEnds = isUpdateHold(reason) && updateEnd > w.createdAt.getTime() ? Math.ceil((updateEnd - w.createdAt.getTime()) / 60_000) : 0;
-    out.push({ companyId: w.companyId, kind: "wake-held-long", subject: w.id, ref, startedAt: w.createdAt, dueAfterMin: Math.max(own, untilUpdateEnds) });
+    const ref: HeldRef = { cause: causeOf({ statusReason: reason, agentId: w.agentId }), wakeReason: w.reason, agentId: w.agentId, ticketId: w.ticketId, statusReason: reason, graceMin: own };
+    const covered = w.reason !== CHAT_WAKE || isUpdateHold(reason);
+    const effectiveStart = covered && holdFloor && holdFloor.getTime() > w.createdAt.getTime() ? holdFloor : w.createdAt;
+    out.push({ companyId: w.companyId, kind: "wake-held-long", subject: w.id, ref, startedAt: w.createdAt, dueAt: new Date(effectiveStart.getTime() + own * 60_000) });
   }
   return out;
 }
