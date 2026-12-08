@@ -33,7 +33,10 @@ export function topParts(parts: InsidePart[]): InsidePart[] {
   return [...sorted.slice(0, INSIDE_MAX - 1), { name: `${rest.length} smaller`, bytes: rest.reduce((a, p) => a + p.bytes, 0) }];
 }
 
-const allocated = (st: { blocks?: number; size: number }) => (typeof st.blocks === "number" ? st.blocks * 512 : st.size);
+export type StatSize = (st: { blocks?: number; size: number; isDirectory(): boolean }) => number;
+
+/** Allocated bytes on disk where the filesystem reports blocks, so sparse files aren't overcounted and compressed files match `df`. */
+export const allocated: StatSize = (st) => (typeof st.blocks === "number" ? st.blocks * 512 : st.size);
 
 /**
  * `diskUsage` with each hard-linked file counted once. pnpm fills every ticket checkout's node_modules with hard links to one
@@ -41,12 +44,12 @@ const allocated = (st: { blocks?: number; size: number }) => (typeof st.blocks =
  * The links share one inode, so the first walk to reach it counts it and the rest count 0. The memory is one short key per
  * hard-linked file, per call of this function (so per measured folder), and it goes when that folder's measurement ends.
  */
-export function uniqueDiskUsage(): (target: string) => Promise<number> {
+export function uniqueDiskUsage(entryBytes: StatSize = allocated): (target: string) => Promise<number> {
   const seen = new Set<string>();
   const walk = async (p: string): Promise<number> => {
     const st = await lstat(p).catch(() => null);
     if (!st) return 0;
-    let total = allocated(st);
+    let total = entryBytes(st);
     if (!st.isDirectory()) {
       if (st.nlink > 1) {
         const key = `${st.dev}:${st.ino}`;
@@ -67,22 +70,28 @@ export function uniqueDiskUsage(): (target: string) => Promise<number> {
  * blocks, links not followed). In the runner's working data the agents' homes are split in two, because that is the question
  * the owner has: how much of them is OpenCode's session databases (BOS-616 prunes those) and how much is everything else.
  */
-export async function measureFolder(key: FolderKey, dir: string, usage: (d: string) => Promise<number> = uniqueDiskUsage()): Promise<{ bytes: number; inside: InsidePart[] }> {
+export async function measureFolder(
+  key: FolderKey,
+  dir: string,
+  usage?: (d: string) => Promise<number>,
+  entryBytes: StatSize = allocated,
+): Promise<{ bytes: number; inside: InsidePart[] }> {
+  const walk = usage ?? uniqueDiskUsage(entryBytes);
   const st = await lstat(dir);
-  let bytes = allocated(st);
+  let bytes = entryBytes(st);
   const parts: InsidePart[] = [];
   if (!st.isDirectory()) return { bytes, inside: [] };
   const names = await readdir(dir).catch(() => [] as string[]);
   for (const n of names) {
     if (key === "runnerData" && n === "agents") {
-      const split = await splitAgentHomes(path.join(dir, n), usage);
+      const split = await splitAgentHomes(path.join(dir, n), walk, entryBytes);
       if (split) {
         parts.push(...split.parts);
         bytes += split.bytes;
         continue;
       }
     }
-    const size = await usage(path.join(dir, n));
+    const size = await walk(path.join(dir, n));
     bytes += size;
     parts.push({ name: plainName(n), bytes: size });
   }
@@ -93,12 +102,12 @@ export async function measureFolder(key: FolderKey, dir: string, usage: (d: stri
  * Each agent's home is `agents/<id>`; OpenCode keeps its database in `<home>/.local/share/opencode`. Null when there are no homes
  * to split. `bytes` is the whole `agents` folder (its own entry plus every home), so the folder total is unchanged by the split.
  */
-async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<number>): Promise<{ parts: InsidePart[]; bytes: number } | null> {
+async function splitAgentHomes(agentsDir: string, usage: (d: string) => Promise<number>, entryBytes: StatSize): Promise<{ parts: InsidePart[]; bytes: number } | null> {
   const homes = await readdir(agentsDir).catch(() => [] as string[]);
   if (!homes.length) return null;
   let opencode = 0;
   let databases = 0;
-  let other = allocated(await lstat(agentsDir));
+  let other = entryBytes(await lstat(agentsDir));
   for (const h of homes) {
     const home = path.join(agentsDir, h);
     const whole = await usage(home);

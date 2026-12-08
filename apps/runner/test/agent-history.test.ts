@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_HISTORY_DAYS, historyDaysFrom, pruneAgentHistory } from "../src/agent-history.js";
+import { diskUsage } from "../src/workspace.js";
 
 // BOS-3475. Made-up agent ids and transcripts in a temp folder; ages are set with utimes, so nothing here waits.
 const DAY = 86_400_000;
@@ -38,10 +39,13 @@ describe("agent history clean-up (BOS-3475)", () => {
     put(path.join(root, A1, ".cache", "thing"), 90);
     const logs: string[] = [];
 
+    const before = (await diskUsage(path.join(project, "old.jsonl"))) + (await diskUsage(path.join(project, SESSION)));
     const r = await pruneAgentHistory({ agentsRoot: root, keepDays: 14, now: NOW, log: (m) => logs.push(m) });
 
     expect(r).toMatchObject({ agents: 1, removed: 2 });
-    expect(r.bytes).toBeGreaterThanOrEqual(4096 + 2048);
+    // Allocated size, as the filesystem reports it (ZFS allocates late, so a freshly written file can show 1 block until the TXG syncs).
+    expect(r.bytes).toBeGreaterThanOrEqual(before);
+    expect(r.bytes).toBeGreaterThan(0);
     expect(existsSync(path.join(project, "old.jsonl"))).toBe(false);
     expect(existsSync(path.join(project, SESSION))).toBe(false);
     for (const kept of [path.join(project, "recent.jsonl"), path.join(project, "memory", "MEMORY.md"), path.join(project, "notes.txt"), path.join(root, A1, ".claude", "settings.json"), path.join(root, A1, ".cache", "thing")]) expect(existsSync(kept)).toBe(true);
