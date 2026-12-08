@@ -1,5 +1,5 @@
 {
-  "id": "ed80bc87-67ba-4311-8eb5-b36f84aa68d6",
+  "id": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "prevId": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "version": "7",
   "dialect": "postgresql",
@@ -7339,12 +7339,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "push_handled_at": {
-          "name": "push_handled_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14506,6 +14500,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "ticket_id": {
+          "name": "ticket_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -14586,6 +14586,19 @@
           "tableTo": "runs",
           "columnsFrom": [
             "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "wiki_revisions_ticket_id_tickets_id_fk": {
+          "name": "wiki_revisions_ticket_id_tickets_id_fk",
+          "tableFrom": "wiki_revisions",
+          "tableTo": "tickets",
+          "columnsFrom": [
+            "ticket_id"
           ],
           "columnsTo": [
             "id"

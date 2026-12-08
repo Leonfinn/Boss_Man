@@ -2,7 +2,8 @@
 path: /what-can-go-wrong
 title: What can go wrong with AI agent teams
 navTitle: What can go wrong
-description: Real stories of AI agents that ran up bills, deleted data or claimed work they never did, and what Boss Man does about each one, including what it does not cover yet.
+seoTitle: What can go wrong with AI agents, and what Boss Man does
+description: Real stories of AI agents going wrong, and the guard Boss Man puts around each: permissions, review, spend limits and fences.
 group: Questions
 order: 15
 lead: You may have read the stories about AI agents that ran up a $47,000 bill, deleted a production database or claimed to have written tests that did not exist. This page takes the stories people have published and says, for each one, what Boss Man does about it, and where it does nothing yet.

@@ -370,6 +370,8 @@ export const projects = pgTable("projects", {
   reviewPolicy: jsonb("review_policy").$type<ReviewPolicy>(),
   /** An archived project is hidden from menus and agents and takes no new tickets; its tickets and history stay. */
   archivedAt: timestamp("archived_at", { withTimezone: true }),
+  /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
+  briefAuto: boolean("brief_auto").notNull().default(true),
   createdAt: createdAt(),
 });
 
@@ -2231,6 +2233,12 @@ export const wikiRevisions = pgTable(
     body: text("body").notNull(),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
+    /**
+     * BOS-3684: the ticket this version was written for: the ticketId the writer passed, else the ticket of the run it
+     * was written in. Null for a version written outside a ticket (owner, chat) and for old versions whose run had none.
+     * The page view reads "Created by" and "Updated by" from it, so a page names its ticket without the writer typing it.
+     */
+    ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
   (t) => [

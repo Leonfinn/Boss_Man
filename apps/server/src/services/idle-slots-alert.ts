@@ -2,7 +2,8 @@
 // no non-chat work run in the company while a Ready or In-progress ticket of an unpaused agent waits. After 15 minutes
 // the CEO gets one card listing why each ticket isn't running; if it is still true 30 minutes after that, the owner
 // gets one info notice. Both close by themselves (DR-016, clearWhen idleSlotsGone) when a work run starts or no open
-// ticket is left. It counts during update holds and quiet hours too: the card names the hold instead of staying silent.
+// ticket is left. It counts during quiet hours too: the card names the hold instead of staying silent. BOS-3714: not during
+// an update hold, or for agents whose account is used up: those causes have their own alerts.
 // The waiting clock lives in `settings`, so a server restart does not restart the quarter hour.
 import { and, asc, desc, eq, inArray, isNull, like, notInArray } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
@@ -10,6 +11,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { isWorkingRun, ticketIsBlocked } from "./agent-wip.js";
+import { USED_UP_LIKE } from "./account-used-up.js";
 import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
 
@@ -23,7 +25,7 @@ export const IDLE_SLOTS_CAUSE = "idle-slots-cause";
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 
-export type WaitingTicket = { id: string; number: number | null; title: string; agent: string; why: string };
+export type WaitingTicket = { id: string; number: number | null; title: string; agent: string; agentId: string; why: string };
 export type NothingRunningFacts = { workRuns: number; waiting: WaitingTicket[] };
 
 /**
@@ -41,9 +43,18 @@ export async function nothingRunningFacts(db: Db, companyId: string, now: Date):
     .orderBy(asc(tickets.createdAt));
   const waiting: WaitingTicket[] = [];
   for (const { ticket: t, agent } of open) {
-    waiting.push({ id: t.id, number: t.number ?? null, title: t.title, agent, why: await whyNotRunning(db, t, now) });
+    waiting.push({ id: t.id, number: t.number ?? null, title: t.title, agent, agentId: t.assigneeAgentId!, why: await whyNotRunning(db, t, now) });
   }
   return { workRuns, waiting };
+}
+
+/** BOS-3714: agents of the company with a wake held for a used-up account (BOS-3701): they can run nothing until its reset. */
+async function usedUpAgentIds(db: Db, companyId: string): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ agentId: wakes.agentId })
+    .from(wakes)
+    .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), like(wakes.statusReason, USED_UP_LIKE)));
+  return new Set(rows.map((r) => r.agentId));
 }
 
 async function whyNotRunning(db: Db, t: typeof tickets.$inferSelect, now: Date): Promise<string> {
@@ -81,7 +92,7 @@ export function idleSlotsSweep(
   opts: {
     /** BOS-3345: raises the card through the stuck-work ledger (stuck-ledger.ts raiseDetected), one key per stretch. */
     fault: (input: DetectedFault) => Promise<unknown>;
-    /** Why new runs are held right now (an update hold), or null; named on the card so a hold isn't silent. */
+    /** Why new runs are held right now (an update hold), or null. BOS-3714: while it holds, no card (the update has its own fault). */
     holdReason?: () => Promise<string | null>;
     now: () => Date;
   },
@@ -98,6 +109,15 @@ export function idleSlotsSweep(
         if (!ceo) continue;
         const facts = await nothingRunningFacts(db, c.id, t);
         if (!nothingRunningHolds(facts)) continue;
+        // BOS-3714: nothing runs for a cause Boss Man already names elsewhere, so no card, and the quarter hour starts afresh
+        // once the cause is over. An update hold stops every run on purpose (its own fault comes if it outlives its end,
+        // stuck-ledger.ts update-wait-overdue); on 2-5 Dec nearly every update's drain raised this card, 83 in all. Agents
+        // whose account is used up wait for its reset, which the used-up alert (BOS-3701) names. A ticket of any other agent
+        // still counts.
+        const hold = (await opts.holdReason?.().catch(() => null)) ?? null;
+        if (hold) continue;
+        const usedUp = await usedUpAgentIds(db, c.id);
+        if (facts.waiting.every((w) => usedUp.has(w.agentId))) continue;
         holding.push(c.id);
         const key = `${CLOCK_KEY}${c.id}`;
         const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
@@ -109,12 +129,10 @@ export function idleSlotsSweep(
         }
         const waited = t.getTime() - since;
         if (waited < NOTHING_RUNNING_AFTER_MS) continue;
-        const hold = (await opts.holdReason?.().catch(() => null)) ?? null;
         const mins = Math.round(waited / 60_000);
         const lines = facts.waiting.slice(0, 12).map((w) => `- ${w.number != null ? `${ticketRef(c.prefix, w.number) ?? w.id} ` : ""}"${w.title}" (${w.agent}): ${w.why}`);
         const body = [
           `No work run has been going for ${mins} minutes, and ${facts.waiting.length} Ready or In-progress ticket${facts.waiting.length === 1 ? " waits" : "s wait"}.`,
-          hold ? `New runs are held: ${hold}.` : "",
           ...lines,
           facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
         ].filter(Boolean);
@@ -163,7 +181,6 @@ export function idleSlotsSweep(
           question: (handling) =>
             [
               `No work run has been going since ${hhmm(new Date(since))}, and ${facts.waiting.length} Ready or In-progress ticket${facts.waiting.length === 1 ? " waits" : "s wait"}.`,
-              hold ? `New runs are held: ${hold}.` : "",
               ...lines,
               facts.waiting.length > lines.length ? `...and ${facts.waiting.length - lines.length} more.` : "",
               `The CEO's card has been open for over 30 minutes. ${handling} Nothing for you to do unless you want to look: this closes by itself once a work run starts, the CEO answers the card, or a ticket for it is opened.`,

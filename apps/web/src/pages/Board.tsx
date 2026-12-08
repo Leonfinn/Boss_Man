@@ -671,8 +671,23 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
   );
 }
 
+/** BOS-3880: the Feature chip on a Board card. Cut to one line (two when even a short name can't fit one) while the card is
+ * collapsed, in full once it is expanded; hover shows the full name. `onCut` lets the card show BOS-1157's expand arrow. */
+function FeatureChip({ title, href, open, onCut }: { title: string; href: string | null; open: boolean; onCut: (cut: boolean) => void }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const cut = useCut(ref, title, open);
+  useEffect(() => onCut(cut), [cut, onCut]);
+  const inner = (
+    <>
+      <b>Feature</b> <span ref={ref} className={open ? undefined : "cut2"} title={cut && !open ? title : undefined}>{title}</span>
+    </>
+  );
+  return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
+}
+
 export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
   const [open, setOpen] = useState(false);
+  const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
@@ -790,19 +805,11 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         </span>
       )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
-      {/* BOS-3600: the chip opens its feature; the name wraps in full, so no tooltip is needed. */}
-      {t.featureTitle &&
-        (t.featureId && companyId ? (
-          <a className="fchip" href={`#/features/${companyId}/${t.featureId}`}>
-            <b>Feature</b>{" "}
-            <span>{t.featureTitle}</span>
-          </a>
-        ) : (
-          <span className="fchip">
-            <b>Feature</b>{" "}
-            <span>{t.featureTitle}</span>
-          </span>
-        ))}
+      {/* BOS-3880: back to BOS-1157's compact card: the feature name is cut to one line (two when it can't fit one),
+          in full once the card is expanded, and on hover. The chip still opens its feature (BOS-3600). */}
+      {t.featureTitle && (
+        <FeatureChip title={t.featureTitle} href={t.featureId && companyId ? `#/features/${companyId}/${t.featureId}` : null} open={open} onCut={setFeatureCut} />
+      )}
       {blockers.length > 0 &&
         (open ? (
           <span className="note waits-open">
@@ -895,7 +902,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             // The time in state already says how long; the last-activity age beside it would show the age twice.
             return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.label}</span> : null}</>;
           })()}
-          {(titleCut || noteCut || waitsCut || open) && (
+          {(titleCut || noteCut || waitsCut || featureCut || open) && (
             <button type="button" className="icon-btn expand" aria-expanded={open} aria-controls={bodyId} aria-label={`${open ? "Show less of" : "Show all of"} ${ticketRefText}`} onClick={() => setOpen(!open)}>
               <svg width="16" height="16" {...iconProps} style={{ transform: open ? "rotate(180deg)" : undefined }}><path d="M6 9l6 6 6-6" /></svg>
             </button>
@@ -1075,6 +1082,29 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const lanes = yourReviewFirst(laneList);
   const heldCount = lanes.find((l) => l.held)?.tickets.length ?? 0;
   const shownTotal = lanes.reduce((n, l) => n + l.tickets.filter(passes).length, 0);
+  // BOS-3971: the In review column is split into lanes that render to its right (Being checked, Approved merging, Passed
+  // held, and the owner's "Your review"). At phone width the plain In review lane reads "0 / Nothing to review" with the
+  // cards off-screen. So for each review column, count what sits in its sibling lanes, so its own header can say where the
+  // rest are instead of a bare "Nothing to review".
+  const reviewElsewhere = new Map<string, { merging: number; held: number; checking: number; yours: number }>();
+  // BOS-3971: every review ticket in the column, search/filters aside, so an empty-looking lane can tell "no match" (a
+  // search hid real review tickets) from "Nothing to review" (the project genuinely has none).
+  const reviewRaw = new Map<string, number>();
+  for (const lane of lanes) {
+    if (lane.col.systemState !== "review") continue;
+    // The "Your review" lane carries waitingOnOwner tickets from every column, so count only the review-state ones here.
+    reviewRaw.set(lane.col.id, (reviewRaw.get(lane.col.id) ?? 0) + (lane.mine ? lane.tickets.filter((t) => t.systemState === "review").length : lane.tickets.length));
+    if (!(lane.merging || lane.held || lane.checking || lane.mine)) continue;
+    const cur = reviewElsewhere.get(lane.col.id) ?? { merging: 0, held: 0, checking: 0, yours: 0 };
+    const n = lane.tickets.filter(passes).length;
+    if (lane.merging) cur.merging += n;
+    if (lane.held) cur.held += n;
+    if (lane.checking) cur.checking += n;
+    // BOS-3971: "Your review" carries every waitingOnOwner ticket from every column, so count only those in
+    // the review state here: a Blocked or In-progress ticket waiting on the owner must not inflate "In review".
+    if (lane.mine) cur.yours += lane.tickets.filter((t) => t.systemState === "review" && passes(t)).length;
+    reviewElsewhere.set(lane.col.id, cur);
+  }
   const downloadCsv = () => {
     const seen = new Set<string>();
     const rows = lanes.flatMap((l) =>
@@ -1483,6 +1513,34 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             const parkedShown = parked && !moreOpen[parkedKey] ? parkedRows.slice(0, PARKED_SHOWN) : parkedRows;
             // BOS-3106: the really-blocked lane groups its cards under what they wait on.
             const blockGroups = col.systemState === "blocked" && !parked && shown.length ? groupBlocked(shown, nowMs, (n) => (n ? ticketRef(company?.ticketPrefix, n) ?? null : null)) : null;
+            // BOS-3971: the plain In review lane, and what sits in its sibling lanes to the right (merging, held, being
+            // checked, the owner's review) so its header can name them rather than read "Nothing to review".
+            const isReviewBase = col.systemState === "review" && !mine && !merging && !held && !checking && !parkedUntil;
+            const elsewhere = isReviewBase ? reviewElsewhere.get(col.id) : undefined;
+            const reviewElsewhereCount = elsewhere ? elsewhere.merging + elsewhere.held + elsewhere.checking + elsewhere.yours : 0;
+            // BOS-3971: a ticket in this review column or its sibling lanes, search/filters aside, so the empty text can say
+            // review tickets exist (hidden by a search) rather than fall through to "Nothing to review". The base lane's own
+            // tickets are the plain ones; the sibling lanes emit even when empty, so count their real tickets too.
+            const reviewLooksEmpty = isReviewBase && (reviewRaw.get(col.id) ?? 0) > 0;
+            // BOS-3971: Being checked renders BEFORE the plain In review lane, and "Your review" (a ticket in the review
+            // state waiting on the owner) is hoisted to the first lane when it has cards. So name the left-side ones to the
+            // left and the right-side ones to the right; a single "→" sent phone users the wrong way.
+            const yoursOnLeft = lanes.find((l) => l.mine)?.tickets.some((t) => t.systemState === "review" && passes(t)) ?? false;
+            const leftParts = elsewhere
+              ? ([
+                  [elsewhere.checking, "being checked"],
+                  ...(yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
+                ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
+              : [];
+            const rightParts = elsewhere
+              ? ([
+                  [elsewhere.merging, "merging"],
+                  [elsewhere.held, "held"],
+                  ...(!yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
+                ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
+              : [];
+            const elsewhereParts = [...leftParts, ...rightParts];
+            const rightSuffix = rightParts.length ? ` → ${rightParts.join(" · ")}` : "";
             const renderCard = (t: (typeof shown)[number]) => (
               <TicketCard
                 key={t.id}
@@ -1556,12 +1614,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     <div className="lane-title">
                       <h2 id={`lane-${col.id}`} tabIndex={-1}>{label(col)}</h2>
                       <span className="mono" style={full ? { color: "var(--amber-ink)" } : undefined}>
-                        {col.wipLimit != null ? `${counted} / ${col.wipLimit}` : done && !words.length && shown.length === tickets.length && board.data?.doneTotal != null ? board.data.doneTotal : shown.length}
+                        {col.wipLimit != null ? `${counted} / ${col.wipLimit}` : done && !words.length && shown.length === tickets.length && board.data?.doneTotal != null ? board.data.doneTotal : isReviewBase && reviewElsewhereCount > 0 ? shown.length + reviewElsewhereCount : shown.length}
                       </span>
                       <button type="button" className="icon-btn" aria-label={`Rename the ${label(col)} column`} title="Rename this column. Agents always see the fixed state." onClick={() => setRenaming(col.id)}>
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
+                    {/* BOS-3971: the plain In review lane names what sits in its sibling lanes, so its header never reads "Nothing to review" while review tickets exist. Left-side lanes point left, right-side lanes point right. */}
+                    {isReviewBase && elsewhereParts.length > 0 && (
+                      <span className="lane-hint" data-testid="lane-review-elsewhere">
+                        {leftParts.length > 0 ? `${leftParts.join(" · ")} ← · ` : ""}{shown.length} waiting for review{rightSuffix}
+                      </span>
+                    )}
                     {/* BOS-3081: every card the strip's "in progress" leaves out (the strip filters on wipExempt: busy agent, plan with owner, waits on another). With a work limit the heading shows "n / limit" over counted cards only, so it already differs on purpose and the hint is skipped. */}
                     {col.systemState === "in_progress" && col.wipLimit == null && shown.some((t) => t.wipExempt) && (
                       <span className="lane-hint" data-testid="lane-busy-left-out">
@@ -1592,7 +1656,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     </button>
                   </p>
                 ) : (
-                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
+                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && reviewElsewhereCount > 0 ? `Nothing is waiting for a reviewer right now.${leftParts.length ? ` ${leftParts.join(" · ")} ←` : ""}${leftParts.length && rightParts.length ? " ·" : ""}${rightParts.length ? ` ${rightParts.join(" · ")} →` : ""}` : reviewLooksEmpty ? "No review tasks match your search or filters." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
                 )}
                 {done ? (
                   <>
