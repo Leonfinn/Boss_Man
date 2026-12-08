@@ -80,6 +80,8 @@ export const OWNER_CONTROLS = {
     "All projects", "Company-wide",
     "Reassign to the one I picked", "Let the CEO decide", "Back to the options", "Write my own answer", "Use suggestion",
     "Send my answer", "Ask the CEO for advice",
+    // BOS-3865: the info-only card's "Ask a question" reveals a box; this sends the question.
+    "Send my question",
     // An update card's ticket list (BOS-809): "+N more" opens it, "Show fewer" folds it back.
     "Show fewer",
     // The Answered list's export button (BOS-2312).
@@ -276,7 +278,8 @@ export const OWNER_CONTROLS = {
   "Import and export": ["Check name", "Import as a new company", "Open …"],
   Account: ["Change password", "Sign out other devices"],
   // Spend, the hold and the Claude accounts' order, and adding or editing a funding source.
-  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV"],
+  // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
+  Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
   Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
@@ -318,6 +321,9 @@ export const OWNER_FIELDS = {
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
+    // BOS-3865: a question option ("I have a question (in my note)") gets a question box, not a paste prompt; a plain
+    // note gets a note box; the info-only card's "Ask a question" opens a "Your question" box.
+    "Type your question (only if you press", "Leave a note (only if you press", "Your question",
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",
@@ -485,6 +491,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
+    // The code Google shows after its sign-in page (BOS-3379).
+    "Code from Google",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
   Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
