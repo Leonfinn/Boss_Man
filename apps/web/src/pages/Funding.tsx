@@ -895,7 +895,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       )}
       {s.source.provider === "ollama" && (
         <span className="muted" style={{ fontSize: 12 }}>
-          Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+          Cost is the runs' tokens at Ollama Cloud's published prices ({s.prices?.prices.length ? "read from Ollama's own price list, each with its date under Prices used" : OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
           bill. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
           <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
             ollama.com
