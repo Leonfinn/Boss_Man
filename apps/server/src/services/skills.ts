@@ -5,6 +5,7 @@
 // Format: https://code.claude.com/docs/en/skills and https://agentskills.io.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import { parse as parseYaml } from "yaml";
 import { and, asc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@boss-man/shared";
@@ -131,7 +132,8 @@ export function cleanPath(p: string) {
   // no lookalike letters or spaces that aren't ordinary ones. Simpler than guessing which non-ASCII is safe.
   if (/[^\x20-\x7e]/.test(p)) return null;
   const parts = p.replace(/\\/g, "/").split("/").filter((x) => x && x !== ".");
-  if (!parts.length || parts.some((x) => x === ".." || x.includes("\0") || x !== x.trim())) return null;
+  // `__proto__` is refused as a name: no skill file needs it, and it is the one key that behaves differently in a plain object (BOS-3827).
+  if (!parts.length || parts.some((x) => x === ".." || x === "__proto__" || x.includes("\0") || x !== x.trim())) return null;
   return parts.join("/");
 }
 
@@ -139,9 +141,10 @@ export function cleanPath(p: string) {
  * Checks a folder's files and finds its SKILL.md. Files may sit under one top folder (as a
  * zip or a dropped folder gives them); that folder becomes the default name.
  */
-export function normalise(files: SkillFile[]): { files: SkillFile[]; folder: string | null; bytes: number } {
+export function normalise(files: SkillFile[], opts: { skipSizeLimits?: boolean } = {}): { files: SkillFile[]; folder: string | null; bytes: number } {
   if (!files.length) throw new SkillError(400, "There are no files.");
-  if (files.length > LIMITS.files) throw new SkillError(400, `A skill can have at most ${LIMITS.files} files.`);
+  // `skipSizeLimits`: the caller checks the count and the size itself, together with its own limits, so a refusal names every limit broken (BOS-3827).
+  if (!opts.skipSizeLimits && files.length > LIMITS.files) throw new SkillError(400, `A skill can have at most ${LIMITS.files} files.`);
   const clean = files.map((f) => {
     const path = cleanPath(f.path);
     if (!path) throw new SkillError(400, `"${f.path}" isn't a path inside the skill's folder.`);
@@ -166,7 +169,7 @@ export function normalise(files: SkillFile[]): { files: SkillFile[]; folder: str
     seen.add(key);
   }
   const bytes = clean.reduce((n, f) => n + unb64(f.content).length, 0);
-  if (bytes > LIMITS.bytes) throw new SkillError(400, `A skill can be at most ${LIMITS.bytes / 1024 / 1024} MB.`);
+  if (!opts.skipSizeLimits && bytes > LIMITS.bytes) throw new SkillError(400, `A skill can be at most ${LIMITS.bytes / 1024 / 1024} MB.`);
   clean.sort((a, b) => (a.path === "SKILL.md" ? -1 : b.path === "SKILL.md" ? 1 : a.path.localeCompare(b.path)));
   return { files: clean, folder, bytes };
 }
@@ -184,6 +187,30 @@ export function parseGitHub(url: string): { owner: string; repo: string; ref: st
 export const skillNameOf = (f: { folder: string; files: SkillFile[] }) => skillName(parseSkillMd(Buffer.from(f.files.find((x) => x.path === "SKILL.md")!.content, "base64").toString("utf8")).name ?? f.folder);
 
 const realLookup = async (host: string) => (await dnsLookup(host, { all: true })).map((a) => a.address);
+
+/** A lookup as undici's connector calls it: every address, or an error and none. */
+export type ConnectLookup = (name: string, opts: unknown, cb: (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void) => void;
+
+/**
+ * BOS-3662: the connect lookup a skill download uses. It answers only with the addresses the guard already
+ * checked (`addresses`), never a fresh DNS answer, and refuses the connection if any of them is private — so
+ * a host that answers public then private can't send the download to the second address.
+ */
+export function guardLookup(host: string, addresses: () => Promise<string[]>): ConnectLookup {
+  return (_name, _opts, cb) => {
+    void addresses().then(
+      (addrs) => {
+        const family = (a: string) => (isIP(a) === 6 ? 6 : 4);
+        if (!addrs.length || addrs.some(isPrivateAddress)) {
+          cb(Object.assign(new Error(`${host.replace(/^\[|\]$/g, "")} isn't a public address`), { code: "ENOTFOUND" }), []);
+          return;
+        }
+        cb(null, addrs.map((address) => ({ address, family: family(address) })));
+      },
+      (err) => cb(err as NodeJS.ErrnoException, []),
+    );
+  };
+}
 
 /** The only hosts the company's git token is ever sent to (BOS-1891), matched exactly per request, so a redirect elsewhere goes without it. */
 const TOKEN_HOSTS = new Set(["github.com", "api.github.com", "raw.githubusercontent.com"]);
@@ -289,8 +316,6 @@ export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: st
 }
 
 export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
-  const get = deps.fetch ?? fetch;
-
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -300,26 +325,106 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
 
-  /** True for loopback, private, link-local and other addresses a public skill link has no business on. */
-  async function privateHost(host: string) {
+  /**
+   * BOS-3662: the guard and the download must see the same addresses. Each host is resolved once and kept for
+   * 60 s; that same answer is what a connection may use, and only while every address in it is public.
+   * BOS-3610: a failed DNS lookup is not a private answer. The old guard read both as "isn't a public address", so
+   * one slow lookup among the hundreds a big skill makes refused a real public host. A lookup that fails is tried
+   * again (up to 3 times); one that still fails stays refused (fail closed), but says so.
+   */
+  type HostVerdict = { ok: true } | { ok: false; why: "private"; address: string } | { ok: false; why: "lookup"; code: string };
+  // Only an answer with every address public is kept, never a refusal or a failure, so a fixed DNS answer counts at once.
+  // shortcut: one entry per distinct public host a skill link or redirect named, cleared past 200 entries; lost on restart, harmless because a fresh process just resolves each host again (BOS-3662).
+  const hostCache = new Map<string, { at: number; addrs: string[] }>();
+  const HOST_TTL_MS = 60_000;
+  const LOOKUP_TRIES = 3;
+  const NO_RETRY = new Set(["ENOTFOUND", "ENODATA"]);
+  const codeOf = (e: unknown) => String((e as { code?: unknown }).code ?? (e instanceof Error ? e.message : "error")).slice(0, 40);
+
+  /** The host's addresses, from the 60 s answer if there is one; throws (with a `code`) when the lookup still fails after the tries. */
+  async function publicAddresses(host: string): Promise<string[]> {
     const h = host.replace(/^\[|\]$/g, "");
-    const addrs = isIP(h) ? [h] : lookup ? await lookup(h) : [];
-    return addrs.some(isPrivateAddress);
+    if (isIP(h)) return [h];
+    if (!lookup) return [];
+    const hit = hostCache.get(h);
+    if (hit && Date.now() - hit.at < HOST_TTL_MS) return hit.addrs;
+    let addrs: string[];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        addrs = await lookup(h);
+        break;
+      } catch (e) {
+        if (attempt >= LOOKUP_TRIES || NO_RETRY.has(codeOf(e))) throw Object.assign(new Error(`lookup of ${h} failed`), { code: codeOf(e) });
+        await new Promise((r) => setTimeout(r, 200 * attempt));
+      }
+    }
+    if (addrs.length && !addrs.some(isPrivateAddress)) {
+      if (hostCache.size >= 200) hostCache.clear();
+      hostCache.set(h, { at: Date.now(), addrs });
+    }
+    return addrs;
+  }
+
+  /** Loopback, private, link-local and other addresses a public skill link has no business on; names the first one found. */
+  async function checkHost(host: string): Promise<HostVerdict> {
+    // No lookup means a test injected its own fetch (no real DNS): the address check is skipped, as before.
+    if (!lookup && !isIP(host.replace(/^\[|\]$/g, ""))) return { ok: true };
+    let addrs: string[];
+    try {
+      addrs = await publicAddresses(host);
+    } catch (e) {
+      return { ok: false, why: "lookup", code: codeOf(e) };
+    }
+    // An empty answer is refused too: a host with no address has nothing to prove it public.
+    if (!addrs.length) return { ok: false, why: "private", address: "" };
+    const bad = addrs.find(isPrivateAddress);
+    return bad !== undefined ? { ok: false, why: "private", address: bad } : { ok: true };
+  }
+
+  /**
+   * The dispatcher a download uses: its connect lookup answers only from the addresses the guard checked, and
+   * refuses the connection when any of them is private, so a second DNS answer can't steer it elsewhere.
+   */
+  function guardDispatcher(host: string) {
+    const h = host.replace(/^\[|\]$/g, "");
+    return new Agent({ connect: { lookup: guardLookup(h, () => publicAddresses(h)) } as unknown as Record<string, unknown> });
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
   async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
+    // Without an injected fetch, downloads go through undici so the connection is pinned to the checked address.
+    const doFetch = deps.fetch ?? (undiciFetch as unknown as typeof fetch);
+    const agents: Agent[] = [];
+    try {
+      return await fetchHops(url, as, maxBytes, auth, doFetch, agents);
+    } finally {
+      for (const a of agents) await a.close().catch(() => {});
+    }
+  }
+
+  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[]): Promise<unknown> {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
-      if (await privateHost(u.hostname).catch(() => true)) throw new SkillError(400, `${u.host} isn't a public address; skill links must point to the public internet.`);
+      const verdict = await checkHost(u.hostname);
+      if (!verdict.ok && verdict.why === "private") {
+        const literal = isIP(u.hostname.replace(/^\[|\]$/g, ""));
+        throw new SkillError(400, `${u.host} isn't a public address${literal || !verdict.address ? "" : ` (it resolves to ${verdict.address}, a private or reserved address; a DNS proxy that answers with made-up addresses can cause this)`}; skill links must point to the public internet.`);
+      }
+      if (!verdict.ok) throw new SkillError(502, NO_RETRY.has(verdict.code) ? `${u.host} has no address (${verdict.code}); check the link.` : `Couldn't look up ${u.host} (${verdict.code}), so it wasn't fetched. That is a DNS problem on this server, not the link; try again in a minute.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
       const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+      // The connection may only use the addresses checked above, even if DNS answers again.
+      let dispatcher: Agent | undefined;
+      if (!deps.fetch) {
+        dispatcher = guardDispatcher(u.hostname);
+        agents.push(dispatcher);
+      }
       try {
-        res = await get(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual" });
+        res = await doFetch(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       } catch {
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }

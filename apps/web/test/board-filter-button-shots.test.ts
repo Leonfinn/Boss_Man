@@ -75,18 +75,23 @@ describe.skipIf(!can)("Board Filter button (BOS-1194)", () => {
     }
   });
 
-  it("opens a non-modal popover that counts on, and returns focus on Escape", async () => {
+  it("opens a modal popover that counts on, keeps Tab inside it, and returns focus on Escape", async () => {
     const page = await open(SIZES[1], async (p) => {});
     try {
       const filter = page.getByRole("button", { name: /^Filter/ });
       await filter.click();
       const dialog = page.getByRole("dialog", { name: "Filter tasks" });
       expect(await dialog.count()).toBe(1);
-      expect(await dialog.getAttribute("aria-modal")).toBeNull();
+      expect(await dialog.getAttribute("aria-modal")).toBe("true");
       await dialog.getByRole("switch", { name: /^Working now/ }).click();
       // The button now carries a count and the board shows a chip.
       expect(await page.locator(".filter-count").innerText()).toBe("1");
       expect(await page.locator(".filter-chip").count()).toBe(1);
+      // BOS-3626: Tab 30 times (more than the panel has controls): focus never leaves the panel.
+      for (let i = 0; i < 30; i++) {
+        await page.keyboard.press("Tab");
+        expect(await page.evaluate(() => !!document.activeElement?.closest("#filter-panel")), `Tab ${i + 1} stays in the panel`).toBe(true);
+      }
       await page.keyboard.press("Escape");
       expect(await page.getByRole("dialog", { name: "Filter tasks" }).count()).toBe(0);
       expect(await filter.evaluate((el: Element) => el === document.activeElement)).toBe(true);

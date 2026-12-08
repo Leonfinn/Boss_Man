@@ -14,6 +14,7 @@ import type { Db } from "../db/client.js";
 import { companies, decisions, deploys, runs, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
+import { overlapHoldBlockers } from "./overlap-hold.js";
 
 type DecisionRow = typeof decisions.$inferSelect;
 
@@ -67,7 +68,18 @@ export async function dependentsOf(db: Db, ticketId: string): Promise<string[]> 
  * waits on them, are marked "after this was written, <reason>". A note already marked is left alone. Nobody is woken and no
  * card is touched (BOS-3682): the next run on the ticket reads the mark, and cards keep their own route and deadline.
  */
-export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; now?: Date }): Promise<{ flaggedTickets: string[] }> {
+/** BOS-3752: the tickets among `ids` that an overlap hold (overlap-hold.ts) made wait on one of `blockers`. Read from the hold's own rows. */
+async function overlapHeldBehind(db: Db, ids: string[], blockers: string[]): Promise<Set<string>> {
+  // not state: a local filled and returned within this call.
+  const out = new Set<string>();
+  for (const id of ids) {
+    const held = await overlapHoldBlockers(db, id);
+    if (blockers.some((b) => held.has(b))) out.add(id);
+  }
+  return out;
+}
+
+export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; now?: Date; /** BOS-3752: leave out a ticket held before review behind one of these tickets (the merge of a blocker is the hold's own business). */ skipOverlapHeld?: boolean }): Promise<{ flaggedTickets: string[] }> {
   const now = input.now ?? new Date();
   const roots = [...new Set(input.ticketIds.filter((id): id is string => !!id))];
   if (!roots.length) return { flaggedTickets: [] };
@@ -75,11 +87,16 @@ export async function ownerActed(db: Db, input: { companyId: string; ticketIds: 
   const scope = [...new Set([...roots, ...dependents])];
 
   // A finished ticket's own note no longer matters; the ones that wait on it do.
-  const noted = await db
+  const notedRows = await db
     .select({ id: tickets.id })
     .from(tickets)
     // BOS-1860: the merge gate's own "retrying after a push/fetch failure" flag gives way to a real event like this one.
     .where(and(eq(tickets.companyId, input.companyId), inArray(tickets.id, scope), or(isNull(tickets.stateNoteStaleAt), inArray(tickets.stateNoteStaleReason, [GIT_RETRY_NOTE, GIT_RETRY_CARD_NOTE])), sql`${tickets.stateNote} is not null`, ne(tickets.systemState, "done")));
+  // BOS-3752: a ticket held before review behind this ticket's merge (overlap-hold.ts) is not asked to re-check its note: the hold
+  // posts its own "Still held" / "No longer held" line and the lift returns it to review or sends one "unblocked" wake. Without
+  // this, BOS-3583 and BOS-3600 were woken once per blocker that merged, and each run could only say "still held".
+  const heldBehind = input.skipOverlapHeld ? await overlapHeldBehind(db, notedRows.map((n) => n.id).filter((id) => !roots.includes(id)), roots) : new Set<string>();
+  const noted = notedRows.filter((n) => !heldBehind.has(n.id));
   const flaggedTickets = noted.map((n) => n.id);
   if (flaggedTickets.length) await db.update(tickets).set({ stateNoteStaleAt: now, stateNoteStaleReason: input.reason }).where(inArray(tickets.id, flaggedTickets));
   return { flaggedTickets };

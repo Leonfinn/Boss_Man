@@ -41,6 +41,8 @@ mkdir -p "$T/w/scripts" "$T/w/apps/server"
 cat >"$T/w/scripts/deploy.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "deploy.sh $*" >>"$STUB_LOG"
+# BOS-3773: STUB_PEEK=<file>|<copy> keeps what the status file says while the action runs (the "running" line).
+[[ -z ${STUB_PEEK:-} ]] || cp "${STUB_PEEK%%|*}" "${STUB_PEEK#*|}"
 # A restart (BOS-647) adds --force before --commit.
 if [[ ${3:-} == --force ]]; then set -- "$1" "$2" "${@:4}"; fi
 [[ ${1:-} == --yes && ${2:-} == --no-runner && ${3:-} == --commit ]] || exit 9
@@ -51,6 +53,7 @@ STUB
 cat >"$T/w/scripts/update-runner.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "update-runner.sh $*" >>"$STUB_LOG"
+[[ -z ${STUB_PEEK:-} ]] || cp "${STUB_PEEK%%|*}" "${STUB_PEEK#*|}"
 exit "${STUB_RC:-0}"
 STUB
 cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
@@ -205,6 +208,18 @@ req() { # target commit [id]: write a request the way the server does
   printf '{"id":"%s","target":"%s","commit":"%s","requestedAt":"2026-10-20T12:00:00.000Z","approvedBy":"owner-1"}\n' "$rid" "$1" "$2" >"$D/inbox/request.json"
 }
 status() { jget "$D/outbox/status.json" "$1"; }
+# BOS-3773: plain words in the status messages (findings S1 to S12 of the plain-words sweep, part 2). These three
+# helpers do not stop the run: each miss is added to WORDS_FAIL, and the run fails once, at the end, naming every
+# one. So a run against the old script lists each old sentence that is still there, not only the first.
+WORDS_FAIL=""
+word() { grep -qF -- "$2" "$1" || WORDS_FAIL+=$'\n'"  $3: the new words are missing: $2"; }  # file text label
+gone() { if [[ -f $1 ]] && grep -qF -- "$2" "$1"; then WORDS_FAIL+=$'\n'"  $3: the old words are still there: $2"; fi; }  # file text label
+# plain label: no "blue", "green", colour, "standby", "lead…", "migration" or "smoke test" in the status message, except in a
+# numbered host step (a line that starts "1. ", "2. " …), where a person types a container name.
+plain() {
+  local m; m="$(jget "$D/outbox/status.json" message | grep -vE '^[0-9]+\. ' || true)"
+  if grep -qiE '(^|[^A-Za-z])(blue|green|colou?rs?|standby|lead|leads|leader|leaders|migrations?|smoke test)([^A-Za-z]|$)' <<<"$m"; then WORDS_FAIL+=$'\n'"  $1: the message still has a word the owner shouldn't read: $m"; fi
+}
 calls() { wc -l <"$STUB_LOG" | tr -d ' '; }
 
 # BOS-2890: as root (test-shell.sh's root run on GitHub) only the fixture above and the root-only cases (1d) run. Every
@@ -1104,16 +1119,46 @@ printf '%s\n' "$side" >"$D/inbox/checked" # even listed as checked: off main is 
 req server "$side"
 host
 [[ $(status result) == rejected ]] || fail "a commit off main was not refused: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "is not on main any more"
+has "$D/outbox/status.json" "is not on main any more" # the Updates page's isReplaced matches this phrase: it has to stay
+plain "5 off main"
 [[ ! -e $D/outbox/available.json ]] || fail "a stale offer survived an off-main refusal"
 [[ $(calls) == 1 ]] || fail "a commit off main was deployed"
 rm -f "$D/inbox/checked"
+
+# 5b. S8 (BOS-3773): the refusals about GitHub and about a version that does not build on the running one are in plain words.
+# (a) GitHub can't be reached: the checkout's origin points nowhere, so the host can't read main's tip.
+rm -f "$D/state/last-server"; tip5="$(git -C "$T/w" rev-parse HEAD)"; orig5="$(git -C "$T/src" rev-parse HEAD)"; url5="$(git -C "$T/src" remote get-url origin)"
+git -C "$T/src" remote set-url origin "$T/no-such-origin.git"
+req server "$tip5"; host
+git -C "$T/src" remote set-url origin "$url5"
+[[ $(status result) == rejected ]] || fail "5b: an unreachable GitHub was not refused: $(cat "$D/outbox/status.json")"
+word "$D/outbox/status.json" "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes." "S8 GitHub unreachable"
+gone "$D/outbox/status.json" "could not read main from GitHub" "S8 GitHub unreachable"
+plain "S8 GitHub unreachable"
+# (b) The checkout runs a version main does not contain (the side commit from step 5): main's tip is not built on it.
+rm -f "$D/state/last-server" "$D/outbox/status.json"
+git -C "$T/src" fetch -q origin side && git -C "$T/src" reset -q --hard "$side"
+req server "$tip5"; host
+git -C "$T/src" reset -q --hard "$orig5"
+[[ $(status result) == rejected ]] || fail "5b: a version that does not build on the running one was not refused: $(cat "$D/outbox/status.json")"
+word "$D/outbox/status.json" "Rejected: the update ${tip5:0:8} doesn't build on the version running now (${side:0:8}), so it was refused and nothing changed." "S8 not a fast-forward"
+gone "$D/outbox/status.json" "is not a fast-forward of the deployed" "S8 not a fast-forward"
+plain "S8 not a fast-forward"
+[[ $(calls) == 1 ]] || fail "5b: a refused update ran something"
+rm -f "$D/inbox/request.json" "$D/outbox/status.json"
 
 # 6. A change to deployment files is refused, however it got to main.
 c3="$(push docker-compose.yml)"
 req server "$c3"
 host
-has "$D/outbox/status.json" "deployment files (docker-compose.yml"
+# S9 (BOS-3773): the files that need the host go to the host log; the status says what to do, in numbered steps.
+word "$D/deployer.log" "files docker-compose.yml" "S9 deployment files"
+gone "$D/outbox/status.json" "touches deployment files" "S9 deployment files"
+gone "$D/outbox/status.json" "Deploy it by hand on the host: scripts/deploy.sh" "S9 deployment files"
+word "$D/outbox/status.json" "so it can't go in by the button. Apply it by hand." "S9 deployment files"
+word "$D/outbox/status.json" "1. Open a shell in $T/src." "S9 deployment files"
+word "$D/outbox/status.json" "2. Run: scripts/deploy.sh" "S9 deployment files"
+plain "S9 deployment files"
 has "$D/outbox/status.json" "could not compare" # no Compose here to render the settings: hand, with the reason (BOS-2885)
 [[ $(calls) == 1 ]] || fail "infra change was deployed"
 infra_re="$(grep -o "^INFRA='[^']*'" "$here/host-deployer.sh" | sed "s/^INFRA='//; s/'\$//")"
@@ -1138,14 +1183,24 @@ for pat in '.env' '.env.*' '**/.env' '**/.env.*'; do
 done
 
 # 7. Bad files: garbage, shell syntax in a field, a symlink, an oversized file. None run anything.
-printf 'not json' >"$D/inbox/request.json"; host; has "$D/outbox/status.json" "expected format"
+# S7 (BOS-3773): every one of these says the same plain thing on the page ("Rejected: the request file …" is the phrase the
+# Updates page matches), and the check that failed is in the host log (BOS-2213 kept it there).
+damaged() { # label [text the host log has]
+  word "$D/outbox/status.json" "Rejected: the request file was damaged, so the host refused it and changed nothing. Press the update button again." "$1"
+  gone "$D/outbox/status.json" "expected format" "$1"
+  gone "$D/outbox/status.json" "a plain file under 4 KB" "$1"
+  gone "$D/outbox/status.json" "is not a timestamp" "$1"
+  plain "$1"
+  [[ -z ${2:-} ]] || word "$D/deployer.log" "$2" "$1 (host log)"
+}
+printf 'not json' >"$D/inbox/request.json"; host; damaged "S7 not json" "(it is not one flat object of short plain strings)"
 # shellcheck disable=SC2016
 printf '{"id":"11111111-1111-1111-1111-111111111112","target":"server","commit":"$(touch %s/pwned)","requestedAt":"2026-10-20T12:00:00Z","approvedBy":"x"}' "$T" >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "expected format"
+damaged "S7 shell syntax"
 printf '{"id":"11111111-1111-1111-1111-111111111113","target":"shell","commit":"%s","requestedAt":"2026-10-20T12:00:00Z","approvedBy":"x"}' "$c3" >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "expected format"
-ln -s /etc/passwd "$D/inbox/request.json"; host; has "$D/outbox/status.json" "plain file"
-head -c 5000 /dev/zero | tr '\0' ' ' >"$D/inbox/request.json"; host; has "$D/outbox/status.json" "under 4 KB"
+damaged "S7 bad target" "(the target is not server, runner or restart)"
+ln -s /etc/passwd "$D/inbox/request.json"; host; damaged "S7 symlink" "the request file is not a plain file under 4 KB"
+head -c 5000 /dev/zero | tr '\0' ' ' >"$D/inbox/request.json"; host; damaged "S7 too big" "the request file is not a plain file under 4 KB"
 [[ ! -e $T/pwned && $(calls) == 1 ]] || fail "a bad request ran something"
 
 # 7b. More hostile shapes: a repeated key, a nested object, an extra field with odd characters, a NUL byte, a bare string.
@@ -1156,23 +1211,23 @@ for body in \
   "{\"id\":\"11111111-1111-1111-1111-111111111114\",\"target\":\"server\",\"commit\":\"$c3\",$good,\"x\":\"a b\\\"c\"}" \
   "\"$c3\"" "[]"; do
   rm -f "$D/outbox/status.json"; printf '%s\n' "$body" >"$D/inbox/request.json"; host
-  has "$D/outbox/status.json" "expected format"
+  damaged "S7 hostile shape"
 done
 rm -f "$D/outbox/status.json"
 printf '{"id":"11111111-1111-1111-1111-111111111114","target":"server","commit":"%s\0",%s}\n' "$c3" "$good" >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "expected format"
+damaged "S7 NUL byte"
 [[ ! -e $T/pwned && $(calls) == 1 ]] || fail "a hostile request ran something"
 
 # 7c. (BOS-2213) The refusal names which check failed, and for an empty id or a short commit (the two ways the
 # original BOS-1817 flake could have looked: status.json then also shows id "" and to_commit "") it says so.
 rm -f "$D/outbox/status.json"; : >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "the file is empty"
+damaged "S7 empty file" "(the file is empty)"
 rm -f "$D/outbox/status.json"
 printf '{"id":"","target":"server","commit":"%s",%s}\n' "$c3" "$good" >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "expected format (the id is not"
+damaged "S7 empty id" "expected format (the id is not"
 rm -f "$D/outbox/status.json"
 printf '{"id":"11111111-1111-1111-1111-111111111114","target":"server","commit":"abc123",%s}\n' "$good" >"$D/inbox/request.json"; host
-has "$D/outbox/status.json" "(the commit is not one 40-character hash)"
+damaged "S7 short commit" "(the commit is not one 40-character hash)"
 [[ ! -e $T/pwned && $(calls) == 1 ]] || fail "a hostile request ran something"
 # 7c. A pretty-printed request (other writers, other spacing) is still read.
 rm -f "$D/outbox/status.json"
@@ -1188,9 +1243,13 @@ rm -f "$D/state/last-server"
 # 8. Runner updates: only to the deployed commit; never needs the tip.
 head="$(git -C "$T/src" rev-parse HEAD)"
 # 8a (BOS-947). A card for a commit the server has moved past still builds, from the version the server runs.
-req runner "$base"; host
+req runner "$base"; STUB_PEEK="$D/outbox/status.json|$T/peek-runner.json" host
+# S12 (BOS-3773): while it runs, the status says what is happening in words, not "Running: runner abcd1234".
+word "$T/peek-runner.json" "Updating the runners to ${head:0:8}..." "S12 running line (runner)"
+gone "$T/peek-runner.json" "Running: " "S12 running line (runner)"
 [[ $(status result) == deployed && $(status to_commit) == "$head" && $(status requested_commit) == "$base" ]] || fail "8a: older runner card: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "built from the version the server runs now; the card named ${base:0:8}"
+word "$D/outbox/status.json" "built from the version the server runs now; the update you approved (${base:0:8}) is part of it" "S11 runner message"
+gone "$D/outbox/status.json" "the card named" "S11 runner message"
 has "$STUB_LOG" "update-runner.sh"
 # 8b. A commit that is not part of what the server runs (a switch-back) is refused, in plain words, with what to press.
 # Its own branch name: step 7 already pushed an unrelated "side" branch, and pushing over it failed (silently) every run.
@@ -1200,6 +1259,8 @@ rm -f "$D/state/last-runner"; before="$(calls)"
 req runner "$side"; host
 [[ $(status result) == rejected ]] || fail "8b: side commit: $(cat "$D/outbox/status.json")"
 has "$D/outbox/status.json" "Open Settings → Server and runner → Updates and press Build and update runners"
+word "$D/outbox/status.json" "and the update you approved (${side:0:8}) is not part of it" "S11 refused runner message"
+gone "$D/outbox/status.json" "the card named" "S11 refused runner message"
 rm -f "$D/state/last-runner"
 req runner "$head"; host
 [[ $(status result) == deployed && $(status target) == runner ]] || fail "runner status"
@@ -1214,6 +1275,10 @@ STUB_RC=1 STUB_RESULT=partial; export STUB_RC STUB_RESULT
 req server "$c4"; host
 [[ $(status result) == partial ]] || fail "partial result: $(cat "$D/outbox/status.json")"
 has "$D/outbox/status.json" "the stub failed"
+# S10 (BOS-3773): where the details are, in words; the exit code is for the host log only.
+word "$D/outbox/status.json" "The details are in the host's update log ($D/deployer.log)." "S10 update stopped"
+gone "$D/outbox/status.json" "See $D/deployer.log on the host." "S10 update stopped"
+plain "S10 update stopped"
 unset STUB_RC STUB_RESULT
 
 # 10. Success webhook is opt-in.
@@ -1301,7 +1366,9 @@ head="$(git -C "$T/src" rev-parse HEAD)"; before="$(calls)"
 req restart "$head"; host --dry-run
 has "$T/out" "would run: scripts/deploy.sh --yes --no-runner --force --commit ${head:0:8}"
 rm -f "$D/inbox/request.json"
-req restart "$head"; host
+req restart "$head"; STUB_PEEK="$D/outbox/status.json|$T/peek-restart.json" host
+word "$T/peek-restart.json" "Restarting the server at ${head:0:8}..." "S12 running line (restart)"
+gone "$T/peek-restart.json" "Running: " "S12 running line (restart)"
 [[ $(status result) == deployed && $(status target) == restart && $(status to_commit) == "$head" ]] || fail "restart status: $(cat "$D/outbox/status.json")"
 has "$D/outbox/status.json" "Restarted at ${head:0:8}"
 has "$STUB_LOG" "deploy.sh --yes --no-runner --force --commit $head"
@@ -1320,7 +1387,7 @@ req restart "$base"; host
 has "$D/outbox/status.json" "The version running changed since you asked"
 [[ $(calls) == $((before + 1)) && $(git -C "$T/src" rev-parse HEAD) == "$head" ]] || fail "a restart for another commit ran something"
 # Only the exact lower-case target is accepted.
-req Restart "$head"; host; has "$D/outbox/status.json" "expected format"
+req Restart "$head"; host; damaged "S7 wrong-case target" "(the target is not server, runner or restart)"
 # A restart that fails its health check says so.
 STUB_RC=1 STUB_RESULT=failed req restart "$head"; STUB_RC=1 STUB_RESULT=failed host
 [[ $(status result) == failed && $(status target) == restart ]] || fail "failed restart: $(cat "$D/outbox/status.json")"
@@ -1419,7 +1486,8 @@ case "$a" in
     [[ -d $BOSSMAN_BACKUP_DIR/daily ]] && echo "daily folder ready" >>"$DL"; echo "ensure backup service" >>"$DL" ;;
   "build server-"*) c=${a#build server-}; [[ -z ${FAKE_BUILD_FAIL:-} ]] || exit 1; if [[ -n ${FAKE_BUILD_NET_ONCE:-} && ! -e $W/net-failed ]]; then : >"$W/net-failed"; echo "ERROR: failed to fetch anonymous token: Get https://auth.docker.io/token: dial tcp: connect: network is unreachable" >&2; exit 1; fi; [[ -z ${FAKE_BUILD_NET_ALWAYS:-} ]] || { echo "ERROR: failed to fetch anonymous token: network is unreachable" >&2; exit 1; }; [[ -z ${FAKE_BUILD_CODE_ERR:-} ]] || { echo "ERROR: process did not complete successfully: exit code: 2 (tsc error TS2304)" >&2; echo "build-attempt" >>"$W/code-attempts"; exit 1; };[[ -z ${FAKE_BUILD_HANG:-} ]] || exec sleep 30; echo "$BOSSMAN_COMMIT" >"$W/built.$c"; echo "build $c commit=$BOSSMAN_COMMIT" >>"$DL" ;;
   "run --rm --no-deps migrate") echo "migrate tag=$BOSSMAN_MIGRATE_TAG" >>"$DL"; exit "${FAKE_MIGRATE_RC:-0}" ;;
-  "up -d --no-deps --force-recreate server-"*) c=${a##*server-}; touch "$W/running.$c"; cp "$W/built.$c" "$W/commit.$c"; echo standby >"$W/role.$c" ;;
+  "up -d --no-deps --force-recreate server-"*) c=${a##*server-}; [[ -z ${FAKE_NEVER_READY:-} ]] || exit 0; touch "$W/running.$c"; cp "$W/built.$c" "$W/commit.$c"; echo standby >"$W/role.$c" ;; # BOS-3773: FAKE_NEVER_READY: the new copy never starts answering
+  "logs --no-color --tail 20 server-"*) echo "boot line one"; echo "boot line two" ;; # BOS-3773: the last lines of a copy's own log
   "up -d --no-deps server-"*) c=${a##*server-}; touch "$W/running.$c"; echo standby >"$W/role.$c" ;;
   "kill -s USR1 server-"*) c=${a##*server-}; echo "signal USR1 $c" >>"$DL"; [[ -n ${FAKE_NO_DEMOTE:-} ]] || echo standby >"$W/role.$c" ;;
   "kill -s USR2 server-"*) c=${a##*server-}; echo "signal USR2 $c" >>"$DL"; echo leader >"$W/role.$c" ;;
@@ -1497,6 +1565,8 @@ bgreq "$b1"; bg --dry-run; has "$T/out" "the real run would stop"; rm -f "$D/inb
 bgreq "$b1"; bg
 has "$D/outbox/status.json" '"result": "failed"'
 has "$D/outbox/status.json" "can't be read by the server"
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$D/outbox/status.json" || fail "the unreadable-files message still mentions umask"
 [[ "$(git -C "$T/src" rev-parse HEAD)" == "$cur" ]] || fail "moved the checkout despite unreadable files"
 grep -q 'pg_dump' "$STUB_LOG" && fail "backed up despite unreadable files"
 (cd "$T/src" && chmod 644 "$(git ls-files | head -1)")
@@ -1528,7 +1598,11 @@ git -C "$T/src" reset -q --hard "$P"
 reset_world blue "$cur"; P="$(git -C "$T/src" rev-parse HEAD)"
 bgreq "$b1"; bg
 [[ $(status result) == deployed && $(status to_commit) == "$b1" ]] || fail "bg status: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "green is live"
+# S1 (BOS-3773): the finished update in words; the old copy "stays ready", with the trial, never "standby" or a colour.
+word "$D/outbox/status.json" "Updated from ${P:0:8} to ${b1:0:8}. The old version stays ready for 15 minutes (the trial) and Boss Man switches back by itself if its checks fail." "S1 finished update"
+gone "$D/outbox/status.json" "green is live" "S1 finished update"
+gone "$D/outbox/status.json" "stays up as a standby" "S1 finished update"
+plain "S1 finished update"
 has "$D/outbox/status.json" '"soak_seconds": "900"' # the host's own window rides in the status file (BOS-401)
 order "$DL" "pg_dump" "ensure backup service" "build green commit=$b1" "migrate tag=green" "up -d --no-deps --force-recreate server-green" "exec -T server-green" "signal USR1 blue" "signal USR2 green" "validate sees green" "reload now green" "exec -T proxy wget"
 hasnt "$DL" "build blue" # only the idle colour is built
@@ -1616,6 +1690,7 @@ FAKE_VERIFY_FAIL=green bg
 live_is blue
 order "$DL" "signal USR1 green" "signal USR2 blue" "reload now blue" "stopped green"
 has "$D/outbox/status.json" "was switched back"
+plain "17 switch-back during the trial"
 has "$D/deployer.log" "Check failed on green"
 [[ $(cat "$W/role.blue") == leader && ! -e $W/running.green && ! -e $D/state/soak ]] || fail "world after switch-back"
 [[ $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "checkout not put back to the old commit"
@@ -1638,7 +1713,16 @@ b3b="$(push apps/server/bg3b)"; bgreq "$b3b"; bg
 FAKE_VERIFY_FAIL=green bg
 [[ $(status result) == failed ]] || fail "no old colour: $(cat "$D/outbox/status.json")"
 hasnt "$DL" "stopped green"; [[ -e $W/running.green ]] || fail "the new colour was stopped with nothing to go back to"
+# S6 (BOS-3773): plain words first, then numbered steps; the container names are only in the steps.
 has "$D/outbox/status.json" "docker compose kill -s USR2 server-green"
+word "$D/outbox/status.json" "Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:" "S6 going back failed"
+word "$D/outbox/status.json" "2. Start the old version: docker compose up -d --no-deps server-blue" "S6 going back failed"
+word "$D/outbox/status.json" "3. Tell it to take over: docker compose kill -s USR2 server-blue" "S6 going back failed"
+word "$D/outbox/status.json" "4. If server-green is already running, skip steps 2 and 3 and run this instead: docker compose kill -s USR2 server-green" "S6 going back failed"
+gone "$D/outbox/status.json" "Look at the host now" "S6 going back failed"
+gone "$D/outbox/status.json" "make it lead" "S6 going back failed"
+gone "$D/outbox/status.json" "To start the colour" "S6 going back failed"
+plain "S6 going back failed"
 has "$T/hook.out" '"result": "failed"'
 
 # 19. A failed smoke test on the idle colour: nobody is demoted, the idle colour is stopped, failure webhook.
@@ -1646,19 +1730,43 @@ reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
 b4="$(push apps/server/bg4)"; bgreq "$b4"
 FAKE_SMOKE_FAIL=1 bg
 [[ $(status result) == failed ]] || fail "smoke failure: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "smoke test"
+# S4 (BOS-3773): the first check on the new version, in words (the page's own plain line says the same).
+word "$D/outbox/status.json" "The new version started, but its first check failed (the setup page didn't answer). The version that was running was not touched and nothing was switched." "S4 first check failed"
+gone "$D/outbox/status.json" "smoke test" "S4 first check failed"
+gone "$D/outbox/status.json" "GET /api/setup" "S4 first check failed"
+plain "S4 first check failed"
 hasnt "$DL" "signal"; has "$DL" "stopped green"; live_is blue
 [[ $(cat "$W/role.blue") == leader && $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "live colour touched / checkout not reset"
 has "$T/hook.out" '"result": "failed"'
+# S3 (BOS-3773): a new version that never answers: "didn't start within …", the old words for it gone, and its own log
+# lines in the host log (not in the status the page shows).
+reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"; bgreq "$b4"
+FAKE_NEVER_READY=1 bg
+[[ $(status result) == failed ]] || fail "a new version that never answers: $(cat "$D/outbox/status.json")"
+word "$D/outbox/status.json" "The new version (${b4:0:8}) didn't start within 1 second." "S3 new version never starts"
+word "$D/outbox/status.json" "The last lines of its own log are in the host's update log ($D/deployer.log)." "S3 new version never starts"
+gone "$D/outbox/status.json" "did not come up as a standby" "S3 new version never starts"
+gone "$D/outbox/status.json" "Last 20 lines of" "S3 new version never starts"
+gone "$D/outbox/status.json" "boot line two" "S3 new version never starts"
+word "$D/deployer.log" "boot line two" "S3 new version never starts (host log)"
+plain "S3 new version never starts"
 # A failed migration stops before anything starts.
 reset_world blue "$cur"; bgreq "$b4"
 FAKE_MIGRATE_RC=1 bg
-has "$D/outbox/status.json" "migration failed"; hasnt "$DL" "up -d --no-deps server";hasnt "$DL" "signal"
+# S3 (BOS-3773): "database update", not "migration".
+word "$D/outbox/status.json" "The database update failed and was undone, so your data is unchanged." "S3 database update failed"
+gone "$D/outbox/status.json" "migration" "S3 database update failed"
+gone "$D/outbox/status.json" "The migration failed" "S3 database update failed"
+plain "S3 database update failed"
+hasnt "$DL" "up -d --no-deps server";hasnt "$DL" "signal"
 # BOS-2058 (rule b): a build that hangs is stopped at BG_BUILD_SECONDS; the update fails, nothing starts, the live colour stays.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"; bgreq "$b4"
 FAKE_BUILD_HANG=1 BG_BUILD_SECONDS=1 bg
 [[ $(status result) == failed ]] || fail "hung build: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "did not finish within"
+word "$D/outbox/status.json" "Building the new version did not finish within 1 second, so it was stopped." "S3 build hung"
+gone "$D/outbox/status.json" "Building green" "S3 build hung"
+gone "$D/outbox/status.json" "The live colour" "S3 build hung"
+plain "S3 build hung"
 hasnt "$DL" "migrate"; hasnt "$DL" "up -d --no-deps server"; hasnt "$DL" "signal"; live_is blue
 [[ $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "hung build: checkout not put back"
 # BOS-2552: a build that fails once on a registry/network error is retried once, and the first error is kept in the log.
@@ -1671,7 +1779,10 @@ has "$D/deployer.log" "registry or network error"; has "$D/deployer.log" "networ
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"; bgreq "$b4"
 FAKE_BUILD_NET_ALWAYS=1 BG_BUILD_RETRY_PAUSE=0 bg
 [[ $(status result) == failed ]] || fail "network error twice: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "retry failed too"; hasnt "$DL" "up -d --no-deps server"; live_is blue
+word "$D/outbox/status.json" "The first attempt failed on a network error and the second failed too" "S3 build failed twice"
+gone "$D/outbox/status.json" "network is unreachable" "S3 build failed twice" # the raw error stays in the host log
+plain "S3 build failed twice"
+hasnt "$DL" "up -d --no-deps server"; live_is blue
 # A real build error is not retried.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"; bgreq "$b4"
 FAKE_BUILD_CODE_ERR=1 BG_BUILD_RETRY_PAUSE=0 bg
@@ -1682,7 +1793,9 @@ hasnt "$DL" "builder prune" # BOS-2924: no prune after a failed build
 hasnt "$DL" "image prune" # BOS-2925: no image prune after a failed build
 # A proxy that is not running changes nothing.
 reset_world blue "$cur"; rm "$W/running.proxy"; bgreq "$b4"; bg
-has "$D/outbox/status.json" "proxy container is not running"; hasnt "$DL" "pg_dump"
+word "$D/outbox/status.json" "The proxy is not running, so nothing was changed." "S3 proxy not running"
+gone "$D/outbox/status.json" "proxy container is not running" "S3 proxy not running"
+hasnt "$DL" "pg_dump"
 
 # 20. The include is only ever written through a folder nobody else can write: a writable one stops the flip.
 reset_world blue "$cur"; chmod 777 "$D/proxy"; bgreq "$b4"
@@ -1697,7 +1810,10 @@ grep -q 'mktemp "\$STATE/active' "$here/host-deployer.sh" || fail "include temp 
 # 21. Blue/green does not loosen the infra rule: a Caddyfile change is still refused.
 reset_world blue "$cur"; git -C "$T/src" reset -q --hard "$P"
 b5="$(push deploy/caddy/Caddyfile)"; bgreq "$b5"; bg
-has "$D/outbox/status.json" "deployment files (deploy/caddy/Caddyfile)"; hasnt "$DL" "pg_dump"
+word "$D/deployer.log" "files deploy/caddy/Caddyfile" "S9 Caddyfile (host log)"
+word "$D/outbox/status.json" "so it can't go in by the button" "S9 Caddyfile"
+plain "S9 Caddyfile"
+hasnt "$DL" "pg_dump"
 
 # 22. Manual rollback, long after the window (no soak file, old colour stopped): back to the other colour.
 git -C "$T/w" reset -q --hard "$b5^"; gpush "$T/w" -f origin HEAD:main # drop case 21 Caddyfile commit
@@ -1710,6 +1826,11 @@ sed -i 's/deadline=[0-9]*/deadline=1/' "$D/state/soak"; bg   # the window ends: 
 bg --rollback --dry-run; hasnt "$DL" "signal"; hasnt "$DL" "pg_dump"; live_is green
 bg --rollback
 [[ $(status result) == rolled_back ]] || fail "manual rollback: $(cat "$D/outbox/status.json")"
+# S2 (BOS-3773): "Rolled back to" is the phrase the Updates page matches, so it stays; the rest is in words, with no path.
+word "$D/outbox/status.json" "Rolled back to ${P:0:8}. The earlier version is running again and the one you went back from is stopped. Your data was not changed. A backup of your data was saved first." "S2 rolled back"
+gone "$D/outbox/status.json" "is live; green is stopped" "S2 rolled back"
+gone "$D/outbox/status.json" "Backup: " "S2 rolled back"
+plain "S2 rolled back"
 order "$DL" "pg_dump" "up -d --no-deps server-blue" "signal USR1 green" "signal USR2 blue" "reload now blue" "stopped green"
 hasnt "$DL" "build"; hasnt "$DL" "migrate"; hasnt "$DL" "force-recreate"
 live_is blue; [[ $(cat "$W/role.blue") == leader && ! -e $W/running.green ]] || fail "world after manual rollback"
@@ -1728,10 +1849,17 @@ hasnt "$DL" "signal"; hasnt "$DL" "pg_dump"; live_is green
 reset_world green "$cur"; : >"$DL"; echo "blue $cur" >"$D/state/previous"; echo "$cur" >"$W/commit.blue"
 FAKE_VERIFY_FAIL=blue BG_POLL_SECONDS=0 BG_READY_SECONDS=1 BG_HANDOVER_SECONDS=1 SOAK_CHECK_SECONDS=1 "$T/hd.sh" --rollback >"$T/out" 2>&1 && fail "a rollback whose checks fail must exit non-zero"
 live_is green; [[ $(cat "$W/role.green") == leader ]] || fail "original colour not restored"
+word "$D/outbox/status.json" "Going back failed (" "S3 rollback checks failed"
+word "$D/outbox/status.json" "The version that was running before is running again." "S3 rollback checks failed"
+gone "$D/outbox/status.json" "Rollback failed" "S3 rollback checks failed"
+plain "S3 rollback checks failed"
 # A deploy that failed after its build left a different build in the stopped colour: refused, live untouched.
 reset_world green "$cur"; echo "blue $cur" >"$D/state/previous"; echo "$b6" >"$W/commit.blue"; : >"$DL"
 "$T/hd.sh" --rollback >"$T/out" 2>&1 && fail "rollback to an unrecorded build should fail"
 hasnt "$DL" "signal"; live_is green; [[ $(cat "$W/role.green") == leader ]] || fail "live colour touched by a refused rollback"
+word "$D/outbox/status.json" "The copy that should hold the previous version holds something else" "S3 rollback to an unrecorded build"
+gone "$D/outbox/status.json" "does not hold the previous release" "S3 rollback to an unrecorded build"
+plain "S3 rollback to an unrecorded build"
 # No record of a previous release at all: refused.
 reset_world green "$cur"; echo "$cur" >"$W/commit.blue"; : >"$DL"
 "$T/hd.sh" --rollback >"$T/out" 2>&1 && fail "rollback without a recorded previous release should fail"
@@ -1747,7 +1875,10 @@ rm -f "$D/state/last-server"; req restart "$P"; bg --dry-run
 has "$T/out" "would run: a blue/green restart (fresh copy) at ${P:0:8}"; rm -f "$D/inbox/request.json"
 req restart "$P"; bg
 [[ $(status result) == deployed && $(status target) == restart && $(status to_commit) == "$P" ]] || fail "bg restart status: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "Restarted at ${P:0:8}: a fresh green is live"
+word "$D/outbox/status.json" "Restarted at ${P:0:8}: a fresh copy of the server is running. The copy that ran before stays ready for 15 minutes (the trial) and Boss Man switches back to it by itself if the checks fail." "S1 finished restart"
+gone "$D/outbox/status.json" "a fresh green is live" "S1 finished restart"
+gone "$D/outbox/status.json" "standby" "S1 finished restart"
+plain "S1 finished restart"
 order "$DL" "pg_dump" "build green commit=$P" "migrate tag=green" "up -d --no-deps --force-recreate server-green" "signal USR1 blue" "signal USR2 green" "reload now green"
 live_is green; [[ -e $W/running.blue && $(cat "$W/role.green") == leader ]] || fail "world after a bg restart"
 [[ $(git -C "$T/src" rev-parse HEAD) == "$P" && $(calls) == "$before" ]] || fail "bg restart moved the checkout or ran deploy.sh"
@@ -1763,6 +1894,7 @@ has "$D/outbox/status.json" "still in its 15-minute trial"; hasnt "$DL" "pg_dump
 : >"$DL"; FAKE_VERIFY_FAIL=green bg
 [[ $(status result) == rolled_back && $(status target) == restart ]] || fail "restart switch-back: $(cat "$D/outbox/status.json")"
 has "$D/outbox/status.json" "The fresh copy started by the restart was switched back"
+plain "23 restart switched back"
 live_is blue; [[ $(git -C "$T/src" rev-parse HEAD) == "$P" ]] || fail "checkout moved by a restart switch-back"
 # A restart that was cut off is marked failed like an update, and a trial window for another version is dropped.
 reset_world blue "$P"; git -C "$T/src" reset -q --hard "$P"
@@ -2019,9 +2151,12 @@ before_fail="$(git -C "$T/src" rev-parse HEAD)"
 c9="$(pushc scripts/update-runner.sh '#!/bin/bash' 'echo run-time failure')"
 req server "$c9"; STUB_RC=1 STUB_RESULT=failed host
 [[ $(status result) == failed ]] || fail "BOS-3022: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "This version changed daily-backup.sh, deploy.sh, update-runner.sh, which run from the checkout"
-hasnt "$D/outbox/status.json" "host-deployer.sh, which"
-has "$D/outbox/status.json" "no automatic way back. If one of them is the cause, go back by hand: cd $T/src && git reset --hard $before_fail"
+# S10 (BOS-3773): the status says the host's own scripts can't go back by themselves and gives the one command; the names are in the host log.
+word "$D/outbox/status.json" "This update also changed the host's own scripts, which can't go back by themselves. If they are the cause, put them back by running: cd $T/src && git reset --hard $before_fail" "S10 host scripts"
+gone "$D/outbox/status.json" "no automatic way back" "S10 host scripts"
+gone "$D/outbox/status.json" "daily-backup.sh" "S10 host scripts"
+word "$D/deployer.log" "The failed range changed these host scripts: daily-backup.sh, deploy.sh, update-runner.sh." "S10 host scripts (host log)"
+hasnt "$D/deployer.log" "host-deployer.sh."  # the deployer's own script is never in the list (it has its own way back)
 unset BOSSMAN_RUN_WRAPPER
 # BOS-3038: the card's range starts at the commit the live server runs (BOSSMAN_COMMIT in its container), not at the checkout.
 # A by-hand card pins the checkout ahead of what runs; the files in between (here a hand-only file and a db change, as on 28 Nov
@@ -2114,7 +2249,15 @@ bg
 failed_only other
 [[ $(hget stack) == degraded && $(hget check_other) == fail && $(hget check_live) == pass ]] || fail "crashed standby: $(cat "$D/outbox/health.json")"
 [[ $(status result) == partial ]] || fail "crashed standby should page as partial: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "server-blue should be running as a standby"
+# S3/S5 (BOS-3773): the whole-stack check's words are plain too, and the steps for the host are numbered.
+word "$D/outbox/status.json" "the other copy of the server should be running, ready to take over, but is stopped (exit code 137)" "S3 crashed old copy"
+gone "$D/outbox/status.json" "should be running as a standby" "S3 crashed old copy"
+word "$D/outbox/status.json" "Steps for whoever looks after the host:" "S5 degraded"
+word "$D/outbox/status.json" "1. In $T/src run: docker compose ps" "S5 degraded"
+word "$D/outbox/status.json" "2. When you have looked and the current state is acceptable, accept it by running this as root" "S5 degraded"
+gone "$D/outbox/status.json" "Look at the host: in" "S5 degraded"
+gone "$D/outbox/status.json" "it records the containers as they are now and re-checks. Log" "S5 degraded"
+plain "S5 degraded"
 hasnt "$DL" "signal"; live_is green; [[ -e $D/state/soak ]] || fail "the window was ended by a degraded tick"
 bg; bg
 [[ $(grep -c '"result": "partial"' "$T/hook.out") == 1 ]] || fail "expected one page, got: $(cat "$T/hook.out")"
@@ -2123,7 +2266,7 @@ bg; all_pass; [[ ! -e $D/state/last-health-alert ]] || fail "alert marker kept a
 # 31c. Two leaders: degraded, no switch.
 swap; echo leader >"$W/role.blue"; bg
 failed_only other leader
-has "$D/outbox/health.json" "2 leaders"; live_is green; hasnt "$DL" "signal"
+word "$D/outbox/health.json" "2 copies of the server are in charge where exactly one is needed" "S3 two in charge"; gone "$D/outbox/health.json" "2 leaders" "S3 two in charge"; live_is green; hasnt "$DL" "signal"
 # 31c2. Two leaders at the deadline: stopping the old colour fixes it, so the end check passes and nothing is paged.
 swap; echo leader >"$W/role.blue"; sed -i 's/deadline=[0-9]*/deadline=1/' "$D/state/soak"; bg
 [[ $(hget phase) == end && $(hget stack) == healthy ]] || fail "two leaders at the deadline: $(cat "$D/outbox/health.json")"
@@ -2132,7 +2275,7 @@ swap; echo leader >"$W/role.blue"; sed -i 's/deadline=[0-9]*/deadline=1/' "$D/st
 # 31d. No leader at all: the live check fails first, so it is switched back; the record still says why.
 swap; echo standby >"$W/role.green"; bg
 [[ $(status result) == rolled_back ]] || fail "no leader: $(cat "$D/outbox/status.json")"
-[[ $(hget check_leader) == fail ]] || fail "no-leader record: $(cat "$D/outbox/health.json")"; has "$D/outbox/health.json" "0 leaders"
+[[ $(hget check_leader) == fail ]] || fail "no-leader record: $(cat "$D/outbox/health.json")"; word "$D/outbox/health.json" "0 copies of the server are in charge where exactly one is needed" "S3 none in charge"
 # 31e. The database was recreated or its process restarted: degraded (a failure, never a pass).
 swap; echo 2026-11-07T09:00:00Z >"$W/start.db"; bg
 failed_only db; [[ $(status result) == partial ]] || fail "recreated db: $(cat "$D/outbox/status.json")"
@@ -2170,7 +2313,7 @@ done
 grep -qE '^  stop_grace_period: [0-9]+s$' "$here/../deploy/truenas-bluegreen.yml" || fail "x-server has no stop_grace_period"
 # ...but OOM-killed after the plan stop, a planned stop with another exit code, an unplanned 137, or running when the plan says stopped, is not.
 swap; sed -i 's/deadline=[0-9]*/deadline=1/' "$D/state/soak"; echo 137 >"$W/exit.blue"; echo true >"$W/oom.blue"; bg
-[[ $(hget phase) == end && $(hget check_other) == fail ]] || fail "OOM kill after the plan stop: $(cat "$D/outbox/health.json")"; has "$D/outbox/health.json" "server-blue was killed for running out of memory"
+[[ $(hget phase) == end && $(hget check_other) == fail ]] || fail "OOM kill after the plan stop: $(cat "$D/outbox/health.json")"; word "$D/outbox/health.json" "the other copy of the server was killed for running out of memory" "S3 old copy out of memory"
 rm -f "$W/oom.blue"
 swap; sed -i 's/deadline=[0-9]*/deadline=1/' "$D/state/soak"; echo 1 >"$W/exit.blue"; bg
 [[ $(hget check_other) == fail ]] || fail "exit 1 after the plan stop: $(cat "$D/outbox/health.json")"; has "$D/outbox/health.json" "exited with code 1"
@@ -2210,7 +2353,7 @@ printf '#!/usr/bin/env bash\ncase "$*" in *"up -d --no-deps --force-recreate ser
 bg
 mv "$T/bin/docker.real" "$T/bin/docker"
 [[ $(status result) == rolled_back ]] || fail "db restarted during the swap: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "whole-stack check found"; live_is blue
+has "$D/outbox/status.json" "whole-stack check found"; plain "S3 database restarted during the swap"; live_is blue
 
 # --- The staging lane (BOS-1472): its own request/status files, main-only commits, smoke checks, memory hold ---
 cat >"$T/w/scripts/deploy-staging.sh" <<'STUB'
@@ -2517,5 +2660,8 @@ own="$(mktemp -d)"; mkdir -p "$own/deployer"; cp "$here/host-deployer.sh" "$own/
 out="$( (unset BOSSMAN_DEPLOYER; bash "$own/deployer/host-deployer.sh" --dry-run 2>&1) || true)"
 [[ $out == *"$own/deployer/inbox"* ]] || { echo "FAIL: default deployer folder is not its own folder: $out"; exit 1; }
 rm -rf "$own"
+
+# BOS-3773: the plain-words checks (word, gone, plain) only note a miss as they go; every one is reported here, once.
+[[ -z $WORDS_FAIL ]] || fail "the status messages still have the old words or lack the new ones:$WORDS_FAIL"
 
 echo "host-deployer.test.sh: ok"
