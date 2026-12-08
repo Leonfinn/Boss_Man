@@ -909,7 +909,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
   /**
    * A server has just taken charge (DR-026): it holds no merges, so every approved, unmerged ticket whose last
-   * approval came before it took charge is started again now, urgent and arch fixes first. Returns how many
+   * approval came before it took charge is started again now, urgent tickets first. Returns how many
    * started and how many must wait (update hold on, or the company's runner not connected yet): the caller
    * asks again until none wait.
    */

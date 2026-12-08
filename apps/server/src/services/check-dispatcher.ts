@@ -3,10 +3,11 @@
 // and wakes the agent that asked for a check when the job ends, for whatever reason.
 // BOS-1435 (DR-060): check workers on other machines take jobs the company runner has no free slot for. The runner is
 // always filled first; each ready worker then claims with its own limit. With no ready worker every path is as before.
-import { and, eq, inArray, isNotNull, lt, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, type RunnerCommand, type WorkerCommand, type WorkerRepos } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { checkJobs, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import type { CheckBundleStore } from "./check-bundles.js";
 import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type OtherMachine } from "./check-queue.js";
 
@@ -171,6 +172,15 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     }
   }
 
+  /** BOS-3569: the CEO's notice that a ticket was picked as the fix for a red main (fix-first.ts). Logged, not retried, if it fails. */
+  async function tellCeoFixFirst(p: FixFirstPick) {
+    const wake = deps.wake;
+    if (!wake) return;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (!ceo) return;
+    await tellOnce(`fix first ${p.ticketId}`, async () => wake(ceo.id, { ticketId: p.ticketId, reason: FIX_FIRST_WAKE, note: fixFirstNote(p), priority: 2 }), deps.log);
+  }
+
   async function ended(job: CheckJob) {
     if (job.requestedBy && deps.wake) {
       const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
@@ -223,6 +233,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
 
   /** Start whatever the free slots allow. Safe to call any time: a job is never claimed twice. */
   async function pump(): Promise<void> {
+    // BOS-3569 rule D: while main is red, the queued quick and merge checks of its fix are marked to start first; the CEO is
+    // told once per ticket and red spell which ticket was picked and why.
+    for (const p of await syncFixFirst(db)) await tellCeoFixFirst(p).catch((err: Error) => deps.log?.(`fix first notice for ${p.ticketId} failed: ${err.message}`));
     // The runner is about to be swapped: a job started now would be killed by it, so the runner takes nothing new.
     // BOS-2108: a check worker follows the drain's row in WAIT_RULES, which does not block "quick-check-worker". The swap
     // does not touch the worker's container, and the drain does not wait for worker jobs (runner-busy counts runner jobs
