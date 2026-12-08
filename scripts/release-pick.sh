@@ -40,7 +40,7 @@ MIN_AGE_HOURS="${RELEASE_MIN_AGE_HOURS:-120}"
 say() { echo "release-pick: $*" >&2; }
 die() { echo "release-pick: $*" >&2; exit 1; }
 
-# The newest beta release by number (not by date), as JSON {t: tag, k: [major, minor, patch, n]}, or nothing.
+# The newest beta release by number (not by date), as JSON {t: tag, p: publishedAt, k: [major, minor, patch, n]}, or nothing.
 latest_beta() {
   local list
   list="$(gh release list --limit 200 --json tagName,publishedAt)" || die "could not list the releases"
