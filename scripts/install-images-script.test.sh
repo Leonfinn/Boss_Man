@@ -240,16 +240,23 @@ for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
   [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
 done
-# BOS-3691: the TrueNAS guide leads with the same command, plus the folder on a pool (the script has no default folder there), before its by-hand steps.
+# BOS-3691: the one command has never run on a real TrueNAS machine, so the TrueNAS guide leads with the by-hand steps, says why, and shows
+# the command after them as a preview with the folder on a pool (the script has no default folder there). When a real run shows it
+# working, swap the order and change this check (BOS-3735).
 tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
 # shellcheck disable=SC2016 # the text searched for holds a literal $PWD
 grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail "the TrueNAS guide does not show the one command with --dir on a pool"
-[ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the manual steps before the one command"
+[ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
+grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
+grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
 grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
 # The guides name the same two Proxmox settings the script's sentence names.
 grep -qF 'Options → Features, tick Nesting and keyctl' "$S" || fail "the script's LXC sentence changed: update the guides"
 for g in docs/35-install-from-images.md docs/32-proxmox.md; do grep -q 'Nesting' "$repo_root/$g" || fail "$g does not name the Nesting setting"; done
 grep -q 'Nesting' "$repo_root/apps/site/src/guides/install-on-proxmox.md" || fail "the Proxmox guide does not name the Nesting setting"
+# Changing BOSSMAN_NETGUARD in images.env does not reach the running launcher (compose owns only the updater), so each place that says
+# how to switch it to auto also says to remove the launcher first.
+for g in docs/35-install-from-images.md docs/32-proxmox.md apps/site/src/guides/install-on-proxmox.md; do grep -qF 'docker rm -f boss-man-launcher' "$repo_root/$g" || fail "$g does not say to remove the launcher after changing BOSSMAN_NETGUARD"; done
 # 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
 # has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
 # The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
@@ -344,18 +351,27 @@ rm -f "$T/bin/systemd-detect-virt"
 # pool; Docker not answering names the Apps pool setting; with no terminal and no --dir nothing is made. The pools folder is a test
 # folder (BOSSMAN_INSTALL_POOLS), so nothing is made in the real /mnt.
 POOLS="$T/mnt"; mkdir -p "$POOLS/tank"
-trun() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" "$S" "$@" >"$T/out" 2>&1 </dev/null; }
+trun() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/no-such-terminal" "$S" "$@" >"$T/out" 2>&1 </dev/null; }
 rm -rf "$D" "$T/key-made"
 if trun --host 127.0.0.1; then fail "TrueNAS: a run with no folder and no terminal went on"; fi
 said "no terminal to ask for the folder on" || fail "TrueNAS: no sentence for a missing folder"
 said "--dir /mnt/<your pool>/boss-man" || fail "TrueNAS: the refusal does not show how to give the folder"
 [ ! -e "$T/home/boss-man" ] || fail "TrueNAS: the home folder was used"
 grep -qE 'docker compose (--env-file|run|up)' "$FAKE_LOG" && fail "TrueNAS: something ran before the refusal"
-for bad in /root/boss-man "$T/home/boss-man" "$POOLS/.ix-apps/app_configs/boss-man" "$POOLS/.ix-apps" "$POOLS" "$POOLS/tank/../../x" boss-man; do
+# Also refused: a folder made straight in /mnt (the 'cd <your pool>' was skipped), a pool that does not exist (a typo), a pool's top,
+# a hidden folder and a double slash. Each would otherwise be made on the boot disk, so none may be made.
+for bad in /root/boss-man "$T/home/boss-man" "$POOLS/.ix-apps/app_configs/boss-man" "$POOLS/.ix-apps" "$POOLS" "$POOLS/tank/../../x" boss-man \
+  "$POOLS/boss-man" "$POOLS/tnak/boss-man" "$POOLS/tank" "$POOLS/.hidden/boss-man" "$POOLS//tank/boss-man"; do
   if trun --host 127.0.0.1 --dir "$bad"; then fail "TrueNAS: accepted the folder $bad"; fi
   said "Nothing was made" || fail "TrueNAS: no refusal sentence for $bad"
   grep -qE 'docker compose (--env-file|run|up)' "$FAKE_LOG" && fail "TrueNAS: something ran for $bad"
 done
+for made in boss-man tnak .hidden; do [ ! -e "$POOLS/$made" ] || fail "TrueNAS: a refused folder was made in the pools folder: $made"; done
+# --yes never asks, and the folder has no default: with no --dir it refuses (even with a terminal to ask on).
+echo "$POOLS/tank/boss-man" >"$T/answer"
+if BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/answer" "$S" --yes >"$T/out" 2>&1 </dev/null; then fail "TrueNAS: --yes with no folder went on"; fi
+said "--yes never asks a question" || fail "TrueNAS: no sentence for --yes with no folder"
+[ ! -e "$POOLS/tank/boss-man" ] || fail "TrueNAS: --yes made the folder"
 # A folder on a pool: made, and the install goes through; nothing lands in the home folder.
 trun --host 127.0.0.1 --dir "$POOLS/tank/apps/boss-man" || fail "TrueNAS: a folder on a pool failed: $(cat "$T/out")"
 [ -s "$POOLS/tank/apps/boss-man/images.env" ] || fail "TrueNAS: images.env is not in the folder asked for"

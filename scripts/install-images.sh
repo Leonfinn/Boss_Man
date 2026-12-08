@@ -114,6 +114,9 @@ fi
 # folder. Asked for like the address; with no terminal and no --dir it stops before it makes anything.
 if [ "$hostkind" = truenas ]; then
   pools="${BOSSMAN_INSTALL_POOLS:-/mnt}"   # test hook: the folder that holds the pools
+  if [ -z "$dir" ] && [ "$yes" = 1 ]; then
+    die "--yes never asks a question, and on TrueNAS the folder has no default. Run this again and give it: add '--dir /mnt/<your pool>/boss-man'. Nothing was made."
+  fi
   if [ -z "$dir" ]; then
     if { : <"$tty_file"; } 2>/dev/null; then
       pool_names="$(find "$pools" -mindepth 1 -maxdepth 1 -not -name '.*' -printf '%f\n' 2>/dev/null | sort | paste -sd' ' - || true)"
@@ -130,7 +133,14 @@ if [ "$hostkind" = truenas ]; then
   case "$dir" in
     */..|*/../*) die "$dir has '..' in it. Give the folder's full path, like /mnt/<your pool>/boss-man. Nothing was made." ;;
     "$pools"/.ix-apps|"$pools"/.ix-apps/*) die "$dir is TrueNAS's own folder for apps. Choose a folder on a storage pool, like /mnt/<your pool>/boss-man. Nothing was made." ;;
-    "$pools"/?*) ;;
+    *//*) die "$dir has '//' in it. Give the folder's full path with single slashes, like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/.*) die "$dir is in a hidden folder of $pools, which is not a storage pool. Choose a folder like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/?*/?*)
+      # The first part after /mnt must be a pool that exists: a typo or a skipped 'cd <your pool>' would otherwise make a new folder
+      # in /mnt, which is on the boot disk, not on a pool.
+      rel="${dir#"$pools"/}"; pool="${rel%%/*}"
+      [ -d "$pools/$pool" ] || die "$pools/$pool is not a storage pool on this machine (the folders in $pools are listed by 'cd $pools && ls'). Check the pool's name and choose a folder like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/?*) die "$dir is the top of a pool, or a folder made straight in $pools (which is on the boot disk). Put Boss Man's folder inside a pool: /mnt/<your pool>/boss-man. Nothing was made." ;;
     *) die "$dir is not on a storage pool: TrueNAS keeps them in /mnt. Choose a folder like /mnt/<your pool>/boss-man (the home folder is on the boot disk). Nothing was made." ;;
   esac
 fi
@@ -148,6 +158,8 @@ die_lxc() { die "Docker could not start a container, and this machine is an LXC 
 # real steps, whose own messages cover it, and which still explain a runtime refusal if one comes later.
 if [ "$hostkind" = lxc ]; then
   say "checking that Docker can start a container in this LXC container"
+  probe_log=""
+  trap 'rm -f "$probe_log"' EXIT   # set before the file is made, so Ctrl-C during the probe leaves nothing behind
   probe_log="$(mktemp "${TMPDIR:-/tmp}/install-images-probe.XXXXXX")"
   if ! docker run --rm hello-world >"$probe_log" 2>&1 </dev/null; then
     if lxc_runtime_refusal "$probe_log"; then cat "$probe_log" >&2; rm -f "$probe_log"; die_lxc; fi
@@ -260,7 +272,8 @@ if [ "$fresh" = 1 ]; then
     [ -z "${BOSSMAN_DOCKER_SOCK:-}" ] || echo "BOSSMAN_DOCKER_SOCK=$sock"
     if [ "$hostkind" = lxc ]; then
       # BOS-3691: many LXC containers cannot load the firewall rules the network guard needs. "auto" would then start agents with no
-      # guard, on your home network; "enforce" starts none. Change it to auto here only if you accept that, then run the start command again.
+      # guard, on your home network; "enforce" starts none. Change it to auto here only if you accept that, then run `docker rm -f <project>-launcher` (compose does not own the launcher, so
+      # the start command alone leaves it on the old setting) and the start command again.
       echo "# Set by install-images.sh on an LXC container: no agent runs unless the network guard loads."
       echo "BOSSMAN_NETGUARD=enforce"
     fi
@@ -276,9 +289,10 @@ port="${port:-$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -
 
 # 4. The keys. The setup step never replaces a file that exists, and says which it made and which it kept.
 say "making the keys (safe to repeat: it never replaces a key that exists)"
+setup_log="" up_log=""
+trap 'rm -f "$setup_log" "$up_log" "${probe_log:-}"' EXIT
 setup_log="$(mktemp "$dir/.install-setup.XXXXXX")"
 up_log="$(mktemp "$dir/.install-up.XXXXXX")"
-trap 'rm -f "$setup_log" "$up_log"' EXIT
 if ! dc run --rm setup >"$setup_log" 2>&1; then
   cat "$setup_log" >&2
   ! lxc_runtime_refusal "$setup_log" || die_lxc

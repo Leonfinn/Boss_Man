@@ -23,6 +23,7 @@ needed_path() {
     package.json | pnpm-lock.yaml | pnpm-workspace.yaml) return 0 ;;
     docs/35-install-from-images.md) return 0 ;; # scripts/install-images.test.sh checks the guide exists
     docs/32-proxmox.md) return 0 ;; # scripts/install-images-script.test.sh checks it names the Nesting setting (BOS-3691)
+    apps/site/src/guides/install-on-*.md) return 0 ;; # scripts/install-images-script.test.sh checks the Linux, Proxmox and TrueNAS guides (BOS-3691)
     apps/site/src/guides/_shared/install/*) return 0 ;; # scripts/install-images.test.sh checks their compose commands and removal steps (BOS-3067)
     apps/site/scripts/build.mjs) return 0 ;; # scripts/release-pick.test.sh checks the notes match its "Built from source" box
     apps/launcher/src/launcher.ts) return 0 ;; # scripts/install-images.test.sh checks its guard-missing compose command
