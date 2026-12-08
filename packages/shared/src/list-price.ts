@@ -34,7 +34,8 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
 ];
 
 /**
- * Ollama Cloud's published prices (BOS-3377): ollama.com/pricing, "Model pricing", read 2 Dec 2026. Every cloud model
+ * Ollama Cloud's published prices (BOS-3377): ollama.com/pricing, "Model pricing", read 2 Dec 2026 and re-read
+ * 7 Dec 2026 for glm-5.4 (BOS-3970). Every cloud model
  * is pay-as-you-go per million tokens with no first-party Anthropic-style cache multipliers: cached input has its own
  * per-model price and there is no published cache-write price. The Ollama plan (Pro, $20 a month) only includes a
  * dollar allowance of usage credits ($60), so a run's real cost is its tokens at these prices. The last update is cited
