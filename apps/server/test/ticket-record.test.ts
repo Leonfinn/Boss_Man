@@ -144,3 +144,87 @@ describe("ticket state history (BOS-2419)", () => {
     expect((await ctx.req("GET", `/api/tickets/${crypto.randomUUID()}/state-history`)).statusCode).toBe(404);
   });
 });
+
+describe("ticket record: a slow runner diff (BOS-3727)", () => {
+  // The route in isolation, with a runner diff we control. The owner group adds only auth.
+  async function route(changedPaths: (id: string) => Promise<string[] | null>) {
+    const { default: Fastify } = await import("fastify");
+    const { ticketRecordRoutes } = await import("../src/routes/ticket-record.js");
+    const app = Fastify();
+    ticketRecordRoutes(app, ctx.db, { changedPaths, liveDiffMs: 30 });
+    return app;
+  }
+  const filesChanged = async (app: Awaited<ReturnType<typeof route>>) => ((await app.inject({ method: "GET", url: `/api/tickets/${ctx.ticketId}/record` })).json() as { filesChanged: number | null }).filesChanged;
+
+  it("answers from the recorded files when the runner's diff never comes back", async () => {
+    await ctx.db.update(tickets).set({ diffFiles: ["a.ts", "b.ts", "c.ts"] }).where(eq(tickets.id, ctx.ticketId));
+    const app = await route(() => new Promise<string[]>(() => {}));
+    expect(await filesChanged(app)).toBe(3);
+    await app.close();
+  });
+
+  it("answers with no count, not an error, when the runner fails and nothing was recorded", async () => {
+    const app = await route(() => Promise.reject(new Error("runner busy")));
+    expect(await filesChanged(app)).toBeNull();
+    await app.close();
+  });
+
+  // BOS-3727: the record call's database work must not grow with the ticket's history. Same route, same ticket,
+  // 5 runs/transitions/checks against 150 of each: the statements counted must match. A per-row lookup (a query per
+  // run or per check) would make the second count larger. No time limit: it counts statements.
+  it("issues the same number of queries for a small and a large ticket", async () => {
+    const statements: string[] = [];
+    const counted = await openPglite(undefined, { logQuery: (q) => statements.push(q) });
+    try {
+      const mk = async (n: number) => {
+        const [t] = await counted.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title: `T${n}`, systemState: "in_progress" }).returning();
+        return t!.id;
+      };
+      // The counted db has its own tables: copy the company, project and agent in first.
+      const [co] = await ctx.db.select().from((await import("../src/db/schema.js")).companies);
+      await counted.db.insert((await import("../src/db/schema.js")).companies).values(co!);
+      const [proj] = await ctx.db.select().from(projects);
+      await counted.db.insert(projects).values(proj!);
+      const [agent] = await ctx.db.select().from((await import("../src/db/schema.js")).agents);
+      await counted.db.insert((await import("../src/db/schema.js")).agents).values(agent!);
+      const [src] = await counted.db.insert(fundingSources).values({ name: "Key", kind: "subscription", provider: "anthropic" }).returning();
+      const seed = async (id: string, n: number) => {
+        for (let i = 0; i < n; i++) {
+          const [run] = await counted.db.insert(runs).values({ companyId: co!.id, agentId: agent!.id, ticketId: id, outcome: i % 3 === 0 ? "error: x" : "done" }).returning();
+          await counted.db.insert(costEvents).values({ companyId: co!.id, runId: run!.id, fundingSourceId: src!.id, costMicros: 10 } as typeof costEvents.$inferInsert);
+          await counted.db.insert(ticketTransitions).values({ companyId: co!.id, ticketId: id, fromState: "backlog", toState: "in_progress" } as typeof ticketTransitions.$inferInsert);
+          await counted.db.insert(checkJobs).values({ companyId: co!.id, projectId: proj!.id, ticketId: id, kind: "pre_review", scope: "quick", commit: "c", tree: "t", state: "passed", endedAt: new Date() });
+        }
+      };
+      const small = await mk(1);
+      const large = await mk(2);
+      await seed(small, 5);
+      await seed(large, 150);
+      const { default: Fastify } = await import("fastify");
+      const { ticketRecordRoutes } = await import("../src/routes/ticket-record.js");
+      const app = Fastify();
+      ticketRecordRoutes(app, counted.db, { changedPaths: async () => ["a.ts"] });
+      const count = async (id: string) => {
+        statements.length = 0;
+        const res = await app.inject({ method: "GET", url: `/api/tickets/${id}/record` });
+        expect(res.statusCode).toBe(200);
+        return { n: statements.length, body: res.json() as { runs: { total: number } } };
+      };
+      const a = await count(small);
+      const b = await count(large);
+      expect(a.body.runs.total).toBe(5);
+      expect(b.body.runs.total).toBe(150);
+      expect(b.n).toBe(a.n);
+      await app.close();
+    } finally {
+      await counted.close();
+    }
+  });
+
+  it("prefers the live files when the runner answers in time", async () => {
+    await ctx.db.update(tickets).set({ diffFiles: ["old.ts"] }).where(eq(tickets.id, ctx.ticketId));
+    const app = await route(async () => ["a.ts", "b.ts"]);
+    expect(await filesChanged(app)).toBe(2);
+    await app.close();
+  });
+});

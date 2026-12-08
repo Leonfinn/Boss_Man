@@ -20,6 +20,9 @@ export const SEARCH_DEBOUNCE_MS = 200;
 /** Below this many characters the box doesn't ask. */
 export const SEARCH_MIN = 2;
 
+/** What Tab can reach inside the box (BOS-3625): the input, Close, Retry, Clear and the "See all" link. */
+const FOCUSABLE = 'input:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
 const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 /** The key hint shown on the button (a hint, not a label: the owner-control list leaves it out). */
 const keyHint = () => (isMac() ? "⌘K" : "Ctrl K");
@@ -119,17 +122,30 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
   // Bumped by Retry after a failed search: the same query is asked again.
   const [attempt, setAttempt] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  // The control that opened the box (the sidebar's Search button), or whatever had focus: closing returns focus there (BOS-3625).
+  const opener = useRef<HTMLElement | null>(null);
   // Only the latest request's answer is shown: a slow reply to "pel" must not replace "pelican"'s.
   const asked = useRef(0);
+
+  // (BOS-3625) The sidebar's button sends no detail, so the opener is whatever has focus when the event arrives.
+  const rememberOpener = () => {
+    const a = document.activeElement;
+    opener.current = a instanceof HTMLElement && a !== document.body ? a : null;
+  };
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen(true);
+        rememberOpener();
       }
     };
-    const onOpen = () => setOpen(true);
+    const onOpen = () => {
+      rememberOpener();
+      setOpen(true);
+    };
     window.addEventListener("keydown", onKey);
     window.addEventListener(OPEN_SEARCH, onOpen);
     return () => {
@@ -180,7 +196,31 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
     setQ("");
     setResults(null);
     setActive(0);
+    // (BOS-3625) Give focus back to the Search button (or whatever opened it) once the box has gone.
+    const back = opener.current;
+    opener.current = null;
+    if (back?.isConnected) requestAnimationFrame(() => back.focus());
   };
+  // Esc means "close and come back", so it returns focus to the opener; a pick or a "See all" link
+  // goes to the new screen, whose own render takes the focus, so it does not pull it back (BOS-3625).
+  const closePicked = () => {
+    setOpen(false);
+    setQ("");
+    setResults(null);
+    setActive(0);
+    opener.current = null;
+  };
+  // Esc closes wherever focus is in the dialog, even on a result row (the focus trap keeps it there).
+  useEffect(() => {
+    if (!open) return;
+    const onDocKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      close();
+    };
+    document.addEventListener("keydown", onDocKey);
+    return () => document.removeEventListener("keydown", onDocKey);
+  }, [open]);
   const flat = results ? GROUPS.flatMap((g) => hitsOf(results, g.key)) : [];
   // (BOS-2433) With the box empty, the arrows and Enter work on the recent searches instead.
   const showRecent = !!companyId && q.trim().length < SEARCH_MIN && recent.length > 0;
@@ -188,7 +228,7 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
   const pick = (hit: SearchHit | undefined) => {
     if (!hit) return;
     rememberSearch(q);
-    close();
+    closePicked();
     go(hit.link);
   };
   const rerun = (term: string | undefined) => {
@@ -196,10 +236,26 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
     setQ(term);
     input.current?.focus();
   };
+  // (BOS-3625) The dialog is aria-modal, so Tab and Shift+Tab stay inside it (input, Close, and any
+  // Clear, Retry or "See all" link). Nothing focusable at all: the box itself takes the focus instead.
+  const onTab = (e: KeyboardEvent<HTMLElement>) => {
+    const items = [...(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+    e.preventDefault();
+    if (!items.length) {
+      dialog.current?.focus();
+      return;
+    }
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const step = e.shiftKey ? -1 : 1;
+    items[(at < 0 ? 0 : at + step + items.length) % items.length]?.focus();
+  };
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.key === "Escape") {
+    if (e.key === "Tab") {
+      onTab(e);
+    } else if (e.key === "Escape") {
       e.preventDefault();
       close();
+      return;
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
       if (navLength) setActive((a) => (a + 1) % navLength);
@@ -218,7 +274,7 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
   let index = -1;
   return (
     <div className="search-back" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="search-palette" role="dialog" aria-modal="true" aria-label="Search" onKeyDown={onKey}>
+      <div ref={dialog} className="search-palette" role="dialog" aria-modal="true" aria-label="Search" tabIndex={-1} onKeyDown={onKey}>
         <div className="search-input">
           <Search size={18} strokeWidth={1.75} aria-hidden="true" />
           <input
@@ -309,7 +365,7 @@ export function SearchPalette({ companyId, go, prefix }: { companyId: string | u
             A server from before BOS-2378 sends no counts, so the link stays away rather than say a wrong number. */}
         {results?.counts && flat.length > 0 && (
           <p className="search-all">
-            <a href={`#/${searchAddress({ q: term })}`} onClick={() => { rememberSearch(term); close(); }}>
+            <a href={`#/${searchAddress({ q: term })}`} onClick={() => { rememberSearch(term); closePicked(); }}>
               See all {Object.values(results.counts).reduce((a, b) => a + (b ?? 0), 0)} results
             </a>
           </p>

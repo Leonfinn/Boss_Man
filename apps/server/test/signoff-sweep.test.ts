@@ -7,7 +7,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, reviewRequests, runners, runs, ticketDependencies, ticketReviews, tickets, wakes } from "../src/db/schema.js";
+import { signedInOwner } from "./helpers/owner-session.js";
+import { activity, agents, checkJobs, decisions, reviewHolds, reviewRequests, runners, runs, ticketDependencies, ticketReviews, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { setInfraRetryBase } from "../src/services/review.js";
 
@@ -27,8 +28,8 @@ async function setup(o: { covers?: { covers: boolean; reason: string; newCommits
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const clients: Client[] = [];
   ctx = { close: async () => (await Promise.all(clients.map((c) => c.close())), await built.app.close(), await close()) };
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
@@ -554,5 +555,35 @@ describe("a review no agent can take has a card too (BOS-2582, DR-021)", () => {
     await c.db.update(tickets).set({ stateChangedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(tickets.id, t.id));
     expect(await sweepNoReviewerCards(c.db)).toBe(1);
     expect(await c.cards(t.id, "open")).toHaveLength(1);
+  });
+  it("BOS-3875: a ticket whose quick check just passed, or that has an open hold, gets no card though it moved to review long ago", async () => {
+    const c = await setup();
+    const seed = await c.approvedHighRisk();
+    const projectId = (await c.row(seed.id)).projectId;
+    const mk = async (title: string) => ((await c.req("POST", `/api/projects/${projectId}/tickets`, { title, assigneeAgentId: c.worker.id, risk: "medium" })).json() as { id: string });
+    const checked = await mk("Checked a while");
+    const held = await mk("Held before review");
+    const old = new Date(Date.now() - 3 * 3_600_000);
+    for (const t of [checked, held]) await c.db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review", stateChangedAt: old }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: checked.id, kind: "check_passed_review_opened", summary: "The quick check passed, so the reviews opened." });
+    await c.db.insert(reviewHolds).values({ ticketId: held.id, reason: "waits for another ticket", status: "open" });
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db)).toBe(0);
+    // The check passed long ago and nothing opened the reviews: the card comes.
+    await c.db.update(activity).set({ at: old }).where(eq(activity.ticketId, checked.id));
+    expect(await sweepNoReviewerCards(c.db)).toBe(1);
+    expect(await c.cards(checked.id, "open")).toHaveLength(1);
+    expect(await c.cards(held.id, "open")).toHaveLength(0);
+  });
+  it("BOS-3875: the card says why each listed reviewer was left out", async () => {
+    const c = await setup();
+    const seed = await c.approvedHighRisk();
+    const projectId = (await c.row(seed.id)).projectId;
+    const t = (await c.req("POST", `/api/projects/${projectId}/tickets`, { title: "Nobody can", assigneeAgentId: c.worker.id, risk: "medium" })).json() as { id: string };
+    await c.db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review", stateChangedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(tickets.id, t.id));
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "review_fallback", summary: "No listed code reviewer can take it (Rod is paused; Rex worked on it), so the owner reviews it" });
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db)).toBe(1);
+    expect((await c.cards(t.id, "open"))[0]!.question).toContain("Why: No listed code reviewer can take it (Rod is paused; Rex worked on it)");
   });
 });

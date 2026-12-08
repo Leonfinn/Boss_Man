@@ -123,7 +123,7 @@ export function landingTurnText(t: LandingTurn): string {
   return `${who} holds the landing turn since ${clockText(h.since)}, ${wait}.${usual}${lands}`;
 }
 
-/** "Waiting for a train seat · since 20:39 (12m). Next: …. In the way: …." */
+/** "Waiting for a place in the merge line · since 20:39 (12m). Next: …. In the way: …." */
 export function StatusLineView({ line }: { line: StatusLine }) {
   return (
     <p className="mq-line" data-status-line="true">
@@ -327,6 +327,44 @@ function MoveToFront({ companyId, row, onMoved }: { companyId: string; row: Wait
   );
 }
 
+/** The states where a merge attempt is running for the ticket (it holds, or waits for, a seat, a turn, a check or GitHub CI): "Stop this merge" applies. */
+const STOPPABLE: WaitingState[] = ["waiting_for_ci", "waiting_for_seat", "waiting_for_turn", "checking"];
+
+/**
+ * BOS-3542: gives up a merge attempt that waits too long (most often on GitHub CI), so its place in line is free. The task keeps
+ * its approvals and stays in review; the server says what happens next, and the line starts the next merge.
+ */
+function StopMerge({ row, onStopped }: { row: WaitingRow; onStopped: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  return (
+    <span className="mq-front">
+      <button
+        type="button"
+        className="btn"
+        disabled={busy}
+        title="Gives up this merge's place in line. The task stays approved; you can start the merge again."
+        onClick={async () => {
+          setBusy(true);
+          setNote(null);
+          try {
+            const r = await api<{ message?: string }>(`/api/tickets/${row.ticketId}/merge/cancel`, { method: "POST" });
+            setNote({ ok: true, text: r.message ?? "Stopping the merge." });
+            onStopped();
+          } catch (e) {
+            setNote({ ok: false, text: e instanceof Error ? e.message : "Couldn't stop it." });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        Stop this merge
+      </button>
+      {note ? <span role={note.ok ? "status" : "alert"} className="muted"> {note.text}</span> : null}
+    </span>
+  );
+}
+
 /** `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the last number equals the tab's count. */
 export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number }) {
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
@@ -357,6 +395,7 @@ export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1 
                   {r.actor && r.actor !== "system" ? ` (${actingText(r.actor)})` : ""}
                   {r.why ? <span className="tag grey" data-why="true"> next because: {r.why}</span> : null}
                   {companyId && onMoved && ((r.place && r.place > 1 && (r.state === "waiting_for_slot" || r.state === "waiting_for_check_capacity")) || r.state === "waiting_for_seat") ? <> <MoveToFront companyId={companyId} row={r} onMoved={onMoved} /></> : null}
+                  {onMoved && STOPPABLE.includes(r.state) ? <> <StopMerge row={r} onStopped={onMoved} /></> : null}
                 </p>
                 {r.statusLine ? <StatusLineView line={r.statusLine} /> : null}
                 {/* BOS-1942: no check is running (it waits only for GitHub CI), so say where the finished check ran. */}
@@ -490,7 +529,7 @@ export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueDat
   const places = quickCheckPlaces(rows);
   return (
     <section>
-      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (Background lane after ordinary work)`} />
+      <SectionHead title="Quick checks" fact={`${data.running} of ${data.slots} check ${data.slots === 1 ? "slot" : "slots"} busy, shared with merge checks · running first, then in line order (background work goes after ordinary work)`} />
       {(held > 0 || heldBehind) && <MainRedBanner held={held} rows={data.rows} heldBehind={heldBehind} />}
       {paused && (
         <p className="mq-held-fix" role="status" data-merge-paused="true"><strong>{pausedText(paused)}</strong> {pausedWaitText(paused)}</p>
@@ -526,8 +565,8 @@ export function QueuedChecks({ data, heldBehind, paused }: { data: CheckQueueDat
                 {/* BOS-1435, BOS-1942: where a running check runs, in the same words as the Merges tab; BOS-2861: and whether a draining update waits for it. */}
                 {r.state === "running" ? <PlaceLine as="span" ranOn={r.ranOn} serverHost={data.serverHost} mark={data.updateWait?.checks.find((m) => m.jobId === r.id)} update={data.updateWait?.update} /> : null}
                 {/* BOS-1602: why a waiting check waits, e.g. "waiting for a merge slot: 2 of 2 busy". */}
-                {r.state === "waiting" && r.heldBy ? <span className="muted" data-check-wait-why=""> {upFirst(r.heldBy)}{r.seatPlace ? ` (${r.seatPlace === 1 ? "next for a seat" : `${r.seatPlace - 1} ahead for a seat`})` : ""}.</span> : null}
-                {/* BOS-1803: a background-lane wait says so, and for how long newer ordinary work still goes first. */}
+                {r.state === "waiting" && r.heldBy ? <span className="muted" data-check-wait-why=""> {upFirst(r.heldBy)}{r.seatPlace ? ` (${r.seatPlace === 1 ? "next in line" : `${r.seatPlace - 1} ahead in line`})` : ""}.</span> : null}
+                {/* BOS-1803: a background-work wait says so, and for how long newer ordinary work still goes first. */}
                 {r.lane ? <span className="muted" data-check-lane=""> {upFirst(r.lane)}.</span> : null}
               </p>
             </article>

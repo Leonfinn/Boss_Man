@@ -60,6 +60,40 @@ The last line lets you run Docker without `sudo`; it takes effect at your next l
 
 On a setup that is not in the first list, Boss Man still refuses to run agents unless the network guard and the agent fence are proven on that machine, or you choose otherwise in Settings → Server and runner.
 
+## Install with one command
+
+This is the install for plain Linux and a Proxmox virtual machine (BOS-3669). It does sections 1 to 3 below for you. **The command only works once a release carries the script:** the first one is the weekly release of 8 Dec 2026. Before that, the command fails with `curl: (22)` and you follow "Do it by hand" below. The website's install guides are built from a release's own commit, so they show this command only when that release has the script. With Docker installed (above), find this machine's address on your network, which the command asks for:
+
+```
+hostname -I
+```
+
+It prints one or more addresses; use the first (usually `192.168.…` or `10.…`; the `172.…` ones belong to Docker). Then paste this one command. It finds the newest release (pre-releases included) and runs the `install-images.sh` file that release published:
+
+```
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+```
+
+It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo` or source code. It makes `~/boss-man`, downloads `docker-compose.images.yml` and `images.env` from the release (and checks their signatures when `cosign` is installed; it says so when it is not), asks one question (the address the web page listens on: the address from above, or Enter for `127.0.0.1`, this machine only), writes `BOSSMAN_BIND` into `images.env` (with `BOSSMAN_INSECURE_COOKIES=1` when it is not `127.0.0.1`: login over plain `http://` on your own network; keep the port off the internet), makes the keys (section 3, step 1), starts the stack (step 3) and waits until `/api/health` answers, up to 15 minutes. It ends by printing the link to open and the command that copies the two keys to a file (see "Back up two volumes").
+
+For an unattended run, give the address after `bash -s --`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
+
+```
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --host <host-ip>
+```
+
+The other options are `--port <port>` (default 3100), `--dir <folder>` (default `~/boss-man`), `--version <x.y.z>` (a release other than the newest) and `--yes` (ask nothing and, with no `--host`, listen on `127.0.0.1`). `BOSSMAN_DOCKER_SOCK=<path>` in front of `bash` is for a Docker whose socket is not `/var/run/docker.sock`; it is written into `images.env`.
+
+**Running it again is safe** (a week on, or after it stopped half way). With `docker-compose.images.yml` and `images.env` already in the folder, it keeps both (and ignores `--host` and `--port`: edit `images.env`), runs the keys step, which never replaces a key that exists, and the start command, which changes nothing that is running. It ends with a "kept as it was" list: the two files and each key it found, then the key copy command again ("if you have not copied them yet"): a first run that stopped at the wait for the server would otherwise never have shown it. It never installs a newer release over a running one: use Settings → Server and runner → Updates. A folder with only one of the two files is refused, because they must come from the same release.
+
+**The file is a release file.** It is signed in the release workflow like `images.env`, and is taken from the commit the release is made from. A release made before this one has no `install-images.sh`: the command then prints a `curl: (22)` error, and you use "Do it by hand" below. The same error appears if GitHub's release list does not answer (60 asks an hour per address): the newest release's name is then empty, so wait and paste it again. The pasted command itself fetches the script unchecked (that is how a pasted command works); `cosign verify-blob` on the downloaded file works as in section 1 if you want to check it first: download `install-images.sh` and `install-images.sh.sigstore.json` from the release page and verify the first with the second, with the same issuer and identity as the other two files.
+
+Not yet confirmed by a person on a real host (5 Dec 2026). Covered by `scripts/install-images-script.test.sh` (a fake Docker, no daemon) and by the real install test below, which installs by running this script.
+
+## Do it by hand
+
+Sections 1 to 3 are the same install, one step at a time. Use them if you would rather run each step yourself, on TrueNAS (the one command does not cover it), or when the command stops and you want to see which step failed.
+
 ## 1. Get the files
 
 Make a folder and go into it:
@@ -306,11 +340,11 @@ The Boss Man runner image does not contain Claude Code. It is not ours to hand o
 
 ### Plain Linux
 
-On Ubuntu or Debian, install Docker with the lines under "Install Docker" above, then follow sections 1 to 3. Nothing else is needed. Check the kernel with `uname -r` (5.19 or newer). Confirmed on plain x86 Linux, 27 Nov 2026; arm64 not yet confirmed by a person.
+On Ubuntu or Debian, install Docker with the lines under "Install Docker" above, then paste the command under "Install with one command" (or follow sections 1 to 3 by hand). Nothing else is needed. Check the kernel with `uname -r` (5.19 or newer). Confirmed on plain x86 Linux, 27 Nov 2026; arm64 not yet confirmed by a person.
 
 ### Proxmox (a virtual machine)
 
-Create a **virtual machine**, not an LXC container (LXC is not supported). Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and follow sections 1 to 3 inside the VM. Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
+Create a **virtual machine**, not an LXC container (LXC is not supported). Give it at least 4 GB of RAM and Ubuntu Server or Debian (64-bit, kernel 5.19 or newer), install Docker inside it with the lines under "Install Docker" above, and paste the command under "Install with one command" inside the VM (or follow sections 1 to 3 by hand there). Take a Proxmox snapshot of the VM after setup; the `config` volume lives inside the VM's disk, so the snapshot covers it. This section has not been run on a real Proxmox host yet.
 
 ### TrueNAS SCALE
 
@@ -430,4 +464,4 @@ Compose holds the database, the daily `backup` service, a small Caddy `proxy` th
 
 ## How the install is tested
 
-`scripts/install-images.test.sh` reads the compose file and checks that every Boss Man image is named by digest, nothing is built, and the Docker socket is the only host path. With `INSTALL_RELEASE_JSON` set it does the real install on a machine with Docker. On every change, the CI `images` job (x86 and arm64 runners) builds the images, puts them in a local registry and runs the real install from them. The *Install test* workflow runs it again on x86 and arm64 against the published release files when a release finishes; it can also be started by hand (Actions → Install test → Run workflow, with the version). It times the run from the first command to `/api/health` answering and attaches `install-result.json` (date, version, pass or fail, minutes per architecture) to the release. A failed test marks the release: its title ends "(install test FAILED)" and its notes say so. `scripts/publish-site.sh` saves the newest release's file before it builds the website, and the install guide there shows "Last tested on (date) with (version), took (n) minutes"; with no result, or a failed one, it says so and never shows a pass. Details of how images are published and signed: [docs/25-published-images.md](25-published-images.md).
+`scripts/install-images.test.sh` reads the compose file and checks that every Boss Man image is named by digest, nothing is built, and the Docker socket is the only host path. With `INSTALL_RELEASE_JSON` set it does the real install on a machine with Docker: it installs by running `scripts/install-images.sh` (the one command's script, BOS-3669), not the manual steps, then runs it a second time and checks that the keys and `images.env` did not change. `scripts/install-images-script.test.sh` runs the script against a fake Docker, with no daemon: the download, the signature check, the question, the rerun and every refusal. On every change, the CI `images` job (x86 and arm64 runners) builds the images, puts them in a local registry and runs the real install from them. The *Install test* workflow runs it again on x86 and arm64 against the published release files when a release finishes; it can also be started by hand (Actions → Install test → Run workflow, with the version). It times the run from the first command to `/api/health` answering and attaches `install-result.json` (date, version, pass or fail, minutes per architecture) to the release. A failed test marks the release: its title ends "(install test FAILED)" and its notes say so. `scripts/publish-site.sh` saves the newest release's file before it builds the website, and the install guide there shows "Last tested on (date) with (version), took (n) minutes"; with no result, or a failed one, it says so and never shows a pass. Details of how images are published and signed: [docs/25-published-images.md](25-published-images.md).

@@ -51,7 +51,7 @@ describe("chat while a runner update waits (BOS-349, BOS-2404)", () => {
   it("while a runner is being swapped, says so and when chat answers again (BOS-2404)", () => {
     const iso = new Date(2026, 10, 23, 20, 34).toISOString();
     render(<UpdateNote m={{ on: true, runs: 0, chatOpen: false, chatBackBy: iso, phase: "swapping" }} />);
-    expect(screen.getByRole("status").textContent).toMatch(/^Swapping the runners to the new version now, usually under a minute \(chat answers again by .+ at the latest\)\. New messages are saved and answered then\.$/);
+    expect(screen.getByRole("status").textContent).toMatch(/^Swapping the runners to the update now, usually under a minute \(chat answers again by .+ at the latest\)\. New messages are saved and answered then\.$/);
   });
 
   it("with no agent left, says the swap is next and chat is open; the composer still sends", async () => {

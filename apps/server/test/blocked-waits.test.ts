@@ -21,9 +21,9 @@ afterEach(async () => {
   ctx = undefined;
 });
 
-async function setup() {
+async function setup(limits: { agent?: number } = {}) {
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, answerBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0, answerBatchMs: 0, ...limits }, workspaceRoot: "/ws" });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const clients: Client[] = [];
@@ -58,7 +58,7 @@ async function setup() {
   // DR-080 (BOS-3108): a merged ticket's watch is recorded with state watching, never blocked.
   const watch = async (c: Client, ticketId: string, extra: Record<string, unknown> = {}) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "watching", summary: "Watching.", ...extra } }));
-  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch };
+  return { ...built, db, req, company, ceo, worker, project, sent, emit, ticket, put, row, mcp, block, watch, runnerId: reg.runnerId as string };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -378,6 +378,45 @@ describe("Blocked on an open card is freed when the card is answered (BOS-1209)"
     const w = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).find((x) => x.reason === "decision answered");
     expect(w?.note).toContain("split it in two");
     expect(w?.note).not.toContain("start building it now");
+  });
+
+  // BOS-3688: the live shape of 5 Dec (BOS-3670). Two plan cards on one ticket, one raised by the CEO and one by the assignee, both
+  // from runs that had ended, the runner connected (so the verdict "reaches" it though nothing waits for it), and the assignee
+  // busy on another ticket. The runner's connection said "delivered", so the BOS-3000 wake never ran and the ticket sat Ready.
+  it.each([
+    ["the assignee's card is answered last", ["ceo", "worker"], true],
+    ["the CEO's card is answered last", ["worker", "ceo"], true],
+    ["the assignee's card is answered last, the assignee idle", ["ceo", "worker"], false],
+  ] as const)("two plan cards from ended runs on a connected runner: %s, a wake for the assignee on that ticket is queued", async (_name, order, busy) => {
+    // The live agent could run two at once (Kit's missed-work run started beside his run on BOS-3680).
+    const c = await setup({ agent: 2 });
+    const t = await c.ticket({ planFirst: true });
+    await c.put(t.id, { systemState: "in_progress" });
+    const other = await c.ticket();
+    await c.put(other.id, { systemState: "in_progress" });
+    // The assignee's live run on another ticket (BOS-3680 in the live case).
+    if (busy) await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: other.id, startedAt: new Date(Date.now() - 60_000) });
+    const card = async (agentId: string) => {
+      const runId = randomUUID();
+      await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId, ticketId: t.id, startedAt: new Date(Date.now() - 120_000), endedAt: new Date(Date.now() - 90_000), outcome: "done" });
+      const [d] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "approval", question: "Approve the plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", tier: "owner", raisedByAgentId: agentId, context: { type: "permission", plan: true, ticketId: t.id, runnerId: c.runnerId, runId, requestId: randomUUID() } }).returning();
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerDecisionId: d!.id });
+      return d!;
+    };
+    const cards = { ceo: await card(c.ceo.id), worker: await card(c.worker.id) };
+    await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, t.id));
+    await c.db.delete(wakes);
+    for (const who of order) await c.req("POST", `/api/decisions/${cards[who].id}/answer`, { answer: "Approve plan" });
+    expect((await c.row(t.id)).systemState).toBe("ready");
+    const rows = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).filter((x) => x.agentId === c.worker.id);
+    expect(rows.map((x) => x.reason)).toHaveLength(1);
+    expect(rows[0]!.status).toBe("queued");
+    await c.scheduler.tick();
+    const [after] = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).filter((x) => x.agentId === c.worker.id);
+    expect(after!.status).toBe("launched");
+    // An idle assignee starts on the next pass: Ready -> In progress. A busy one launches the wake too, and the ticket stays in
+    // Ready as its Next up (BOS-1908) until the other run ends, when the finished run offers it (BOS-3000).
+    expect((await c.row(t.id)).systemState).toBe(busy ? "ready" : "in_progress");
   });
 
   it("the first run on an approved-plan ticket is told to start building; later ones are not", async () => {

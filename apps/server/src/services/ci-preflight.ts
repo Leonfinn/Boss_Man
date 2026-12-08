@@ -69,6 +69,14 @@ export type PreflightHoldState = { state: "none" | "passed" | "waiting" } | { st
 const short = (s: string) => s.slice(0, 8);
 
 /**
+ * BOS-3873: how a "replaced by a newer run" result row began before BOS-3873 stopped writing them. Such a row is not a result:
+ * the newer run on the same branch (another server's relaunch after a takeover) reports instead. Readers skip these rows, so
+ * one written during a takeover no longer bounces every move to review on that head.
+ */
+export const SUPERSEDED_DETAIL = "GitHub replaced this CI run with a newer one";
+const isSupersededRow = (r: { kind: string; detail: string | null }) => r.kind === PREFLIGHT_KIND && !!r.detail?.startsWith(SUPERSEDED_DETAIL);
+
+/**
  * BOS-2438: a test "reads the workflows" the way check-quick finds whole-repo tests: by what its text does. It reads repo files
  * (a read call) and names the workflow folder. Such a test sees main's workflow files in the early run (BOS-2300), not the
  * branch's edit, so its failure there says nothing about the branch.
@@ -87,7 +95,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
 
   const latest = async (ticketId: string, kind: string, sha?: string) => {
     const rows = await db.select().from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, kind))).orderBy(desc(checkResults.at)).limit(20);
-    return rows.find((r) => !sha || r.sha === sha);
+    return rows.find((r) => (!sha || r.sha === sha) && !isSupersededRow(r));
   };
 
   async function words(ctx: PreflightContext, o: CiOutcome, merge: string): Promise<{ passed: boolean; text: string }> {
@@ -105,12 +113,15 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub's CI jobs failed on your branch merged with main (${merge}) in ${o.jobs.join(", ")}, which also fails on main.` };
       case "timeout":
         return { passed: false, text: `GitHub CI was still running after ${Math.round(timing.ceilingMs / 60_000)} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}. Ask again with request_check later, or tell the CEO.` };
+      case "not_found":
+        return { passed: false, text: `GitHub could not find the pushed branch to read its CI runs (${o.message}). Ask again with request_check; if it keeps happening, tell the CEO.` };
       case "refused":
         return { passed: false, text: `Boss Man can't read GitHub's CI runs for this project (${o.message}). That is the git token's access, not your code: tell the CEO, or mark the job not applicable with a reason if it truly doesn't apply.` };
       case "error":
         return { passed: false, text: `GitHub's CI result couldn't be read (${o.message}). Ask again later; if it keeps happening, tell the CEO.` };
       case "superseded":
-        return { passed: false, text: `GitHub replaced this CI run with a newer one on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
+        // Not reached from run() (BOS-3873 ends a superseded run there without a result); kept so the switch stays complete.
+        return { passed: false, text: `${SUPERSEDED_DETAIL} on the same branch (${short(o.newerSha)}), so no test failed. Ask again with request_check.` };
       case "cancelled":
         return { passed: false, text: `GitHub cancelled the CI run${o.runs.length ? ` (${o.runs.join(", ")})` : ""}${o.rerunTried ? " again after one re-run" : ""}, so no test failed. Ask again with request_check; if it keeps happening, tell the CEO.` };
       case "timed_out":
@@ -150,7 +161,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
     return { tests: [...tests].sort(), counted };
   }
 
-  async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false) {
+  /** Returns "superseded" when a newer push replaced this run: nothing was kept, and the branch now belongs to that push. */
+  async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): Promise<"superseded" | void> {
     let passed = false;
     let text: string;
     try {
@@ -166,6 +178,16 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
           prep,
           { stopped: false },
         );
+        // BOS-3873: a newer push to the same bossman-ci branch replaced this run. Only another launch pushes there before review
+        // (BOS-3118 holds the merge's push; one process chains its own runs), i.e. the server that took over and relaunched it
+        // in recover(), and that run reports for this head. A result here was newer than that run's start, so the "Being
+        // checked" hold read it as the answer and sent the ticket back on every move to review (6 Dec 18:44-19:12). Keep
+        // nothing, wake no one, and leave the branch to the newer push.
+        if (outcome.kind === "superseded") {
+          await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub replaced the CI run for commit ${short(head)} with a newer one on the same branch (${short(outcome.newerSha)}). No test failed; the ticket waits for the newer run's result. Nothing to do.` }).catch(() => undefined);
+          deps.log?.(`GitHub CI pre-check: run for ticket ${short(t.id)} (${short(head)}) replaced by a newer push (${short(outcome.newerSha)}); waiting on that run`);
+          return "superseded";
+        }
         // BOS-2438: the early run held main's workflow files, so tests that read them can't judge the branch's workflow edit.
         const set = needsMain && outcome.kind === "failed" && pushedBranch ? await setAside(ctx, outcome.status.failed, pushedBranch) : null;
         if (set && !set.counted) {
@@ -202,14 +224,16 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       return false;
     }
     const before = running.get(t.id)?.done ?? Promise.resolve();
+    let superseded = false;
     const done: Promise<void> = before
       .then(async () => {
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_STARTED_KIND, passed: false, detail: needsMain ? `${agentId}|${WORKFLOW_MARK}` : agentId });
-        await run(t, agentId, head, ctx, needsMain);
+        superseded = (await run(t, agentId, head, ctx, needsMain)) === "superseded";
       })
       .catch(() => undefined)
       .finally(async () => {
-        await ctx.unpublish().catch(() => undefined);
+        // BOS-3873: after a newer push the branch carries that run; removing it would pull it from under its owner.
+        if (!superseded) await ctx.unpublish().catch(() => undefined);
         if (running.get(t.id)?.done === done) running.delete(t.id);
         // BOS-3118: only now, with the result recorded and the branch removed, may a merge held for this run push its own.
         await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);

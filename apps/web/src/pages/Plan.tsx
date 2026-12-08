@@ -249,7 +249,7 @@ export function PlanFilters({ plan, filter, onChange, shownCount, onDownload }: 
   return (
     <details className="card pl-people" open={!!any}>
     <summary>Filters{any ? " (on)" : ""}</summary>
-    <div className="pl-filters" role="group" aria-label="Plan filters">
+    <div className="pl-filters" role="group" aria-label="Dependency filters">
       <label>
         <span className="muted">Project</span>
         <select value={filter.project} onChange={(e) => set({ project: e.target.value })}>
@@ -359,12 +359,12 @@ export function Plan({ companies, companyId, go }: { companies: Company[]; compa
     <div className="plan-page">
       <header className="page-head">
         <div>
-          <h1>Plan</h1>
+          <h1>Dependencies</h1>
           <AddToShortcuts page="plan" />
           <p className="sub">Open tasks that wait on something, and what they wait on. Red lines still hold work up. Tap a card to light up its chain.</p>
         </div>
       </header>
-      {plan.error && !away(plan.error) && <LoadError what="the plan" message={plan.error.message} onRetry={plan.reload} />}
+      {plan.error && !away(plan.error) && <LoadError what="the dependencies" message={plan.error.message} onRetry={plan.reload} />}
       {!company ? (
         <NoCompany />
       ) : p && !p.nodes.length ? (
@@ -388,7 +388,7 @@ export function Plan({ companies, companyId, go }: { companies: Company[]; compa
           {view.shown.length ? <Graph plan={view.plan} faded={view.faded} /> : <p className="muted">Nothing matches these filters.</p>}
         </>
       ) : plan.error && !away(plan.error) ? null : (
-        <Loader label="Loading the plan" />
+        <Loader label="Loading the dependencies" />
       )}
     </div>
   );

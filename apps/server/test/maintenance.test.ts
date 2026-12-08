@@ -9,10 +9,11 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
-import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
+import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
 import { activeWaits, WAIT_RULES } from "../src/services/update-waits.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -98,8 +99,8 @@ async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?
     drainReconnectMs: opts.reconnectMs,
     drainSettleMs: opts.settleMs,
   });
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // Owner and session rows without POST /api/setup's scrypt hash (about 80 ms a test); no test here logs in with a password.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
 
   const commands: Array<Extract<RunnerCommand, { type: "run.start" }> & { company: string }> = [];
@@ -1287,6 +1288,73 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     expect((await row()).step).toBeNull();
   });
 
+  // BOS-3731: on 5 Dec the owner pressed wrap-up and an OpenCode run (it can't be steered) never saw the message for 10+ minutes,
+  // yet the hold had already recorded the run as told because the runner accepted the send.
+  it("BOS-3731: a run that can't be steered is sent the wrap-up atNextStep, and is told only when message_delivered arrives", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+    const runId = c.commands[0]!.runId;
+    await a.event({ type: "run.started", runId, agentId: null, acpSessionId: "s1", model: null, steering: false });
+    type Row = { gotMessage: boolean };
+    const row = async () => ((await c.maint()) as { runsList: Row[] }).runsList[0]!;
+
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    expect(c.messages).toEqual([{ type: "run.message", runId, text: `Message from Boss Man: ${WRAP_UP_ASKED}`, interrupt: false, steer: true, atNextStep: true }]);
+    // Sent, not delivered: the hold knows it was sent (so it is not sent twice, and the run can be stopped at the go-ahead) but not told.
+    let hold = (await getHold(c.db))!;
+    expect(Object.keys(hold.wrapSent ?? {})).toEqual([runId]);
+    expect(hold.wrapTold).toBeUndefined();
+    expect(await row()).toMatchObject({ gotMessage: false });
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(1);
+
+    // Another Boss Man message, or the owner's, is not the wrap-up.
+    await a.event({ type: "run.update", runId, update: { kind: "message_delivered", text: "Message from the owner: hello", fullLength: 29 } });
+    await a.event({ type: "run.update", runId, update: { kind: "message_delivered", text: "Message from Boss Man: an earlier note", fullLength: 37 } });
+    expect((await getHold(c.db))!.wrapTold).toBeUndefined();
+
+    // The runner cancelled at the next step and the wrap-up ran as a new turn.
+    c.advance(2 * MIN);
+    await a.event({ type: "run.update", runId, update: { kind: "message_delivered", text: `Message from Boss Man: ${WRAP_UP_ASKED}`, fullLength: 600 } });
+    hold = (await getHold(c.db))!;
+    expect(Object.keys(hold.wrapTold ?? {})).toEqual([runId]);
+    expect(Object.keys(hold.wrapSent ?? {})).toEqual([runId]); // the send is still on record: a drain pass does not send it again
+    expect(await row()).toMatchObject({ gotMessage: true });
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(1);
+  });
+
+  it("BOS-3731: a run that can be steered gets no atNextStep", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+    const runId = c.commands[0]!.runId;
+    await a.event({ type: "run.started", runId, agentId: null, acpSessionId: "s1", model: null, steering: true });
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    expect(c.messages).toEqual([{ type: "run.message", runId, text: `Message from Boss Man: ${WRAP_UP_ASKED}`, interrupt: false, steer: true }]);
+  });
+
+  it("BOS-3731: a hold saved before this change (wrapTold only) still counts its runs as asked", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+    const runId = c.commands[0]!.runId;
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const hold = (await getHold(c.db))!;
+    const { wrapSent: _sent, ...old } = hold;
+    await c.db.update(settings).set({ value: { ...old, wrapTold: { [runId]: hold.wrapSent![runId]! } } }).where(eq(settings.key, MAINTENANCE_KEY));
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(1); // not sent again
+    c.advance(61 * MIN);
+    const stop = await c.maintenance.stragglers([runId]);
+    expect(stop).toMatchObject({ ok: true, ids: [runId] });
+  });
+
   it("BOS-2058: a wrap-up with no update behind it lifts by itself after 60 minutes and stops no run", async () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
@@ -1632,7 +1700,7 @@ describe("Ask agents to wrap up while an update waits (BOS-988)", () => {
     await c.scheduler.wake({ agentId: a.ceo, reason: "woken by owner", ticketId: stoppedFor });
     await c.scheduler.tick();
     await c.req("POST", "/api/maintenance/wrapup", {});
-    expect(Object.keys((await getHold(c.db))!.wrapTold ?? {})).toHaveLength(1);
+    expect(Object.keys((await getHold(c.db))!.wrapSent ?? {})).toHaveLength(1); // BOS-3731: sent; told only once delivered
     await c.finish(a);
     await c.db.update(runs).set({ outcome: "cancelled" }).where(eq(runs.ticketId, stoppedFor));
     await new Promise((r) => setTimeout(r, 5)); // test-lines-ok: the takeover's time must be after the run's end

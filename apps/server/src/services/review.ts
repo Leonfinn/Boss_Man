@@ -14,7 +14,7 @@ import { cancelHold, holdActorCheck, markLive, moveAfterMerge, releaseGoLiveWait
 import { landOnce, mergePullRequest } from "./merge-attempt.js";
 import { approve, diff, head, keptRound, landApproved, migrations, needsChanges, unsyncedReason, noteRead, overrule, passedHead, passedThisHead, readFile, reAskChangesRequested, requireSignoff, reviewStall, sendBack, sendBackRound, sequence, settle, signoffCovers, signoffStale, submit, withdrawRepeatRounds, withdrawStaleSignoff } from "./review-rounds.js";
 import { registerBoardBuilds } from "./board-build.js";
-import { afterLandingSweep, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
+import { afterLandingSweep, cancelMerge, claimLanding, land, landVisible, recordLanded, releaseHolds, retryHeldBy, retryMerge, startLanding } from "./merge-land.js";
 import { branchChecks, branchChecksLine, branchChecksOrThrow, branchClash, ciWaitCount, imagesJobLines, followUpFailedChecks, gitAction, landing, landingActive, landingMergeIds, landingMergesByCompany, landingTurnStatus, landingWaitFacts, seatPhase, mergeLineClashes, mergeState, notifyChecks, recordMissedMerge, recordMissedMerges, runningMerges, setMergeCarry, setMergeRetarget, setMergeTurnMinutes, setTemplates, setWaitForCi, sweepCiBranches, syncPullRequests } from "./merge-status.js";
 
 /**
@@ -66,6 +66,7 @@ export function reviewService(
     sequence(...a: Rest<typeof sequence>) { return sequence.call(this, ctx, ...a); },
     overrule(...a: Rest<typeof overrule>) { return overrule.call(this, ctx, ...a); },
     retryMerge(...a: Rest<typeof retryMerge>) { return retryMerge.call(this, ctx, ...a); },
+    cancelMerge(...a: Rest<typeof cancelMerge>) { return cancelMerge.call(this, ctx, ...a); },
 
     // BOS-1901: the hold and go-live actions live in review-hold-actions.ts; each delegate passes the service as `this`.
     holdActorCheck(...a: Rest<typeof holdActorCheck>) { return holdActorCheck.call(this, ctx, ...a); },

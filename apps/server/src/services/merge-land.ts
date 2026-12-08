@@ -11,7 +11,7 @@ import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-
 import { evaluate, latestRows } from "./review-kinds.js";
 import { CHECK_AGAIN, clearCarriedCards, clearMergeCards, raiseMergeStuck } from "./decisions.js";
 import { record } from "./activity.js";
-import { leftLineSince, lineEvent, type FailReason } from "./merge-line.js";
+import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./merge-line.js";
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
 import { openHold, releaseReadyHolds } from "./review-holds.js";
@@ -33,13 +33,30 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   const rows = await latestRows(db, ticketId);
   if (!rows.length || evaluate(rows) !== "passed") throw new ReviewError(409, "That ticket isn't approved yet: every review must pass before a merge can be retried.");
   // Refused before anything is cleared or recorded, so a no-op press leaves the ticket as it was.
-  if (landings.get(ticketId)?.state === "running" && !(await landingStale(ticketId))) throw new ReviewError(409, "This ticket is already being checked and merged.");
+  if (landings.get(ticketId)?.state === "running" && !(await landingStale(ticketId))) throw new ReviewError(409, "This ticket is already being checked and merged. If it waits too long, cancel_merge stops that attempt, then retry_merge starts a fresh one.");
   if (await ownerSignoffOpen(ticketId)) throw new ReviewError(409, "The owner's sign-off is open on this ticket; nothing can merge until it is answered.");
   if (await openHold(db, ticketId)) throw new ReviewHeldError();
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again." });
   // An older merge card no longer describes the state of the ticket: this attempt will raise its own if it fails.
   await clearMergeCards(db, ticketId, { by: "system", note: "Replaced by a new merge attempt the CEO started.", at: new Date().toISOString() });
   return this.startLanding(ticketId, "the CEO (retrying the merge)", input.causedByRunId);
+}
+
+/**
+ * BOS-3542: the CEO or the owner stops a merge attempt that is under way on an approved ticket (it waits for a train seat, a
+ * check slot or GitHub CI), so its place in line is free and nothing behind it waits on it. The ticket stays in review and
+ * approved; the attempt ends from the stored "left" row (merge-line.ts recordCancelled) within about 30 seconds, which is the
+ * wait for GitHub's next poll, and retry_merge or the owner's merge button starts a fresh one. It never skips a check, and it
+ * stops nothing on GitHub's side. Refused for a ticket with no attempt running, so a press on an idle ticket changes nothing.
+ */
+export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, input: { by: string; byAgentId?: string | null; companyId: string }): Promise<{ stopped: true }> {
+  const { db, landings, ticketWithRepo } = ctx;
+  const { t } = await ticketWithRepo(ticketId, input.companyId);
+  if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
+  if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
+  await recordCancelled(db, t, input.by);
+  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.` });
+  return { stopped: true };
 }
 
 /** Claims the ticket's merge marker, so the page shows the merge from its first moment. */
@@ -257,14 +274,17 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
       const { t } = await ticketWithRepo(ticketId);
       // A main_moved lock wait carries only { status } (no command or output): BOS-1604 crashed here with "reading 'slice'".
       const d = r.detail as { command?: string; output?: string; status?: string } | undefined;
-      if (attempt >= LOCK_RETRY_ATTEMPTS) {
+      // BOS-3542: the merge gave up on GitHub CI and tries once more (ciStep's giveUp wrote the activity line, and it allows one
+      // such retry), after the same pause as any wait. It is not a lock wait: no lock text, no lock-wait card.
+      const ciGaveUp = d?.status === "ci_gave_up";
+      if (attempt >= LOCK_RETRY_ATTEMPTS && !ciGaveUp) {
         const moved = d?.status === "main_moved";
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: moved ? `The merge gave up after ${attempt} tries: main kept moving before it could land; it's in your Decisions.` : `Merge check gave up waiting for the lock after ${attempt} tries; the merge card is with the CEO first.` });
         await checkStuck(t, d?.command ?? "the merge", moved ? "kept finding that main had moved before it could land" : "kept waiting for the shared lock, which other checks held", d?.output ?? "");
         return { outcome: "check_stuck", delivered: null, detail: r.detail };
       }
-      const pause = LOCK_RETRY_BASE_MS * 2 ** (attempt - 1);
-      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `${LOCK_RETRY_TEXT} (try ${attempt} of ${LOCK_RETRY_ATTEMPTS}, next in ${Math.max(1, Math.round(pause / 60_000))} min). Nothing failed; no need to run it by hand.` });
+      const pause = ciGaveUp ? LOCK_RETRY_BASE_MS : LOCK_RETRY_BASE_MS * 2 ** (attempt - 1);
+      if (!ciGaveUp) await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `${LOCK_RETRY_TEXT} (try ${attempt} of ${LOCK_RETRY_ATTEMPTS}, next in ${Math.max(1, Math.round(pause / 60_000))} min). Nothing failed; no need to run it by hand.` });
       const beat = setInterval(() => void beatNow(ticketId).catch(() => undefined), MERGE_ACTIVITY_MS);
       beat.unref?.();
       try {

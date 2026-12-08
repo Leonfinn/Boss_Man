@@ -259,9 +259,9 @@ function ProjectLabel({ d }: { d: Pick<Decision, "projects"> }) {
 const shortSha = (sha: string) => sha.slice(0, 8);
 
 const HAND_EFFECT: Record<NonNullable<DeployUpdate["handEffect"]>, string> = {
-  deployer: "This changes the script that runs deploys on your server (scripts/host-deployer.sh); Boss Man's own server doesn't change.",
+  deployer: "This changes the script that runs deploys on your server; Boss Man's own server doesn't change.",
   server: "This changes how Boss Man runs on your server: its compose file, Dockerfiles or other deploy scripts.",
-  both: "This changes both the script that runs deploys on your server (scripts/host-deployer.sh) and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
+  both: "This changes both the script that runs deploys on your server and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
 };
 
 /**
@@ -334,7 +334,7 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
       {/* BOS-3074: why it is by hand is said once, on the card ("data-hand-why"), not again here. */}
       {u.handEffect && <p style={{ margin: "2px 0" }}>{HAND_EFFECT[u.handEffect]}</p>}
       {u.needsDeployerCopy !== undefined && (
-        <p style={{ margin: "2px 0" }}>Deployer copy: {u.needsDeployerCopy ? "needed" : "not needed"}.</p>
+        <p style={{ margin: "2px 0" }}>You copy the deploy script into place by hand: {u.needsDeployerCopy ? "yes" : "no"}.</p>
       )}
       {u.needsRunnerUpdate !== undefined && (
         <p style={{ margin: "2px 0" }}>Runner update afterwards: {u.needsRunnerUpdate ? "needed" : "not needed"}.</p>
@@ -511,6 +511,11 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
     const models = listed.data?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
     return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(models.length ? { models } : {}) };
   });
+  // The models to suggest while typing (BOS-3716): the harness's list from the runner, narrowed to what the chosen
+  // provider's account can run (an Ollama account gets the Ollama Cloud models), plus the source's own API list.
+  const apiModels = listed.data?.api?.find((a) => a.fundingSourceId === form.fundingSourceId)?.models ?? [];
+  const suggestions = [...((listed.data?.runner as ModelLists["runner"] | undefined)?.[form.harness]?.models ?? []), ...apiModels]
+    .filter((m, i, all) => m.value !== "default" && all.findIndex((x) => x.value === m.value) === i && !modelFitProblem(form.harness, form.provider, m.value));
   const nowFits = fitsFundingSources(form.harness, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = fits.find((s) => s.id === before.fundingSourceId) ?? null;
@@ -589,7 +594,20 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-model-${d.id}`}>Model</label>
-              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              <input id={`mc-model-${d.id}`} className="mono" required list={suggestions.length ? `mc-models-${d.id}` : undefined} value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              {suggestions.length > 0 && (
+                <datalist id={`mc-models-${d.id}`}>
+                  {suggestions.map((m) => (
+                    <option key={m.value} value={m.value}>{m.name === m.value ? undefined : m.name}</option>
+                  ))}
+                </datalist>
+              )}
+              {/* BOS-3716: never a silent empty list: say why none shows and that a typed ID works. */}
+              {!suggestions.length && (
+                <small className="muted" role="status">
+                  {listed.data ? "No model list yet for this setup: the runner has not reported one." : "Looking for the model list…"} Type the model ID{form.provider === "ollama" ? ", for an Ollama Cloud model as ollama-cloud/<name>" : ""}.
+                </small>
+              )}
             </div>
             <div className="field">
               <label htmlFor={`mc-funding-${d.id}`}>Paid from</label>
@@ -1405,7 +1423,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           <div className="muted" data-lint-override style={{ fontSize: 12 }}>
                             {(d.context.lint.override.entries ?? [{ reason: d.context.lint.override.reason, findings: d.context.lint.override.findings }]).map((e, i) => (
                               <p key={i} style={{ margin: 0 }}>
-                                Boss Man flagged {e.findings.map((f) => `step ${f.step}${f.rule ? ` (${f.rule})` : ""}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
+                                Boss Man flagged {e.findings.map((f) => `step ${f.step}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
                               </p>
                             ))}
                           </div>
@@ -1556,7 +1574,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <label htmlFor={`reason-${d.id}`}>Why (shown on the Changes table, required)</label>
                               <DraftTextarea draftKey={draftNote(d.id)} ref={(el) => {
                                 reasonBoxes.current.set(d.id, el);
-                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for BOS-172" />
+                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for another ticket" />
                             </div>
                             <div className="field">
                               <label htmlFor={`reason-link-${d.id}`}>Wiki page that explains it (optional)</label>
@@ -1820,19 +1838,23 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {recheckCards.length > 0 && (
             // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-              {recheckCards.map((d) => (
-                <li key={d.id} id={`decision-${d.id}`} role="status" className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                  <TicketRefs about={d.about} />
-                  <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                  <div style={{ fontSize: 13 }}>
-                    Being re-checked by {d.rechecking!.by}
-                    {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                    {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                  </div>
-                </li>
-              ))}
-            </ul>
+            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
+            // and took the list role away, so screen readers lost the list structure.
+            <div role="status">
+              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
+                {recheckCards.map((d) => (
+                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
+                    <TicketRefs about={d.about} />
+                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
+                    <div style={{ fontSize: 13 }}>
+                      Being re-checked by {d.rechecking!.by}
+                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
+                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           {waitingCards.length > 0 && (
             // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the
