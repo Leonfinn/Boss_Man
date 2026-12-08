@@ -12,7 +12,7 @@ import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Db } from "./db/client.js";
-import { activity, checkJobs, checkWorkers, decisions } from "./db/schema.js";
+import { activity, checkJobs, checkWorkers, decisions, expectations } from "./db/schema.js";
 import { MERGE_LINE_KIND } from "./services/merge-line.js";
 import { CHECK_REUSED_KIND } from "./services/check-request.js";
 import { fail, text, type Scope } from "./mcp-common.js";
@@ -31,7 +31,11 @@ export const MERGE_LINE_COLUMNS = ["ticket_id", "at", "event", "hold", "heldMs",
  * (whether the full check ran after the quick one, read from the output); steps = "name=seconds" pairs separated by spaces,
  * in order (kept 14 days, then empty). All empty for a job from before or a reused row.
  */
-export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps"] as const;
+// BOS-3710: reason = why a cancelled or stuck job ended (empty otherwise; never a command's output), and repeats = how many
+// earlier pre-review passes of the same ticket this job came after (0 for the first). Both are read here, not stored per job.
+// BOS-3750: tree = the git tree hash the job checked, so a repeat on the exact same code can be counted (empty for a reused
+// request, which makes no job row of its own). Grouped next to scope: a pass is reused only for the same tree, scope and command.
+export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "tree", "queued", "started", "finished", "outcome", "reused", "ran_on", "busy_at_start", "ran", "steps", "repeats", "reason"] as const;
 /**
  * BOS-2763: what "cards" exports, one row per merge or check card (decisions with context.type "check_stuck", raised by
  * raiseMergeStuck and raiseCheckStuck), so a card-routing check (BOS-1875) can be repeated from the export. Read from the
@@ -40,9 +44,32 @@ export const CHECK_JOB_COLUMNS = ["ticket_id", "kind", "scope", "queued", "start
  */
 export const CARD_COLUMNS = ["card_id", "ticket_id", "card", "raised", "first_rung", "rung", "to_owner", "outcome", "answer", "answered_by", "closed", "minutes"] as const;
 
+/**
+ * BOS-3957: what "supply_cards" exports, one row per "Ready work running low" card (expectations kind ready-supply-low), by the
+ * time the gap was first seen (raised). closed is when the gap was over (metAt) if it happened, and card_closed is when the
+ * product manager answered or Boss Man withdrew the card, if either did. builders is "name = idleSince (their own N in Review)"
+ * joined by "; ", so an analyst can read each idle builder's real wait start (their last run end) and whether their own finished
+ * work was waiting in Review (BOS-3898's two missing figures).
+ */
+export const SUPPLY_CARD_COLUMNS = ["card_id", "company_id", "raised", "closed", "card_closed", "outcome", "demand_count", "supply", "in_review", "builders"] as const;
+
 type Cell = string | number | boolean | null;
 type Row = Record<(typeof MERGE_LINE_COLUMNS)[number], Cell>;
 type JobRow = Record<(typeof CHECK_JOB_COLUMNS)[number], string | number | null>;
+/** BOS-3710: how many earlier pre-review passes of the same ticket a pre-review job comes after (its repeats), keyed by job id. */
+export type RepeatCounts = Map<string, number>;
+/** Earlier passed pre-review jobs of one ticket, oldest first: `count(jobId)` is how many came before it (0 for the first). */
+export function repeatsFor(jobs: Array<{ id: string; ticketId: string; kind: string; state: string; queuedAt: Date }>): RepeatCounts {
+  // shortcut: these Maps live only for this one call, so they are never shared between requests.
+  const seen = new Map<string, number>();
+  const out: RepeatCounts = new Map();
+  const ordered = jobs.filter((j) => j.kind === "pre_review").sort((a, b) => a.queuedAt.getTime() - b.queuedAt.getTime());
+  for (const j of ordered) {
+    out.set(j.id, seen.get(j.ticketId) ?? 0);
+    if (j.state === "passed") seen.set(j.ticketId, (seen.get(j.ticketId) ?? 0) + 1);
+  }
+  return out;
+}
 type CardRow = Record<(typeof CARD_COLUMNS)[number], string | number | null>;
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
@@ -72,7 +99,7 @@ export function exportRow(r: { ticketId: string | null; at: Date; detail: Record
 }
 
 /** A check job: queued/started/finished are its own times; outcome is its state (queued, running, passed, failed, stuck, cancelled). */
-export function jobRow(j: { ticketId: string; kind: string; scope: string; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null }): JobRow {
+export function jobRow(j: { ticketId: string; kind: string; scope: string; tree?: string | null; state: string; queuedAt: Date; startedAt: Date | null; endedAt: Date | null; worker?: string | null; workerId?: string | null; busyAtStart?: number | null; stages?: string | null; ranFull?: boolean | null; reason?: string | null }, repeats = 0): JobRow {
   const ranOn = !j.startedAt ? null : j.workerId ? (j.worker ?? "a check worker") : "company runner";
   let steps: string | null = null;
   try {
@@ -81,13 +108,17 @@ export function jobRow(j: { ticketId: string; kind: string; scope: string; state
   } catch {
     steps = null;
   }
-  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps };
+  // BOS-3710: only a cancelled or stuck job carries a reason; a passed or failed one leaves it empty (its first failing line is the log's job).
+  const why = j.state === "cancelled" || j.state === "stuck" ? (j.reason?.trim() || null) : null;
+  return { ticket_id: j.ticketId, kind: j.kind, scope: j.scope, tree: j.tree ?? null, queued: iso(j.queuedAt), started: iso(j.startedAt), finished: iso(j.endedAt), outcome: j.state, reused: null, ran_on: ranOn, busy_at_start: j.busyAtStart ?? null, ran: j.ranFull == null ? null : j.ranFull ? "quick+full" : "quick", steps, repeats, reason: why };
 }
 
 /** A reused request: queued is when it was asked; it never waits or runs; reused is "passed" or "live"; outcome is the answering job's state then. */
-export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }): JobRow {
+export function reusedRow(r: { ticketId: string | null; at: Date; detail: Record<string, unknown> | null }, repeats = 1): JobRow {
   const d = r.detail ?? {};
-  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null };
+  // A reused request is itself a repeat: it was answered by a pass an earlier job ran, so its reason says which.
+  const why = str(d.reused) === "passed" ? "Answered by an earlier pass on the same code, so it never ran." : str(d.reused) === "live" ? "Answered by a check of the same code already in line, so it never ran." : null;
+  return { ticket_id: r.ticketId, kind: "pre_review", scope: str(d.scope), tree: null, queued: r.at.toISOString(), started: null, finished: null, outcome: str(d.outcome), reused: str(d.reused), ran_on: null, busy_at_start: null, ran: null, steps: null, repeats, reason: why };
 }
 
 /**
@@ -129,6 +160,53 @@ export function cardRow(r: { id: string; createdAt: Date; status: string; answer
   };
 }
 
+type SupplyCardRow = Record<(typeof SUPPLY_CARD_COLUMNS)[number], string | number | null>;
+
+/**
+ * BOS-3957: one "Ready work running low" card's row. raised = when the gap was first seen; closed = when the gap was over;
+ * card_closed = when the card itself was answered or withdrawn. builders lists each idle builder as "name = idleSince
+ * (own N in Review)", so idle time and own-work-in-Review are readable per builder, not only in total.
+ */
+export function supplyCardRow(r: {
+  id: string;
+  companyId: string;
+  startedAt: Date;
+  metAt: Date | null;
+  subjectRef: unknown;
+  cardStatus: string | null;
+  cardAnsweredAt: Date | null;
+}): SupplyCardRow {
+  const ref = (r.subjectRef && typeof r.subjectRef === "object" ? r.subjectRef : {}) as {
+    demand?: unknown;
+    supply?: unknown;
+    inReview?: unknown;
+    builders?: Array<{ name?: unknown; idleSince?: unknown; ownInReview?: unknown } | null>;
+  };
+  const demand = Array.isArray(ref.demand) ? ref.demand.filter((n): n is string => typeof n === "string") : [];
+  const builders = (Array.isArray(ref.builders) ? ref.builders : [])
+    .filter((b): b is { name: unknown; idleSince?: unknown; ownInReview?: unknown } => !!b && typeof b === "object")
+    .map((b) => {
+      const name = str(b.name) ?? "?";
+      const since = str(b.idleSince);
+      const own = typeof b.ownInReview === "number" ? b.ownInReview : null;
+      return `${name} = ${since ?? ""} (own ${own ?? 0} in Review)`;
+    })
+    .join("; ");
+  const outcome = r.cardStatus === "answered" ? "answered" : r.cardStatus === "withdrawn" ? "withdrawn" : r.metAt ? "closed" : "open";
+  return {
+    card_id: r.id,
+    company_id: r.companyId,
+    raised: r.startedAt.toISOString(),
+    closed: iso(r.metAt),
+    card_closed: iso(r.cardAnsweredAt),
+    outcome,
+    demand_count: demand.length,
+    supply: typeof ref.supply === "number" ? ref.supply : null,
+    in_review: typeof ref.inReview === "number" ? ref.inReview : null,
+    builders: builders || null,
+  };
+}
+
 /** A CSV cell, quoted when needed; a leading = + - @ is prefixed so a spreadsheet never reads it as a formula. */
 const cell = (v: Cell) => {
   if (v === null) return "";
@@ -146,14 +224,15 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
     {
       description:
         `Read-only export of your company's merge-line timeline (the rows BOS-769 records: approved, check queued/started/ended, hold started/ended, merged, and each server takeover: event "takeover" with the cause in by and the live commit in commit), oldest first. Returns ticket_id, at, event, hold, heldMs, check, passed, by, commit, with, files, note, action, rebuilds and reason for each row, and nothing else (with and files: a train_clash row's clashing ticket ids and files, for a ticket held to land alone or sent back for a clash with main; note: a hold_started row's note, which for hold "turn" names the ticket that HAS the landing turn: the row's own ticket is only waiting behind it; action: a landing_turn row's taken, queued, ended or expired; rebuilds and reason: why a merge was rebuilt after main moved, or why an attempt failed; ci_wait_started and ci_wait_ended: a landing's wait for GitHub CI on its merge copy, with commit, and reason on the end row saying how it ended; ci_covered: a merge-train ticket that landed on the GitHub pass of the ticket in by, behind it, on that ticket's commit). since is an ISO date or time (e.g. 2026-11-08T21:22:00Z); optional until (exclusive), format json (default) or csv, and limit (default ${MERGE_LINE_EXPORT_DEFAULT}, at most ${MERGE_LINE_EXPORT_MAX}). If the answer was cut at the limit it says so; ask again with since set to the last row's at to carry on (rows at that exact moment repeat, so drop them). ` +
-        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish. Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
-        `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised.`,
+        `what: "check_jobs" exports the whole check line instead, by queue time: every check job (kind pre_review for agents' request_check, merge for the gate) with ticket_id, kind, scope, tree (the git tree hash it checked, BOS-3750), queued, started, finished, outcome, reused and ran_on ("company runner" or a check worker's name). A pass is reused only for the same tree, scope and command, so two jobs on one tree were the same code. Queue wait = started - queued; a job never started has started empty. A request_check answered by an earlier pass or by the ticket's job already in line is its own row with reused "passed" or "live" and no start or finish (its tree is empty). Since BOS-1923 a job that ran also has busy_at_start (slots busy on its machine when it started, itself not counted), ran ("quick" or "quick+full": whether the full check ran after the quick one) and steps ("name=seconds" pairs in order, kept 14 days), for passed and failed jobs alike. Carry on from the last row's queued. ` +
+        `what: "cards" exports the merge and check cards instead, by raise time: card_id, ticket_id, card ("merge" or "check"), raised, first_rung and rung (the alert ladder's first and current rung: scrum_master, ceo or owner; a card that went straight to the owner, by design or from before the CEO-first routing, says owner for both), to_owner (when it reached the owner's queue, empty if never), outcome (open, answered, withdrawn), answer, answered_by ("owner", the settling agent's name, or "withdrawn"), closed and minutes (raised to closed). Carry on from the last row's raised. ` +
+        `what: "supply_cards" (BOS-3957) exports the "Ready work running low" cards instead, by when the gap was first seen: card_id, company_id, raised, closed (when the gap was over), card_closed (when the card was answered or withdrawn, if either), outcome, demand_count, supply, in_review (tickets in Review at the time) and builders: each idle builder as "name = idleSince (own N in Review)", idleSince being their real wait start (their last run end), so idle time and own-work-in-Review are readable per builder. Carry on from the last row's raised.`,
       inputSchema: {
         since: z.string().min(8).max(40),
         until: z.string().min(8).max(40).optional(),
         format: z.enum(["json", "csv"]).optional(),
         limit: z.number().int().min(1).max(MERGE_LINE_EXPORT_MAX).optional(),
-        what: z.enum(["merge_line", "check_jobs", "cards"]).optional(),
+        what: z.enum(["merge_line", "check_jobs", "cards", "supply_cards"]).optional(),
       },
     },
     async ({ since, until, format, limit, what }) => {
@@ -182,16 +261,44 @@ export function registerMergeLineExport(server: Pick<McpServer, "registerTool">,
         if (format === "csv") return text(csv(CARD_COLUMNS, rows, note));
         return text(JSON.stringify({ note, rows }));
       }
+      if (what === "supply_cards") {
+        const found = await db
+          .select({
+            id: expectations.id,
+            companyId: expectations.companyId,
+            startedAt: expectations.startedAt,
+            metAt: expectations.metAt,
+            subjectRef: expectations.subjectRef,
+            cardStatus: decisions.status,
+            cardAnsweredAt: decisions.answeredAt,
+          })
+          .from(expectations)
+          .leftJoin(decisions, eq(decisions.id, expectations.faultId))
+          .where(and(eq(expectations.companyId, scope.companyId), eq(expectations.kind, "ready-supply-low"), gte(expectations.startedAt, from), to ? lt(expectations.startedAt, to) : undefined))
+          .orderBy(asc(expectations.startedAt), asc(expectations.id))
+          .limit(max + 1);
+        const cut = found.length > max;
+        const rows = found.slice(0, max).map(supplyCardRow);
+        const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.raised}.` : `${rows.length} rows.`;
+        if (format === "csv") return text(csv(SUPPLY_CARD_COLUMNS, rows, note));
+        return text(JSON.stringify({ note, rows }));
+      }
       if (what === "check_jobs") {
         const jobs = await db
-          .select({ ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull })
+          .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, kind: checkJobs.kind, scope: checkJobs.scope, tree: checkJobs.tree, state: checkJobs.state, queuedAt: checkJobs.queuedAt, startedAt: checkJobs.startedAt, endedAt: checkJobs.endedAt, workerId: checkJobs.workerId, worker: checkWorkers.name, busyAtStart: checkJobs.busyAtStart, stages: checkJobs.stages, ranFull: checkJobs.ranFull, reason: checkJobs.reason })
           .from(checkJobs)
           .leftJoin(checkWorkers, eq(checkWorkers.id, checkJobs.workerId))
           .where(and(eq(checkJobs.companyId, scope.companyId), gte(checkJobs.queuedAt, from), to ? lt(checkJobs.queuedAt, to) : undefined))
           .orderBy(asc(checkJobs.queuedAt), asc(checkJobs.id))
           .limit(max + 1);
         // Each source is fetched up to max + 1, so the first max of the merged, time-sorted list are exact. ISO strings sort as times.
-        const found = [...jobs.map(jobRow), ...(await activityRows(CHECK_REUSED_KIND)).map(reusedRow)].sort((a, b) => (a.queued! < b.queued! ? -1 : a.queued! > b.queued! ? 1 : 0));
+        const reused = await activityRows(CHECK_REUSED_KIND);
+        // BOS-3710: repeats per ticket, from the same rows (earlier passed pre-review jobs of that ticket).
+        const repeats = repeatsFor(jobs);
+        const found = [
+          ...jobs.map((j) => jobRow(j, repeats.get(j.id) ?? 0)),
+          ...reused.map((r) => reusedRow(r, 1)),
+        ].sort((a, b) => (a.queued! < b.queued! ? -1 : a.queued! > b.queued! ? 1 : 0));
         const cut = found.length > max;
         const rows = found.slice(0, max);
         const note = cut ? `Cut at ${max} rows; carry on with since=${rows[rows.length - 1]?.queued}.` : `${rows.length} rows.`;

@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on a Linux machine
-description: Take a 64-bit Linux machine to the Boss Man web page, from ready-made images: Docker, two files, the keys, start, and your owner account.
+seoTitle: Install Boss Man on Linux with Docker Compose
+description: Step-by-step install of Boss Man on a 64-bit Linux machine with Docker, with a check after each step.
 group: Start here
 order: 2
 lead: This page takes you from a 64-bit Linux machine to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
@@ -32,39 +33,49 @@ Check the kernel with `uname -r`. It must print 5.19 or newer. 6.12 or newer giv
 
 {{> install/install-docker}}
 
-### 3. Make the folder
+### 3. Install Boss Man with one command
+
+{{> install/one-command}}
+
+### 4. Make the owner account
+
+Open the link the command printed. It is `http://` and the address you gave, followed by `:3100`. On the machine itself you can also open `http://localhost:3100`.
+
+{{> install/owner-account}}
+
+## Do it by hand
+
+The one command above does steps 1 to 6 below for you. Use these if you would rather run each step yourself, or if the command stops and you want to see which step it was on. When you have started Boss Man, carry on with step 4 above, "Make the owner account", with the address from step 7 below.
+
+### 1. Make the folder
 
 {{> install/home-folder}}
 
-### 4. Get the files
+### 2. Get the files
 
 {{> install/get-the-files}}
 
-### 5. Pick a registry (you can skip this)
+### 3. Pick a registry (you can skip this)
 
 {{> install/pick-a-registry}}
 
-### 6. Make the keys
+### 4. Make the keys
 
 {{> install/make-the-keys}}
 
-### 7. Let other computers reach it
+### 5. Let other computers reach it
 
 {{> install/let-others-reach-it}}
 
 Skip this step only if you will open Boss Man in a browser on this same machine.
 
-### 8. Start Boss Man
+### 6. Start Boss Man
 
 {{> install/start}}
 
-### 9. Make the owner account
+### 7. Find the address
 
 {{> install/find-the-address}}
-
-On the machine itself you can also open `http://localhost:3100`.
-
-{{> install/owner-account}}
 
 {{> install/after-the-install}}
 

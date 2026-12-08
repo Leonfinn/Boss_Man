@@ -77,7 +77,7 @@ export function UpdateNote({ m }: { m: Maintenance | null }) {
   if (!m.chatOpen)
     return (
       <p className="banner" role="status">
-        {`${m.kind === "settings" ? "Restarting the runners with the new setting" : "Swapping the runners to the new version"} now, usually under a minute${m.chatBackBy ? ` (chat answers again by ${atTime(m.chatBackBy)} at the latest)` : ""}. New messages are saved and answered then.`}
+        {`${m.kind === "settings" ? "Restarting the runners with the new setting" : "Swapping the runners to the update"} now, usually under a minute${m.chatBackBy ? ` (chat answers again by ${atTime(m.chatBackBy)} at the latest)` : ""}. New messages are saved and answered then.`}
       </p>
     );
   if (m.kind === "building")
@@ -540,7 +540,7 @@ export function ChatPage({ companies, companyId, agentId, messageId, maintenance
             {!threads.data && threads.error && <LoadError what="the team" message={threads.error.message} onRetry={threads.reload} />}
             {!threads.data && !threads.error && <Loader label="Loading the team" size={16} />}
             {team.length > 0 && (
-              <div className="team-find" role="search">
+              <div className="team-find" role="search" aria-label="Search the team">
                 <input type="search" value={teamQuery} onChange={(e) => setTeamQuery(e.target.value)} placeholder="Find a teammate" aria-label="Find a teammate" />
                 <label className="team-unread">
                   <input type="checkbox" role="switch" checked={unreadOnly} onChange={(e) => setUnreadOnly(e.target.checked)} /> Unread only
@@ -594,7 +594,7 @@ export function ChatPage({ companies, companyId, agentId, messageId, maintenance
                   🔍
                 </button>
               </header>
-              <div className="chat-find" role="search" data-open={findOpen || query !== "" ? "yes" : "no"}>
+              <div className="chat-find" role="search" aria-label="Search this conversation" data-open={findOpen || query !== "" ? "yes" : "no"}>
                 <input
                   type="search"
                   aria-label="Find in this conversation"

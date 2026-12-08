@@ -3,7 +3,8 @@
 // wakes the Scrum Master once with the list of flags that are due. The Scrum Master's few
 // allowed actions run here too, so the hourly cap, the log and undo hold whichever way they're
 // called. Hitting the cap pauses the watchdog until that hour ends, then it resumes by itself, and tells the owner.
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
+import { USED_UP_LIKE } from "./account-used-up.js";
 import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, readWatchdogSettings, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -22,7 +23,7 @@ import { checkOwnerAsk } from "./owner-answers.js";
 import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
-import { heldTicketIds } from "./review-holds.js";
+import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
@@ -179,6 +180,24 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const [t] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
     if (!t) throw new WatchdogError(404, "No ticket with that ID in your company.");
     return { ...t.t, ref: ticketRef(t.prefix, t.t.number) ?? `"${t.t.title}"` };
+  }
+
+  /**
+   * BOS-3740 (BOS-2416 regression): a ticket in review whose quick check of its head is queued or running ("Being checked")
+   * has no review open and none can open until the check ends, so chasing a reviewer or telling the CEO "in review, no
+   * reviewer" is a false alarm that spends one of the CEO's hourly alerts. The wording to refuse the action with, or null
+   * when the ticket is not waiting on the check line. Held as "Being checked" always counts; a live check on a ticket
+   * the hold has already settled counts only while no reviewer is pending (a reviewer's own re-check is no reason to leave a slow review alone).
+   */
+  async function waitingOnCheckLine(t: { id: string; ref: string; systemState: string; checkHoldAt: Date | null }): Promise<string | null> {
+    if (t.systemState !== "review") return null;
+    const live = await pendingQuickCheck(db, t.id);
+    if (!t.checkHoldAt) {
+      if (!live) return null;
+      if (activeRows(await latestRows(db, t.id)).some((r) => r.reviewerAgentId)) return null;
+    }
+    const where = live?.state === "running" ? "running now" : live ? "waiting in the check line" : "being settled";
+    return `${t.ref} is "Being checked": its quick check is ${where}, and its reviews open by themselves when that passes, so no reviewer is missing and it is not stuck. Nothing to chase or escalate (that would only use up one of the CEO's alerts). If its flag is open, snooze it with that reason.`;
   }
 
   async function log(row: {
@@ -530,6 +549,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       unblockedAt: releasedAt(r),
       bounces: bounces.get(r.id) ?? 0,
       checks: checks.get(r.id),
+      beingChecked: r.systemState === "review" && !!r.checkHoldAt,
     }));
     return {
       tickets: snapTickets,
@@ -753,7 +773,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       .from(wakes)
       .innerJoin(agents, eq(agents.id, wakes.agentId))
       .leftJoin(tickets, eq(tickets.id, wakes.ticketId))
-      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), eq(agents.paused, false)));
+      // A used-up account's held wakes (BOS-3701) already have the account's one card for the period: not a second one here.
+      .where(and(eq(wakes.companyId, c.id), eq(wakes.status, "deferred"), like(wakes.statusReason, "subscription %"), notLike(wakes.statusReason, USED_UP_LIKE), eq(agents.paused, false)));
     const sources = new Map<string, typeof fundingSources.$inferSelect>();
     for (const id of new Set(held.map((h) => h.sourceId).filter((x): x is string => !!x))) {
       const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, id));
@@ -1577,6 +1598,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const { sm, s } = await actor(companyId, agentId);
       const t = await ticketIn(companyId, input.ticketId);
       if (t.systemState !== "review") throw new WatchdogError(409, `${t.ref} isn't in review.`);
+      const checking = await waitingOnCheckLine(t);
+      if (checking) throw new WatchdogError(409, checking);
       const f = await handedFlag(companyId, t.id, "chase_review");
       const pending = activeRows(await latestRows(db, t.id)).filter((r) => r.reviewerAgentId);
       if (!pending.length) throw new WatchdogError(409, `${t.ref} has no pending reviewer to chase. Escalate it instead.`);
@@ -1627,6 +1650,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const reason = oneLine(input.reason);
       const { sm, s } = await actor(companyId, agentId);
       const t = await ticketIn(companyId, input.ticketId);
+      const checking = await waitingOnCheckLine(t);
+      if (checking) throw new WatchdogError(409, checking);
       const f = await handedFlag(companyId, t.id, "escalate");
       const boss = await ceo(companyId);
       if (!boss) throw new WatchdogError(409, "This company has no CEO to escalate to. Raise a decision for the owner instead.");

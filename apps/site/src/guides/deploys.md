@@ -1,6 +1,7 @@
 ---
 title: Deploys
-description: For companies that publish something, such as a website. What a deploy target is, how to add one, and who approves each deploy.
+seoTitle: Let AI agents deploy: Boss Man deploy targets
+description: Set up deploy targets so approved work goes live, and what you approve.
 group: Set it up your way
 order: 11
 lead: A deploy puts a new version live where people use it, such as your website. You only need this page if your agents build something that goes live.
@@ -17,7 +18,7 @@ A deploy target is a place where agents may put their work live, such as "Produc
 | Kind | Address, for example |
 |---|---|
 | **SSH host** | `deploy@example.com` |
-| **Docker endpoint** | `tcp://socket-proxy:2375` |
+| **Docker endpoint** (a Docker program reached over the network) | `tcp://socket-proxy:2375` |
 | **Git remote** | `https://git.example.com/you/app.git` |
 
 An agent can only deploy to a target you added. Without a target, nothing goes live.
@@ -30,7 +31,7 @@ You choose this for each target:
 - **Requires approval** (tick box): you approve every deploy, without the staging rule.
 - **Neither**: a deploy starts straight away, with no card.
 
-When a deploy needs you, an **Approval** card comes to Decisions, such as "Sam wants to deploy main (ships 3f2a9c1) to Production (production)." Choose **Approve** or **Reject**.
+When a deploy needs you, an **Approval** card comes to Decisions, such as "Sam wants to deploy main (ships 3f2a9c1) to Production (production)." The short code after "ships" names the exact saved version of the work (a commit) that would go live. Choose **Approve** or **Reject**.
 
 ## Add a deploy target
 

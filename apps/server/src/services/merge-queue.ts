@@ -218,6 +218,9 @@ export type LandingTurnView = {
   line: Array<{ ticketId: string; ref: string | null; title: string | null; landsAt: string | null }>;
 };
 
+/** The label of a merge waiting for a place in the merge line; the place count is added to this same text, so both use the one constant. */
+const PLACE_WAIT_LABEL = "waiting for a place in the merge line";
+
 /**
  * waiting_for_ci (BOS-1871): its landing is under way, its check holds no slot any more, and it waits only for GitHub CI on its merge copy.
  * waiting_for_turn (BOS-2119): its landing is under way and waits for another ticket's landing turn (to re-check, or to push).
@@ -536,6 +539,8 @@ export function mergeQueueService(
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
     runnerUpdateOn?: () => Promise<boolean>;
+    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart. */
+    restartCapHeld?: (ticketId: string) => boolean;
     /** BOS-2786: a wrap-up (the owner's or Boss Man's own) is holding new checks. */
     wrapUpOn?: () => Promise<boolean>;
     /** BOS-1486: whether the launcher is on, so the screen may point at Start runner in Settings. */
@@ -993,16 +998,23 @@ export function mergeQueueService(
         }
         if (held) {
           blockerOf.set(r.id, "A server update is holding new checks.");
-          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting for the server update${why}`, stuck: false, next: "New checks start once the server update is done (it waits for a quiet machine, then its standby window).", actor: "system", decisionId: null });
+          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting for the server update${why}`, stuck: false, next: "New checks start once the server update is done (it waits for a quiet machine, then runs its trial).", actor: "system", decisionId: null });
+          continue;
+        }
+        // BOS-3950: after a server restart only a few merges start again at once; this one has not started, and a free slot
+        // does not change that. Said from the cap's own list, so it can't fall through to "next in line for a check… a slot is free".
+        if (deps.restartCapHeld?.(r.id)) {
+          blockerOf.set(r.id, "Merges that restarted after the server update go first, a few at a time.");
+          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them has passed its check`, stuck: false, next: "Boss Man starts it by itself; nothing to do.", actor: "system", decisionId: null });
           continue;
         }
         // BOS-1517: a merge waiting for a seat in the merge train has no check to wait for yet: its check starts once it is
         // seated. Saying "waiting for a check slot (21 ahead)" here counted the whole queue and named the wrong thing.
-        const alone = detail?.heldAlone?.find((h) => h.ticketId === r.id);
+        const alone =detail?.heldAlone?.find((h) => h.ticketId === r.id);
         if (alone) {
           // BOS-1515: held to land on main alone. Say who it clashed with and in which files, and what happens next.
           const clash = clashWords(alone.clashWith, alone.files);
-          blockerOf.set(r.id, "The tickets ahead in the merge train haven't landed yet.");
+          blockerOf.set(r.id, "The tickets ahead of it in the merge line haven't merged yet.");
           waiting.push({
             ...base,
             state: "waiting_for_seat",
@@ -1018,8 +1030,8 @@ export function mergeQueueService(
           continue;
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
-          blockerOf.set(r.id, "Every merge-train seat is taken.");
-          waiting.push({ ...base, state: "waiting_for_seat", label: `waiting for a train seat${why}`, stuck: overAnHour, next: "It takes a seat as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
+          blockerOf.set(r.id, "Every place in the merge line is taken.");
+          waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
           continue;
         }
         if (detail?.mainRed) {
@@ -1064,7 +1076,7 @@ export function mergeQueueService(
         // BOS-1803: a train-seat wait says how many wait ahead of it, and a background-lane merge says so and for how long,
         // in the label the ticket's status line shows too, so "merging since …" with nothing running isn't read as lost.
         const seatPlace = p?.seatPlace ?? trainSeats.get(w.ticketId);
-        if (seatPlace && w.state === "waiting_for_seat" && !w.heldAlone) w.label = w.label.replace(/^waiting for a train seat/, `waiting for a train seat (${seatPlace === 1 ? "next up" : `${seatPlace - 1} ahead`})`);
+        if (seatPlace && w.state === "waiting_for_seat" && !w.heldAlone) w.label = w.label.replace(PLACE_WAIT_LABEL, `${PLACE_WAIT_LABEL} (${seatPlace === 1 ? "next up" : `${seatPlace - 1} ahead`})`);
         if (p?.lane) {
           w.lane = p.lane;
           w.label = `${w.label}; ${p.lane}`;

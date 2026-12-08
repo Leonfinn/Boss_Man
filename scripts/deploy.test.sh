@@ -82,7 +82,9 @@ ls "$t"/bossman-*.sql.gz >/dev/null || { echo "FAIL: no backup in the install fo
 # A blue/green install is not deployed by this script.
 git reset -q --hard "$one"; : >"$FAKE_LOG"
 if COMPOSE_FILE=docker-compose.yml:deploy/truenas-bluegreen.yml PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$two" >"$t/bg.out" 2>&1; then echo "FAIL: deploy.sh ran on a blue/green install"; exit 1; fi
-grep -q "blue/green" "$t/bg.out" || { echo "FAIL: blue/green guard message"; exit 1; }
+grep -q "updates the server through the host deployer, so this script cannot do it" "$t/bg.out" || { echo "FAIL: host-deployer guard message"; exit 1; }
+grep -q 'section 9d of the guide "Installing Boss Man on TrueNAS SCALE"' "$t/bg.out" || { echo "FAIL: guard message names no guide section"; exit 1; }
+! grep -qE "blue/green|COMPOSE_FILE|docs/06" "$t/bg.out" || { echo "FAIL: guard message still has file names or colour words"; exit 1; }
 [[ ! -s $FAKE_LOG ]] || { echo "FAIL: blue/green guard ran docker"; exit 1; }
 # BOS-562: a root shell with umask 077 must not leave the checkout unreadable for the server (user node).
 git reset -q --hard "$one"; : >"$FAKE_LOG"; rm -f "$t"/backups/bossman-*.sql.gz
@@ -94,6 +96,8 @@ if PATH="$t/bin:$PATH" scripts/deploy.sh --yes --no-runner --commit "$two" >"$t/
 grep -q "^  f$" "$t/unread.out" || { echo "FAIL: f not listed"; exit 1; }
 grep -q "^  scripts$" "$t/unread.out" || { echo "FAIL: unreadable files not listed"; cat "$t/unread.out"; exit 1; }
 grep -q "chmod go+r" "$t/unread.out" || { echo "FAIL: no fix printed"; exit 1; }
+# S23: the message names the fix, without the "umask 077" aside.
+! grep -q "umask" "$t/unread.out" || { echo "FAIL: the unreadable-files message still mentions umask"; exit 1; }
 [[ ! -s $FAKE_LOG ]] || { echo "FAIL: ran docker despite unreadable files"; exit 1; }
 [[ $(git rev-parse HEAD) == "$one" ]] || { echo "FAIL: moved the checkout despite unreadable files"; exit 1; }
 ls "$t"/backups/bossman-*.sql.gz >/dev/null 2>&1 && { echo "FAIL: made a backup despite unreadable files"; exit 1; }

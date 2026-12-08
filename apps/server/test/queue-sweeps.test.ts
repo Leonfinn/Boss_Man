@@ -545,6 +545,17 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
+  it("raises no card for an after-merge check waiting on the unmerged ticket it checks, and does once that ticket has merged (BOS-3862)", async () => {
+    ctx = await setup();
+    const { domain, tls } = await blockedPair(ctx.ceo.id);
+    await ctx.db.update(tickets).set({ checksTicketId: domain.id, checksCriterion: 4 }).where(eq(tickets.id, tls.id));
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    // Once the build has merged but is still not done, the wait is no longer by design.
+    await ctx.db.update(tickets).set({ mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
+  });
+
   it("recommends reassigning an unowned blocker and needs someone to hand it to", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(null);
@@ -920,7 +931,12 @@ describe("stalled runs (R32)", () => {
     ctx.advance(2 * 60_000);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(1);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(0);
-    expect(await ctx.alerts()).toHaveLength(1);
+    const open = await ctx.alerts();
+    const kinds = open.map((d) => (JSON.stringify(d).match(/"kind":"(stalled_run|hung_run)"/) ?? [])[1]);
+    expect(kinds.filter((k) => k === "stalled_run")).toHaveLength(1);
+    // BOS-3528: a person's "Keep waiting" holds the hung stop off for one hung limit (30 min) from the answer, no longer
+    // keepWaitingMs + limit, so the stop lands in the same pass as the card asking again.
+    expect(kinds.filter((k) => k === "hung_run")).toHaveLength(1);
   });
 
   it("closes the alert when the run's ticket is already done", async () => {
@@ -1183,7 +1199,8 @@ describe("the server ends runs it can't reach", () => {
 
     // The runner restarts, and never reports this run (its record of live runs was lost, say).
     await ctx.runners.bootSeen(runner!, "boot-2");
-    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "engagement", note: "Engagement: the server is back." });
+    // An "unblocked" wake: an agent-started wake the CEO is given at once (an engagement note would wait in the CEO's batch, BOS-3703).
+    const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "unblocked", note: "A ticket you waited on was merged." });
     await ctx.scheduler.tick();
     expect((await ctx.db.select().from(wakes).where(eq(wakes.id, held.id)))[0]!.statusReason).toBe(HELD_AGENT);
     // Inside the replay window the runner's own "interrupted" reports get their chance first.

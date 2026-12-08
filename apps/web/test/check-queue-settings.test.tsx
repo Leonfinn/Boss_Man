@@ -49,7 +49,7 @@ describe("Checks in Settings", () => {
       }),
     );
     render(<CheckQueueSetting />);
-    const field = (await screen.findByLabelText(/Background lane gives way for/)) as HTMLInputElement;
+    const field = (await screen.findByLabelText(/Background checks give way for/)) as HTMLInputElement;
     expect(field.value).toBe("120");
     const save = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
     for (const bad of ["", "1441", "-5", "1.5"]) {
@@ -65,7 +65,7 @@ describe("Checks in Settings", () => {
     vi.stubGlobal("fetch", vi.fn(async () => json(view)));
     render(<CheckQueueSetting />);
     await screen.findByLabelText(/Checks at once/);
-    expect(screen.queryByLabelText(/Background lane gives way for/)).toBeNull();
+    expect(screen.queryByLabelText(/Background checks give way for/)).toBeNull();
   });
 
   it("won't save slots outside 1 to 8, and warns about a runner too old for queued checks", async () => {
@@ -111,5 +111,19 @@ describe("Checks in Settings", () => {
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("11 GB memory limit");
     expect(screen.queryByTestId("runner-memory-line")).toBeNull();
+  });
+
+  it("BOS-3697: the per-check stop is only for Boss Man's own check script, and points to the memory settings", async () => {
+    const runner = { slots: 1, memoryBytes: 11 * 1024 ** 3, perCheckBytes: 6912 * 1024 ** 2, reason: null, pending: 0, applying: false, runnerCount: 1 };
+    vi.stubGlobal("fetch", vi.fn(async () => json({ ...view, runner })));
+    render(<CheckQueueSetting />);
+    const line = await screen.findByTestId("check-runner-limit");
+    expect(line.textContent).toContain("Boss Man's own check script");
+    expect(line.textContent).toContain("6.8 GB");
+    expect(line.textContent).toContain("A check command you choose for your own project is not stopped at that figure");
+    expect(line.textContent).toContain("until the runner's whole limit is reached");
+    expect(line.textContent).toContain("Checks at once");
+    expect(line.textContent).toContain("Memory limit per check");
+    expect(line.textContent).not.toContain("each single check is stopped");
   });
 });
