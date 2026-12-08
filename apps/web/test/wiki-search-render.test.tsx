@@ -69,6 +69,9 @@ const HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 const read = () => {
   const first = document.querySelector(".wiki-results li:first-child a") as HTMLElement | null;
   const rect = first?.getBoundingClientRect();
+  const list = document.querySelector(".wiki-results") as HTMLElement | null;
+  const items = [...document.querySelectorAll(".wiki-results li")] as HTMLElement[];
+  const t = first?.querySelector(".t") as HTMLElement | null;
   return {
     count: document.querySelector(".wiki-match-count")?.textContent?.trim() ?? null,
     firstTitle: first?.querySelector(".t")?.textContent ?? null,
@@ -78,12 +81,27 @@ const read = () => {
     // The top row is fully on screen with no scrolling: it starts below the top and ends above the fold.
     topVisible: !!rect && rect.top >= 0 && rect.bottom <= window.innerHeight,
     overflowingX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    // Geometry, not just classes (BOS-1078 pattern): every row stays inside the results list, rows don't overlap
+    // vertically, and the title is one line tall (the ranked list shows a single title line, not a wrapped block).
+    rowOnScreen: items.every((li) => {
+      const a = li.querySelector("a") as HTMLElement | null;
+      if (!a || !list) return false;
+      const b = a.getBoundingClientRect();
+      const l = list.getBoundingClientRect();
+      return b.left >= l.left - 1 && b.right <= l.right + 1;
+    }),
+    rowsApart: items.every((li, i) => {
+      if (i === 0) return true;
+      const prev = items[i - 1]!.getBoundingClientRect();
+      return li.getBoundingClientRect().top >= prev.bottom - 1;
+    }),
+    titleOneLine: t ? t.getBoundingClientRect().height <= parseFloat(getComputedStyle(t).lineHeight) * 1.6 : false,
   };
 };
 
 const scratch = process.env.BOSSMAN_SCRATCH ?? "/tmp";
 const sizes = [
-  { name: "phone 380", width: 380, height: 800, touch: true },
+  { name: "phone 390", width: 390, height: 844, touch: true },
   { name: "laptop 1550", width: 1550, height: 900, touch: false },
 ];
 
@@ -114,6 +132,10 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         expect(after.count).toBe("13 pages match");
         expect(after.topVisible).toBe(true);
         expect(after.overflowingX).toBe(false);
+        // Geometry: rows stay inside the list, don't overlap, and the first title is a single line.
+        expect(after.rowOnScreen).toBe(true);
+        expect(after.rowsApart).toBe(true);
+        expect(after.titleOneLine).toBe(true);
         // No folder tree while searching: none of the folder names are listed as summaries.
         expect(after.folderSummaries.some((t) => /^ceo\b/.test(t) || /^engineering\b/.test(t))).toBe(false);
 

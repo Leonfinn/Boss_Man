@@ -1,0 +1,160 @@
+{
+  "/api/companies/c1/wiki": [
+    {
+      "id": "w01",
+      "slug": "engineering/guides/guide-list-boss-man-in-3-places",
+      "folder": "engineering/Guides",
+      "title": "Guide: list boss man in 3 places",
+      "ticketId": null,
+      "updatedAt": "2026-12-05T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "How to get Boss Man listed in the three places people look: the site, the directory and the README."
+    },
+    {
+      "id": "w02",
+      "slug": "engineering/guides/guide-to-the-boss",
+      "folder": "engineering/Guides",
+      "title": "Guide to the boss",
+      "ticketId": null,
+      "updatedAt": "2026-12-04T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "A guide to working with Boss Man: who does what and how a ticket moves."
+    },
+    {
+      "id": "w03",
+      "slug": "research/boss-man-notes",
+      "folder": "Research",
+      "title": "Boss man notes",
+      "ticketId": null,
+      "updatedAt": "2026-12-03T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "Notes on how Boss Man behaves under load."
+    },
+    {
+      "id": "w04",
+      "slug": "ceo/board-rules",
+      "folder": "ceo",
+      "title": "Board rules",
+      "ticketId": null,
+      "updatedAt": "2026-12-02T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "How the board columns work and what Boss Man does when a ticket is stuck."
+    },
+    {
+      "id": "w05",
+      "slug": "engineering/architecture/deploy-lane",
+      "folder": "engineering/Architecture",
+      "title": "Deploy lane",
+      "ticketId": null,
+      "updatedAt": "2026-12-01T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "How Boss Man ships a change from review to main."
+    },
+    {
+      "id": "w06",
+      "slug": "design/design-tokens",
+      "folder": "Design",
+      "title": "Design tokens",
+      "ticketId": null,
+      "updatedAt": "2026-11-30T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "Colours and spacing used across the app Boss Man runs."
+    },
+    {
+      "id": "w07",
+      "slug": "decisions/sign-off",
+      "folder": "Decisions",
+      "title": "Sign-off",
+      "ticketId": null,
+      "updatedAt": "2026-11-29T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "What a sign-off is and when Boss Man asks for one."
+    },
+    {
+      "id": "w08",
+      "slug": "ceo/purpose",
+      "folder": "ceo",
+      "title": "Purpose",
+      "ticketId": null,
+      "updatedAt": "2026-11-28T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "What Boss Man is for and the toggles the owner sets."
+    },
+    {
+      "id": "w09",
+      "slug": "engineering/testing",
+      "folder": "engineering",
+      "title": "Testing",
+      "ticketId": null,
+      "updatedAt": "2026-11-27T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "The checks a change runs before Boss Man merges it."
+    },
+    {
+      "id": "w10",
+      "slug": "research/prompts",
+      "folder": "Research",
+      "title": "Prompts",
+      "ticketId": null,
+      "updatedAt": "2026-11-26T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "Prompt patterns the agents under Boss Man use."
+    },
+    {
+      "id": "w11",
+      "slug": "decisions/merge-queue",
+      "folder": "Decisions",
+      "title": "Merge queue",
+      "ticketId": null,
+      "updatedAt": "2026-11-25T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "How Boss Man orders merges when many wait."
+    },
+    {
+      "id": "w12",
+      "slug": "engineering/architecture/server",
+      "folder": "engineering/Architecture",
+      "title": "Server",
+      "ticketId": null,
+      "updatedAt": "2026-11-24T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "What the Boss Man server does and how it is updated."
+    },
+    {
+      "id": "w13",
+      "slug": "design/graphics",
+      "folder": "Design",
+      "title": "Graphics",
+      "ticketId": null,
+      "updatedAt": "2026-11-23T10:00:00.000Z",
+      "updatedBy": "Bungle - Web Developer",
+      "snippet": "Pictures Boss Man shows on the site and in the app."
+    }
+  ],
+  "/api/companies/c1/wiki/engineering/guides/guide-list-boss-man-in-3-places": {
+    "id": "w01",
+    "slug": "engineering/guides/guide-list-boss-man-in-3-places",
+    "folder": "engineering/Guides",
+    "title": "Guide: list boss man in 3 places",
+    "body": "How to get Boss Man listed in the three places people look: the site, the directory and the README.",
+    "updatedAt": "2026-12-05T10:00:00.000Z",
+    "updatedBy": "Bungle - Web Developer",
+    "createdAt": "2026-12-01T10:00:00.000Z",
+    "createdBy": "Bungle - Web Developer",
+    "revisions": [],
+    "revisionCount": 1,
+    "tickets": []
+  },
+  "/api/preferences": {},
+  "/api/companies/c1/wiki-semantic": {
+    "status": "off",
+    "enabled": false,
+    "baseUrl": null,
+    "model": null,
+    "secretId": null,
+    "ownerAnswers": false,
+    "ticketMeaning": false,
+    "indexed": 0,
+    "total": 13
+  }
+}
