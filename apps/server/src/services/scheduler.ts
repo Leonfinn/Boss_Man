@@ -48,7 +48,7 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, defaultLogin, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
+import { accountsFor, claimProbe, defaultLogin, defaultLoginFrom, holdOf, onDefaultLogin, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView, type HoldTarget } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -2399,7 +2399,16 @@ export function schedulerService(
       const passAgentIds = [...new Set(pass.map((w) => w.agentId))];
       let passTickets = await readPassTickets(passTicketIds);
       let passAgents = await readPassAgents(passAgentIds);
-      const passCompanies = new Map(passCompanyIds.length ? (await db.select({ id: companies.id, prefix: companies.ticketPrefix }).from(companies).where(inArray(companies.id, passCompanyIds))).map((c) => [c.id, c]) : []);
+      const passCompanies = new Map(
+        passCompanyIds.length
+          ? (
+              await db
+                .select({ id: companies.id, name: companies.name, prefix: companies.ticketPrefix, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+                .from(companies)
+                .where(inArray(companies.id, passCompanyIds))
+            ).map((c) => [c.id, c])
+          : [],
+      );
       // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
       const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
       const changedAgents = new Set<string>();
@@ -2650,8 +2659,8 @@ export function schedulerService(
             const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
             accounts = own ? await accountsFor(db, own) : [];
           } else {
-            const login = await defaultLogin(db, w.companyId);
-            accounts = login ? [login] : [];
+            const c = passCompanies.get(w.companyId);
+            accounts = c ? [defaultLoginFrom(c)] : [];
           }
           const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
           for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
@@ -2736,7 +2745,12 @@ export function schedulerService(
         // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
         // another hold stops never uses it up. Exactly one wake per account wins it; the rest wait for the next one.
         if (usedUpProbe) {
-          if (!(await claimProbe(db, usedUpProbe, t))) {
+          const claimed = await claimProbe(db, usedUpProbe, t);
+          if ("defaultOf" in usedUpProbe) {
+            const c = passCompanies.get(usedUpProbe.defaultOf);
+            if (c) c.usedUpUntil = new Date(t.getTime() + PROBE_MS);
+          }
+          if (!claimed) {
             await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
             continue;
           }

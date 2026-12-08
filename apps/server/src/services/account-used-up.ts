@@ -59,13 +59,24 @@ const isDefault = (t: HoldTarget): t is DefaultLogin => "defaultOf" in t;
 /** Whether an agent's runs use its company's default Claude login: a Claude agent with no "Paid from" account (BOS-3730). */
 export const onDefaultLogin = (a: { fundingSourceId: string | null; agentKind: string }) => !a.fundingSourceId && a.agentKind === "claude";
 
+/** Build a company's default login hold target from an already-read company row (used by the scheduler's batched pass, BOS-3815). */
+export const defaultLoginFrom = (c: HoldFields & { id: string; name: string }): DefaultLogin => ({
+  id: DEFAULT_LOGIN_ID,
+  defaultOf: c.id,
+  name: `${c.name}'s default Claude login`,
+  usedUpUntil: c.usedUpUntil,
+  usedUpSince: c.usedUpSince,
+  usedUpResetKnown: c.usedUpResetKnown,
+  usedUpWindow: c.usedUpWindow,
+});
+
 /** A company's default login with its hold, or null for an unknown company. */
 export async function defaultLogin(db: Db, companyId: string): Promise<DefaultLogin | null> {
   const [c] = await db
-    .select({ name: companies.name, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
+    .select({ id: companies.id, name: companies.name, usedUpUntil: companies.usedUpUntil, usedUpSince: companies.usedUpSince, usedUpResetKnown: companies.usedUpResetKnown, usedUpWindow: companies.usedUpWindow })
     .from(companies)
     .where(eq(companies.id, companyId));
-  return c ? { id: DEFAULT_LOGIN_ID, defaultOf: companyId, name: `${c.name}'s default Claude login`, usedUpUntil: c.usedUpUntil, usedUpSince: c.usedUpSince, usedUpResetKnown: c.usedUpResetKnown, usedUpWindow: c.usedUpWindow } : null;
+  return c ? defaultLoginFrom(c) : null;
 }
 
 /** Where a hold is stored: a funding source row, or the company row of a default login. */
