@@ -281,14 +281,12 @@ export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: 
     .innerJoin(tickets, eq(tickets.id, activity.ticketId))
     .where(and(eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, new Date(now.getTime() - OPEN_CI_WAIT_MAX_MS)), eq(tickets.systemState, "review"), isNull(tickets.mergedAt), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
     .orderBy(desc(activity.at));
-  const seen = new Set<string>();
-  const out: Array<{ ticketId: string; projectId: string; companyId: string; since: Date }> = [];
-  for (const r of rows) {
-    if (!r.ticketId || !r.projectId || seen.has(r.ticketId)) continue;
-    seen.add(r.ticketId);
-    if ((r.detail as unknown as MergeLineEvent).event === "ci_wait_started") out.push({ ticketId: r.ticketId, projectId: r.projectId, companyId: r.companyId, since: r.at });
-  }
-  return out;
+  // Rows are newest first, so a ticket's first row is its newest: keep a start row only when it is that one.
+  return rows.flatMap((r, i) =>
+    r.ticketId && r.projectId && rows.findIndex((x) => x.ticketId === r.ticketId) === i && (r.detail as unknown as MergeLineEvent).event === "ci_wait_started"
+      ? [{ ticketId: r.ticketId, projectId: r.projectId, companyId: r.companyId, since: r.at }]
+      : [],
+  );
 }
 
 /**
