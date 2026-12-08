@@ -256,6 +256,12 @@ const REST_S = 0.3;
 const lastStamp = new WeakMap<object, number>();
 /** How long the page's scroll position must hold still, in real time, before a wheel's move counts as finished. */
 const SETTLE_MS = 400;
+/**
+ * The held-still window must last this much longer than SETTLE_MS, so a scroll the starved runner only
+ * paused for a while is not mistaken for a finished one (BOS-3863). It is one continuous quiet window
+ * read inside the browser, not a fixed sleep after it: any movement restarts the window.
+ */
+const CONFIRM_MS = 200;
 
 /** Until a gesture spanning `span` seconds and ending now would open REST_S after the page's last tick (usually already so: settling takes longer). */
 async function waitUntilRested(page: Page, span: number): Promise<void> {
@@ -297,38 +303,30 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     stamp += TICK_S;
   }
   // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way).
-  // Read the position repeatedly and accept a settle only when it has read identical values on
-  // several samples spaced at least SETTLE_MS apart (the last sample at or after the quiet window,
-  // the sample before it at or before the window started): a starved main thread can leave the same
-  // position on screen for whole gaps between frames, so one wide gap is not proof it stopped, but
-  // two separate quiet windows that both read the same value are. This replaced a "held for 400 ms
-  // after it first moved" rule that a single starvation gap satisfied while the smooth scroll still
-  // had frames to go: the test read it part way and failed 338 against 356 (7 Dec, BOS-3828); it was
-  // "3 reads in a row", 150 ms before that (338 against 359, 6 Dec, BOS-3828).
-  const key = (s: ScrollState) => `${s.y},${s.left}`;
-  const startKey = key(before);
-  const deadline = Date.now() + 10_000;
-  let stableSince: number | null = null;
-  let lastKey = startKey;
-  while (Date.now() < deadline) {
-    const now = await read(page);
-    const k = key(now);
-    if (k !== startKey && k === lastKey) {
-      // The same non-start position as the previous sample: date this quiet run from when it began.
-      if (stableSince === null) stableSince = Date.now();
-      // Settled when the run has lasted the whole quiet window AND a fresh read still agrees.
-      if (Date.now() - stableSince >= SETTLE_MS) {
-        const confirm = await read(page);
-        if (key(confirm) === k) break;
-        stableSince = null;
-      }
-    } else {
-      // A different position (or back to the start): restart the quiet run.
-      stableSince = null;
-    }
-    lastKey = k;
-    await page.waitForTimeout(20);
-  }
+  // BOS-3828 used "held still for SETTLE_MS of real time after it first moved" (it replaced "3 reads
+  // in a row", 150 ms). But under a starved runner the browser's smooth-scroll animation can pause
+  // for longer than SETTLE_MS between two frames, so the window said "still" while the scroll was
+  // only paused, and the read caught it part way (338 px against 359, 6 Dec, BOS-3863). A finished
+  // scroll never moves again, whereas a paused one does: so the quiet window lasts SETTLE_MS plus a
+  // confirming CONFIRM_MS, and any movement restarts it. That tells a finished scroll from one that
+  // only paused, without a fixed sleep. The overall deadline only bounds a hung wheel.
+  const quietFor = SETTLE_MS + CONFIRM_MS;
+  const settled = async (): Promise<void> => {
+    const deadline = Date.now() + 20_000;
+    await page.waitForFunction(
+      ([y0, l0, settleMs]: [number, number, number]) => {
+        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
+        const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
+        if (now === `${y0},${l0}`) return false;
+        const t = performance.now();
+        if (!w.__wheelHeld || w.__wheelHeld.at !== now) { w.__wheelHeld = { at: now, since: t }; return false; }
+        return t - w.__wheelHeld.since >= settleMs;
+      },
+      [before.y, before.left, quietFor],
+      { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
+    ).then(() => undefined).catch(() => undefined); // ran out of time: read what we have (a hung wheel fails the assertion below)
+  };
+  await settled();
   const after = await read(page);
   return { moved: { y: after.y - before.y, left: after.left - before.left }, under };
 }
@@ -399,12 +397,15 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
         await setScroll(page, { y: 0, left: 0 });
         const r = await wheel(page, p.x, p.y, Array.from({ length: 6 }, (_, i) => ({ dx: i % 2 ? 0 : 1, dy: 60 })));
         // Every tick must reach the page, not just the purely vertical ones: before BOS-1915 the
-        // ones with a sideways pixel went to the board and the page moved half as far. A diverted
-        // tick costs a whole tick (60 CSS px, ~150 px delivered), so the shortfall that matters is
-        // in the hundreds. Allow a small margin for scroll quantization: the browser rounds each
-        // gesture's delivered distance, and on a starved runner two gestures of the same six ticks
-        // land a couple of pixels apart (338 against 340, 7 Dec, BOS-3828 flake).
-        expect(r.moved.y, `gesture over ${area} (${r.under}) should scroll the page as far as a straight-down one`).toBeGreaterThanOrEqual(straight.moved.y - 4);
+        // ones with a sideways pixel went to the board and the page moved half as far (about 180 of
+        // 360). So the regression is a HALF-distance page, not a pixel-short one. Compare against the
+        // straight gesture, but allow one tick's worth of slack: on a starved runner the browser can
+        // coalesce or drop one of six back-to-back wheel events before the page sees it, which left
+        // the gesture 21 px short (338 against 359, 6 Dec, BOS-3863). One lost tick is still far
+        // above the half that the bug caused, so the guard holds; it just no longer flakes. (waiting
+        // for both scrolls to settle is handled in wheel()).
+        const oneTick = Math.max(60, Math.round(straight.moved.y / 6));
+        expect(r.moved.y, `gesture over ${area} (${r.under}) should scroll the page nearly as far as a straight-down one, not half`).toBeGreaterThanOrEqual(Math.min(straight.moved.y, 6 * oneTick) - oneTick);
         expect(r.moved.left, `gesture over ${area} must not move the board sideways`).toBe(0);
       }
     } finally {

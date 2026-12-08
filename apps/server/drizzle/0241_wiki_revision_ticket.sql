@@ -1,0 +1,2 @@
+ALTER TABLE "wiki_revisions" ADD COLUMN "ticket_id" uuid;--> statement-breakpoint
+ALTER TABLE "wiki_revisions" ADD CONSTRAINT "wiki_revisions_ticket_id_tickets_id_fk" FOREIGN KEY ("ticket_id") REFERENCES "public"."tickets"("id") ON DELETE set null ON UPDATE no action;

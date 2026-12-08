@@ -1,0 +1,33 @@
+{
+  "/api/companies": [
+    { "id": "c1", "name": "Boss Man Co", "mission": null, "paused": false, "ticketPrefix": "BOS", "standingRules": "", "agents": [
+      { "id": "a1", "name": "Radagast", "role": "ceo", "status": "idle", "agentKind": "ceo", "companyId": "c1", "model": null, "fundingSourceId": null, "paused": false, "starred": false, "duty": null }
+    ] }
+  ],
+  "/api/tickets/t1": {
+    "id": "t1", "ref": "BOS-1", "title": "A ticket title", "number": 1, "systemState": "review", "outcome": null,
+    "assigneeAgentId": "a1", "assignee": "Radagast", "assignedToOwner": false, "dueDate": null,
+    "blockedBy": [], "blockedUntil": null, "blockedUntilReason": null, "branch": "b", "risk": "low", "size": 2,
+    "planFirst": false, "plan": null, "planApprovedAt": null, "featureId": null, "milestoneId": null,
+    "body": "A short description of the work.",
+    "lastActivityAt": "2026-12-06T12:00:00.000Z", "createdAt": "2026-12-06T09:00:00.000Z",
+    "waitingOnOwner": true, "reviewStage": "awaiting_review",
+    "projectId": "p1", "project": "Development", "companyId": "c1", "repoUrl": null, "defaultBranch": "main",
+    "mergeCommit": null, "landing": "merge", "verifyCommand": null, "ownerSignoff": false,
+    "pullRequestUrl": null, "pullRequestNumber": null, "pullRequestNote": null,
+    "watcherAgentId": null, "watchEveryMinutes": null, "watchedAt": null,
+    "monitorAt": null, "monitorNote": null, "monitorAttempts": 0, "monitorMax": 0,
+    "acceptanceCriteria": [], "ownerSetup": null, "noCode": false, "urgent": false, "stateNote": null
+  },
+  "/api/tickets/t1/reviews": [],
+  "/api/tickets/t1/links": { "waitsOn": [], "blocks": [] },
+  "/api/tickets/t1/record": { "runs": { "total": 0, "errored": 0 }, "spendMicros": 0, "capMicros": null, "lastCheck": null },
+  "/api/tickets/t1/checks": { "checks": [] },
+  "/api/tickets/t1/state-history": { "state": "review", "complete": true, "transitions": [] },
+  "/api/tickets/t1/artifacts": [],
+  "/api/tickets/t1/images": [],
+  "/api/tickets/t1/messages": { "items": [], "hasMore": false, "live": null },
+  "/api/tickets/t1/runs": [],
+  "/api/companies/c1/start-block": { "items": [], "noFunding": [] },
+  "/api/companies/c1/objectives": []
+}

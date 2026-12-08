@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
 import { engagements, costEvents, fundingSources, quotaSamples, runs, tickets } from "../src/db/schema.js";
@@ -209,7 +209,15 @@ describe("funding card says a day before the OpenCode step fix reads incomplete 
       const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: opencode.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
       await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
     }
-    const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json() as { incompleteSince?: string | null };
+    // Pin "now" a day after the fix, so both runs sit inside the card's 7-day window however the real clock moves.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
+    let status: { incompleteSince?: string | null };
+    try {
+      status = (await get(`/api/funding-sources/${ollama.id}/status`)).json() as { incompleteSince?: string | null };
+    } finally {
+      vi.useRealTimers();
+    }
     expect(status.incompleteSince).toBe(before.toISOString());
   });
 

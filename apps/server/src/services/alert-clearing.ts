@@ -25,6 +25,7 @@ import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFigureVerdict } from "./stuck-ledger-funding.js";
+import { folderFlag } from "./folder-ceilings.js";
 import type { ActiveWait } from "./update-waits.js";
 
 /** One machine-checkable reason a card can go: a fixed shape, never free text. */
@@ -127,6 +128,8 @@ export type ClearWhen =
   | { kind: "queueGrowthOver"; companyId: string }
   /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
   | { kind: "fundingFiguresAgree"; sourceId: string }
+  /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
+  | { kind: "folderUnderCeiling"; key: string }
   /**
    * BOS-3383: a model with no list price on a dollar-measured funding source. Closes when Boss Man has a price for the
    * model, or the source is gone or no longer of the kind (`sourceKind`) the card was raised for (cost-check.ts).
@@ -266,6 +269,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "fundingFiguresAgree":
         if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
+        break;
+      case "folderUnderCeiling":
+        if (typeof c.key === "string") out.push({ kind: "folderUnderCeiling", key: c.key });
         break;
       default:
         break;
@@ -513,6 +519,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!v) return "the account is no longer on record";
         return v.verdict === "agree" ? `the account's booked use and its own quota reading agree for ${v.day}` : null;
       }
+      case "folderUnderCeiling":
+        return (await folderFlag(db, c.key, now())) ? null : "the folder is back under its ceiling, or has stopped growing";
       case "featurePortalSettled": {
         // The card asks whether a held-off feature should go on the portal. It is settled once someone
         // ticks it on (a publish by hand or by the CEO/PM), or the feature goes from record. The keep-off

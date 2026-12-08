@@ -69,6 +69,7 @@ import {
   ATTACH_FIRST,
   attachmentIds,
   NOTE_FIRST,
+  ASK_A_QUESTION,
   handOverRefusal,
   optionNeeds,
   type OptionNeedFlags,
@@ -1564,11 +1565,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function validate(d: typeof decisions.$inferSelect, answer: string, extra: AnswerExtra) {
     const ctx = d.context as DecisionContext;
     if (ctx.type === "self_deploy" && (answer === DEPLOY || answer === UPDATE_RUNNERS || answer === DEPLOY_AND_RUNNERS)) {
-      if (!selfDeploy) throw new AnswerError("Self-deploy is not set up on this install.");
+      if (!selfDeploy) throw new AnswerError("Updates from this page aren't set up on this install. The install guide has the steps.");
       await selfDeploy.check(ctx);
       // One server update at a time (BOS-420): one already waiting for a quiet machine, or in its window, holds the line.
       const w = ctx.target === "server" ? await deployWait?.get() : null;
-      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is in its standby window. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
+      if (w && w.decisionId !== d.id) throw new AnswerError("Another server update is waiting for a quiet machine or is still on trial. Cancel it in Settings → Server and runner → Updates first, or wait for it to finish.");
     }
     if (ctx.type === "owner_todo" && answer === QUIET_FIRST) {
       if (!deployWait) throw new AnswerError("The quiet-machine wait is not set up on this install.");
@@ -3866,6 +3867,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (!known.length) throw new AnswerError(`${ATTACH_FIRST}: "${shortLabel(answer)}" says a screenshot comes with it. Paste or attach it on the card, then press it again.`);
       }
       if (need === "note" && !extra.note?.trim()) throw new AnswerError(`${NOTE_FIRST}: "${shortLabel(answer)}" says the answer is in the note. Paste or write it in the note box on the card, then press it again.`);
+      // BOS-3865: the report card's "Ask a question" is only taken with the question itself; on that info-only card
+      // the note carries it, so it is required whatever screen or tool presses the option.
+      if ((d.context as DecisionContext).type === "report_ready" && answer === ASK_A_QUESTION && !extra.note?.trim()) throw new AnswerError("Write your question first, then send it.");
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;

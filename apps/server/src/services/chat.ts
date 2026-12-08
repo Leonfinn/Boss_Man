@@ -30,6 +30,7 @@ import { runCapabilities } from "./run-capabilities.js";
 import type { ChatTraceService } from "./chat-trace.js";
 import { reportBackSection, settleReports } from "./chat-report-back.js";
 import { ownerTextReceiptRefusal } from "./host-fact-gate.js";
+import { UNBACKED_PROMISE_CHAT_NOTE, UNBACKED_PROMISE_CHAT_NOTE_WOKEN, UNBACKED_PROMISE_REASON, unbackedPromise, unbackedPromiseWakeNote } from "../mcp-common.js";
 
 export const CHAT_REASON = "owner_chat";
 /** Why the scheduler's launch() leaves a wake queued while its company's runner isn't connected (a swap, a restart). */
@@ -159,6 +160,21 @@ export function chatService(
     const [a] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     if (!a) throw new ChatError(404, "No such agent in this company.");
     return a;
+  }
+
+  /**
+   * BOS-3565: wakes the CEO to file the ticket a chat reply promised. One wake per chat run (a run that replies twice does not
+   * wake twice), read from the wakes table, so a restart cannot repeat it. True when this run has its wake, false when it could not be made.
+   */
+  async function wakeForUnbackedPromise(agentId: string, runId: string, sentence: string): Promise<boolean> {
+    try {
+      const [already] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.agentId, agentId), eq(wakes.reason, UNBACKED_PROMISE_REASON), eq(wakes.causedByRunId, runId))).limit(1);
+      if (already) return true;
+      await deps.notify(agentId, { reason: UNBACKED_PROMISE_REASON, priority: 3, note: unbackedPromiseWakeNote(sentence), causedByRunId: runId });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Who answers a message: the agent named, else the company's PA, else its CEO. A PA that is paused or retired is skipped, so the CEO answers (R87). */
@@ -358,7 +374,11 @@ export function chatService(
       const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
       // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
       const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
-      const notes = [links, done, receipt].filter(Boolean);
+      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason).
+      const unbacked = r.agentId ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
+      // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
+      const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
+      const notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter(Boolean);
       const saved = notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
       // The Thinking trace so far is saved with the reply (BOS-1368), so a reload shows it; a reply
       // with no steps saves nothing, so it shows no trace. Taken before the insert can fail, so its

@@ -30,7 +30,9 @@ describe("DiskGuard", () => {
     const free = { v: 500 * MB };
     const g = guardWith(free);
     expect(g.hold()).toBe(holdReason(500 * MB));
-    expect(g.hold()).toContain("Runner disk almost full: 500 MB free; free space and it restarts on its own");
+    // BOS-3772 (R11): plain words with the next step; the old "Runner disk almost full: … free; free space and it restarts" is gone.
+    expect(g.hold()).toBe("The runner's disk is almost full (500 MB left), so new work waits. Free up space on the host (Settings → Server and runner shows what uses it). Work starts again by itself.");
+    expect(g.hold()).not.toContain("restarts on its own");
     free.v = 3 * GB;
     expect(g.hold()).toBeNull();
   });
@@ -76,7 +78,7 @@ describe("a check job on a full disk", () => {
     // Held at once: progress carries the reason and nothing started; the job still counts as running.
     expect(started).toBe(0);
     expect(jobs.running()).toEqual(["j1"]);
-    expect(sent[0]).toMatchObject({ type: "check.progress", tail: expect.stringContaining("Runner disk almost full: 100 MB free") });
+    expect(sent[0]).toMatchObject({ type: "check.progress", tail: expect.stringContaining("The runner's disk is almost full (100 MB left), so new work waits.") });
     free.v = 5 * GB;
     const deadline = Date.now() + 20_000;
     while (!sent.some((m) => m.type === "check.done") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));

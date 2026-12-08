@@ -503,7 +503,13 @@ const INLINE: Array<[RegExp, RegExp]> = [
 ];
 // Words in interpreter code that delete files, or that run or build code Boss Man can't read.
 const CODE_DELETES = /\b(rm|rm_r|rm_rf|rm_f|rmdir\w*|rmtree|rmSync|remove\w*|unlink\w*|truncate\w*|shred|delete_file|File\.delete|FileUtils)\b/;
-const CODE_HIDDEN = /\b(exec\w*|spawn\w*|eval|system|popen\w*|subprocess|child_process|qx|__import__|importlib|getattr|globals|compile|Function|b64decode|atob|fromCharCode|chr|unhexlify|fromhex)\b|`/;
+// `exec\w*` is a prefix on purpose (execSync, execFile, execv, execa…), so it also catches names that only look like
+// a call. BOS-3899: two exact spellings are carved out, and nothing else; any other exec… word still asks the owner.
+//  - `executablePath()` with empty brackets is only Playwright's read of a path. A launch option
+//    `{executablePath: "/usr/bin/find"}` has no `()`, so it still matches, as do `executablePath ()` and `executablePath(x)`.
+//  - `exec:` straight after a quote, then a space, quote, backslash or the end, is a printed label ("exec:"). It cannot
+//    start a program. `r.exec: x` (a ternary calling a function), `exec :`, `exec::`, `c?exec:x` and `exec(` still match.
+const CODE_HIDDEN = /\b(?!(?<=["'])exec:(?:[\s"'\\]|$))(exec(?!utablePath\(\))\w*|spawn\w*|eval|system|popen\w*|subprocess|child_process|qx|__import__|importlib|getattr|globals|compile|Function|b64decode|atob|fromCharCode|chr|unhexlify|fromhex)\b|`/;
 
 // Database clients (BOS-393): the options that hand them SQL, the ones that read SQL from a file, and other options that take a value.
 const SQL_CLIENTS: Record<string, { code: string[]; file: string[]; valued: string[] }> = {

@@ -22,7 +22,7 @@ import { recentOwnerAnswer } from "./stale-requests.js";
 import { checkOwnerAsk } from "./owner-answers.js";
 import type { Embedder } from "./wiki-semantic.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
-import { busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
+import { agentWipHold, busyAgentIds, queuedBehindByTicket, readWipLimits } from "./agent-wip.js";
 import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
@@ -517,7 +517,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     // BOS-2875: a ready ticket whose assignee is at their in-progress limit is queued behind the tickets that fill it (the WIP
     // counting rule: in progress and able to move). Computed only for the ready tickets the "unstarted" rule can look at.
-    const queuedBehind = await queuedBehindByTicket(db, rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r)), c?.prefix, (await readWipLimits(db)).agent);
+    const readyCandidates = rows.filter((r) => r.systemState === "ready" && r.assigneeAgentId && releasedAt(r));
+    const queuedBehind = await queuedBehindByTicket(db, readyCandidates, c?.prefix, (await readWipLimits(db)).agent);
     // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
     const heldBehind = new Map<string, string[]>();
     for (const r of rows) {
@@ -530,9 +531,21 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const nums = await db.select({ number: tickets.number }).from(tickets).where(inArray(tickets.id, ids));
       heldBehind.set(r.id, nums.map((n) => ticketRef(c?.prefix, n.number) ?? `#${n.number}`));
     }
+    // BOS-4003: a ready ticket held by a non-agent start hold (merge/check/owner queue, company WIP limit, or Next up behind
+    // its assignee's live run) cannot start yet, so `unstarted` skips it instead of waking a refused run. Agent-limit holds
+    // keep BOS-2875's 24h `queuedBehind` behavior.
+    const startHeld = new Set<string>();
+    const hasRun = new Set(runRows.map((r) => r.ticketId));
+    const openHeld = new Set(holds.filter((h) => !h.resolved).map((h) => h.blockedTicketId));
+    for (const r of readyCandidates) {
+      if (hasRun.has(r.id) || openHeld.has(r.id) || withOwner.has(r.id) || r.assignedToOwner || heldBehind.has(r.id)) continue;
+      const { hold } = await agentWipHold(db, r);
+      if (hold && hold.scope !== "agent") startHeld.add(r.id);
+    }
     const snapTickets: SnapTicket[] = rows.map((r) => ({
       queuedBehind: queuedBehind.get(r.id),
       heldBehind: heldBehind.get(r.id),
+      startHeld: startHeld.has(r.id),
       id: r.id,
       state: r.systemState,
       assigneeAgentId: r.assigneeAgentId,

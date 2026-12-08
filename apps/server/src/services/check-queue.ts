@@ -2,11 +2,11 @@
 // and what happened to every job. The runner runs the jobs; nothing here touches a lock file or a process.
 //
 // Rules the tests pin down:
-//  - serving order (DR-056, see `serving`): jobs fixing main first, then the merge holding the landing turn, then (on machines
-//    with two or more slots) pre-review jobs that have waited QUICK_STARVE_MS, then seated merge train members, then the "with the merges" group (every merge job, and any pre-review
-//    job, quick or full, that has waited QUICK_AGE_MS, is urgent or was moved to front), then the other pre-review jobs; inside
-//    a group, moved to front first, then tier (urgent, ordinary, background lane until it ages), then oldest. A merge does not
-//    simply go before every quick check, and a slot is kept for a waiting quick check (`admits`);
+//  - serving order (see `serving`): jobs fixing main first, then the merge holding the landing turn, then merge jobs that have
+//    waited MERGE_STARVE_MS (BOS-3940), then pre-review jobs that have waited QUICK_STARVE_MS, then (on machines with two or more slots) seated merge train members, then the "with the merges"
+//    group (every merge job, and any pre-review job moved to front), then the other pre-review jobs (BOS-3932: a waiting merge
+//    check starts before any waiting pre-review check, whatever its age or urgency); inside a group, moved to front first, then
+//    tier (urgent, ordinary, background lane until it ages), then oldest. A slot is kept for a waiting quick check (`admits`);
 //  - while a project's main is red only jobs fixing main run (merge jobs of other tickets wait, they don't fail); pre-review jobs keep running;
 //  - a passed job on the same tree satisfies a request of equal or narrower scope, so the same tree is never checked twice;
 //  - a job never leaves the queue without a recorded reason (stuck / cancelled / re-queued all carry one).
@@ -22,6 +22,7 @@ import { WAIT_RULES, blocksClass } from "./update-waits.js";
 import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
+import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
 
 /** BOS-2453: the merge gate's re-run of the test files GitHub CI failed (gateRerunCommand), which starts at the front. */
 export const isGateRerun = (j: Pick<CheckJob, "kind" | "command">) => j.kind === "merge" && !!j.command?.startsWith(GATE_RERUN_MARK);
@@ -59,8 +60,6 @@ const LIVE = ["queued", "running"] as const;
 const SCOPE_RANK: Record<string, number> = { quick: 0, full: 1 };
 /** A long job is a merge or a full-scope check (about 15 minutes); the rest are quick pre-review checks (a median of about 11 minutes, QUICK_CHECK_MEDIAN_MINUTES in shared). */
 const isLong = (j: Pick<CheckJob, "kind" | "scope">) => j.kind === "merge" || j.scope === "full";
-/** DR-056: a quick check that has waited this long is served in queue-time order with the merges. */
-export const QUICK_AGE_MS = 10 * 60_000;
 /**
  * BOS-3743: the longest a pre-review check lets the merge line's seated members go first (BOS-1511). Past it, it ranks above
  * them, so the next slot that frees on any machine is its. Without it, 5 Dec 18:00-20:30, the runner's 3 slots ran only
@@ -68,6 +67,14 @@ export const QUICK_AGE_MS = 10 * 60_000;
  * checks 35-45 minutes old while the train waited, 14 Nov) and bounds a quick check's wait to about this plus one slot freeing.
  */
 export const QUICK_STARVE_MS = 60 * 60_000;
+/**
+ * BOS-3940: the longest a merge check lets starved pre-review checks go first. 7 Dec 02:12-04:50: a pre-review backlog over an
+ * hour deep made every waiting quick check "starved" (QUICK_STARVE_MS), they all ranked above every merge, and two merge checks
+ * waited 158 and 154 minutes while nothing landed for 3 hours 20 minutes. A merge that has waited this long now ranks above
+ * them, so the next slot that frees is its (a slot frees every few minutes on 5 slots). Half of QUICK_STARVE_MS, because a
+ * merge check holds up a whole landing and the tickets behind it, and there are few of them (the train caps how many are live).
+ */
+export const MERGE_STARVE_MS = 30 * 60_000;
 /**
  * BOS-3743: the longest wait the line promises a pre-review check: QUICK_STARVE_MS, then up to 30 minutes for a slot to free
  * (merge checks run 40-65 minutes; with several slots one frees far sooner). Past it the ledger raises quick-check-overdue.
@@ -387,7 +394,13 @@ export function checkQueue(db: Db) {
     // BOS-2105: a full pre-review check (request_check scope full) follows the same rule. It used to be left out, so it sat in
     // the last group for good, even when urgent, and started only once every merge and aged quick check had gone. Slot use is
     // unchanged: `admits` still counts it as a long job, so it can't take the slot kept for a waiting quick check.
-    const withMerges = (j: CheckJob) => j.kind === "merge" || now.getTime() - j.queuedAt.getTime() >= QUICK_AGE_MS || !!j.frontAt || prio(j) === 0;
+    // BOS-3932 (7 Dec, nothing landed for 80+ minutes): the aged and urgent pre-review checks used to sort in this group by queue
+    // time, so while pre-review checks kept coming every free slot went to an older one and the merge checks waited behind them,
+    // 7 deep, with all 5 slots busy. Now only a merge, or a check moved to front by the owner, is in the group; every other
+    // pre-review check follows it. Nothing starves: a pre-review check that has waited QUICK_STARVE_MS goes first again (`starved`),
+    // and with two or more slots `admits` still keeps the last free slot for a quick check, so the quick checks keep running.
+    const withMerges = (j: CheckJob) => j.kind === "merge" || !!j.frontAt;
+    const starved = (j: CheckJob) => j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS;
     // BOS-1504, merge train on: the train decides which landing goes next, so the queue follows it. A merge job of a ticket still
     // waiting for a seat is held back (it keeps its place: it stays queued, and its landing's own job replaces it once seated). The
     // seated members' merge jobs are served as one block in seat order, at the block's best place: the latest Move to front and
@@ -401,7 +414,12 @@ export function checkQueue(db: Db) {
     // machine with two or more slots, where the slots−1 long-job reserve keeps one for them. On a one-slot machine the
     // train would otherwise take the only slot for as long as it has members, so there the DR-056 order stands.
     // BOS-3743: only for QUICK_STARVE_MS. A pre-review check that has waited that long ranks above the seated members again.
-    const lift = (j: CheckJob) => (j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS ? 2 : seatOf.has(j.id) ? 1 : 0);
+    // BOS-3932: the starved lift now holds on a one-slot machine too, since a merge sorts before every other pre-review check.
+    // BOS-3940: while a merge check that can run now has itself waited MERGE_STARVE_MS, the starved pre-review checks no longer
+    // rank above the merges: every merge goes first, in its usual order, then they do. So a pre-review backlog more than an hour
+    // deep can't keep every merge out of every slot for hours (7 Dec, 02:12-04:50), and it ends as soon as the merges have gone.
+    // `mergeLate` is set below, once the train's held-back merges are known.
+    const lift = (j: CheckJob) => (starved(j) && !mergeLate ? 2 : trainFirst && seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
@@ -445,10 +463,16 @@ export function checkQueue(db: Db) {
     // own tier and place, and spent up to 14 of the turn's 25 minutes waiting for a slot (18 Nov). The turn is in memory
     // in this process, the one that runs the landings and serves the queue.
     const turn = (j: CheckJob) => j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId);
+    // Only on a machine with two or more slots (`trainFirst`): there the slots−1 long-job reserve keeps a slot for quick checks.
+    // On a one-slot machine a chain of merges could each wait 30 minutes behind the one before, so the starved quick check keeps
+    // its place first and the two take turns, as BOS-3743 set it up.
+    const mergeLate = trainFirst && queued.some((j) => j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS);
     // BOS-2453: the gate's re-run of the test files GitHub CI failed is part of a merge already under way, and small (only the
     // named files), so it starts next after a fix for main and the landing turn, whatever the ticket's own tier. It used to rank
     // at the ticket's tier (read from the ticket, so a background-lane merge's re-run was tier 2): BOS-2365's waited 45 minutes
     // on 24 Nov, hit the re-run's time limit and sent the ticket back. A red main still holds it back like any merge.
+    // BOS-3567: a re-run on main's tip of a test two tickets failed decides whether main is broken, and every ticket failing that
+    // test waits on its answer, so it starts first, below only a fix for a red main. It is small (the named files only).
     const order = queued
       .filter((j) => !(red.has(j.projectId) && j.kind === "merge" && !j.fixesMain) && !trainHeld.has(j.id))
       .sort((a, b) => {
@@ -456,9 +480,10 @@ export function checkQueue(db: Db) {
         const kb = keys.get(b.id)!;
         return (
           Number(b.fixesMain) - Number(a.fixesMain) ||
+          Number(isMainRerun(b)) - Number(isMainRerun(a)) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
-          (trainFirst ? lift(b) - lift(a) : 0) ||
+          lift(b) - lift(a) ||
           Number(withMerges(b)) - Number(withMerges(a)) ||
           kb.front - ka.front ||
           ka.tier - kb.tier ||
@@ -627,7 +652,7 @@ export function checkQueue(db: Db) {
     if (use.merge + use.check >= limit) return { jobs: [], declined: null };
     // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
     const windowRoom = runnerQuick ? runnerQuick - (use.check - use.longCheck) : Infinity;
-    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's standby window", true));
+    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's trial", true));
     const quickWaits = candidates.some((j) => !isLong(j));
     let otherQuickRoom = 0;
     if (quickWaits) for (const o of opts.others ?? []) otherQuickRoom += quickRoom(o.limit, o.policy, await useOn(tx as unknown as Db, machineCond(o.workerId, companyId)), o.quickOnly);
@@ -722,6 +747,7 @@ export function checkQueue(db: Db) {
       .where(and(eq(tickets.projectId, job.projectId), isNotNull(tickets.mergeCommit)))
       .orderBy(desc(tickets.mergedAt))
       .limit(1);
+    if (isMainRerun(job)) return mainRerunResult(job, tip?.commit ?? null, logTail, timedOut, now);
     if (!tip?.commit || tip.commit !== job.commit) return;
     if (ok) {
       const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
@@ -731,7 +757,37 @@ export function checkQueue(db: Db) {
     const f = checkLogFacts(logTail);
     if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
     const { changed } = await setMainState(job.projectId, "red", job.commit, now);
-    if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: "main_red", summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim() });
+    // BOS-3567: the failing test files are kept with the record, so a branch failing only on them is main's fault (main-rot.ts).
+    if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RED_KIND, summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim(), detail: { projectId: job.projectId, commit: job.commit, files: failingTestFiles(logTail, job.id), jobId: job.id }, at: now });
+  }
+
+  /**
+   * BOS-3567 rule B: a re-run on main's tip of a test two tickets failed (main-rot.ts suspectMain). A test failure there sets
+   * main red with that file, so the red-main handling takes over (merges wait, nobody is sent back for it). A pass leaves main as
+   * it is and says why; so does an answer that can't tell (a time-out, a lost machine, a file it couldn't run) and a re-run of a
+   * commit main has since moved past. Main is never set green from here: the re-run tried a few files, not the whole check.
+   */
+  async function mainRerunResult(job: CheckJob, tip: string | null, logTail: string, timedOut: boolean, now: Date): Promise<void> {
+    const files = mainRerunFiles(job.command);
+    const named = files.join(", ").slice(0, 300);
+    const note = (summary: string, verdict: string) => record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RERUN_RESULT_KIND, summary, detail: { projectId: job.projectId, commit: job.commit, files, verdict, jobId: job.id }, at: now });
+    const verdict = rerunVerdict(job.exitCode, timedOut);
+    if (tip !== job.commit) return void (await note(`The re-run on main of ${named} ended (${verdict}), but main has moved on from ${job.commit.slice(0, 12)} since, so it says nothing about main now. Main's state is unchanged.`, "moved"));
+    if (verdict === "passed") return void (await note(`Main (${job.commit.slice(0, 12)}) passed a re-run of ${named}, so main stays as it was: the tickets that failed it are not failing because of main (look at their branches or the machine they ran on).`, verdict));
+    if (verdict === "unclear") return void (await note(`The re-run on main of ${named} could not tell (${job.reason ?? "no result"}). Main's state is unchanged.`, verdict));
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    // The re-run's own vitest output names files relative to their package; keep the repo paths it was asked to run that failed.
+    const named2 = failingTestFiles(logTail, job.id);
+    const hit = files.filter((f) => named2.some((n) => sameFile(f, n)));
+    const failing = hit.length ? hit : files;
+    await record(db, {
+      companyId: job.companyId,
+      ticketId: job.ticketId,
+      kind: MAIN_RED_KIND,
+      summary: `Main (${job.commit.slice(0, 12)}) fails ${named} by itself, with no merge since: it broke between merges, so main is marked red. Merges wait for its fix, and tickets failing only on it are not sent back. ${firstFailingLine(logTail) ?? ""}`.trim(),
+      detail: { projectId: job.projectId, commit: job.commit, files: failing, jobId: job.id, source: "main_rerun", changed },
+      at: now,
+    });
   }
 
   /**
@@ -990,6 +1046,21 @@ export function checkQueue(db: Db) {
     return Number.isInteger(n) && n >= 1 && n <= 20 ? n : TRAIN_UNPROVEN_CAP;
   }
 
+  /**
+   * BOS-3940: how many of the company's `capacity` check slots are free with no queued check to take them: capacity less the
+   * running jobs, less the queued ones a slot could start now (those a red main or the train hold back don't count). The merge
+   * train lets that many more members past its unproven cap (see MergeTrain.spare), since an idle slot costs nothing to use.
+   * 7 Dec 10:00: two seated members waited on GitHub, three tickets waited for a seat, and most check slots were idle.
+   */
+  async function spareSlots(companyId: string, capacity: number, now = new Date()): Promise<number> {
+    const [r] = await db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "running")));
+    const queued = (await servable(now, capacity >= 2)).filter((j) => j.companyId === companyId).length;
+    return Math.max(0, capacity - (r?.n ?? 0) - queued);
+  }
+
   /** BOS-1803: minutes a background-lane wait yields to newer ordinary work (0 = always yields). */
   const laneAge = () => laneAgeMinutes(db);
   async function setLaneAge(minutes: number): Promise<void> {
@@ -1001,5 +1072,5 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }

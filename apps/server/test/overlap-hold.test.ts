@@ -7,10 +7,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { record } from "../src/services/activity.js";
+import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -131,6 +134,42 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).not.toBe("blocked");
     expect(await released()).toEqual([`No longer held before review: ${ref(c.number)} is on main, so nothing holds this ticket any more.`]);
     expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+  });
+
+  it("a blocker's merge does not wake the held author to re-check its note, but still wakes a plain waiter (BOS-3752)", async () => {
+    // BOS-3583 was held behind four tickets and woken once per merge ("The owner acted (a ticket it is about merged)"); each run
+    // could only say "still held". The hold's own notes and the lift (return to review, or one "unblocked" wake) say it all.
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).stateNote).toContain("Held before review");
+    // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
+    const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "merged" });
+    const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, STALE_REASON)));
+
+    await ctx.db.update(tickets).set({ mergeCommit: "aaa1111", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "aaa1111" });
+    await ctx.scheduler.onTicketMerged(a.id);
+
+    // B is still held behind C: no re-check wake and its note is not marked out of date. (Its "Still held" line is posted.)
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await staleWakes(b.id)).toEqual([]);
+    expect((await row(b.id)).stateNoteStaleAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain("Still held:");
+    // The plain waiter is still asked to re-check: only the same-files hold is exempt.
+    expect(await staleWakes(w.id)).toHaveLength(1);
+
+    // The last merge lifts the hold: the one wake B gets is "unblocked", never a re-check on top of it.
+    await ctx.db.update(tickets).set({ mergeCommit: "ccc3333", mergedAt: new Date() }).where(eq(tickets.id, c.id));
+    await lineEvent(ctx.db, { id: c.id, companyId: ctx.co.company.id }, { event: "merged", commit: "ccc3333" });
+    await ctx.scheduler.onTicketMerged(c.id);
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+    expect(await staleWakes(b.id)).toEqual([]);
   });
 
   it("A sent back out of the merge line without merging: the sweep step lets B go", async () => {
@@ -278,5 +317,41 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).toBe("blocked");
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     expect(await deps(a.id)).toEqual([]);
+  });
+});
+
+// BOS-3893: a ticket whose quick check passed has sat in review longer than the 10-minute grace, so the "no agent can review"
+// sweep used to raise its owner card in the same second the same-files hold parked the ticket (and withdrew it again).
+describe('no "no agent can review" card for a ticket the same-files hold is about to park (BOS-3893)', () => {
+  const longAgo = () => new Date(Date.now() - 25 * 60_000);
+  const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.status, "open")))).filter((d) => d.question.includes("No agent can review it"));
+
+  it("ticket past the grace, no review open, sharing files with approved work: parked in Blocked, no owner card", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+
+    expect(await openCards()).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+  });
+
+  it("the same ticket with nothing ahead of it still gets its card (the hold is not a way to skip one)", async () => {
+    const b = await mk("Lonely", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("a ticket whose quick check passed a minute ago (the reviews are opening now) gets no card; one that passed 20 minutes ago does", async () => {
+    const fresh = await mk("Just passed", { stateChangedAt: longAgo() });
+    await record(ctx.db, { companyId: ctx.co.company.id, ticketId: fresh.id, kind: "check_passed_review_opened", summary: "The quick check of aaaaaaaa passed, so the reviews opened.", at: new Date(Date.now() - 60_000) });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await openCards()).toEqual([]);
+    await ctx.db.update(activity).set({ at: new Date(Date.now() - 20 * 60_000) }).where(eq(activity.ticketId, fresh.id));
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
   });
 });

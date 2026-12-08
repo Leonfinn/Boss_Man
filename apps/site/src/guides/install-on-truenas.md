@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on TrueNAS SCALE
-description: Take a TrueNAS SCALE machine to the Boss Man web page, from ready-made images: the shell, a folder on a storage pool, two files, the keys, start, and your owner account.
+seoTitle: Install Boss Man on TrueNAS SCALE, step by step
+description: Run a self-hosted AI agent team on TrueNAS SCALE: where to open the shell, what to run and how to check it worked.
 group: Start here
 order: 2
 lead: This page takes you from TrueNAS SCALE to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
@@ -12,6 +13,7 @@ Not yet confirmed on a real TrueNAS machine for this install. Choosing another m
 
 {{> install/what-you-need}}
 - TrueNAS SCALE 24.10 or newer, which already has Docker, and a storage pool to put Boss Man's folder on.
+- at least 8 GB of memory (16 GB for the default settings). Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
 ### 1. Open the shell
 
@@ -57,7 +59,7 @@ Run every later command in this folder. If you open a new shell, go back into it
 
 {{> install/make-the-keys}}
 
-For snapshots of the dataset, see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md).
+To take snapshots of the storage this folder is on (a TrueNAS dataset), see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md).
 
 ### 7. Let other computers reach it
 
