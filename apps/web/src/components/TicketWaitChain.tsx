@@ -52,13 +52,13 @@ export function TicketWaitChain({ t, chain, approved }: { t: TicketDetail; chain
         {links.map((l, i) => (
           <li key={`${l.kind}:${l.id}:${i}`} style={{ marginBottom: 2 }}>
             <a href={l.link}>{linkWords(l)}</a>
-            {!l.open && <span className="muted"> — done, so the chain stops here</span>}
+            {!l.open && <span className="muted"> — done, so the list stops here</span>}
           </li>
         ))}
       </ol>
       {chain && !chain.chainEnds && (
         <p className="muted" style={{ margin: "6px 0 0" }}>
-          The chain runs deeper still; see the <a href={`#/plan/${t.companyId}`}>Plan</a> for the whole map.
+          The list runs deeper still; see the <a href={`#/plan/${t.companyId}`}>Plan</a> for the whole picture.
         </p>
       )}
     </div>
