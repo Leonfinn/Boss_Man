@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNotNull, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
   bossCallerLabel,
@@ -18,19 +18,43 @@ import {
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
+  agyWindowKey,
   type BudgetWindow,
   type QuotaSample,
   type SyntheticQuota,
 } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
+import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
-import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runs, secretGrants, settings, tickets } from "../db/schema.js";
+import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
 type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
 type UsageReadingRow = typeof providerUsageReadings.$inferSelect;
 type PolicyRow = typeof budgetPolicies.$inferSelect;
+
+/**
+ * The one window every "last 7 days" figure on a Funding card reads (BOS-3593): the chart's calendar days in the owner's
+ * zone, oldest first, and the instant the oldest of them starts. The header, the chart, "by company", "Who used it", the
+ * "not recorded" line and the unpriced-runs line all count runs that started in `[start, now)`, so they add up. Before,
+ * the chart and header counted from local midnight 6 days back while "by company" and "Who used it" counted a rolling
+ * 7 x 24 hours, up to a day more, so a company's runs could exceed the card's own total.
+ */
+export function usageWindow(now: Date, timeZone: string, days = 7): { dates: string[]; start: Date } {
+  const [y, m, d] = dateIn(now, timeZone).split("-").map(Number) as [number, number, number];
+  const dates = Array.from({ length: days }, (_, i) => new Date(Date.UTC(y, m - 1, d - (days - 1 - i))).toISOString().slice(0, 10));
+  // The first instant whose local date is the oldest chart day, found by bisection on the date (a 23- or 25-hour DST day
+  // and half-hour zones come out right). `now - (days + 1)` days is always an earlier date; `now` is on or after it.
+  let lo = Math.floor((now.getTime() - (days + 1) * 86_400_000) / 1000) * 1000;
+  let hi = Math.floor(now.getTime() / 1000) * 1000;
+  while (hi - lo > 1000) {
+    const mid = lo + Math.floor((hi - lo) / 2000) * 1000;
+    if (dateIn(new Date(mid), timeZone) < dates[0]!) lo = mid;
+    else hi = mid;
+  }
+  return { dates, start: new Date(hi) };
+}
 
 /**
  * A run's tokens, all four kinds (BOS-3425). A card's token figure must include cache reads and cache writes, or it
@@ -210,8 +234,8 @@ function toWindow(p: PolicyRow, source: FundingRow | undefined): BudgetWindow {
 /**
  * Runs inside a budget policy's window whose model has no price, so their cost is not counted (BOS-3382). A cap that
  * only sums priced runs would otherwise read "ok" for an agent on an unpriced model, which can never trip it. A run is
- * unpriced when its own end check says `skipped:no_list_price` (the same rule the Funding card's `unpricedRuns` uses,
- * BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
+ * unpriced when its own end check is the shared no-list-price marker (`isUnpricedCheck`, BOS-3381; the same rule the
+ * Funding card's `unpricedRuns` uses, BOS-3377). Scope follows the policy: company by the run's company, project by the run's ticket's project, agent by the
  * run's agent, instance by every run. A policy tied to a funding source counts only that source's runs, by the account the
  * run itself records (`servedBy`: its own account, else its cost rows), the same reader every money figure uses (BOS-3390),
  * not the agent's "Paid from" setting, which is where its NEXT run goes.
@@ -236,7 +260,7 @@ export async function unpricedRunsInScope(db: Db, p: PolicyRow, window: BudgetWi
       and(
         ...(after ? [after] : []),
         ...(before ? [before] : []),
-        eq(runs.costCheck, "skipped:no_list_price"),
+        eq(runs.costCheck, NO_LIST_PRICE_CHECK),
         ...(scope ? [scope] : []),
         ...(p.fundingSourceId ? [servedBy(p.fundingSourceId)] : []),
       ),
@@ -602,12 +626,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
    * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
-  async function notRecordedRuns(id: string, since: Date) {
+  async function notRecordedRuns(id: string, since: Date, now: Date) {
     const [row] = await db
       .select({ runs: count(), ...runTokensExpr() })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .where(and(gte(runs.startedAt, since), notRecorded(), eq(agents.fundingSourceId, id)));
+      .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, id)));
     return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
   }
 
@@ -655,17 +679,44 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
       return row!;
     },
 
+    /**
+     * BOS-3379: one Google source (Antigravity terms 6(c)). A save that would make a source Google (a create, or an
+     * edit to provider google) takes one lock, re-checks under it and writes in the same transaction, so two saves at
+     * once give one source and one refusal. A partial unique index can't do it: Postgres refuses to name an enum value
+     * in the release that adds it. Returns the existing source's name when it refuses, else the saved row.
+     */
+    async saveGoogle(
+      save: { create: typeof fundingSources.$inferInsert } | { id: string; patch: Partial<typeof fundingSources.$inferInsert> },
+    ): Promise<{ other: string } | { row: typeof fundingSources.$inferSelect }> {
+      return db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"funding_sources_one_google"}))`);
+        const others = await tx.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources).where(eq(fundingSources.provider, "google"));
+        const other = others.find((o) => !("id" in save) || o.id !== save.id);
+        if (other) return { other: other.name } as const;
+        if ("create" in save) {
+          const [row] = await tx.insert(fundingSources).values(save.create).returning();
+          return { row: row! } as const;
+        }
+        const [row] = await tx.update(fundingSources).set(save.patch).where(eq(fundingSources.id, save.id)).returning();
+        return { row: row! } as const;
+      });
+    },
+
     /** Deletes a source with no history; agents on it fall back to none. Null: unknown id. */
     async remove(id: string) {
-      const [source] = await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, id));
+      const [source] = await db.select({ id: fundingSources.id, provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, id));
       if (!source) return null;
       // Both tables cascade, so deleting would silently erase them.
       const [costs] = await db.select({ n: count() }).from(costEvents).where(eq(costEvents.fundingSourceId, id));
       // Synthetic's hold samples (BOS-852) are copies of readings Synthetic still has, not history only Boss Man holds.
-      const [samples] = await db
-        .select({ n: count() })
-        .from(quotaSamples)
-        .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
+      // So are Google's (BOS-3379): agy's usage report keeps them, and removing the source is how the owner turns it off.
+      const [samples] =
+        source.provider === "google"
+          ? [{ n: 0 }]
+          : await db
+              .select({ n: count() })
+              .from(quotaSamples)
+              .where(and(eq(quotaSamples.fundingSourceId, id), notInArray(quotaSamples.window, Object.values(SYNTHETIC_WINDOWS))));
       if (costs!.n + samples!.n > 0) return "has_history" as const;
       const [agentsOn] = await db.select({ n: count() }).from(agents).where(eq(agents.fundingSourceId, id));
       await db.delete(fundingSources).where(eq(fundingSources.id, id));
@@ -706,11 +757,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
-        notRecorded: await notRecordedRuns(id, new Date(now.getTime() - 7 * 86_400_000)),
+        notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
-        byCompany: await this.byCompany(id, now),
-        whoUsedIt: await this.whoUsedIt(id, now),
-        unpricedRuns: await this.unpricedRuns(id, now),
+        byCompany: await this.byCompany(id, now, 7, timeZone),
+        whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
+        unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -729,28 +780,16 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     /**
-     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377). The
-     * card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full bar
-     * (BOS-3208 never guesses a price). A run is unpriced when its own end check says `skipped:no_list_price`; the source
-     * is the one its cost events name, or the agent's source for a run with no cost event (a tokens-only run).
+     * Runs this source paid for in the last `days` whose model has no price, so their cost is not counted (BOS-3377).
+     * The card says so ("78 runs, no price known for kimi-k3.1-pro: cost not counted") instead of a bare $0.00 and a full
+     * bar (BOS-3208 never guesses a price). Read from the one `pricedCoverage` rule (BOS-3381), so the card can't hold a
+     * copy of "which runs are unpriced" that disagrees with the spend page: the source is the account that served the run
+     * (`servedBy`), the same rule the daily bars use.
      */
-    async unpricedRuns(id: string, now = new Date(), days = 7) {
-      const since = new Date(now.getTime() - days * 86_400_000);
-      const rows = await db
-        .select({ model: runs.model, input: runs.inputTokens, output: runs.outputTokens })
-        .from(runs)
-        .leftJoin(agents, eq(agents.id, runs.agentId))
-        .where(
-          and(
-            gte(runs.startedAt, since),
-            lt(runs.startedAt, now),
-            eq(runs.costCheck, "skipped:no_list_price"),
-            sql`(${runs.id} in (select ${costEvents.runId} from ${costEvents} where ${costEvents.fundingSourceId} = ${id} and ${costEvents.runId} is not null) or (${agents.fundingSourceId} = ${id} and ${runs.id} not in (select ${costEvents.runId} from ${costEvents} where ${costEvents.runId} is not null)))`,
-          ),
-        );
-      if (!rows.length) return { runs: 0, models: [] as string[], tokens: 0 };
-      const models = [...new Set(rows.map((r) => r.model ?? "unknown model"))].sort();
-      return { runs: rows.length, models, tokens: rows.reduce((n, r) => n + Number(r.input ?? 0) + Number(r.output ?? 0), 0) };
+    async unpricedRuns(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
+      const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
+      return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
     },
 
     /**
@@ -759,15 +798,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * owner's local days (e.g. BST in a UK summer), since that's how Claude's limits are shown.
      */
     async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7) {
-      // Calendar dates in that zone; 8 days back covers the oldest one whatever the offset.
-      const [y, m, d] = dateIn(now, timeZone).split("-").map(Number) as [number, number, number];
-      const dates = Array.from({ length: days }, (_, i) => new Date(Date.UTC(y, m - 1, d - (days - 1 - i))).toISOString().slice(0, 10));
-      const since = new Date(now.getTime() - (days + 1) * 86_400_000);
+      // Calendar dates in that zone and the instant the oldest starts: the one window all the card's figures read (BOS-3593).
+      const { dates, start: since } = usageWindow(now, timeZone, days);
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
         .from(runs)
-        .where(and(gte(runs.startedAt, since), servedBy(id)));
-      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)));
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
+      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       // `tokens` is all four kinds (BOS-3425); `inputTokens`/`outputTokens` are kept for older readers.
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, tokens: ZERO_TOKENS(), inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -791,17 +828,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * This source's use over the last 7 days, per company: runs and tokens (a subscription's measure)
      * and money from its cost events. The company is the one whose agent did the work.
      */
-    async byCompany(id: string, now = new Date(), days = 7) {
-      const since = new Date(now.getTime() - days * 86_400_000);
+    async byCompany(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window, so the companies add up to the header (BOS-3593)
       const used = await db
         .select({ companyId: runs.companyId, runs: count(), ...runTokensExpr() })
         .from(runs)
-        .where(and(gte(runs.startedAt, since), servedBy(id)))
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)))
         .groupBy(runs.companyId);
       const money = await db
         .select({ companyId: costEvents.companyId, micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)` })
         .from(costEvents)
-        .where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)))
+        .where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)))
         .groupBy(costEvents.companyId);
       const ids = [...new Set([...used.map((u) => u.companyId), ...money.map((m) => m.companyId)])];
       const names = ids.length ? await db.select({ id: companies.id, name: companies.name }).from(companies) : [];
@@ -829,11 +866,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, from their cost rows, by what made
      * the call, and kept out of the agent and project splits so no agent looks like it spent them.
      */
-    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
-      const since = new Date(now.getTime() - days * 86_400_000);
+    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, now));
-      const runWhere = and(gte(runs.startedAt, since), lt(runs.startedAt, now), servedBy(id));
+      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now));
+      const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id));
       // Spend as before: every cost row on the source, Boss Man's own calls included (they are part of the total).
       const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
       const totalMicros = Number(spend?.micros ?? 0);
@@ -984,6 +1021,47 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
           })),
         )
         .returning();
+    },
+
+    /**
+     * BOS-3379: a runner's reading of Google's agy. Sets the Google source's sign-in state and, when signed in, stores
+     * what is left per model group as quota samples (`gemini.five_hour`, used = 1 - left), so the card, the forecast and
+     * the hold read them like any subscription's windows. Nothing is stored when the reading couldn't be taken: the
+     * card then says "unknown since", never a figure. Returns the state before and after, and whether this reading is a
+     * lapse (the sign-in card's trigger), or null with no Google source.
+     *
+     * The sign-in lives on each runner's own volume, and each company has its own runner, so the state is kept per
+     * runner (what the scheduler holds a company's Google work on) and the owner-wide source shows "signed in" while
+     * any runner is. Funding sources are the owner's, not a company's: there is one Google source for every company.
+     */
+    async recordAntigravity(runnerId: string, reading: { signedIn: boolean | "unknown"; windows: Array<{ group: string; window: string; remainingFraction: number; resetsAt: string | null }>; readAt: string; ownerSignedOut?: boolean }, tx: Db = db) {
+      const [source] = await tx.select().from(fundingSources).where(eq(fundingSources.provider, "google")).limit(1);
+      if (!source) return null;
+      const readAt = new Date(reading.readAt);
+      const at = Number.isNaN(readAt.getTime()) ? new Date() : readAt;
+      const state = reading.signedIn === true ? "signed_in" : reading.signedIn === false ? "signed_out" : "unknown";
+      // A lapse is this runner going from signed in to signed out without the owner's Sign out. Not one: the first
+      // sign-in (its timer reads "not signed in" before the code is pasted), a second reading after a lapse, and the
+      // owner's own Sign out. "unknown" (a reading that failed) between signed in and signed out still counts when
+      // Google's allowance was ever read, which only a signed-in agy gives.
+      const [prev] = await tx.select({ state: runners.agySigninState }).from(runners).where(eq(runners.id, runnerId));
+      const wasIn = prev?.state === "signed_in" || (prev?.state === "unknown" && (await tx.select({ id: quotaSamples.id }).from(quotaSamples).where(eq(quotaSamples.fundingSourceId, source.id)).limit(1)).length > 0);
+      const lapsed = reading.signedIn === false && reading.ownerSignedOut !== true && wasIn;
+      await tx.update(runners).set({ agySigninState: state, agySigninCheckedAt: at }).where(eq(runners.id, runnerId));
+      const [elsewhere] = state === "signed_in" ? [] : await tx.select({ id: runners.id }).from(runners).where(and(eq(runners.agySigninState, "signed_in"), sql`${runners.id} <> ${runnerId}`)).limit(1);
+      await tx.update(fundingSources).set({ signinState: elsewhere ? "signed_in" : state, signinCheckedAt: at }).where(eq(fundingSources.id, source.id));
+      if (reading.signedIn === true && reading.windows.length) {
+        const samples: QuotaSample[] = reading.windows.map((w) => ({
+          provider: "google",
+          window: agyWindowKey(w),
+          utilization: Math.min(Math.max(1 - w.remainingFraction, 0), 1),
+          resetsAt: w.resetsAt ? new Date(w.resetsAt) : null,
+          status: w.remainingFraction <= 0 ? "rejected" : null,
+          overageInUse: false,
+        }));
+        await this.recordQuota(source.id, samples, at, tx);
+      }
+      return { source, before: source.signinState, after: state, lapsed };
     },
 
     /** Raw adapter payloads straight from the runner. */

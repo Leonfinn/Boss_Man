@@ -5,6 +5,7 @@ import { and, asc, eq, gte, inArray, isNotNull, lte, ne, or, sql } from "drizzle
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
+import { pricedCoverage } from "./cost-check.js";
 
 const DAY = 86_400_000;
 /** Durations for the critical path and the tail flag come from this window, whatever the scorecard's window is. */
@@ -228,7 +229,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         if (c === undefined) continue;
         allCycles.push(c);
         const role = roleOf(r.assigneeAgentId);
-        if (role) cyclesByRole.set(role, [...(cyclesByRole.get(role) ?? []), c]);
+        if (role) (cyclesByRole.get(role) ?? cyclesByRole.set(role, []).get(role)!).push(c);
       }
       const company90 = spread(allCycles);
       const trusted = company90.samples >= MIN_SAMPLES;
@@ -253,7 +254,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         const role = roleOf(r.assigneeAgentId);
         if (!role) continue;
         const k = cellKey(role, r.size!);
-        cells.set(k, { role, size: r.size!, rows: [...(cells.get(k)?.rows ?? []), r] });
+        (cells.get(k) ?? cells.set(k, { role, size: r.size!, rows: [] }).get(k)!).rows.push(r);
       }
       const cycleList = (rows: typeof sizedRows) => rows.flatMap((r) => (cycleOf.has(r.id) ? [cycleOf.get(r.id)!] : []));
       const sizes: SizeRow[] = [...cells.values()]
@@ -327,7 +328,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
             const k = r.agentId ? key(r.agentId) : null;
             if (!k) continue;
             keys.add(k);
-            m.set(k, [...(m.get(k) ?? []), r]);
+            (m.get(k) ?? m.set(k, []).get(k)!).push(r);
           }
           return m;
         };
@@ -356,10 +357,19 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const ticketIds = [...new Set(assigned.map((a) => a.ticketId!))];
       const allAssigned = ticketIds.length ? await db.select({ ticketId: activity.ticketId, at: activity.at }).from(activity).where(and(inArray(activity.ticketId, ticketIds), eq(activity.kind, "assigned"))).orderBy(asc(activity.at)) : [];
       const ticketRuns = ticketIds.length ? await db.select({ ticketId: runs.ticketId, agentId: runs.agentId, startedAt: runs.startedAt }).from(runs).where(inArray(runs.ticketId, ticketIds)).orderBy(asc(runs.startedAt)) : [];
+      // BOS-3727: looked up per ticket, not scanned across every ticket's rows for each assignment (a 1 s event-loop stall on 5 Dec).
+      const assignsOf = new Map<string, Date[]>();
+      for (const x of allAssigned) assignsOf.set(x.ticketId!, [...(assignsOf.get(x.ticketId!) ?? []), x.at]);
+      const runsOf = new Map<string, typeof ticketRuns>();
+      for (const r of ticketRuns) {
+        const list = runsOf.get(r.ticketId!);
+        if (list) list.push(r);
+        else runsOf.set(r.ticketId!, [r]);
+      }
       for (const a of assigned) {
         // The assignee's first run after the assignment and before the next one.
-        const end = allAssigned.find((x) => x.ticketId === a.ticketId && x.at > a.at)?.at;
-        const run = ticketRuns.find((r) => r.ticketId === a.ticketId && r.startedAt >= a.at && (!end || r.startedAt < end));
+        const end = assignsOf.get(a.ticketId!)?.find((at) => at > a.at);
+        const run = runsOf.get(a.ticketId!)?.find((r) => r.startedAt >= a.at && (!end || r.startedAt < end));
         const to = roleOf(run?.agentId);
         if (run && to) add(roleOf(a.agentId) ?? "owner", to, "assign", run.startedAt.getTime() - a.at.getTime());
       }
@@ -442,6 +452,9 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
 
       // The whole team over the same window: a company-wide middle time can't be summed from the roles.
       const overall = stats(done, flagRows.length, answeredRows.length, answeredRows.filter((x) => x.answer !== x.recommended).length, () => true);
+      // BOS-3381: how much of the cost behind the finished tickets has a price, so a cost-per-done figure never reads
+      // as complete when some of those runs have no price. The runs are the ones on the window's finished tickets.
+      const costCoverage = windowIds.length ? await pricedCoverage(db, inArray(runs.ticketId, windowIds)) : { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [] as string[], unpricedTokens: 0 };
       // ----- Week by week: the last 8 whole weeks (Monday 00:00 UTC), oldest first, then the part-week so far -----
       const dow = (t.getUTCDay() + 6) % 7;
       const thisMonday = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) - dow * DAY;
@@ -484,7 +497,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
         return times ? [{ id: r.id, ref: ticketRef(company?.prefix, r.number), title: r.title, times }] : [];
       });
       const stateWaits = { ...whereTicketsWait(timed), timed: timed.length, leftOut: waitRows.length - timed.length };
-      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits };
+      return { days, since: since.toISOString(), costBasis, trend, overall, byRole, byAgent, handoffs, features: featureRows, sizes, sizeNotes, sizeExamples: examples, stateWaits, pricedCoverage: costCoverage };
     },
     /** The scorecard plus `previous`: the whole team's figures and the handoffs for the same length of time just before (as the retro builds its earlier period). */
     async scorecardWithPrevious(companyId: string, days: number) {

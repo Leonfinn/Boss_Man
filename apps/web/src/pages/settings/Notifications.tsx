@@ -353,7 +353,7 @@ function SettingsForm() {
       <h2 id="notify-settings-h" style={{ fontSize: 17, fontWeight: 600 }}>
         How you're told
       </h2>
-      <MoreAbout lead="Choose how loudly Boss Man tells you about things, and whether it reaches your phone.">
+      <MoreAbout section="How you're told" lead="Choose how loudly Boss Man tells you about things, and whether it reaches your phone.">
         <li>Notes stay in this feed.</li>
         <li>Flags, pages and asks also show as browser notifications while Boss Man is open in a background tab. Turn these on with "Turn on browser notifications" at the top of this page.</li>
         <li>In quiet hours, each notification is one step quieter: pages and asks become flags, and flags become notes.</li>
@@ -386,7 +386,7 @@ function SettingsForm() {
 
       <div className="field" style={{ maxWidth: 260 }}>
         <label htmlFor="agent-cap">Per agent, per hour, before the rest become notes</label>
-        <input id="agent-cap" type="number" min={1} max={100} required value={form.cap} onChange={(e) => set({ cap: Number(e.target.value) })} />
+        <input id="agent-cap" type="number" min={1} max={100} required value={form.cap} onChange={(e) => set({ cap: e.target.value === "" ? ("" as unknown as number) : Number(e.target.value) })} />
       </div>
 
       <fieldset style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 10 }}>

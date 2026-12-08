@@ -161,6 +161,40 @@ describe("merges waiting", () => {
     expect(after.systemState).toBe("in_progress");
     expect(after.wipHeldAt).toBeNull();
   });
+
+  // BOS-3956: a no-code ticket never takes a merge seat, so a long merge line must not idle its agent (seen 7 Dec: 3 to 12 hours).
+  it("lets a no-code Ready ticket start on every path while a code ticket stays held", async () => {
+    const c = (ctx = await setup());
+    await c.set({ holdStartsMergesWaiting: 2 });
+    await c.approved(3);
+    const code = await c.ticket("ready");
+    const noCode = await c.ticket("ready", { noCode: true });
+    // The Ready pick-up and the idle-slot fill ask canStartNow; the move asks agentWipHold.
+    expect(await canStartNow(c.db, await c.row(code.id))).toBe(false);
+    expect(await canStartNow(c.db, await c.row(noCode.id))).toBe(true);
+    expect((await c.start(code.id)).held).toBe("Held: 3 merges waiting (limit 2). It starts by itself when the line is shorter.");
+    const r = await c.start(noCode.id);
+    expect(r.held).toBeNull();
+    expect(r.ticket.systemState).toBe("in_progress");
+    expect((await c.row(code.id)).systemState).toBe("ready");
+    // The wake path: a no-code ticket assigned while the line is long starts on its wake; the code one still waits.
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, noCode.id));
+    const woken = await c.ticket("ready", { noCode: true });
+    await c.scheduler.wake({ agentId: c.worker.id, ticketId: woken.id, reason: "assigned", note: "Please start." });
+    await c.scheduler.tick();
+    expect((await c.row(woken.id)).systemState).toBe("in_progress");
+    expect((await c.row(woken.id)).wipHeldAt).toBeNull();
+  });
+
+  it("holds a no-code ticket for the cards-need-you limit, which it can still raise", async () => {
+    const c = (ctx = await setup());
+    await c.set({ holdStartsMergesWaiting: 2, holdStartsOwnerWaiting: 1 });
+    await c.approved(3);
+    await c.ownerCards(1);
+    const noCode = await c.ticket("ready", { noCode: true });
+    expect((await c.start(noCode.id)).held).toMatch(/^Held: 1 needs you|^Held: .*\(limit 1\)/);
+    expect((await c.row(noCode.id)).systemState).toBe("ready");
+  });
 });
 
 describe("quick checks queued", () => {

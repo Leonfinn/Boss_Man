@@ -99,7 +99,7 @@ describe("tool servers (MCP)", () => {
     for (const secretEnv of ["GIT_TOKEN", "GITHUB_TOKEN", "GITHUB_TOKEN_WORK", "GH_TOKEN", "GITEA_TOKEN", "GIT_PASSWORD"]) {
       const r = await c.req("POST", url, { ...good, secretEnv });
       expect(r.statusCode, secretEnv).toBe(400);
-      expect(r.json().message, secretEnv).toBe("secretEnv: That is the git login, which agents may never hold. Give the tool server its own token.");
+      expect(r.json().message, secretEnv).toBe("That is the git login, which agents may never hold. Give the tool server its own token.");
     }
     expect((await c.req("GET", url)).json()).toEqual([]);
     // A name that only contains a token name is an ordinary secret.
@@ -124,7 +124,7 @@ describe("tool servers (MCP)", () => {
     const url = `/api/companies/${c.company.id}/mcp-servers`;
     expect((await c.req("POST", url, { ...good, name: " Scrapling " })).json().name).toBe("scrapling");
     expect((await c.req("GET", url)).json()[0].secretGranted).toBe(false);
-    expect((await c.req("POST", url, { ...good, name: "my server" })).json().message).toBe("name: Use lower-case letters, digits and hyphens, starting with a letter (32 characters at most).");
+    expect((await c.req("POST", url, { ...good, name: "my server" })).json().message).toBe("Use lower-case letters, digits and hyphens, starting with a letter (32 characters at most).");
   });
 
   it("creates, lists, refuses a duplicate name and deletes", async () => {

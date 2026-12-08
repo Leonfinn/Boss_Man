@@ -1,5 +1,5 @@
 // Projects, boards, tickets, dependencies and objectives (Phase 3, R16–R18, R25).
-import { and, asc, desc, eq, exists, inArray, isNull, or, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNotNull, isNull, or, ne, sql, type SQL } from "drizzle-orm";
 
 /** BOS-2166: how many of the newest done tickets the board sends unless it asks for all of them. */
 export const BOARD_DONE_LIMIT = 50;
@@ -15,7 +15,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, boardWatchEnd, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -24,7 +24,7 @@ import { passedReviewTickets, REVIEW_REASON, reviewWaits } from "./review-kinds.
 import { PHASE_LABEL, type MergePhase } from "./merge-queue.js";
 import { goLiveNote, openUpdateCards } from "./go-live-note.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
-import { addTicketDependency, doneLinkRefusal, openBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
+import { addTicketDependency, doneLinkRefusal, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { derivedSignoff } from "./signoff.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
@@ -32,9 +32,10 @@ import { fixesLiveProblem } from "./decisions.js";
 import { hiddenWhileRechecked } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, queuedBehindByTicket, readWipLimits, wipExemptKind } from "./agent-wip.js";
 import { closeWaits, describeWait, type ResolvedWait } from "./event-waits.js";
-import { agents, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
+import { agents, checkJobs, companies, decisions, engagements, eventWaits, features, keyResults, milestones, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes, watchdogFlags, workflowColumns } from "../db/schema.js";
 import { baselineRefusal } from "./hand-offs.js";
 import { looksStuck, type StuckFlag } from "./board-stuck.js";
+import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
 import { workingHoursNotes } from "./working-hours-note.js";
@@ -363,6 +364,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const missing = [...wantedIds].filter((x) => !sent.has(x));
       const byId = new Map<string, typeof tickets.$inferSelect>(rows.map((r) => [r.t.id, r.t]));
       if (missing.length) for (const t of await db.select().from(tickets).where(inArray(tickets.id, missing))) byId.set(t.id, t);
+      // BOS-3568: a blocker that merged once and was approved again still holds a link "until merged" (openBlockers), so the
+      // card names it instead of showing "no blocker recorded".
+      const remerging = await remergingBlockers(db, [...new Set(deps.flatMap((d) => (d.blockerTicketId && d.until === "merged" ? [d.blockerTicketId] : [])))].flatMap((id) => (byId.get(id) ? [byId.get(id)!] : [])));
+      const linkOpen = (d: typeof ticketDependencies.$inferSelect) => !!d.blockerTicketId && !linkFinished({ blockerId: d.blockerTicketId, ticketState: byId.get(d.blockerTicketId)?.systemState ?? null, mergeCommit: byId.get(d.blockerTicketId)?.mergeCommit ?? null, until: d.until }, remerging);
       const fids = [...new Set(rows.map((r) => r.t.featureId).filter((x): x is string => !!x))];
       const featureTitle = new Map((fids.length ? await db.select({ id: features.id, title: features.title }).from(features).where(inArray(features.id, fids)) : []).map((f) => [f.id, f.title]));
       // A ticket in review waits on the owner while the sign-off decision raised after an agent's approval is open (review.approve).
@@ -534,9 +539,54 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         : [];
       const heldFor = (t: typeof tickets.$inferSelect) => heldWakes.find((h) => h.ticketId === t.id) ?? (t.assigneeAgentId ? heldWakes.find((h) => h.agentId === t.assigneeAgentId) : undefined);
       const heldByAgent = (t: typeof tickets.$inferSelect) => !heldWakes.some((h) => h.ticketId === t.id) && !!(t.assigneeAgentId && heldWakes.some((h) => h.agentId === t.assigneeAgentId));
+      // BOS-3531: an In progress ticket with no live run can usually say why it is idle. Two reasons the server alone knows:
+      // held by a server/runner update (a queued or deferred wake whose reason is an update hold), and waiting to be woken
+      // after a failed check (its newest check job failed and no live run has picked it back up). Every other case is the
+      // card's own (plan, agent busy, quota, working hours), so this field is null and the card falls back to those.
+      // The exact status_reason a wake carries while a server/runner update or the owner's wrap-up holds it (maintenance.ts).
+      const updateHoldReasons = [HOLD_REASON, WRAPUP_HOLD_REASON];
+      const inProgressNoRun = rows.filter((r) => r.t.systemState === "in_progress");
+      const updateHoldIds = new Set<string>();
+      {
+        const ids = inProgressNoRun.map((r) => r.t.id);
+        if (ids.length) {
+          const held = await db
+            .select({ ticketId: wakes.ticketId, agentId: wakes.agentId, statusReason: wakes.statusReason })
+            .from(wakes)
+            .where(and(inArray(wakes.ticketId, ids), inArray(wakes.status, ["queued", "deferred"]), inArray(wakes.statusReason, updateHoldReasons)));
+          const owners = new Map(inProgressNoRun.map((r) => [r.t.id, r.t.assigneeAgentId]));
+          for (const h of held) {
+            const onTicket = h.ticketId && ids.includes(h.ticketId) ? h.ticketId : null;
+            const onAssignee = [...owners].find(([, a]) => a && a === h.agentId)?.[0] ?? null;
+            if (onTicket) updateHoldIds.add(onTicket);
+            else if (onAssignee) updateHoldIds.add(onAssignee);
+          }
+        }
+      }
+      const failedCheckIds = new Set<string>();
+      {
+        const ids = inProgressNoRun.map((r) => r.t.id);
+        if (ids.length) {
+          // Newest non-merge check job per ticket; a failed one with nothing newer queued/running/passed is "waiting after a failed check".
+          const jobs = await db
+            .select({ ticketId: checkJobs.ticketId, state: checkJobs.state, queuedAt: checkJobs.queuedAt })
+            .from(checkJobs)
+            .where(and(inArray(checkJobs.ticketId, ids), ne(checkJobs.kind, "merge")))
+            .orderBy(desc(checkJobs.queuedAt));
+          const newest = new Map<string, (typeof jobs)[number]>();
+          for (const j of jobs) if (!newest.has(j.ticketId)) newest.set(j.ticketId, j);
+          for (const [id, j] of newest) if (j.state === "failed") failedCheckIds.add(id);
+        }
+      }
+      // A live run means the agent has come back to it, so the update-hold/failed-check lines only show with no run.
+      const idleReasonFor = (id: string, hasRun: boolean): "update_hold" | "failed_check" | null => {
+        if (hasRun) return null;
+        if (updateHoldIds.has(id)) return "update_hold";
+        if (failedCheckIds.has(id)) return "failed_check";
+        return null;
+      };
       const hoursNotes = await workingHoursNotes(db, rows.filter((r) => r.t.systemState === "backlog" || r.t.systemState === "ready" || r.t.systemState === "in_progress").map((r) => ({ id: r.t.id, assigneeAgentId: r.t.assigneeAgentId })), now());
       const blocker = (id: string | null) => (id ? byId.get(id) : undefined);
-      const doneIds = new Set([...byId.values()].filter((t) => t.systemState === "done").map((t) => t.id));
       // BOS-2911: a Ready ticket whose assignee is at their in-progress limit says which tickets it is queued behind (the same rule the watchdog uses).
       const readyRows = rows.filter((r) => r.t.systemState === "ready" && r.t.assigneeAgentId).map((r) => r.t);
       const [prefixRow] = readyRows.length ? await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, p.companyId)) : [];
@@ -580,11 +630,14 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         // When the earliest of those runs began, so the card can say how long the work has been going.
         workingSince: everyLive.filter((l) => about(l).has(t.id)).map((l) => l.startedAt).sort((a, b) => a.getTime() - b.getTime())[0]?.toISOString() ?? null,
         // A blocker task already done no longer holds the card up.
-        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && !(d.blockerTicketId && (doneIds.has(d.blockerTicketId) || (d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)))).map((d) => ({ ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: blocker(d.blockerTicketId)?.title ?? null, ticketNumber: blocker(d.blockerTicketId)?.number ?? null, ticketState: blocker(d.blockerTicketId)?.systemState ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId })),
+        blockedBy: deps.filter((d) => d.blockedTicketId === t.id && (!d.blockerTicketId || linkOpen(d))).map((d) => ({ ticketId: d.blockerTicketId, until: d.blockerTicketId ? d.until : null, ticketTitle: blocker(d.blockerTicketId)?.title ?? null, ticketNumber: blocker(d.blockerTicketId)?.number ?? null, ticketState: blocker(d.blockerTicketId)?.systemState ?? null, engagementId: d.blockerEngagementId, decisionId: d.blockerDecisionId })),
         // Why an in-progress ticket doesn't count towards a WIP limit (BOS-1172); null when it counts.
-        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && !!d.blockerTicketId && !doneIds.has(d.blockerTicketId) && !(d.until === "merged" && !!blocker(d.blockerTicketId)?.mergeCommit)), busyOn(t)?.id ?? null) : null,
+        wipExempt: t.systemState === "in_progress" ? wipExemptKind(t, deps.some((d) => d.blockedTicketId === t.id && linkOpen(d)), busyOn(t)?.id ?? null) : null,
         // BOS-1908: the ticket this one's agent is running instead ("Agent busy on BOS-N"), and the one marked Next up in Ready.
         ownCheck: ownCheck.has(t.id),
+        // BOS-3531: an In progress ticket with no run going may have a reason only the server knows (an update hold, or
+        // waiting after a failed check). Sent only when there is one: a field on every card would grow the 10 s refresh.
+        ...(t.systemState === "in_progress" && idleReasonFor(t.id, everyLive.some((l) => about(l).has(t.id))) ? { idleReason: idleReasonFor(t.id, everyLive.some((l) => about(l).has(t.id)))! } : {}),
         busyOnTicketId: t.systemState === "in_progress" ? (busyOn(t)?.id ?? null) : null,
         busyOnNumber: t.systemState === "in_progress" ? (busyOn(t)?.number ?? null) : null,
         nextUp: t.systemState === "ready" && !!t.nextUpAt,
@@ -604,11 +657,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
-        // BOS-3119: also on a split-out check ticket, so its card names its watch end beside what it waits for.
-        watchEndsAt: (() => {
-          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          return (t.mergeCommit ? watchEndsAt(t) : parent?.mergeCommit ? watchEndsAt(parent) : undefined)?.toISOString() ?? null;
-        })(),
+        // BOS-3119 / BOS-3949: also on a split-out check ticket, shared with the tickets MCP tool (boardWatchEnd) so Board and agents can't disagree.
+        watchEndsAt: boardWatchEnd(t, t.checksTicketId ? byId.get(t.checksTicketId) : undefined).endsAt?.toISOString() ?? null,
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),

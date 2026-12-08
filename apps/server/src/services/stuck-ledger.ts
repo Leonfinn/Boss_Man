@@ -90,6 +90,12 @@ export type ExpectRule = {
   act?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<ActResult>;
   /** Minutes Boss Man's own step has to take effect (default 5). */
   graceMin?: number;
+  /**
+   * BOS-3714: a cause Boss Man already records that explains the wait and has its own end (an agent busy with a run inside
+   * its time limit, an update inside its own end time, a used-up account with its own alert). The deadline moves to `until`
+   * and nothing is raised; at `until` the rule is judged again, so a cause that outlives its own end still raises.
+   */
+  knownCause?: (db: Db, row: ExpectRow, ctx: RuleCtx) => Promise<{ cause: string; until: Date } | null>;
   /** BOS-3248: after the fault is raised, the owner-facing part (a backed status line in their chat), where the owner is the one waiting. Never throws into the pass. */
   afterRaise?: (db: Db, row: ExpectRow, card: { id: string }, now: Date) => Promise<void>;
   /** BOS-3248: the key of an open fault this one joins (one fault per hold), or null to use its own key. */
@@ -164,7 +170,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
-  // Design 6, the adapter: an update wait (DR-072, update-waits.ts) past its own expected end. Read from activeWaits() each
+  // Design 6, the adapter: an update wait (DR-072, update-waits.ts) still on past its own end (BOS-3714: not its expected time). Read from activeWaits() each
   // pass, never copied: the wait's rows are already stored, so a restart keeps every `since`.
   "update-wait-overdue": {
     dueAfterMin: 0,
@@ -181,7 +187,7 @@ export const EXPECT_RULES: Record<ExpectKind, ExpectRule> = {
     faultKey: (row) => `update-wait:${(row.subjectRef as WaitRef).waitKind}:${(row.subjectRef as WaitRef).since}`,
     async words(_db, row) {
       const ref = row.subjectRef as WaitRef;
-      return `The ${ref.forUpdate === "none" ? "" : `${ref.forUpdate} `}update has waited since ${hhmm(row.startedAt)} for ${ref.waitingOn}; it was expected to be done by ${hhmm(row.dueAt)}.`;
+      return `The ${ref.forUpdate === "none" ? "" : `${ref.forUpdate} `}update has waited since ${hhmm(row.startedAt)} for ${ref.waitingOn}; it should have gone ahead or ended by itself by ${hhmm(row.dueAt)}.`;
     },
     clearWhen: (row) => ({ kind: "updateWaitGone", waitKind: (row.subjectRef as WaitRef).waitKind, since: (row.subjectRef as WaitRef).since }),
   },
@@ -327,6 +333,8 @@ const QUEUED_RECEIPT_MIN = 10;
 /** Outcomes of a run that never really started (sweeps.ts neverStartedRuns, a launch error). */
 const START_FAILED_OUTCOME = /never started|could not start|failed to start|start failed/i;
 const SUPERSEDED = "replaced by a newer wake for the same ticket";
+/** BOS-3714: past an update wait's own end, the minutes the sweep that ends it has before the wait counts as not ended. */
+export const WAIT_END_GRACE_MS = 5 * 60_000;
 
 /** alert-clearing.ts expectationMet: why the card can go (its rule's `met`), or null while the wait is still not over. */
 export async function expectationMetReason(db: Db, expectationId: string, now: Date, waits?: () => Promise<ActiveWait[]>): Promise<string | null> {
@@ -426,7 +434,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       question: f.evidence,
       ticketId: f.ticketId,
       from: f.toOwner ? "owner" : "fixer",
-      why: f.why ?? "Boss Man's stuck-work check found it (DR-085)",
+      why: f.why ?? "Boss Man's stuck-work check found it",
       // The owner is not asked to judge whether it was a fault: their card keeps the one answer it always had.
       options: f.toOwner ? [GOT_IT] : [GOT_IT, NOT_A_FAULT],
       recommended: GOT_IT,
@@ -470,6 +478,15 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         await tally(db, row.companyId, kind, t, { checked: 1 });
         continue;
       }
+      // BOS-3714: a known cause with its own end comes before any step or fault. At least a minute on, so a cause whose end
+      // has just passed is judged again on a later pass, not in a loop.
+      const known = rule.knownCause ? await rule.knownCause(db, r, ruleCtx(t)) : null;
+      if (known) {
+        const until = new Date(Math.max(known.until.getTime(), t.getTime() + 60_000));
+        await db.update(expectations).set({ dueAt: until, subjectRef: { ...(row.subjectRef as object), knownCause: known.cause } }).where(eq(expectations.id, row.id));
+        await tally(db, row.companyId, kind, t, { checked: 1 });
+        continue;
+      }
       // BOS-3248: Boss Man's own step first. Done: the deadline moves out by the grace and nothing is raised unless it is still
       // not met then. Refused: raised at once, with the refusal in the words. The mark is on the stored row, so a restart keeps it.
       let tail = "";
@@ -490,25 +507,36 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
       // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
       if (await capped(row.companyId, t)) continue;
-      const card = await raiseFault({ companyId: row.companyId, kind, key: (await rule.joinKey?.(db, r)) ?? rule.faultKey(r), ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const key = (await rule.joinKey?.(db, r)) ?? rule.faultKey(r);
+      // BOS-3714: a find that folds into an open card is found, not raised (1,164 "raised" wake-held-long on 2-5 Dec were
+      // mostly folds into a few cards).
+      const wasOpen = await openFault(row.companyId, key);
+      const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
-      await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card ? 1 : 0 });
-      if (card) raised++;
+      await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card && !wasOpen ? 1 : 0 });
+      if (card && !wasOpen) raised++;
     }
     return { checked, raised };
   }
 
-  /** The update-wait adapter: each wait past its expected end raises once (key = kind + start), never copied into the table. */
+  /**
+   * The update-wait adapter: each wait still on past its own end raises once (key = kind + start), never copied into the table.
+   *
+   * BOS-3714: judged at the wait's end (`endsAt`, plus a pass's grace), not its expected time. Every wait goes ahead or gives
+   * up by itself at its end (update-waits.ts atEnd), so between the two the update is still doing what it was built to do:
+   * "the machine to be quiet" waits on merge checks of 30 to 50 minutes against an expected 30, and raised on 25 waits out
+   * of 25 on 2-5 Dec. A wait still listed after its own end is one that did not end: that is the fault.
+   */
   async function overdueWaits(t: Date): Promise<number> {
     const home = await deps.homeCompany();
     if (!home) return 0;
     let raised = 0;
     for (const w of await waits()) {
-      const expected = new Date(w.expectedAt);
+      const expected = new Date(Date.parse(w.endsAt) + WAIT_END_GRACE_MS);
       if (expected.getTime() > t.getTime()) continue;
       const rule = EXPECT_RULES["update-wait-overdue"];
-      const row: ExpectRow = { id: null, companyId: home, kind: "update-wait-overdue", subject: `${w.kind}:${w.since}`, subjectRef: { waitKind: w.kind, since: w.since, forUpdate: w.forUpdate, waitingOn: w.waitingOn } satisfies WaitRef, startedAt: new Date(w.since), dueAt: expected };
+      const row: ExpectRow = { id: null, companyId: home, kind: "update-wait-overdue", subject: `${w.kind}:${w.since}`, subjectRef: { waitKind: w.kind, since: w.since, forUpdate: w.forUpdate, waitingOn: w.waitingOn } satisfies WaitRef, startedAt: new Date(w.since), dueAt: new Date(w.endsAt) };
       const key = rule.faultKey(row);
       // Once per wait: any card that ever had this key (open or answered) means it was raised already.
       const [seen] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.companyId, home), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`)).limit(1);
