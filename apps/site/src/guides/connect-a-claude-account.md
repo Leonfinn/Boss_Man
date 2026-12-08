@@ -1,6 +1,7 @@
 ---
 title: "Connect a Claude account: plan or API key?"
-description: Choose between a Claude Pro or Max plan and an Anthropic API key for your agents, then connect it step by step, on a Mac or Windows, with no terminal experience needed.
+seoTitle: Claude plan or API key for AI agents? Connect to Boss Man
+description: Which Claude account to connect to Boss Man, how plan limits pause agents, and when an API key is the better choice.
 group: Start here
 order: 3
 lead: Your agents are Claude. They need a Claude account to run on, and that account is what you pay for their work. There are two kinds. This page helps you pick one and connect it.

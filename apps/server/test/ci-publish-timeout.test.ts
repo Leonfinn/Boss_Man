@@ -115,6 +115,27 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
       expect(await afterPass(fake([pending, pending, passed], 10).deps)).toEqual({ kind: "passed" });
     });
 
+    // BOS-3952: the wait the merge gate passes in is worked out from GitHub's recent runs (ci-wait-budget.ts): 58 minutes when main's
+    // last runs took up to 48. A run of 40 minutes then lands; the fixed 30 gave it up while it was still passing.
+    it("BOS-3952: with a 58-minute wait a run that takes 40 minutes still passes, where the fixed 30 gave it up", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const script = [pending, pending, pending, passed];
+      const own = (d: PublishDeps, afterGatePassMs?: number) => publishAndWait({ ...d, timing: { ...d.timing, ...(afterGatePassMs ? { afterGatePassMs } : {}) } }, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: Date.now() });
+      expect(await own(fake(script, 10).deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      expect(await own(fake(script, 10).deps, 58 * MIN)).toEqual({ kind: "passed" });
+    });
+
+    it("BOS-3952: a run that never finishes is still given up at the wait, which frees the seat", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = fake([pending], 10);
+      const started = Date.now();
+      const o = await publishAndWait({ ...f.deps, timing: { ...f.deps.timing, afterGatePassMs: 58 * MIN } }, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: started });
+      expect(o).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      // Given up at the 58-minute wait (the reads are 10 minutes apart), well before the 90-minute ceiling.
+      const ended = Date.now();
+      expect(ended - started).toBe(60 * MIN);
+    });
+
     it("the cap is one constant, 30 minutes, unless the caller gives one", () => {
       expect(ciAfterGatePassMs(timing)).toBe(CI_AFTER_GATE_PASS_MS);
       expect(CI_AFTER_GATE_PASS_MS).toBe(30 * MIN);

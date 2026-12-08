@@ -41,7 +41,8 @@ async function setup(opts: { train?: boolean; slots?: number } = {}) {
     return id;
   };
   const waiting = async () => (await q.list(co!.id)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId);
-  const train = () => trainFor(p!.id, 3).train;
+  // BOS-3859: these tests are about how checks follow a train of three, so the unproven cap is lifted (merge-train.test.ts has its own).
+  const train = () => trainFor(p!.id, 3, undefined, 20).train;
   const state = async (ticketId: string) => (await db.select({ s: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, ticketId)))[0]?.s;
   return { db, q, co: co!, projectId: p!.id, ticket, job, merge, waiting, train, state };
 }
@@ -158,7 +159,32 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     expect(await s.state(m2)).toBe("queued");
   });
 
-  it("keeps the DR-056 order on a one-slot machine, so the train can't take the only slot from aged quick checks", async () => {
+  // BOS-3743 (5 Dec, 18:00-20:30): seated members took every slot the reserve allowed, so 18 quick checks shared one slot and
+  // the oldest waited 248 minutes. After QUICK_STARVE_MS a pre-review check goes before the members again.
+  it("serves a quick check that has waited an hour before seated members, and a younger one after them", async () => {
+    const s = await setup({ slots: 3 });
+    const head = await s.merge({ minutesAgo: 90 });
+    const starved = await s.ticket();
+    await s.job(starved, { kind: "pre_review", scope: "quick", minutesAgo: 61 });
+    const young = await s.ticket();
+    await s.job(young, { kind: "pre_review", scope: "quick", minutesAgo: 59 });
+    const m2 = await s.merge({ minutesAgo: 2 });
+    const m3 = await s.merge({ minutesAgo: 1 });
+    const tr = s.train();
+    for (const [id, place] of [[head, 1], [m2, 2], [m3, 3]] as const) tr.join(id, { priority: 1, place });
+    expect(tr.seated(m3)).toBe(true);
+    expect(tr.seatedIds()).toEqual([head, m2, m3]);
+    // The head's merge check holds one of the three slots.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: new Date(), lastOutputAt: new Date() }).where(eq(checkJobs.ticketId, head));
+    expect(await s.waiting()).toEqual([starved, m2, m3, young]);
+    // Two free slots: the hour-old quick check takes one, the next member the other (the slots−1 reserve then keeps the third).
+    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([starved, m2]);
+    expect(await s.state(young)).toBe("queued");
+  });
+
+  // BOS-3932 replaced the DR-056 rule that an aged quick check went in queue-time order with the merges: on a one-slot machine a
+  // merge check now starts first, and a quick check that has waited QUICK_STARVE_MS still goes before it (no starving).
+  it("starts a merge before a 20-minute-old quick check on a one-slot machine, but not before one that waited an hour", async () => {
     const s = await setup({ slots: 1 });
     const old = await s.ticket();
     await s.job(old, { kind: "pre_review", scope: "quick", minutesAgo: 20 });
@@ -166,8 +192,11 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     const tr = s.train();
     tr.join(member, { priority: 1, place: 1 });
     expect(tr.seated(member)).toBe(true);
-    expect(await s.waiting()).toEqual([old, member]);
-    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([old]);
+    expect(await s.waiting()).toEqual([member, old]);
+    const starved = await s.ticket();
+    await s.job(starved, { kind: "pre_review", scope: "quick", minutesAgo: 61 });
+    expect(await s.waiting()).toEqual([starved, member, old]);
+    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([starved]);
   });
 
   it("changes nothing with the switch off, or with no train in this process", async () => {

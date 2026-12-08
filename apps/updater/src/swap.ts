@@ -40,6 +40,38 @@ export const httpProbe: Probe = (host) =>
 export type SwapDeps = MoveDeps & { cfg: SwapReady };
 export const isSwap = (d: MoveDeps): d is SwapDeps => d.cfg.swap !== null;
 
+// ---------------------------------------------------------------------------------------------------------------- the messages
+// BOS-3767: every sentence the owner reads on Settings → Updates about a switch back, the wrong release, or a move that was not
+// started. Plain words only: no "standby", "leads", "step down" or "update notes", and each one ends with a step or "Nothing is
+// needed from you". `container` is the server container the updater already holds (its real name), and the guide is named by title.
+export const PLAIN_MESSAGES = {
+  /** U1: the new version failed and the updater could not start the old one again. The owner has to start it by hand. */
+  goingBackFailed: (container: string) =>
+    `Boss Man may be down. On the host, run: docker start ${container}. Then open Settings → Updates. If it still does not answer, follow "29 — Tune and troubleshoot".`,
+  /** U2: an older release that is not the one kept stopped for going back. */
+  downgrade: (version: string) => `Version ${version} is older than the version running now, so nothing was changed. Nothing is needed from you.`,
+  /** U3, four parts, joined by handoverFailed(): the new version did not take over in time. */
+  notToldToStepDown: "The current version could not be told to hand over.",
+  didNotStepDown: "The current version did not hand over.",
+  notToldToTakeOver: "The new version could not be told to start serving.",
+  didNotTakeOver: "The new version didn't start serving in time",
+  /** U3: the whole of a failed handover, after one of the four parts above. */
+  handoverFailed: (why: string) => `${why.replace(/[.。]+$/, "")}, so the old version carries on. Nothing was changed; try Install again later.`,
+  /** U4: the release is missing a part. */
+  incompleteRelease: "This release isn't complete yet (a part is missing), so nothing was changed. Try again later.",
+  /** U5: the release changed between the page's look and the press. */
+  releaseChanged: "The release changed since Boss Man last looked. Reload this page and press Install again.",
+  /** U11: without the swap settings the move stops ready to switch to. */
+  readyToSwitch: (version: string) => `Release ${version} is verified, downloaded and its Claude pack is installed, and Claude Code is ready. It is ready to switch to; nothing is needed from you.`,
+  /** U13: the updater cannot tell what is serving, or it is not answering normally. */
+  notAnswering: "Boss Man isn't answering normally, so nothing was changed. Wait a few minutes and press Install again.",
+  /** U14: naming the backup failed, and the backup itself failed. */
+  backupNotNamed: "Boss Man could not name the backup file, so nothing was changed. Try Install again later.",
+  backupFailed: "The database backup failed, so nothing was changed. Check the disk has free space, then try again.",
+  /** U16: runner add-ons are on but the release has no runner image with them. */
+  plainRunnersNoAddons: "Runner add-ons are on, but this release has no runner image with them, so the runners use the plain version without the browser tools. They switch over by themselves at the first release that has one. Nothing is needed from you.",
+} as const;
+
 const clockOf = (d: MoveDeps) => d.clock ?? realClock;
 const probeOf = (d: MoveDeps) => d.probe ?? httpProbe;
 const sw = (d: SwapDeps): SwapConfig => d.cfg.swap;
@@ -164,7 +196,7 @@ const stamp = (ms: number) => {
 /** Step 2: pg_dump inside the database container into the `backups` volume (it is mounted there), keep the last N. Failure aborts. */
 export async function backup(d: SwapDeps): Promise<string> {
   const file = `bossman-${stamp(clockOf(d).now())}.sql.gz`;
-  if (!BACKUP_RE.test(file)) return fail("backup_failed", "The backup could not be named, so nothing was changed.");
+  if (!BACKUP_RE.test(file)) return fail("backup_failed", PLAIN_MESSAGES.backupNotNamed);
   const script = `set -eo pipefail; umask 077; mkdir -p /backups; cd /backups; pg_dump -U bossman bossman | gzip > ${file}.partial; test -s ${file}.partial; gzip -t ${file}.partial; mv ${file}.partial ${file}; ls -1t bossman-*.sql.gz | tail -n +${sw(d).backupsKeep + 1} | xargs -r rm -f --; echo saved ${file}`;
   let r: { exitCode: number; output: string };
   try {
@@ -173,7 +205,7 @@ export async function backup(d: SwapDeps): Promise<string> {
     if (e instanceof UpdaterError) throw e;
     return fail("backup_failed", "The database backup could not be run, so nothing was changed. The current version keeps serving.");
   }
-  if (r.exitCode !== 0 || !r.output.includes(`saved ${file}`)) return fail("backup_failed", "The database backup failed, so nothing was changed. The current version keeps serving.");
+  if (r.exitCode !== 0 || !r.output.includes(`saved ${file}`)) return fail("backup_failed", PLAIN_MESSAGES.backupFailed);
   return file;
 }
 
@@ -203,7 +235,7 @@ export async function bringUp(d: SwapDeps, live: Colour, idle: Colour, release: 
   // The idle colour as it exists now (any name); a colour made below is made under the install's own name (BOS-2804).
   let idleName = colourRef(d.cfg, cols, idle);
   if (restore) {
-    if (!cur || cur.State.Running || releaseOf(cur) !== ins.version || digestOf(cur) !== ins.serverDigest) fail("downgrade", `${ins.version} is older than the release this install runs, and it is not the release kept as the standby, so the move was refused.`);
+    if (!cur || cur.State.Running || releaseOf(cur) !== ins.version || digestOf(cur) !== ins.serverDigest) fail("downgrade", PLAIN_MESSAGES.downgrade(ins.version));
     await docker.start(idleName);
   } else {
     if (cur) {
@@ -224,14 +256,14 @@ export async function bringUp(d: SwapDeps, live: Colour, idle: Colour, release: 
   }
   state.update({ stage: "handing-over" });
   let why = "";
-  await docker.signal(liveName, "SIGUSR1").catch(() => (why = "The current version could not be told to step down."));
-  if (!why && !(await waitReady(d, frontAlias(live), "standby", null, sw(d).handoverSeconds))) why = "The current version did not step down.";
-  if (!why) await docker.signal(idleName, "SIGUSR2").catch(() => (why = "The new version could not be told to take over."));
-  if (!why && !(await waitReady(d, frontAlias(idle), "leader", commit, sw(d).handoverSeconds))) why = "The new version did not take over.";
+  await docker.signal(liveName, "SIGUSR1").catch(() => (why = PLAIN_MESSAGES.notToldToStepDown));
+  if (!why && !(await waitReady(d, frontAlias(live), "standby", null, sw(d).handoverSeconds))) why = PLAIN_MESSAGES.didNotStepDown;
+  if (!why) await docker.signal(idleName, "SIGUSR2").catch(() => (why = PLAIN_MESSAGES.notToldToTakeOver));
+  if (!why && !(await waitReady(d, frontAlias(idle), "leader", commit, sw(d).handoverSeconds))) why = PLAIN_MESSAGES.didNotTakeOver;
   if (why) {
     await ensureLeader(d, live);
     await removeOrStopNew(d, idle, restore);
-    return fail("handover_failed", `${why} The current version leads again and keeps serving; nothing was switched.`);
+    return fail("handover_failed", PLAIN_MESSAGES.handoverFailed(why));
   }
 }
 
@@ -256,7 +288,8 @@ export async function soakAndFinish(d: SwapDeps, live: Colour, idle: Colour, com
       failingSince ??= clock.now();
       if (clock.now() - failingSince >= sw(d).soakCheckSeconds * 1000) {
         const back = await switchBack(d, live, idle);
-        state.finish("rolled-back", back ? `The new version (${version}) stopped answering after the switch, so the update went back to the previous version by itself. Nothing is needed from you; the new version is kept stopped so its log can be read.` : `The new version (${version}) stopped answering and going back to the previous version also failed. Boss Man may be down: start the previous server container by hand (see the update notes).`, "problem", { soakUntil: null });
+        const liveName = await colourRefOf(d, live);
+        state.finish("rolled-back", back ? `The new version (${version}) stopped answering after the switch, so the update went back to the previous version by itself. Nothing is needed from you; the new version is kept stopped so its log can be read.` : `The new version (${version}) stopped answering and going back to the previous version also failed. ${PLAIN_MESSAGES.goingBackFailed(liveName)}`, "problem", { soakUntil: null });
         return "rolled-back";
       }
     }
@@ -290,10 +323,10 @@ export async function runSwap(d: SwapDeps, release: Pick<Release, "commit">, ins
   const { docker, state } = d;
   const cols = await findColours(docker);
   const live = liveColour(cols, sw(d).frontNetwork);
-  if (!live) return fail("no_live_colour", "The updater cannot tell which server version is serving, so it changed nothing.");
+  if (!live) return fail("no_live_colour", PLAIN_MESSAGES.notAnswering);
   const idle = otherColour(live);
   const r = await probeOf(d)(LIVE_ALIAS);
-  if (!r?.ok || r.role !== "leader") return fail("live_unhealthy", "The running version is not healthy right now, so the update was not started. Nothing was changed.");
+  if (!r?.ok || r.role !== "leader") return fail("live_unhealthy", PLAIN_MESSAGES.notAnswering);
   state.update({ live, idle, commit: release.commit });
   // BOS-2717: re-making the live release with the updater link changes no data, so no backup and no migration.
   if (!restore && !sameRelease) {
@@ -312,7 +345,8 @@ export async function runSwap(d: SwapDeps, release: Pick<Release, "commit">, ins
   }
   if (!(await waitReady(d, LIVE_ALIAS, "leader", release.commit, sw(d).handoverSeconds))) {
     const back = await switchBack(d, live, idle);
-    state.finish("rolled-back", back ? "The new version did not answer after the switch, so the update went back to the previous version by itself. Nothing is needed from you." : "The new version did not answer after the switch and going back also failed. Start the previous server container by hand (see the update notes).", "problem");
+    const liveName = await colourRefOf(d, live);
+    state.finish("rolled-back", back ? "The new version did not answer after the switch, so the update went back to the previous version by itself. Nothing is needed from you." : `The new version did not answer after the switch and going back also failed. ${PLAIN_MESSAGES.goingBackFailed(liveName)}`, "problem");
     return;
   }
   await soakAndFinish(d, live, idle, release.commit, ins.version);

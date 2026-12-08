@@ -156,6 +156,20 @@ export async function overlapHoldBlockers(db: Db, ticketId: string): Promise<Set
 }
 
 /**
+ * BOS-3747: every ticket this one waits on through a link the overlap hold made (a hold before review, or a yield to an urgent
+ * ticket). Those links only order two same-file merges, so they never explain why this ticket's own check or GitHub CI failed.
+ */
+export async function overlapLinkBlockers(db: Db, ticketId: string): Promise<Set<string>> {
+  const rows = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, ticketId), eq(activity.kind, OVERLAP_HOLD_KIND)));
+  const ids: string[] = [];
+  for (const r of rows) {
+    const d = r.detail as { blockerIds?: unknown } | null;
+    if (Array.isArray(d?.blockerIds)) for (const id of d.blockerIds) if (typeof id === "string") ids.push(id);
+  }
+  return new Set(ids);
+}
+
+/**
  * The note posted when same-files holds lift because their tickets left the merge line (BOS-3663). `left` names those
  * tickets; `still` names what holds the ticket after that. "No longer held" is said only when `still` is empty.
  */

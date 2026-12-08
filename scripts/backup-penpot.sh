@@ -48,18 +48,18 @@ main() {
   work="$(mktemp -d "$BACKUP_DIR/.penpot-backup.XXXXXX")"
   trap '[[ -z $work ]] || rm -rf "$work"' EXIT
 
-  docker exec "$pg" pg_dump -U penpot penpot | gzip >"$work/penpot-db.sql.gz" || die "The database dump failed. Nothing was saved."
-  { [[ -s $work/penpot-db.sql.gz ]] && gzip -t "$work/penpot-db.sql.gz"; } || die "The database dump is empty or damaged. Nothing was saved."
+  docker exec "$pg" pg_dump -U penpot penpot | gzip >"$work/penpot-db.sql.gz" || die "The database dump failed. Nothing was saved. Check that Penpot is running and that the disk has free space, then run this again."
+  { [[ -s $work/penpot-db.sql.gz ]] && gzip -t "$work/penpot-db.sql.gz"; } || die "The database dump is empty or damaged. Nothing was saved. Check that Penpot is running and that the disk has free space, then run this again."
 
   # Read the assets through a throwaway container of the image Postgres already runs (it has
   # tar and is already pulled, so no download). The volume is mounted read-only.
   vol="${PROJECT}_penpot_assets"
-  docker volume inspect "$vol" >/dev/null 2>&1 || die "The asset volume $vol doesn't exist. Nothing was saved."
+  docker volume inspect "$vol" >/dev/null 2>&1 || die "The asset volume $vol doesn't exist. Nothing was saved. Check that PENPOT_PROJECT is the name Penpot runs under (run 'docker volume ls' to see the volume names), then run this again."
   img="$(docker inspect -f '{{.Config.Image}}' "$pg")"
-  docker run --rm -v "$vol:/assets:ro" --entrypoint tar "$img" -C /assets -czf - . >"$work/penpot-assets.tar.gz" || die "The asset copy failed. Nothing was saved."
-  gzip -t "$work/penpot-assets.tar.gz" || die "The asset copy is damaged. Nothing was saved."
+  docker run --rm -v "$vol:/assets:ro" --entrypoint tar "$img" -C /assets -czf - . >"$work/penpot-assets.tar.gz" || die "The asset copy failed. Nothing was saved. Check that the disk has free space, then run this again."
+  gzip -t "$work/penpot-assets.tar.gz" || die "The asset copy is damaged. Nothing was saved. Check that the disk has free space, then run this again."
 
-  tar -C "$work" -cf "$out.partial" penpot-db.sql.gz penpot-assets.tar.gz || { rm -f "$out.partial"; die "Could not write the archive. Nothing was saved."; }
+  tar -C "$work" -cf "$out.partial" penpot-db.sql.gz penpot-assets.tar.gz || { rm -f "$out.partial"; die "Could not write the archive. Nothing was saved. Check that the disk has free space and that the backup folder can be written to, then run this again."; }
   mv "$out.partial" "$out"
   say "Penpot backup saved: $out ($(du -h "$out" | cut -f1))"
   prune

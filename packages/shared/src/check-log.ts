@@ -142,7 +142,8 @@ export const MAX_CHECK_STAGES = 60;
 /**
  * Reads a check's per-step times from its output, for a record kept even when the check passes. A full check prints
  * "check-all: step NAME took Ns" (exact). check-quick prints "PASS  label" / "FAIL  label" per step with no time, so its
- * seconds are the gap since the previous step line (or since the slot was taken). `full` is true once any check-all step
+ * seconds are the gap since the previous step line (or since the slot was taken). The runner slot wait and the squeeze
+ * are stages too ("runner slot wait", "squeeze report"; BOS-3814). `full` is true once any check-all step
  * line was seen, i.e. the full check ran after the quick one. Feed it chunks with a clock reading; it keeps no log text.
  */
 export function createStageTracker(startMs: number) {
@@ -150,6 +151,7 @@ export function createStageTracker(startMs: number) {
   let full = false;
   let mark = startMs;
   let partial = "";
+  let slotSeen = false;
   const add = (name: string, seconds: number) => {
     if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds });
   };
@@ -162,7 +164,19 @@ export function createStageTracker(startMs: number) {
       return;
     }
     if (l.includes("check-all: slot taken, running the checks")) {
-      mark = nowMs; // time spent waiting for the runner's own check slot is not a step
+      // BOS-3814: the wait in the runner's own check line (check-slot.sh, BOS-805) is its own stage, so a job's time that no
+      // step showed (10 to 21 min in BOS-3813) can be read from the record. Only the first: a nested check-all goes straight
+      // through. A 0 s wait is kept too, to tell "no wait" from a runner too old to report it. The no-lock line
+      // ("the server holds the slots") follows check-all's own setup, not a wait, so it only restarts the clock as before.
+      if (!slotSeen && !l.includes("the server holds the slots")) add("runner slot wait", Math.max(0, Math.round((nowMs - mark) / 1000)));
+      slotSeen = true;
+      mark = nowMs;
+      return;
+    }
+    if (l.startsWith("check-quick: squeeze (report only)")) {
+      // BOS-3814: the report-only squeeze (BOS-2484) prints no PASS line, only this closing one after its runs.
+      add("squeeze report", Math.max(0, Math.round((nowMs - mark) / 1000)));
+      mark = nowMs;
       return;
     }
     const quick = /^(PASS|FAIL)  (.{1,80}?)(?: \(exit \d+\))?\s*$/.exec(l);

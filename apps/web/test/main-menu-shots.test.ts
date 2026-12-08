@@ -55,7 +55,7 @@ describe.skipIf(!can)("Main menu (BOS-1506)", () => {
     const page = await open(TALL);
     try {
       const nav = page.locator("nav.side");
-      for (const name of ["Roadmap", "Features", "Feedback", "Plan", "Agents", "Skills", "Engagements", "Runs", "Scrum Master log", "Workflow report", "Settings"]) {
+      for (const name of ["Roadmap", "Features", "Feedback", "Dependencies", "Agents", "Skills", "Engagements", "Runs", "Scrum Master log", "Workflow report", "Settings"]) {
         expect(await nav.getByRole("link", { name }).isVisible(), name).toBe(true);
       }
       await shot("menu-safari-1550x1611-open.png", page);

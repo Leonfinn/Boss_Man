@@ -1,0 +1,283 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Antigravity, type AgyReading } from "../src/antigravity.js";
+import type { AgyPin } from "../src/agy-pin.js";
+import { antigravityServers } from "../src/session-manager.js";
+
+// BOS-3379: Google's agy on the runner, with a stand-in agy (test/fake-agy.mjs) that speaks what real agy 1.5.23 does.
+const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-agy.mjs");
+const CODE = "good-code";
+
+let dir: string;
+let readings: AgyReading[];
+let logs: string[];
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "agy-test-"));
+  readings = [];
+  logs = [];
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const make = (extra: Partial<ConstructorParameters<typeof Antigravity>[0]> = {}) =>
+  new Antigravity({ root: path.join(dir, "antigravity"), binOverride: FAKE, emit: (r) => readings.push(r), log: (m) => logs.push(m), ...extra });
+const report = (a: Antigravity) => {
+  const file = path.join(path.dirname(path.dirname(a.store())), "fake-agy-report.jsonl");
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+};
+
+describe("installing the pinned agy", () => {
+  const archive = () => {
+    const src = path.join(dir, "src");
+    mkdirSync(src);
+    writeFileSync(path.join(src, "antigravity"), "#!/bin/sh\necho agy\n");
+    execFileSync("tar", ["-czf", path.join(dir, "cli.tar.gz"), "-C", src, "antigravity"]);
+    return readFileSync(path.join(dir, "cli.tar.gz"));
+  };
+  const pinFor = (sha512: string): AgyPin => ({ version: "9.9.9", platforms: { "linux-x64": { url: "https://example.com/agy.tar.gz", sha512 }, "linux-arm64": { url: "https://example.com/agy-arm.tar.gz", sha512 } } });
+
+  it("refuses a download whose checksum isn't Google's, and installs nothing", async () => {
+    const tar = archive();
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: "linux-x64", pin: pinFor("0".repeat(128)), download: async () => tar });
+    await expect(a.install()).rejects.toThrow(/doesn't match Google's checksum/);
+    expect(a.installed()).toBe(false);
+  });
+
+  it("unpacks the one binary, unchanged and executable, into its version folder", async () => {
+    const tar = archive();
+    const urls: string[] = [];
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: "linux-arm64", pin: pinFor(createHash("sha512").update(tar).digest("hex")), download: async (u) => (urls.push(u), tar) });
+    const bin = await a.install();
+    expect(urls).toEqual(["https://example.com/agy-arm.tar.gz"]);
+    expect(bin).toBe(path.join(dir, "antigravity", "bin", "9.9.9", "agy"));
+    expect(readFileSync(bin, "utf8")).toBe("#!/bin/sh\necho agy\n");
+    expect(statSync(bin).mode & 0o111).not.toBe(0);
+    // A second install downloads nothing.
+    await a.install();
+    expect(urls).toHaveLength(1);
+  });
+
+  // Freddy's round 3 note: a stalled download held the install forever, so every later Sign in waited on it until a restart.
+  it("gives up a download that never finishes, and the next press downloads afresh", async () => {
+    const tar = archive();
+    let calls = 0;
+    const a = new Antigravity({
+      root: path.join(dir, "antigravity"),
+      emit: () => {},
+      platform: "linux-x64",
+      pin: pinFor(createHash("sha512").update(tar).digest("hex")),
+      downloadTimeoutMs: 200,
+      // The first download hangs for good; the second answers.
+      download: () => (++calls === 1 ? new Promise<Buffer>(() => {}) : Promise.resolve(tar)),
+    });
+    await expect(a.install()).rejects.toThrow(/did not finish/);
+    expect(a.installed()).toBe(false);
+    await a.install();
+    expect(calls).toBe(2);
+    expect(a.installed()).toBe(true);
+  });
+
+  it("names the machine when Google builds no agy for it", async () => {
+    const a = new Antigravity({ root: path.join(dir, "antigravity"), emit: () => {}, platform: null });
+    await expect(a.install()).rejects.toThrow(/Linux x64 and ARM64 only/);
+  });
+});
+
+describe("signing in with agy's own sign-in", () => {
+  it("returns Google's link, relays the code to agy's prompt, and reports signed in with what is left", async () => {
+    const a = make();
+    const { url, expiresAt } = await a.startSignIn();
+    expect(url).toMatch(/^https:\/\/accounts\.google\.com\//);
+    expect(new Date(expiresAt).getTime()).toBeGreaterThan(Date.now());
+    expect(a.signInWaiting()).toBe(true);
+    expect(await a.submitCode(` ${CODE} `)).toEqual({ signedIn: true });
+    expect(report(a)).toContain('"login":"accepted"');
+    expect(a.signInWaiting()).toBe(false);
+    const last = readings.at(-1)!;
+    expect(last).toMatchObject({ type: "runner.antigravity", signedIn: true });
+    expect(last.windows.find((w) => w.group === "gemini" && w.window === "weekly")).toEqual({ group: "gemini", window: "weekly", remainingFraction: 0.989, resetsAt: "2026-12-10T10:33:50.000Z" });
+    expect(last.windows.find((w) => w.group === "partner")?.resetsAt).toBeNull();
+    // The code is never kept: not in a reading, a log line or anything the runner wrote.
+    expect(JSON.stringify(readings) + logs.join("\n")).not.toContain(CODE);
+    // The sign-in folder is agy's own, private to the runner user.
+    expect(statSync(a.home()).mode & 0o077).toBe(0);
+  });
+
+  it("says not signed in when Google's code is refused", async () => {
+    const a = make();
+    await a.startSignIn();
+    expect(await a.submitCode("wrong")).toEqual({ signedIn: false });
+    expect(readings.at(-1)).toMatchObject({ signedIn: false, windows: [] });
+  });
+
+  it("refuses a code when no sign-in is waiting, without echoing it", async () => {
+    const a = make();
+    const err = await a.submitCode(CODE).then(() => null, (e: Error) => e.message);
+    expect(err).toMatch(/No Google sign-in is waiting/);
+    expect(err).not.toContain(CODE);
+  });
+
+  it("stops a sign-in nobody finished once its time is up", async () => {
+    const a = make({ signInTimeoutMs: 300 });
+    await a.startSignIn();
+    const deadline = Date.now() + 10_000;
+    while (a.signInWaiting() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(a.signInWaiting()).toBe(false);
+  });
+
+  it("a second Sign in replaces the first (Get a new link)", async () => {
+    const a = make();
+    await a.startSignIn();
+    await a.startSignIn();
+    expect(await a.submitCode(CODE)).toEqual({ signedIn: true });
+  });
+
+  it("says so when agy ends before showing a link", async () => {
+    const a = make();
+    mkdirSync(a.home(), { recursive: true });
+    writeFileSync(path.join(a.home(), "fake-agy-no-link"), "");
+    await expect(a.startSignIn()).rejects.toThrow(/ended before it showed Google's link \(exit 3\)/);
+    expect(a.signInWaiting()).toBe(false);
+  });
+
+  it("reads the account's models from agy's own session once signed in", async () => {
+    const lists: unknown[] = [];
+    const a = make({ emitModels: (m) => lists.push(m) });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    const deadline = Date.now() + 10_000;
+    while (!lists.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(lists[0]).toEqual([
+      { value: "gemini-3-pro", name: "Gemini 3 Pro", description: null },
+      { value: "gemini-3-flash", name: "Gemini 3 Flash", description: null },
+    ]);
+  });
+
+  it("reports no models while signed out", async () => {
+    const lists: unknown[] = [];
+    expect(await make({ emitModels: (m) => lists.push(m) }).probeModels()).toEqual([]);
+    expect(lists).toEqual([]);
+  });
+
+  it("signs out through agy's own logout", async () => {
+    const a = make();
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    expect(await a.signOut()).toEqual({ signedIn: false });
+    expect(readings.at(-1)).toMatchObject({ signedIn: false });
+  });
+
+  it("marks the readings after the owner's Sign out, so the server raises no lapse card, until signed in again", async () => {
+    const a = make();
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    expect(readings.at(-1)!.ownerSignedOut).toBeUndefined();
+    await a.signOut();
+    expect(readings.at(-1)).toMatchObject({ signedIn: false, ownerSignedOut: true });
+    // The timer's later readings keep the mark: still the owner's own choice.
+    expect(await a.read()).toMatchObject({ signedIn: false, ownerSignedOut: true });
+    await a.startSignIn();
+    await a.submitCode(CODE);
+    expect(readings.at(-1)).toMatchObject({ signedIn: true });
+    expect(readings.at(-1)!.ownerSignedOut).toBeUndefined();
+  });
+
+  it("two Sign in presses at once: the older one failing never ends the newer one (Freddy's round 2)", async () => {
+    const a = make();
+    const [first, second] = await Promise.allSettled([a.startSignIn(), a.startSignIn()]);
+    expect(second.status).toBe("fulfilled");
+    // The first was replaced; whatever it answered, the newer sign-in is still the one waiting.
+    void first;
+    expect(a.signInWaiting()).toBe(true);
+    expect(await a.submitCode(CODE)).toEqual({ signedIn: true });
+  });
+
+  it("a code written to an agy that closed its input doesn't end the runner (Dougal's EPIPE)", async () => {
+    const a = make();
+    mkdirSync(a.home(), { recursive: true });
+    writeFileSync(path.join(a.home(), "fake-agy-close-stdin"), "");
+    await a.startSignIn();
+    // Without the input's error listener the EPIPE is an unhandled error event, which ends the process (and fails here).
+    expect(await a.submitCode(CODE)).toEqual({ signedIn: false });
+  });
+});
+
+describe("the usage reading", () => {
+  it("is signed out, with no figures, before anyone signs in", async () => {
+    const r = await make().read();
+    expect(r).toMatchObject({ signedIn: false, windows: [], version: expect.any(String) });
+  });
+
+  it("runs nothing and says signed out while agy isn't installed", async () => {
+    const r = await make({ binOverride: path.join(dir, "no-such-agy") }).read();
+    expect(r).toMatchObject({ signedIn: false, version: null });
+  });
+
+  it("the timer reads only once agy is installed", async () => {
+    const missing = make({ binOverride: path.join(dir, "no-such-agy") });
+    missing.startTimer(60_000);
+    missing.stopTimer();
+    expect(readings).toEqual([]);
+    const a = make();
+    a.startTimer(60_000);
+    const deadline = Date.now() + 10_000;
+    while (!readings.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    a.stopTimer();
+    expect(readings).toHaveLength(1);
+  });
+});
+
+describe("a Google run's agy folder", () => {
+  it("holds the tool servers in agy's own config (0600) and a private copy of only the sign-in file", () => {
+    const a = make();
+    // agy's shared folder: the sign-in file, its log, and other runs' history in a subfolder.
+    mkdirSync(path.join(a.store(), "conversations"), { recursive: true });
+    writeFileSync(path.join(a.store(), "signed-in"), "sign-in", { mode: 0o600 });
+    writeFileSync(path.join(a.store(), "cli.log"), "agy log");
+    writeFileSync(path.join(a.store(), "conversations", "other-run.pb"), "another agent's conversation");
+    writeFileSync(path.join(a.store(), "big.db"), Buffer.alloc(200 * 1024));
+    const runDir = a.runDir("11111111-2222-3333-4444-555555555555");
+    const set = a.launch(runDir, [{ name: "bossman", url: "http://server.example:3100/mcp", headers: [{ name: "Authorization", value: "Bearer run-token" }] }]);
+    expect(set.args).toEqual(["acp", "--gemini-dir", path.join(runDir, "gemini")]);
+    // Security round 1 (B1): nothing of the shared folder, or of agy's home, is granted to the run.
+    expect(set.readWrite).toEqual([]);
+    for (const p of [...set.readWrite, ...set.readOnly]) expect(a.store().startsWith(p) || p.startsWith(a.home())).toBe(false);
+    const cfg = path.join(runDir, "gemini", "config", "mcp_config.json");
+    expect(statSync(cfg).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(cfg, "utf8"))).toEqual({ mcpServers: { bossman: { serverUrl: "http://server.example:3100/mcp", headers: { Authorization: "Bearer run-token" }, disabled: false } } });
+    const own = path.join(runDir, "gemini", "antigravity-cli");
+    expect(lstatSync(own).isDirectory()).toBe(true);
+    expect(readdirSync(own)).toEqual(["signed-in"]);
+    expect(readFileSync(path.join(own, "signed-in"), "utf8")).toBe("sign-in");
+    expect(statSync(path.join(own, "signed-in")).mode & 0o777).toBe(0o600);
+    // The run's token never lands in the shared sign-in folder.
+    a.clearRunDirs();
+    expect(existsSync(runDir)).toBe(false);
+  });
+
+  it("refuses to set up a run before agy is installed", () => {
+    const a = make({ binOverride: path.join(dir, "no-such-agy") });
+    expect(() => a.launch(path.join(dir, "r"), [])).toThrow(/isn't installed on this runner yet/);
+  });
+
+  it("passes the company's HTTP tool servers by the session rules", () => {
+    const warn: string[] = [];
+    const cmd = {
+      mcpToken: "run-token",
+      mcpServers: [
+        { name: "docs", transport: "http", url: "https://docs.example.com/mcp", secretEnv: "DOCS_KEY", headerName: "X-Key", headerValue: "{secret}" },
+        { name: "nokey", transport: "http", url: "https://nokey.example.com/mcp", secretEnv: "MISSING", headerName: "X-Key", headerValue: "{secret}" },
+        { name: "git", transport: "http", url: "https://git.example.com/mcp", secretEnv: "GIT_TOKEN", headerName: "X-Key", headerValue: "{secret}" },
+        { name: "old", transport: "sse", url: "https://old.example.com/sse", headerName: "", headerValue: "" },
+      ],
+    } as unknown as Parameters<typeof antigravityServers>[1];
+    const servers = antigravityServers("http://server.example:3100/mcp", cmd, { DOCS_KEY: "k1", GIT_TOKEN: "g" }, (m) => warn.push(m));
+    expect(servers.map((s) => s.name)).toEqual(["bossman", "docs"]);
+    expect(servers[1]!.headers).toEqual([{ name: "X-Key", value: "k1" }]);
+    expect(warn).toEqual(["Tool server old skipped: Antigravity takes HTTP tool servers only."]);
+  });
+});

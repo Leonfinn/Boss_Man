@@ -129,9 +129,15 @@ export function parseGuardMode(v: string | undefined): GuardMode {
 }
 
 /** host:port entries, space or comma separated; anything else is an error, because it would silently not open the port. */
-export function parseAllow(v: string | string[] | undefined): string[] {
+export function parseAllow(v: string | string[] | undefined, setting?: string): string[] {
   const list = Array.isArray(v) ? v : (v ?? "").split(/[\s,]+/).filter(Boolean);
-  for (const e of list) if (!ALLOW_ENTRY.test(e) || Number(e.slice(e.lastIndexOf(":") + 1)) > 65535) throw new Error(`Not a host:port: ${e}`);
+  for (const e of list)
+    if (!ALLOW_ENTRY.test(e) || Number(e.slice(e.lastIndexOf(":") + 1)) > 65535)
+      throw new Error(
+        setting
+          ? `${setting} has an entry that isn't written as host:port: ${e} (for example example.com:443). The launcher didn't start; fix that line in your settings file.`
+          : `An allowed address isn't written as host:port: ${e} (for example example.com:443).`,
+      );
   return [...new Set(list)];
 }
 

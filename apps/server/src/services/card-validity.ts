@@ -84,7 +84,8 @@ export async function cardInvalidReason(db: Db, d: CardRow): Promise<string | nu
   const afterMerge = !isPlan && (c.criterionIndexes !== undefined || c.steps !== undefined || c.setsUp !== undefined);
   // BOS-1755: a card only the owner can answer is never closed because its ticket finished: the owner may be reading it
   // (the Jenkins card vanished that way). It stays open until they answer; closeInvalidCards labels it.
-  if (isOwnerOnly(c)) return null;
+  // BOS-3690: a report card is raised BY a ticket finishing, so it must outlive that done move until the owner reads it.
+  if (isOwnerOnly(c) || c.type === "report_ready") return null;
   if (ts.length && !afterMerge) {
     if (ts.every((t) => t.state === "done")) return `its ticket "${ts[0]!.title}" is finished`;
     if (ts.every((t) => t.state === "done" || t.mergeCommit)) return `its ticket "${ts[0]!.title}" is merged`;

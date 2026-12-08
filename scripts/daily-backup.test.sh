@@ -82,7 +82,7 @@ for k in bossman-a.sql.gz rebuild-a.sql.gz restore-test-a.sql.gz penpot-a.tar; d
 # A failed dump says so in plain words on the way out.
 rm -f "$t"/backups/daily-*
 out="$(FAKE_DUMP=fail "$here/daily-backup.sh" --once 2>&1 || true)"
-[[ $out == *"FAILED: The database dump failed"* ]] || fail "no plain failure message: $out"
+[[ $out == *"FAILED: The database dump failed. Check that the database is running and that the disk has free space. Boss Man tries again in 15 minutes."* ]] || fail "no plain failure message with a next step: $out"
 
 # A status-row failure never loses the file.
 rm -f "$t"/backups/daily-*

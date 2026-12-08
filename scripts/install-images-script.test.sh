@@ -22,6 +22,7 @@ echo "docker $*" >>"$FAKE_LOG"
 case "$*" in *" run "*|*" up "*) [ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null ;; esac
 case "$*" in
   *"run --rm setup"*)
+    [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; }
     if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
     else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
@@ -181,6 +182,15 @@ mv "$T/web/images.env.off" "$T/web/images.env"
 mv "$T/web/releases.json" "$T/web/releases.json.off"
 if run --yes; then fail "passed when GitHub gave no release list"; fi
 mv "$T/web/releases.json.off" "$T/web/releases.json"
+
+# 6b. The keys step fails: the message says what to check and which guide section helps, by its title and not by a file name.
+rm -rf "$D"
+if FAKE_SETUP_FAIL=1 run --yes; then fail "passed with a failing keys step"; fi
+said "making the keys failed (see above). Nothing was started." || fail "no plain keys-step failure"
+said "check the internet access and run 'docker login'" || fail "the keys-step failure gives no next step"
+said 'The guide "Install from ready-made images" has more under "If something goes wrong"' || fail "the keys-step failure names no guide by its title"
+if grep -qE 'docs/35|the keys step failed' "$T/out"; then fail "the keys-step failure still names a file or the old words"; fi
+! logged "up -d" || fail "the stack was started after the keys step failed"
 
 # 7. The server never answers: a plain message with the log command, not a hang. Docker missing, daemon off, Compose v2 missing, no socket.
 rm -rf "$D"

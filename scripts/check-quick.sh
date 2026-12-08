@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A 2-5 minute check of what this branch changed, for authors and reviewers. What runs at the merge gate depends on the
+# A check of what this branch changed (median about 11 minutes, 1 in 10 take 23 or more, before any wait in the check
+# line; the figures are in packages/shared/src/agent-howto.ts), for authors and reviewers. What runs at the merge gate depends on the
 # ticket's risk (deepChecks in packages/shared/src/risk.ts): high and critical get the full scripts/check-all.sh after this
 # script (BOSSMAN_FULL_CHECK_NEXT); trivial, low and medium get only this script, with BOSSMAN_MERGE_CHECK set, which adds the
 # whole-repo tests of each touched package (BOS-1732) and never skips related tests. GitHub CI is the first full run for those.

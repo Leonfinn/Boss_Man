@@ -3,19 +3,20 @@
  * queue for `queue-growing`. The write is idempotent (the unique index on kind, subject and start), so a crash between an
  * event and the next pass loses nothing, and a restart or a takeover keeps every clock: the row, not this function, holds it.
  */
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { checkJobs, companies, decisions, expectations, projects, settings } from "../db/schema.js";
+import { checkJobs, companies, decisions, expectations, projects, settings, tickets } from "../db/schema.js";
+import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
-import { OVER_LIMIT_GRACE_MIN, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
+import { OVER_LIMIT_GRACE_MIN, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 
 export type LineApi = {
   start: (e: { companyId: string; kind: LineKind; subject: string; ref: unknown; startedAt: Date; dueAt?: Date }) => Promise<void>;
-  found: (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null }) => Promise<{ id: string } | null>;
+  found: (kind: LineKind, f: { companyId: string; subject: string; ref: Record<string, unknown>; ticketId?: string | null; once?: boolean }) => Promise<{ id: string } | null>;
   tally: (companyId: string, kind: LineKind, add: Partial<{ checked: number; found: number; raised: number }>) => Promise<void>;
   waits: () => Promise<ActiveWait[]>;
 };
@@ -63,8 +64,24 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.
     // A seat whose own check has passed and which waits to land behind a check still running ahead is not one with no check
-    // (BOS-3674); the running check has its own limit (check-over-limit).
-    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId)) || (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId))) continue;
+    // (BOS-3674); the running check has its own limit (check-over-limit). Neither is it a passed seat that failed to land.
+    if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId))) continue;
+    // BOS-3676: a seat whose check passed (and whose CI passed or was not needed) is not a seat with no check: it waits to land,
+    // and gets its own kind. Its clock starts at the later of its last pass and the end of the project's last merge check, so a
+    // wait behind a slow check ahead (5 Dec: 80 minutes) is not a fault; only a line with nothing ahead to explain it is. Once
+    // that episode is met (the seat moved on) and the seat still sits with no check, seat-no-check applies again, with words
+    // that name the passed check.
+    const landingDue = landingDueFrom(await lastMergeCheck(db, s.ticketId), await lastProjectCheckEnd(db, s.projectId));
+    if (landingDue) {
+      if (await openEpisode(db, s.companyId, "passed-not-landed", s.ticketId)) continue;
+      const [had] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "passed-not-landed"), eq(expectations.subject, s.ticketId), eq(expectations.startedAt, landingDue))).limit(1);
+      if (!had) {
+        await api.start({ companyId: s.companyId, kind: "passed-not-landed", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: landingDue });
+        started++;
+        continue;
+      }
+    }
+    if (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId)) continue;
     await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: t });
     started++;
   }
@@ -120,6 +137,25 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
       subject: c.id,
       ref: { words: `The check queue has grown on ${QUEUE_PASSES} passes in a row (${rec.len} waiting, ${before} ${QUEUE_PASSES} passes ago) and the oldest waiting check has waited ${rec.oldestMin} minutes${cause}.`, len: rec.len, before, oldestMin: rec.oldestMin, ...(wait ? { updateWait: { waitKind: wait.kind, since: wait.since } } : {}) },
     });
+    if (card) raised++;
+  }
+  // BOS-3743: quick-check-overdue, a pre-review check waiting past QUICK_CEILING_MIN. Not while an update holds quick checks on
+  // purpose: that wait has its own overdue fault.
+  const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner"));
+  for (const c of quickHeld ? [] : await db.select({ id: companies.id }).from(companies)) {
+    await api.tally(c.id, "quick-check-overdue", { checked: 1 });
+    const over = await db
+      .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, queuedAt: checkJobs.queuedAt, title: tickets.title })
+      .from(checkJobs)
+      .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
+      .where(and(eq(checkJobs.companyId, c.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, new Date(t.getTime() - QUICK_CEILING_MIN * 60_000))))
+      .orderBy(asc(checkJobs.queuedAt));
+    const oldest = over[0];
+    if (!oldest) continue;
+    const minutes = Math.floor((t.getTime() - oldest.queuedAt.getTime()) / 60_000);
+    const more = over.length > 1 ? `; ${over.length - 1} more wait${over.length === 2 ? "s" : ""} past it` : "";
+    const words = `The quick check of ${oldest.title ? `"${oldest.title}"` : "a ticket"} has waited ${minutes} minutes, past the ${QUICK_CEILING_MIN} minutes the check line promises${more}. Look at which machines are running quick checks and what holds their slots (the Merge queue's Quick checks tab) before anything is moved.`;
+    const card = await api.found("quick-check-overdue", { companyId: c.id, subject: oldest.id, ticketId: oldest.ticketId, ref: { words, jobId: oldest.id, minutes, over: over.length }, once: true });
     if (card) raised++;
   }
   // main-red: a project whose main is red (set only by a failed check of main's own tip, check-queue.ts mainTipResult) is one

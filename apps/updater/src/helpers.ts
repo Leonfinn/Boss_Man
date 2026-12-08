@@ -99,7 +99,7 @@ export async function checkGuard(d: SwapDeps, r: HelperRelease): Promise<void> {
   try {
     await d.docker.start(id);
     const { stopped, exitCode } = await d.docker.wait(id, 60_000, 500, d.clock?.sleep, d.clock?.now);
-    if (!stopped || exitCode !== 0) throw new UpdaterError("guard_check_failed", `The new network guard did not pass its check (${stopped ? `it exited with ${exitCode}` : "it did not finish"}), so the helpers were not moved. Runners keep the guard they have.`);
+    if (!stopped || exitCode !== 0) throw new UpdaterError("guard_check_failed", "The new network guard did not pass its check, so the launcher and network guard were not moved. Runners keep the guard they have.");
   } finally {
     await d.docker.remove(id).catch(() => undefined);
   }
@@ -252,6 +252,6 @@ async function moveHelpersOnce(d: SwapDeps, release: Release): Promise<"moved" |
     state.update({ helpers: { release: release.version, status: "moved", note: null } });
     return "moved";
   } catch (e) {
-    return pending(e instanceof UpdaterError ? e.message : "The helpers could not be moved; they keep running as they were. It is tried again by itself.");
+    return pending(e instanceof UpdaterError ? e.message : "The launcher and network guard could not be moved; they keep running as they were. It is tried again by itself.");
   }
 }

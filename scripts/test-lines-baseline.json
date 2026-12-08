@@ -101,7 +101,7 @@
   },
   "fixed-length-read": {},
   "hidden-stderr": {
-    "apps/netguard/netguard.test.sh": 9,
+    "apps/netguard/netguard.test.sh": 7,
     "apps/runner/test/clone-fence.test.ts": 4,
     "apps/runner/test/clone-layout.test.ts": 1,
     "apps/runner/test/fence.test.ts": 1,
