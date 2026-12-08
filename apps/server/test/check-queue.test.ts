@@ -167,7 +167,9 @@ describe("check queue", () => {
     await s.close();
   });
 
-  it("a quick check that has waited 10 minutes is served in queue-time order with the merges (DR-056)", async () => {
+  // BOS-3932 replaced DR-056's "an aged quick check is served in queue-time order with the merges": every queued merge starts
+  // before any queued pre-review check, however old; the slots−1 reserve still gives a waiting quick check the last slot.
+  it("a queued merge starts before an older quick check, and a quick check still gets the last slot (BOS-3932)", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 3 });
     const m1 = (await s.req({ tree: "m1" })).job; // oldest
@@ -175,8 +177,8 @@ describe("check queue", () => {
     const m2 = (await s.req({ tree: "m2" })).job; // queued after q1
     const q2 = (await s.req({ tree: "q2", kind: "pre_review", scope: "quick" })).job;
     const later = new Date(Date.now() + 11 * 60_000);
-    // All quick checks are 11 minutes old, so the order is m1, q1, m2, q2 (queue time): the 3 slots go to the first three.
-    expect((await s.q.claimNext(null, later)).map((j) => j.id)).toEqual([m1.id, q1.id, m2.id]);
+    // All quick checks are 11 minutes old, yet the order is m1, m2, q1, q2: the merges take two slots, the quick check the last.
+    expect((await s.q.claimNext(null, later)).map((j) => j.id)).toEqual([m1.id, m2.id, q1.id]);
     expect(q2.id).toBeTruthy();
     // Young quick checks (not yet 10 minutes) stay behind the merges.
     const s2 = await setup();

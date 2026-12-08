@@ -14,8 +14,8 @@ export interface OwnerTerm {
   meaning: string;
   /** Matches the word in a screen's text. The render test uses it to find the word on a screen. */
   pattern: RegExp;
-  /** The glossary entry's link: the guide number and its section, when the glossary carries this term. */
-  glossary?: { guide: number; path: string };
+  /** The glossary entry's link: the guide's title (the link text; BOS-3791, never "Guide N") and its section, when the glossary carries this term. */
+  glossary?: { guide: string; path: string };
 }
 
 export const OWNER_TERM_MIN_CHARS = 20;
@@ -26,21 +26,21 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Points",
     meaning: "How big a ticket is: a number it is given when it is planned. A bigger number means more work. The Roadmap adds up the points still to do to forecast when a milestone finishes.",
     pattern: /\bpoints?\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "no-size",
     term: "No size",
     meaning: "A ticket nobody has given points yet. It adds nothing to the points left, so a forecast with unsized tickets is only as good as the sized ones.",
     pattern: /\bno size\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "pace",
     term: "Pace",
     meaning: "How many points of a milestone were finished each week over the last 4 weeks. Boss Man uses it to guess when the rest will be finished.",
     pattern: /\bpace\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     // BOS-2934: the Board's "Merged" lane, its card tag and the Dashboard strip count these apart from "watching".
@@ -168,6 +168,34 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Cached write",
     meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
+  },
+  {
+    // BOS-3649: one place an agent can run at a time, on the Runs page and the Merge queue.
+    id: "slot",
+    term: "Slot",
+    meaning: "One place to run an agent at once, using memory and CPU on the machine. When every slot is busy, work waits in a queue until one frees.",
+    pattern: /\bslots?\b/i,
+  },
+  {
+    // BOS-3649: the program an agent runs in (Claude Code, Codex, OpenCode), on the Skills page as "Agent program".
+    id: "harness",
+    term: "Harness",
+    meaning: "The program an agent runs in: Claude Code, Codex or OpenCode. Some can load skills and some can't, and each can use different AI accounts.",
+    pattern: /\bharness(es)?\b/i,
+  },
+  {
+    // BOS-3649: a saved point in an agent's run, shown as "Checkpoint" on the ticket page and the run transcript.
+    id: "checkpoint",
+    term: "Checkpoint",
+    meaning: "A saved point in an agent's run: the work that had changed when one of its turns finished, kept so you can see what each turn did.",
+    pattern: /\bcheckpoints?\b/i,
+  },
+  {
+    // BOS-3649: the Merge queue's one-at-a-time turn for a change, shown as "Landing turn" on Settings → Checks.
+    id: "landing-turn",
+    term: "Landing turn",
+    meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
+    pattern: /\blanding turn\b/i,
   },
 ];
 
@@ -317,7 +345,7 @@ const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
 export const ownerTermsIn = (text: string): OwnerTerm[] => OWNER_TERMS.filter((t) => t.pattern.test(text));
 
 /** The glossary line for a term, as it stands in apps/site/src/guides/glossary.md. */
-export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([Guide ${t.glossary.guide}](${t.glossary.path}))` : null);
+export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([${t.glossary.guide}](${t.glossary.path}))` : null);
 
 // --- The "New words:" line on an approval of work that touches an owner screen ---
 

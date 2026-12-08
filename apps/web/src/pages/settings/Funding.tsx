@@ -175,11 +175,10 @@ export function ProjectBudgets({ company }: { company: Company }) {
         What each project has cost on API and credit runs (list-price estimates, not a bill), and its cap per task and per month. Runs paid from a subscription are left out of the dollar figures. Set a project's caps on its Config tab.
       </p>
       {projects.error && projects.data === null ? <LoadError what="the projects" message={projects.error.message} onRetry={projects.reload} /> : projects.data === null ? <Loader label="Loading projects" /> : rows.length === 0 ? <p className="muted">No projects yet. Add one on the Projects page.</p> : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        <div style={{ display: "flex", flexDirection: "column" }}>
           {rows.map((p) => (
-            <div key={p.id}>
-              <h3 style={{ fontSize: 15, fontWeight: 600, marginBottom: 8 }}>{p.name}</h3>
-              <ProjectBudget project={p} />
+            <div key={p.id} className="project-spend-block">
+              <ProjectBudget project={p} heading={p.name} />
             </div>
           ))}
         </div>
