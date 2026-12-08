@@ -3,7 +3,7 @@
 // check hasn't started wait for it, and when it doesn't come back in time everything is let go with one line to the CEO.
 // On 6 Dec BOS-3379 (signed off) lost its place at its clash send-back and same-files work landed ahead, causing its next clash.
 import { randomBytes } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -202,5 +202,113 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     expect(await endRemergePending(ctx.db, async () => undefined, () => later(REMERGE_PENDING_MS + 60_000))).toBe(1);
     expect(await deps(d.id)).toEqual([]);
     expect((await notes(d.id)).at(-1)).toContain("No longer waits");
+  });
+});
+
+/** A signed-off A in the line, an approved same-files D, and A sent back for a clash: D gets the yield link. */
+async function yieldedBehindClash() {
+  const a = await mk("Gemini funding", { assigneeAgentId: ctx.other.id, risk: "high" });
+  await signOff(a.id);
+  await approve(a.id);
+  const d = await mk("Funding docs");
+  await approve(d.id);
+  await sendBack(a.id, "merge conflicts");
+  expect((await deps(d.id)).map((x) => x.blockerTicketId)).toEqual([a.id]);
+  return { a, d };
+}
+
+describe("a yield link never outlives its reason (BOS-3889, infra review round 1)", () => {
+  it("A comes back and is approved, then leaves for another reason: D's link goes with one note", async () => {
+    const { a, d } = await yieldedBehindClash();
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
+    await approve(a.id);
+    const told: string[] = [];
+    const tell = async (_c: string, note: string) => void told.push(note);
+    expect(await endRemergePending(ctx.db, tell, () => later(1_000))).toBe(1);
+    // Back in the line: the link stands.
+    expect(await deps(d.id)).toHaveLength(1);
+    // Now its merge check fails: it leaves the line, and nothing keeps its place.
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" }, later(2_000));
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    expect(await endRemergePending(ctx.db, tell, () => later(3_000))).toBe(0);
+    expect(await deps(d.id)).toEqual([]);
+    expect((await notes(d.id)).at(-1)).toContain(`No longer waits: ${ref(a.number)} "Gemini funding" no longer keeps its place`);
+    expect(told).toEqual([]);
+  });
+
+  it("a second clash keeps the first clash's link and lets it go when the second mark expires", async () => {
+    const { a, d } = await yieldedBehindClash();
+    await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
+    await approve(a.id);
+    const tell = async () => undefined;
+    expect(await endRemergePending(ctx.db, tell, () => later(1_000))).toBe(1);
+    // Clash 2, an hour later.
+    const second = later(3_600_000);
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" }, second);
+    expect(await markRemergePending(ctx.db, a.id, "merge conflicts", second)).toBe(true);
+    expect(await deps(d.id)).toHaveLength(1);
+    expect(await endRemergePending(ctx.db, tell, () => new Date(second.getTime() + REMERGE_PENDING_MS - 60_000))).toBe(0);
+    expect(await deps(d.id)).toHaveLength(1);
+    expect(await endRemergePending(ctx.db, tell, () => new Date(second.getTime() + REMERGE_PENDING_MS + 60_000))).toBe(1);
+    expect(await deps(d.id)).toEqual([]);
+  });
+
+  it("the server is down for 10 hours past the send-back: the first sweep still ends the mark, tells the CEO once and lets everything go", async () => {
+    const { a, d } = await yieldedBehindClash();
+    const b = await mk("Funding page wording");
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    const told: string[] = [];
+    const tell = async (_c: string, note: string) => void told.push(note);
+    const back = later(10 * 3_600_000);
+    expect(await endRemergePending(ctx.db, tell, () => back)).toBe(1);
+    expect(told).toHaveLength(1);
+    expect(await deps(d.id)).toEqual([]);
+    // B's hold behind A goes; its hold behind D (approved, in the line, same files) rightly stays.
+    expect(await release(back)).toBe(1);
+    expect((await deps(b.id)).map((x) => x.blockerTicketId)).toEqual([d.id]);
+    expect(await endRemergePending(ctx.db, tell, () => later(10 * 3_600_000 + 60_000))).toBe(0);
+    expect(told).toHaveLength(1);
+    void a;
+  });
+});
+
+describe("a restart partway through the wait (BOS-3889, BOS-3955)", () => {
+  it("a fresh app and freshly loaded modules on the same db keep B's and D's links, expire at 4 h and tell the CEO once", async () => {
+    const { a, d } = await yieldedBehindClash();
+    const b = await mk("Funding page wording");
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    const told: string[] = [];
+    const tell = async (_c: string, note: string) => void told.push(note);
+    expect(await endRemergePending(ctx.db, tell, () => later(3_600_000))).toBe(0);
+
+    // The restart: the old app goes, a new one is built on the same database, and the services are loaded again, so
+    // nothing held in memory survives.
+    await ctx.app.close();
+    const rebuilt = await buildApp({ db: ctx.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    ctx = { ...ctx, ...rebuilt, db: ctx.db };
+    vi.resetModules();
+    const fresh = (await import("../src/services/remerge-pending.js")) as typeof import("../src/services/remerge-pending.js");
+    const freshHold = (await import("../src/services/overlap-hold.js")) as typeof import("../src/services/overlap-hold.js");
+    const sweep = async (at: Date) => {
+      const ended = await fresh.endRemergePending(ctx.db, tell, () => at);
+      const released = await freshHold.releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id), () => at);
+      return { ended, released };
+    };
+
+    expect(await sweep(later(2 * 3_600_000))).toEqual({ ended: 0, released: 0 });
+    // B is held behind A and behind D (approved, in the line, same files); only the hold behind A is this ticket's.
+    const blockersOfB = async () => (await deps(b.id)).map((x) => x.blockerTicketId).sort();
+    expect(await blockersOfB()).toEqual([a.id, d.id].sort());
+    expect((await deps(d.id)).map((x) => x.blockerTicketId)).toEqual([a.id]);
+    expect(await fresh.holdsSameFilesPlace(ctx.db, a.id, later(REMERGE_PENDING_MS - 60_000))).toBe(true);
+
+    expect(await sweep(later(REMERGE_PENDING_MS + 60_000))).toEqual({ ended: 1, released: 1 });
+    expect(await blockersOfB()).toEqual([d.id]);
+    expect(await deps(d.id)).toEqual([]);
+    expect(await sweep(later(REMERGE_PENDING_MS + 120_000))).toEqual({ ended: 0, released: 0 });
+    expect(told).toHaveLength(1);
   });
 });

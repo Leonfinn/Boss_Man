@@ -11,11 +11,12 @@
 //    on A until merged, approvals kept). A ticket whose merge check is already running is left alone.
 //  - Ceiling, so nothing starves: pending ends when A is approved again (the merge line holds it from there), leaves for
 //    another reason (a review sends it back, it is closed or parked), or after REMERGE_PENDING_MS. Ending without a
-//    return, the sweep (endRemergePending) removes the yield links it made, the same-files holds drop through the
-//    existing release with its "No longer held" notes, and the CEO gets one line.
+//    return, the CEO gets one line (endRemergePending) and the same-files holds drop through the existing release with
+//    its "No longer held" notes. A yield link stands only while its blocker merged or holds its place; the sweep removes
+//    any other (releaseStrandedRemergeYields), whatever path got it there.
 //
 // Everything is read from stored rows, never memory, so a restart keeps it.
-import { and, desc, eq, gt, gte, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, sql } from "drizzle-orm";
 import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
@@ -24,7 +25,7 @@ import { namedFiles, sharedWithOpenTickets } from "./branch-overlaps.js";
 import { inMergeLine } from "./merge-line-conflicts.js";
 import { OVERLAP_HOLD_KIND } from "./overlap-hold.js";
 import { priorSignoff } from "./signoff.js";
-import { addTicketDependency } from "./ticket-links.js";
+import { addTicketDependency, ticketBlockerFinished } from "./ticket-links.js";
 
 export const REMERGE_PENDING_KIND = "remerge_pending";
 export const REMERGE_ENDED_KIND = "remerge_pending_ended";
@@ -78,7 +79,9 @@ export async function markRemergePending(db: Db, ticketId: string, reason: strin
     const yielded: string[] = [];
     for (const b of t.diffFiles?.length ? await sharedWithOpenTickets(db, t, t.diffFiles) : []) {
       if (b.state !== "review" || !(await inMergeLine(db, b.ticketId)).inLine) continue;
-      // Its merge check already runs: left alone (stopping it is the CEO's call).
+      // Its merge check already runs: left alone (stopping it is the CEO's call). Accepted gap (code review, round 1): a B
+      // whose merge check starts a moment after this read, or whose attempt is already past its merge waits, gets the link
+      // but lands anyway; the link then waits on nothing a merged B needs. Ordering two landings is best effort, never a stop.
       const [running] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, b.ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running"))).limit(1);
       if (running) continue;
       const [either] = await db
@@ -86,6 +89,8 @@ export async function markRemergePending(db: Db, ticketId: string, reason: strin
         .from(ticketDependencies)
         .where(sql`(${ticketDependencies.blockedTicketId} = ${b.ticketId} and ${ticketDependencies.blockerTicketId} = ${t.id}) or (${ticketDependencies.blockedTicketId} = ${t.id} and ${ticketDependencies.blockerTicketId} = ${b.ticketId})`)
         .limit(1);
+      // Already linked either way (a second clash keeps the first clash's yield link): nothing new. A kept yield ends with the
+      // newest mark, through releaseStrandedRemergeYields, not through this mark's `yielded` list.
       if (either) continue;
       await addTicketDependency(db, { companyId: t.companyId, blockedTicketId: b.ticketId, blockerTicketId: t.id, until: "merged", actor: { type: "system" }, now: () => at });
       await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId: b.ticketId, author: "system", text: remergeYieldNote(me, b.files) });
@@ -151,18 +156,26 @@ export async function holdsSameFilesPlace(db: Db, ticketId: string, now: Date = 
 }
 
 /**
- * Sweep step: closes every open pending row that has ended. A return (approved again) closes quietly. An end without a
- * return removes the yield links it made (a held merge then starts by itself, releaseReadyHolds), posts one line on each
- * yielded ticket and tells the CEO once; the same-files holds drop in releaseLeftOverlapHolds, with their notes.
- * Returns how many ended.
+ * Sweep step: closes every open pending row that has ended. A return (approved again) closes quietly; an end without a
+ * return tells the CEO once (the end row is written first, so a restart or a second pass never repeats it). The
+ * same-files holds drop in releaseLeftOverlapHolds, with their notes; then releaseStrandedRemergeYields lets go every yield
+ * link whose blocker neither merged nor holds its place. Returns how many pending marks ended.
+ *
+ * No time cutoff (infra review, round 1): an open mark is found however long the server was down or the sweep held, so
+ * an outage longer than the ceiling still ends it, with its one CEO line. The read stays small on the partial index
+ * activity_remerge_pending: it returns only marks with no end row after them.
  */
 export async function endRemergePending(db: Db, tellCeo: (companyId: string, note: string) => Promise<unknown>, now: () => Date = () => new Date()): Promise<number> {
   const at = now();
-  // Rows older than twice the ceiling were closed long ago (or never can be): bounded on the activity index.
   const rows = await db
     .selectDistinct({ ticketId: activity.ticketId })
     .from(activity)
-    .where(and(eq(activity.kind, REMERGE_PENDING_KIND), gte(activity.at, new Date(at.getTime() - 2 * REMERGE_PENDING_MS))));
+    .where(
+      and(
+        eq(activity.kind, REMERGE_PENDING_KIND),
+        sql`not exists (select 1 from ${activity} e where e.ticket_id = ${activity.ticketId} and e.kind = ${REMERGE_ENDED_KIND} and e.at >= ${activity.at})`,
+      ),
+    );
   let ended = 0;
   for (const r of rows) {
     if (!r.ticketId) continue;
@@ -177,15 +190,41 @@ export async function endRemergePending(db: Db, tellCeo: (companyId: string, not
     if (state === "returned") continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const a = { ref: ticketRef(c?.prefix, t.number), title: t.title };
-    const yielded = p.detail.yielded ?? [];
-    if (yielded.length) {
-      const gone = await db
-        .delete(ticketDependencies)
-        .where(and(eq(ticketDependencies.blockerTicketId, r.ticketId), inArray(ticketDependencies.blockedTicketId, yielded)))
-        .returning({ blocked: ticketDependencies.blockedTicketId });
-      for (const g of gone) if (g.blocked) await db.insert(ticketMessages).values({ companyId: t.companyId, ticketId: g.blocked, author: "system", text: `No longer waits: ${remergeEndedNote(a, state)} Its merge starts again by itself; nothing to do.` });
-    }
     await tellCeo(t.companyId, `Merge line: ${remergeEndedNote(a, state)} It was sent back for a clash with main (${p.detail.reason}) and kept its place since ${p.at.toISOString().slice(11, 16)} UTC. If it should still go first, add waits-on links by hand.`).catch(() => undefined);
   }
+  await releaseStrandedRemergeYields(db, at);
   return ended;
+}
+
+export function remergeYieldReleasedNote(a: Named): string {
+  return `No longer waits: ${nameOf(a)} no longer keeps its place in the merge line (it did not come back within 4 hours of being sent back for a clash, or it left the line without merging). Its merge starts again by itself; nothing to do.`;
+}
+
+/**
+ * The invariant behind every yield link a clash send-back made (infra review, round 1): it stands only while its blocker
+ * has merged (the normal release's job) or still holds its place (holdsSameFilesPlace: in the merge line, or re-merge
+ * pending). Otherwise it is removed with one line on the waiting ticket, and its held merge starts again by itself
+ * (releaseReadyHolds: its merge waits are empty). This covers a blocker that came back, was approved and then left for
+ * another reason; a second clash (the first clash's link is kept, not re-made, and ends with the second mark); and an
+ * outage of any length. Returns how many links were removed.
+ */
+export async function releaseStrandedRemergeYields(db: Db, at: Date = new Date()): Promise<number> {
+  // Only the rows whose link still exists, on the partial index activity_remerge_yield: a released yield costs nothing later.
+  const links = await db
+    .selectDistinct({ id: ticketDependencies.id, blocked: ticketDependencies.blockedTicketId, blocker: ticketDependencies.blockerTicketId, until: ticketDependencies.until, companyId: tickets.companyId, number: tickets.number, title: tickets.title, ticketState: tickets.systemState, mergeCommit: tickets.mergeCommit })
+    .from(activity)
+    .innerJoin(ticketDependencies, and(eq(ticketDependencies.blockedTicketId, activity.ticketId), sql`(${activity.detail}->'blockerIds') @> jsonb_build_array(${ticketDependencies.blockerTicketId}::text)`))
+    .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
+    .where(and(eq(activity.kind, OVERLAP_HOLD_KIND), sql`${activity.detail}->>'remerge' = 'true'`));
+  let removed = 0;
+  for (const l of links) {
+    if (!l.blocker || !l.blocked || ticketBlockerFinished(l)) continue;
+    if (await holdsSameFilesPlace(db, l.blocker, at)) continue;
+    const gone = await db.delete(ticketDependencies).where(eq(ticketDependencies.id, l.id)).returning({ id: ticketDependencies.id });
+    if (!gone.length) continue;
+    removed++;
+    const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, l.companyId));
+    await db.insert(ticketMessages).values({ companyId: l.companyId, ticketId: l.blocked, author: "system", text: remergeYieldReleasedNote({ ref: ticketRef(c?.prefix, l.number), title: l.title }) });
+  }
+  return removed;
 }
