@@ -1,0 +1,145 @@
+// BOS-3866: a message in the owner chat that the owner didn't ask for (a finished-ticket report, a
+// "X checked what you sent" relay, Boss Man's own "your answer is in" line, a CEO correction) is pushed
+// to their phone through ntfy, so they don't have to sit watching the chat. Messages within two minutes
+// batch into one push, and quiet hours hold them until they end. The chat post itself never depends on
+// a push: this sweep runs apart, and a push that fails is logged and left in the chat where it always was.
+import { and, asc, eq, inArray, isNull, ne } from "drizzle-orm";
+import { inQuietHours, type QuietHours } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { agents, ownerChatMessages } from "../db/schema.js";
+import type { NotifyInput, NotifySettings } from "./notifications.js";
+
+/** Several unprompted messages this close together become one push (the ticket's ~2 minutes). */
+export const CHAT_BATCH_MS = 2 * 60_000;
+/** How many messages one sweep reads, so a long backlog can't hold a request open. */
+export const CHAT_SWEEP_MAX = 500;
+/** A message that says it is urgent itself goes through quiet hours (the ticket's one exception). */
+const URGENT_IN_TEXT = /\burgent\b/i;
+
+type ChatMessage = {
+  id: string;
+  companyId: string;
+  agentId: string | null;
+  text: string;
+  runId: string | null;
+  createdAt: Date;
+};
+
+/** The first non-empty line of a message, which is what the push says. */
+export function firstLine(text: string): string {
+  return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+}
+
+export function chatPushService(
+  db: Db,
+  deps: {
+    notes: {
+      getSettings: () => Promise<NotifySettings>;
+      pushPlain: (n: { title: string; body: string; link: string }) => Promise<boolean>;
+      notify: (input: NotifyInput) => Promise<unknown>;
+    };
+    /** The owner's quiet hours, read from Settings. Null: the owner set none, so there is no hold. */
+    quietHours: () => Promise<QuietHours | null>;
+    now?: () => Date;
+    log?: (msg: string) => void;
+  },
+) {
+  const now = deps.now ?? (() => new Date());
+
+  const markHandled = (ids: string[]) =>
+    ids.length ? db.update(ownerChatMessages).set({ pushHandledAt: now() }).where(inArray(ownerChatMessages.id, ids)) : Promise.resolve();
+
+  const linkOf = (companyId: string, agentId: string | null) => (agentId ? `#/chat/${companyId}/${agentId}` : `#/chat/${companyId}`);
+
+  // shortcut: names for one sweep, so a batch of messages doesn't ask the same agent twice.
+  const names = new Map<string, string>();
+  async function nameOf(companyId: string, agentId: string | null): Promise<string> {
+    if (!agentId) return "Boss Man";
+    const key = `${companyId}\u0000${agentId}`;
+    const hit = names.get(key);
+    if (hit) return hit;
+    const [a] = await db.select({ name: agents.name }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+    const name = a?.name ?? "Boss Man";
+    names.set(key, name);
+    return name;
+  }
+
+  return {
+    /**
+     * Handles every non-owner chat message not yet dealt with: a reply to an owner message in its own run is
+     * marked and never pushed; anything else is pushed as one batch per company and agent once it is two
+     * minutes old (or held while the owner's quiet hours run). Returns what it did, for tests and logs.
+     */
+    async sweep(): Promise<{ pushed: number; held: number; skipped: number }> {
+      const t = now();
+      const rows = (await db
+        .select({ id: ownerChatMessages.id, companyId: ownerChatMessages.companyId, agentId: ownerChatMessages.agentId, text: ownerChatMessages.text, runId: ownerChatMessages.runId, createdAt: ownerChatMessages.createdAt })
+        .from(ownerChatMessages)
+        .where(and(ne(ownerChatMessages.role, "owner"), isNull(ownerChatMessages.pushHandledAt)))
+        .orderBy(asc(ownerChatMessages.createdAt), asc(ownerChatMessages.id))
+        .limit(CHAT_SWEEP_MAX)) as ChatMessage[];
+      if (!rows.length) return { pushed: 0, held: 0, skipped: 0 };
+
+      // A run that claimed an owner message was answering it, so its messages are replies, not news.
+      const runIds = [...new Set(rows.map((r) => r.runId).filter((id): id is string => !!id))];
+      const answered = new Set<string>();
+      if (runIds.length) {
+        const owned = await db
+          .select({ runId: ownerChatMessages.runId })
+          .from(ownerChatMessages)
+          .where(and(inArray(ownerChatMessages.runId, runIds), eq(ownerChatMessages.role, "owner")));
+        for (const o of owned) if (o.runId) answered.add(o.runId);
+      }
+
+      const skippedIds = rows.filter((r) => !!r.runId && answered.has(r.runId)).map((r) => r.id);
+      const pending = rows.filter((r) => !(r.runId && answered.has(r.runId)));
+      await markHandled(skippedIds);
+
+      const groups = new Map<string, ChatMessage[]>();
+      for (const r of pending) {
+        const key = `${r.companyId}\u0000${r.agentId ?? ""}`;
+        const group = groups.get(key);
+        if (group) group.push(r);
+        else groups.set(key, [r]);
+      }
+
+      const quiet = await deps.quietHours();
+      const holding = inQuietHours(t, quiet);
+      let pushed = 0;
+      let held = 0;
+      for (const group of groups.values()) {
+        const first = group[0]!;
+        const latest = group[group.length - 1]!;
+        const urgent = group.some((r) => URGENT_IN_TEXT.test(r.text.slice(0, 200)));
+        if (holding && !urgent) {
+          held += group.length;
+          continue;
+        }
+        if (!urgent && t.getTime() < first.createdAt.getTime() + CHAT_BATCH_MS) {
+          held += group.length;
+          continue;
+        }
+        const name = await nameOf(first.companyId, first.agentId);
+        const title = group.length === 1 ? `New message from ${name}` : `${group.length} new messages from ${name}`;
+        const body = firstLine(latest.text) || "Open Boss Man to read it.";
+        const link = linkOf(first.companyId, first.agentId);
+        try {
+          const s = await deps.notes.getSettings();
+          if (s.ntfy) {
+            // pushPlain already swallows a failed push and says so in the log; the chat line is untouched either way.
+            await deps.notes.pushPlain({ title, body, link });
+          } else {
+            // No ntfy set up: the existing browser notification (a flag in the feed) is the fallback.
+            await deps.notes.notify({ companyId: first.companyId, agentId: first.agentId, level: "flag", title, body, link });
+          }
+          await markHandled(group.map((r) => r.id));
+          pushed++;
+        } catch (err) {
+          // Leave it unmarked: the next sweep tries again. A push must never stop the chat message being posted.
+          deps.log?.(`chat push failed: ${(err as Error).message}`);
+        }
+      }
+      return { pushed, held, skipped: skippedIds.length };
+    },
+  };
+}

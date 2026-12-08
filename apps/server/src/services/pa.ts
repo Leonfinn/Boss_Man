@@ -87,7 +87,7 @@ export function paService(
   }
 
   /** Records the outcome, tells the owner it's with the CEO, and wakes the CEO with a brief. */
-  async function escalate(msg: Msg, why: string, found: string, cites: Cite[], earlier: Msg[] = []) {
+  async function escalate(msg: Msg, why: string, found: string, cites: Cite[], earlier: Msg[] = [], runId?: string) {
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, msg.companyId), eq(agents.role, "ceo")));
     const thread = msg.agentId ? eq(ownerChatMessages.agentId, msg.agentId) : isNull(ownerChatMessages.agentId);
     // An earlier escalation from this thread that the CEO hasn't answered yet: this is a follow-up to it, whatever the PA's own label says.
@@ -110,7 +110,7 @@ export function paService(
     ].join("\n");
     const [copy] = ceo ? await db.insert(ownerChatMessages).values({ companyId: msg.companyId, agentId: ceo.id, role: "owner", text: brief }).returning({ id: ownerChatMessages.id }) : [];
     for (const m of [...earlier, msg]) await db.insert(paAnswers).values({ companyId: msg.companyId, chatMessageId: m.id, question: m.text, cites, outcome: `escalated:${why}`, ceoMessageId: copy?.id ?? null });
-    await db.insert(ownerChatMessages).values({ companyId: msg.companyId, agentId: msg.agentId, role: "assistant", text: HOLDING });
+    await db.insert(ownerChatMessages).values({ companyId: msg.companyId, agentId: msg.agentId, role: "assistant", text: HOLDING, runId: runId ?? null });
     if (ceo) await deps.notify(ceo.id, { reason: CHAT_REASON, priority: 4 });
   }
 
@@ -143,7 +143,7 @@ export function paService(
       if (done) return { posted: false, note: "That question already has an outcome." };
       const why = await refusal(runId, msg, input.cites, input.confidence);
       if (why) {
-        await escalate(msg, why, input.text, input.cites, earlier);
+        await escalate(msg, why, input.text, input.cites, earlier, runId);
         return { posted: false, note: `Not posted: ${why}. The question went to the CEO and the owner was told. Do not answer it yourself.` };
       }
       const [me] = await db.select({ model: agents.model }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
@@ -166,7 +166,7 @@ export function paService(
     async escalate(runId: string, summary: string) {
       const { msg, done, earlier } = await question(runId);
       if (!msg || done) return { ok: false };
-      await escalate(msg, "the PA asked the CEO", summary, [], earlier);
+      await escalate(msg, "the PA asked the CEO", summary, [], earlier, runId);
       return { ok: true };
     },
 
@@ -196,7 +196,7 @@ export function paService(
       const [r] = await db.select({ duty: agents.duty }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, runId));
       if (r?.duty !== "assistant") return;
       const { msg, done, earlier } = await question(runId);
-      if (msg && !done) await escalate(msg, error ? `the PA's run failed: ${error.slice(0, 200)}` : "the PA ended without answering", "", [], earlier);
+      if (msg && !done) await escalate(msg, error ? `the PA's run failed: ${error.slice(0, 200)}` : "the PA ended without answering", "", [], earlier, runId);
     },
   };
 }
