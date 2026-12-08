@@ -21,3 +21,8 @@ export function matchesFilter(words: string[], text: string): boolean {
 export function shownCountText(shown: number, total: number): string {
   return shown === total ? `${total}` : `${shown} of ${total}`;
 }
+
+/** BOS-3944: a tab badge while a search is on always reads "x of y", even when every row matches, as the criterion asks. */
+export function shownOfTotalText(shown: number, total: number): string {
+  return `${shown} of ${total}`;
+}

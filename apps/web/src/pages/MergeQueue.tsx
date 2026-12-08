@@ -13,7 +13,7 @@ import { Loader } from "../components/Loader";
 import { checkDoneOnText, runningOnText, slotSplitText, SERVER_PLACE } from "../check-place";
 import { HeldBehindFixLine, heldSummary, inLineOf, pausedSlotsText, pausedSummary, pausedText, pausedWaitText, type HeldSummary, type MergeLine, type PausedSummary } from "../components/MergesStuckBanner";
 import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigureName } from "@boss-man/shared";
-import { filterWords, matchesFilter, searchableText, shownCountText } from "../merge-queue-filter";
+import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
 type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
@@ -714,10 +714,12 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
     stuck > 0 && { key: "stuck", tone: "red", text: figureText("mergeQueue.overAnHour", stuck), href: tab === "merges" ? undefined : base, onClick: jump("mq-first-stuck", "merges") },
   ].filter(Boolean) as { key: string; tone: string; text: string; href: string | undefined; onClick: ((e: MouseEvent<HTMLAnchorElement>) => void) | undefined }[];
 
+  // BOS-3944: the tab badge is one figure (BOS-1716); while a search is on it reads "x of y" so the badge and the rows agree
+  // (BOS-1800). The aria-label/title keep the figure's own words, written out.
   const tabButton = (t: Tab, label: string, count: number | null, figure: OwnerFigureName, warn: boolean, shown?: number) => (
     <button key={t} type="button" role="tab" id={`mq-tab-${t}`} aria-selected={tab === t} aria-controls={`mq-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => pick(t)} onKeyDown={onKey}>
       {label}
-      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`} aria-label={figureText(figure, count)} title={figureText(figure, count)}>{shown !== undefined ? shownCountText(shown, count) : count}</span>}
+      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`} aria-label={figureText(figure, count)} title={figureText(figure, count)}>{filtering && shown !== undefined ? shownOfTotalText(shown, count) : count}</span>}
     </button>
   );
 
