@@ -24,13 +24,58 @@ import { OUTLINE_MIN, headingAt, readOutline, sectionHash, sectionLink, type Out
 type PageRow = { id: string; slug: string; folder: string; title: string; ticketId: string | null; updatedAt: string; updatedBy: string | null };
 type Revision = { id: string; createdAt: string; agent: string | null; runId: string | null; size?: number };
 // revisionCount is every version, which can be more than the first page the page carries (BOS-496).
-type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; createdAt?: string; createdBy?: string | null; editors?: number; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }>; links?: string[]; missingLinks?: string[]; linkedFrom?: string[] };
+/** BOS-3684: a ticket named in the page header, from the saved versions. */
+type TicketRef = { id: string; ref: string | null; title: string };
+type PageDetail = { id: string; slug: string; folder: string; title: string; body: string; updatedAt: string; updatedBy: string | null; createdAt?: string; createdBy?: string | null; createdByTicket?: TicketRef | null; createdIn?: { kind: "chat" | "outside_ticket" | "owner"; by: string | null } | null; updatedByTickets?: TicketRef[]; updatedByMore?: number; editors?: number; revisions: Revision[]; revisionCount?: number; tickets: Array<{ id: string; title: string }>; links?: string[]; missingLinks?: string[]; linkedFrom?: string[] };
 
 /** Under the page body: the pages it links to, its [[slug]]s to no page, and the pages that link to it (BOS-2366). */
 /** "12 versions, 4 people"; just the count when the server did not say how many people edited. */
 function historyLabel(versions: number, editors?: number): string {
   if (!editors) return String(versions);
   return `${versions} ${versions === 1 ? "version" : "versions"}, ${editors} ${editors === 1 ? "person" : "people"}`;
+}
+
+/**
+ * BOS-3684: the page header's "Created by BOS-n Title" and "Updated by BOS-x, BOS-y" line, read from the saved versions
+ * by the server, so a page names its ticket without the writer typing it. A page with nothing on record shows nothing.
+ */
+export function Provenance({ p }: { p: Pick<PageDetail, "createdByTicket" | "createdIn" | "updatedByTickets" | "updatedByMore"> }) {
+  const made = p.createdByTicket;
+  const where = p.createdIn;
+  const updated = p.updatedByTickets ?? [];
+  const link = (t: TicketRef, text: string) => (
+    <a href={`#/tickets/${t.id}`} title={t.title}>
+      {text}
+    </a>
+  );
+  const createdLine = made ? (
+    <>Created by {link(made, `${made.ref ? `${made.ref} ` : ""}${made.title}`)}</>
+  ) : where?.kind === "chat" ? (
+    <>Created in chat by {where.by}</>
+  ) : where?.kind === "outside_ticket" ? (
+    <>Created by {where.by}, not on a ticket</>
+  ) : where?.kind === "owner" ? (
+    <>Created by you, not on a ticket</>
+  ) : null;
+  if (!createdLine && updated.length === 0) return null;
+  return (
+    <p className="muted" style={{ fontSize: 13 }} aria-label="Which tickets made this page">
+      {createdLine}
+      {createdLine && updated.length > 0 && " · "}
+      {updated.length > 0 && (
+        <>
+          Updated by{" "}
+          {updated.map((t, i) => (
+            <span key={t.id}>
+              {i > 0 && ", "}
+              {link(t, t.ref ?? t.title)}
+            </span>
+          ))}
+          {(p.updatedByMore ?? 0) > 0 && ` and ${p.updatedByMore} more`}
+        </>
+      )}
+    </p>
+  );
 }
 
 function PageLinks({ companyId, p }: { companyId: string; p: PageDetail }) {
@@ -342,6 +387,7 @@ function PageView({ companyId, slug, section, folders, go, onChanged, onNewHere 
               </>
             )}
           </p>
+          <Provenance p={p} />
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-start" }}>
           <button ref={editBtn} type="button" className="btn" onClick={() => setEditing(true)}>
