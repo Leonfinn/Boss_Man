@@ -59,6 +59,11 @@ describe("New words line", () => {
   it("is refused when missing, or when a word is not in the list", () => {
     expect(newWordsProblem("fine")).toMatch(/New words:/);
     expect(newWordsProblem("New words: none")).toBeNull();
+  });
+  it("accepts the BOS-3711 stage words, including the two spelled with a comma", () => {
+    expect(newWordsProblem("New words: In review, Being checked, Waiting for you")).toBeNull();
+    expect(newWordsProblem("New words: Approved, merging, Passed, held")).toBeNull();
+    expect(newWordsProblem('New words: "In review", "Waiting for you"')).toBeNull();
     expect(newWordsProblem("New words: points, no size")).toBeNull();
     expect(newWordsProblem("New words: velocity")).toMatch(/"velocity".*not in the owner terms list/);
   });
