@@ -125,7 +125,7 @@ describe("stampCardEnd", () => {
 
   it("leaves a card of another context type alone", async () => {
     const c = await s.card({ type: "permission", command: "ls" });
-    await stampCardEnd(s.db, c.id, { result: "cancelled", message: "not ours" }, at);
+    await stampCardEnd(s.db, c.id, { result: "cancelled", message: "not ours", by: "owner" }, at);
     const [row] = await s.db.select().from(decisions).where(eq(decisions.id, c.id));
     expect(row!.context).toEqual({ type: "permission", command: "ls" });
   });
