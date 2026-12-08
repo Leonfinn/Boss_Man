@@ -37,7 +37,7 @@ case "$3" in
         # FAKE_BLOB_FAIL=n: the first n attestation reads fail as a ghcr.io blob download can (BOS-3988).
         '{{json .SBOM}}'|'{{json .Provenance}}')
           if [ -n "${FAKE_BLOB_FAIL:-}" ]; then
-            n=$(cat "$FAKE_STATE/blob_reads" 2>/dev/null || echo 0); echo $((n + 1)) >"$FAKE_STATE/blob_reads"
+            n=0; [ ! -f "$FAKE_STATE/blob_reads" ] || n=$(cat "$FAKE_STATE/blob_reads"); echo $((n + 1)) >"$FAKE_STATE/blob_reads"
             [ "$n" -ge "$FAKE_BLOB_FAIL" ] || { echo 'ERROR: template: :1:7: executing "" at <.Provenance>: error calling Provenance: failed to copy: httpReadSeeker: failed open' >&2; exit 1; }
           fi
           if [ "$6" = '{{json .SBOM}}' ] && [ -n "${FAKE_SBOM:-}" ]; then echo "$FAKE_SBOM"; else echo '{"linux/amd64":{"x":1},"linux/arm64":{"x":1}}'; fi ;;
