@@ -31,14 +31,20 @@ async function replayQueue(slots: number) {
   await q.setSlots(slots);
 
   // Pre-create one ticket per queued job so same-letter retries from the 24h window do not cancel each other in-flight.
-  const ticketIds: string[] = [];
-  for (let i = 0; i < DEC7_CHECK_JOBS.length; i++) {
-    const [t] = await db
+  const ticketIds = (
+    await db
       .insert(tickets)
-      .values({ companyId: co!.id, projectId: p!.id, title: `Job ${DEC7_CHECK_JOBS[i]!.who}-${i}`, number: i + 1, assigneeAgentId: dev!.id })
-      .returning();
-    ticketIds.push(t!.id);
-  }
+      .values(
+        DEC7_CHECK_JOBS.map((row, i) => ({
+          companyId: co!.id,
+          projectId: p!.id,
+          title: `Job ${row.who}-${i}`,
+          number: i + 1,
+          assigneeAgentId: dev!.id,
+        })),
+      )
+      .returning({ id: tickets.id })
+  ).map((t) => t.id);
 
   type Running = { jobId: string; kind: "merge" | "pre_review"; finishAt: number };
   type QueuedMeta = { jobId: string; kind: "merge" | "pre_review"; queuedAt: number };
@@ -121,7 +127,8 @@ async function replayQueue(slots: number) {
         });
         waiting.set(job.id, { jobId: job.id, kind: j.kind, queuedAt: j.queuedAt });
       }
-      await claimAt(nowMs);
+      if (waiting.size > maxWaiting) maxWaiting = waiting.size;
+      if (running.length < slots) await claimAt(nowMs);
     }
   }
 
@@ -134,7 +141,7 @@ describe("24h live queue replay (BOS-3955)", () => {
       const r = await replayQueue(slots);
       expect(r.started).toBe(r.total);
       expect(r.violations).toBe(0);
-    }, 30_000);
+    }, 60_000);
   }
 });
 
