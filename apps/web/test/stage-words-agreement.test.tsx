@@ -34,7 +34,8 @@ const card = (over: Record<string, unknown>) => ({
   planFirst: false,
   hasPlan: false,
   planApprovedAt: null,
-  lastActivityAt: "2026-12-05T09:00:00Z",
+  // test-clock-ok: rendered text only (the Board card's "last active" line, never fed to a clock)
+  lastActivityAt: new Date().toISOString(),
   featureId: null,
   featureTitle: null,
   reviewStage: null,
