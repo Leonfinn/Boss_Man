@@ -47,7 +47,7 @@ describe("build", () => {
     expect(html).toContain('<nav class="g-nav" aria-label="Guides">');
     expect(html).toContain('<nav class="g-toc" aria-label="On this page">');
     expect(html).toContain('<a href="/guides/install-boss-man" aria-current="page">Install Boss Man</a>');
-    expect(html).toContain('data-copy>Copy</button>');
+    expect(html).toContain('data-copy aria-label="Copy: ');
     expect(html).toContain("&lt;host-ip&gt;"); // placeholders in commands are shown, not swallowed as HTML
     expect(html).toContain('<div class="check">');
   });
