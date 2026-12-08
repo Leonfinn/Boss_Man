@@ -14,7 +14,10 @@ import { useWheelToPage } from "../wheel-to-page";
  *
  * It must come right after the scroller in the same parent: it finds the board as its previous
  * sibling. It is aria-hidden because the board itself stays a keyboard-scrollable region; this is
- * a second handle for the mouse.
+ * a second handle for the mouse. It is also kept out of the Tab order (tabIndex -1, BOS-3905):
+ * Chromium makes a sideways scroller focusable by itself, which would give a keyboard user a
+ * nameless stop with nothing announced (the bar is aria-hidden). The columns' own scroll is
+ * already reachable by keyboard; the bar only adds the mouse and touch handle.
  */
 export function SidewaysBar() {
   const bar = useRef<HTMLDivElement | null>(null);
@@ -53,7 +56,7 @@ export function SidewaysBar() {
     };
   }, []);
   return (
-    <div className="sideways-bar" ref={setBar} aria-hidden="true" hidden={!needed}>
+    <div className="sideways-bar" ref={setBar} aria-hidden="true" tabIndex={-1} hidden={!needed}>
       <div ref={spacer} />
     </div>
   );

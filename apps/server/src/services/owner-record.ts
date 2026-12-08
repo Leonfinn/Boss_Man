@@ -15,6 +15,7 @@ import type { GitHostConfig } from "./git-hosts.js";
 import type { HostFactsRecord } from "./host-facts.js";
 import { HOST_REPORT_FRESH_MS } from "./host-facts.js";
 import { PHONE_TEST_KEY, type PhoneTestRecord } from "./notifications.js";
+import { agentSetups, shortAgentName, type AgentSetup } from "./agent-setup.js";
 
 export type OwnerRecordFacts = {
   checkWorkers: {
@@ -220,6 +221,8 @@ export type AskRecord = {
   host?: HostFactsRecord;
   /** The add-on states server_status shows. */
   addons?: AddonFacts;
+  /** The company's live agents with their setup and latest runs (BOS-3921): what the agent_setup tool shows. */
+  agents?: AgentSetup[];
 };
 
 /** The record's answer to a question. `fresh` false: the record has a value but can't vouch it still holds (`staleWhy`). */
@@ -236,6 +239,12 @@ const ON_OWNER_DEVICE = /\bon (?:your|the|their) (?:own )?(?:phone|tablet|laptop
 const sameUrl = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && a.trim().replace(/\/+$/, "").toLowerCase() === b.trim().replace(/\/+$/, "").toLowerCase();
 const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const ADDON_NAMES: Record<string, string> = { ntfy: "ntfy", tailscale: "Tailscale", penpot: "Penpot" };
+/** A card that offers a choice or proposes a change asks the owner to decide, not to state a fact the record holds. */
+const CHOICE = /\b(?:should|shall|would you|do you want|prefer|choose|pick|switch(?:ing)?|chang(?:e|es|ing)|mov(?:e|es|ing)|approve|propos(?:e|es|ed|al)|hire|upgrade|downgrade|swap|instead of)\b/i;
+/** The live agents a text names, by full name or short name ("Zippy"), as written: names are proper nouns, so "kit" in lower case is not Kit. */
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const namedAgents = (text: string, agents: AgentSetup[] | undefined) =>
+  (agents ?? []).filter((a) => [a.name, shortAgentName(a.name)].some((n) => n.length >= 3 && new RegExp(String.raw`(?<![\w-])${escapeRe(n)}(?![\w-])`).test(text)));
 
 const ASK_TABLE: AskRow[] = [
   {
@@ -303,6 +312,41 @@ const ASK_TABLE: AskRow[] = [
     asks: (t) => /\bpublic (?:address|url)\b/i.test(t) && /\b(?:have you|did you|is there|do you have|is (?:a|the|your) public|has (?:a|the) public)\b/i.test(t) && isQuestion(t),
     answer: (r) => [{ value: r.publicUrl ? `the public address saved on the Notifications page is ${r.publicUrl.replace(/\/+$/, "")}` : "no public address is saved on the Notifications page", source: "server_status ownerSetup (Notifications → public address)", at: null, fresh: true }],
   },
+  {
+    // BOS-3921, card 23a84405: Zippy asked the owner what Freddy runs on. Every agent can read it (agent_setup), so the
+    // owner is not the one to ask. Only a question about what an agent runs on now: "Which model should Freddy move to?"
+    // is the owner's choice and passes. The text must name a live agent; a card that names none is never answered here.
+    key: "agent.setup",
+    asks: (t) => isQuestion(t) && !CHOICE.test(t) && /\b(?:model|harness|provider|funding source|paid (?:from|by)|(?:runs?|running) on)\b/i.test(t),
+    answer: (r, text) =>
+      namedAgents(text, r.agents).map((a) => ({
+        value: `${shortAgentName(a.name)} runs on ${a.harnessLabel}, provider ${a.providerLabel ?? "not set"}, model ${a.model}, paid from ${a.paidFrom ? `${a.paidFrom.name} (${a.paidFrom.kind})` : "no funding source"}`,
+        source: `agent_setup ${shortAgentName(a.name)}`,
+        at: null,
+        fresh: true,
+      })),
+  },
+  {
+    // The same card's second question: which account a run was booked to. Booked means what the Runs page shows as the run's account.
+    key: "agent.lastRunBooked",
+    asks: (t) =>
+      isQuestion(t) &&
+      !CHOICE.test(t) &&
+      /\b(?:account|funding source|source|plan|subscription)\b/i.test(t) &&
+      /\b(?:paid|booked|billed|charged|counted)\b/i.test(t) &&
+      /\bruns?\b/i.test(t),
+    answer: (r, text) =>
+      namedAgents(text, r.agents).flatMap((a) => {
+        const last = a.runs[0];
+        if (!last) return [];
+        return [{
+          value: `${shortAgentName(a.name)}'s latest run (started ${utc(last.startedAt)}${last.endedAt ? "" : ", still running"}) was booked to ${last.bookedTo ?? "no account"}, model ${last.model ?? "not recorded"}, ${last.inputTokens} input and ${last.outputTokens} output tokens`,
+          source: `agent_setup ${shortAgentName(a.name)} runs`,
+          at: last.startedAt,
+          fresh: true,
+        }];
+      }),
+  },
 ];
 
 /** What the record says about the questions a card asks: settled (refuse unless stillNeeded), stale (warn), or null (unknown or not asked). */
@@ -334,7 +378,7 @@ export function answerFromRecord(texts: Array<string | null | undefined>, r: Ask
 /** Reads the record the ask rows need and answers the card's question from it (BOS-1797). Only for owner asks: raise_decision and notify_owner. */
 export async function ownerFactAnswered(
   db: Db,
-  sources: { host?: () => Promise<HostFactsRecord>; addons?: () => Promise<AddonFacts>; now?: () => Date },
+  sources: { host?: () => Promise<HostFactsRecord>; addons?: () => Promise<AddonFacts>; now?: () => Date; /** BOS-3921: the asking agent's company, for the agent rows (none: they say nothing). */ companyId?: string },
   texts: Array<string | null | undefined>,
 ): Promise<AskAnswered | null> {
   const text = texts.filter(Boolean).join("\n");
@@ -347,6 +391,8 @@ export async function ownerFactAnswered(
     phoneTest: (test?.value as PhoneTestRecord | undefined) ?? null,
     host: sources.host ? await sources.host().catch(() => undefined) : undefined,
     addons: sources.addons ? await sources.addons().catch(() => undefined) : undefined,
+    // Read only when a card asks about an agent: the setups and each one's latest run, never every run.
+    agents: sources.companyId && ASK_TABLE.some((row) => row.key.startsWith("agent.") && row.asks(text)) ? await agentSetups(db, sources.companyId, { runCount: 1 }).catch(() => undefined) : undefined,
   };
   return answerFromRecord([text], record);
 }

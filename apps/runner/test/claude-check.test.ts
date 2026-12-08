@@ -11,7 +11,7 @@ describe("setup-token check (R58)", () => {
   it.skipIf(!claudeAdapterBin() || !process.env.CLAUDE_CODE_EXECUTABLE)("passes when Claude Code answers, refusing the tool call the stand-in asks for", async () => {
     const model = await startCanaryModel();
     try {
-      const r = await checkClaude({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-stand-in", ANTHROPIC_BASE_URL: model.url, NO_PROXY: "127.0.0.1,localhost" }, { baseEnv: { PATH: process.env.PATH } });
+      const r = await checkClaude({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-stand-in", ANTHROPIC_BASE_URL: model.url, NO_PROXY: "127.0.0.1,localhost" }, { baseEnv: { PATH: process.env.PATH, CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE }, adapterBin: claudeAdapterBin()! });
       expect(r).toEqual({ ok: true, message: "Claude Code answered using the setup-token." });
       expect(model.requests()).toBeGreaterThan(0);
     } finally {

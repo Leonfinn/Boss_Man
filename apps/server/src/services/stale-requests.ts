@@ -10,6 +10,7 @@ import { closeInvalidCards, hiddenWhileRechecked, RECHECK_AUTHOR_MS, RECHECK_CEO
 import { engagedRecently, reachedOwner, recheckBackBy, recheckLine } from "./closed-notice.js";
 import type { NotifyInput } from "./notifications.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
+import { overlapHoldBlockers } from "./overlap-hold.js";
 
 type DecisionRow = typeof decisions.$inferSelect;
 
@@ -173,6 +174,17 @@ export async function wakeCeoForRecheck(db: Db, input: { companyId: string; wake
 const notOnSystemLadder = sql`(${decisions.context}->'ladder' is null or ${decisions.context}->>'type' = 'question')`;
 const onSystemLadder = sql`not ${notOnSystemLadder}`;
 
+/** BOS-3752: the tickets among `ids` that an overlap hold (overlap-hold.ts) made wait on one of `blockers`. Read from the hold's own rows. */
+async function overlapHeldBehind(db: Db, ids: string[], blockers: string[]): Promise<Set<string>> {
+  // not state: a local filled and returned within this call.
+  const out = new Set<string>();
+  for (const id of ids) {
+    const held = await overlapHoldBlockers(db, id);
+    if (blockers.some((b) => held.has(b))) out.add(id);
+  }
+  return out;
+}
+
 type ActedResult ={ flaggedDecisions: string[]; flaggedTickets: string[]; woken: string[] };
 
 /**
@@ -180,7 +192,7 @@ type ActedResult ={ flaggedDecisions: string[]; flaggedTickets: string[]; woken:
  * waits on them) "may be out of date", mark their state notes stale, and wake each author
  * once to confirm or withdraw. Anything already flagged is left alone, so one action is one wake.
  */
-export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; wake?: WakeFn | null; now?: Date; /** Agents already being woken for this action, so they get one note, not two. */ skipAgents?: Array<string | null>; /** When set, an assignee is woken for a stale state note only on a ticket in this set (BOS-2291). */ assigneeWakeOnly?: Set<string>; /** The owner's feed, told when a card they had open leaves their list for a re-check (BOS-1691). */ notify?: ((n: NotifyInput) => Promise<unknown>) | null }): Promise<ActedResult> {
+export async function ownerActed(db: Db, input: { companyId: string; ticketIds: string[]; reason: string; wake?: WakeFn | null; now?: Date; /** BOS-3752: leave out a ticket held before review behind one of these tickets (the merge of a blocker is the hold's own business). */ skipOverlapHeld?: boolean; /** Agents already being woken for this action, so they get one note, not two. */ skipAgents?: Array<string | null>; /** When set, an assignee is woken for a stale state note only on a ticket in this set (BOS-2291). */ assigneeWakeOnly?: Set<string>; /** The owner's feed, told when a card they had open leaves their list for a re-check (BOS-1691). */ notify?: ((n: NotifyInput) => Promise<unknown>) | null }): Promise<ActedResult> {
   const now = input.now ?? new Date();
   const roots = [...new Set(input.ticketIds.filter((id): id is string => !!id))];
   if (!roots.length) return { flaggedDecisions: [], flaggedTickets: [], woken: [] };
@@ -188,11 +200,16 @@ export async function ownerActed(db: Db, input: { companyId: string; ticketIds: 
   const scope = [...new Set([...roots, ...dependents])];
 
   // A finished ticket's own note no longer matters; the ones that wait on it do.
-  const noted = await db
+  const notedRows = await db
     .select({ id: tickets.id, assigneeAgentId: tickets.assigneeAgentId, state: tickets.systemState })
     .from(tickets)
     // BOS-1860: the merge gate's own "retrying after a push/fetch failure" flag gives way to a real event like this one.
     .where(and(eq(tickets.companyId, input.companyId), inArray(tickets.id, scope), or(isNull(tickets.stateNoteStaleAt), inArray(tickets.stateNoteStaleReason, [GIT_RETRY_NOTE, GIT_RETRY_CARD_NOTE])), sql`${tickets.stateNote} is not null`, ne(tickets.systemState, "done")));
+  // BOS-3752: a ticket held before review behind this ticket's merge (overlap-hold.ts) is not asked to re-check its note: the hold
+  // posts its own "Still held" / "No longer held" line and the lift returns it to review or sends one "unblocked" wake. Without
+  // this, BOS-3583 and BOS-3600 were woken once per blocker that merged, and each run could only say "still held".
+  const heldBehind = input.skipOverlapHeld ? await overlapHeldBehind(db, notedRows.map((n) => n.id).filter((id) => !roots.includes(id)), roots) : new Set<string>();
+  const noted = notedRows.filter((n) => !heldBehind.has(n.id));
   const flaggedTickets = noted.map((n) => n.id);
   if (flaggedTickets.length) await db.update(tickets).set({ stateNoteStaleAt: now, stateNoteStaleReason: input.reason }).where(inArray(tickets.id, flaggedTickets));
 
