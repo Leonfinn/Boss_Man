@@ -587,26 +587,97 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       .orderBy(sql`ts_rank(${ftsExpr}, websearch_to_tsquery('english', ${q})) desc`)
       .limit(limit);
 
+  /** The words a search box typed, lower-cased and split, so "Guide: list boss man" is ["guide","list","boss","man"]. */
+  const searchWords = (term: string) => term.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  /** A short piece of the body around the first word it shares with the search, with the whole first line when nothing matches. */
+  const bodySnippet = (body: string, words: string[]): string => {
+    const flat = body.replace(/\s+/g, " ").trim();
+    const at = words.reduce((best, w) => (best < 0 ? flat.toLowerCase().indexOf(w) : best), -1);
+    if (at < 0) return flat.slice(0, 140) + (flat.length > 140 ? "…" : "");
+    const start = Math.max(0, at - 50);
+    const end = Math.min(flat.length, at + 90);
+    return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+  };
+
   return {
     slugify,
 
     /**
-     * Pages, most recently changed first. With q, full-text matches come first, best first, then
-     * plain substring matches (so a partial word still finds its page, as it always did).
+     * Pages, most recently changed first. With q they come back as a flat list ranked best first
+     * (BOS-3998): an exact title, then a title with every word, then a page made or changed for the
+     * BOS-n typed, then a title with some words, then a body match, then meaning matches when
+     * semantic search is on. Each search row carries a short `snippet`; the folder tree is for no q.
      */
     async list(companyId: string, q?: string) {
       const term = q?.trim();
-      const pattern = term ? `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%` : null;
+      if (!term) {
+        const rows = await db
+          .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
+          .from(wikiPages)
+          .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
+          .where(and(eq(wikiPages.companyId, companyId), liveWikiPage))
+          .orderBy(desc(wikiPages.updatedAt))
+          .limit(2000);
+        return rows.map(({ body: _body, ...r }) => r);
+      }
+      const pattern = `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+      const words = searchWords(term);
+      const lower = term.toLowerCase();
+      // A ticket typed ("BOS-3684" or "#3684"): the pages it made or changed (BOS-3684) come before the body matches,
+      // and are found even when the number is nowhere in their text.
+      const ref = /^(?:([a-z][a-z0-9]*)-|#)(\d{1,9})$/i.exec(term);
+      const refNumber = ref ? Number(ref[2]) : null;
+      const ticketPages = new Set<string>();
+      if (refNumber !== null && words.length === 1) {
+        const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
+        if (!ref![1] || ref![1].toUpperCase() === (co?.prefix || "T").toUpperCase()) {
+          const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.number, refNumber)));
+          if (t) {
+            const made = await db.select({ pageId: wikiRevisions.pageId }).from(wikiRevisions).where(eq(wikiRevisions.ticketId, t.id));
+            const own = await db.select({ id: wikiPages.id }).from(wikiPages).where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.ticketId, t.id)));
+            for (const x of [...own.map((x) => x.id), ...made.map((x) => x.pageId)]) ticketPages.add(x);
+          }
+        }
+      }
       const rows = await db
-        .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
+        .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
         .from(wikiPages)
         .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
-        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, pattern ? or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term!)) : undefined))
+        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term), ticketPages.size ? inArray(wikiPages.id, [...ticketPages]) : undefined)))
         .orderBy(desc(wikiPages.updatedAt))
         .limit(2000);
-      if (!term) return rows;
-      const ranked = new Map((await ftsPages(companyId, term, 2000)).map((p, i) => [p.id, i]));
-      return rows.sort((a, b) => (ranked.get(a.id) ?? Infinity) - (ranked.get(b.id) ?? Infinity));
+      const ftsRank = new Map((await ftsPages(companyId, term, 2000)).map((p, i) => [p.id, i]));
+      // 0 exact title · 1 all words in title · 2 the ticket typed · 3 some words in title · 4 body only
+      const tier = (r: (typeof rows)[number]): number => {
+        const title = r.title.toLowerCase();
+        if (title === lower) return 0;
+        if (words.length && words.every((w) => title.includes(w))) return 1;
+        if (ticketPages.has(r.id)) return 2;
+        if (words.some((w) => title.includes(w))) return 3;
+        return 4;
+      };
+      const ranked = rows
+        .map((r) => ({ r, t: tier(r) }))
+        .sort((a, b) => a.t - b.t || (ftsRank.get(a.r.id) ?? Infinity) - (ftsRank.get(b.r.id) ?? Infinity) || b.r.updatedAt.getTime() - a.r.updatedAt.getTime());
+      type SearchRow = (typeof rows)[number] & { snippet: string };
+      const order: SearchRow[] = ranked.map(({ r }) => ({ ...r, snippet: bodySnippet(r.body, words) }));
+      // Meaning matches (semantic search) come after the word matches, without repeating a page already listed.
+      if (semantic) {
+        const seen = new Set(order.map((r) => r.slug));
+        const hits = (await semantic.similar(companyId, term).catch(() => null)) ?? [];
+        const extra = [...new Set(hits.map((h) => h.slug).filter((s) => !seen.has(s)))];
+        if (extra.length) {
+          const more = await db
+            .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
+            .from(wikiPages)
+            .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
+            .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, inArray(wikiPages.slug, extra)));
+          const snippetOf = new Map(hits.map((h) => [h.slug, h.snippet]));
+          const rankOf = new Map(extra.map((s, i) => [s, i]));
+          for (const r of more.sort((a, b) => (rankOf.get(a.slug) ?? 0) - (rankOf.get(b.slug) ?? 0))) order.push({ ...r, snippet: snippetOf.get(r.slug) ?? bodySnippet(r.body, words) });
+        }
+      }
+      return order.map(({ body: _body, ...r }) => r);
     },
 
     /**

@@ -1,0 +1,130 @@
+import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, it } from "vitest";
+import { build } from "vite";
+
+// A rendering check of the Wiki page's ranked search (BOS-3998), in headless Chromium: the real Wiki
+// page (bundled from src) runs against a stubbed API with the real styles.css, so the flat results
+// list, the match count and whether the top match is on screen without scrolling come from real layout.
+// jsdom does no layout, so wiki-search.test.tsx covers only the React wiring.
+// Skipped, not failed, where no browser is installed.
+
+const css = (await import("node:fs")).readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+
+type Page = {
+  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
+  waitForSelector: (sel: string, opts?: { timeout?: number }) => Promise<unknown>;
+  fill: (sel: string, value: string) => Promise<void>;
+  screenshot: (opts?: { path?: string; fullPage?: boolean }) => Promise<Buffer>;
+  evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  close: () => Promise<void>;
+};
+type Browser = { newPage: (opts?: { viewport?: { width: number; height: number }; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>; close: () => Promise<void> };
+
+async function launch(): Promise<Browser | null> {
+  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+  try {
+    chromium = createRequire(import.meta.url)("playwright").chromium;
+  } catch {
+    return null;
+  }
+  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
+    try {
+      return await chromium.launch(executablePath ? { executablePath } : {});
+    } catch {
+      // try the next one
+    }
+  }
+  return null;
+}
+
+const browser = await launch();
+afterAll(async () => {
+  await browser?.close();
+});
+
+async function bundle(): Promise<string> {
+  const out = (await build({
+    configFile: false,
+    logLevel: "silent",
+    root: fileURLToPath(new URL("..", import.meta.url)),
+    define: { "process.env.NODE_ENV": '"production"' },
+    esbuild: { jsx: "automatic", jsxDev: false },
+    build: {
+      write: false,
+      minify: false,
+      cssCodeSplit: false,
+      lib: { entry: fileURLToPath(new URL("./fixtures/wiki-search-entry.tsx", import.meta.url)), formats: ["iife"], name: "WikiSearch", fileName: "w" },
+    },
+  })) as unknown as { output: { type: string; code?: string }[] }[] | { output: { type: string; code?: string }[] };
+  const outputs = Array.isArray(out) ? out.flatMap((o) => o.output) : out.output;
+  return outputs.filter((o) => o.type === "chunk").map((o) => o.code).join("\n");
+}
+
+const js = browser ? await bundle() : "";
+const HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div id="root"></div><script>window.__errs=[];window.addEventListener("error",e=>window.__errs.push(String(e.message)));</script><script>${js.replace(/<\/script/g, "<\\/script")}</script></body></html>`;
+
+const read = () => {
+  const first = document.querySelector(".wiki-results li:first-child a") as HTMLElement | null;
+  const rect = first?.getBoundingClientRect();
+  return {
+    count: document.querySelector(".wiki-match-count")?.textContent?.trim() ?? null,
+    firstTitle: first?.querySelector(".t")?.textContent ?? null,
+    firstFolder: first?.querySelector(".wiki-results-folder")?.textContent ?? null,
+    firstSnippet: first?.querySelector(".wiki-results-snippet")?.textContent ?? null,
+    folderSummaries: [...document.querySelectorAll(".wiki-list summary")].map((s) => s.textContent ?? ""),
+    // The top row is fully on screen with no scrolling: it starts below the top and ends above the fold.
+    topVisible: !!rect && rect.top >= 0 && rect.bottom <= window.innerHeight,
+    overflowingX: document.documentElement.scrollWidth > window.innerWidth + 1,
+  };
+};
+
+const scratch = process.env.BOSSMAN_SCRATCH ?? "/tmp";
+const sizes = [
+  { name: "phone 380", width: 380, height: 800, touch: true },
+  { name: "laptop 1550", width: 1550, height: 900, touch: false },
+];
+
+describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (BOS-3998)", () => {
+  for (const s of sizes) {
+    it(`${s.name}: the best match is on screen without scrolling, with count, folder and snippet`, async () => {
+      const page = await browser!.newPage({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, isMobile: s.touch });
+      try {
+        await page.setContent(HTML, { waitUntil: "load" });
+        if (s.touch) {
+          // Phone: the page list is a drawer; open it so the search box is reachable, as a reader would.
+          await page.waitForSelector("button.wiki-menu-toggle", { timeout: 15_000 }).catch(async (e) => {
+            throw new Error(`${e}\n${await page.evaluate(() => JSON.stringify((window as unknown as { __errs: string[] }).__errs))}`);
+          });
+          await page.evaluate(() => (document.querySelector("button.wiki-menu-toggle") as HTMLButtonElement).click());
+        }
+        await page.waitForSelector("#wiki-q", { timeout: 15_000 }).catch(async (e) => {
+          throw new Error(`${e}\n${await page.evaluate(() => JSON.stringify((window as unknown as { __errs: string[] }).__errs))}`);
+        });
+        await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-before.png` }).catch(() => null);
+        await page.fill("#wiki-q", "Guide: list boss man in 3 places");
+        await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
+        const after = (await page.evaluate(read)) as ReturnType<typeof read>;
+        await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-after.png` }).catch(() => null);
+        expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
+        expect(after.firstFolder).toBe("engineering/Guides");
+        expect(after.firstSnippet).toContain("list boss man");
+        expect(after.count).toBe("13 pages match");
+        expect(after.topVisible).toBe(true);
+        expect(after.overflowingX).toBe(false);
+        // No folder tree while searching: none of the folder names are listed as summaries.
+        expect(after.folderSummaries.some((t) => /^ceo\b/.test(t) || /^engineering\b/.test(t))).toBe(false);
+
+        // Clearing the box brings the folder tree back.
+        await page.fill("#wiki-q", "");
+        await page.waitForSelector(".wiki-results li a", { timeout: 15_000, state: "detached" } as { timeout?: number }).catch(() => null);
+        const cleared = (await page.evaluate(read)) as ReturnType<typeof read>;
+        expect(cleared.folderSummaries.some((t) => /^ceo\b/.test(t) || /^engineering\b/.test(t))).toBe(true);
+        expect(cleared.firstTitle).toBeNull();
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});

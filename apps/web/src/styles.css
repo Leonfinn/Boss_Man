@@ -1189,6 +1189,12 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 .wiki-list li a { display: block; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
 .wiki-list li a[aria-current="page"] { background: var(--ground); font-weight: 600; }
 .wiki-list li small { color: var(--muted); font-size: 12px; font-weight: 400; }
+/* Search results (BOS-3998): a flat ranked list, so the title, folder and snippet show at once, not only on hover. */
+.wiki-match-count { margin: 0; font-size: 13px; }
+.wiki-results li a .t { white-space: normal; overflow: visible; text-overflow: clip; }
+.wiki-results .wiki-results-folder { display: block; }
+.wiki-results .wiki-results-snippet { display: -webkit-box; white-space: normal; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.wiki-list:is(:hover, :focus-within) .wiki-results .wiki-results-snippet { display: block; -webkit-line-clamp: unset; }
 .wiki-editor textarea { width: 100%; min-height: 420px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; font-family: var(--mono, "IBM Plex Mono", monospace); font-size: 14px; background: var(--field); color: var(--ink); }
 /* The page list is a drawer below the tablet mark (the same 1180px the chat uses): the page gets the full width, a Menu button opens the list over it, and tapping the dimmed page closes it. */
 @media (max-width: 1180px) {

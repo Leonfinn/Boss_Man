@@ -117,6 +117,32 @@ describe("wiki and ticket outputs (R69)", () => {
     expect((await c.req("GET", `${base}/how-we-deploy`)).json()).toMatchObject({ slug: "how-we-deploy", title: expect.any(String) });
   });
 
+  it("ranks a search best first: exact title, all words, the ticket typed, then body (BOS-3998)", async () => {
+    const c = (ctx = await setup());
+    const base = `/api/companies/${c.company.id}/wiki`;
+    // "Guide: list boss man in 3 places" is the owner's own search: the exact page must come first, common words and all.
+    await c.req("POST", base, { title: "Guide: list boss man in 3 places", body: "How to get listed." });
+    await c.req("POST", base, { title: "Guide to the boss", body: "The man with the plan." });
+    await c.req("POST", base, { title: "Boss man notes", body: "Misc." });
+    const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Make the guide" })).json() as { id: string; number: number };
+    const { wikiPages } = await import("../src/db/schema.js");
+    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "research/shipped-for-a-ticket", folder: "Research", title: "Shipped for a ticket", body: "Nothing about bosses.", ticketId: t.id });
+    const slugs = (q: string) => (c.req("GET", `${base}?q=${encodeURIComponent(q)}`).then((r) => r.json()) as Promise<Array<{ slug: string }>>).then((rows) => rows.map((p) => p.slug));
+    const search = (q: string) => c.req("GET", `${base}?q=${encodeURIComponent(q)}`).then((r) => r.json()) as Promise<Array<{ slug: string; snippet?: string }>>;
+    // The exact title is first, even though the other pages share the common words "guide", "boss" and "man".
+    expect((await slugs("Guide: list boss man in 3 places"))[0]).toBe("guide-list-boss-man-in-3-places");
+    // All the words in a title beat only some of them: "Boss man notes" (all) before "Guide to the boss" (some).
+    const ranked = await slugs("boss man");
+    expect(ranked.indexOf("boss-man-notes")).toBeLessThan(ranked.indexOf("guide-to-the-boss"));
+    // Typing a ticket number puts the page made for that ticket first.
+    expect((await slugs(`#${t.number}`))[0]).toBe("research/shipped-for-a-ticket");
+    // Every search row carries a snippet with the words in it.
+    const rows = await search("listed");
+    expect(rows[0]!.snippet).toContain("listed");
+    // A folder name is not what the box matches: "research" does not find a page just because its folder is called that.
+    expect(await slugs("research")).not.toContain("research/shipped-for-a-ticket");
+  });
+
   it("keeps the wiki routes owner-only: no session gets 401 (BOS-903 moved them to routes/wiki.ts)", async () => {
     const c = (ctx = await setup());
     const base = `/api/companies/${c.company.id}/wiki`;
