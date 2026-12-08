@@ -85,7 +85,20 @@ const measure = () => {
       overflowX: a.scrollWidth > a.clientWidth + 1,
     };
   };
-  return { long: card("1"), short: card("2"), waits: card("3"), pageOverflow: document.documentElement.scrollWidth > window.innerWidth + 1 };
+  const chip = () => {
+    const a = [...document.querySelectorAll("article")].find((x) => x.textContent?.includes("ACM-4")) as HTMLElement;
+    const name = a.querySelector(".fchip > span") as HTMLElement;
+    const lineH = parseFloat(getComputedStyle(name).lineHeight) || 16;
+    return {
+      lines: Math.round(name.getBoundingClientRect().height / lineH),
+      cut: name.scrollWidth > name.clientWidth + 1 || name.scrollHeight > name.clientHeight + 1,
+      title: name.getAttribute("title"),
+      arrow: !!a.querySelector("button.expand"),
+      expanded: a.querySelector("button.expand")?.getAttribute("aria-expanded") ?? null,
+      chipHeight: name.getBoundingClientRect().height,
+    };
+  };
+  return { long: card("1"), short: card("2"), waits: card("3"), chip: chip(), pageOverflow: document.documentElement.scrollWidth > window.innerWidth + 1 };
 };
 
 const sizes = [
@@ -132,6 +145,33 @@ describe.skipIf(!browser)("compact Board cards in a real browser (BOS-1157)", ()
       }
     }, 60_000);
   }
+
+  it("BOS-3880: a collapsed card cuts a long feature name to one or two lines and gives it the expand arrow; expanding shows it whole", async () => {
+    const page = await browser!.newPage({ viewport: { width: 1550, height: 1000 } });
+    try {
+      await page.setContent(HTML, { waitUntil: "load" });
+      await page.waitForSelector('article:has(.fchip) button.expand', { timeout: 15_000 });
+      const before = (await page.evaluate(measure)) as ReturnType<typeof measure>;
+      expect(before.chip.cut).toBe(true);
+      expect(before.chip.lines).toBeLessThanOrEqual(2);
+      expect(before.chip.arrow).toBe(true);
+      expect(before.chip.title).toContain("Plain words everywhere");
+
+      const sel = 'article:has(.fchip) button.expand';
+      await page.click(sel);
+      const open = (await page.evaluate(measure)) as ReturnType<typeof measure>;
+      expect(open.chip.expanded).toBe("true");
+      expect(open.chip.cut).toBe(false);
+      expect(open.chip.chipHeight).toBeGreaterThan(before.chip.chipHeight);
+
+      await page.click(sel);
+      const closed = (await page.evaluate(measure)) as ReturnType<typeof measure>;
+      expect(closed.chip.expanded).toBe("false");
+      expect(closed.chip.lines).toBeLessThanOrEqual(2);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
 
   it("the arrow opens a card from the keyboard (Enter)", async () => {
     const page = await browser!.newPage({ viewport: { width: 1550, height: 1000 } });

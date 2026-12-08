@@ -8,6 +8,8 @@ const tickets = [
   { ...base, id: "long", number: 1, title: LONG },
   { ...base, id: "short", number: 2, title: "Short" },
   { ...base, id: "waits", number: 3, title: "Short too", blockedBy: [{ ticketId: "x", ticketNumber: 9, ticketTitle: LONG, until: "merged", engagementId: null, decisionId: null }] },
+  // BOS-3880: a short title on a card whose feature name is far too long for one line; it is the chip alone that is cut.
+  { ...base, id: "chip", number: 4, title: "Short", featureId: "f1", featureTitle: "Plain words everywhere: no codes, internal names or ticket numbers on your screens and cards" },
 ];
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
 window.fetch = (async (url: string) => {
