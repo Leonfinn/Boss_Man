@@ -22,7 +22,8 @@ export type SkillProposalView = {
   replacesSkillId: string | null;
   agents: Array<{ id: string; name: string }>;
   changes: { added: string[]; changed: string[]; removed: string[] } | null;
-  files: Array<{ path: string; size: number; hash: string; text: string | null }>;
+  /** `unchanged`: an update's file that is the installed copy's bytes; its text is not sent (BOS-3827). */
+  files: Array<{ path: string; size: number; hash: string; text: string | null; unchanged?: boolean }>;
 };
 
 const VERDICT = { recommend: "Recommended", conditions: "Recommended, with conditions", advise_against: "Advised against" } as const;
@@ -129,7 +130,23 @@ export function SkillProposalBody({ p }: { p: SkillProposalView }) {
       )}
       <details>
         <summary>The skill's files ({p.files.length})</summary>
-        {p.files.map((f) => (
+        {p.files.some((f) => f.unchanged) && (
+          <details>
+            <summary>
+              {p.files.filter((f) => f.unchanged).length} files are the same as the copy you have installed (not shown)
+            </summary>
+            <ul className="mono">
+              {p.files
+                .filter((f) => f.unchanged)
+                .map((f) => (
+                  <li key={f.path}>
+                    <code>{f.path}</code> <span className="muted">{f.size} bytes</span>
+                  </li>
+                ))}
+            </ul>
+          </details>
+        )}
+        {p.files.filter((f) => !f.unchanged).map((f) => (
           <details key={f.path} open={f.path === "SKILL.md"}>
             <summary>
               <code className="mono">{f.path}</code> <span className="muted">{f.size} bytes</span>

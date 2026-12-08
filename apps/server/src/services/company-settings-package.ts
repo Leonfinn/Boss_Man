@@ -26,6 +26,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",
+  "google-signin": "an alert marker per funding source (BOS-3379: the Google sign-in card); the sign-in itself stays in agy on the runner",
   "used-up": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "used-up-owner": "an alert card's group key per funding source, not a setting (BOS-3701)",
   "spare-capacity": "an alert marker",

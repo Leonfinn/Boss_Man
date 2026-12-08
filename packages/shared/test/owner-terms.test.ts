@@ -16,6 +16,17 @@ describe("the list", () => {
     expect(ownerTerm("No size")?.id).toBe("no-size");
     expect(ownerTermsIn("13 points left").map((t) => t.id)).toEqual(["points"]);
   });
+  it("has slot, harness and landing turn, each with a plain meaning (BOS-3649)", () => {
+    for (const [id, word] of [["slot", "Slot"], ["harness", "Harness"], ["landing-turn", "Landing turn"]] as const) {
+      const t = ownerTerm(id);
+      expect(t, id).toBeTruthy();
+      expect(t!.term).toBe(word);
+      expect(t!.meaning.length).toBeGreaterThanOrEqual(OWNER_TERM_MIN_CHARS);
+    }
+    expect(ownerTermsIn("All 2 slots are free.").map((t) => t.id)).toContain("slot");
+    expect(ownerTermsIn("Codex agents can't load skills on their harness.").map((t) => t.id)).toContain("harness");
+    expect(ownerTermsIn("BOS-1 holds the landing turn since 14:50.").map((t) => t.id)).toContain("landing-turn");
+  });
   it("is carried word for word by the website glossary", () => {
     const glossary = readFileSync(new URL("../../../apps/site/src/guides/glossary.md", import.meta.url), "utf8");
     for (const t of OWNER_TERMS) {

@@ -18,6 +18,15 @@ describe("wiki links", () => {
   });
 });
 
+describe("tables in a wiki page (BOS-3804)", () => {
+  it("puts a table that scrolls sideways on a phone in a focusable, named region", () => {
+    render(<Markdown text={"| A | B |\n| - | - |\n| 1 | 2 |"} />);
+    const region = screen.getByRole("region", { name: "Table, scrolls sideways" });
+    expect(region.getAttribute("tabindex")).toBe("0");
+    expect(region.querySelector("table")).not.toBeNull();
+  });
+});
+
 describe("images in a wiki page", () => {
   it("shows a ticket image inline from the company's image route", () => {
     render(<Markdown text="![Leap year result](/api/ticket-images/11111111-2222-3333-4444-555555555555)" wikiCompanyId="c1" />);

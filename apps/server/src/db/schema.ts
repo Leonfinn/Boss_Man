@@ -258,6 +258,13 @@ export const runners = pgTable("runners", {
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
   sandbox: jsonb("sandbox").$type<SandboxReport>(),
   sandboxCheckedAt: timestamp("sandbox_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3379: whether Google's agy on this runner last said it was signed in ("signed_in", "signed_out" or "unknown"),
+   * and when; null until its first reading. The sign-in lives in this runner's own volume, so a company's Google work
+   * waits on its own runner's state, not on another company's.
+   */
+  agySigninState: text("agy_signin_state"),
+  agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 
@@ -946,7 +953,7 @@ export const runs = pgTable("runs", {
 );
 
 export const fundingKind = pgEnum("funding_kind", ["api_credit", "subscription", "usage_credits", "api_payg"]);
-export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic"]);
+export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic", "google"]);
 /** What routine work does when a subscription window passes its hold threshold (BOS-227). */
 export const quotaOverageMode = pgEnum("quota_overage_mode", ["pause", "urgent", "all"]);
 
@@ -974,6 +981,13 @@ export const fundingSources = pgTable("funding_sources", {
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
   /**
+   * BOS-3379, a Google subscription only: whether Google's agy tool on the runner last said it was signed in
+   * ("signed_in", "signed_out" or "unknown"), and when. Null on every other source and before the first reading.
+   * The sign-in itself stays in agy's own file on the runner; nothing of it is stored here.
+   */
+  signinState: text("signin_state"),
+  signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
    * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
@@ -986,6 +1000,8 @@ export const fundingSources = pgTable("funding_sources", {
   /** The limit the refusal named, in words ("the weekly limit"). */
   usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
+  // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
+  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
@@ -2216,6 +2232,12 @@ export const wikiRevisions = pgTable(
     body: text("body").notNull(),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
+    /**
+     * BOS-3684: the ticket this version was written for: the ticketId the writer passed, else the ticket of the run it
+     * was written in. Null for a version written outside a ticket (owner, chat) and for old versions whose run had none.
+     * The page view reads "Created by" and "Updated by" from it, so a page names its ticket without the writer typing it.
+     */
+    ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
   (t) => [
