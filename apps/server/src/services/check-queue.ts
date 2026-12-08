@@ -22,6 +22,7 @@ import { WAIT_RULES, blocksClass } from "./update-waits.js";
 import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
+import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
 
 /** BOS-2453: the merge gate's re-run of the test files GitHub CI failed (gateRerunCommand), which starts at the front. */
 export const isGateRerun = (j: Pick<CheckJob, "kind" | "command">) => j.kind === "merge" && !!j.command?.startsWith(GATE_RERUN_MARK);
@@ -470,6 +471,8 @@ export function checkQueue(db: Db) {
     // named files), so it starts next after a fix for main and the landing turn, whatever the ticket's own tier. It used to rank
     // at the ticket's tier (read from the ticket, so a background-lane merge's re-run was tier 2): BOS-2365's waited 45 minutes
     // on 24 Nov, hit the re-run's time limit and sent the ticket back. A red main still holds it back like any merge.
+    // BOS-3567: a re-run on main's tip of a test two tickets failed decides whether main is broken, and every ticket failing that
+    // test waits on its answer, so it starts first, below only a fix for a red main. It is small (the named files only).
     const order = queued
       .filter((j) => !(red.has(j.projectId) && j.kind === "merge" && !j.fixesMain) && !trainHeld.has(j.id))
       .sort((a, b) => {
@@ -477,6 +480,7 @@ export function checkQueue(db: Db) {
         const kb = keys.get(b.id)!;
         return (
           Number(b.fixesMain) - Number(a.fixesMain) ||
+          Number(isMainRerun(b)) - Number(isMainRerun(a)) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
           lift(b) - lift(a) ||
@@ -743,6 +747,7 @@ export function checkQueue(db: Db) {
       .where(and(eq(tickets.projectId, job.projectId), isNotNull(tickets.mergeCommit)))
       .orderBy(desc(tickets.mergedAt))
       .limit(1);
+    if (isMainRerun(job)) return mainRerunResult(job, tip?.commit ?? null, logTail, timedOut, now);
     if (!tip?.commit || tip.commit !== job.commit) return;
     if (ok) {
       const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, job.projectId));
@@ -752,7 +757,37 @@ export function checkQueue(db: Db) {
     const f = checkLogFacts(logTail);
     if (timedOut || typeof job.exitCode !== "number" || (!f.steps.length && !f.test)) return;
     const { changed } = await setMainState(job.projectId, "red", job.commit, now);
-    if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: "main_red", summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim() });
+    // BOS-3567: the failing test files are kept with the record, so a branch failing only on them is main's fault (main-rot.ts).
+    if (changed) await record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RED_KIND, summary: `Main failed its own check at ${job.commit.slice(0, 12)}, so merges wait for its fix. ${firstFailingLine(logTail) ?? ""}`.trim(), detail: { projectId: job.projectId, commit: job.commit, files: failingTestFiles(logTail, job.id), jobId: job.id }, at: now });
+  }
+
+  /**
+   * BOS-3567 rule B: a re-run on main's tip of a test two tickets failed (main-rot.ts suspectMain). A test failure there sets
+   * main red with that file, so the red-main handling takes over (merges wait, nobody is sent back for it). A pass leaves main as
+   * it is and says why; so does an answer that can't tell (a time-out, a lost machine, a file it couldn't run) and a re-run of a
+   * commit main has since moved past. Main is never set green from here: the re-run tried a few files, not the whole check.
+   */
+  async function mainRerunResult(job: CheckJob, tip: string | null, logTail: string, timedOut: boolean, now: Date): Promise<void> {
+    const files = mainRerunFiles(job.command);
+    const named = files.join(", ").slice(0, 300);
+    const note = (summary: string, verdict: string) => record(db, { companyId: job.companyId, ticketId: job.ticketId, kind: MAIN_RERUN_RESULT_KIND, summary, detail: { projectId: job.projectId, commit: job.commit, files, verdict, jobId: job.id }, at: now });
+    const verdict = rerunVerdict(job.exitCode, timedOut);
+    if (tip !== job.commit) return void (await note(`The re-run on main of ${named} ended (${verdict}), but main has moved on from ${job.commit.slice(0, 12)} since, so it says nothing about main now. Main's state is unchanged.`, "moved"));
+    if (verdict === "passed") return void (await note(`Main (${job.commit.slice(0, 12)}) passed a re-run of ${named}, so main stays as it was: the tickets that failed it are not failing because of main (look at their branches or the machine they ran on).`, verdict));
+    if (verdict === "unclear") return void (await note(`The re-run on main of ${named} could not tell (${job.reason ?? "no result"}). Main's state is unchanged.`, verdict));
+    const { changed } = await setMainState(job.projectId, "red", job.commit, now);
+    // The re-run's own vitest output names files relative to their package; keep the repo paths it was asked to run that failed.
+    const named2 = failingTestFiles(logTail, job.id);
+    const hit = files.filter((f) => named2.some((n) => sameFile(f, n)));
+    const failing = hit.length ? hit : files;
+    await record(db, {
+      companyId: job.companyId,
+      ticketId: job.ticketId,
+      kind: MAIN_RED_KIND,
+      summary: `Main (${job.commit.slice(0, 12)}) fails ${named} by itself, with no merge since: it broke between merges, so main is marked red. Merges wait for its fix, and tickets failing only on it are not sent back. ${firstFailingLine(logTail) ?? ""}`.trim(),
+      detail: { projectId: job.projectId, commit: job.commit, files: failing, jobId: job.id, source: "main_rerun", changed },
+      at: now,
+    });
   }
 
   /**
