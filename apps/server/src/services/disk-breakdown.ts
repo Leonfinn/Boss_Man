@@ -2,10 +2,10 @@
 // Docker and the database report, so on a host that keeps the runner's folders outside Docker volumes (253 GB used, about
 // 50 GB listed) most of the disk was shown nowhere. This adds every part Boss Man can measure and lets the shared
 // `breakdown()` close the list with "Not itemised" (used minus the parts counted), so it always reconciles with the figure above it.
-import { breakdown, type Breakdown, type BreakdownPart } from "@boss-man/shared";
+import { breakdown, ceilingFor, type Breakdown, type BreakdownPart, type FolderCeilingKey } from "@boss-man/shared";
 import type { DockerCategory } from "./data-health.js";
 
-export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
+export type FolderKey = FolderCeilingKey;
 export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
 export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
 
@@ -16,6 +16,8 @@ const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
   claude: { label: "Claude run history", note: "transcripts of Claude runs" },
   opencode: { label: "OpenCode run history", note: "OpenCode's session database" },
 };
+/** The card's name for a runner folder key, or the key itself for one this build does not know. */
+export const folderLabel = (key: string): string => (FOLDER_LABEL as Record<string, { label: string } | undefined>)[key]?.label ?? key;
 const FOLDER_ORDER: FolderKey[] = ["workspaces", "runnerData", "opencode", "claude"];
 /** A runner counts for this disk when the disk it reports is within this share of the server's data disk's size. */
 const SAME_DISK_TOLERANCE = 0.02;
@@ -74,7 +76,8 @@ export function diskBreakdown(input: {
   for (const f of input.folders) {
     const meta = FOLDER_LABEL[f.key];
     // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
-    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+    // BOS-3548: each folder carries the ceiling its clean-up ships with (null: none set), shown beside its size and watched by the server.
+    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, ceiling: ceilingFor(f.key), note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
   }
   if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });

@@ -4,7 +4,7 @@ seoTitle: Claude plan or API key for AI agents? Connect to Boss Man
 description: Which Claude account to connect to Boss Man, how plan limits pause agents, and when an API key is the better choice.
 group: Start here
 order: 3
-lead: Your agents are Claude. They need a Claude account to run on, and that account is what you pay for their work. There are two kinds. This page helps you pick one and connect it.
+lead: Your agents run on a Claude account unless you pick another AI account. That account is what you pay for their work. There are two kinds of Claude account. This page helps you pick one and connect it.
 ---
 
 ## Which one to choose
@@ -19,6 +19,22 @@ lead: Your agents are Claude. They need a Claude account to run on, and that acc
 Prices are from [claude.com/pricing](https://claude.com/pricing), confirmed on 27 November 2026. They can change, so check there before you buy.
 
 Not sure? Start with whichever account you already have. You can add the other one later under **Settings → Secrets**, and Boss Man can use both.
+
+## Claude plan or API key for a team of agents
+
+With several agents, the choice works like this.
+
+**On a plan, every agent shares one allowance.** So does your own use of Claude: Anthropic says chats on the web, desktop and phone and Claude Code all draw from the same pool ([claude.com/pricing](https://claude.com/pricing), read on 4 December 2026). By default, Boss Man pauses routine work when 95% of the allowance is used, and starts it again when the allowance resets. Chats with you and reviews keep running. See [What agents cost](/guides/what-agents-cost).
+
+**A bigger plan gives more room.** Anthropic says Max gives 5 times the usage of Pro, every 5 hours and every week, and Ultra gives 10 times Pro's weekly usage (same page, same date).
+
+**A second plan adds room.** Boss Man sends each new run to the first plan in your order that is under its hold level. See [Several Claude plans](/guides/agents-and-models#several-claude-plans).
+
+**On an API key, nothing pauses.** Each run costs money, so set limits: a cost cap per task and a monthly limit per project in Boss Man, and a monthly spend limit in the Claude Console (step 3 below).
+
+**You can mix them.** Each agent is paid from one funding source, chosen under **Paid from** when you hire it. For example, run the CEO and most agents on a plan, and one agent on an API key.
+
+A good start for a team is one plan, the CEO and one or two agents. Once you know how far your plan goes, hire more, or add a second plan or a key.
 
 ## Connect an API key
 
@@ -42,12 +58,12 @@ Open **API keys** ([platform.claude.com/settings/keys](https://platform.claude.c
 
 ### 5. Paste it into Boss Man
 
-In the setup wizard's **Claude** step, open **Use an API key instead**. Under **Add**, choose **Anthropic API key**. Paste the key into **Value** and choose **Save**. Leave the other boxes as they are.
+In the setup wizard, the step **How do you want to connect your first agent?** lists every way to connect. Choose **Anthropic API key**. Paste the key into **Anthropic key** and choose **Save and connect**.
 
-Then, in the wizard's **What pays for the CEO** step, add a funding source. Name it, for example "Anthropic API". For **Kind**, choose **API, pay as you go**, and for **Provider**, choose **Anthropic**. Choose **Add funding source**, then pick it under "The CEO runs on". The funding source is how Boss Man tracks what your agents spend: see [What agents cost](/guides/what-agents-cost).
+This also makes a funding source and sets it to pay for the CEO, so the wizard's **What pays for the CEO** step is already done. The funding source is how Boss Man tracks what your agents spend: see [What agents cost](/guides/what-agents-cost).
 
 :::worked
-Under **Settings → Secrets** the key is listed for your company. Choose **Check** beside it to try it.
+The step shows **Connected** and "Your agents can run on Anthropic API key". Under **Settings → Secrets** the key is listed for your company. Choose **Check** beside it to try it.
 :::
 
 ## Connect a Claude plan with a setup token
@@ -89,10 +105,10 @@ This is how Anthropic's [authentication page](https://code.claude.com/docs/en/au
 
 ### 4. Paste it into Boss Man
 
-In the setup wizard's **Claude** step, paste the token into **Claude setup token** and choose **Save the token**. This also sets up what pays for the CEO, so the wizard's **What pays for the CEO** step is already done.
+In the setup wizard, the step **How do you want to connect your first agent?** lists every way to connect. Choose **Claude Pro or Max plan**. Paste the token into **The setup token** and choose **Save and connect**. This also sets up what pays for the CEO, so the wizard's **What pays for the CEO** step is already done.
 
 :::worked
-The Claude step shows **Connected**, and names the saved token.
+The step shows **Connected** and "Your agents can run on Claude Pro or Max plan".
 :::
 
 A year later, the token stops working. Run step 3 again and save the new token under **Settings → Secrets**.
@@ -103,7 +119,7 @@ Paste it only into Boss Man's forms. Never put one in a chat, a task or the wiki
 
 ## If something goes wrong
 
-- **"Expected the value to start with "sk-ant-oat01-"."** What you pasted is not a setup token. Copy the whole token the command printed, from `sk-ant-oat01-` to the end, and paste it again. Do not paste an API key here: it goes under **Use an API key instead**.
+- **"Expected the value to start with "sk-ant-oat01-"."** What you pasted is not a setup token. Copy the whole token the command printed, from `sk-ant-oat01-` to the end, and paste it again. Do not paste an API key here: it goes under **Anthropic API key**.
 - **"Expected the value to start with "sk-ant-api"."** What you pasted is not an API key. Go back to the Console's **API keys** page. If you no longer have the key, create a new one: the Console never shows a key again.
 - **`claude: command not found`, or "not recognized" on Windows.** The terminal was opened before Claude Code was installed. Close it, open a new one, and run `claude setup-token` again. If that still fails, run the install command from step 2 again.
 - **The key is saved but agents' work is refused.** Your Console credit has run out, or you reached your monthly spend limit. Check **Billing** and **Spend limits** in the Console.

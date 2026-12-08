@@ -29,7 +29,7 @@ import { refundQuotaHolds, repairReadout } from "../src/services/cost-repair.js"
 // the 3-4 s freeze this test exists for.
 const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 300 : 100;
 const ITERATIONS = 7;
-const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000 };
+const COUNTS = { runs: 20_000, costEvents: 50_000, decisions: 2_000, tickets: 1_000, wakes: 100 };
 
 /** Looser ceiling for KNOWN_SLOW items: still catches a real regression (the BOS-643 dateIn loop blocked 3-4 s). Removing the entry tightens the item to LIMIT_MS. */
 const KNOWN_SLOW_CEILING_MS = 1000;
@@ -138,6 +138,9 @@ async function seed() {
     COUNTS.costEvents,
   );
   await fill("decisions", { company_id: co, status: `(case when g % 50 = 0 then 'open' else 'answered' end)::decision_status` }, COUNTS.decisions);
+  // BOS-3815: the burst a sweep makes (BOS-3799 measured 96 wakes at once), waiting because the runner isn't connected, so
+  // "pass: queue pass, 100 waiting wakes" (and the tick) measure a pass over all of them, as after a restart or when a hold lifts.
+  await fill("wakes", { company_id: co, agent_id: `(select id from ag where rn = 1 + g % ${nAgents})`, ticket_id: `(select id from tk where rn = 1 + g % ${nTickets})`, reason: "'assigned'", status: "'queued'::wake_status" }, COUNTS.wakes);
   await q(ctx, "analyze");
 }
 
@@ -265,6 +268,8 @@ function items(): Record<string, () => Promise<unknown>> {
   return {
     // background passes (main.ts)
     "pass: scheduler tick": () => ctx.scheduler.tick(),
+    // BOS-3815: one queue pass on its own over the seeded 100 waiting wakes, judged like every item against the reference scan.
+    "pass: queue pass, 100 waiting wakes": () => ctx.scheduler.tickOnce(),
     "pass: watch and monitor": () => ctx.scheduler.slow(),
     "pass: notification sync": () => ctx.notes.syncDecisions(),
     "pass: sweep": () => ctx.sweeps.run(),
@@ -326,6 +331,7 @@ describe("hot-path budget (BOS-653)", () => {
     expect(await n("cost_events")).toBeGreaterThanOrEqual(COUNTS.costEvents);
     expect(await n("decisions")).toBeGreaterThanOrEqual(COUNTS.decisions);
     expect(await n("tickets")).toBeGreaterThanOrEqual(COUNTS.tickets);
+    expect(await n("wakes where status = 'queued'")).toBeGreaterThanOrEqual(COUNTS.wakes);
   });
 
   // Proves the meter sees a block like the dateIn freeze (BOS-643): a loop 2.5x the limit (250 ms here) must read as over it,

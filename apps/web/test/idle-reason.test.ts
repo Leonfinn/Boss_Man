@@ -18,4 +18,11 @@ describe("BOS-3527: In progress without a live run", () => {
     expect(idleReason({ ownCheck: true }, ref)).toContain("quick check");
     expect(idleReason({}, ref)).toContain("no reason recorded");
   });
+
+  // BOS-3531: the two reasons the server adds, which used to read "no reason recorded".
+  it("names an update hold and a failed check", () => {
+    expect(idleReason({ idleReason: "update_hold" }, ref)).toBe("held back by a server or runner update");
+    expect(idleReason({ idleReason: "failed_check" }, ref)).toBe("waiting to be woken after a failed check");
+    expect(idleReason({ idleReason: null }, ref)).toContain("no reason recorded");
+  });
 });
