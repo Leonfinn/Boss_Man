@@ -1012,7 +1012,7 @@ export function mergeQueueService(
           waiting.push({
             ...base,
             state: "waiting_for_slot",
-            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting in the merge train or has passed its check, within an hour at most`,
+            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
             stuck: capStuck,
             next: capStuck ? "It has waited over an hour; Boss Man starts it on its next pass and raises a card about the restart limit." : "Boss Man starts it by itself; nothing to do.",
             actor: "system",
