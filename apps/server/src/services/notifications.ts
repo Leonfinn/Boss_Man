@@ -437,6 +437,20 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
 
     notify,
 
+    /**
+     * BOS-3724: a reminder about a card that is still open is the card's own row coming back, not a second item: the row
+     * counts the reminder ("Reminded 2 times"), is unread again and gets no push of its own. False when the card has no
+     * row or is no longer open, and the caller then raises a flag as it did before.
+     */
+    async remindCard(decisionId: string): Promise<boolean> {
+      const rows = await db
+        .update(notifications)
+        .set({ remindedCount: sql`${notifications.remindedCount} + 1`, remindedAt: now(), readAt: null })
+        .where(and(eq(notifications.decisionId, decisionId), sql`${notifications.decisionId} in (select ${decisions.id} from ${decisions} where ${decisions.status} = 'open')`))
+        .returning({ id: notifications.id });
+      return rows.length > 0;
+    },
+
     setApproveHook(hook: ApproveHook) {
       approveHook = hook;
     },
