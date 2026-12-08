@@ -3,7 +3,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, costEvents, fundingSources, runs } from "../src/db/schema.js";
+import { agents, companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
+import { priceKey } from "@boss-man/shared";
 import { checkEndedRun, checkUnpricedRun, raiseUnpricedAlert, unpricedGoneReason, unpricedModelKey } from "../src/services/cost-check.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { isAlertKind, kindCeiling } from "../src/services/alert-kinds.js";
@@ -30,11 +31,21 @@ afterEach(async () => {
   await close();
 });
 
-type Opts = { source?: typeof credit | null; model?: string | null; tokens?: number; costMicros?: number };
+// BOS-3485: the CEO is told only once Boss Man could not read the model's price from the provider's own list, after the
+// retries. `lookup` is where that lookup stands when the run ends: "failed" (every retry failed: the card is raised),
+// "pending" (still being retried) or "none" (no lookup has started). Only "failed" asks the CEO.
+type Opts = { source?: typeof credit | null; model?: string | null; tokens?: number; costMicros?: number; lookup?: "failed" | "pending" | "none" };
 /** An ended run with the cost check already stored on it, as runners.ts does at run.ended. */
-async function endedRun({ source = credit, model = "unpriced-model-one", tokens = 50_000, costMicros = 0 }: Opts = {}) {
+async function endedRun({ source = credit, model = "unpriced-model-one", tokens = 50_000, costMicros = 0, lookup = "failed" }: Opts = {}) {
   const [r] = await db.insert(runs).values({ companyId, agentId, model, fundingSourceId: source?.id ?? null, startedAt: new Date(), endedAt: new Date(), inputTokens: tokens, outputTokens: tokens === 0 ? 0 : 1_000, cachedReadTokens: 0, cachedWriteTokens: 0 }).returning();
   if (costMicros > 0) await db.insert(costEvents).values({ runId: r!.id, fundingSourceId: (source ?? credit).id, companyId, costMicros });
+  if (model && source && lookup !== "none") {
+    const provider = source.provider;
+    await db
+      .insert(modelPrices)
+      .values({ provider, model: priceKey(provider, model), status: lookup, attempts: lookup === "failed" ? 5 : 1, lastError: "ollama.com could not be reached (offline)" })
+      .onConflictDoNothing();
+  }
   await checkEndedRun(db, r!.id);
   return r!.id;
 }
@@ -46,9 +57,17 @@ describe("checkUnpricedRun", () => {
     expect(found).toMatchObject({ companyId, fundingSourceId: credit.id, sourceKind: "api_credit", model: "unpriced-model-one" });
     expect(found!.question).toContain('"Ollama credit"');
     expect(found!.question).toContain("unpriced-model-one");
-    expect(found!.question).toContain("a run by Freddy");
-    expect(found!.question).toMatch(/add a price/);
+    expect(found!.question).toContain("when a run by Freddy ended");
+    // BOS-3485: says what Boss Man tried and why it failed, and asks for nothing the product could do itself.
+    expect(found!.question).toContain("Reason: ollama.com could not be reached (offline)");
+    expect(found!.question).toMatch(/the provider's own published price list/);
     expect(found!.question).toMatch(/tokens or allowance/);
+    expect(found!.question).not.toMatch(/add a price for the model/);
+  });
+
+  it("asks nobody while the price is still being looked up or no lookup has started (BOS-3485)", async () => {
+    expect(await checkUnpricedRun(db, await endedRun({ lookup: "pending" }))).toBeNull();
+    expect(await checkUnpricedRun(db, await endedRun({ lookup: "none", model: "unpriced-model-two" }))).toBeNull();
   });
 
   it("finds a run on a pay-as-you-go source too (a dollar-measured source, not only credit)", async () => {
