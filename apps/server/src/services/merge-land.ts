@@ -144,9 +144,10 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
       url = (r.detail as { url?: string | null } | undefined)?.url ?? null;
       text = landingText(r, { branch: defaultBranch, assignee: a?.name ?? null });
     } catch (err) {
-      // A hold found mid-merge (a merge-check fix or waits-on link marked while the check or CI ran, BOS-1173/1643)
-      // is a wait, not a failure: say "held" with its own message, as landApproved does for the visible merge.
-      if (err instanceof ReviewHeldError) {
+      // A hold found mid-merge (a merge-check fix, waits-on link, holding card, reviewer hold, pending check, or open
+      // owner sign-off card added while the check or CI ran, BOS-1173/1643/3888/3925) is a wait, not a failure: say "held"
+      // with its own message, as landApproved does for the visible merge.
+      if (err instanceof ReviewHeldError || isSignoffPending(err)) {
         outcome = "held";
         text = (err as Error).message;
       } else text = `Approved, but not merged: ${(err as Error).message}`;
