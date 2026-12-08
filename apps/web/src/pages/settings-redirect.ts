@@ -26,6 +26,7 @@ export const SETTINGS_PAGE_TITLES: Readonly<Record<SettingsPage, string>> = {
   devices: "Devices and privacy",
   transfer: "Import and export",
   company: "Purpose and toggles",
+  delete: "Delete a company",
 };
 
 /**
