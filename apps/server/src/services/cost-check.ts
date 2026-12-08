@@ -128,6 +128,7 @@ export async function repriceUnpricedRuns(
   const out: RepricedRun[] = [];
   let skipped = 0;
   // BOS-3485: the fetched price per (provider, model), read once per pass.
+  // not state: a local of this one call
   const fetchedCache = new Map<string, Awaited<ReturnType<typeof fetchedPriceFor>>>();
   try {
     const since = opts.since ?? (opts.only ? new Date(0) : new Date(Date.now() - 30 * 86_400_000));
@@ -292,6 +293,7 @@ export async function unpricedFindingsFor(db: Db, price: { provider: string; key
     .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), gte(runs.startedAt, new Date(Date.now() - 90 * 86_400_000))))
     .orderBy(desc(runs.startedAt))
     .limit(2000);
+  // not state: a local of this one call
   const seen = new Set<string>();
   const out: UnpricedFinding[] = [];
   for (const r of rows) {

@@ -482,6 +482,7 @@ export async function companiesUsingPrice(db: Db, price: { provider: string; key
     .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .where(and(inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(Date.now() - 30 * 86_400_000)), isNotNull(runs.model)))
     .limit(2000);
+  // not state: a local of this one call
   const out = new Set<string>();
   for (const r of rows) {
     if (!r.model) continue;
