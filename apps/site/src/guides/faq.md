@@ -78,7 +78,7 @@ No. There is one owner account, which controls every company on the server.
 
 ## Is there a hosted version?
 
-No. Boss Man is self-hosted only.
+No. Boss Man is self-hosted only. For other tools that run AI agents on your own machine, see [Self-hosted AI agent orchestration tools compared](/self-hosted-ai-agent-tools-compared).
 
 ## How is it different from Paperclip?
 

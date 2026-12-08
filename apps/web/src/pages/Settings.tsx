@@ -190,6 +190,16 @@ function JumpLinks({ items: all }: { items: NonNullable<SettingsEntry["jump"]> }
 }
 
 /**
+ * Which Settings page was last shown in this app ("company" | … | "" for the menu), kept across the shell's rebuilds
+ * (BOS-3806). Undefined until the first Settings page draws: that first draw is a landing, not a page change.
+ */
+let lastSettingsPage: string | undefined;
+/** Forget which Settings page was last shown, so the next draw is a landing (used by tests; the app never needs it). */
+export function resetSettingsPageMemory() {
+  lastSettingsPage = undefined;
+}
+
+/**
  * The Settings page shell: the menu of pages and the page itself. Each item is a page with its own URL, so the
  * menu is a list of links, not a tablist (BOS-1018 §3). Below 900 px the address `#/settings` opens the menu and a
  * page shows "‹ Settings" at the top.
@@ -198,16 +208,21 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
   const company = companies.find((c) => c.id === companyId) ?? companies[0];
   const current = settingsEntry(tab);
   const heading = useRef<HTMLHeadingElement>(null);
-  // Focus goes to the page's title when the page changes (BOS-1018 §3), not on the first draw.
-  const shown = useRef<string | undefined>(undefined);
+  const menuHeading = useRef<HTMLHeadingElement>(null);
+  // Focus goes to the page's title when the page changes (BOS-1018 §3), and to the menu's own title when the address
+  // is the bare Settings menu (the "‹ Settings" back link). The shell rebuilds this page on every Settings address
+  // change (`PageGuard key={route}`), so a memory inside the component starts empty each time and the move used never
+  // to run (BOS-3806). The memory is kept for the whole app instead (`lastSettingsPage`, module-level): the first draw
+  // of a freshly right address is a landing, not a change, and leaves focus where the browser put it; every later
+  // change moves focus to the new title. A link that lands on the page's own address, or a reload, resets nothing.
+  const here = current?.id ?? ""; // "" is the menu
   useEffect(() => {
-    if (!current) return;
-    if (shown.current === undefined) shown.current = current.id;
-    else if (shown.current !== current.id) {
-      shown.current = current.id;
-      heading.current?.focus?.({ preventScroll: false });
-    }
-  }, [current]);
+    const changed = lastSettingsPage !== here;
+    const landing = lastSettingsPage === undefined;
+    lastSettingsPage = here;
+    if (landing || !changed) return;
+    (current ? heading.current : menuHeading.current)?.focus?.({ preventScroll: false });
+  }, [here]);
   const [query, setQuery] = useState("");
   const found = findSettings(query);
   // A click on a matching jump entry opens its page; once the page has drawn, scroll to the section.
@@ -447,7 +462,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         <header className="page-head">
           <div>
-            <h1>Settings</h1>
+            <h1 ref={menuHeading} tabIndex={-1}>Settings</h1>
             <p className="sub">How {company?.name ?? "this company"} and this Boss Man are set up. Projects and their repos are on the Projects page.</p>
           </div>
           <div className="set-head-wizard">{wizard}</div>

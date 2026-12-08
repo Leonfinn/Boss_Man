@@ -1,5 +1,5 @@
 {
-  "id": "eebb29cb-6c3b-40ce-837c-91e8828b1d9c",
+  "id": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "prevId": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "version": "7",
   "dialect": "postgresql",
@@ -8804,6 +8804,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "brief_auto": {
+          "name": "brief_auto",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -10375,13 +10382,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "stepped_down": {
-          "name": "stepped_down",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "started_at": {
           "name": "started_at",
