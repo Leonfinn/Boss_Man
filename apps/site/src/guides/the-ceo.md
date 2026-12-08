@@ -1,6 +1,7 @@
 ---
 title: The CEO
-description: What the CEO agent does on its own, what it always asks you first, how to talk to it, and how hiring works.
+seoTitle: The CEO agent: how Boss Man plans and splits work
+description: What the CEO agent does: plans features, splits work into tasks, and hires and chases the team.
 group: Everyday use
 order: 4
 lead: The CEO is the agent in charge of a company. It plans the work, splits it into tasks and hands them out. It asks you before anyone is hired.

@@ -28,7 +28,7 @@ export function WatchdogHealth({ companyId }: { companyId: string }) {
   if (!s.data?.settings) {
     if (!s.error) return null;
     return (
-      <span className="tag amber" role="alert" aria-label="Watchdog health">
+      <span className="tag amber" role="alert">
         Watchdog: couldn't load its state ({s.error.message}){" "}
         <button type="button" className="link" onClick={s.reload}>
           Retry
@@ -41,7 +41,6 @@ export function WatchdogHealth({ companyId }: { companyId: string }) {
     <a
       href={`#/scrum-master/${companyId}`}
       className={`tag ${h.tone}`}
-      aria-label="Watchdog health"
       title="Boss Man's Scrum Master checks every hour that no task is stuck. Select to see what it found."
       style={{ textDecoration: "none" }}
       onClick={() => setTimeout(() => document.getElementById("open-now")?.scrollIntoView?.({ behavior: "smooth", block: "start" }), 100)}

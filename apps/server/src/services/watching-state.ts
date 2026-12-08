@@ -16,8 +16,8 @@ import { projects, tickets, workflowColumns } from "../db/schema.js";
 import { record } from "./activity.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 
-export const WATCHING_MOVE_REASON = "Boss Man: merged and watching (DR-080)";
-export const HANDBACK_REASON = "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close (DR-080)";
+export const WATCHING_MOVE_REASON = "Boss Man: merged and watching";
+export const HANDBACK_REASON = "Boss Man: merged work never waits in Blocked, and nothing is left to watch: back to its assignee to close";
 // watching: no (these are the states a ticket leaves for watching).
 const MERGED_FROM: SystemState[] = ["blocked", "in_progress"];
 const CHECK_FROM: SystemState[] = ["ready", "in_progress", "blocked"];
@@ -129,7 +129,7 @@ export async function moveToWatching(db: Db, plan: WatchingPlan, opts: { now?: (
   for (const [companyId, n] of moved) {
     const c = plan.counts.get(companyId);
     const words = c ? ` Blocked ${c.before.blocked} → ${c.after.blocked}, In progress ${c.before.in_progress} → ${c.after.in_progress}, Watching ${c.before.watching} → ${c.after.watching}.` : "";
-    await record(db, { companyId, kind: "watching_moved", summary: `Moved ${n} merged ${n === 1 ? "ticket" : "tickets"} out of Blocked or In progress: to Watching while after-merge checks are unreported, else back to its assignee (DR-080).${words}`, detail: { moved: n, ...(c ? { before: c.before, after: c.after } : {}) } });
+    await record(db, { companyId, kind: "watching_moved", summary: `Moved ${n} merged ${n === 1 ? "ticket" : "tickets"} out of Blocked or In progress: to Watching while after-merge checks are unreported, else back to its assignee.${words}`, detail: { moved: n, ...(c ? { before: c.before, after: c.after } : {}) } });
     opts.log?.(`watching-state: moved ${n} ticket(s) of company ${companyId} to watching`);
   }
   return [...moved.values()].reduce((a, b) => a + b, 0);
@@ -146,7 +146,7 @@ export async function watchingSweep(db: Db, opts: { now?: () => Date; log?: (lin
 
 /** set_ticket_state's refusal of Blocked for merged work, or a check whose build merged (DR-080). */
 export const MERGED_BLOCKED_REFUSAL =
-  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and watch_trigger (DR-080).";
+  "This ticket has merged (or the build it checks has), so it never waits in Blocked: Boss Man keeps it in Watching until its after-merge checks are reported, and closes it at the watch end as not observed (not a fail) if nothing is. Report a check as \"N pass: <what you saw>\" or \"N fail: <why>\" and move it to done; for a check that needs a later event, use state watching with watching_for (one line), watch_until and watch_trigger.";
 
 /** set_ticket_state's refusal of Watching for anything else (DR-080). */
 export const WATCHING_REFUSAL =
@@ -184,8 +184,8 @@ export async function ownerMoveRefusal(db: Db, ticketId: string, to: { state?: S
   if (state === "watching" && !(await watchingRule(db, ticketId))) return WATCHING_OWNER;
   return null;
 }
-export const MERGED_BLOCKED_OWNER = "This ticket has merged (or the build it checks has), so it goes in Watching, not Blocked: Boss Man closes it when its after-merge checks are reported, or at the watch end (DR-080).";
-export const WATCHING_OWNER = "Watching is only for merged work with after-merge checks still to report, or a check of a merged build; this ticket is neither (DR-080).";
+export const MERGED_BLOCKED_OWNER = "This ticket has merged (or the build it checks has), so it goes in Watching, not Blocked: Boss Man closes it when its after-merge checks are reported, or at the watch end.";
+export const WATCHING_OWNER = "Watching is only for merged work with after-merge checks still to report, or a check of a merged build; this ticket is neither.";
 
 /**
  * The DR-080 agreement rule: ids of Blocked tickets that are merged, or are check tickets whose build merged and was not

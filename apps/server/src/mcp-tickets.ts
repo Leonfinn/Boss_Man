@@ -55,7 +55,7 @@ import { describeWait, resolveWaitFor, WAIT_EVENTS, WAIT_STATES } from "./servic
 /** BOS-3450: what a time-only schedule_check with no `outside` reason is told. */
 export const TIME_ONLY_REFUSAL =
   "A re-check at a time only is for something Boss Man cannot see (an outside service), and needs `outside`: one line saying what it is. If you wait for a reply, a ticket's state change, a merge, a check result or a card to be answered, use waitFor instead (for example waitFor: { event: \"reply\", from: \"Morph\" }): Boss Man wakes you when it is recorded, and your time becomes the deadline.";
-import { dueChatReport, setReportInChat } from "./services/chat-report-back.js";
+import { dueChatReport, raiseReportCard, setReportInChat } from "./services/chat-report-back.js";
 
 /** The state note after update_ticket replaces the criteria: the old note's verdicts belong to the old list, so none carries over. */
 const CRITERIA_REPLACED_NOTE = "The CEO replaced this ticket's acceptance criteria. Report each one again.";
@@ -349,7 +349,8 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       if (checked && parentTask?.id !== checked.id) await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
       for (const id of waitsOn) await work.addDependency(t!.id, { ticketId: id, until: waitsOnUntil ?? "merged", untilReason: waitsOnUntilReason }, scope.agentId);
       // Held only while something still blocks it: a blocker already merged (until merged) holds nothing (BOS-1458).
-      if (waitsOn.length && (await openBlockers(db, t!.id)).some((b) => b.kind === "ticket")) await systemMoveTicket(db, { ticketId: t!.id, from: ["backlog"], to: "blocked", reason: "Boss Man: created waiting on another ticket", now: new Date() });
+      // BOS-3886: a check ticket (checksCriterion) waits in Backlog with its link; the release sweep moves it on.
+      if (!checked && waitsOn.length && (await openBlockers(db, t!.id)).some((b) => b.kind === "ticket")) await systemMoveTicket(db, { ticketId: t!.id, from: ["backlog"], to: "blocked", reason: "Boss Man: created waiting on another ticket", now: new Date() });
       await feedback.syncFeature(featureId);
       await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${title}" in ${p.name}` });
       // BOS-2682: the reason for joining a released (baselined) feature stays on the ticket.
@@ -1108,6 +1109,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A state note is a post: the run's silence is measured from it (BOS-314).
       if (summary?.trim() && scope.agentId) await db.update(runsTable).set({ lastPostAt: at }).where(eq(runsTable.id, scope.runId));
       await noteRunTicket(ticketId);
+      // BOS-3690: a report the owner asked for in chat that a run closes gets its "Got it" card in the Decisions queue too
+      // (done by an agent's own run here; done by a sweep through onDone in scheduler.onTicketDone). Independent of the chat wake.
+      if (state === "done" && !sameState) await raiseReportCard(db, ticketId, at).catch(() => []);
       // BOS-2417: closed with criteria left to open check tickets: the watch goes with them, and the reply says where.
       let tieNote = "";
       if (state === "done" && !sameState && moved.changed && tied.size) {

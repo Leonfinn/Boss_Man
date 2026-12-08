@@ -142,3 +142,24 @@ export function runLabel(run: RunOrigin): RunLabel {
   // A reason nobody has written a label for yet still reads better than nothing.
   return { text: reason[0]!.toUpperCase() + reason.slice(1).replace(/_/g, " "), unknown: false, ticketId };
 }
+
+/**
+ * BOS-3649: the stored reason a run is held, as fair-share.ts writes it (the server matches on that text),
+ * said in plain words on the Runs page. The stored text comes back when it isn't one of those.
+ */
+const HELD_MEANING: Record<string, string> = {
+  "at a concurrency limit: this agent is busy": "this agent is already running",
+  "at a concurrency limit: this company": "this company is running all its allowed agents",
+  "at a concurrency limit: all companies": "all the agents this server can run at once are busy",
+  "at a concurrency limit: this agent is already chatting": "this agent is already chatting with you",
+  "at a concurrency limit: this agent is already answering": "this agent is already answering you",
+  "at the background (infinite mode) run limit": "the background runs are all busy",
+};
+
+/** Every stored reason runHeldWords knows, for the tests that walk each one fair-share.ts writes. */
+export const RUN_HELD_REASONS: readonly string[] = Object.keys(HELD_MEANING);
+
+export function runHeldWords(statusReason: string): string {
+  const held = HELD_MEANING[statusReason];
+  return held ? `waiting for a slot: ${held}` : statusReason;
+}
