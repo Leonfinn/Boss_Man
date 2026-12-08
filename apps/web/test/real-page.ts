@@ -109,7 +109,7 @@ export const API: Record<string, unknown> = {
   "/api/companies/c1/projects": [project],
   "/api/projects/p1/board": board,
   "/api/companies/c1/features": { features: [], criteria: [] },
-  "/api/companies/c1/objectives": [],
+  "/api/companies/c1/objectives": { objectives: [], keyResults: [] },
   "/api/companies/c1/review-policy": {},
   "/api/companies/c1/watchdog": { settings: { enabled: false }, lastSweepAt: null, trippedAt: null, trippedReason: null, openFlags: 0 },
   "/api/policy": {},
