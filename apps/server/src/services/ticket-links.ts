@@ -1,7 +1,7 @@
 // Ticket dependencies (BOS-86 round 12): one guarded writer for every row in `ticket_dependencies`
 // and every move it makes. Rounds 8-12 closed one route at a time; this is the data layer, so a new
 // tool or service can't reopen the hole by forgetting its own check.
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { SYSTEM_STATES, criterionText, longWatchIndexes, readCriteria, readVerdicts, unreportedAfterMerge, watchPhrase } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, engagements, tickets, ticketDependencies } from "../db/schema.js";
@@ -47,6 +47,41 @@ export function linkFinished(d: { blockerId: string | null; ticketState: string 
 }
 
 export { ticketBlockerOpenSql } from "./blocker-sql.js";
+
+/**
+ * BOS-3999: for each ticket in `ticketIds`, when its latest finished ticket blocker stopped holding it (absent if it
+ * has no finished ticket blockers). `until = 'merged'` with `mergedAt` uses `mergedAt`; `until = 'merged'` with
+ * `mergeCommit` set and `mergedAt` still null on a non-done blocker is in the mid-merge window (merge-attempt.ts writes
+ * `mergeCommit` before `closeAfterMerge` sets `mergedAt` and releases dependents), so `now`; otherwise `stateChangedAt`.
+ */
+export async function lastBlockerFinishedAt(db: Db, ticketIds: string[], now: Date): Promise<Map<string, Date>> {
+  const out = new Map<string, Date>();
+  if (!ticketIds.length) return out;
+  const rows = await db
+    .select({
+      blockedId: ticketDependencies.blockedTicketId,
+      until: ticketDependencies.until,
+      state: tickets.systemState,
+      mergeCommit: tickets.mergeCommit,
+      mergedAt: tickets.mergedAt,
+      stateChangedAt: tickets.stateChangedAt,
+    })
+    .from(ticketDependencies)
+    .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
+    .where(inArray(ticketDependencies.blockedTicketId, ticketIds));
+  for (const r of rows) {
+    if (!ticketBlockerFinished({ ticketState: r.state, mergeCommit: r.mergeCommit, until: r.until })) continue;
+    const at =
+      r.until === "merged" && r.mergeCommit && r.mergedAt
+        ? r.mergedAt
+        : r.until === "merged" && r.mergeCommit && r.state !== "done"
+          ? now
+          : r.stateChangedAt;
+    const prev = out.get(r.blockedId);
+    if (!prev || at.getTime() > prev.getTime()) out.set(r.blockedId, at);
+  }
+  return out;
+}
 
 /** BOS-3480: the longest an "until done" reason may be, and the one place the refusal reads. */
 export const UNTIL_REASON_MAX = 240;

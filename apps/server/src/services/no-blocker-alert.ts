@@ -12,27 +12,13 @@ import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
 import { ticketBlockerOpenSql } from "./blocker-sql.js";
 import type { DetectedFault } from "./stuck-ledger-detectors.js";
-import { blockedHolds, type BlockedHold } from "./ticket-links.js";
+import { blockedHolds, lastBlockerFinishedAt, type BlockedHold } from "./ticket-links.js";
 
 /** Minutes in Blocked with no blocker recorded before the CEO is told: past the release sweep's 10 and its next pass. */
 export const NO_BLOCKER_ALERT_MIN = 15;
 
 /** One card per ticket and blocker-free stretch: a later stretch (it moved out and back, or a new hold ended) is a new key. */
 export const noBlockerKey = (ticketId: string, freeSince: Date) => `blocked-no-blocker:${ticketId}:${freeSince.toISOString()}`;
-
-/**
- * BOS-3999: when a finished ticket blocker (alias `b`, link `td`) stopped holding the dependent.
- * - `until = 'merged'` with `merged_at`: the merge time (`merged_at`).
- * - `until = 'merged'` with `merge_commit` set, `merged_at` still null, and not yet `done`: mid-merge window
- *   (merge-attempt.ts writes `mergeCommit` before `closeAfterMerge` sets `mergedAt` and releases dependents), so `now`.
- * - Otherwise (`until = 'done'`, closed without merging, or a rider marked `done` without `merged_at`): `state_changed_at`.
- */
-const blockerFinishedAtSql = (td: string, b: string, nowIso: string) =>
-  sql`case
-    when ${sql.raw(td)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null and ${sql.raw(b)}.merged_at is not null then ${sql.raw(b)}.merged_at
-    when ${sql.raw(td)}.until = 'merged' and ${sql.raw(b)}.merge_commit is not null and ${sql.raw(b)}.system_state <> 'done' then ${nowIso}::timestamptz
-    else ${sql.raw(b)}.state_changed_at
-  end`;
 
 const HOLD_WORDS: Record<BlockedHold["kind"], string> = {
   date: "a blocked-until date still ahead",
@@ -46,9 +32,6 @@ const HOLD_WORDS: Record<BlockedHold["kind"], string> = {
 /** The tickets the Board shows under "no blocker recorded" that have been blocker-free for NO_BLOCKER_ALERT_MIN or more. */
 export async function noBlockerTickets(db: Db, now: Date) {
   const cutoff = new Date(now.getTime() - NO_BLOCKER_ALERT_MIN * 60_000);
-  const nowIso = now.toISOString();
-  const cutoffIso = cutoff.toISOString();
-  const lastBlockerAt = sql<Date | string | null>`(select max(${blockerFinishedAtSql("td", "b", nowIso)}) from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id where td.blocked_ticket_id = ${tickets.id})`;
   const rows = await db
     .select({
       id: tickets.id,
@@ -57,7 +40,6 @@ export async function noBlockerTickets(db: Db, now: Date) {
       title: tickets.title,
       stateChangedAt: tickets.stateChangedAt,
       blockedUntil: tickets.blockedUntil,
-      lastBlockerAt,
       prefix: companies.ticketPrefix,
     })
     .from(tickets)
@@ -72,17 +54,22 @@ export async function noBlockerTickets(db: Db, now: Date) {
         // The Board shows every card or engagement link as what the ticket waits on, answered or not; a ticket link only while open.
         sql`not exists (select 1 from ticket_dependencies td left join tickets b on b.id = td.blocker_ticket_id
           where td.blocked_ticket_id = ${tickets.id} and (td.blocker_decision_id is not null or td.blocker_engagement_id is not null or (td.blocker_ticket_id is not null and (b.id is null or ${ticketBlockerOpenSql("td", "b")}))))`,
-        // BOS-3999: count the 15-minute wait from when the last blocker ended, not when the ticket first entered Blocked.
-        sql`not exists (select 1 from ticket_dependencies td join tickets b on b.id = td.blocker_ticket_id
-          where td.blocked_ticket_id = ${tickets.id} and ${blockerFinishedAtSql("td", "b", nowIso)} > ${cutoffIso}::timestamptz)`,
       ),
     )
     .limit(200);
-  return rows.map(({ stateChangedAt, blockedUntil, lastBlockerAt: lb, ...r }) => {
-    const candidates = [stateChangedAt, blockedUntil, lb ? new Date(lb) : null].filter((d): d is Date => !!d);
-    const since = candidates.reduce((a, b) => (b.getTime() > a.getTime() ? b : a));
-    return { ...r, since };
-  });
+  // BOS-3999: count the 15-minute wait from when the last blocker ended, not when the ticket first entered Blocked.
+  const finishedAt = await lastBlockerFinishedAt(
+    db,
+    rows.map((r) => r.id),
+    now,
+  );
+  return rows
+    .map(({ stateChangedAt, blockedUntil, ...r }) => {
+      const candidates = [stateChangedAt, blockedUntil, finishedAt.get(r.id) ?? null].filter((d): d is Date => !!d);
+      const since = candidates.reduce((a, b) => (b.getTime() > a.getTime() ? b : a));
+      return { ...r, since };
+    })
+    .filter((r) => r.since.getTime() <= cutoff.getTime());
 }
 
 /**
