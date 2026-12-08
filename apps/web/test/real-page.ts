@@ -137,10 +137,10 @@ export async function stubApi(page: Page, api: Record<string, unknown> = API): P
 export async function openApp(
   browser: Browser,
   server: Server,
-  opts: { width: number; height: number; pixelRatio?: number; hasTouch?: boolean; hash?: string; sideCollapsed?: boolean; toolbarGap?: number },
+  opts: { width: number; height: number; pixelRatio?: number; hasTouch?: boolean; hash?: string; sideCollapsed?: boolean; toolbarGap?: number; api?: Record<string, unknown> },
 ): Promise<Page> {
   const page = (await browser.newPage({ viewport: { width: opts.width, height: opts.height }, deviceScaleFactor: opts.pixelRatio, hasTouch: opts.hasTouch, isMobile: opts.hasTouch })) as Page;
-  await stubApi(page);
+  await stubApi(page, opts.api ? { ...API, ...opts.api } : API);
   if (opts.sideCollapsed !== undefined) {
     // Set the saved choice before the app boots, so its first render already has it.
     await page.addInitScript((v: boolean) => {

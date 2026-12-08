@@ -18,6 +18,33 @@ afterAll(async () => {
 
 const skip = !browser || !server;
 
+// BOS-3979: a real ticket and its sub-resources, so `#/tickets/t1` mounts its own page (its `h1` title) rather than a
+// "Ticket not found" block or a crash on a missing list. The shapes are the empty-but-real ones a new company sees
+// (the same ones every-page-walk.test.ts uses for its `t1`).
+const ticketApi: Record<string, unknown> = {
+  "/api/tickets/t1": {
+    id: "t1", number: 1, ref: "BOS-1", title: "Add a limiter", body: "What to build.", systemState: "in_progress",
+    outcome: null, risk: "low", size: 2, repoUrl: null, defaultBranch: "main", landing: "merge", projectId: "p1",
+    project: "Development", companyId: "c1", assignee: "Bungle - Web Developer", assigneeAgentId: "a1",
+    featureId: null, milestoneId: null, blockedBy: [], createdAt: "2026-12-01T09:00:00Z", lastActivityAt: "2026-12-01T09:00:00Z",
+    acceptanceCriteria: [],
+  },
+  "/api/tickets/t1/artifacts": [],
+  "/api/tickets/t1/images": [],
+  "/api/tickets/t1/links": { waitsOn: [], blocks: [], blockedBy: [] },
+  "/api/tickets/t1/reviews": [],
+  "/api/tickets/t1/landing": { landing: null },
+  "/api/tickets/t1/record": { runs: { total: 0, errored: 0 }, spendMicros: 0, capMicros: null, lastCheck: null, currentCheck: null, filesChanged: null },
+  "/api/tickets/t1/checks": { checks: [] },
+  "/api/tickets/t1/state-history": { state: "in_progress", complete: true, transitions: [] },
+  "/api/tickets/t1/messages": { items: [], hasMore: false, live: null },
+  "/api/tickets/t1/runs": [],
+  "/api/tickets/t1/related": { feature: null, parent: null, subtasks: [], peers: [], waitsOn: [], blocks: [], mentioned: [] },
+  // `TicketLinks` reads `/objectives` as an array of objectives (the shape every-page-walk.test.ts uses); the shared
+  // default map in real-page.ts has `{ objectives, keyResults }`, which crashes the ticket page's link list.
+  "/api/companies/c1/objectives": [],
+};
+
 // Before/after shots for the review, never in the repo (BOSSMAN_SCRATCH is the ticket's kept folder).
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shot = async (name: string, page: Page) => {
@@ -47,24 +74,37 @@ async function firstTab(page: Page) {
   });
 }
 
+/** A ticket and settings page take a route-specific element to prove the TARGET page has mounted (BOS-3979), not just
+ *  a shell that already looked settled. */
+type RouteWait = { title: RegExp; landmark: string };
+
 /**
- * BOS-3979: wait until the app has finished swapping pages, so the next Tab is measured on the settled page and not mid
- * render. A lazy page (BOS-1843) shows a PageLoading placeholder ("Loading…", role="status") in `main` until its chunk
- * has loaded and React has mounted it; that placeholder and the page's own remount (its key changes on a route move) are
- * the gap a fixed sleep used to guess at. Resolve only when the placeholder is gone and both the page and the shell's
- * skip link are in the DOM, then one animation frame so the browser has painted the new page.
+ * BOS-3979: wait until the app has finished swapping to `hash`, so the next Tab is measured on the settled page and not
+ * mid render. `window.location.hash = …` fires `hashchange` asynchronously (see every-page-walk.test.ts), so a bare
+ * "main has children and no Loading…" check can pass on the PREVIOUS route: the shell's `#main-content` and skip link
+ * are the same, and the old page is still painted on the first poll. So this waits for the target route itself: the tab
+ * title it sets, a route-specific landmark it renders, the old board (`.board-scroll`) gone, and no loading mark still
+ * in flight. The Suspense placeholder (BOS-1843) says "Loading…", but `<Loader>` (BOS-3979) shows nothing for its first
+ * second, so a bare `/^Loading/` test would miss it; `PageLoading` also always carries the class `muted`. Then one
+ * animation frame so the browser has painted the new page.
  */
-async function settled(page: Page) {
+async function settled(page: Page, target: RouteWait) {
   await page.waitForFunction(
-    () => {
+    (t: RouteWait) => {
       const main = document.getElementById("main-content");
       if (!main || !document.querySelector("a.skip-link")) return false;
-      // The Suspense placeholder a lazy page (BOS-1843) draws while its chunk loads is a role="status" saying "Loading…".
-      // While one is inside the page, or nothing has rendered into it yet, the page is still swapping.
-      const loading = Array.from(main.querySelectorAll('[role="status"]')).some((el) => /^Loading/.test((el.textContent ?? "").trim()));
-      return !loading && main.childElementCount > 0;
+      if (!t.title.test(document.title)) return false;
+      if (!main.querySelector(t.landmark)) return false;
+      if (document.querySelector(".board-scroll")) return false;
+      // Still in flight: the Suspense "Loading…" placeholder, a page's own <Loader> (holds an empty role="status" for its
+      // first second), or an error block instead of the page that was asked for.
+      const placeholder = Array.from(main.querySelectorAll('[role="status"]')).some(
+        (el) => /^Loading/.test((el.textContent ?? "").trim()) || el.classList.contains("muted"),
+      );
+      const error = main.querySelector('[role="alert"]');
+      return !placeholder && !main.querySelector(".loader") && !error;
     },
-    undefined,
+    target,
     { timeout: 30_000 },
   );
   await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
@@ -153,16 +193,26 @@ describe.skipIf(skip)("BOS-3624 Skip to main content (rendered on the real page)
   it("works on a ticket page and on Settings as well as the board", async () => {
     // One page for both routes: the skip link and the shell live outside the page, so they survive the hash move, and
     // opening the board once instead of twice halves this test's time on a slow runner (BOS-3979). Both routes still
-    // check the first Tab is the skip link; only the page swaps between them.
-    const page = await openApp(browser!, server!, { width: 1667, height: 724, sideCollapsed: false, hash: "#board/p1" });
+    // check the first Tab is the skip link; only the page swaps between them. A real ticket is stubbed so `#/tickets/t1`
+    // mounts its own page (its `h1` title) rather than a "Ticket not found" block.
+    const page = await openApp(browser!, server!, {
+      width: 1667,
+      height: 724,
+      sideCollapsed: false,
+      hash: "#board/p1",
+      api: ticketApi,
+    });
     try {
-      for (const hash of ["#/tickets/t1", "#/settings/c1"]) {
-        await page.evaluate((h: string) => (window.location.hash = h), hash);
+      for (const route of [
+        { hash: "#/tickets/t1", title: /^Ticket · /, landmark: "header.page-head h1" },
+        { hash: "#/settings/c1", title: /^Settings · /, landmark: 'nav[aria-label="Settings"]' },
+      ]) {
+        await page.evaluate((h: string) => (window.location.hash = h), route.hash);
         // BOS-3979: the old `waitForTimeout(400)` pressed Tab before the lazy ticket/settings page had mounted on a slow
-        // GitHub `check` runner, so the first Tab didn't land on the skip link. Wait for the page to actually settle.
-        await settled(page);
+        // GitHub `check` runner, so the first Tab didn't land on the skip link. Wait for the target page to actually be up.
+        await settled(page, { title: route.title, landmark: route.landmark });
         const skipEl = await firstTab(page);
-        expect(skipEl?.text, `${hash}: first Tab is the skip link`).toBe("Skip to main content");
+        expect(skipEl?.text, `${route.hash}: first Tab is the skip link`).toBe("Skip to main content");
       }
     } finally {
       await page.close();
