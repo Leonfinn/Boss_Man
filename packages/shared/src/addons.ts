@@ -5,7 +5,22 @@ import { z } from "zod";
  * each pinned. Boss Man works without any of them; a skill that needs one is only given to
  * runs whose runner reports it installed and healthy.
  */
-export type RunnerAddon = { id: string; title: string; summary: string; npm: string; version: string; licence: string; homepage: string; /** Run on the runner to prove it works; exit 0 means healthy. */ check: string[]; /** Run by the image canary before a build is promoted (docs/12): the add-on doing real work. */ canary: string[][] };
+export type RunnerAddon = {
+  id: string;
+  title: string;
+  /** What the add-on is for, in the owner's words: shown on the Runner page, so no commands or code. */
+  summary: string;
+  /** How an agent runs it (a command or code to paste). Kept off the owner's screens; docs/12 has it too. */
+  how?: string;
+  npm: string;
+  version: string;
+  licence: string;
+  homepage: string;
+  /** Run on the runner to prove it works; exit 0 means healthy. */
+  check: string[];
+  /** Run by the image canary before a build is promoted (docs/12): the add-on doing real work. */
+  canary: string[][];
+};
 
 export const RUNNER_ADDONS: RunnerAddon[] = [
   {
@@ -23,7 +38,8 @@ export const RUNNER_ADDONS: RunnerAddon[] = [
     id: "webkit",
     title: "WebKit (Playwright)",
     summary:
-      "Safari's engine, headless, for Safari-style checks. Agents run it as: playwright screenshot -b webkit --device \"iPhone 13\" <url> <file.png>, or a Node script using require(\"playwright\").webkit. Close to Safari but not Safari itself (Linux fonts, no Apple-only behaviour).",
+      "Safari's engine, run without a screen, so agents can check how a page behaves in Safari without an Apple device. Close to Safari but not Safari itself (Linux fonts, no Apple-only behaviour).",
+    how: "playwright screenshot -b webkit --device \"iPhone 13\" <url> <file.png>, or a Node script using require(\"playwright\").webkit.",
     npm: "playwright",
     version: "1.64.1",
     licence: "Apache-2.0",

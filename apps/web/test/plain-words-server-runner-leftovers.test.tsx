@@ -70,10 +70,11 @@ describe("Settings → This server: the two server copies in plain words (BOS-39
 });
 
 describe("Settings → Runner: the Safari engine add-on (BOS-3981)", () => {
-  it("describes what the add-on is for first; the command stays where agents read it", () => {
+  it("describes what the add-on is for; the owner's words carry no shell command or require(...)", () => {
     const addon = RUNNER_ADDONS.find((a) => a.id === "webkit")!;
-    expect(addon.summary).toMatch(/^Safari's engine, headless, for Safari-style checks\./);
-    expect(addon.summary).toMatch(/playwright screenshot -b webkit/);
-    expect(addon.summary).not.toMatch(/^Safari's engine, headless, for Safari-style checks: playwright/);
+    expect(addon.summary).toMatch(/^Safari's engine, run without a screen/);
+    expect(addon.summary).not.toMatch(/playwright|require\(|--device/);
+    // The command is still there for agents, just not on the owner's screen.
+    expect(addon.how).toMatch(/playwright screenshot -b webkit/);
   });
 });
