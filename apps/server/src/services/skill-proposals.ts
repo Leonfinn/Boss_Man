@@ -126,9 +126,9 @@ export type ProposeInput = {
 
 export type SkillDeps = {
   createTicket: CreateTicket;
-  /** Puts the owner's decision in the queue; returns its id. `tx` lets the caller make it one transaction with the status write. */
   /** BOS-3819: the owner's card for the CEO's ask to remove skills (decisions.raiseSkillRemoval). */
   raiseRemovalDecision?: (input: { companyId: string; agentId: string; ticketId?: string; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string }) => Promise<{ id: string; existing: boolean } | null>;
+  /** Puts the owner's decision in the queue; returns its id. `tx` lets the caller make it one transaction with the status write. */
   raiseDecision: (input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string }, tx?: Db) => Promise<{ id: string } | null>;
   withdrawDecision: (id: string) => Promise<unknown>;
   /** Tells an agent (the CEO) what happened to its proposal. */
