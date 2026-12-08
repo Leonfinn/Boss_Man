@@ -2113,7 +2113,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   const noProgress = noProgressSweep(db, { alert: opts.alert, isConnected: opts.isConnected, inCheckLine: async (runId) => !!(await busyInCommand(runId))?.checkScript });
   const idleSlots30 = idleSlotsSweep(db, {
     fault: async (f) => void (await opts.detected?.(f)),
-    // BOS-2358: counted during holds too; the card names the hold.
+    // BOS-3714: no card while an update hold stops runs (the update's own fault covers a hold that outlives its end).
     holdReason: async () => {
       const h = await getHold(db);
       return holdBlocksStarts(h, now()) ? `an update hold since ${h!.since.slice(11, 16)} UTC${h!.reason ? ` (${h!.reason})` : ""}` : null;
