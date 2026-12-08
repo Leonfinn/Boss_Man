@@ -41,6 +41,8 @@ async function world(places: number, holdMs = HOUR) {
     failing: new Set<string>(),
     starts: [] as Array<{ id: string; at: number; adopted: boolean }>,
     raised: [] as Raised[],
+    // Runners of other companies a test adds, connected alongside this company's.
+    otherRunners: new Set<string>(),
   };
   let n = 0;
   const approved = async (title: string, approvedAt: number, fields: { urgent?: boolean } = {}) => {
@@ -56,7 +58,7 @@ async function world(places: number, holdMs = HOUR) {
       limits: { resumeRestartsAtOnce: places, restartCapMaxHoldMs: holdMs },
       now: () => new Date(s.clock),
       wake: async () => ({}),
-      isConnected: (id) => s.connected && id === runner!.id,
+      isConnected: (id) => s.connected && (id === runner!.id || s.otherRunners.has(id)),
       endRun: async () => ({}),
       endUnconfirmedCancels: async () => ({}),
       alert: async () => null,
@@ -226,6 +228,35 @@ describe("the restart cap's hour survives what happens during it (BOS-4010)", ()
     w.s.clock = t1 + HOUR;
     expect(await again.resumeMergesOnPromotion(new Date(t1))).toEqual({ started: 1, waiting: 0 });
     expect(w.s.raised.map((r) => r.subject)).toEqual([held]);
+  });
+});
+
+describe("the restart-cap-held card across companies (BOS-4010 security review)", () => {
+  it("names only the held merge's own company's place holders and counts the others without a title", async () => {
+    const w = await world(2);
+    // Another company on the same server, whose merge was approved first and so takes one of the two server-wide places.
+    const [co2] = await w.db.insert(companies).values({ name: `Other ${Math.random()}` }).returning();
+    const [p2] = await w.db.insert(projects).values({ companyId: co2!.id, name: "Dev" }).returning();
+    const [r2] = await w.db.insert(runners).values({ companyId: co2!.id, name: "r", tokenHash: `h${Math.random()}` } as never).returning();
+    w.s.otherRunners.add(r2!.id);
+    const [dev2] = await w.db.insert(agents).values({ companyId: co2!.id, name: "Dev", role: "worker", agentKind: "claude" } as never).returning();
+    const [secret] = await w.db
+      .insert(tickets)
+      .values({ companyId: co2!.id, projectId: p2!.id, title: "secret-other-company", number: 1, assigneeAgentId: dev2!.id, systemState: "review", branch: "bossman/secret" } as never)
+      .returning();
+    await w.db.insert(reviewRequests).values({ ticketId: secret!.id, kind: "code", reviewerAgentId: dev2!.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(w.s.clock - 2 * HOUR) });
+    const own = await w.approved("own-holder", w.s.clock - HOUR);
+    const held = await w.approved("own-held", w.s.clock - HOUR + MIN);
+    const t0 = w.s.clock;
+    expect(await w.sweeps.resumeMergesOnPromotion(new Date(t0))).toEqual({ started: 2, waiting: 1, capped: 1 });
+    expect(w.s.starts.map((x) => x.id).sort()).toEqual([secret!.id, own].sort());
+    w.s.clock = t0 + HOUR;
+    expect(await w.sweeps.resumeMergesOnPromotion(new Date(t0))).toEqual({ started: 1, waiting: 0 });
+    expect(w.s.raised).toHaveLength(1);
+    const words = w.s.raised[0]!.words;
+    expect(w.s.raised[0]!.subject).toBe(held);
+    expect(words).toContain(`"own-holder" and 1 merge in other companies`);
+    expect(words).not.toContain("secret-other-company");
   });
 });
 

@@ -1014,10 +1014,17 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   async function raiseCapHeld(ticket: { id: string; title: string; companyId: string }, heldSince: number, t: number, holders: string[]) {
     const mins = Math.round((t - heldSince) / 60_000);
     const hhmm = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
-    const named = holders.length
-      ? await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, holders)).catch(() => [])
+    // The cap is server-wide, so holders may belong to other companies: the card names only this company's, and counts the rest
+    // without a title (security review, BOS-4010 round 2), so one company never reads another's ticket titles.
+    const rows = holders.length
+      ? await db.select({ id: tickets.id, title: tickets.title, companyId: tickets.companyId }).from(tickets).where(inArray(tickets.id, holders)).catch(() => [])
       : [];
-    const who = named.length ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.` : "No restarted merge was holding a place at that moment.";
+    const named = rows.filter((r) => r.companyId === ticket.companyId);
+    const others = holders.length - named.length;
+    const otherWords = others ? `${named.length ? " and " : ""}${others} ${others === 1 ? "merge" : "merges"} in other companies` : "";
+    const who = holders.length
+      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.`
+      : "No restarted merge was holding a place at that moment.";
     const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge line (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
     await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
   }
