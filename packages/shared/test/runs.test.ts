@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { nudgeLabel, RUN_LABEL_REASON_MAX, runLabel, shortReason } from "../src/runs.js";
+import { nudgeLabel, runHeldWords, RUN_HELD_REASONS, RUN_LABEL_REASON_MAX, runLabel, shortReason } from "../src/runs.js";
+
+describe("a held run's reason in plain words (BOS-3649)", () => {
+  it("words each stored fair-share reason without 'concurrency'", () => {
+    expect(RUN_HELD_REASONS).toHaveLength(6);
+    for (const reason of RUN_HELD_REASONS) {
+      expect(reason).not.toBe(runHeldWords(reason));
+      expect(runHeldWords(reason).toLowerCase()).not.toContain("concurrency");
+    }
+    expect(runHeldWords("at a concurrency limit: all companies")).toBe("waiting for a slot: all the agents this server can run at once are busy");
+  });
+
+  it("leaves a reason it does not know as it came", () => {
+    expect(runHeldWords("quiet hours")).toBe("quiet hours");
+  });
+});
 
 describe("what a run without a ticket was doing (BOS-118)", () => {
   it("names a nudge's sender and why", () => {

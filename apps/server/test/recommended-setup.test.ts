@@ -139,6 +139,34 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect((await c.list(co.id)).find((i) => i.key === row.key)!.status).toBe("todo");
   });
 
+  it("BOS-3877: a company that picks its purpose through the API gets the CEO's jobs by itself, so the list doesn't offer them, and the PM job waits for a PM", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Auto Co");
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
+    const items = await c.list(co.id);
+    // BOS-3264 started both CEO jobs when the purpose was picked: nothing for the owner to apply or undo.
+    expect(items.some((i) => i.key === "job:spend-check" || i.key === "job:cock-ups-review")).toBe(false);
+    expect((await c.db.select().from(tickets).where(eq(tickets.companyId, co.id))).some((t) => t.title === "Monthly spend check" && t.recurSchedule)).toBe(true);
+    // The Product Manager's job is the one row left, as a hint: no button until the role is hired.
+    expect(items.find((i) => i.key === "job:feature-review")).toMatchObject({ status: "todo", canApply: false });
+    expect((await c.apply(co.id, "job:feature-review")).statusCode).toBe(409);
+  });
+
+  it("BOS-3877: a company whose purpose was saved before the jobs started by themselves still gets Apply and Undo for each job", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Early Co");
+    await c.req("POST", `/api/companies/${co.id}/projects`, { name: "Main" });
+    // The purpose is written straight to the row, as it was before BOS-3264: no hire or purpose change has run the auto-start.
+    await c.db.update(companies).set({ purpose: "code" }).where(eq(companies.id, co.id));
+    const row = (await c.list(co.id)).find((i) => i.key === "job:spend-check")!;
+    expect(row).toMatchObject({ status: "todo", canApply: true });
+    expect((await c.apply(co.id, row.key)).statusCode).toBe(200);
+    expect((await c.list(co.id)).find((i) => i.key === row.key)!.status).toBe("applied");
+    expect((await c.undo(co.id, row.key)).statusCode).toBe(200);
+    expect((await c.list(co.id)).find((i) => i.key === row.key)).toMatchObject({ status: "todo", canApply: true });
+  });
+
   it("lists a purpose toggle that differs from its preset and sets it back on Apply, then restores it on Undo", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Toggle Co");
