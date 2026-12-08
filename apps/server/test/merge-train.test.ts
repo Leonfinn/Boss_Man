@@ -660,11 +660,15 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     expect(tr.isHead("fix")).toBe(true);
     expect(tr.stale("fix")).toBeNull();
     tr.landed("fix");
-    // Landed first; the others are seated again in their old order, on the fixed main, and are no longer stale.
+    // Landed first; the others are seated again in their old order, on the fixed main. Each stays stale until its own landing
+    // has dropped its check and GitHub run on the broken main (the seat wait calls movedBackSeen), then it is an ordinary seat.
     expect(tr.fixHolding()).toBeNull();
     expect(tr.seated("z")).toBe(true);
     expect(tr.seatedIds()).toEqual(["a", "b", "z"]);
     expect(tr.baseFor("a")).toEqual({ wait: false, base: null });
+    expect([tr.stale("a"), tr.stale("b")]).toEqual(["fix_first", "fix_first"]);
+    tr.movedBackSeen("a");
+    tr.movedBackSeen("b");
     expect([tr.stale("a"), tr.stale("b")]).toEqual([null, null]);
   });
 
@@ -697,7 +701,211 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     expect(tr.fixHolding()).toBeNull();
     expect(tr.seated("a")).toBe(true);
     expect(tr.seatedIds()).toEqual(["fix2", "a"]);
-    // A displaced member that was seated again counts as an ordinary member: not stale for fix_first any more.
+    // A displaced member that was seated again counts as an ordinary member once its landing has seen the move back.
+    tr.movedBackSeen("a");
     expect(tr.stale("a")).toBeNull();
+  });
+
+  // Dougal's review point 1: the fix leaves (or lands) and the displaced member is seated again before its landing's next poll.
+  it("a displaced member seated again before its landing polls is still stale until the landing has seen it", () => {
+    const tr = train(3);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    tr.join("fix", { priority: 0, place: 2, fixesMain: true });
+    tr.leave("fix"); // a quick conflict: the hold ends at once
+    tr.join("z", { priority: 1, place: 3 });
+    expect(tr.seated("z")).toBe(true); // another landing's poll seats a again, as { base: null, commit: null }
+    expect(tr.seatedIds()).toEqual(["a", "z"]);
+    // a's landing still holds a check and a GitHub run on the broken main: stale says so, so it stops them.
+    expect(tr.stale("a")).toBe("fix_first");
+    expect(tr.failure("a")).toBe("restack");
+    expect(tr.ciFailure("a")).toBe("restack");
+    // Results for the old tree are dropped: no "passed" on the new seat, no prepared copy of the old one.
+    tr.passed("a");
+    tr.failed("a");
+    prep(tr, "a", "main0", "A1-late");
+    expect(tr.list()[0]).toMatchObject({ ticketId: "a", status: "preparing", commit: null, base: null });
+    // z waits for a's commit rather than stacking on the broken-main copy.
+    expect(tr.baseFor("z")).toEqual({ wait: true });
+    tr.movedBackSeen("a");
+    expect(tr.stale("a")).toBeNull();
+    prep(tr, "a", "main1", "A2");
+    expect(tr.baseFor("z")).toEqual({ wait: false, base: "A2" });
+  });
+
+  // Dougal's review point 2: a head displaced while its retarget (or prepare) is in flight doesn't throw.
+  it("a prepare or retarget that comes back after the member was displaced is dropped, not thrown", () => {
+    const tr = train(3);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    tr.join("fix", { priority: 0, place: 2, fixesMain: true });
+    expect(() => tr.retargeted("a", { base: "main1", commit: "A2", tree: "t", onMain: true })).not.toThrow();
+    expect(() => prep(tr, "a", "main1", "A3")).not.toThrow();
+    expect(tr.stale("a")).toBe("fix_first");
+    expect(tr.seatedIds()).toEqual(["fix"]);
+  });
+
+  // Dougal's review point 4: main turns red while the fix is already the head.
+  it("a fix already at the head keeps the members behind it (built on it) and stops new admissions until it lands", () => {
+    const clock = { t: 0 };
+    const tr = train(3, clock);
+    for (const [id, place] of [["fix", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("fix");
+    prep(tr, "fix", "main0", "F1");
+    prep(tr, "b", "F1", "B1");
+    expect(tr.fixFirst("fix")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix", "b"]);
+    expect([tr.stale("fix"), tr.stale("b")]).toEqual([null, null]); // b is built on the fix, not on the broken main
+    tr.join("c", { priority: 1, place: 3 });
+    clock.t = 60_000;
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.facts()).toMatchObject({ seated: ["fix", "b"], waiting: ["c"], emptySeatSince: null });
+    tr.landed("fix");
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["b", "c"]);
+  });
+});
+
+// BOS-3955 review rule: one test per earlier rule the fix-first change touches.
+describe("merge train: the fix-first hold against the earlier train rules (BOS-3983, BOS-3955)", () => {
+  // BOS-1366 / BOS-1504: seats = check slots, order by tier then place. At 1 seat the fix still takes the only seat; at 5 the
+  // displaced members come back in their old seat order, before the tickets that were waiting, whatever their places.
+  for (const seats of [1, 3, 5]) {
+    it(`at ${seats} seat${seats > 1 ? "s" : ""}: the fix is alone at the head, and afterwards the line is the old seats then the old waiting order`, () => {
+      const tr = train(seats);
+      const ids = ["a", "b", "c", "d", "e", "f", "g"];
+      ids.forEach((id, i) => tr.join(id, { priority: 1, place: (i + 1) * 10 }));
+      tr.seated("a");
+      const before = tr.seatedIds();
+      const waitingBefore = tr.queue();
+      expect(before).toEqual(ids.slice(0, seats));
+      tr.join("fix", { priority: 0, place: 999, fixesMain: true });
+      expect(tr.seatedIds()).toEqual(["fix"]);
+      expect(tr.queue()).toEqual([...before, ...waitingBefore]);
+      for (const id of before) expect(tr.seated(id)).toBe(false);
+      tr.landed("fix");
+      for (const id of before) tr.movedBackSeen(id);
+      tr.seated("a");
+      expect(tr.seatedIds()).toEqual(ids.slice(0, seats));
+    });
+  }
+
+  // BOS-1289 / BOS-1504: after a restart the train is rebuilt; `fix` and the negative seq are gone. The displaced members kept
+  // their places through mergePlace (their cancelled jobs carry FIX_FIRST_TEXT), the fix's live job seeds it, and its landing
+  // claims the head again as it re-joins (claimFix reads the red and the mark from the database).
+  it("a restart partway through the hold: the fix takes the head alone again and the displaced members keep their places", () => {
+    const tr = train(3);
+    tr.seedOrder(["fix"]); // only the fix still has a live merge job
+    // The displaced members re-join first, at their kept places; a later ticket at a later place.
+    tr.join("a", { priority: 1, place: 10 });
+    tr.join("b", { priority: 1, place: 20 });
+    tr.join("z", { priority: 1, place: 30 });
+    expect(tr.seated("a")).toBe(false); // the seed waits for the fix
+    tr.join("fix", { priority: 0, place: 40, fixesMain: true });
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.queue()).toEqual(["a", "b", "z"]);
+    expect(tr.facts().emptySeatSince).toBeNull();
+    tr.landed("fix");
+    tr.seated("a");
+    expect(tr.seatedIds()).toEqual(["a", "b", "z"]);
+  });
+
+  it("a restart with the displaced members re-joining after the fix took the head: still the old order", () => {
+    const tr = train(3);
+    tr.join("fix", { priority: 0, place: 40, fixesMain: true });
+    tr.join("z", { priority: 1, place: 30 });
+    tr.join("b", { priority: 1, place: 20 });
+    tr.join("a", { priority: 1, place: 10 });
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.queue()).toEqual(["a", "b", "z"]);
+  });
+
+  // BOS-1366 (attribution, sent back) and the restack cap: the hold must end when the fix fails or gives up its seat.
+  it("the fix fails its check: it leaves, the hold ends and the displaced members are seated again in order", () => {
+    const tr = train(3);
+    for (const [id, place] of [["a", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("a");
+    tr.join("fix", { priority: 0, place: 3, fixesMain: true });
+    prep(tr, "fix", "main0", "F1");
+    tr.failed("fix");
+    expect(tr.failure("fix")).toBe("stands"); // nothing ahead of it: its failure is its own
+    tr.leave("fix");
+    expect(tr.fixHolding()).toBeNull();
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    for (const id of ["a", "b"]) tr.movedBackSeen(id);
+    expect([tr.stale("a"), tr.stale("b")]).toEqual([null, null]); // not left stale forever
+  });
+
+  it("the fix reaches the restack cap: it gives up its seat (the landing's back-off), the hold ends and the others are seated", () => {
+    const tr = train(3);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.seated("a");
+    tr.join("fix", { priority: 0, place: 2, fixesMain: true });
+    let ok = true;
+    for (let i = 0; i <= TRAIN_RESTACK_CAP && ok; i++) {
+      prep(tr, "fix", "main0", `F${i}`);
+      ok = tr.restack("fix");
+    }
+    expect(ok).toBe(false);
+    tr.leave("fix"); // merge-rounds returns main_moved; `finally` leaves
+    expect(tr.fixHolding()).toBeNull();
+    expect(tr.seated("a")).toBe(true);
+  });
+
+  // BOS-3859 / BOS-3940 / BOS-1515: the unproven cap, its spare-slot lift and the empty-seat stall clock.
+  it("while the fix holds, the empty-seat stall clock stays quiet and spare slots seat nobody; afterwards the unproven cap applies again", () => {
+    const clock = { t: 0 };
+    const spare = { v: 3 };
+    const tr = new MergeTrain({ seats: () => 5, now: () => clock.t, unprovenCap: () => 1, spare: () => spare.v });
+    for (const [id, place] of [["a", 1], ["b", 2], ["c", 3], ["d", 4]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("a");
+    expect(tr.seatedIds()).toEqual(["a", "b", "c", "d"]); // cap 1 + 3 spare
+    tr.join("fix", { priority: 0, place: 5, fixesMain: true });
+    for (const t of [1, 10 * 60_000, 60 * 60_000]) {
+      clock.t = t;
+      expect(tr.seated("a")).toBe(false);
+      expect(tr.facts()).toMatchObject({ seated: ["fix"], emptySeatSince: null });
+    }
+    prep(tr, "fix", "main0", "F1");
+    tr.landed("fix");
+    spare.v = 0;
+    tr.seated("a");
+    expect(tr.seatedIds()).toEqual(["a"]); // the cap of 1 unproven, no spare
+    // The cap holding is not a stall either (BOS-3859); with nothing seated and nothing holding it, it would be.
+    expect(tr.facts().emptySeatSince).toBeNull();
+  });
+
+  // Rod's point 4: a member moved back again and again (one fix after another) keeps its place each time and is never
+  // pushed past the restack cap by it (the move isn't its doing; each one needs a new fix to claim the train).
+  it("two fixes in turn: the displaced member keeps its place both times and its restack count is untouched", () => {
+    const tr = train(3);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.join("b", { priority: 1, place: 2 });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    tr.restack("a");
+    tr.join("fix1", { priority: 0, place: 3, fixesMain: true });
+    tr.join("fix2", { priority: 0, place: 4, fixesMain: true });
+    expect(tr.queue()).toEqual(["fix2", "a", "b"]);
+    tr.landed("fix1");
+    // fix2 is tier 0, so it is seated first, as the head on the main fix1 landed on; a and b get the seats behind it, in their
+    // old order. When fix2's landing claims the train it is already the head, so they stay: they will be built on fix2.
+    expect(tr.seated("fix2")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix2", "a", "b"]);
+    expect(tr.fixFirst("fix2")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix2", "a", "b"]);
+    // Still marked from fix1's move until their landings have dropped the broken-main copies.
+    expect([tr.stale("a"), tr.stale("b")]).toEqual(["fix_first", "fix_first"]);
+    tr.movedBackSeen("a");
+    tr.movedBackSeen("b");
+    prep(tr, "fix2", "main1", "F2");
+    expect(tr.baseFor("a")).toEqual({ wait: false, base: "F2" });
+    expect(tr.list()[1]!.restacks).toBe(0); // a fresh seat; the fix moves never counted toward the cap
+    tr.landed("fix2");
+    expect(tr.fixHolding()).toBeNull();
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
   });
 });

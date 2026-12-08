@@ -16,6 +16,7 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, checkJobs, checkResults, decisions, projects, settings, tickets } from "../src/db/schema.js";
+import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
 import { holdView } from "../src/services/review-holds.js";
@@ -571,10 +572,65 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     expect(c.gh.state.cancels.sort()).toEqual(["A", "B"]);
     expect((await bJob())?.state).toBe("cancelled");
     for (const id of [a, b]) expect((await c.events(id, "restacked")).map((e) => e.why)).toContain("fix_first");
+    // Dougal's point 3: the cancel carries FIX_FIRST_TEXT, so B's next merge job inherits the first one's place in line (and a
+    // "Move to front"), here and after a restart (mergePlace), instead of queueing as new.
+    const firstB = await bJob();
+    expect(firstB?.reason).toBe(FIX_FIRST_TEXT);
+    const bQueued = (await c.db.select({ q: checkJobs.queuedAt }).from(checkJobs).where(and(eq(checkJobs.ticketId, b), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt)))[0]!.q.getTime();
+    expect((await checkQueue(c.db).place(b)).at?.getTime()).toBe(bQueued);
     // Main is green again once the fix is in: A and B are seated again in their old order and land on the fixed main.
     await c.db.update(projects).set({ mainState: "green" }).where(eq(projects.id, c.projectId));
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "A", "B"]);
     expect(c.git.has(c.git.main).sort()).toEqual(["A", "B", "F"]);
+    // Every later merge job of B kept the first one's place in line.
+    const bAll = await c.db.select({ q: checkJobs.queuedAt }).from(checkJobs).where(and(eq(checkJobs.ticketId, b), eq(checkJobs.kind, "merge")));
+    expect(bAll.length).toBeGreaterThan(1);
+    expect(new Set(bAll.map((j) => j.q.getTime()))).toEqual(new Set([bQueued]));
+  }, 60_000);
+
+  // Dougal's point 4: the fix is already the head (its check running) when main turns red. The member behind it is built on the
+  // fix and stays; a ticket already waiting for a seat isn't seated (or prepared) until the fix lands, even when a seat frees.
+  // (A ticket approved after the red never reaches the train: the red main holds it before its attempt.)
+  it("main turns red with the fix already at the head: nothing new is seated until it lands", async () => {
+    let release = false;
+    const c = await setup({ slots: 2, holdJobs: (who) => (who === "F" || who === "B") && !release });
+    const [f, b, d] = [await c.ticket("F"), await c.ticket("B"), await c.ticket("C")];
+    await approveInOrder(c, [f, b]);
+    await c.approve(d);
+    expect(await c.waitFor(async () => (await c.events(d, "hold_started")).some((x) => x.hold === "train"))).toBe(true);
+    await c.db.update(projects).set({ mainState: "red" }).where(eq(projects.id, c.projectId));
+    await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, f));
+    // Read after C's seat check below, so the old code fails on the seat itself, not only on the missing note.
+    const said = await c.waitFor(async () => (await c.summaries(f)).some((s) => /already first in the merge train, so nothing new joins/.test(s)), 3_000);
+    // B is sent back: its seat frees, and C still isn't seated (polled for a while, so a late seat would show).
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
+    expect(await c.outcome(b)).not.toBe("merged");
+    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "C"), 1_000)).toBe(false);
+    expect(said).toBe(true);
+    expect((await c.events(b, "restacked")).map((x) => x.why)).not.toContain("fix_first");
+    release = true;
+    await c.db.update(projects).set({ mainState: "green" }).where(eq(projects.id, c.projectId));
+    expect([await c.outcome(f), await c.outcome(d)]).toEqual(["merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "C"]);
+  }, 60_000);
+
+  // Rod's twin path: the owner turns the train off (BOS-1604) while the fix holds it. The displaced member leaves the train
+  // and lands the way it did before, after the fix; nothing is lost or stuck.
+  it("the owner turns the train off while the fix holds it: the fix lands, then the displaced member lands on the old path", async () => {
+    const fLanded = () => c.git.pushes.some((p) => p.ticket === "F");
+    const c = await setup({ holdJobs: (who) => who === "A" && !fLanded() });
+    c.gh.state.ci = (_has, who) => (who === "F" || fLanded() ? "passed" : "running");
+    const [a, f] = [await c.ticket("A"), await c.ticket("F")];
+    await approveInOrder(c, [a]);
+    await c.db.update(projects).set({ mainState: "red" }).where(eq(projects.id, c.projectId));
+    await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, f));
+    await c.approve(f);
+    expect(await c.waitFor(async () => (await c.events(a, "restacked")).some((e) => e.why === "fix_first"))).toBe(true);
+    await c.db.update(settings).set({ value: false }).where(eq(settings.key, "merge_train"));
+    expect(await c.waitFor(fLanded)).toBe(true);
+    await c.db.update(projects).set({ mainState: "green" }).where(eq(projects.id, c.projectId));
+    expect([await c.outcome(f), await c.outcome(a)]).toEqual(["merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "A"]);
   }, 60_000);
 });

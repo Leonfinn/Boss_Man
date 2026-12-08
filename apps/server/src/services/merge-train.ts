@@ -126,7 +126,11 @@ export class MergeTrain {
   private seed: { order: string[]; until: number } | null = null;
   /** BOS-3983: the fix for a red main, seated alone as the head; nobody else is seated until it lands or leaves. */
   private fix: string | null = null;
-  /** BOS-3983: members moved back to waiting for the fix; each is stale ("fix_first") until it is seated again or leaves. */
+  /**
+   * BOS-3983: members moved back to waiting for the fix. Each stays stale ("fix_first"), seated again or not, until its own
+   * landing has dropped what it held (movedBackSeen) or it leaves: a member re-seated before its next poll still holds a
+   * check and a GitHub run on the broken main, and must stop them before it prepares again.
+   */
   private bumped = new Set<string>();
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
@@ -196,6 +200,13 @@ export class MergeTrain {
     const i = this.index(ticketId);
     const w = this.waiting.get(ticketId);
     if (i < 0 && !w) return false;
+    if (i === 0) {
+      // Already the head, on main: the members behind it were prepared on its commit, which holds the fix, so they are not
+      // built on the broken main and keep their seats. Only admissions stop until it lands (nothing new is seated on a red main).
+      this.fix = ticketId;
+      this.track();
+      return true;
+    }
     const others = this.members.filter((m) => m.ticketId !== ticketId);
     for (const m of others) {
       if (m.commit) this.lose(m.commit);
@@ -221,6 +232,16 @@ export class MergeTrain {
   /** BOS-3983: the fix for a red main that holds the train alone, or null. */
   fixHolding(): string | null {
     return this.fix;
+  }
+
+  /** BOS-3983: this member was moved back for the fix and its landing hasn't dropped what it held on the broken main yet. */
+  movedBack(ticketId: string): boolean {
+    return this.bumped.has(ticketId);
+  }
+
+  /** BOS-3983: the landing has stopped its check and GitHub run on the broken main; from here it prepares like any seat. */
+  movedBackSeen(ticketId: string) {
+    this.bumped.delete(ticketId);
   }
 
   /**
@@ -352,7 +373,6 @@ export class MergeTrain {
       this.waiting.delete(next);
       this.members.push({ ticketId: next, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" });
       this.seenSince.add(next);
-      this.bumped.delete(next);
     }
   }
 
@@ -400,6 +420,9 @@ export class MergeTrain {
    */
   prepared(ticketId: string, p: { base: string; commit: string; tree: string; onMain?: boolean }) {
     if (p.onMain) this.onMain(p.base);
+    // BOS-3983: moved back for a red main's fix while this prepare (or a queued job's retarget) was in flight: the copy is for a
+    // seat it no longer has. Dropped here; stale() says fix_first, and the landing cancels the job and waits for a seat again.
+    if (this.bumped.has(ticketId) || this.index(ticketId) < 0) return;
     const m = this.member(ticketId);
     if (m.commit && m.commit !== p.commit) this.lose(m.commit);
     // A new commit is one GitHub hasn't seen: its CI starts again (a same tree is reused by publishAndWait's passed trees).
@@ -433,8 +456,9 @@ export class MergeTrain {
 
   /** Why this member must prepare again, or null when its base still holds. */
   stale(ticketId: string): RestackWhy | null {
+    if (this.bumped.has(ticketId)) return "fix_first";
     const i = this.index(ticketId);
-    if (i < 0) return this.bumped.has(ticketId) ? "fix_first" : null;
+    if (i < 0) return null;
     const m = this.members[i]!;
     if (!m.base) return null;
     if (i === 0) return this.lost.has(m.base) ? "ahead_left" : null;
@@ -474,12 +498,12 @@ export class MergeTrain {
   // tree that won't land, so it is dropped here and stale() sends the landing back to wait for a seat.
   passed(ticketId: string) {
     const m = this.members[this.index(ticketId)];
-    if (m) m.status = "passed";
+    if (m && !this.bumped.has(ticketId)) m.status = "passed";
   }
 
   failed(ticketId: string) {
     const m = this.members[this.index(ticketId)];
-    if (m) m.status = "failed";
+    if (m && !this.bumped.has(ticketId)) m.status = "failed";
   }
 
   /** The one flaky re-run (DR-059 answer 3b) is running: those behind keep waiting on this member. Returns false if it already had it. */
