@@ -1,11 +1,11 @@
 // The launcher's API (R55): five calls, each about one company's runner, and nothing else.
 // The server holds the key; Docker is reached only from here, with a spec the launcher builds.
 import { timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type Docker } from "./docker.js";
-import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
+import { clearPackFault, ensurePackResult, packContainerName, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
 import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
@@ -44,6 +44,31 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  */
 async function removeSettled(docker: Docker, id: string) {
   await docker.remove(id);
+}
+
+/** Bytes of the files under a folder (0 when it isn't there). Symlinks are counted as links, never followed. */
+function folderBytes(dir: string): number {
+  let total = 0;
+  const walk = (d: string) => {
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else
+        try {
+          total += lstatSync(p).size;
+        } catch {
+          /* gone meanwhile */
+        }
+    }
+  };
+  walk(dir);
+  return total;
 }
 
 /** The guard didn't come up. `hostCannot`: it said so itself (exit code 3), so retrying won't help. */
@@ -381,6 +406,33 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       return { slug, removed: !!c };
     }),
 
+    /**
+     * BOS-3869: the company is being deleted. Everything `remove` does, then its one-shot Claude installer if one was left, then
+     * its whole folder (workspaces, runner data, sessions, guard rules, token). Containers are found by the launcher's own names
+     * and labels (the same ownership checks as `remove`), never by a host path, so this works the same on any Docker host.
+     * Nothing else is the company's: runners share the stack network, and the only named volume (the Claude pack) is shared.
+     * Safe to repeat: a missing container or folder is not an error. A file that can't be removed throws, so the server's
+     * delete stops and says so rather than leaving disk used with no one knowing.
+     */
+    purge: (slug: string) => locked(slug, async () => {
+      await retireLegacy(slug);
+      const c = await ours(slug);
+      const g = await guardOf(slug);
+      if (g) await docker.remove(g.Id);
+      if (c) await removeSettled(docker, c.Id);
+      const p = await docker.inspect(packContainerName(slug, cfg.stack));
+      const pl = p?.Config.Labels ?? {};
+      if (p && pl["boss-man.claude-pack"] === "1" && pl[COMPANY_LABEL] === slug && !otherInstall(pl, cfg)) await docker.remove(p.Id);
+      healing.delete(slug);
+      noRetry.delete(slug);
+      trouble.delete(slug);
+      const dir = companyDir(cfg, slug);
+      const freedBytes = folderBytes(dir);
+      rmSync(dir, { recursive: true, force: true });
+      if (existsSync(dir)) throw new Error(`The company's folder ${slug} couldn't be removed.`);
+      return { slug, removed: !!c, guardRemoved: !!g, freedBytes };
+    }),
+
     async list(): Promise<RunnerStatus[]> {
       const all = await docker.list(listLabel(cfg.stack));
       const current = await docker.imageId(runnerImageOf(cfg));
@@ -659,7 +711,7 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
         return send(200, await api.wanted());
       }
-      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow)?$/.exec(url.pathname);
+      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow|\/purge)?$/.exec(url.pathname);
       if (!m) throw new LauncherError(404, "Unknown call.");
       const slug = decodeURIComponent(m[1]!);
       if (!SLUG.test(slug)) throw new LauncherError(400, "Bad company slug.");
@@ -670,6 +722,12 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
         if (req.method !== "PUT") throw new LauncherError(405, "Only PUT here.");
         const { allow, trusted } = allowFrom(body);
         return send(200, await api.setAllow(slug, allow, trusted));
+      }
+      if (m[2] === "/purge") {
+        // BOS-3869: only for a company being deleted; the server calls it from the owner's Delete a company page.
+        if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");
+        if (body !== undefined && !(typeof body === "object" && body && Object.keys(body).length === 0)) throw new LauncherError(400, "Purge takes no body.");
+        return send(200, await api.purge(slug));
       }
       if (m[2]) {
         if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");

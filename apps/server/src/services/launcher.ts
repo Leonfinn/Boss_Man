@@ -301,6 +301,22 @@ export function launcherService(
     return now!.value as string;
   }
 
+  /**
+   * BOS-3869: removes everything the launcher keeps for a slug (runner, guard, token, the whole company folder). An older
+   * launcher answers "Unknown call." (404) to purge: then only its runner and guard are removed (`DELETE /runners/<slug>`) and
+   * `folderRemoved` is false, so the caller keeps the slug and tries again later. Any other failure throws.
+   */
+  async function purgeSlug(slug: string): Promise<{ folderRemoved: boolean; freedBytes: number }> {
+    try {
+      const r = await call<{ freedBytes?: number }>("POST", `/runners/${slug}/purge`);
+      return { folderRemoved: true, freedBytes: Number(r?.freedBytes ?? 0) };
+    } catch (err) {
+      if (!(err instanceof LauncherError) || err.status !== 404) throw err;
+      await call("DELETE", `/runners/${slug}`);
+      return { folderRemoved: false, freedBytes: 0 };
+    }
+  }
+
   /** The company's slug if it has one, else the one it would get; never saves one, so looking doesn't make a company launcher-run (BOS-497). */
   async function peekSlug(companyId: string): Promise<string> {
     const [kept] = await db.select().from(settings).where(eq(settings.key, `${SLUG_KEY}${companyId}`));
@@ -545,8 +561,10 @@ export function launcherService(
         for (let i = 0; i < attempts; i++) {
           try {
             if (gone) {
-              await call("DELETE", `/runners/${row.value as string}`);
-              await db.delete(settings).where(eq(settings.key, row.key));
+              // BOS-3869: a gone company's folder goes too. An older launcher (no purge) only removes the runner, so the slug
+              // is kept and the purge is tried again at the next start, once the launcher is updated.
+              const r = await purgeSlug(row.value as string);
+              if (r.folderRemoved) await db.delete(settings).where(eq(settings.key, row.key));
             } else await inAllowOrder(companyId, async () => call("PUT", `/runners/${row.value as string}/allow`, await allowBody(companyId)));
             break;
           } catch (err) {
@@ -580,6 +598,18 @@ export function launcherService(
       await expectRestart(db, companyId, "owner restart");
       await call("POST", `/runners/${slug}/restart`);
       return { slug };
+    },
+
+    /**
+     * BOS-3869: for a company being deleted. "none": this install has no launcher, or the company never had a launcher-run
+     * runner (no slug saved), so there is nothing on the host to remove. Otherwise see purgeSlug. Never saves a slug.
+     */
+    async purge(companyId: string): Promise<{ slug: string | null; folderRemoved: boolean; freedBytes: number }> {
+      if (!opts) return { slug: null, folderRemoved: true, freedBytes: 0 };
+      const [kept] = await db.select().from(settings).where(eq(settings.key, `${SLUG_KEY}${companyId}`));
+      if (!kept) return { slug: null, folderRemoved: true, freedBytes: 0 };
+      const slug = kept.value as string;
+      return { slug, ...(await purgeSlug(slug)) };
     },
 
     /** Stops and removes the container; the company's workspaces and sessions stay on disk. */

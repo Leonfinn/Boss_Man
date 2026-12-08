@@ -86,6 +86,7 @@ import { PageQuery } from "./services/list-page.js";
 import { acceptanceCriteriaSchema, isTaskSize, SIZE_SCALE } from "@boss-man/shared";
 import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
+import { CompanyDeleteError, companyDeleteService } from "./services/company-delete.js";
 import { recoveryService } from "./services/recovery.js";
 import { holdView } from "./services/review-holds.js";
 import { returnHeldToReview } from "./services/overlap-return.js";
@@ -826,6 +827,8 @@ export async function buildApp(opts: AppOptions) {
   const runsSvc = runsService(db, { runners, now: opts.now, log: (m) => app.log.error(m) });
   decisionsSvc.setCancelHook((runId) => runsSvc.cancel(runId));
   runsSvc.setWakeHook((w) => scheduler.wake(w));
+  // BOS-3869: the owner's Delete a company (owner scope only; no agent tool reaches it).
+  const companyDelete = companyDeleteService(db, { purge: (id) => launch.purge(id), cancelRun: (runId, companyId) => runsSvc.cancel(runId, companyId), cancelCheck: (jobId, reason) => checks.cancel(jobId, reason), log: (m) => app.log.warn(m), now: opts.now });
   // The owner's unanswered ticket messages (BOS-425). The scheduler and the alert ladder are built
   // further down, so the hooks look them up when they run, not when this is built.
   const ownerReplies = ownerRepliesService(db, {
@@ -2031,6 +2034,19 @@ export async function buildApp(opts: AppOptions) {
         );
       return reply.code(201).send(result);
     });
+
+    // BOS-3869: delete a company. The typed name must match exactly; the page never offers the company the owner is in.
+    owner.delete("/api/companies/:id", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const { name } = z.object({ name: z.string().max(200) }).parse(req.body ?? {});
+      try {
+        return await companyDelete.remove(id, name);
+      } catch (err) {
+        if (err instanceof CompanyDeleteError) return reply.code(err.status).send({ error: err.code, message: err.message });
+        throw err;
+      }
+    });
+    owner.get("/api/company-deletes", async () => ({ pending: await companyDelete.pending() }));
 
     owner.patch("/api/companies/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
@@ -3483,5 +3499,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

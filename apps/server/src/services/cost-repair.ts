@@ -74,7 +74,7 @@ export type CostRowAudit = {
   orphanRowCount: number;
   orphanMicros: number;
   /** Rows whose run belongs to another company or funding source, which the page and the panel read differently. */
-  mismatchedRows: Array<{ id: string; runCompany: string | null; rowCompany: string; runSource: string | null; rowSource: string }>;
+  mismatchedRows: Array<{ id: string; runCompany: string | null; rowCompany: string | null; runSource: string | null; rowSource: string }>;
   mismatchedRowCount: number;
 };
 

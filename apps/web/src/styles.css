@@ -80,6 +80,8 @@ p { margin: 0; }
 .btn:hover { border-color: var(--muted); }
 .btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; font-weight: 500; }
 .btn.primary:hover { background: var(--accent-dark); }
+/* A button that deletes for good (BOS-3869, Delete a company). */
+.btn.danger { border-color: var(--red-ink); background: var(--red-soft); color: var(--red-ink); font-weight: 500; }
 /* Every disabled button (Q4): 45% strength, no hover change, and (where the page gives a title) a tooltip saying why. */
 .btn:disabled, .chip:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn:disabled:hover { border-color: var(--line-strong); }
