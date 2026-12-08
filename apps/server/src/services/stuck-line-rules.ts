@@ -34,6 +34,7 @@ export const LINE_KINDS = [
   "landing-turn-late",
   "idle-check-slot",
   "line-holder-sent-back",
+  "restart-cap-held",
 ] as const;
 export type LineKind = (typeof LINE_KINDS)[number];
 
@@ -387,6 +388,16 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "The ticket that holds the merge line was sent back.",
+  }),
+  // BOS-4010: after a server start the restart cap (sweeps.ts resumeMergesOnPromotion) held an approved merge for over
+  // RESTART_CAP_MAX_HOLD_MIN. Boss Man has started it anyway by then, so the card reports a cap that did not free its places,
+  // for the infra engineer to look at; it closes when the ticket merges.
+  "restart-cap-held": eventRule({
+    actByMin: 60,
+    fixer: "infra",
+    key: (row) => `restart-cap:${row.subject}`,
+    clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
+    fallback: "A merge waited over an hour to restart after a server update.",
   }),
 };
 

@@ -274,15 +274,20 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
  * point where a restarted merge stops being heavy work: its check is done and what is left is the wait for GitHub CI, the push
  * and the landing turn, none of which holds a check slot. A pass from before `since` belongs to the attempt the restart ended,
  * so it does not count. Read from the stored rows, through the partial index on (ticket_id, at).
+ * BOS-4010: a `ci_covered` row counts as a pass too. The ticket landed on the GitHub pass of a ticket behind it in the train, so its
+ * check work is over. On 8 Dec one such merge had its own check restacked (a `check_ended` row with no verdict), landed this way,
+ * and never wrote a passed row, so it kept its restart place until its landing ended.
  */
 export async function checkPassedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
   const [row] = await db
     .select({ detail: activity.detail })
     .from(activity)
-    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'check_ended'`))
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), inArray(sql`${activity.detail}->>'event'`, ["check_ended", "ci_covered"])))
     .orderBy(desc(activity.at))
     .limit(1);
-  return !!row && (row.detail as unknown as MergeLineEvent & { event: "check_ended" }).passed === true;
+  if (!row) return false;
+  const e = row.detail as unknown as MergeLineEvent;
+  return e.event === "ci_covered" || (e.event === "check_ended" && e.passed === true);
 }
 
 /**
