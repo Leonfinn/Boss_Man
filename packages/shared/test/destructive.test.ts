@@ -1223,3 +1223,102 @@ describe("$BOSSMAN_SCRATCH / $TMPDIR at the start of a script path (BOS-1454)", 
     expect(destroys(c)).toBe(true);
   });
 });
+
+// BOS-3899: the "hides what it runs" word list read `exec\w*` as a prefix, so Playwright's read-only
+// `chromium.executablePath()` and the printed label "exec:" sent a one-line `node -e` to the owner.
+// Two exact spellings are allowed; every other exec… word, and every other way to run or delete, still asks.
+describe("node -e that only prints Playwright's executablePath (BOS-3899)", () => {
+  // The live command, as the permission report recorded it (2 owner cards, week 30 Nov to 7 Dec).
+  const LIVE = `node -e 'const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())'`;
+  const CODE = `const {chromium}=require("playwright");console.log("exec:",chromium.executablePath())`;
+
+  it.each([
+    LIVE, // row 1
+    `node -p 'require("playwright").chromium.executablePath()'`, // row 2
+    `node -e 'console.log("exec:")'`, // row 3
+    `node -e 'console.log("exec:\\n")'`,
+    `node -e 'console.log("exec: ", 1)'`,
+    `node -e 'console.log(\\"exec:\\")'`,
+    `env ${LIVE}`, // row 4: a wrapper must not change the verdict
+    `timeout 20 ${LIVE}`,
+    `${LIVE.replace("node -e", "bun -e")}`,
+    `bash -c "node -e '${CODE.replaceAll('"', '\\"')}'"`,
+    `cd x && ${LIVE}`,
+    `node -e 'chromium.executablePath()' $X`, // row 12: only an argument is a variable
+    "node -e 'console.log(process.version)'", // row 15: an existing allow row, unchanged
+  ])("lets %j through without a card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it.each([
+    // row 5: executablePath as a launch option, not the read: the program it names can be anything
+    `node -e 'require("playwright").chromium.launch({executablePath:"/usr/bin/find",args:["x","-delete"]})'`,
+    `node -e 'console.log("exec:");require("playwright").chromium.launch({executablePath:"/bin/sh"})'`,
+    // row 6: only the exact `executablePath()`
+    `node -e 'chromium.executablePath ()'`,
+    `node -e 'chromium.executablePath(x)'`,
+    `node -e 'chromium.executablePathFoo()'`,
+    `node -e 'chromium.executablePath.call(1)'`,
+    // row 7: the label does not help a real call
+    `node -e 'console.log("exec:");require("child_process").execSync("id")'`,
+    `node -e 'console.log("exec:");exec("id")'`,
+    `node -e 'console.log("exec:");execFile("id")'`,
+    `node -e 'console.log("exec:");execFileSync("id")'`,
+    `node -e 'console.log("exec:");spawn("id")'`,
+    `node -e 'console.log("exec:");spawnSync("id")'`,
+    `node -e 'console.log("exec:");require("child_process")'`,
+    `node -e 'chromium.executablePath();execa("id")'`,
+    // row 8: only a label straight after a quote and before a space, quote, backslash or the end
+    `node -e 'exec :x'`,
+    `node -e 'exec::x'`,
+    `node -e 'c?exec:x'`,
+    `node -e 'exec:x'`,
+    `node -e 'exec:]'`,
+    `node -e 'exec: x'`,
+    `node -e 'console.log(1);exec: x'`,
+    `node -e '"exec:x"'`,
+    // a function picked in a ternary and then called: the colon is not a label
+    `node -e 'r=require("child"+"_process");(1?r.exec: 0)("id")'`,
+    `node -e 'console.log("exec:");r=require("child"+"_process");(1?r.exec: 0)("id")'`,
+    // row 9: executablePath() beside code hidden from the reader
+    `node -e 'chromium.executablePath();eval("1")'`,
+    `node -e 'chromium.executablePath();Function("1")()'`,
+    `node -e 'chromium.executablePath();atob("YQ==")'`,
+    `node -e 'chromium.executablePath();String.fromCharCode(1)'`,
+    "node -e 'chromium.executablePath();`x`'",
+    // row 10: executablePath() beside a delete
+    `node -e 'chromium.executablePath();require("fs").rmSync("x")'`,
+    `node -e 'chromium.executablePath();require("fs").unlinkSync("x")'`,
+    `node -e 'chromium.executablePath();fs.rm("x")'`,
+    `node -e 'chromium.executablePath();fs.rmdirSync("x")'`,
+    // row 11: other interpreters (existing rows stay)
+    `python3 -c 'import os;os.execv("/bin/rm",["rm","x"])'`,
+    `perl -e 'exec "rm x"'`,
+    `ruby -e 'exec "rm x"'`,
+    `lua -e 'os.execute("rm x")'`,
+    `php -r 'exec("rm x");'`,
+    // code built from a variable: the command text is read whole, so a hidden word in it still asks
+    `X='require("child_process").execSync("x")'; node -e "$X"`,
+    `X=exec; node -e "$X"`,
+    // names that only start like a call or a delete, and a string that is code, are still read as before
+    `node -e 'process.removeListener("x",y)'`,
+    `node -e 'console.log("spawnSync")'`,
+    `node -e 'eval(process.argv[1])'`,
+    `deno eval 'Deno.removeSync("x")'`,
+    // a command it cannot read stays flagged
+    `node -e 'console.log("exec:"`,
+    // row 13: the other command is judged on its own
+    `node -e "console.log(chromium.executablePath())" ; rm -rf /x`,
+    `${LIVE} && rm -rf /x`,
+    `${LIVE} | sh`,
+  ])("still sends %j to the owner, recommended Deny", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny"); // row 14
+  });
+
+  it("recommends Allow for the live command", () => {
+    expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
+  });
+});

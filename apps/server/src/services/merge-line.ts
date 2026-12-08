@@ -270,6 +270,22 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
 }
 
 /**
+ * BOS-3950: true when the ticket's newest `check_ended` row at or after `since` says passed. After a server restart this is the
+ * point where a restarted merge stops being heavy work: its check is done and what is left is the wait for GitHub CI, the push
+ * and the landing turn, none of which holds a check slot. A pass from before `since` belongs to the attempt the restart ended,
+ * so it does not count. Read from the stored rows, through the partial index on (ticket_id, at).
+ */
+export async function checkPassedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'check_ended'`))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  return !!row && (row.detail as unknown as MergeLineEvent & { event: "check_ended" }).passed === true;
+}
+
+/**
  * BOS-3674: true when the ticket's own merge check has passed (its newest non-passive merge-line row is a passed `check_ended`)
  * and some merge check of the project is still queued or running. Such a seat is waiting its turn to land behind the change
  * ahead of it, a normal wait (5 Dec: two seats whose checks had passed waited 18 minutes behind a front check that ran 80

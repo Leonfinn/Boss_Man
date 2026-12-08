@@ -10,6 +10,7 @@ import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERG
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
+import { alertNoBlocker } from "./no-blocker-alert.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
@@ -47,6 +48,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
+import { checkPassedSince } from "./merge-line.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
 
 export type SweepLimits = {
@@ -253,6 +255,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (dep.blockerTicketId) {
         const b = blockers.get(dep.blockerTicketId);
         if (!b || b.t.systemState === "done") continue;
+        // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
+        if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
         const idle = t.getTime() - later(b.t.lastActivityAt, runActivity.get(b.t.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to you" : "unassigned";
@@ -930,8 +934,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     let started = 0;
     let waiting = 0;
     let capped = 0;
-    // Full restarts still running from earlier passes count against the cap.
-    let restarting = [...resumed].filter((id) => restartedFull.has(id) && opts.landingRunning?.(id)).length;
+    // Full restarts still running from earlier passes count against the cap, until their merge check has passed (BOS-3950):
+    // after that a merge only waits for GitHub CI, the push or its landing turn, which hold no check slot, so it must not hold a place.
+    let restarting = 0;
+    for (const id of resumed) {
+      const at = restartedFull.get(id);
+      if (at === undefined || !opts.landingRunning?.(id)) continue;
+      if (await checkPassedSince(db, id, new Date(at)).catch(() => false)) continue;
+      restarting++;
+    }
     for (const ticket of list) {
       const companyRunners = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, ticket.companyId));
       if (!companyRunners.some((r) => opts.isConnected(r.id))) {
@@ -952,20 +963,23 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       heldByCap.delete(ticket.id);
+      // Wall clock, taken before the start, not now(): it is compared with the merge-line rows' own times, and a quick merge may pass its check before resumeLand returns.
+      const startedAtMs = Date.now();
       const ok = await opts.resumeLand(ticket.id, live ? { commit: live.commit, tree: live.tree } : undefined).then(() => true, () => false);
       if (!ok) continue;
       started++;
       resumed.add(ticket.id);
       if (!live) {
         restarting++;
-        restartedFull.add(ticket.id);
+        restartedFull.set(ticket.id, startedAtMs);
       }
       await record(db, { companyId: ticket.companyId, ticketId: ticket.id, kind: "merge_check_lock_wait", summary: live ? "The server restarted, but this merge's check is still running, so the merge carries on with it. Nothing to do." : "The server restarted during this merge, so it was started again. Nothing to do." });
     }
     return { started, waiting, ...(capped ? { capped } : {}) };
   }
   // shortcut: lost on restart, harmless because a restarted server retrying a merge once more is safe: a merge already done is found and closes the ticket.
-  const restartedFull = new Set<string>();
+  // BOS-3950: each value is when the merge was restarted, so only a check pass after that moment frees its place under the cap.
+  const restartedFull = new Map<string, number>();
   // BOS-1371: merges held back by the restart cap. The 30-minute stuck sweep leaves them alone, or it would restart them all at once and undo the cap.
   // shortcut: lost on restart, harmless because a restarted server runs the resume pass afresh and the stuck sweep then covers them as before.
   const heldByCap = new Set<string>();
@@ -2118,6 +2132,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     resumeMergesOnPromotion,
     // The resume loop gave up: merges it still held back go back to the stuck-merge sweep, which retries or alerts.
     releaseHeldMerges: () => heldByCap.clear(),
+    /** BOS-3950: whether the restart cap is holding this merge back, so the Merges tab can say so. */
+    heldByRestartCap: (ticketId: string) => heldByCap.has(ticketId),
     resumeAfterUpdate,
     /** One pass of every sweep. Safe to call often. */
     run: async (_noProgressRun: (t: Date) => Promise<{ raised: number }> = (t) => noProgress.run(t)): Promise<Pass> => {
@@ -2173,6 +2189,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
 
       // BOS-2968: a ticket held before review behind approved work that then left the merge line without merging is let go.
       if (!held && opts.releaseUnblocked) await step("release left overlap holds", () => releaseLeftOverlapHolds(db, opts.releaseUnblocked!, () => t), 0);
+      // BOS-3568: after every release pass, a ticket the Board still shows as "no blocker recorded" past its promise is the CEO's card.
+      if (!held && opts.detected) await step("no blocker recorded", () => alertNoBlocker(db, t, opts.detected!), 0);
       const missed = held ? { woken: 0, gaveUp: 0 } : await step("missed work", () => missedWork(t), { woken: 0, gaveUp: 0 });
       // After missed work, so its wakes already count against the free slots (BOS-574).
       const idleSlotsResult: { woken: number } = held ? { woken: 0 } : await step<{ woken: number }>("idle slots", () => idleSlots(t), { woken: 0 });

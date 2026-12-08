@@ -70,7 +70,7 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   // a time may run on the company runner: on 4 Dec the window held 3 idle slots 17:28-17:43 with 18 quick checks queued.
   // Not in "server-quiet" (a quick check there, 1 to 18 min on 4 Dec, delays the update and the whole hold with it) nor
   // "server-build" (the build needs the memory, BOS-420). Merges and full checks stay parked (they outlast the window).
-  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], runnerQuick: 1, expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the standby window of the new server to end" },
+  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], runnerQuick: 1, expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the new server's trial to end" },
   "server-handover": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the runner update to start" },
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
