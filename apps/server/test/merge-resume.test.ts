@@ -203,7 +203,7 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     c.connect();
     c.behave.merge = () => new Promise<void>(() => {});
     const first = await c.approved(30 * MIN);
-    const second = await c.approved(29 * MIN);
+    const second = await c.approved(29 * MIN, { title: "Held by the restart cap" });
     const promoted = new Date();
     expect(await c.built.sweeps.resumeMergesOnPromotion(promoted)).toEqual({ started: 1, waiting: 1, capped: 1 });
     const held = (await c.built.mergeQueue.get(c.company.id)).waiting.find((w) => w.ticketId === second.id);
@@ -212,6 +212,8 @@ describe("a server that takes charge keeps live merge checks and caps the restar
     const cards = await c.db.select().from(decisions).where(eq(decisions.status, "open"));
     const fault = cards.filter((d) => (d.context as { fault?: { kind?: string } }).fault?.kind === "restart-cap-held");
     expect(fault).toHaveLength(1);
+    // The card names the merge that was held.
+    expect(fault[0]!.question).toContain(`"Held by the restart cap" waited`);
     expect(fault[0]!.question).toContain("to restart after the server took charge");
     expect(cards.some((d) => d.dedupeKey === `merge-stuck:${first.id}`)).toBe(false);
   }, TIMEOUT);
