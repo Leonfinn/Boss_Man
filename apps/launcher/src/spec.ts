@@ -88,6 +88,8 @@ export type LauncherConfig = {
   opencodeSessionDays?: number;
   /** BOSSMAN_AGENT_HISTORY_DAYS (BOS-3475): the runner deletes Claude transcripts in agents' homes untouched this many days. Unset = the runner's default (14); 0 = never. */
   agentHistoryDays?: number;
+  /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
+  cpuLanes?: "on";
   /** PNPM_STORE_DIR: the shared pnpm store inside the runner, a folder under the workspaces volume (default: its .pnpm-store). */
   pnpmStoreDir?: string;
   /** How long to wait for a new guard to load its rules (default 20 s). */
@@ -363,6 +365,7 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(plan.slots > 1 ? [`BOSSMAN_CHECK_SLOTS=${plan.slots}`] : []),
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
       ...(cfg.agentHistoryDays !== undefined ? [`BOSSMAN_AGENT_HISTORY_DAYS=${cfg.agentHistoryDays}`] : []),
+      ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
       ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
@@ -434,6 +437,14 @@ function parseKeepDays(name: string, v: string | undefined): number | undefined 
   if (!v || v.trim() === "") return undefined;
   if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 3650) throw new Error(`${name} should be a whole number of days from 0 to 3650, not ${v}`);
   return Number(v);
+}
+
+/** BOSSMAN_CHECK_CPU_LANES for the company runner: "on" turns lanes on; unset, empty or "off" leaves them off. Anything else is refused, so a typo is not read as off. */
+export function parseCpuLanes(v: string | undefined): "on" | undefined {
+  const s = (v ?? "").trim().toLowerCase();
+  if (s === "" || s === "off") return undefined;
+  if (s === "on") return "on";
+  throw new Error(`BOSSMAN_CHECK_CPU_LANES should be on or off, not ${v}`);
 }
 
 /** The only writable volume a runner keeps between restarts, where the shared pnpm store must live. */

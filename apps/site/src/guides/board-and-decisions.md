@@ -43,7 +43,7 @@ An agent cannot move a ticket to Blocked unless one of these is true. Blocked ti
 
 The Blocked column groups its tickets by what they wait on, with one line above each group, for example:
 
-- "7 wait on BOS-2890 (in review)"
+- "7 wait on ACME-12 (in review)"
 - "2 wait on an answer on a card"
 - "4 until 1 Dec"
 
