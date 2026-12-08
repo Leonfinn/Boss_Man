@@ -1,5 +1,5 @@
 {
-  "id": "e3cfe34c-05d7-4a74-8ad0-db480db95487",
+  "id": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "prevId": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "version": "7",
   "dialect": "postgresql",
@@ -8804,6 +8804,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "brief_auto": {
+          "name": "brief_auto",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -12819,18 +12826,6 @@
         "watch_trigger": {
           "name": "watch_trigger",
           "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_outside": {
-          "name": "watch_outside",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_asked_at": {
-          "name": "watch_asked_at",
-          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },

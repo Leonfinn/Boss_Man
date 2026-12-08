@@ -1566,8 +1566,15 @@
     {
       "idx": 242,
       "version": "7",
-      "when": 1796690570230,
-      "tag": "0242_watch_outside",
+      "when": 1796688155912,
+      "tag": "0242_project_brief_auto",
+      "breakpoints": true
+    },
+    {
+      "idx": 243,
+      "version": "7",
+      "when": 1796734466320,
+      "tag": "0243_watch_outside",
       "breakpoints": true
     }
   ]
