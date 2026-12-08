@@ -53,7 +53,8 @@ export type TrainCi = "none" | "pending" | "passed" | "accepted" | "failed";
 export type CiFailureVerdict = "covered" | "wait" | "restack" | "stands";
 
 /** Why a member has to prepare again: the member ahead left or changed, or main moved outside the train. */
-export type RestackWhy = "ahead_left" | "ahead_changed" | "main_moved";
+/** fix_first (BOS-3983): the member was moved back to waiting so the fix for a red main lands first, on main alone. */
+export type RestackWhy = "ahead_left" | "ahead_changed" | "main_moved" | "fix_first";
 /** As recorded on the merge line: a restack, or the cap reached (the member gave up its seat for land()'s back-off). */
 export type RestackRecord = RestackWhy | "cap";
 
@@ -123,6 +124,10 @@ export class MergeTrain {
   private lost = new Set<string>();
   /** After a restart: tickets to seat first, in their old order, until they've re-joined or the deadline passes. */
   private seed: { order: string[]; until: number } | null = null;
+  /** BOS-3983: the fix for a red main, seated alone as the head; nobody else is seated until it lands or leaves. */
+  private fix: string | null = null;
+  /** BOS-3983: members moved back to waiting for the fix; each is stale ("fix_first") until it is seated again or leaves. */
+  private bumped = new Set<string>();
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
   constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number; spare?: () => number }) {}
@@ -171,10 +176,51 @@ export class MergeTrain {
    * on main alone, where its result is the real one. It keeps its place; later tickets may take free seats past it a few
    * times (see admit), then it holds the line until the train ahead has drained.
    */
-  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null }) {
-    if (this.index(ticketId) >= 0 || this.waiting.has(ticketId)) return;
-    this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null });
+  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null; fixesMain?: boolean }) {
+    if (this.index(ticketId) < 0 && !this.waiting.has(ticketId)) this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null });
+    if (at.fixesMain) this.fixFirst(ticketId);
     this.track();
+  }
+
+  /**
+   * BOS-3983: main is red and this ticket fixes it. It becomes the only seated member, the head, prepared on main's tip alone:
+   * every member seated before it was built on the broken main, so each would fail on the same red and force a restack of
+   * whatever sat behind it (4 Dec: BOS-3563 waited in seat 3 behind BOS-3246, whose GitHub run failed only on the test it
+   * fixed). The members it displaces go back to waiting with their tier and place kept (ahead of anyone who joins later at
+   * the same place), and are stale ("fix_first") until seated again, so their landings drop their checks and GitHub runs.
+   * Nobody else is seated until the fix lands or leaves. A second fix while one holds waits at its tier like any other
+   * ticket. True when the train changed.
+   */
+  fixFirst(ticketId: string): boolean {
+    if (this.fix !== null) return false;
+    const i = this.index(ticketId);
+    const w = this.waiting.get(ticketId);
+    if (i < 0 && !w) return false;
+    const others = this.members.filter((m) => m.ticketId !== ticketId);
+    for (const m of others) {
+      if (m.commit) this.lose(m.commit);
+      // A negative seq sorts a displaced member before later joiners with the same tier and place, in its old seat order.
+      this.waiting.set(m.ticketId, { priority: m.priority, place: m.place, seq: -1e9 + this.seq++, headOnly: false, passed: 0, clash: null });
+      this.bumped.add(m.ticketId);
+    }
+    if (w) {
+      this.waiting.delete(ticketId);
+      this.members = [{ ticketId, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" }];
+      this.seenSince.add(ticketId);
+    } else {
+      // Already seated: it keeps what it prepared. Off the head, its base was a displaced member's commit, now lost, so it is
+      // stale (ahead_left) and prepares again on main.
+      this.members = this.members.filter((m) => m.ticketId === ticketId);
+    }
+    this.bumped.delete(ticketId);
+    this.fix = ticketId;
+    this.track();
+    return true;
+  }
+
+  /** BOS-3983: the fix for a red main that holds the train alone, or null. */
+  fixHolding(): string | null {
+    return this.fix;
   }
 
   /**
@@ -210,7 +256,8 @@ export class MergeTrain {
     const t = this.now();
     const seats = Math.max(1, this.opts.seats());
     const blocked = [...this.waiting.values()].some((w) => !w.headOnly);
-    const empty = this.members.length < seats && blocked && !this.seeding() && !this.capHolds();
+    // BOS-3983: seats left empty while the fix for a red main holds the train alone are the design, not a stall.
+    const empty = this.members.length < seats && blocked && !this.seeding() && !this.capHolds() && this.fix === null;
     if (!empty) this.emptySince = null;
     else this.emptySince ??= t;
     if (!this.size) this.busySince = this.thrashSince = null;
@@ -272,6 +319,8 @@ export class MergeTrain {
   private admit() {
     const seats = Math.max(1, this.opts.seats());
     while (this.members.length < seats && this.waiting.size) {
+      // BOS-3983: the fix for a red main lands alone first.
+      if (this.fix !== null) return;
       if (this.capHolds()) return;
       if (this.seed && (this.now() >= this.seed.until || this.seed.order.every((id) => !this.wanted(id)))) this.seed = null;
       let next: string | undefined;
@@ -303,6 +352,7 @@ export class MergeTrain {
       this.waiting.delete(next);
       this.members.push({ ticketId: next, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" });
       this.seenSince.add(next);
+      this.bumped.delete(next);
     }
   }
 
@@ -384,7 +434,7 @@ export class MergeTrain {
   /** Why this member must prepare again, or null when its base still holds. */
   stale(ticketId: string): RestackWhy | null {
     const i = this.index(ticketId);
-    if (i < 0) return null;
+    if (i < 0) return this.bumped.has(ticketId) ? "fix_first" : null;
     const m = this.members[i]!;
     if (!m.base) return null;
     if (i === 0) return this.lost.has(m.base) ? "ahead_left" : null;
@@ -420,12 +470,16 @@ export class MergeTrain {
   /** BOS-1604: since when members have restacked in a loop (TRAIN_THRASH_QUICK quick restacks in a row); cleared by a landing. */
   private thrashSince: number | null = null;
 
+  // A member moved back to waiting for a red main's fix (BOS-3983) while its check ran is no longer seated: the result is for a
+  // tree that won't land, so it is dropped here and stale() sends the landing back to wait for a seat.
   passed(ticketId: string) {
-    this.member(ticketId).status = "passed";
+    const m = this.members[this.index(ticketId)];
+    if (m) m.status = "passed";
   }
 
   failed(ticketId: string) {
-    this.member(ticketId).status = "failed";
+    const m = this.members[this.index(ticketId)];
+    if (m) m.status = "failed";
   }
 
   /** The one flaky re-run (DR-059 answer 3b) is running: those behind keep waiting on this member. Returns false if it already had it. */
@@ -499,6 +553,7 @@ export class MergeTrain {
     if (i < 0) return;
     const [m] = this.members.splice(i, 1);
     if (m?.commit) this.onMain(m.commit);
+    if (this.fix === ticketId) this.fix = null;
     this.lastLanding = this.now();
     this.thrashSince = null;
     this.track();
@@ -511,6 +566,8 @@ export class MergeTrain {
   leave(ticketId: string) {
     this.waiting.delete(ticketId);
     this.seenSince.add(ticketId);
+    this.bumped.delete(ticketId);
+    if (this.fix === ticketId) this.fix = null;
     const i = this.index(ticketId);
     if (i >= 0) {
       const [m] = this.members.splice(i, 1);

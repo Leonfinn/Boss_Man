@@ -318,6 +318,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // Merge train: the base this tree was built on no longer holds. Leave the job to the next round (it replaces it).
           const why = cur.state === "queued" || cur.state === "running" ? o.stale?.() : null;
           if (why) {
+            // BOS-3983: moved back to wait for a red main's fix. Its tree was built on the broken main and won't land, so the
+            // slot goes to the fix now; the next seat prepares and queues a new check.
+            if (why === "fix_first") await deps.cancelCheck?.(cur.id, "The fix for the broken main lands first, so this merge waits for a place again and its check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: `restacked: ${why}` });
             return { status: "restack", why };
           }
@@ -548,6 +551,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     // False once the cap is reached: the caller returns main_moved, `finally` gives up the seat (the members behind restack
     // without it and carry on) and land()'s back-off tries this ticket again later (Brains' build point 3).
     const restack = async (why: RestackWhy): Promise<boolean> => {
+      // BOS-3983: moved back to wait for a red main's fix: nothing to restack here; the loop goes back to waiting for a seat.
+      if (!train.place(ticketId)) {
+        await lineEvent(db, t, { event: "restacked", why, restacks: 0 });
+        return true;
+      }
       const ok = train.restack(ticketId);
       const restacks = train.list().find((m) => m.ticketId === ticketId)?.restacks ?? 0;
       await lineEvent(db, t, { event: "restacked", why: ok ? why : "cap", restacks });
@@ -692,6 +700,24 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         },
       };
     };
+    /**
+     * BOS-3983: main is red and this ticket is marked as its fix (fixesMergeCheck). Read on every poll while it waits for a
+     * seat or for the members ahead, so a red or a mark that comes after it joined still puts it first.
+     */
+    const fixesRedMain = async (): Promise<boolean> => {
+      const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
+      return !!r?.fix && r.s === "red";
+    };
+    /**
+     * BOS-3983: take the train alone as the head (merge-train.ts fixFirst); the members it displaces wait, keeping their places.
+     * A fix already at the head is left as it is: it is on main, and the members behind it are built on it, not on the broken main.
+     */
+    const claimFix = async () => {
+      if (train.fixHolding() !== null || train.isHead(ticketId) || !(await fixesRedMain().catch(() => false))) return;
+      const displaced = train.seatedIds().filter((id) => id !== ticketId);
+      if (!train.fixFirst(ticketId)) return;
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Main is broken and this ticket fixes it, so it lands first, alone on main${displaced.length ? `; ${displaced.length} merge${displaced.length > 1 ? "s" : ""} already in the merge train go back to wait, keeping their places, and their checks and GitHub runs are stopped` : ""}. Nothing to do.` }).catch(() => undefined);
+    };
     let headOnly = false;
     let clash: TrainClash | null = null;
     // BOS-1515 (B2): while it waits, a read-only merge on main after main moves. A clash there is certain (the gate's own
@@ -712,6 +738,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         train.join(ticketId, { ...at, headOnly, clash });
         let held = false;
         await refreshSpare();
+        await claimFix();
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
@@ -729,6 +756,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const [mark] = await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, ticketId));
             if (mark?.urgent) train.retier(ticketId, 0);
           }
+          await claimFix();
           const onMain = await trialClash();
           if (onMain) {
             await lineEvent(db, t, { event: "train_clash", on: "main", with: clash ? await namedTickets(clash.with) : [], files: onMain.slice(0, TRAIN_CLASH_FILES), fileCount: onMain.length, action: "sent_back" });
@@ -748,6 +776,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         let lateCi: Early | null = null;
         for (;;) {
           if (lateCi) return lateCi;
+          // BOS-3983: moved back to wait (keeping its place) while a red main's fix lands first: wait for a seat again.
+          if (!train.place(ticketId)) continue seat;
           // BOS-1604: the owner turned the train off. A member about to prepare again holds no checked tree, so it leaves
           // and lands the way it did before, like one still waiting for a seat. Before this, a seated member kept restacking
           // until the cap (with the back-off, up to ~20 min). A member with a passed check never gets here, so it keeps its base.
@@ -763,6 +793,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const stop = await gone();
             if (stop) return stop;
           }
+          if (!train.place(ticketId)) continue seat;
           let b = train.baseFor(ticketId);
           while (b.wait || (badBase !== null && b.base === badBase)) {
             await pause();
@@ -770,10 +801,13 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const stop = await gone();
             if (stop) return stop;
           }
+            if (!train.place(ticketId)) continue seat;
             b = train.baseFor(ticketId);
           }
           const prep = await prepareOnce(b.base ?? undefined);
           if (isGone(prep)) return prep;
+          // Moved back to wait while it prepared: that copy is dropped (nothing was published for it).
+          if (!train.place(ticketId)) continue seat;
           if (prep.status === "main_moved" && b.base) {
             badBase = b.base;
             continue;
@@ -857,6 +891,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
                 const stop = await goneOrCi();
                 if (stop) return stop;
               }
+              await claimFix();
               verdict = side?.end() === "restack" ? "restack" : train.failure(ticketId);
             }
             if (verdict === "restack") {
@@ -908,6 +943,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               const stop = await goneOrCi();
               if (stop) return stop;
             }
+            // BOS-3983: a fix for a red main waiting behind members built on the broken main takes the head now; its base (a
+            // displaced member's commit) is then lost, so it restacks onto main alone.
+            await claimFix();
             why = train.stale(ticketId);
           }
           if (why) {
@@ -961,7 +999,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     (!deps.isLeader || deps.isLeader()) &&
     (await queue.train()) &&
     deps.runners.can(runner.id, "merge-base") &&
-    (await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, t.projectId)))[0]?.s !== "red";
+    // BOS-3983: the fix itself does take the train while main is red: it is seated as the head on main alone, and the members
+    // seated before the red (built on the broken main) go back to wait. On the old path it raced their landings instead.
+    (t.fixesMergeCheck || (await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, t.projectId)))[0]?.s !== "red");
   const m1: MergeResult | PushResult | ServerMergeEnd | Early = serverChecks
     ? await whileActive(trainMode ? trainMerge : () => withTurn(serverMerge()))
     : pr

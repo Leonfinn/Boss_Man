@@ -66,8 +66,8 @@ export type MergeLineEvent =
   | { event: "approved"; by: string; reviewerAgentId?: string | null }
   | { event: "attempt"; by: string }
   | { event: "check_queued"; check: string; way: CheckWay; jobId?: string; reused?: boolean; train?: { place: number; ahead: number } }
-  /** Merge train (BOS-1366): prepared again on a new base. ahead_left / ahead_changed / main_moved. */
-  | { event: "restacked"; why: "ahead_left" | "ahead_changed" | "main_moved" | "cap"; restacks: number }
+  /** Merge train (BOS-1366): prepared again on a new base. ahead_left / ahead_changed / main_moved; fix_first (BOS-3983): moved back to wait for the red main's fix. */
+  | { event: "restacked"; why: "ahead_left" | "ahead_changed" | "main_moved" | "fix_first" | "cap"; restacks: number }
   /** Merge train: a failed check that stood got its one re-run on the same tree; `passed` says how the re-run went (a flaky pass). */
   | { event: "rerun"; check: string; passed: boolean | null; failedJobId?: string }
   /** ranOn (BOS-1435): "company runner" or the check worker's name, for a queued check. */
@@ -183,6 +183,8 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
   restacked: (e) =>
     e.why === "cap"
       ? `Merge line: left the merge train after ${e.restacks} restacks; it tries again later`
+      : e.why === "fix_first"
+      ? "Merge line: moved back to wait, keeping its place, while the fix for the broken main lands first; it is checked again on the fixed main"
       : `Merge line: merge train restacked (${e.why === "main_moved" ? "main moved outside the train" : e.why === "ahead_left" ? "a ticket ahead left the train" : "a ticket ahead was prepared again"})`,
   rerun: (e) => `Merge line: failed check run once more${e.passed === true ? ": passed (a flaky failure)" : e.passed === false ? ": failed again" : ""}`,
   check_started: () => "Merge line: check started",

@@ -623,3 +623,81 @@ describe("merge train: idle check slots lift the unproven cap (BOS-3940)", () =>
     expect(tr.facts()).toMatchObject({ seated: ["a", "b"], waiting: ["c"], emptySeatSince: null });
   });
 });
+
+// BOS-3983 (4 Dec: BOS-3563, the fix for a broken main, sat in seat 3 behind BOS-3246 and BOS-3526, both built on the broken main;
+// BOS-3246's GitHub run failed only on the test BOS-3563 fixed and forced it to restack). Before this the fix only went to the
+// front of the waiting list, so it got seat 3.
+describe("merge train: the fix for a red main lands first, alone (BOS-3983)", () => {
+  it("main red, two seated members, fix approved: the fix is the head on main's tip and lands first; the two wait with their places kept", () => {
+    const clock = { t: 1000 };
+    const tr = train(3, clock);
+    tr.join("a", { priority: 1, place: 10 });
+    tr.join("b", { priority: 1, place: 20 });
+    expect(tr.seated("b")).toBe(true);
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    // A later ordinary ticket is waiting too, so the kept places are visible.
+    tr.join("z", { priority: 1, place: 30 });
+    tr.join("fix", { priority: 0, place: 40, fixesMain: true });
+    expect(tr.seated("fix")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.place("fix")).toEqual({ place: 1, ahead: [] });
+    expect(tr.baseFor("fix")).toEqual({ wait: false, base: null }); // prepared on main's tip, not on A or B
+    expect(tr.fixHolding()).toBe("fix");
+    // The displaced members wait in their old seat order, ahead of z; each is stale, so its landing drops its check and GitHub run.
+    expect(tr.queue()).toEqual(["a", "b", "z"]);
+    expect([tr.stale("a"), tr.stale("b"), tr.stale("z")]).toEqual(["fix_first", "fix_first", null]);
+    expect(tr.failure("a")).toBe("restack");
+    expect(tr.ciFailure("b")).toBe("restack");
+    expect(tr.withheld("a")).toBe(true); // the check queue holds their merge jobs back meanwhile
+    // Nobody else is seated until the fix lands, and those empty seats are not a stall.
+    clock.t = 99_000;
+    expect([tr.seated("a"), tr.seated("b"), tr.seated("z")]).toEqual([false, false, false]);
+    expect(tr.facts()).toMatchObject({ seated: ["fix"], waiting: ["a", "b", "z"], emptySeatSince: null });
+    prep(tr, "fix", "main0", "F1");
+    tr.passed("fix");
+    expect(tr.isHead("fix")).toBe(true);
+    expect(tr.stale("fix")).toBeNull();
+    tr.landed("fix");
+    // Landed first; the others are seated again in their old order, on the fixed main, and are no longer stale.
+    expect(tr.fixHolding()).toBeNull();
+    expect(tr.seated("z")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b", "z"]);
+    expect(tr.baseFor("a")).toEqual({ wait: false, base: null });
+    expect([tr.stale("a"), tr.stale("b")]).toEqual([null, null]);
+  });
+
+  it("a fix already seated behind members built on the broken main takes the head alone and restacks onto main", () => {
+    const tr = train(3);
+    for (const [id, place] of [["a", 1], ["b", 2], ["fix", 3]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    prep(tr, "fix", "B1", "F1");
+    expect(tr.fixFirst("fix")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.queue()).toEqual(["a", "b"]);
+    // Its base (B's commit) won't land: it prepares again, on main.
+    expect(tr.stale("fix")).toBe("ahead_left");
+    tr.restack("fix");
+    expect(tr.baseFor("fix")).toEqual({ wait: false, base: null });
+  });
+
+  it("the hold ends when the fix leaves without landing; a second fix waits its turn", () => {
+    const tr = train(3);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.seated("a");
+    tr.join("fix", { priority: 0, place: 2, fixesMain: true });
+    tr.join("fix2", { priority: 0, place: 3, fixesMain: true });
+    expect(tr.seatedIds()).toEqual(["fix"]);
+    expect(tr.fixFirst("fix2")).toBe(false);
+    expect(tr.queue()).toEqual(["fix2", "a"]); // tier 0 first, then the displaced member
+    tr.leave("fix"); // sent back
+    expect(tr.fixHolding()).toBeNull();
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["fix2", "a"]);
+    // A displaced member that was seated again counts as an ordinary member: not stale for fix_first any more.
+    expect(tr.stale("a")).toBeNull();
+  });
+});

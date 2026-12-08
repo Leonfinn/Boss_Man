@@ -15,7 +15,7 @@ vi.hoisted(() => {
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, checkResults, decisions, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, checkResults, decisions, projects, settings, tickets } from "../src/db/schema.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
 import { holdView } from "../src/services/review-holds.js";
@@ -540,5 +540,41 @@ describe("merge train: a push or fetch blip keeps the seats (BOS-3192)", () => {
     expect(cards[0]!.tier).toBe("ceo");
     // As before this ticket: the members behind restack without the one that left.
     expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
+  }, 60_000);
+});
+
+// BOS-3983, the 4 Dec case through the real landing code: A and B are seated on a main that then turns red; the ticket marked as
+// main's fix is approved after them. Before this it took the old one-at-a-time path beside the train (or seat 3 when it joined
+// it), while A and B kept their seats, checks and GitHub runs on the broken main.
+describe("merge train: the fix for a red main lands first, alone (BOS-3983)", () => {
+  it("main red, two seated members, fix approved: the fix prepares on main's tip and lands first; A and B stop, wait and land after it", async () => {
+    const fLanded = () => ctx!.git.pushes.some((p) => p.ticket === "F");
+    // B's own merge check is still running when the fix arrives; A's has passed. A's and B's GitHub runs never end on the broken
+    // main; after the fix lands their new runs pass.
+    const c = await setup({ holdJobs: (who) => who === "B" && !fLanded() });
+    c.gh.state.ci = (_has, who) => (who === "F" || fLanded() ? "passed" : "running");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    const f = await c.ticket("F");
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(() => [...c.gh.pushed.values()].filter((p) => p.who === "A" || p.who === "B").length === 2)).toBe(true);
+    const bJob = async () => (await c.db.select({ state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(and(eq(checkJobs.ticketId, b), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt)))[0];
+    expect(await c.waitFor(async () => (await bJob())?.state === "running")).toBe(true);
+    await c.db.update(projects).set({ mainState: "red" }).where(eq(projects.id, c.projectId));
+    await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, f));
+    await c.approve(f);
+    // The fix is prepared on main alone (no base: main's tip) and lands first.
+    expect(await c.waitFor(fLanded)).toBe(true);
+    expect(c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === "F").map((s) => s.base ?? null)).toEqual([null]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F"]);
+    expect(await c.outcome(f)).toBe("merged");
+    // A and B went back to wait: their GitHub runs on the broken main were cancelled and B's running check was stopped.
+    expect(c.gh.state.cancels.sort()).toEqual(["A", "B"]);
+    expect((await bJob())?.state).toBe("cancelled");
+    for (const id of [a, b]) expect((await c.events(id, "restacked")).map((e) => e.why)).toContain("fix_first");
+    // Main is green again once the fix is in: A and B are seated again in their old order and land on the fixed main.
+    await c.db.update(projects).set({ mainState: "green" }).where(eq(projects.id, c.projectId));
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "A", "B"]);
+    expect(c.git.has(c.git.main).sort()).toEqual(["A", "B", "F"]);
   }, 60_000);
 });
