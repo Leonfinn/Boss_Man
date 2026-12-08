@@ -49,20 +49,14 @@ export type FilterPanelProps = {
 /** The Board's filters (BOS-1194): a popover under the Filter button on a wide screen, a bottom sheet on a phone. Changes apply at once. */
 export function FilterPanel(p: FilterPanelProps) {
   const ref = useRef<HTMLDivElement>(null);
-  // Closing normally (Esc, outside click, the button) returns focus to Filter; tabbing past the edge does not,
-  // so the tab carries on to whatever follows the button instead of being pulled back (BOS-1194).
-  const returnFocus = useRef(true);
   const { onClose, phone, triggerRef } = p;
   const featuresView = p.view === "features";
 
   // Opening moves focus to the first control; closing returns it to the Filter button.
   useEffect(() => {
     const trigger = triggerRef.current;
-    returnFocus.current = true;
     ref.current?.querySelector<HTMLElement>(FOCUSABLE)?.focus();
-    return () => {
-      if (returnFocus.current) trigger?.focus();
-    };
+    return () => trigger?.focus();
   }, [triggerRef]);
 
   // On a wide screen the popover must fit between the button and the bottom of the window, even when the bar
@@ -101,7 +95,8 @@ export function FilterPanel(p: FilterPanelProps) {
       onClose();
       return;
     }
-    if (e.key === "Tab" && phone) {
+    // Tab and Shift+Tab wrap inside the panel on every width (BOS-3626), so focus never walks out into the board cards.
+    if (e.key === "Tab") {
       const items = [...(ref.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
       if (!items.length) return;
       const first = items[0]!;
@@ -113,16 +108,6 @@ export function FilterPanel(p: FilterPanelProps) {
         e.preventDefault();
         first.focus();
       }
-    }
-  };
-  // On a wide screen the panel is not modal: Tab past its edge closes it and moves on.
-  const onBlur = (e: React.FocusEvent) => {
-    if (phone) return;
-    const next = e.relatedTarget as Node | null;
-    if (next && !ref.current?.contains(next) && !triggerRef.current?.contains(next)) {
-      // Tab left the panel: close it but let the tab move on to where it was going.
-      returnFocus.current = false;
-      onClose();
     }
   };
 
@@ -140,7 +125,7 @@ export function FilterPanel(p: FilterPanelProps) {
   return (
     <>
       {phone && <div className="filter-scrim" onClick={onClose} aria-hidden="true" />}
-      <div ref={ref} id="filter-panel" className={`filter-panel${phone ? " sheet" : ""}`} role="dialog" aria-label="Filter tasks" aria-modal={phone ? "true" : undefined} onKeyDown={onKeyDown} onBlur={onBlur}>
+      <div ref={ref} id="filter-panel" className={`filter-panel${phone ? " sheet" : ""}`} role="dialog" aria-label="Filter tasks" aria-modal="true" onKeyDown={onKeyDown}>
         {phone && <div className="filter-handle" aria-hidden="true" />}
         <header className="filter-head">
           <h2>Filter tasks</h2>

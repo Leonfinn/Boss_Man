@@ -14,7 +14,7 @@ const PASSED_ON = ["PATH", "CLAUDE_CODE_EXECUTABLE", "HTTPS_PROXY", "https_proxy
 
 export type ClaudeCheck = { ok: boolean; message: string };
 
-export async function checkClaude(credentials: Record<string, string>, opts: { baseEnv?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<ClaudeCheck> {
+export async function checkClaude(credentials: Record<string, string>, opts: { baseEnv?: NodeJS.ProcessEnv; timeoutMs?: number; adapterBin?: string } = {}): Promise<ClaudeCheck> {
   const token = credentials.CLAUDE_CODE_OAUTH_TOKEN?.trim();
   if (!token) return { ok: false, message: "The company has no Claude setup-token (CLAUDE_CODE_OAUTH_TOKEN) to check." };
   const base = opts.baseEnv ?? process.env;
@@ -30,6 +30,8 @@ export async function checkClaude(credentials: Record<string, string>, opts: { b
     // Nothing listens here; the check needs none of Boss Man's tools.
     mcpUrl: "http://127.0.0.1:9/mcp",
     baseEnv,
+    // The Claude adapter lives in the ready pack (DR-050): without it the check's own manager says Claude isn't installed.
+    ...(opts.adapterBin ? { adapterBins: { claude: opts.adapterBin } } : {}),
     resolveEnv: async () => credentials,
     emit: (e) => {
       events.push(e);

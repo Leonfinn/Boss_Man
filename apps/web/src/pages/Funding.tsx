@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
 import { LoadError } from "../components/LoadError";
+import { NumberField, NumberFieldProblem, readNumber } from "../components/NumberField";
 
 const pct = (f: number) => `${Math.round(f * 100)}%`;
 /** "Thu 29 Oct at 14:04": day, date and time in the same style as the reset line. */
@@ -34,7 +35,8 @@ const tokensFull = (n: number) => {
 
 /**
  * A breakdown of all four token kinds, biggest first, so the total adds up on the page (BOS-3425):
- * "1.8B cached read · 60M cached write · 4M output · 0.1M input". Kinds under 0.1% of the total are left out.
+ * "1.8B cached read · 60M cached write · 4M output · 0.1M input". All four are always shown, a small input too (BOS-3593:
+ * the owner could not see it when it was under 0.1% of the total), so every row can be checked against its figure.
  */
 const tokenBreakdown = (t: Tokens) => {
   const parts: Array<[string, number]> = [
@@ -43,9 +45,14 @@ const tokenBreakdown = (t: Tokens) => {
     ["output", t.output],
     ["input", t.input],
   ];
-  const shown = parts.filter(([, n]) => n >= Math.max(1, t.total * 0.001));
-  return shown.map(([label, n]) => `${shortTokens(n)} ${label}`).join(" · ");
+  return parts.map(([label, n]) => `${shortTokens(n)} ${label}`).join(" · ");
 };
+
+/** The split under a figure, on its own line, when the figure has any tokens (BOS-3593). */
+function TokenSplit({ t }: { t: Tokens }) {
+  if (t.total <= 0) return null;
+  return <span className="tk-split muted">{tokenBreakdown(t)}</span>;
+}
 
 /** A rate in % an hour: one decimal under 10% (0.3% and 1.5% must not read as 0% and 2%). */
 const rateText = (perHour: number) => {
@@ -78,6 +85,8 @@ function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][strin
  * an unpriced provider's card reads as a bare $0.00 and a full bar, as if nothing was used. The owner banner names the
  * models; it is never a guess at a price. It applies to every provider, not only Ollama.
  */
+// The card's totals are run money; BOS-3377 shows its unpriced runs in the `UnpricedRuns` line just below them (the
+// models and their tokens), so the totals are never read as complete. The guard treats that line as this card's coverage.
 function UnpricedRuns({ s }: { s: FundingStatus }) {
   const u = s.unpricedRuns;
   if (!u || u.runs <= 0) return null;
@@ -118,6 +127,18 @@ function Daily({ s }: { s: FundingStatus }) {
           );
         })}
       </ul>
+      {s.daily.some((d) => d.tokens.total > 0) && (
+        <ul className="day-split muted" aria-label="Tokens per day, split by kind">
+          {s.daily
+            .filter((d) => d.tokens.total > 0)
+            .map((d) => (
+              <li key={d.day}>
+                <strong>{new Date(`${d.day}T12:00:00Z`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</strong>: {shortTokens(d.tokens.total)} tokens, {d.runs} run{d.runs === 1 ? "" : "s"}
+                <span className="tk-split">{tokenBreakdown(d.tokens)}</span>
+              </li>
+            ))}
+        </ul>
+      )}
       <span className="muted" style={{ fontSize: 12 }}>
         Counts the runs this account served, cache reads and writes included. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
       </span>
@@ -220,6 +241,7 @@ function ByCompany({ s }: { s: FundingStatus }) {
             <span className="mono nowrap">
               {sub ? `${shortTokens(r.tokens.total)} tokens` : usd(r.costMicros)} · {r.runs} run{r.runs === 1 ? "" : "s"}
             </span>
+            <TokenSplit t={r.tokens} />
           </li>
         ))}
       </ul>
@@ -242,6 +264,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       <span className="mono nowrap">
         {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
       </span>
+      <TokenSplit t={r.tokens} />
     </li>
   );
   const list = (title: string, rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
@@ -283,6 +306,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
                     <span className="mono nowrap">
                       {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
                     </span>
+                    <TokenSplit t={r.tokens} />
                   </li>
                 ))}
               </ul>
@@ -326,12 +350,23 @@ function Trend({ q }: { q: NonNullable<FundingStatus["providerQuota"]> }) {
 
 /** The hold controls for a subscription: threshold, extra usage and which windows count (BOS-227). */
 function QuotaSettings({ s }: { s: FundingStatus }) {
-  const [holdAt, setHoldAt] = useState(Math.round((s.source.quotaHoldAt ?? 0.95) * 100));
+  // Kept as typed while editing (BOS-3679): the box never snaps, steps or refills on a keystroke. The server takes any
+  // whole percent from 80 to 100, checked on Save and said next to the box instead of silently replacing the value.
+  const [holdAtText, setHoldAtText] = useState(String(Math.round((s.source.quotaHoldAt ?? 0.95) * 100)));
+  const holdAt = Number(holdAtText);
+  const holdAtOk = holdAtText.trim() !== "" && Number.isInteger(holdAt) && holdAt >= 80 && holdAt <= 100;
+  const holdAtProblem = holdAtText.trim() === "" ? "Type a percentage from 80 to 100." : !Number.isInteger(holdAt) ? "Use a whole number from 80 to 100." : holdAt < 80 || holdAt > 100 ? "Use a whole number from 80 to 100." : null;
   const [overage, setOverage] = useState<"pause" | "urgent" | "all">(s.source.quotaOverage ?? "pause");
   const [off, setOff] = useState<string[]>(s.source.quotaDisabledWindows ?? []);
   const claude = s.source.provider === "anthropic";
   const synthetic = s.source.provider === "synthetic";
+  const google = s.source.provider === "google";
   const [rank, setRank] = useState<string>(s.source.fallbackRank ? String(s.source.fallbackRank) : "");
+  // Kept as typed and checked on Save (BOS-3679): empty means "keep this account out of the list", a whole number from
+  // 1 to 10 is a place in the order, and anything else is said next to the box instead of quietly saving as no rank.
+  const rankNum = readNumber(rank);
+  const rankOk = rank.trim() === "" || (rankNum !== undefined && Number.isInteger(rankNum) && rankNum >= 1 && rankNum <= 10);
+  const rankProblem = rank.trim() === "" || rankOk ? null : "Use a whole number from 1 to 10, or leave it empty to take this account out of the list.";
   const [secretId, setSecretId] = useState<string>(s.source.secretId ?? "");
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
   const [saved, setSaved] = useState(false);
@@ -339,8 +374,9 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
   const save = async () => {
     setError(null);
+    if (!holdAtOk || !rankOk) return;
     try {
-      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank ? Number(rank) : null, secretId: secretId || undefined } : {}) } });
+      await api(`/api/funding-sources/${s.source.id}`, { method: "PATCH", body: { quotaHoldAt: holdAt / 100, quotaOverage: overage, quotaDisabledWindows: off, ...(claude ? { fallbackRank: rank.trim() === "" ? null : Math.round(rankNum as number), secretId: secretId || undefined } : {}) } });
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (err) {
@@ -353,13 +389,24 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
       <span style={{ fontWeight: 600, fontSize: 13 }}>When the subscription is nearly used up</span>
       {/* Each label sits above its control: side by side they crush the label and push the select out of the card. */}
       <label className="field-stack">
-        <span>Hold routine work at</span>
+        <span>Hold routine work at (80–100)</span>
         <span className="field-inline">
-          <input aria-label="Hold routine work at this percentage" type="number" min={80} max={100} value={holdAt} onChange={(e) => setHoldAt(Math.max(80, Math.min(100, Number(e.target.value) || 95)))} style={{ width: 96 }} />
+          <NumberField aria-label="Hold routine work at this percentage" value={holdAtText} onChange={setHoldAtText} style={{ width: 96 }} aria-invalid={holdAtProblem ? true : undefined} aria-describedby={holdAtProblem ? "hold-at-error" : undefined} />
           <span>%</span>
         </span>
+        {holdAtProblem && (
+          <span id="hold-at-error" role="alert" className="error" style={{ fontSize: 12 }}>
+            {holdAtProblem}
+          </span>
+        )}
       </label>
       {/* The same setting as Claude's extra usage (BOS-227): Synthetic spends paid top-up credit once the weekly allowance is used (BOS-934). */}
+      {/* BOS-3379: a Google subscription never runs on Google's paid AI credits, so it has no extra-usage choice. */}
+      {google ? (
+        <span className="muted" style={{ fontSize: 12 }}>
+          {GOOGLE_NO_CREDITS}
+        </span>
+      ) : (
       <label className="field-stack">
         <span>{synthetic ? "I have top-up credit" : "I have extra usage"}</span>
         <select aria-label={synthetic ? "Top-up credit" : "Extra usage"} className="fill" value={overage} onChange={(e) => setOverage(e.target.value as "pause" | "urgent" | "all")}>
@@ -368,7 +415,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <option value="all">{synthetic ? "Keep all work running on top-up credit" : "Keep all work running"}</option>
         </select>
       </label>
-      {(synthetic || overage !== "pause") && (
+      )}
+      {!google && (synthetic || overage !== "pause") && (
       <span className="muted" style={{ fontSize: 12 }}>
         {synthetic
           ? overage === "pause"
@@ -400,7 +448,9 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span className="muted" style={{ fontSize: 12 }}>
             {s.source.provider === "synthetic"
               ? "These come from Synthetic's own usage reading, checked every 5 minutes. Infinite-mode agents are never held."
-              : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
+              : google
+                ? "These come from Google's own usage report, read on the runner every 10 minutes. An agent is held only by its own model's limits."
+                : "These names come from Claude Code and aren't documented, so Boss Man doesn't guess what each one means."}
           </span>
         </fieldset>
       )}
@@ -409,7 +459,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           <span style={{ fontWeight: 600, fontSize: 13 }}>Switch between Claude accounts</span>
           <label className="field-stack">
             <span>Order (1 is used first; leave empty to keep this account out of the list)</span>
-            <input aria-label="Claude account order" type="number" min={1} max={10} value={rank} onChange={(e) => setRank(e.target.value)} style={{ width: 96 }} />
+            <NumberField aria-label="Claude account order" value={rank} onChange={setRank} style={{ width: 96 }} aria-invalid={rankProblem ? true : undefined} aria-describedby={rankProblem ? "claude-order-error" : undefined} />
+            <NumberFieldProblem id="claude-order-error" problem={rankProblem} />
           </label>
           <label className="field-stack">
             <span>Login for this account</span>
@@ -426,7 +477,7 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
         </div>
       )}
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <button type="button" className="btn" onClick={() => void save()}>
+        <button type="button" className="btn" onClick={() => void save()} disabled={!holdAtOk || !rankOk}>
           Save
         </button>
         {saved && <span className="muted" style={{ fontSize: 12 }}>Saved.</span>}
@@ -480,6 +531,119 @@ function ProviderQuotaBlock({ q }: { q: NonNullable<FundingStatus["providerQuota
       </span>
       <span className="muted" style={{ fontSize: 12 }}>
         Checked {ago(q.ageSeconds)}{q.warned.length ? ` · you've been warned at ${q.warned.join("% and ")}%` : ""}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * A Google subscription (BOS-3379): its sign-in to Google's own agy tool on the runner, and the limits Google's terms
+ * set. The sign-in happens in agy itself: Boss Man shows Google's link and passes the code Google shows straight to
+ * agy, keeping neither. What is left of the allowance shows below as this card's windows.
+ */
+export function GoogleAccount({ source, startLink = null }: { source: FundingSource; startLink?: { url: string; expiresAt: string } | null }) {
+  const [link, setLink] = useState<{ url: string; expiresAt: string } | null>(startLink);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [state, setState] = useState(source.signinState ?? null);
+  // The company whose runner gave the link: the code goes back to that same agy (each company's runner signs in on its own).
+  const [linkCompany, setLinkCompany] = useState<string | null>(null);
+  const call = async (what: string, path: string, body: object, done: (r: { signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }) => string | null) => {
+    setBusy(what);
+    setMessage(null);
+    try {
+      const r = await api<{ signedIn?: boolean | "unknown"; url?: string; expiresAt?: string; companyId?: string }>(`/api/funding-sources/${source.id}/google/${path}`, { method: "POST", body });
+      if (r.signedIn !== undefined) setState(r.signedIn === true ? "signed_in" : r.signedIn === false ? "signed_out" : "unknown");
+      const text = done(r);
+      if (text) setMessage({ ok: true, text });
+    } catch (err) {
+      setMessage({ ok: false, text: (err as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const start = () =>
+    call("start", "signin", {}, (r) => {
+      setLink(r.url && r.expiresAt ? { url: r.url, expiresAt: r.expiresAt } : null);
+      setLinkCompany(r.companyId ?? null);
+      setCode("");
+      return null;
+    });
+  const send = () =>
+    call("code", "code", linkCompany ? { code, companyId: linkCompany } : { code }, (r) => {
+      setCode("");
+      setLink(null);
+      return r.signedIn === true ? "Signed in. Google agents can start now." : r.signedIn === false ? "Google didn't accept that code. Press Get a new link and try again." : "Sent, but the runner couldn't confirm the sign-in yet. Press Check now in a minute.";
+    });
+  const stateText =
+    state === "signed_in"
+      ? "Signed in on the runner"
+      : state === "signed_out"
+        ? "Not signed in: Google agents are waiting"
+        : state === "unknown"
+          ? "Sign-in unknown: the runner couldn't read Google's answer"
+          : "Not signed in yet";
+  return (
+    <div className="google-account" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <span className="pill" style={{ fontSize: 12, color: state === "signed_in" ? undefined : "var(--amber-ink)" }}>
+          {stateText}
+        </span>
+        {source.signinCheckedAt && <span className="muted" style={{ fontSize: 12 }}>Checked {when(source.signinCheckedAt)}</span>}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" className="btn small" disabled={!!busy} onClick={() => void start()}>
+          {busy === "start" ? "Starting…" : link ? "Get a new link" : "Sign in to Google"}
+        </button>
+        {state === "signed_in" && (
+          <button type="button" className="btn small" disabled={!!busy} onClick={() => void call("signout", "signout", {}, () => "Signed out. Google agents wait until you sign in again.")}>
+            Sign out of Google
+          </button>
+        )}
+        <button type="button" className="btn small" disabled={!!busy} onClick={() => void call("check", "check", {}, () => null)}>
+          Check now
+        </button>
+      </div>
+      {busy === "start" && <span className="muted" style={{ fontSize: 12 }}>The first sign-in downloads Google's agy tool to the runner first (about a minute).</span>}
+      {link && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <span style={{ fontSize: 13 }}>
+            1. Open{" "}
+            <a href={link.url} target="_blank" rel="noreferrer">
+              Google's sign-in page
+            </a>{" "}
+            on any device and sign in with your personal Google Account. 2. Paste the code Google shows here. The link works until {when(link.expiresAt)}.
+          </span>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void send();
+            }}
+            style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}
+          >
+            <div className="field" style={{ flex: "1 1 220px" }}>
+              <label htmlFor={`google-code-${source.id}`}>Code from Google</label>
+              <input id={`google-code-${source.id}`} autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} />
+            </div>
+            <button type="submit" className="btn small primary" disabled={!!busy || !code.trim()}>
+              {busy === "code" ? "Sending…" : "Send code"}
+            </button>
+          </form>
+        </div>
+      )}
+      {message && (
+        <span className={message.ok ? "muted" : "error"} role={message.ok ? "status" : "alert"} style={{ fontSize: 12 }}>
+          {message.text}
+        </span>
+      )}
+      {/* Security round 1 (B2): agy must read its own sign-in, so an agent on a Gemini model can too. Scopes read from
+          agy 1.5.23's own sign-in link on 4 Dec 2026: cloud-platform and offline access, among others. */}
+      <span style={{ fontSize: 12 }}>
+        <strong>Agents on Google models can read this sign-in.</strong> Google's tool needs it on the runner, so an agent running there can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+      </span>
+      <span className="muted" style={{ fontSize: 12 }}>
+        Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.
       </span>
     </div>
   );
@@ -555,8 +719,12 @@ export function SourceCard({ s }: { s: FundingStatus }) {
           {kind} · {s.source.provider}
         </span>
       </div>
+      {s.source.provider === "google" && <GoogleAccount source={s.source} />}
       <CardTokens s={s} />
-      {s.credit ? (
+      {s.source.provider === "google" && s.source.signinState !== "signed_in" ? (
+        // BOS-3379: with no current reading the allowance is unknown; an old figure or $0.00 would mislead.
+        <span className="muted">Allowance unknown{s.source.signinCheckedAt ? ` since ${when(s.source.signinCheckedAt)}` : ""}: it shows here once the runner reads it while signed in.</span>
+      ) : s.credit ? (
         <>
           <span className="big">
             {usd(s.credit.remainingMicros)} <small>of {usd(s.credit.grantMicros)} left</small>
@@ -696,7 +864,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
       {(budgets.data?.length ?? 0) > 0 && (
         <section aria-labelledby="budget-limits-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
-            Spending limits
+            Caps for companies
           </h2>
           <div className="table-wrap">
             <table>

@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -16,7 +17,7 @@ afterEach(async () => {
 async function setup() {
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" } as never);
-  return { ...built, close };
+  return { ...built, close, db };
 }
 
 const MOVED = [
@@ -43,5 +44,24 @@ describe("the moved settings and limits routes are still owner only (BOS-1051)",
       expect(res.statusCode, `${method} ${url}`).toBe(401);
       expect(res.json(), `${method} ${url}`).toEqual({ error: "not_signed_in" });
     }
+  });
+});
+
+describe("saving a check mode that no longer exists (BOS-3648)", () => {
+  it("answers in the owner's words, with no ticket number or stored code", async () => {
+    const c = (ctx = await setup());
+    const cookie = await signedInOwner(c.db);
+    const res = await c.app.inject({ method: "PUT", url: "/api/settings/check-queue", headers: { cookie }, payload: { mode: "legacy", slots: 1 } });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ message: "That setting no longer exists: checks always go through the server's queue. Reload the page." });
+    expect(res.body).not.toContain("BOS-");
+    expect(res.body).not.toContain("legacy");
+  });
+
+  it("still accepts a page that sends the only mode there is", async () => {
+    const c = (ctx = await setup());
+    const cookie = await signedInOwner(c.db);
+    const res = await c.app.inject({ method: "PUT", url: "/api/settings/check-queue", headers: { cookie }, payload: { mode: "server", slots: 1 } });
+    expect(res.statusCode).toBe(200);
   });
 });

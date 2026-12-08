@@ -127,14 +127,18 @@ const NOTICE_PAGE = 50;
 /** A chip's number: hidden at 0 or while the counts are unknown, "99+" above 99. */
 function Count({ n, amber }: { n: number | undefined; amber?: boolean }) {
   if (!n) return null;
+  // BOS-3805: the number stays in the button's spoken name (WCAG 2.5.3), so the name starts with the words on screen;
+  // the hidden " unread" says what the number counts. The chip is position: relative (inline style below) so this
+  // absolutely placed text stays inside the chip: on a phone the chip row scrolls, and without it the page scrolled sideways.
   return (
-    <span className={`nf-count${amber ? " amber" : ""}`} aria-hidden="true">
-      {n > 99 ? "99+" : n}
-    </span>
+    <>
+      {" "}
+      <span className={`nf-count${amber ? " amber" : ""}`}>{n > 99 ? "99+" : n}</span>
+      {" "}
+      <span className="sr-only">unread</span>
+    </>
   );
 }
-
-const unreadLabel = (name: string, n: number | undefined) => (n ? `${name}, ${n > 99 ? "more than 99" : n} unread` : name);
 
 /** One row of toggle chips in three groups; a second press turns a chip off (BOS-1277). */
 function FilterBar({ filters, companies, counts, unread, set }: { filters: Filters; companies: Company[]; counts: NoticeCounts | undefined; unread: number | undefined; set: (patch: Partial<Filters>) => void }) {
@@ -157,7 +161,7 @@ function FilterBar({ filters, companies, counts, unread, set }: { filters: Filte
   const many = sorted.length > 4;
   const reveal = (e: { currentTarget: HTMLElement }) => e.currentTarget.scrollIntoView?.({ inline: "nearest", block: "nearest" });
   const chip = (key: string, on: boolean, label: string, onClick: () => void, opts: { count?: number | undefined; amber?: boolean; title?: string; shown?: string } = {}) => (
-    <button key={key} type="button" className="chip nf" aria-pressed={on} aria-label={unreadLabel(label, opts.count)} title={opts.title ?? (opts.shown && opts.shown !== label ? label : undefined)} onClick={onClick} onFocus={reveal}>
+    <button key={key} type="button" className="chip nf" style={{ position: "relative" }} aria-pressed={on} title={opts.title ?? (opts.shown && opts.shown !== label ? label : undefined)} onClick={onClick} onFocus={reveal}>
       {on && <span aria-hidden="true">✓ </span>}
       <span className="nf-name">{opts.shown ?? label}</span>
       <Count n={opts.count} amber={opts.amber} />

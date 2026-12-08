@@ -1,5 +1,5 @@
 // R52 (BOS-1911): a ticket asked for in owner chat is reported back in chat when it closes or hands out follow-ups.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,8 +7,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { runners, tickets, wakes } from "../src/db/schema.js";
+import { decisions, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { ceoAnswerRefusal } from "../src/services/card-check.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -188,5 +189,72 @@ describe("R52: a ticket asked for in chat is reported back in chat", () => {
     expect(JSON.stringify(off)).toContain("Cleared");
     const [cleared] = await c.db.select({ at: tickets.reportInChatAt }).from(tickets).where(eq(tickets.id, t.id));
     expect(cleared!.at).toBeNull();
+  });
+});
+
+// BOS-3690 (cock-ups, 5 Dec): a report the owner asked for in chat is done; they watch the Decisions queue, not the chat,
+// for finished work, so the close also raises one plain "Got it" card naming the ticket and the page it wrote.
+describe("BOS-3690: a finished report the owner asked for raises a Got it card", () => {
+  // closes the ticket the way a run's done move does (through set_ticket_state, the real path).
+  const openCards = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(decisions).where(eq(decisions.status, "open"));
+
+  it("a marked noCode ticket with one wiki page, moved to done, gives exactly one open owner-tier card naming its ref and the page", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    // The report wrote no code but a page; the ticket is marked for chat (askInChat set it).
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "reports/recommendation", title: "The recommendation", body: "Buy the thing.", ticketId: t.id });
+    await c.closeTicket(t.id);
+    const cards = (await openCards(c)).filter((d) => (d.context as { type?: string }).type === "report_ready");
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
+    expect(card.tier).toBe("owner");
+    expect(card.raisedByAgentId).toBeNull();
+    expect(card.options).toEqual(["Got it", "Ask a question"]);
+    expect(card.question).toContain("APP-1");
+    expect(card.question).toContain("Write the recommendation");
+    expect(card.question).toContain("is done");
+    expect(card.question).toContain("reports/recommendation");
+  });
+
+  it("the CEO answering that card through the decisions tool is refused", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.closeTicket(t.id);
+    const card = (await openCards(c)).find((d) => (d.context as { type?: string }).type === "report_ready")!;
+    expect(card).toBeDefined();
+    // The CEO's decisions tool: a token for the CEO, as any run of theirs gets.
+    const client = await c.mcp(randomUUID());
+    const res = await client.callTool({ name: "decisions", arguments: { action: "answer", id: card.id, answer: "Got it", note: "I'll just close it" } });
+    await client.close();
+    // The decisions tool has no path for the CEO to a card that isn't theirs or a system card: it refuses.
+    expect((res as { isError?: boolean }).isError).toBe(true);
+    expect(JSON.stringify(res)).toMatch(/No decision with that id is waiting for you/);
+    // And the server's own guard refuses it too, whatever route reaches it (report_ready is owner-only, not a system card).
+    expect(ceoAnswerRefusal({ kind: card.kind, tier: card.tier, options: card.options, context: card.context }, "Got it")).toMatch(/Only the owner can answer this kind of decision/);
+    const [still] = await c.db.select({ status: decisions.status }).from(decisions).where(eq(decisions.id, card.id));
+    expect(still!.status).toBe("open");
+  });
+
+  it("a second close of the same ticket gives no second card; a marked code ticket with no page gives none", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const withPage = await c.askInChat("Write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, withPage.id));
+    await c.closeTicket(withPage.id);
+    // Re-running the done handling for the same close must not add a second card.
+    await c.scheduler.onTicketDone(withPage.id);
+    expect((await openCards(c)).filter((d) => (d.context as { type?: string }).type === "report_ready")).toHaveLength(1);
+    // A marked code ticket with no page produced nothing to read: no card. (Made directly, so no second chat run is needed.)
+    const [code] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.company.id, projectId: c.project.id, title: "Fix the bug", reportInChatAgentId: c.ceo.id, reportInChatAt: new Date(), noCode: false })
+      .returning();
+    await c.db.update(tickets).set({ systemState: "done", outcome: "completed", stateChangedAt: new Date() }).where(eq(tickets.id, code!.id));
+    await c.scheduler.onTicketDone(code!.id);
+    expect((await openCards(c)).filter((d) => (d.context as { type?: string }).type === "report_ready" && (d.context as { ticketId?: string }).ticketId === code!.id)).toHaveLength(0);
   });
 });

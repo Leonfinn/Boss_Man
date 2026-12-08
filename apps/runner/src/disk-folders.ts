@@ -10,8 +10,10 @@
 import { readFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
+import type { FolderCeilingKey } from "@boss-man/shared";
 
-export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
+/** The folders this runner reports: one list with the server's ceilings (packages/shared/src/folder-ceilings.ts), so a new folder needs an entry there (BOS-3548). */
+export type FolderKey = FolderCeilingKey;
 /** One part of a folder: a name an owner can read (a file or folder name, or a short description) and its size. */
 export type InsidePart = { name: string; bytes: number };
 export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; inside?: InsidePart[] };

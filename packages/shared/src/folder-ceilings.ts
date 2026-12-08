@@ -1,0 +1,55 @@
+// BOS-3548: the size each Boss Man folder is expected to stay under, one entry per folder the Server health disk card measures.
+//
+// Why this exists: the OpenCode folder reached 75 GB against a predicted 17 GB and nobody noticed, because the prediction was for
+// one file inside the folder, not the folder the card measures, and no check read it a week later. A clean-up now ships with its
+// ceiling here, for the SAME thing the card measures, and the server watches it (apps/server/src/services/folder-ceilings.ts):
+// the card shows the ceiling beside the size, and one CEO fault is raised when a folder stays above it for 24 hours.
+//
+// How to use it: the ticket that adds or changes a folder's clean-up sets that folder's `ceilingBytes` below, in the same change,
+// and its predicted size names the whole folder (see docs/36-folder-ceilings.md). A folder with no clean-up yet keeps
+// `ceilingBytes: null` and says so: the server then raises a fault when it grows on 7 days in a row instead.
+// Pure data: no host path or name here (the card says "Runner workspaces", not where they are).
+
+/** The folders the Server health disk card measures, in the order the card lists them. The runner reports these keys (apps/runner/src/disk-folders.ts). */
+export const FOLDER_KEYS = ["workspaces", "runnerData", "opencode", "claude"] as const;
+export type FolderCeilingKey = (typeof FOLDER_KEYS)[number];
+
+export type FolderCeiling = {
+  /** The code that cleans this folder up (a repo path and name), or null when nothing does yet. */
+  cleanUp: string | null;
+  /** The most this whole folder is expected to hold, in bytes. Null: no ceiling set (the reason is in `note`). */
+  ceilingBytes: number | null;
+  /** Why the ceiling is what it is, or why there is none. One plain line. */
+  note: string;
+};
+
+const GB = 1024 ** 3;
+/** Turns whole gigabytes into bytes, so an entry reads as the number the ticket predicted. */
+export const gigabytes = (n: number): number => n * GB;
+
+export const FOLDER_CEILINGS: Record<FolderCeilingKey, FolderCeiling> = {
+  // The runner's hourly clean-up releases workspaces of tickets done for a while (apps/server/src/services/disk.ts, apps/runner/src/workspace.ts,
+  // SCRATCH_KEEP_MS in protocol.ts). Its own limit is per company (the workspace disk cap), not for the whole folder, so no folder ceiling yet.
+  workspaces: { cleanUp: "apps/runner/src/workspace.ts (the hourly clean-up)", ceilingBytes: null, note: "the clean-up works by age and a per-company cap, not by the size of the whole folder; no ceiling set yet" },
+  // BOS-3475: fenced agent homes (Claude transcripts pruned after 14 days by agent-history.ts; each agent's OpenCode database
+  // pruned after 3 days with per-agent VACUUM by opencode-prune.ts), plus OpenCode clean-up backups (expired after 7 days),
+  // journal and run-tmp. ~15-20 agent homes (~1.5 GB baseline caches + recent transcripts + 3-day OpenCode DBs) fit under 40 GB.
+  runnerData: { cleanUp: "apps/runner/src/agent-history.ts and apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(40), note: "fenced agent homes (Claude transcripts 14d, OpenCode DBs 3d) and 7d clean-up backups; expected under 40 GB (BOS-3475)" },
+  // BOS-3475: runner's own OpenCode folder (opencode.db, WAL, snapshots, logs, tool-output). At 3 days keep-for (~1.2 GB/day
+  // measured in BOS-616 -> ~4 GB steady state) plus WAL, snapshots, logs and burst-day headroom, the whole folder stays under 15 GB.
+  opencode: { cleanUp: "apps/runner/src/opencode-prune.ts", ceilingBytes: gigabytes(15), note: "3-day keep-for with hourly incremental vacuum (up to 4 GB/h) and per-agent one-off VACUUM; whole folder under 15 GB (BOS-3475)" },
+  // Transcripts of Claude runs: nothing removes them.
+  claude: { cleanUp: null, ceilingBytes: null, note: "nothing cleans up Claude's run history yet, so no ceiling" },
+};
+
+/** The ceiling in bytes for a folder key, or null when it has none (also for a key this build does not know: a newer runner's folder). */
+export function ceilingFor(key: string): number | null {
+  return (FOLDER_CEILINGS as Record<string, FolderCeiling | undefined>)[key]?.ceilingBytes ?? null;
+}
+
+/** Days in a row a folder with no ceiling must grow before the server raises its fault (the growth rule needs one more reading than this). */
+export const GROWTH_DAYS_BEFORE_FAULT = 7;
+/** How long a folder must stay above its ceiling before the server raises its fault. */
+export const OVER_CEILING_HOURS = 24;
+/** A folder's growth over its run of growing days must also come to at least this much: a few kilobytes a day is a log file, not a leak. */
+export const GROWTH_FLOOR_BYTES = 1 * GB;

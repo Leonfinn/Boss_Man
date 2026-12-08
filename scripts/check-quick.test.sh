@@ -190,6 +190,13 @@ if command -v flock >/dev/null; then
     fail "slot holder never took the lock"
   }
   release_slot() { kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true; holder=""; }
+  # start_cq: run check-quick in the background ($cq). The output file is emptied here, in this shell, before the launch:
+  # if the background subshell did the emptying, a loaded machine could run wait_for_slot_wait first and read the "waiting"
+  # line left by an earlier case's run, then look for a check-all process that has not started yet (BOS-3655).
+  start_cq() {
+    : >"$t/out"
+    (cd "$repo" && ./scripts/check-quick.sh >>"$t/out" 2>&1) & cq=$!
+  }
   # wait_for_slot_wait: up to 60 s for the background check-quick ($cq) to say it is queued.
   wait_for_slot_wait() {
     local _; for _ in $(seq 1 600); do
@@ -202,7 +209,7 @@ if command -v flock >/dev/null; then
   g checkout -q -B slot origin/main; commit apps/web/src/s.ts
   : >"$LOG"
   hold_slot
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "queued run"
   ! grep -q typecheck "$LOG" || fail "typecheck ran without the slot: $(cat "$LOG")"
   release_slot
@@ -229,10 +236,19 @@ if command -v flock >/dev/null; then
   # check-all killed by a signal while it waits: a FAIL line names the signal (it used to be a bare "check-quick: FAILED").
   hold_slot
   : >"$LOG"
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "signalled run"
-  mapfile -t pids < <(pgrep -f "$repo/scripts/check-all.sh" || true)
-  [ "${#pids[@]}" -gt 0 ] || fail "no check-all process to signal: $(cat "$t/out")"
+  # The "waiting" line comes from the queued check-all, so it is up; still poll (up to 60 s) instead of reading the process
+  # list once, and never signal an empty list.
+  pids=()
+  for _ in $(seq 1 600); do
+    mapfile -t pids < <(pgrep -f "$repo/scripts/check-all.sh" || true)
+    [ "${#pids[@]}" -eq 0 ] || break
+    # test-lines-ok: kill -0 only asks whether check-quick is still running; its "No such process" is the answer, not a lost error
+    kill -0 "$cq" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ "${#pids[@]}" -gt 0 ] || fail "no check-all process to signal within 60 s: $(cat "$t/out")"
   kill -TERM "${pids[@]}"
   rc=0; wait "$cq" || rc=$?
   release_slot
@@ -318,6 +334,29 @@ g checkout -q -B wr3 origin/main; commit packages/shared/src/other.ts
 run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
 logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
 logged "@boss-man/web exec vitest run" "gate shared web"
+
+# BOS-3878: a test file runs once per check. The server's whole-repo test that also imports the changed file is already in the
+# related run, so the whole-repo step leaves it out and says so; a browser test is never left out (it skips without the built
+# app, and the whole-repo step builds it first). CHECK_QUICK_DEDUPE=0 gives the old lists.
+g checkout -q main
+wr apps/server/src/services/once-only.ts 'export const hub = 1;'
+wr apps/server/test/zz-twice-reader.test.ts 'import { hub } from "../src/services/once-only.js"; import { readFileSync } from "node:fs"; readFileSync(new URL("..", import.meta.url)); it("x", () => hub);'
+wr apps/web/src/lib/once-only-web.ts 'export const w = 1;'
+wr apps/web/test/zz-twice-browser.test.ts 'import { w } from "../src/lib/once-only-web"; import { launch } from "./real-page"; await launch(); it("x", () => w);'
+g add -A; g commit -q -m "hub readers"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B dedupe1 origin/main; commit apps/server/src/services/once-only.ts
+run 0 "a server change whose related run reaches a whole-repo test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/server exec vitest related --run src/services/once-only.ts" "dedupe: related run"
+logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "dedupe: the other whole-repo tests still run"
+notlogged "zz-twice-reader.test.ts" "dedupe: a whole-repo test the related run already ran"
+wrt "INFO  1 test files left out of the whole-repo step (apps/server)" "dedupe: the log says what it left out"
+wrt "PASS  whole-repo tests (apps/server, 4 files)" "dedupe: the step runs the rest"
+run 0 "the old lists on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_DEDUPE=0
+logged "test/writers.test.ts test/zz-twice-reader.test.ts" "CHECK_QUICK_DEDUPE=0 runs it again"
+g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
+run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-twice-browser.test.ts" "dedupe: a browser test is never left out"
 
 # BOS-2334: a shared change runs the other packages' tests that use the names it exports. BOS-2327 changed OWNER_TABS in
 # packages/shared/src/owner-controls.ts; the server's owner-screens test reaches it through its owner-screens service,
@@ -667,7 +706,7 @@ notlogged "pnpm install" "full check next"
 if command -v flock >/dev/null; then
   : >"$LOG"
   hold_slot
-  (cd "$repo" && ./scripts/check-quick.sh >"$t/out" 2>&1) & cq=$!
+  start_cq
   wait_for_slot_wait "install before the slot"
   logged "$inst" "install before the slot"
   notlogged "typecheck" "install before the slot"
@@ -904,6 +943,13 @@ notlogged "squeeze " "squeeze after a failed step"
 run 0 "squeeze: off" env CHECK_QUICK_SQUEEZE=0
 notlogged "squeeze " "squeeze off"
 ! grep -q "squeeze (report only)" "$t/out" || fail "squeeze note shown while off"
+# BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK set) the ticket is approved and a SQUEEZE line can't be acted on, so the step
+# is left out with one SKIP line and the verdict stays a pass; the same branch without it (above) still squeezes.
+run 0 "squeeze: merge gate" env BOSSMAN_MERGE_CHECK=1
+notlogged "squeeze " "squeeze at the merge gate"
+grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fail "squeeze merge-gate skip line: $(cat "$t/out")"
+! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"

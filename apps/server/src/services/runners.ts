@@ -13,6 +13,8 @@ import { recordRestart, type HelloRestart, type LastRestart } from "./runner-res
 import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
+import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
 const MAX_APPLY_ATTEMPTS = 3;
@@ -45,6 +47,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let onPermission: PermissionHook | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
+  let onGoogleSignin: ((companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
   // Runs before listeners and is awaited, for cheap bookkeeping a reader must see straight after the event (BOS-217).
   const syncHooks: Array<(runner: Runner, event: RunnerEvent) => Promise<unknown>> = [];
@@ -94,7 +97,16 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
       })
       .where(eq(runs.id, runId))
-      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome });
+      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
+    // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
+    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
+    // on it ends the hold. Any funding source kind.
+    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
+      const sourceId = ended.fundingSourceId;
+      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
+    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+    }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.
@@ -381,6 +393,11 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.quota":
         await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
         return [];
+      case "runner.antigravity": {
+        // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
+        const r = await funding.recordAntigravity(runner.id, event, tx);
+        return r && onGoogleSignin ? [async () => onGoogleSignin?.(runner.companyId, event.signedIn, r.lapsed)] : [];
+      }
       case "run.permission_request":
         // Kept out of the transaction: it may send a verdict over the socket and wake the CEO. Its
         // rows are dedupe-keyed by request id, so re-running it on the resend is harmless.
@@ -729,6 +746,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
+    },
+    /** BOS-3379: a Google agy reading after it is stored; `lapsed` says the runner went from signed in to signed out unasked. */
+    setGoogleSigninHook(hook: (companyId: string, signedIn: boolean | "unknown", lapsed: boolean) => Promise<unknown>) {
+      onGoogleSignin = hook;
     },
     setPermissionHook(hook: PermissionHook) {
       onPermission = hook;

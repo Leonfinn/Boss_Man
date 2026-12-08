@@ -1,7 +1,7 @@
 // BOS-1418: the host's build result on a ticket's branch head, for the ticket page (route + review.branchChecks),
 // and the tickets tool's "CI on branch head" line, which must stay word for word what it was.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -22,12 +22,15 @@ const BASE: Record<Kind, string> = { github: "https://api.example.com", gitea: "
 function fakeHost(kind: Kind) {
   // `actions`: GitHub's Actions runs on the commit, read when the Checks API refuses the token (BOS-1630); the same as
   // `checks` unless a test sets it.
-  const state = { checks: { status: 200, body: {} as unknown }, actions: null as { status: number; body: unknown } | null, branch: { status: 200 }, calls: 0 };
+  // `copy`: the merge's bossman-ci/<ticket> branch (BOS-3549); absent (404, as the host answers "Branch not found") unless a test gives it a head.
+  const state = { checks: { status: 200, body: {} as unknown }, actions: null as { status: number; body: unknown } | null, branch: { status: 200 }, copy: null as { sha: string; checks: unknown } | null, calls: 0 };
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = (async (input: string | URL | Request) => {
     const url = String(input);
     const repo = `${BASE[kind]}/repos/leon/site`;
-    if (url === `${repo}/branches/feature-x`) return state.branch.status === 200 ? json(200, { commit: kind === "github" ? { sha: SHA } : { id: SHA } }) : json(state.branch.status, { message: "nope" });
+    if (url === `${repo}/branches/feature-x`) return state.branch.status === 200 ? json(200, { commit: kind === "github" ? { sha: SHA } : { id: SHA } }) : json(state.branch.status, { message: "Branch not found" });
+    if (url.startsWith(`${repo}/branches/bossman-ci/`)) return state.copy ? json(200, { commit: kind === "github" ? { sha: state.copy.sha } : { id: state.copy.sha } }) : json(404, { message: "Branch not found" });
+    if (state.copy && url.startsWith(`${repo}/commits/${state.copy.sha}/`)) return json(200, state.copy.checks);
     if (url.startsWith(`${repo}/commits/${SHA}/`)) {
       state.calls++;
       return json(state.checks.status, state.checks.body);
@@ -36,6 +39,7 @@ function fakeHost(kind: Kind) {
       const a = state.actions ?? state.checks;
       return json(a.status, a.body);
     }
+    if (state.copy && url === `${repo}/actions/runs?head_sha=${state.copy.sha}&per_page=100`) return json(200, state.copy.checks);
     return json(404, { message: `no fake for ${url}` });
   }) as typeof globalThis.fetch;
   return { fetch, state };
@@ -135,10 +139,62 @@ describe.each(["github", "gitea"] as const)("build result on %s", (kind) => {
     });
   }
 
-  it("a branch the host doesn't know gives null", async () => {
+  it("a branch the host doesn't know and no merge copy gives null on the page", async () => {
     const x = (ctx = await setup(kind));
     x.host.state.branch = { status: 404 };
     expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json()).toEqual({ ci: null });
+  });
+
+  // BOS-3549: Boss Man never pushes the ticket's branch; the merge reads CI on bossman-ci/<ticket>. The line used to say
+  // "CI on branch head: not available (Couldn't read branch feature-x: Branch not found)" while a merge waited on GitHub.
+  const COPY_SHA = "c0ffee00".padEnd(40, "d");
+  const copyChecks = {
+    github: { check_runs: [ghRun("build", "in_progress", null, 1), ghRun("lint", "completed", "success", 2)] },
+    gitea: { statuses: [giteaStatus("build", "pending", 1), giteaStatus("lint", "success", 2)] },
+  };
+  describe("the ticket's own branch is never pushed (BOS-3549)", () => {
+    it("reads the merge copy's run, in the line and on the page, and never says 'Branch not found'", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      x.host.state.copy = { sha: COPY_SHA, checks: copyChecks[kind] };
+      const line = await x.review.branchChecksLine(x.ticketId, x.companyId);
+      expect(line).toBe(`CI on the merge copy bossman-ci/${x.ticketId} ${COPY_SHA.slice(0, 8)}: still running.`);
+      expect(line).not.toMatch(/not found|not available/i);
+      expect((await x.req("GET", `/api/tickets/${x.ticketId}/ci`)).json().ci).toMatchObject({ state: "pending", sha: COPY_SHA });
+    });
+    it("a finished copy run reads passed or FAILED with its sha", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      x.host.state.copy = { sha: COPY_SHA, checks: kind === "github" ? { check_runs: [ghRun("lint", "completed", "failure", 2)] } : { statuses: [giteaStatus("lint", "failure", 2)] } };
+      expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toBe(`CI on the merge copy bossman-ci/${x.ticketId} ${COPY_SHA.slice(0, 8)}: FAILED (lint).`);
+    });
+    it("with no merge copy and no merge running, says plainly there is no CI copy yet", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      const line = (await x.review.branchChecksLine(x.ticketId, x.companyId))!;
+      expect(line).toContain(`CI on the merge copy bossman-ci/${x.ticketId}: no CI copy yet`);
+      expect(line).not.toMatch(/Branch not found|Couldn't read branch|not available/i);
+    });
+    it("with a merge running that hasn't pushed its copy yet, says the copy isn't pushed yet", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      vi.spyOn(x.review, "landing").mockResolvedValue({ state: "running", startedAt: new Date().toISOString(), command: null, startedBy: "the owner", phase: "checking" } as never);
+      const line = (await x.review.branchChecksLine(x.ticketId, x.companyId))!;
+      expect(line).toContain(`CI on the merge copy bossman-ci/${x.ticketId}: not pushed yet`);
+      expect(line).not.toMatch(/Branch not found|Couldn't read branch/i);
+    });
+    it("a pushed ticket branch still wins over the copy (the old line, word for word)", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.checks.body = CASES[0]![kind];
+      x.host.state.copy = { sha: COPY_SHA, checks: copyChecks[kind] };
+      expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toBe(CASES[0]!.line);
+    });
+    it("a copy with no checks yet says so, not 'no CI copy'", async () => {
+      const x = (ctx = await setup(kind));
+      x.host.state.branch = { status: 404 };
+      x.host.state.copy = { sha: COPY_SHA, checks: kind === "github" ? { check_runs: [] } : { statuses: [] } };
+      expect(await x.review.branchChecksLine(x.ticketId, x.companyId)).toBe(`CI on the merge copy bossman-ci/${x.ticketId} ${COPY_SHA.slice(0, 8)}: no checks reported (yet).`);
+    });
   });
 });
 

@@ -7,7 +7,7 @@ import { agents, companies, costEvents, fundingSources, runs } from "../src/db/s
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { ALERT_KINDS } from "../src/services/alert-kinds.js";
 import { monthsToCheck, reconcileClosedReason, reconcileMonths, reconcilePeriod, reconcileSweep, type ReconcileMonth } from "../src/services/spend-reconcile.js";
-import { RECONCILE_BAND } from "@boss-man/shared";
+import { listPriceFor, RECONCILE_BAND } from "@boss-man/shared";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
 let close: () => Promise<void>;
@@ -35,7 +35,10 @@ afterEach(async () => {
 
 /** A claude-sonnet-5-5 run (1M in, 100k out) whose tokens price at exactly $3.00, recorded at `recordedMicros`. */
 async function run(agentId: string, recordedMicros: number, startedAt: Date, model = "claude-sonnet-5-5") {
-  const [r] = await db.insert(runs).values({ companyId, agentId, model, startedAt, endedAt: startedAt, inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 }).returning();
+  // The cost check stores this when a run ends (BOS-1866/3208): a priced model "ok", a model with no list price
+  // "skipped:no_list_price". Set it here as production does, so the unpriced rule (pricedCoverage) reads the truth.
+  const costCheck = listPriceFor(model) ? "ok" : "skipped:no_list_price";
+  const [r] = await db.insert(runs).values({ companyId, agentId, model, costCheck, startedAt, endedAt: startedAt, inputTokens: 1_000_000, outputTokens: 100_000, cachedReadTokens: 0, cachedWriteTokens: 0 }).returning();
   if (recordedMicros > 0) await db.insert(costEvents).values({ companyId, runId: r!.id, agentId, fundingSourceId: sourceId, costMicros: recordedMicros, occurredAt: startedAt });
   return r!.id;
 }

@@ -24,6 +24,20 @@ export const HELD_REPLY = "at a concurrency limit: this agent is already answeri
 export const HELD_BACKGROUND = "at the background (infinite mode) run limit";
 
 /**
+ * BOS-3756: which slot-cap hold a wake's statusReason names, if any. Kept next to the constants the scheduler
+ * writes so the scheduler and the stuck-work ledger's wake-held-long rule cannot drift apart. Matches both the
+ * bare constant and any "(n of m slots busy)" suffix.
+ */
+export type RunLimitHold = "background" | "company" | "all-companies";
+const matchesHold = (reason: string, base: string) => reason === base || reason.startsWith(`${base} (`);
+export function runLimitHoldKind(reason: string): RunLimitHold | null {
+  if (matchesHold(reason, HELD_BACKGROUND)) return "background";
+  if (matchesHold(reason, HELD_COMPANY)) return "company";
+  if (matchesHold(reason, HELD_ALL_COMPANIES)) return "all-companies";
+  return null;
+}
+
+/**
  * The queue in the order the pass should look at it. Lazy on purpose: `isIdle` is asked again before
  * every wake, so a launch earlier in the same pass (which makes its company busy) ends that
  * company's turn at once. `skip` marks wakes that use no work slot (owner chats); they keep their place.

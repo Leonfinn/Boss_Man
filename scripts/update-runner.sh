@@ -16,7 +16,7 @@
 #
 # The drain is asked for by dropping inbox/drain.json into the deployer folder ($BOSSMAN_DEPLOYER: set by
 # the host deployer, or read from .env). The script returns at once, so a host lock is not held while runs finish; Boss Man
-# tells the owner when the swap is done. With no deployer folder, start it in Settings > Server and runner > Updates > Update runners (finish runs first).
+# tells the owner when the swap is done. With no deployer folder, start it in Settings → Server and runner → Updates → Update runners (finish runs first).
 # Without the launcher there is nothing to drain onto, so the runners are restarted at once, as with --now.
 #
 # The canary runs a real Claude Code session inside the new image against a stand-in model
@@ -112,11 +112,11 @@ request_drain() {
     chmod 644 "$tmp"; chown 1000:1000 "$tmp" 2>/dev/null || true
     mv -fT "$tmp" "$d/inbox/drain.json"
     BUILD_HOLD=0 # the real drain replaced the early hold's file and takes the hold over: nothing left to cancel
-    echo "Asked Boss Man to drain: nothing new starts, runs finish, each runner is swapped when its company is idle."
-    echo "Boss Man notifies you when it is done. To stop it: Settings > Server and runner > Updates > Cancel the runner update."
+    echo "Boss Man is now waiting for running agents to finish. Nothing new starts meanwhile. Each company's runner is replaced once that company is idle."
+    echo "Boss Man tells you when it is done. To stop it: Settings → Server and runner → Updates → Cancel the runner update."
   else
-    echo "The new image is tagged, and the runners still run the old one. Start the drain in Boss Man:"
-    echo "Settings > Server and runner > Updates > Update runners (finish runs first). With the host deployer set up, the button is under \"For a hand-built runner image\". (Or rerun with --now to cut runs off and restart at once.)"
+    echo "The new image is ready, but the runners still use the old one. Finish the switch in Boss Man:"
+    echo "Settings → Server and runner → Updates → Update runners (running agents finish first). With the host deployer set up, the button is under \"For a hand-built runner image\". (Or rerun with --now to cut runs off and restart at once.)"
   fi
 }
 
@@ -175,7 +175,7 @@ for a in "$@"; do
   esac
 done
 # Claude Code's version is pinned in apps/runner/claude-pack/package.json now, not a build arg (DR-050, BOS-972).
-if [[ -n $version ]]; then echo "The runner image no longer takes a Claude Code version: it is pinned in apps/runner/claude-pack/package.json (DR-050)." >&2; exit 2; fi
+if [[ -n $version ]]; then echo "The runner image no longer takes a Claude Code version: it is pinned in the repository (apps/runner/claude-pack/package.json)." >&2; exit 2; fi
 
 if ((SETTINGS)); then
   if ((NOW)); then
@@ -243,30 +243,30 @@ docker build --pull -f apps/runner/Dockerfile \
 lap "runner image build"
 bash scripts/prune-build-cache.sh || true # BOS-2924: drop build cache older than the keep age
 
-echo "Running the canary (no network): Codex, OpenCode and each add-on. Claude is proven by its pack installer, not here (DR-050)..."
+echo "Running the safety check on the new image (no network): Codex, OpenCode and each add-on. Claude Code is checked when it installs on first start, not here..."
 if ! docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
   "$IMAGE:candidate" node_modules/.bin/tsx src/canary-main.ts; then
   if docker image inspect "$IMAGE:current" >/dev/null 2>&1; then
-    echo "The canary failed: $IMAGE:current is unchanged and the runners keep running it." >&2
-    echo "The failed build is still tagged $IMAGE:candidate if you want to look at it." >&2
+    echo "The safety check failed, so nothing changed: the runners keep running the image they have now." >&2
+    echo "The failed build is kept under the name $IMAGE:candidate if you want to look at it." >&2
     exit 1
   fi
   # BOS-1893: a first install has no :current image and no runner. Boss Man itself does not need one to start, so bring up the
   # database, the server and the launcher, so the owner has a web page, and say what is left to do.
-  echo "The runner image did not pass its safety check (the canary), so there is no runner image yet." >&2
-  echo "This is a first install: Boss Man itself can start without it, so it is starting the database, the server and the launcher now." >&2
-  echo "The failed build is still tagged $IMAGE:candidate if you want to look at it." >&2
+  echo "The new runner image did not pass its safety check, so there is no runner image yet." >&2
+  echo "This is a first install: Boss Man itself can start without a runner image, so Boss Man's web page is starting now." >&2
+  echo "The failed build is kept under the name $IMAGE:candidate if you want to look at it." >&2
   lp="${profiles:-runners}"
   case ",$lp," in *,launcher,*) ;; *) lp="$lp,launcher" ;; esac
   if COMPOSE_PROFILES="$lp" docker compose up -d --no-build db server launcher; then
-    echo "Boss Man is starting. Open its web page; agents cannot run until the runner image is built." >&2
+    echo "Boss Man's web page is starting. Agents can't run until the runner image is built." >&2
   else
-    echo "Could not start Boss Man either. Start it by hand with: docker compose up -d --no-build db server launcher" >&2
+    echo "Boss Man's web page could not start either. Start it by hand with: docker compose up -d --no-build db server launcher" >&2
   fi
-  echo "Next step: scroll up to see why the canary failed (a network blip or a full disk are the usual causes), fix that, then run scripts/update-runner.sh again." >&2
+  echo "Next step: scroll up to see why the safety check failed (a network blip or a full disk are the usual causes), fix that, then run scripts/update-runner.sh again." >&2
   exit 1
 fi
-lap "canary"
+lap "safety check"
 
 if docker image inspect "$IMAGE:current" >/dev/null 2>&1; then docker tag "$IMAGE:current" "$IMAGE:previous"; fi
 # The guard's :previous is tagged here too (not before the build), so a failed canary and a re-run can't leave --rollback
@@ -292,6 +292,6 @@ fi
 rebuild_launcher
 lap "launcher rebuild"
 move_runners
-lap "runner switch (drain request sent; the drain itself runs in the deployer and server)"
-echo "Timing: total $SECONDS s. A routine update should build in about 5 minutes; read these lines in the deployer log (Settings > Server and runner > Updates)."
+lap "runner switch (Boss Man was asked to swap the runners; the swap itself happens later)"
+echo "Timing: total $SECONDS s. A routine update should build in about 5 minutes; read these lines in the deployer log (Settings → Server and runner → Updates)."
 echo "The new runner image ($stamp) is current. To undo: scripts/update-runner.sh --rollback"
