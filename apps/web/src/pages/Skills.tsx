@@ -169,8 +169,8 @@ function FromOtherCompany({ company, onAdded }: { company: Company; onAdded: (na
   const copy = (r: Elsewhere) =>
     void add.run(async () => {
       try {
-        const s = await api<{ id: string; name: string }>(`/api/companies/${company.id}/skills/copy`, { method: "POST", body: { skillId: r.id } });
-        setStatus((all) => ({ ...all, [r.id]: { ok: true, text: `Added to ${company.name}. Choose who has it.` } }));
+        const s = await api<{ id: string; name: string; notes?: string[] }>(`/api/companies/${company.id}/skills/copy`, { method: "POST", body: { skillId: r.id } });
+        setStatus((all) => ({ ...all, [r.id]: { ok: true, text: `Added to ${company.name}. Choose who has it.${s.notes?.length ? ` ${s.notes.join(" ")}` : ""}` } }));
         onAdded(s.name);
       } catch (err) {
         setStatus((all) => ({ ...all, [r.id]: { ok: false, text: (err as Error).message } }));

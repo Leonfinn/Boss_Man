@@ -12,6 +12,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { skillProposals, skills } from "../src/db/schema.js";
 import { eq } from "drizzle-orm";
+import { SKILL_ADD } from "../src/services/decisions.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "upstream-skills");
 const SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -129,22 +130,32 @@ describe("real upstream skills keep their text on every way in (BOS-3613)", () =
       // What Paperclip's buildReferencedSkillMarkdown writes for a GitHub skill: frontmatter and a pointer, no body.
       const pointer = ["---", `slug: "${c.name}"`, `name: "${c.name}"`, `description: "From ${c.repo}."`, "metadata:", "  sources:", '    - kind: "github-dir"', `      repo: "${c.repo}"`, `      path: "${c.dir}"`, `      commit: "${SHA}"`, '      trackingRef: "main"', "---", ""].join("\n");
       const base = { "COMPANY.md": '---\nname: "PC"\nschema: "agentcompanies/v1"\n---\nX.\n', "agents/boss/AGENTS.md": `---\nname: "Boss"\nskills:\n  - "${c.repo}/${c.name}"\n---\nRun it.\n` };
-      for (const skillFiles of [{ [`skills/${c.repo}/${c.name}/SKILL.md`]: strToU8(pointer) }, Object.fromEntries(Object.entries(up).map(([p, b]) => [`skills/${c.repo}/${c.name}/${p}`, new Uint8Array(b)]))]) {
-        const zip = zipSync({ ...Object.fromEntries(Object.entries(base).map(([k, v]) => [k, strToU8(v)])), ...skillFiles });
-        const res = await ctx.req("POST", "/api/companies/import", { zip: Buffer.from(zip).toString("base64"), name: `PC ${ctx.next()}` });
-        expect(res.statusCode).toBe(201);
-        // A root skill read by link takes its whole repository, which here is SKILL.md and LICENSE: the same as its folder.
-        sameAsUpstream((await stored(res.json().companyId, c.name)).files, c);
-      }
+      // Pointer (default): held in skillProposals until approved, then installed byte-for-byte.
+      const ptrZip = zipSync({ ...Object.fromEntries(Object.entries(base).map(([k, v]) => [k, strToU8(v)])), [`skills/${c.repo}/${c.name}/SKILL.md`]: strToU8(pointer) });
+      const ptrRes = await ctx.req("POST", "/api/companies/import", { zip: Buffer.from(ptrZip).toString("base64"), name: `PC ${ctx.next()}` });
+      expect(ptrRes.statusCode).toBe(201);
+      const ptrCompanyId = ptrRes.json().companyId as string;
+      expect((await ctx.db.select().from(skills).where(eq(skills.companyId, ptrCompanyId))).filter((r) => r.name === c.name)).toEqual([]);
+      const [prop] = (await ctx.db.select().from(skillProposals).where(eq(skillProposals.companyId, ptrCompanyId))).filter((p) => p.name === c.name);
+      expect(prop).toBeTruthy();
+      sameAsUpstream(Object.fromEntries(prop!.files.map((f) => [f.path, Buffer.from(f.content, "base64")])), c);
+      await ctx.built.skillProposals.decide(ptrCompanyId, prop!.id, SKILL_ADD, "owner");
+      sameAsUpstream((await stored(ptrCompanyId, c.name)).files, c);
+
+      // Vendored (--expand-referenced-skills): stored directly, byte-for-byte.
+      const venZip = zipSync({ ...Object.fromEntries(Object.entries(base).map(([k, v]) => [k, strToU8(v)])), ...Object.fromEntries(Object.entries(up).map(([p, b]) => [`skills/${c.repo}/${c.name}/${p}`, new Uint8Array(b)])) });
+      const venRes = await ctx.req("POST", "/api/companies/import", { zip: Buffer.from(venZip).toString("base64"), name: `PC ${ctx.next()}` });
+      expect(venRes.statusCode).toBe(201);
+      sameAsUpstream((await stored(venRes.json().companyId, c.name)).files, c);
     });
   }
 });
 
 describe("imports keep the security review and the owner's decision (BOS-3613 step 5)", () => {
-  it("every imported skill is listed as added by the owner, not reviewed, and an agent's proposal still goes to review", async () => {
+  it("vendored skills are listed as added by the owner, pointed skills wait for review/decision, and an agent's proposal still goes to review", async () => {
     const c = CASES[0]!;
     const pointer = ["---", `name: "${c.name}"`, `description: "x"`, "metadata:", "  sources:", '    - kind: "github-dir"', `      repo: "${c.repo}"`, `      path: "${c.dir}"`, `      commit: "${SHA}"`, "---", ""].join("\n");
-    // A package can't claim a skill is built in or reviewed: skills.json asks for "builtin", the importer stores it as an upload.
+    // A package can't claim a skill is built in or reviewed: vendored skills come in as owner uploads; pointed skills go through skillProposals.
     const zip = zipSync({
       "COMPANY.md": strToU8('---\nname: "PC"\n---\nX.\n'),
       "agents/boss/AGENTS.md": strToU8(`---\nname: "Boss"\nskills:\n  - "${c.repo}/${c.name}"\n---\nRun it.\n`),
@@ -153,10 +164,14 @@ describe("imports keep the security review and the owner's decision (BOS-3613 st
     });
     const res = await ctx.req("POST", "/api/companies/import", { zip: Buffer.from(zip).toString("base64"), name: `Review ${ctx.next()}` });
     expect(res.statusCode).toBe(201);
-    const list = (await ctx.req("GET", `/api/companies/${res.json().companyId}/skills`)).json() as Array<{ name: string; source: string; addedByOwner: boolean; hasInstructions: boolean }>;
+    const companyId = res.json().companyId as string;
+    const list = (await ctx.req("GET", `/api/companies/${companyId}/skills`)).json() as Array<{ name: string; source: string; addedByOwner: boolean; hasInstructions: boolean }>;
     const imported = list.filter((s) => s.source !== "builtin");
-    expect(imported.map((s) => s.name).sort()).toEqual(["own", "writing-plans"]);
-    for (const s of imported) expect(s).toMatchObject({ addedByOwner: true, hasInstructions: true });
+    expect(imported.map((s) => s.name)).toEqual(["own"]);
+    expect(imported[0]).toMatchObject({ addedByOwner: true, hasInstructions: true });
+    // Pointed skill is held in skillProposals until approved; not in skills yet.
+    const [ptrProp] = await ctx.db.select().from(skillProposals).where(eq(skillProposals.companyId, companyId));
+    expect(ptrProp).toMatchObject({ name: "writing-plans", reviewRequired: true, status: "awaiting_owner" });
     // The agent path is unchanged: a proposal is held for the owner's decision (this company names no Security Reviewer,
     // so it goes straight to the owner, BOS-3260) and nothing is installed until they decide.
     const pco = await ctx.company();

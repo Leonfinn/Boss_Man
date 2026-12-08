@@ -138,8 +138,12 @@ export type Package = {
   pointedSkills: Array<{ name: string; folder: string; description: string; pointer: SkillPointer; meta: z.infer<typeof SkillMeta> | null }>;
   /** BOS-3613: one line per skill left out (no instructions, or its source couldn't be read), for the preview and the checklist. */
   skillsLeftOut: string[];
-  /** BOS-3613: skills fetched from their source on the way in. */
-  skillsFetched: Array<{ name: string; url: string }>;
+  /**
+   * BOS-3613: skills fetched from their source pointers on the way in. They are never inserted directly into
+   * `skills` or given to agents: the import routes each through `skillProposals.proposeImported` so it goes
+   * through security review and the owner's decision first.
+   */
+  fetchedSkills: Array<{ name: string; folder: string; description: string; files: SkillFile[]; bytes: number; sourceUrl: string; sourceRef: string; agents: string[] }>;
   projects: Array<z.infer<typeof Project> & { slug: string }>;
   plan: z.infer<typeof Plan>;
   toolServers: Array<z.infer<typeof ToolServer>>;
@@ -346,7 +350,7 @@ export function readPackage(zip: Uint8Array): Package {
     skills: pkgSkills,
     pointedSkills,
     skillsLeftOut,
-    skillsFetched: [],
+    fetchedSkills: [],
     projects: pkgProjects,
     plan: parse(Plan, json("plan.json") ?? {}, "plan.json"),
     toolServers: parse(z.array(ToolServer).max(100), json("tool-servers.json") ?? [], "tool-servers.json"),
@@ -363,57 +367,107 @@ type SkillReader = Pick<ReturnType<typeof skillsService>, "readGitHub" | "fetchB
 
 /**
  * BOS-3613: reads each pointed-at skill from its source, at the pinned commit when the pointer has one (the Agent
- * Companies spec's resolution rule), into `pkg.skills` as a linked skill. One whose source can't be read, holds no
+ * Companies spec's resolution rule), into `pkg.fetchedSkills` so the import can route each through security review
+ * and owner decision (never straight into `skills` or `agentSkills`). One whose source can't be read, holds no
  * instructions, or would take an agent over its skills allowance stays out and is named in `pkg.skillsLeftOut`, so one
- * bad pointer never fails the whole import. No company exists yet, so no git token is used: public sources only.
- * Before this, Boss Man stored the empty pointer itself, and ~50 HolidayHours skills showed "No instructions".
+ * bad pointer never fails the whole import. Bounded concurrency and an overall time budget keep large imports from
+ * hanging past proxy timeouts, and a GitHub 429 rate limit short-circuits remaining GitHub pointers.
  */
-export async function fetchPointedSkills(pkg: Package, reader: SkillReader) {
+export async function fetchPointedSkills(pkg: Package, reader: SkillReader, opts: { concurrency?: number; budgetMs?: number } = {}) {
   const cache = new Map<string, Promise<unknown>>(); // lost on restart, harmless: one import call's GitHub answers
   const held = new Map<string, number>(); // agent slug → bytes of skills held; local to this call
   for (const s of pkg.skills) for (const slug of s.meta?.agents ?? []) held.set(slug, (held.get(slug) ?? 0) + s.bytes);
-  for (const p of pkg.pointedSkills) {
-    const from = pointerUrl(p.pointer);
-    const out = (why: string) => void pkg.skillsLeftOut.push(`The skill ${p.name} was left out: skills/${p.folder}/SKILL.md holds only a pointer to ${from}, and ${why} Add it from that link on the Skills page.`);
-    try {
-      let files: SkillFile[];
-      let sourceRef: string;
-      const gh = p.pointer.kind === "github" ? await reader.readGitHub(from, p.pointer.commit ?? undefined, undefined, cache) : null;
-      if (gh) {
-        // readGitHub names each skill by the same tree link the pointer gives, so the pointed folder is an exact match.
-        const hit = gh.found.find((f) => f.url === from);
-        if (!hit) {
-          out(`that source has no single skill there.`);
+
+  const concurrency = Math.max(1, opts.concurrency ?? 5);
+  const budgetMs = opts.budgetMs ?? 60_000;
+  const deadline = Date.now() + budgetMs;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), budgetMs);
+  let githubRateLimited: string | null = null;
+
+  type Outcome =
+    | { ok: true; files: SkillFile[]; bytes: number; description: string; sourceUrl: string; sourceRef: string }
+    | { ok: false; why: string };
+  const outcomes = new Array<Outcome>(pkg.pointedSkills.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= pkg.pointedSkills.length) return;
+      const p = pkg.pointedSkills[idx]!;
+      const from = pointerUrl(p.pointer);
+      if (ac.signal.aborted || Date.now() >= deadline) {
+        outcomes[idx] = { ok: false, why: "reading it timed out (the import's time limit was reached)." };
+        continue;
+      }
+      if (p.pointer.kind === "github" && githubRateLimited) {
+        outcomes[idx] = { ok: false, why: `reading it failed: ${githubRateLimited}` };
+        continue;
+      }
+      try {
+        let files: SkillFile[];
+        let sourceRef: string;
+        const gh = p.pointer.kind === "github" ? await reader.readGitHub(from, p.pointer.commit ?? undefined, undefined, cache, { exactDir: true, signal: ac.signal }) : null;
+        if (gh) {
+          // readGitHub names each skill by the same tree link the pointer gives, so the pointed folder is an exact match.
+          const hit = gh.found.find((f) => f.url === from);
+          if (!hit) {
+            outcomes[idx] = { ok: false, why: "that source has no single skill there." };
+            continue;
+          }
+          files = normalise(hit.files).files;
+          sourceRef = gh.commit;
+        } else {
+          const bytes = await reader.fetchBytes(from, undefined, ac.signal);
+          files = normalise([{ path: "SKILL.md", content: bytes.toString("base64") }]).files;
+          sourceRef = `sha256:${sha256(bytes)}`;
+        }
+        if (noInstructionsReason(files)) {
+          outcomes[idx] = { ok: false, why: "the SKILL.md there has no instructions either." };
           continue;
         }
-        files = normalise(hit.files).files;
-        sourceRef = gh.commit;
-      } else {
-        const bytes = await reader.fetchBytes(from);
-        files = normalise([{ path: "SKILL.md", content: bytes.toString("base64") }]).files;
-        sourceRef = `sha256:${sha256(bytes)}`;
+        const bytes = files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
+        const md = parseSkillMd(Buffer.from(files[0]!.content, "base64").toString("utf8"));
+        outcomes[idx] = { ok: true, files, bytes, description: (md.description ?? p.description).slice(0, 1024), sourceUrl: pointerUrl(p.pointer, "branch"), sourceRef };
+      } catch (err) {
+        if (err instanceof SkillError) {
+          if (p.pointer.kind === "github" && err.status === 429 && !githubRateLimited) githubRateLimited = err.message;
+          outcomes[idx] = { ok: false, why: `reading it failed: ${err.message}` };
+        } else if (ac.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          outcomes[idx] = { ok: false, why: "reading it timed out (the import's time limit was reached)." };
+        } else {
+          outcomes[idx] = { ok: false, why: "reading it failed unexpectedly." };
+        }
       }
-      if (noInstructionsReason(files)) {
-        out("the SKILL.md there has no instructions either.");
-        continue;
-      }
-      const bytes = files.reduce((n, f) => n + Buffer.from(f.content, "base64").length, 0);
-      const over = (p.meta?.agents ?? []).find((slug) => (held.get(slug) ?? 0) + bytes > LIMITS.perAgentBytes);
-      if (over) {
-        out(`with it ${pkg.agents.find((a) => a.slug === over)?.name ?? over}'s skills would come to more than ${LIMITS.perAgentBytes / 1024 / 1024} MB.`);
-        continue;
-      }
-      for (const slug of p.meta?.agents ?? []) held.set(slug, (held.get(slug) ?? 0) + bytes);
-      const md = parseSkillMd(Buffer.from(files[0]!.content, "base64").toString("utf8"));
-      const sourceUrl = pointerUrl(p.pointer, "branch");
-      pkg.skills.push({ name: p.name, folder: p.folder, description: (md.description ?? p.description).slice(0, 1024), files, bytes, meta: { name: p.name, agents: [], ...p.meta, source: "link", sourceUrl, sourceRef } });
-      pkg.skillsFetched.push({ name: p.name, url: sourceUrl });
-    } catch (err) {
-      if (!(err instanceof SkillError)) throw err;
-      out(`reading it failed: ${err.message}`);
     }
   }
-  // Every pointer is settled now: fetched into `skills`, or named in `skillsLeftOut`.
+
+  try {
+    await Promise.all(Array.from({ length: Math.min(concurrency, pkg.pointedSkills.length) }, () => worker()));
+  } finally {
+    clearTimeout(timer);
+  }
+
+  for (let i = 0; i < pkg.pointedSkills.length; i++) {
+    const p = pkg.pointedSkills[i]!;
+    const from = pointerUrl(p.pointer);
+    const out = (why: string) => void pkg.skillsLeftOut.push(`The skill ${p.name} was left out: skills/${p.folder}/SKILL.md holds only a pointer to ${from}, and ${why} Add it from that link on the Skills page.`);
+    const r = outcomes[i];
+    if (!r || !r.ok) {
+      out(r?.why ?? "reading it failed.");
+      continue;
+    }
+    const agentsList = p.meta?.agents ?? [];
+    const over = agentsList.find((slug) => (held.get(slug) ?? 0) + r.bytes > LIMITS.perAgentBytes);
+    if (over) {
+      out(`with it ${pkg.agents.find((a) => a.slug === over)?.name ?? over}'s skills would come to more than ${LIMITS.perAgentBytes / 1024 / 1024} MB.`);
+      continue;
+    }
+    for (const slug of agentsList) held.set(slug, (held.get(slug) ?? 0) + r.bytes);
+    pkg.fetchedSkills.push({ name: p.name, folder: p.folder, description: r.description, files: r.files, bytes: r.bytes, sourceUrl: r.sourceUrl, sourceRef: r.sourceRef, agents: agentsList });
+  }
+  // Every pointer is settled now: fetched into `fetchedSkills` (for proposal/review), or named in `skillsLeftOut`.
   pkg.pointedSkills = [];
 }
 
@@ -422,10 +476,9 @@ function skillLines(pkg: Package, when: "preview" | "done") {
   return [
     // Pointers not read (an apply with no fetchPointedSkills first) are named, never dropped silently.
     ...(pkg.pointedSkills.length && when === "done" ? [`Left out, because the package held only a pointer to their source and it wasn't read: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}. Add each from its link on the Skills page.`] : []),
-    ...(pkg.pointedSkills.length && when === "preview" ? [`${pkg.pointedSkills.length} skill${pkg.pointedSkills.length === 1 ? " holds" : "s hold"} only a pointer to ${pkg.pointedSkills.length === 1 ? "its" : "their"} source, not ${pkg.pointedSkills.length === 1 ? "its" : "their"} instructions (the export left third-party skills out). Boss Man reads each from that source when you import: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}.`] : []),
-    ...(pkg.skillsFetched.length ? [`${pkg.skillsFetched.length} skill${pkg.skillsFetched.length === 1 ? " was" : "s were"} read from ${pkg.skillsFetched.length === 1 ? "its" : "their"} source, because the package held only a pointer: ${pkg.skillsFetched.map((s) => s.name).join(", ")}. Like every imported skill, ${pkg.skillsFetched.length === 1 ? "it was" : "they were"} added by you and not security-reviewed.`] : []),
+    ...(pkg.pointedSkills.length && when === "preview" ? [`${pkg.pointedSkills.length} skill${pkg.pointedSkills.length === 1 ? " holds" : "s hold"} only a pointer to ${pkg.pointedSkills.length === 1 ? "its" : "their"} source, not ${pkg.pointedSkills.length === 1 ? "its" : "their"} instructions (the export left third-party skills out). Boss Man reads each from that source when you import and sends it for security review and your decision before any agent gets it: ${pkg.pointedSkills.map((p) => `${p.name} (${pointerUrl(p.pointer)})`).join(", ")}.`] : []),
     ...pkg.skillsLeftOut,
-    ...pkg.skills.map((s) => needsLine(s.name, s.files)).filter((l): l is string => !!l),
+    ...[...pkg.skills, ...pkg.fetchedSkills].map((s) => needsLine(s.name, s.files)).filter((l): l is string => !!l),
   ];
 }
 
@@ -537,8 +590,8 @@ export async function previewPackage(db: Db, pkg: Package, name = pkg.company.na
     templates: templateChoices(),
     skills: [
       ...pkg.skills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: s.files.map((f) => f.path).filter((p) => SCRIPT.test(p)) })),
-      // BOS-3613: read from their source at import; their scripts aren't known until then.
-      ...pkg.pointedSkills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, scripts: [] as string[], fetchedFrom: pointerUrl(s.pointer) })),
+      // BOS-3613: read from their source at import and sent through review; scripts aren't known yet, so leave `scripts` out rather than claiming `[]`.
+      ...pkg.pointedSkills.map((s) => ({ name: s.name, renamedFrom: s.name !== s.folder ? s.folder : null, description: s.description, fetchedFrom: pointerUrl(s.pointer) })),
     ],
     secrets: pkg.secrets.map((s) => ({ name: s.name, envName: s.envName, agents: s.agents })),
     // Each tool server and the host:port the runner's network guard would let through for it (null: none it can allow).
@@ -575,6 +628,13 @@ function remapPolicy(policy: unknown, ids: Map<string, string>, marks: Partial<R
   return r.success ? normalisePolicyMarked(r.data, marks) : DEFAULT_REVIEW_POLICY;
 }
 
+/** Cheap DB preconditions checked before any external pointer fetches or writes (BOS-3613). */
+export async function checkImportPreconditions(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null } = {}) {
+  const name = opts.name?.trim() || pkg.company.name;
+  if (opts.fundingSourceId && !(await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId))).length) throw new ImportError(400, "No such funding source.");
+  if ((await db.select({ id: companies.id }).from(companies).where(eq(companies.name, name))).length) throw new ImportError(409, `There's already a company called ${name}. Pick another name.`);
+}
+
 /** Creates the package as a new company in one transaction. Every agent starts paused. */
 export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; fundingSourceId?: string | null; allowStackServices?: boolean; /** BOS-3268: agent name → template id or "keep", for agents from another tool; no entry takes the suggestion. */ templates?: Record<string, string> } = {}) {
   const name = opts.name?.trim() || pkg.company.name;
@@ -606,8 +666,7 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     throw new ImportError(400, `Project git address${onStackGit.length > 1 ? "es" : ""} ${onStackGit.map((p) => `"${p.name}" (${gitHostAddress(p.repoUrl!) ?? p.repoUrl})`).join(", ")} point${onStackGit.length > 1 ? "" : "s"} at Boss Man's own services or a private-network address, which could give the company's runner a direct path to them. Tick the box to allow ${onStackGit.length > 1 ? "them" : "it"}, or remove ${onStackGit.length > 1 ? "them" : "it"} from the package.`);
   // Trust a package's git host for private only when the preview flagged it, the owner ticked, and it really resolves private.
   const gitTrust = await Promise.all(pkg.projects.map(async (p, i) => ticked && gitFlags[i] === true && !!p.repoUrl && (await allowsPrivate(p.repoUrl))));
-  if (opts.fundingSourceId && !(await db.select({ id: fundingSources.id }).from(fundingSources).where(eq(fundingSources.id, opts.fundingSourceId))).length) throw new ImportError(400, "No such funding source.");
-  if ((await db.select({ id: companies.id }).from(companies).where(eq(companies.name, name))).length) throw new ImportError(409, `There's already a company called ${name}. Pick another name.`);
+  await checkImportPreconditions(db, pkg, opts);
   // BOS-2242: the company's own settings, screened the same way as for the preview.
   const companySettings = await screenSettings(db, pkg.settings, pkg.agents);
   // BOS-3464: the watchdog's limits from the package, screened like the other safeguards.
@@ -873,7 +932,15 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
       "Every imported agent is paused: check its model and instructions, then unpause it.",
       ...tightened,
     ];
-    return { companyId, name, agentIds: [...agentId.values()], wikiPageIds: pages.map((p) => p.id), checklist, notesCame: pkg.agentNotes.keep.length, notesSkipped: pkg.agentNotes.skipped };
+    const fetchedSkills = pkg.fetchedSkills.map((s) => ({
+      name: s.name,
+      folder: s.folder,
+      sourceUrl: s.sourceUrl,
+      sourceRef: s.sourceRef,
+      files: s.files,
+      agentIds: s.agents.map((slug) => agentId.get(slug)).filter((x): x is string => !!x),
+    }));
+    return { companyId, name, agentIds: [...agentId.values()], wikiPageIds: pages.map((p) => p.id), checklist, notesCame: pkg.agentNotes.keep.length, notesSkipped: pkg.agentNotes.skipped, fetchedSkills };
   });
 }
 

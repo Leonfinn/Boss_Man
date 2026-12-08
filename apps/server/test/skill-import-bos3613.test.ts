@@ -9,8 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { skills } from "../src/db/schema.js";
-import { eq } from "drizzle-orm";
+import { agentSkills, agents, skillProposals, skills } from "../src/db/schema.js";
+import { and, eq } from "drizzle-orm";
+import { SKILL_ADD } from "../src/services/decisions.js";
 import { fetchPointedSkills, previewPackage, readPackage } from "../src/services/company-import.js";
 import { LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, skillInstructions, skillNeeds, skillPointer, SkillError, type SkillFile } from "../src/services/skills.js";
 
@@ -174,22 +175,25 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
     expect(pkg.skillsLeftOut).toEqual(["The skill blank was left out: skills/blank/SKILL.md has a name and description but no instructions, so it would do nothing when loaded."]);
   });
 
-  it("previews which skills will be read from their source", async () => {
+  it("previews which skills will be read from their source without claiming scripts: []", async () => {
     const { db } = await setup();
     const pre = await previewPackage(db, readPackage(paperclipZip()));
     expect(pre.counts.skills).toBe(3);
-    expect(pre.skills.find((s) => s.name === "writing-plans")).toMatchObject({ fetchedFrom: `https://github.com/example-org/superpowers/tree/${PIN}/skills/writing-plans` });
+    const wp = pre.skills.find((s) => s.name === "writing-plans");
+    expect(wp).toMatchObject({ fetchedFrom: `https://github.com/example-org/superpowers/tree/${PIN}/skills/writing-plans` });
+    expect(wp).not.toHaveProperty("scripts");
     expect(pre.warnings).toEqual(expect.arrayContaining([expect.stringContaining("2 skills hold only a pointer to their source"), expect.stringContaining("The skill blank was left out")]));
   });
 
-  it("reads each pointer at its pinned commit, one tree per repository, with every file of the folder", async () => {
+  it("reads each pointer at its pinned commit into fetchedSkills (never directly into pkg.skills), one tree per repository", async () => {
     const pkg = readPackage(paperclipZip());
     const { built } = await setup();
     await fetchPointedSkills(pkg, built.skills);
-    const wp = pkg.skills.find((s) => s.name === "writing-plans")!;
+    expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
+    const wp = pkg.fetchedSkills.find((s) => s.name === "writing-plans")!;
     expect(wp.files.map((f) => f.path)).toEqual(["SKILL.md", "plan-template.md"]);
     expect(skillInstructions(wp.files).body).toContain("Step two after a rule.");
-    expect(wp.meta).toMatchObject({ source: "link", sourceUrl: "https://github.com/example-org/superpowers/tree/main/skills/writing-plans", sourceRef: PIN, agents: ["boss"] });
+    expect(wp).toMatchObject({ sourceUrl: "https://github.com/example-org/superpowers/tree/main/skills/writing-plans", sourceRef: PIN, agents: ["boss"] });
     // Pinned: no branch lookup, and one tree read per repository.
     expect(asked.filter((u) => u.includes("/commits/"))).toEqual([]);
     expect(asked.filter((u) => u.includes("/git/trees/"))).toHaveLength(2);
@@ -201,6 +205,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
     const { built } = await setup((async () => new Response("down", { status: 404 })) as typeof fetch);
     await fetchPointedSkills(pkg, built.skills);
     expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
+    expect(pkg.fetchedSkills).toEqual([]);
     expect(pkg.skillsLeftOut).toEqual(expect.arrayContaining([expect.stringMatching(new RegExp(`^The skill writing-plans was left out: skills/writing-plans/SKILL\\.md holds only a pointer to https://github\\.com/example-org/superpowers/tree/${PIN}/skills/writing-plans, and reading it failed: Nothing found at that link`))]));
   });
 
@@ -215,26 +220,139 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
     } finally {
       LIMITS.perAgentBytes = was;
     }
-    expect(pkg.skills.map((s) => s.name).sort()).toEqual(["ai-seo", "seo-geo"]);
+    expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
+    expect(pkg.fetchedSkills.map((s) => s.name)).toEqual(["seo-geo"]);
     expect(pkg.skillsLeftOut).toEqual(expect.arrayContaining([expect.stringMatching(/^The skill writing-plans was left out: .* with it Boss's skills would come to more than /)]));
   });
 
-  it("imports through the route: every stored skill has instructions, and the checklist says what happened", async () => {
-    const { db, req } = await setup();
+  it("imports through the route: pointed skills wait for approval and no agent holds them until approved", async () => {
+    const { db, req, built } = await setup();
     const res = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64") });
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
+    // Only vendored skills are stored immediately; pointed skills wait in skillProposals.
     const rows = await db.select().from(skills).where(eq(skills.companyId, companyId));
-    expect(rows.map((r) => r.name).sort()).toEqual(["ai-seo", "seo-geo", "writing-plans"]);
-    for (const r of rows) expect(skillInstructions(r.files).empty).toBe(false);
-    expect(rows.find((r) => r.name === "writing-plans")).toMatchObject({ source: "link", sourceRef: PIN });
+    expect(rows.map((r) => r.name)).toEqual(["ai-seo"]);
+    const [boss] = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    const heldBefore = await db.select().from(agentSkills).where(eq(agentSkills.agentId, boss!.id));
+    expect(heldBefore).toHaveLength(1); // only ai-seo
+    const props = await db.select().from(skillProposals).where(eq(skillProposals.companyId, companyId));
+    expect(props.map((p) => p.name).sort()).toEqual(["seo-geo", "writing-plans"]);
     expect(checklist).toEqual(
       expect.arrayContaining([
-        expect.stringContaining("2 skills were read from their source, because the package held only a pointer: seo-geo, writing-plans"),
+        expect.stringContaining("2 skills were fetched from their source pointers and are waiting for your decision before any agent gets them: seo-geo, writing-plans"),
         expect.stringContaining("The skill blank was left out"),
         "Check seo-geo before agents use it: its steps use files that aren't in its folder (scripts/crawl_site.py), so those steps will fail.",
       ]),
     );
+    // Approving writing-plans installs it with its full body and gives it to Boss.
+    const wpProp = props.find((p) => p.name === "writing-plans")!;
+    await built.skillProposals.decide(companyId, wpProp.id, SKILL_ADD, "owner");
+    const [installedWp] = await db.select().from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, "writing-plans")));
+    expect(installedWp).toMatchObject({ source: "link", sourceRef: PIN });
+    expect(skillInstructions(installedWp!.files).empty).toBe(false);
+    const heldAfter = await db.select().from(agentSkills).where(eq(agentSkills.agentId, boss!.id));
+    expect(heldAfter).toHaveLength(2);
+  });
+
+  it("routes pointed skills through security review when the imported company has a project and reviewer", async () => {
+    // A Boss Man export package with a project, a CEO, and a pointed skill assigned to the CEO.
+    const zip = zipSync(
+      Object.fromEntries(
+        Object.entries({
+          "manifest.json": JSON.stringify({ format: "bossman-company/1" }),
+          "company.json": JSON.stringify({ name: "Review Co" }),
+          "agents/ceo/agent.json": JSON.stringify({ name: "Chief", role: "ceo", agentKind: "claude" }),
+          "projects/main/project.json": JSON.stringify({ name: "Main", columns: [{ name: "Backlog", systemState: "backlog" }, { name: "Ready", systemState: "ready" }, { name: "In progress", systemState: "in_progress" }, { name: "Blocked", systemState: "blocked" }, { name: "Review", systemState: "review" }, { name: "Done", systemState: "done" }] }),
+          "skills.json": JSON.stringify([{ name: "writing-plans", agents: ["ceo"] }]),
+          "skills/writing-plans/SKILL.md": stub("writing-plans", "example-org/superpowers", "skills/writing-plans"),
+        }).map(([p, t]) => [p, strToU8(t)]),
+      ),
+    );
+    const { db, req, built } = await setup();
+    const res = await req("POST", "/api/companies/import", { zip: Buffer.from(zip).toString("base64") });
+    expect(res.statusCode).toBe(201);
+    const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
+    expect(checklist).toEqual(expect.arrayContaining([expect.stringContaining("1 skill was fetched from its source pointer and sent for security review before any agent gets it: writing-plans")]));
+    // Not in skills table and not held by CEO while in review.
+    expect(await db.select().from(skills).where(eq(skills.companyId, companyId))).toHaveLength(0);
+    const [ceo] = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    expect(await db.select().from(agentSkills).where(eq(agentSkills.agentId, ceo!.id))).toHaveLength(0);
+    const [prop] = await db.select().from(skillProposals).where(eq(skillProposals.companyId, companyId));
+    expect(prop).toMatchObject({ name: "writing-plans", status: "in_review", reviewBy: "ceo", pinnedRef: PIN });
+    expect(prop!.reviewTicketId).toBeTruthy();
+    // Even after the review verdict, the skill is not held until the owner approves.
+    await built.skillProposals.recordVerdict(companyId, ceo!.id, prop!.id, { bundleHash: prop!.bundleHash, verdict: "recommend", summary: "Safe instructions." });
+    expect(await db.select().from(agentSkills).where(eq(agentSkills.agentId, ceo!.id))).toHaveLength(0);
+    // Owner approves: now installed and given to CEO.
+    await built.skillProposals.decide(companyId, prop!.id, SKILL_ADD, "owner");
+    expect(await db.select().from(agentSkills).where(eq(agentSkills.agentId, ceo!.id))).toHaveLength(1);
+  });
+
+  it("checks cheap import preconditions (duplicate name, bad funding source) before making external GitHub fetches", async () => {
+    const { req } = await setup();
+    await req("POST", "/api/companies", { name: "Holiday Test" });
+    asked.length = 0;
+    const dup = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64") });
+    expect(dup.statusCode).toBe(409);
+    expect(asked).toEqual([]);
+    const badFund = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64"), name: "Fresh Co", fundingSourceId: "00000000-0000-4000-8000-000000000001" });
+    expect(badFund.statusCode).toBe(400);
+    expect(asked).toEqual([]);
+  });
+
+  it("short-circuits remaining GitHub pointers on 429 rate limit, survives malformed JSON, and respects overall time budget", async () => {
+    // 1. 429 short-circuit: second GitHub repo is never requested.
+    let ghCalls = 0;
+    const { built: b429 } = await setup((async () => {
+      ghCalls++;
+      return new Response("rate limited", { status: 429 });
+    }) as typeof fetch);
+    const pkg429 = readPackage(paperclipZip());
+    await fetchPointedSkills(pkg429, b429.skills, { concurrency: 1 });
+    expect(ghCalls).toBe(1);
+    expect(pkg429.skillsLeftOut.filter((l) => l.includes("rate-limiting"))).toHaveLength(2);
+
+    // 2. Malformed JSON (would throw SyntaxError) is caught per pointer instead of failing the whole import.
+    const { built: bBadJson } = await setup((async () => new Response("not-json{{{", { status: 200 })) as typeof fetch);
+    const pkgBad = readPackage(paperclipZip());
+    await fetchPointedSkills(pkgBad, bBadJson.skills);
+    expect(pkgBad.fetchedSkills).toEqual([]);
+    expect(pkgBad.skillsLeftOut.filter((l) => l.includes("couldn't read"))).toHaveLength(2);
+
+    // 3. Overall time budget moves leftover pointers into skillsLeftOut cleanly.
+    const { built: bSlow } = await setup((async (_url: string | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+      })) as typeof fetch);
+    const pkgSlow = readPackage(paperclipZip());
+    await fetchPointedSkills(pkgSlow, bSlow.skills, { budgetMs: 30, concurrency: 2 });
+    expect(pkgSlow.fetchedSkills).toEqual([]);
+    expect(pkgSlow.skillsLeftOut.filter((l) => l.includes("timed out"))).toHaveLength(2);
+  });
+
+  it("repo-root pointer (dir === '') only downloads the root skill and does not over-fetch or hit the 50-skill cap", async () => {
+    const rootRepo: Record<string, string> = { "SKILL.md": SHAPES.innerFrontmatter!, "notes.md": "root note" };
+    for (let i = 0; i < 60; i++) rootRepo[`skills/nested-${i}/SKILL.md`] = `---\nname: nested-${i}\ndescription: d\n---\nNested.\n`;
+    repos["example-org/root-many"] = rootRepo;
+    try {
+      const zip = zipSync(
+        Object.fromEntries(
+          Object.entries({
+            "COMPANY.md": '---\nname: "Root Co"\nschema: "agentcompanies/v1"\n---\nTest.\n',
+            "skills/example-org/root-many/humanizer/SKILL.md": stub("humanizer", "example-org/root-many", ""),
+          }).map(([p, t]) => [p, strToU8(t)]),
+        ),
+      );
+      const { built } = await setup();
+      const pkg = readPackage(zip);
+      await fetchPointedSkills(pkg, built.skills);
+      expect(pkg.fetchedSkills).toHaveLength(1);
+      expect(pkg.fetchedSkills[0]!.files.map((f) => f.path)).toEqual(["SKILL.md", "notes.md"]);
+      expect(asked.some((u) => u.includes("skills/nested-"))).toBe(false);
+    } finally {
+      delete repos["example-org/root-many"];
+    }
   });
 });
 
@@ -294,6 +412,28 @@ describe("the other ways in refuse a SKILL.md with no instructions", () => {
     const { req, built } = await setup();
     const { company, ceo } = (await req("POST", "/api/companies", { name: "P Co" })).json() as { company: { id: string }; ceo: { id: string } };
     await expect(built.skillProposals.propose({ companyId: company.id, byAgentId: ceo.id, source: "draft", files: [file("SKILL.md", empty)], why: "x", agentIds: [ceo.id] })).rejects.toThrow(SkillError);
+  });
+
+  it("copying a body-less skill from another company is refused, and copying a valid skill returns outside-needs notes", async () => {
+    const { req, db } = await setup();
+    const { company: srcCo } = (await req("POST", "/api/companies", { name: "Src Co" })).json() as { company: { id: string } };
+    const { company: dstCo } = (await req("POST", "/api/companies", { name: "Dst Co" })).json() as { company: { id: string } };
+    // Simulate a legacy frontmatter-only row already in Postgres (e.g. HolidayHours).
+    const [emptyRow] = await db
+      .insert(skills)
+      .values({ companyId: srcCo.id, name: "legacy-empty", description: "Old stub.", source: "upload", files: [file("SKILL.md", empty)], sizeBytes: empty.length })
+      .returning();
+    const badCopy = await req("POST", `/api/companies/${dstCo.id}/skills/copy`, { skillId: emptyRow!.id });
+    expect(badCopy.statusCode).toBe(400);
+    expect(badCopy.json().message).toMatch(/^legacy-empty\/SKILL\.md has a name and description but no instructions/);
+    expect(await db.select().from(skills).where(and(eq(skills.companyId, dstCo.id), eq(skills.name, "legacy-empty")))).toHaveLength(0);
+
+    // Valid skill with outside file need copies cleanly and returns notes.
+    const up = await req("POST", `/api/companies/${srcCo.id}/skills`, { from: "upload", files: [{ path: "geo/SKILL.md", content: b64(SHAPES.quoted!) }] });
+    expect(up.statusCode).toBe(201);
+    const okCopy = await req("POST", `/api/companies/${dstCo.id}/skills/copy`, { skillId: up.json()[0].id });
+    expect(okCopy.statusCode).toBe(201);
+    expect(okCopy.json().notes).toEqual(["Check seo-geo before agents use it: its steps use files that aren't in its folder (scripts/geo_check.py), so those steps will fail."]);
   });
 
   it("a Boss Man export, import and copy keep the bytes they were given (no change in shape)", () => {

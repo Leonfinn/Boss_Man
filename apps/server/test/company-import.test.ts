@@ -577,7 +577,7 @@ describe("screenExtras, the pure rule behind the preview and the import (BOS-246
     skills: [],
     pointedSkills: [],
     skillsLeftOut: [],
-    skillsFetched: [],
+    fetchedSkills: [],
     projects: [],
     plan: { objectives: [], features: [] },
     toolServers: [],

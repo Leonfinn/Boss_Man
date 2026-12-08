@@ -137,7 +137,7 @@ export function skillPointer(text: string): SkillPointer | null {
   if (!m) return null;
   let meta: unknown;
   try {
-    meta = parseYaml(m[1]!);
+    meta = parseYaml(m[1]!, { maxAliasCount: 10, logLevel: "silent" });
   } catch {
     return null;
   }
@@ -486,21 +486,22 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   }
 
   /** Fetches an https address: no private hosts (also after each redirect), redirects followed by hand, and the body read with a cap. */
-  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth) {
+  async function fetchOk(url: string, as: "json" | "bytes", maxBytes = LIMITS.bytes, auth?: Auth, signal?: AbortSignal) {
     // Without an injected fetch, downloads go through undici so the connection is pinned to the checked address.
     const doFetch = deps.fetch ?? (undiciFetch as unknown as typeof fetch);
     const agents: Agent[] = [];
     try {
-      return await fetchHops(url, as, maxBytes, auth, doFetch, agents);
+      return await fetchHops(url, as, maxBytes, auth, doFetch, agents, signal);
     } finally {
       for (const a of agents) await a.close().catch(() => {});
     }
   }
 
-  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[]): Promise<unknown> {
+  async function fetchHops(url: string, as: "json" | "bytes", maxBytes: number, auth: Auth | undefined, doFetch: typeof fetch, agents: Agent[], outerSignal?: AbortSignal): Promise<unknown> {
     let res: Response | undefined;
     let at = url;
     for (let hop = 0; hop <= 5; hop++) {
+      if (outerSignal?.aborted) throw new SkillError(504, "The request timed out.");
       const u = new URL(at);
       if (u.protocol !== "https:") throw new SkillError(400, "Only https links are supported.");
       const verdict = await checkHost(u.hostname);
@@ -518,9 +519,11 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         dispatcher = guardDispatcher(u.hostname);
         agents.push(dispatcher);
       }
+      const reqSignal = outerSignal ? AbortSignal.any([AbortSignal.timeout(20_000), outerSignal]) : AbortSignal.timeout(20_000);
       try {
-        res = await doFetch(at, { headers, signal: AbortSignal.timeout(20_000), redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
+        res = await doFetch(at, { headers, signal: reqSignal, redirect: "manual", ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
       } catch {
+        if (outerSignal?.aborted) throw new SkillError(504, "The request timed out.");
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }
       if (token && res.status === 401) {
@@ -573,7 +576,12 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       }
     }
     const body = Buffer.concat(chunks);
-    return as === "json" ? (JSON.parse(body.toString("utf8")) as unknown) : body;
+    if (as !== "json") return body;
+    try {
+      return JSON.parse(body.toString("utf8")) as unknown;
+    } catch {
+      throw new SkillError(502, `${host} sent a reply Boss Man couldn't read.`);
+    }
   }
 
   /**
@@ -607,24 +615,27 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
   /**
    * `cache`: one import that reads many skills of the same repository (a company package's pointers, BOS-3613) passes a
    * map so each repository's commit and tree are asked for once: GitHub allows 60 API calls an hour without a token.
+   * `opts.exactDir`: read only the skill sitting directly at `gh.path` (including `""` for a repo-root SKILL.md), never
+   * discovering or downloading nested skills in the rest of the repository.
    */
-  async function readGitHub(url: string, at?: string, scope?: FetchScope, cache?: Map<string, Promise<unknown>>) {
+  async function readGitHub(url: string, at?: string, scope?: FetchScope, cache?: Map<string, Promise<unknown>>, opts?: { exactDir?: boolean; signal?: AbortSignal }) {
     const gh = parseGitHub(url);
     if (!gh) return null;
     const auth = await authFor(scope);
+    const signal = opts?.signal;
     const api = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
     const once = <T,>(key: string, load: () => Promise<T>): Promise<T> => {
       if (!cache) return load();
       if (!cache.has(key)) cache.set(key, load());
       return cache.get(key) as Promise<T>;
     };
-    const ref = gh.ref ?? (await once(`${api}#default`, async () => ((await fetchOk(api, "json", LIMITS.bytes, auth)) as { default_branch: string }).default_branch));
-    const commit = at ?? (await once(`${api}@${ref}`, async () => ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth)) as { sha: string }).sha));
-    const tree = await once(`${api}^${commit}`, async () => (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean });
+    const ref = gh.ref ?? (await once(`${api}#default`, async () => ((await fetchOk(api, "json", LIMITS.bytes, auth, signal)) as { default_branch: string }).default_branch));
+    const commit = at ?? (await once(`${api}@${ref}`, async () => ((await fetchOk(`${api}/commits/${encodeURIComponent(ref)}`, "json", LIMITS.bytes, auth, signal)) as { sha: string }).sha));
+    const tree = await once(`${api}^${commit}`, async () => (await fetchOk(`${api}/git/trees/${commit}?recursive=1`, "json", LIMITS.bytes, auth, signal)) as { tree: Array<{ path: string; type: string; size?: number }>; truncated?: boolean });
     const under = (p: string) => !gh.path || p === gh.path || p.startsWith(`${gh.path}/`);
     const all = tree.tree.filter((e) => e.type === "blob" && (e.path === "SKILL.md" || e.path.endsWith("/SKILL.md"))).map((e) => e.path.slice(0, -"SKILL.md".length).replace(/\/$/, ""));
     const isClaude = (d: string) => /(^|\/)\.claude\/skills\/[^/]+$/.test(d);
-    let dirs = all.filter((d) => under(`${d ? `${d}/` : ""}SKILL.md`));
+    let dirs = opts?.exactDir ? all.filter((d) => d === gh.path) : all.filter((d) => under(`${d ? `${d}/` : ""}SKILL.md`));
     if (!dirs.length) {
       // Point at where the repository's skills really are, Claude Code's copies first.
       const elsewhere = [...all.filter(isClaude), ...all.filter((d) => !isClaude(d))].slice(0, 5);
@@ -655,7 +666,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       const files: SkillFile[] = [];
       // Eight downloads at a time: big skills have hundreds of files.
       for (let i = 0; i < blobs.length; i += 8) {
-        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes", LIMITS.bytes, auth) as Promise<Buffer>));
+        const batch = await Promise.all(blobs.slice(i, i + 8).map((b) => fetchOk(`https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commit}/${b.path.split("/").map(encodeURIComponent).join("/")}`, "bytes", LIMITS.bytes, auth, signal) as Promise<Buffer>));
         batch.forEach((bytes, j) => files.push({ path: dir ? blobs[i + j]!.path.slice(dir.length + 1) : blobs[i + j]!.path, content: bytes.toString("base64") }));
       }
       found.push({ folder: dir.split("/").at(-1) || gh.repo, files, url: `https://github.com/${gh.owner}/${gh.repo}/tree/${ref}${dir ? `/${dir}` : ""}` });
@@ -715,7 +726,7 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
     readGitHub,
     /** For the proposals flow: the bytes at a non-GitHub link. */
-    fetchBytes: async (url: string, scope?: FetchScope) => fetchOk(url, "bytes", 1_000_000, await authFor(scope, url)) as Promise<Buffer>,
+    fetchBytes: async (url: string, scope?: FetchScope, signal?: AbortSignal) => fetchOk(url, "bytes", 1_000_000, await authFor(scope, url), signal) as Promise<Buffer>,
     save,
 
     async list(companyId: string) {
@@ -774,10 +785,13 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
       if (src.companyId === companyId) throw new SkillError(400, "That skill is already in this company.");
       const [clash] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, src.name)));
       if (clash) throw new SkillError(409, `There's already a skill called ${src.name}.`);
+      // BOS-3613: never copy a body-less skill (such as a legacy frontmatter-only row) into another company.
+      requireInstructions(src.files, `${src.name}/SKILL.md`);
       // Not the pack: the copy is one skill, so a pack's update and give-all don't reach it.
       const { id: _id, companyId: _company, pack: _pack, packUrl: _packUrl, createdAt: _created, ...values } = src;
       const [s] = await db.insert(skills).values({ ...values, companyId, updatedAt: new Date() }).returning({ id: skills.id, name: skills.name });
-      return s!;
+      const note = needsLine(s!.name, src.files);
+      return { ...s!, ...(note ? { notes: [note] } : {}) };
     },
 
     /** One skill with its files; text files are decoded for reading. */
