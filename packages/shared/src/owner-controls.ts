@@ -281,7 +281,7 @@ export const OWNER_CONTROLS = {
   // A Google subscription's card signs in to Google's agy on the runner (BOS-3379).
   Funding: ["Save", "Add funding source", "Add limit", "Edit", "Delete", "Cancel", "Download CSV", "Sign in to Google", "Get a new link", "Send code", "Sign out of Google", "Check now", "Starting", "Sending"],
   // Every stored credential: adding one (the Claude token included), granting and rotating it.
-  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove"],
+  Secrets: ["Revoke", "Rotate", "Delete", "Check with Claude", "Check", "Remove", "Save end date"],
   // The "What this shows" card's button when there is too little data (BOS-1937).
   Workflow: ["Show the last …", "Download CSV", "Retry"],
   // The Spend page (BOS-2194). Its period and split choices are built from lists, so only the CSV button is listed.
@@ -495,7 +495,7 @@ export const OWNER_FIELDS = {
     "Code from Google",
   ],
   // "Add" is the kind of credential to add (Claude token, GitHub token, Other…). "Ends on" is the token's own end date (BOS-2825).
-  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "Rotate: new value"],
+  Secrets: ["Add", "Value", "Name", "Variable name", "Ends on", "This secret expires", "Rotate: new value"],
   Workflow: ["Show each agent"],
 } as const satisfies Partial<Record<OwnerScreen, readonly string[]>>;
 
