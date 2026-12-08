@@ -10,7 +10,7 @@ import { EVENT_WATCH_DAYS, EVENT_WATCH_NOT_OBSERVED, eventWatchPhrase, checkTick
 import type { Db } from "../db/client.js";
 import { activity, agents, checkTicketLinks, companies, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { openCardIds, WorkError } from "./ticket-links.js";
+import { blockedHolds, openBlockers, openCardIds, WorkError } from "./ticket-links.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import type { workService } from "./work.js";
@@ -171,8 +171,9 @@ const fitTitle = (s: string) => (s.length > TITLE_MAX ? `${s.slice(0, TITLE_MAX 
  * holds its merge ("Passed, held"). Nothing needs that link: the report-back reads checksTicketId, the done gate reads
  * closableChecks, and reportCheckTicket wakes the build's assignee.
  *
- * The check is created unassigned and the assignee is written after it is Blocked, so the assignee isn't woken for a
- * ticket that can't start; the waits-on release wakes them when the build merges.
+ * The check is created unassigned and the assignee is written after the waits-on link, so the assignee isn't woken for a
+ * ticket that can't start; the waits-on release wakes them when the build merges. BOS-3886: an unmerged build's check
+ * waits in Backlog, not Blocked.
  */
 export async function openLongWatchChecks(db: Db, work: Work, buildId: string, opts: { byAgentId: string | null; assigneeAgentId?: string | null; suggested?: string | null; allAfterMerge?: boolean }): Promise<LongWatchCheck[]> {
   const [row] = await db.select({ t: tickets, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, buildId));
@@ -221,8 +222,9 @@ export async function openLongWatchChecks(db: Db, work: Work, buildId: string, o
     await db.update(tickets).set({ checksTicketId: t.id, checksCriterion: n }).where(eq(tickets.id, c.id));
     // BOS-3016: on a merged build "until merged" is already over, so the check would start before go-live; wait for its close.
     await work.addDependency(c.id, { ticketId: t.id, until: merged ? "done" : "merged", untilReason: merged ? "A merged build's check starts only when the build closes." : undefined }, opts.byAgentId);
-    // DR-080: a build not merged yet is a real blocker (Blocked, with the waits-on link); a merged one makes this a watch.
-    await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: merged ? "watching" : "blocked", reason: merged ? `Boss Man: ${ref} has merged, so this check is watching` : `Boss Man: waits on ${ref}'s merge`, now: new Date() });
+    // DR-080: a merged build makes this a watch. BOS-3886: a build not merged yet leaves it in Backlog with its waits-on link
+    // (waiting work belongs in Backlog, not Blocked); the release sweep moves it on when the build merges.
+    if (merged) await systemMoveTicket(db, { ticketId: c.id, from: ["backlog"], to: "watching", reason: `Boss Man: ${ref} has merged, so this check is watching`, now: new Date() });
     // BOS-2934: never opened with no assignee: the one named, else the build's own (BOS-2886 and BOS-2888 had nobody).
     const assignee = opts.assigneeAgentId ?? t.assigneeAgentId;
     if (assignee) await db.update(tickets).set({ assigneeAgentId: assignee }).where(eq(tickets.id, c.id));
@@ -306,6 +308,39 @@ export async function splitStuckWatches(db: Db, work: Work, opts: { log?: (line:
     touched.push({ ticketId: t.id, ref, checks });
   }
   return touched;
+}
+
+/**
+ * BOS-3886, the one-time pass: check tickets (a check's own checksTicketId and checksCriterion) that earlier code left in
+ * Blocked while they only wait on another ticket (the build's merge or close) go to Backlog, where waiting work belongs
+ * (24 of them on 6 Dec 2026). Left alone: one with any other hold (a "blocked until" date, an open card, an engagement),
+ * and one whose build has merged (it is a watch, DR-080). Once per ticket, keyed on an activity row, so a check someone
+ * puts back in Blocked by hand is not moved again. The waits-on link stays; the release sweep moves it on as before.
+ * Returns the tickets moved.
+ */
+export async function parkWaitingChecks(db: Db, opts: { log?: (line: string) => void } = {}): Promise<string[]> {
+  const rows = await db
+    .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, prefix: companies.ticketPrefix, parentId: tickets.checksTicketId })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.systemState, "blocked"), isNotNull(tickets.checksTicketId), isNotNull(tickets.checksCriterion), isNull(tickets.mergeCommit), isNull(tickets.blockedUntil), isNull(tickets.goLiveWait)));
+  const moved: string[] = [];
+  for (const r of rows) {
+    const key = `check-waits-in-backlog:${r.id}`;
+    const [done] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.ticketId, r.id), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
+    if (done) continue;
+    const holds = await blockedHolds(db, r.id);
+    if (!holds.length || holds.some((h) => h.kind !== "blocker")) continue;
+    if ((await openBlockers(db, r.id)).some((b) => b.kind !== "ticket")) continue;
+    const [parent] = r.parentId ? await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, r.parentId)) : [];
+    if (parent?.mergeCommit) continue;
+    const t = await systemMoveTicket(db, { ticketId: r.id, from: ["blocked"], to: "backlog", reason: "Boss Man: a check that only waits on another ticket waits in Backlog", now: new Date() });
+    if (!t) continue;
+    await record(db, { companyId: r.companyId, ticketId: r.id, kind: "watchdog", summary: "Moved from Blocked to Backlog: it only waits on another ticket, and its waits-on link is kept.", detail: { key } });
+    opts.log?.(`one-time check move to backlog:${ticketRef(r.prefix, r.number) ?? r.id} (${r.id})`);
+    moved.push(r.id);
+  }
+  return moved;
 }
 
 /** BOS-2863: true when a watch phrase names a future event and no duration (those keep the assignee's own report). */

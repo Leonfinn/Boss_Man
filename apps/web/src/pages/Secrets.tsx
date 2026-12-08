@@ -205,7 +205,7 @@ export function Secrets({ companies, companyId, onChanged }: { companies: Compan
     <>
       <header className="page-head">
         <div>
-          <h1>Secrets</h1>
+          <h2>Secrets</h2>
           <p className="sub">Every stored credential, who gets it, and when it was used. Values are encrypted and never shown.</p>
         </div>
       </header>

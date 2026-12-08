@@ -14,7 +14,7 @@ import { fail } from "./mcp-common.js";
  * Keep these lists to what cannot store or send text: when unsure, leave it out (a wrongly checked read costs nothing).
  */
 const READ_TOOLS: ReadonlySet<string> = new Set([
-  "agent_instructions", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
+  "agent_instructions", "agent_setup", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
   "server_status", "sizing_guide", "tickets", "whats_new", "permission_report", "company_settings", "merge_line_records", "workflow_scorecard",
 ]);
 const READ_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
