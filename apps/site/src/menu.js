@@ -8,6 +8,7 @@
     var header = document.querySelector(".top");
     var btn = document.querySelector(".menu");
     if (header && btn) {
+      var nav = header.querySelector("nav");
       var set = function (open) {
         header.classList.toggle("open", open);
         btn.setAttribute("aria-expanded", String(open));
@@ -22,6 +23,23 @@
           btn.focus();
         }
       });
+      // The menu is a panel: it closes when focus leaves it, so it never sits open over the page with focus somewhere
+      // else. Tabbing past the last link closes it and lets focus carry on into the page, as if there were no panel.
+      document.addEventListener("focusin", function (e) {
+        if (!header.classList.contains("open")) return;
+        if (e.target === btn || header.contains(e.target)) return;
+        set(false);
+      });
+      document.addEventListener("pointerdown", function (e) {
+        if (header.classList.contains("open") && !header.contains(e.target)) set(false);
+      });
+      if (nav) {
+        nav.addEventListener("keydown", function (e) {
+          if (e.key !== "Tab" || e.shiftKey || !header.classList.contains("open")) return;
+          var links = nav.querySelectorAll("a");
+          if (links.length && e.target === links[links.length - 1]) set(false);
+        });
+      }
     }
 
     // Guide list: closed by default on a phone, where it folds into an "All guides" button.
