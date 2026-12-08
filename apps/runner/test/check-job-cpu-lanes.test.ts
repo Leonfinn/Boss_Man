@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { CpuLanes, allowedCpus, parseCpuList } from "../src/cpu-lanes.js";
+import { CpuLanes, allowedCpus, parseCpuList, reservedCpus } from "../src/cpu-lanes.js";
 import { Workspaces } from "../src/workspace.js";
 
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -110,6 +110,10 @@ describe("two queued checks in two CPU lanes (BOS-3867)", () => {
       expect(j.cap).toBe(j.cpus.length);
     }
     expect(new Set([...one.cpus, ...two.cpus]).size).toBeLessThanOrEqual(2 * one.cap);
+    // The lowest CPUs stay free of checks for agents and the server (the reserve), when the machine has more than one CPU.
+    const every = allowedCpus();
+    const kept = every.slice(0, reservedCpus(every.length));
+    for (const c of [...one.cpus, ...two.cpus]) expect(kept).not.toContain(c);
     expect(said.filter((m) => /cpu lane \d+: .* runs on CPUs/.test(m))).toHaveLength(2);
   });
 
