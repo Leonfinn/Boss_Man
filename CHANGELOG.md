@@ -102,10 +102,35 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
+## 7 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Agents can now run on a Google AI subscription, with Gemini models. In Settings → Funding, add a funding source with the kind **Subscription** and the provider **Google**. Press **Sign in to Google** on its card, sign in on any device with a personal Google Account, and paste the code into **Code from Google**. The card then reads **Signed in on the runner**. Give an agent the agent program **Antigravity (Google)**, a model from the list, and the subscription under **Paid from**. The card shows what is left of the 5-hour and weekly limits. The sign-in stays on the runner, but an agent on a Google model can read it, so use a Google Account you keep only for this, with no Google Cloud projects or billing. The "Agents and models" guide has the full steps.
+- Dashboard: each card in the Agents section shows the model the agent runs on, in a small grey line under its name. It uses the same name as the Agents page. An agent with no model set shows no line. A long name is cut with "…"; hover or long-press to see the full model, its provider and the account that pays for it.
+- Settings → Funding → **Caps per project**: each project now has a divider line above it, and the project's name is the biggest heading. "Pay-as-you-go spend", "On your subscriptions" and the cap are smaller headings under it. No figures changed.
+- Fewer permission cards: a one-line command that only prints a file path, such as asking Playwright where its browser is, no longer comes to you as a card. A command that really runs another program, hides what it does or deletes files still comes to you as before.
+- Spend page: on a narrow screen such as a phone, the wide tables scroll sideways. You can now reach them with the Tab key and scroll them with the arrow keys, and a focus ring shows which table you are on.
+- The Ticket record page opens much faster. Before, it could take 7 to 15 seconds.
+- A ticket held before review because it waits for another ticket now shows that link on the Board straight away, instead of "no blocker recorded".
+- Approved work merges sooner. Merge checks now run before the checks that start when work moves to review. The wait for GitHub's own check before a merge now follows how long GitHub's recent runs took, between 30 and 60 minutes, instead of a fixed 30 minutes, so fewer approved merges are cancelled while GitHub is still running. After a server restart, a merge that is only waiting for GitHub no longer holds back the ones behind it.
+- A check worker now keeps to its share of the machine's processor by itself, with no setting in its compose file.
+- A large skill update, with hundreds of files, can now go through review.
+- If your CEO writes a ticket reply that promises later work ("I'll file…") and no ticket backs it, Boss Man holds the reply until the ticket exists. In chat, where a reply can't be held, a "Boss Man check" line is added under it.
+- Website: every page has a new title and search description that says what the page is for. The home page, for example, is now "Self-hosted AI agent team for Claude Code, on a ticket board".
+
 ## 6 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
 
+- The Deploy card now offers and recommends **Deploy, then update runners after the trial** when the runners need an update, so one press covers both and you no longer get a separate runner card. When they don't need one, the card says so.
+- Your CEO now reads colleagues' notes (replies, nudges and ticket changes) together in one run every few minutes, instead of one run per note. This cuts what the CEO costs. The window is 5 minutes. Change it in Settings → Limits and checks, under **Gather colleagues' notes for the CEO for**, or set it to 0 to turn this off. Your own messages, urgent tickets, permission requests and plans still reach the CEO at once.
+- When you ask for a report in chat, a **Got it** card appears in your Decisions queue once it is done, so you don't have to watch the chat for it.
+- Money figures on the Spend, Dashboard, Projects, Agents, Workflow and Run pages now say when some runs have no known price, for example "$12.34 counted · 78 runs on kimi-k3.1-pro have no price: not counted". Before, they showed a total that looked complete.
+- Keyboard: on a wiki page, **Edit** now puts the cursor in the title box, and Cancel or Escape takes you back to the Edit button. On a feature, **Edit title and description** puts the cursor in the title box, and opening a feature page no longer jumps to the New task box. The first-visit keyboard shortcuts tip no longer covers the control you just moved to.
+- Screen readers: the Apply buttons and "More about this" folds in Settings → Company and Settings → Notifications say which row they belong to. Password errors in Settings → Account are read out with their field. The Notifications filter buttons, the Watchdog tag and the panels in Settings → Runner also read properly. The **Undo** link on the "added to shortcuts" pop-up is easier to read.
+- Adding a second account in the setup guide now ends with a plain sentence naming the new account. It never changes which account pays for the CEO unless you chose that.
+- Plainer messages: a failed daily backup on an image install says what to do and that it tries again in 15 minutes, and a failed update switch-back says what to do next.
 - Board: the columns scroll sideways again from anywhere on the page, not only when the page is scrolled to the top, and the sideways scrollbar stays within reach.
 - Settings → Server and runner → Runner: the launcher's state is now in plain words: "off", "starting again", "paused until the guard works" or "can't run on this machine".
 - If Claude Code could not be installed on a runner, the Runner page now says so, with the reason. Claude agents can't run on that runner until it is installed; Codex and OpenCode agents are not affected. Press **Reconnect runner** to try the install again. The host needs to reach the internet for it.
