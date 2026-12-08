@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runs, tickets } from "../src/db/schema.js";
-import { backInBandReason, BACK_IN_BAND_RUNS, checkEndedRun, costCheckKey, listFlaggedRuns, raiseCostAlert, summarizeCostChecks } from "../src/services/cost-check.js";
+import { and as andOp, gte } from "drizzle-orm";
+import { backInBandReason, BACK_IN_BAND_RUNS, checkEndedRun, costCheckKey, coverageFromRows, listFlaggedRuns, NO_LIST_PRICE_CHECK, pricedCoverage, raiseCostAlert, summarizeCostChecks } from "../src/services/cost-check.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -124,5 +125,37 @@ describe("listFlaggedRuns", () => {
     const rows = await listFlaggedRuns(db, eq(runs.companyId, companyId));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ id: flagged, agent: "Moony", ticket: "DEV-42", model: "claude-sonnet-5-5", recordedMicros: 24_000_000 });
+  });
+});
+
+describe("pricedCoverage (BOS-3381)", () => {
+  it("splits runs by their stored check into priced and unpriced, and names the unpriced models with their tokens", async () => {
+    const priced = await endedRun(0, "claude-sonnet-5-5");
+    await db.update(runs).set({ costCheck: "ok", inputTokens: 1000, outputTokens: 10 }).where(eq(runs.id, priced));
+    const unpricedA = await endedRun(0, "kimi-k3.1-pro");
+    await db.update(runs).set({ costCheck: NO_LIST_PRICE_CHECK, inputTokens: 2000, outputTokens: 20 }).where(eq(runs.id, unpricedA));
+    const unpricedB = await endedRun(0, "kimi-k3.1-pro");
+    await db.update(runs).set({ costCheck: NO_LIST_PRICE_CHECK, inputTokens: 500, outputTokens: 5 }).where(eq(runs.id, unpricedB));
+    const c = await pricedCoverage(db, eq(runs.companyId, companyId));
+    expect(c.runs).toBe(3);
+    expect(c.pricedRuns).toBe(1);
+    expect(c.unpricedRuns).toBe(2);
+    expect(c.unpricedModels).toEqual(["kimi-k3.1-pro"]);
+    expect(c.unpricedTokens).toBe(2525);
+  });
+
+  it("coverageFromRows is the same rule, from rows already grouped (the Agents page's one query)", () => {
+    const c = coverageFromRows([
+      { model: "opus", check: "ok", n: 2, tokens: 10 },
+      { model: "kimi", check: NO_LIST_PRICE_CHECK, n: 3, tokens: 900 },
+      { model: "kimi", check: NO_LIST_PRICE_CHECK, n: 1, tokens: 100 },
+    ]);
+    expect(c).toEqual({ runs: 6, pricedRuns: 2, unpricedRuns: 4, unpricedModels: ["kimi"], unpricedTokens: 1000 });
+  });
+
+  it("a run with no check yet counts in runs but in neither split", async () => {
+    await endedRun(0, "claude-sonnet-5-5"); // costCheck stays null (still running / unchecked)
+    const c = await pricedCoverage(db, andOp(gte(runs.startedAt, new Date(0))));
+    expect(c).toMatchObject({ runs: 1, pricedRuns: 0, unpricedRuns: 0 });
   });
 });

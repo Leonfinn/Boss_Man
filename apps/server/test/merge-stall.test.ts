@@ -336,7 +336,8 @@ describe("merge stall alarm (BOS-1515)", () => {
 async function replay(trial: boolean) {
   const s = NOV14_SCRIPT;
   const clock = { t: s.start };
-  const tr = new MergeTrain({ seats: () => s.seats(clock.t), now: () => clock.t });
+  // BOS-3859: the 14 Nov rows came from a train with no unproven cap and never record a check passing, so the replay lifts it.
+  const tr = new MergeTrain({ seats: () => s.seats(clock.t), now: () => clock.t, unprovenCap: () => 99 });
   const id = (w: string) => ctx.ids.get(w)!;
   const joined = new Set<string>();
   const svc = ctx.service(clock, () => [{ projectId: ctx.project.id, facts: tr.facts() }]);

@@ -15,7 +15,7 @@
 //   sweeps put their line on that card, naming the account, instead of blaming the agent.
 //
 // Any funding source kind can be used up (Claude account, API key, Synthetic, Ollama): the hold reads only the refusal.
-import { dateFormat } from "@boss-man/shared";
+import { dateFormat, isAgentProcessExitedError } from "@boss-man/shared";
 import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, decisions, fundingSources, runs } from "../db/schema.js";
@@ -51,6 +51,16 @@ export function usedUpLimit(text: string | null | undefined): { window: string }
   const named = accountOutage(text.replace(/^error:\s*/i, ""));
   if (!named?.window || named.auth || /rate limit/i.test(named.window)) return null;
   return { window: named.window };
+}
+
+/**
+ * The longest a refusal's reset can be from now, by the window it names, or null when the window says nothing (then only
+ * MAX_AHEAD_MS applies): 5 hours for a 5-hour or session limit, 7 days for the weekly one (BOS-3741).
+ */
+export function windowCapMs(window: string, text: string): number | null {
+  if (/weekly/i.test(window)) return 7 * 24 * 3_600_000;
+  if (/5-hour|five-hour/i.test(window) || /\bsession (?:usage )?limit/i.test(text)) return 5 * 3_600_000;
+  return null;
 }
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -163,7 +173,16 @@ export async function recordUsedUp(tx: Db, input: { fundingSourceId: string; tex
   const [src] = await tx.select().from(fundingSources).where(eq(fundingSources.id, input.fundingSourceId));
   if (!src) return null;
   const at = input.at;
-  const parsed = parseLimitReset(input.text, at) ?? (lastRealReset ? await lastRealReset(limit.window) : null);
+  // BOS-3741: a dead process's error ends in its stderr, which the agent's own session may be able to write. A limit
+  // seen there still counts (the 30-minute probe will find out), but no reset time is read from it, and neither is the
+  // account's real reset used for it: a made-up "weekly limit" would otherwise hold the account to the real weekly reset.
+  const fromStderr = isAgentProcessExitedError(input.text);
+  // A reset further off than the window the refusal names is not believed (a 5-hour limit resets within 5 hours, the
+  // week within 7 days): the probe goes ahead instead of a hold that long. Other windows keep the 8-day ceiling.
+  const stated = fromStderr ? null : parseLimitReset(input.text, at);
+  const cap = windowCapMs(limit.window, input.text);
+  const believed = stated && (cap === null || stated.getTime() - at.getTime() <= cap) ? stated : null;
+  const parsed = believed ?? (fromStderr || !lastRealReset ? null : await lastRealReset(limit.window));
   const samePeriod = !!src.usedUpSince && !!src.usedUpUntil && (src.usedUpUntil > at || !src.usedUpResetKnown);
   let until = parsed ?? new Date(at.getTime() + PROBE_MS);
   let known = !!parsed;

@@ -167,8 +167,9 @@ describe("notifications: badge and the Unread chip show the server's one 'unread
 
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
     render(<Notifications feed={feed} onChanged={noop} companies={[company]} />);
-    const chip = screen.getByRole("button", { name: /^Unread,/ });
-    expect(chip.getAttribute("aria-label")).toBe(`Unread, ${figureText("notifications.unread", 7)}`);
+    // BOS-3805: no aria-label; the name is the visible "Unread 7" plus the hidden word the figure counts.
+    const chip = screen.getByRole("button", { name: `Unread ${figureText("notifications.unread", 7)}` });
+    expect(chip.hasAttribute("aria-label")).toBe(false);
     expect(chip.querySelector(".nf-count")?.textContent).toBe("7");
   });
 });

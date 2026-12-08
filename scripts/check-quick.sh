@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# A 2-5 minute check of what this branch changed, for authors and reviewers. What runs at the merge gate depends on the
+# A check of what this branch changed (median about 11 minutes, 1 in 10 take 23 or more, before any wait in the check
+# line; the figures are in packages/shared/src/agent-howto.ts), for authors and reviewers. What runs at the merge gate depends on the
 # ticket's risk (deepChecks in packages/shared/src/risk.ts): high and critical get the full scripts/check-all.sh after this
 # script (BOSSMAN_FULL_CHECK_NEXT); trivial, low and medium get only this script, with BOSSMAN_MERGE_CHECK set, which adds the
 # whole-repo tests of each touched package (BOS-1732) and never skips related tests. GitHub CI is the first full run for those.
@@ -567,6 +568,35 @@ route_pick() { # sets route_tests ("<file under apps/server>\t<route>\t<why>" pe
 route_tests="" route_notes=""
 [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || route_pick
 
+# BOS-3878: a test file ran once per check, not once per step. At the gate a service change makes the related run reach 400 to
+# 700 of the server's 778 test files, and the same check then ran its whole-repo, changed-route and removed-string files again
+# (26 to 43 of the 68 whole-repo server files were already in the related run, 5 to 8% of a heavy check's CPU, BOS-3878's
+# page). So each vitest run of this phase says which test files it ran ("<package dir>:<file>", one per line, from
+# `scripts/related-tests-count.mjs --list`, the same import graph that judges broad lists: it follows every relative import
+# the way vitest related does, and misses the package-name ones, so it can only under-list), and the later steps leave those out.
+# A browser test is never left out: it skips when the built app is missing, and the whole-repo step builds it first.
+# CHECK_QUICK_DEDUPE=0 runs every step's own list again, as before.
+related_ran=""
+note_ran() { # note_ran <package dir> <file relative to it>...: those files were run by a vitest step of this check
+  local d=$1
+  shift
+  [ "${CHECK_QUICK_DEDUPE:-1}" != 0 ] || return 0
+  [ "$#" -gt 0 ] || return 0
+  related_ran="$related_ran$(printf '%s\n' "$@" | { grep . || true; } | sed "s#^#$d:#")"$'\n'
+}
+without_ran() { # without_ran <package dir> <files>: sets kept (the files no earlier step ran) and left_out (how many it dropped)
+  local d=$1 ran
+  kept="$2" left_out=0
+  ran="$(sed -n "s#^$d:##p" <<<"$related_ran" | { grep . || true; })"
+  [ -n "$ran" ] || return 0
+  # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+  ran="$( (cd "$d" && grep -LE "$whole_repo_browser" $ran 2>/dev/null); true)"
+  [ -n "$ran" ] || return 0
+  kept="$({ grep -vxFf <(printf '%s\n' "$ran") <<<"$2" || true; })"
+  left_out=$(($(grep -c . <<<"$2" || true) - $(grep -c . <<<"$kept" || true)))
+}
+kept="" left_out=0
+
 if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # Runs inside the check slot (started by check-all.sh below): exits non-zero when a step failed, with no summary line.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
@@ -583,25 +613,45 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # so a pre-review pass means the change's own tests passed; the merge gate runs the whole list.
       near="$(near_tests "$files" "$d" | tail -n +2)"
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      [ -z "$near" ] || step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
+      if [ -n "$near" ]; then
+        step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
+        # shellcheck disable=SC2086
+        note_ran "$d" $near
+      fi
       continue
     fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
+    # shellcheck disable=SC2086
+    listed="$(node scripts/related-tests-count.mjs --list "$d" $files 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    note_ran "$d" $listed
   done
   # BOS-2386: the tests that name a string the branch removed (listed with their strings before the slot wait).
   for d in $removed_test_pkgs; do
     files="$(removed_tests_in "$d")"
     [ -n "$files" ] || continue
+    without_ran "$d" "$files"
+    files="$kept"
+    [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the removed-string step ($d): an earlier step of this check ran them (BOS-3878)"
+    [ -n "$files" ] || continue
     name="$(node -p "require('./$d/package.json').name")"
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
+    # shellcheck disable=SC2086
+    note_ran "$d" $files
   done
   # BOS-3411: the server tests that call a route the branch changes (listed with their routes before the slot wait).
   if [ -n "$route_tests" ]; then
-    files="$(cut -f1 <<<"$route_tests")"
-    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    step "server tests calling a changed route ($(grep -c . <<<"$files") files)" pnpm --filter @boss-man/server exec vitest run $files
+    without_ran apps/server "$(cut -f1 <<<"$route_tests")"
+    files="$kept"
+    [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the changed-route step (apps/server): an earlier step of this check ran them (BOS-3878)"
+    if [ -n "$files" ]; then
+      # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+      step "server tests calling a changed route ($(grep -c . <<<"$files") files)" pnpm --filter @boss-man/server exec vitest run $files
+      # shellcheck disable=SC2086
+      note_ran apps/server $files
+    fi
   fi
   # Whole-repo tests (BOS-1732) the related list can't reach: one vitest run per package, from its package folder (same slot,
   # its setup files apply). Named files, so vitest-guard accepts it inside the slot.
@@ -610,6 +660,10 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
       [ "${#pkgs[@]}" -gt 0 ] || [ -n "$wr_outside" ] || break
       files="$(whole_repo_tests "$d" "${pkgs[@]}")"
+      [ -n "$files" ] || continue
+      without_ran "$d" "$files"
+      files="$kept"
+      [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the whole-repo step ($d): an earlier step of this check ran them (BOS-3878)"
       [ -n "$files" ] || continue
       name="$(node -p "require('./$d/package.json').name")"
       # The browser tests of apps/web open the built app (apps/web/dist) and skip when it is missing: build it first, here in
@@ -748,7 +802,11 @@ squeeze_files() { # prints the added or changed test files to squeeze (added fir
     done
   done
 }
-if [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+  # BOS-3913: at the merge gate the ticket is already approved, so a SQUEEZE line can't be acted on before merge and the step
+  # never fails the check; it took a median 237 s of a check slot. Pre-review and hand runs still squeeze.
+  echo "SKIP  squeeze (report only): not run at the merge gate, the ticket is already approved; pre-review checks run it"
+elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
   sq_all="$(squeeze_files | { grep . || true; })"
   if [ -n "$sq_all" ]; then
     sq_total=$(grep -c . <<<"$sq_all"); sq_run=0 sq_bad=0 sq_none=0 sq_err=0

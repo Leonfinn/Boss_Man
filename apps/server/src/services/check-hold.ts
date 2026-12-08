@@ -40,6 +40,11 @@ export type CheckHoldDeps = {
   ci?: (ticketId: string, head: string) => Promise<PreflightHoldState>;
   /** BOS-3247: a quick check of a held ticket failed (records its failure key for the stuck-work ledger; may raise the shared fault). Without it nothing is recorded. */
   checkFailed?: (ticketId: string, job: CheckJob) => Promise<unknown>;
+  /**
+   * BOS-3567 rule C (main-rot.ts mainFaultFor): whether a failed quick check is main's fault. "red" or "rerun": the ticket stays
+   * held (not sent back); "again": its quick check was queued again at its old place; null: its own failure, sent back.
+   */
+  mainFault?: (ticketId: string, job: CheckJob) => Promise<"red" | "rerun" | "again" | null>;
 };
 
 export function checkHoldService(db: Db, deps: CheckHoldDeps) {
@@ -88,7 +93,7 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
   async function settle(ticketId: string): Promise<"released" | "bounced" | "waiting" | "none"> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     if (!t || t.systemState !== "review" || !t.checkHoldAt) return "none";
-    const jobs = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt)).limit(10);
+    const jobs = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "pre_review"))).orderBy(desc(checkJobs.queuedAt), desc(checkJobs.endedAt)).limit(10); // BOS-3567: a check run again after main's fault keeps the failed one's queue time; the later end is the answer
     if (jobs.some((j) => j.state === "queued" || j.state === "running")) return "waiting";
     const last = jobs[0] ?? null;
     if (last?.state === "passed") {
@@ -100,6 +105,13 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       if (ci.state === "waiting") return "waiting";
       if (ci.state === "failed") return (await bounceCi(ticketId, last, ci.detail)) ? "bounced" : "none";
       return (await release(ticketId, last)) ? "released" : "none";
+    }
+    // BOS-3567: the failure is recorded first (once per job), so a second ticket failing the same untouched test has already
+    // asked for the re-run on main when its own fault is judged; a failure that is main's keeps the ticket where it is.
+    if (last?.state === "failed" && deps.mainFault) {
+      if (deps.checkFailed) await Promise.resolve(deps.checkFailed(ticketId, last)).catch((err: Error) => deps.log?.(`check hold: recording the failure of ${ticketId} failed: ${err.message}`));
+      const fault = await deps.mainFault(ticketId, last).catch((err: Error) => (deps.log?.(`check hold: judging main's fault for ${ticketId} failed: ${err.message}`), null));
+      if (fault) return "waiting";
     }
     return (await bounce(ticketId, last)) ? "bounced" : "none";
   }

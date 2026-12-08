@@ -5,7 +5,8 @@
 import { and, eq, gte, isNotNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
-import { companies, costEvents, decisions, features, settings, tickets } from "../db/schema.js";
+import { companies, costEvents, decisions, features, runs, settings, tickets } from "../db/schema.js";
+import { pricedCoverage, type PricedCoverage } from "./cost-check.js";
 
 const H = 3_600_000;
 const DAY = 24 * H;
@@ -15,6 +16,8 @@ export type DayFacts = {
   /** Micro-dollars spent in the day, and the average per day over the 7 days before. */
   spentMicros: number;
   avgMicros: number;
+  /** BOS-3381: how much of `spentMicros` has a price; some runs may have none (stored at $0). */
+  spentCoverage: PricedCoverage;
   waiting: number;
   oldestWaitingMs: number | null;
 };
@@ -26,6 +29,21 @@ const hours = (ms: number) => {
   return plural(h, "hour");
 };
 
+/**
+ * A run-derived money total in plain text with its coverage (BOS-3381), the same words the web's `moneyText` gives:
+ * "$12.34", or "$12.34 counted · 78 runs on kimi have no price: not counted", or "no price known: cost not counted".
+ * A total is never written as a bare figure when some of its runs have no price.
+ */
+export function moneyWithCoverage(micros: number, coverage?: PricedCoverage): string {
+  if (!coverage || coverage.unpricedRuns <= 0) return usd(micros);
+  const note =
+    coverage.pricedRuns > 0
+      ? `${coverage.unpricedRuns} run${coverage.unpricedRuns === 1 ? "" : "s"} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} no price: not counted`
+      : "no price known: cost not counted";
+  const priced = coverage.pricedRuns > 0 || micros > 0 ? usd(micros) : null;
+  return priced ? `${priced} counted · ${note}` : note;
+}
+
 /** The three lines for the top of the daily summary; a line with nothing to say is left out. */
 export function dayLines(f: DayFacts): string[] {
   const out: string[] = [];
@@ -34,7 +52,7 @@ export function dayLines(f: DayFacts): string[] {
     const more = f.merged.length > 5 ? ` and ${f.merged.length - 5} more` : "";
     out.push(`Merged yesterday: ${plural(f.merged.length, "ticket")} (${shown}${more})`);
   }
-  if (f.spentMicros > 0) out.push(`Spent yesterday: ${usd(f.spentMicros)} (7-day average ${usd(f.avgMicros)})`);
+  if (f.spentMicros > 0 || f.spentCoverage.unpricedRuns > 0) out.push(`Spent yesterday: ${moneyWithCoverage(f.spentMicros, f.spentCoverage)} (7-day average ${usd(f.avgMicros)})`);
   if (f.waiting > 0) out.push(`Waiting for you: ${plural(f.waiting, "card")}, oldest ${hours(f.oldestWaitingMs ?? 0)}`);
   return out;
 }
@@ -45,6 +63,11 @@ export async function spendBetween(db: Db, companyId: string, from: Date, to: Da
     .from(costEvents)
     .where(and(eq(costEvents.companyId, companyId), gte(costEvents.occurredAt, from), lt(costEvents.occurredAt, to)));
   return Number(r?.n ?? 0);
+}
+
+/** How much of `spendBetween`'s money over the same window has a price (BOS-3381): the runs that ended in it, same as the costs counted. */
+export async function spendCoverageBetween(db: Db, companyId: string, from: Date, to: Date): Promise<PricedCoverage> {
+  return pricedCoverage(db, and(eq(runs.companyId, companyId), isNotNull(runs.endedAt), gte(runs.endedAt, from), lt(runs.endedAt, to)));
 }
 
 async function mergedBetween(db: Db, companyId: string, from: Date, to: Date) {
@@ -71,7 +94,8 @@ export async function dayFacts(db: Db, companyId: string, at: Date): Promise<Day
   const merged = await mergedBetween(db, companyId, from, at);
   const spentMicros = await spendBetween(db, companyId, from, at);
   const week = await spendBetween(db, companyId, new Date(at.getTime() - 8 * DAY), from);
-  return { merged: merged.map((m) => m.title.replace(/\s+/g, " ").slice(0, 80)), spentMicros, avgMicros: week / 7, ...(await waitingCards(db, companyId, at)) };
+  const spentCoverage = await spendCoverageBetween(db, companyId, from, at);
+  return { merged: merged.map((m) => m.title.replace(/\s+/g, " ").slice(0, 80)), spentMicros, spentCoverage, avgMicros: week / 7, ...(await waitingCards(db, companyId, at)) };
 }
 
 // ---------- Weekly email ----------
@@ -89,6 +113,9 @@ export type WeeklyFacts = {
   merged: Array<{ title: string; feature: string | null; /** The ticket, for the in-app view's links; the email doesn't use it. */ id?: string }>;
   spentMicros: number;
   beforeMicros: number;
+  /** BOS-3381: how much of `spentMicros` (this week) and `beforeMicros` (the week before) has a price. */
+  spentCoverage: PricedCoverage;
+  beforeCoverage: PricedCoverage;
   released: string[];
   waiting: number;
   oldestWaitingMs: number | null;
@@ -102,7 +129,7 @@ export function weeklyText(f: WeeklyFacts): { subject: string; text: string } {
   lines.push(`Merged this week: ${plural(f.merged.length, "ticket")}`);
   for (const [feature, titles] of groups) lines.push(`- ${feature}: ${titles.slice(0, 5).join("; ")}${titles.length > 5 ? ` and ${titles.length - 5} more` : ""}`);
   const diff = f.spentMicros - f.beforeMicros;
-  lines.push(`Spent this week: ${usd(f.spentMicros)} (the week before: ${usd(f.beforeMicros)}${f.beforeMicros > 0 ? `, ${diff >= 0 ? "up" : "down"} ${usd(Math.abs(diff))}` : ""})`);
+  lines.push(`Spent this week: ${moneyWithCoverage(f.spentMicros, f.spentCoverage)} (the week before: ${moneyWithCoverage(f.beforeMicros, f.beforeCoverage)}${f.beforeMicros > 0 ? `, ${diff >= 0 ? "up" : "down"} ${usd(Math.abs(diff))}` : ""})`);
   lines.push(f.released.length ? `Features released: ${f.released.join(", ")}` : "Features released: none");
   lines.push(f.waiting ? `Cards still waiting for you: ${f.waiting}, oldest ${hours(f.oldestWaitingMs ?? 0)}` : "Cards still waiting for you: none");
   return { subject: "Boss Man: your week", text: lines.join("\n") };
@@ -130,6 +157,8 @@ export function weeklySummaryService(
       merged: merged.map((m) => ({ title: `${m.title.replace(/\s+/g, " ").slice(0, 80)}`, feature: m.feature, id: m.id })),
       spentMicros: await spendBetween(db, companyId, from, at),
       beforeMicros: await spendBetween(db, companyId, new Date(from.getTime() - 7 * DAY), from),
+      spentCoverage: await spendCoverageBetween(db, companyId, from, at),
+      beforeCoverage: await spendCoverageBetween(db, companyId, new Date(from.getTime() - 7 * DAY), from),
       released: rel.map((r) => r.title),
       ...(await waitingCards(db, companyId, waitAt)),
     };

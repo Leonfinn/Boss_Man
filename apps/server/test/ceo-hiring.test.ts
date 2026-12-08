@@ -102,7 +102,7 @@ describe("the CEO builds the team (R62)", () => {
     const c = (ctx = await setup());
     const client = await c.mcp(c.ceo.id);
     const options = JSON.parse(textOf(await client.callTool({ name: "model_options", arguments: {} })));
-    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }]);
+    expect(options.harnesses).toEqual([{ value: "claude", label: "Claude Code" }, { value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }, { value: "antigravity", label: "Antigravity (Google)" }]);
     expect(options.providers).toEqual(expect.arrayContaining([{ value: "anthropic", label: "Anthropic" }, { value: "ollama", label: "Ollama" }, { value: "synthetic", label: "Synthetic" }]));
     expect(options.fundingSources).toEqual([expect.objectContaining({ id: c.funding.id, name: "Claude Max", provider: "anthropic" })]);
 
@@ -697,7 +697,7 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     // A plain save that moves to the pay-as-you-go source is refused until the owner confirms.
     const asked = await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
     expect(asked.statusCode).toBe(409);
-    expect(asked.json()).toMatchObject({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API" });
+    expect(asked.json()).toEqual({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API", message: "This moves the agent from the plan Claude Max to Anthropic API, which is paid for per use. Save again to confirm." });
     expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!.fundingSourceId).toBe(c.funding.id);
     // The second press with the confirmation moves it.
     expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true })).statusCode).toBe(200);
