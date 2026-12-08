@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, companies, decisions, detectorTallies, expectations, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
 import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
@@ -431,11 +431,14 @@ describe("wake-held-long (criterion 6)", () => {
     await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
     await hold({ statusReason: "wrap-up pending" });
     await ctx.built.ledger.pass();
-    // At 15 minutes the update's own deadline (30) still covers the held wake: nothing is raised for it alone.
-    ctx.advance(16);
-    await ctx.built.ledger.pass();
-    expect(await ctx.faultCards()).toHaveLength(0);
-    ctx.advance(14);
+    // BOS-3714: until the update's own end (60, plus 5) the update covers the held wake: nothing is raised for it alone,
+    // and nothing at the update's expected time (30) either.
+    for (const m of [16, 14, 34]) {
+      ctx.advance(m);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards()).toHaveLength(0);
+    }
+    ctx.advance(1);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
@@ -444,6 +447,60 @@ describe("wake-held-long (criterion 6)", () => {
     const items = ((cards[0]!.context as { items?: Array<{ question: string }> }).items ?? []).map((i) => i.question).join("\n");
     expect(items).toContain("agents to wrap up their work");
     expect(items).toContain("has been held since 14:00 UTC");
+  });
+
+  // BOS-3714 criterion 1: 12 of 14 held wakes on 5 Dec were held only because their agent was busy.
+  it("a wake held because its agent is busy with a run inside its time limit raises nothing; past the limit it raises", async () => {
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    await hold();
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 3; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    // 45 minutes held behind a run with a 60-minute limit: inside the limit at every look.
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const tally = async () => (await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "wake-held-long")))[0];
+    expect(await tally()).toMatchObject({ found: 0, raised: 0 });
+    // The run reaches its limit and the wake is still held: that is a stall.
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("this agent is busy");
+  });
+
+  it("a held wake's second find folds into the open card and is counted as found, not raised", async () => {
+    await hold();
+    await hold({ reason: "idle slot" });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const [t] = await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "wake-held-long"));
+    expect(t).toMatchObject({ found: 2, raised: 1 });
+  });
+
+  // BOS-3714 criterion 2: during a used-up account, the used-up alert (BOS-3701) names the cause once; no held-wake card per agent.
+  it("wakes held for a used-up account raise nothing while the hold lasts, for any number of agents", async () => {
+    const other = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Reviewer" })).json() as { id: string };
+    const reset = new Date(clock.getTime() + 3 * 3_600_000);
+    const usedUp = { status: "deferred" as const, statusReason: "subscription used up: waiting for Claude Max to reset at Tue 1 Dec 17:00 UTC", notBefore: reset };
+    await hold(usedUp);
+    await hold({ ...usedUp, agentId: other.id, reason: "review" });
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 11; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const rows = await ctx.db.select().from(expectations).where(eq(expectations.kind, "wake-held-long"));
+    expect(rows).toHaveLength(2);
+    for (const r of rows) {
+      expect(r.dueAt.getTime()).toBe(reset.getTime());
+      expect((r.subjectRef as { knownCause?: string }).knownCause).toContain("used up");
+    }
   });
 
   it("a wake held for quiet or working hours, or one that started, raises nothing", async () => {
