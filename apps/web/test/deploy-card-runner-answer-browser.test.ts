@@ -63,7 +63,7 @@ describe.skipIf(!browser || !server)("BOS-3720 Deploy card runner answer at phon
         await stubApi(page, api([needed, notNeeded]));
         await page.goto(`${server!.resolvedUrls.local[0]}#/decisions`, { waitUntil: "networkidle" });
         // The combined answer is offered first and is the recommended (filled) button.
-        const combined = page.getByRole("button", { name: "Deploy, then update runners after the trial, recommended" });
+        const combined = page.getByRole("button", { name: "Deploy, then update runners after the trial Recommended" });
         await combined.waitFor({ timeout: 15_000 });
         expect(await combined.isVisible()).toBe(true);
         // Plain "Deploy" is still offered as the second choice.
