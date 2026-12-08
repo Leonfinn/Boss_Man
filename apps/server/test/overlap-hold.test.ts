@@ -143,7 +143,8 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await approve(c.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
     await ctx.scheduler.onTicketReview(b.id, null);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     expect((await row(b.id)).stateNote).toContain("Held before review");
     // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
     const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
@@ -155,7 +156,8 @@ describe("held before review behind approved work (BOS-2968)", () => {
     await ctx.scheduler.onTicketMerged(a.id);
 
     // B is still held behind C: no re-check wake and its note is not marked out of date. (Its "Still held" line is posted.)
-    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect((await row(b.id)).reviewHeldAt).not.toBeNull();
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
     expect((await notes(b.id)).at(-1)).toContain("Still held:");
