@@ -81,14 +81,14 @@ describe("a held price", () => {
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 1.1, heldInputPerM: 5 });
 
     // Only a CEO may decide it.
-    const refused = await call(ctx.worker.id, { action: "apply", provider: "ollama", model: "ergo" });
+    const refused = await call(ctx.worker.id, { action: "apply", priceProvider: "ollama", priceModel: "ergo" });
     expect(refused.isError).toBe(true);
     expect(refused.content[0]!.text).toContain("Only the CEO");
 
     const listed = await call(ctx.ceo.id, { action: "list" });
     expect(JSON.parse(listed.content[0]!.text)).toEqual([expect.objectContaining({ provider: "ollama", model: "ergo", input: 1.1, held: expect.objectContaining({ input: 5, output: 3.3 }) })]);
 
-    const applied = await call(ctx.ceo.id, { action: "apply", provider: "ollama", model: "ergo" });
+    const applied = await call(ctx.ceo.id, { action: "apply", priceProvider: "ollama", priceModel: "ergo" });
     expect(applied.isError).toBeFalsy();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 5, heldInputPerM: null });
 
@@ -103,7 +103,7 @@ describe("a held price", () => {
   it("keep leaves the price in use and the same figure is not held, and so not raised, again", async () => {
     await seedInUse();
     await ctx.modelPrices.refreshAll();
-    expect((await call(ctx.ceo.id, { action: "keep", provider: "ollama", model: "ergo" })).isError).toBeFalsy();
+    expect((await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "ergo" })).isError).toBeFalsy();
     clock.at += 86_400_000;
     await ctx.modelPrices.refreshAll();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 1.1, heldInputPerM: null, rejectedInputPerM: 5 });
@@ -114,7 +114,7 @@ describe("a held price", () => {
     expect((await call(ctx.ceo.id, { action: "list" })).content[0]!.text).toContain("No price is held");
     const bad = await call(ctx.ceo.id, { action: "apply" });
     expect(bad.isError).toBe(true);
-    const none = await call(ctx.ceo.id, { action: "keep", provider: "ollama", model: "nothing-here" });
+    const none = await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "nothing-here" });
     expect(none.isError).toBe(true);
   });
 });

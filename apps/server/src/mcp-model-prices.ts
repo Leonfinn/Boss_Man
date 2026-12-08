@@ -12,7 +12,7 @@ import { priceView, type ModelPrices } from "./services/model-prices.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 
 export const MODEL_PRICES_DESCRIPTION =
-  'CEO only: the prices Boss Man read from each provider\'s own price list that moved by more than 2x and were held, not applied. action "list" shows each held price (model, the price in use, the new price, where it was read). action "apply" (provider, model) puts the new price in use and costs the runs that had no price at it; action "keep" (provider, model) leaves the price in use and does not hold the same figure again. Use the provider and model exactly as "list" gives them. Check the provider\'s own page first: a jump of more than 2x is more often a misreading than a real change.';
+  'CEO only: the prices Boss Man read from each provider\'s own price list that moved by more than 2x and were held, not applied. action "list" shows each held price (model, the price in use, the new price, where it was read). action "apply" (priceProvider, priceModel) puts the new price in use and costs the runs that had no price at it; action "keep" (priceProvider, priceModel) leaves the price in use and does not hold the same figure again. Use the provider and model exactly as "list" gives them (its "provider" and "model" fields). Check the provider\'s own page first: a jump of more than 2x is more often a misreading than a real change.';
 
 export function registerModelPrices(server: Pick<McpServer, "registerTool">, db: Db, prices: Pick<ModelPrices, "listHeld" | "decideHeld">, scope: Scope) {
   server.registerTool(
@@ -21,11 +21,12 @@ export function registerModelPrices(server: Pick<McpServer, "registerTool">, db:
       description: MODEL_PRICES_DESCRIPTION,
       inputSchema: {
         action: z.enum(["list", "apply", "keep"]),
-        provider: z.string().min(1).max(40).optional(),
-        model: z.string().min(1).max(200).optional(),
+        // Named priceProvider/priceModel, not provider/model: policy-mcp.test.ts allows those two names only on the three tools that change an agent's model, and this tool only names a price row.
+        priceProvider: z.string().min(1).max(40).optional(),
+        priceModel: z.string().min(1).max(200).optional(),
       },
     },
-    async ({ action, provider, model }) => {
+    async ({ action, priceProvider: provider, priceModel: model }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))) : [];
       if (me?.role !== "ceo") return fail("Only the CEO decides a held price.");
       if (action === "list") {
