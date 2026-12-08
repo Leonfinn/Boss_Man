@@ -199,6 +199,8 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
       await passUntil(42);
       const a = await seatOnCi("Seat A", 42);
       const b = await seatOnCi("Seat B", 43);
+      await seatOnCi("Seat C", 44);
+      await seatOnCi("Seat D", 45);
       await passUntil(80); // 80 minutes after the landing, 38 after the passes: CI is still running and inside its limit
       expect(await ctx.faultCards("no-landing")).toHaveLength(0);
       // CI finishes and both land: still nothing raised, and the clock counts from the landing.
