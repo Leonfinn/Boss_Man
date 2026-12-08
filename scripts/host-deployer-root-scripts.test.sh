@@ -48,7 +48,8 @@ c1="$(git -C "$T/w" rev-parse HEAD)"
 conf "ROOT_SCRIPTS=hand"
 req "$c1" 1; host
 [[ $(jget "$D/outbox/status.json" result) == rejected ]] || fail "hand: not refused: $(cat "$D/outbox/status.json")"
-has "$D/outbox/status.json" "deployment files (scripts/host-deployer.sh)"
+has "$D/outbox/status.json" "so it can't go in by the button" # BOS-3773: the status says what to do; the file names are in the host log
+has "$D/deployer.log" "files scripts/host-deployer.sh"
 [[ ! -s $STUB_LOG ]] || fail "hand: deployed"
 cmp -s "$D/host-deployer.sh" <(printf '#!/usr/bin/env bash\necho old-deployer\n') || fail "hand: copy changed"
 

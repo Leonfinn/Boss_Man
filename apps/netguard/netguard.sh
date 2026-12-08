@@ -87,11 +87,11 @@ is_private() {
 # addresses are kept; otherwise they are dropped and logged (BOS-708).
 allow_rules() {
   case "$1" in
-    *[!A-Za-z0-9.:-]* | "" | :* | *:) echo "netguard: ignoring '$1'" >&2; return 0 ;;
+    *[!A-Za-z0-9.:-]* | "" | :* | *:) echo "network guard: skipped '$1' in the allowed addresses because it isn't written as host:port (for example example.com:443)." >&2; return 0 ;;
   esac
   host="${1%:*}"
   port="${1##*:}"
-  case "$port" in *[!0-9]* | "") echo "netguard: ignoring '$1'" >&2; return 0 ;; esac
+  case "$port" in *[!0-9]* | "") echo "network guard: skipped '$1' in the allowed addresses because it isn't written as host:port (for example example.com:443)." >&2; return 0 ;; esac
   trust="${2:-}"
   # A private IP literal can't be re-pointed in DNS, so its address was meant as written (BOS-708).
   case "$host" in
@@ -101,7 +101,7 @@ allow_rules() {
   esac
   for a in $(resolve "$host"); do
     if [ "$trust" != private ] && [ "$(is_private "$a")" = 1 ]; then
-      echo "netguard: dropping private address $a for $1 (not allowed on a private address)" >&2
+      echo "network guard: $1 points to a private-network address ($a), so agents can't reach it. If that is intended, add it to the allowed addresses (BOSSMAN_NETGUARD_ALLOW)." >&2
       continue
     fi
     case "$a" in
@@ -189,15 +189,15 @@ sleeper=""
 trap 'wake=1; [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true' USR1
 # Does nftables work here at all? Only a failing probe means "this host can't"; NETGUARD_PROBE_CMD is for tests.
 if ! sh -c "${NETGUARD_PROBE_CMD:-nft add table inet bossman_probe && nft delete table inet bossman_probe}" >/dev/null 2>&1; then
-  echo "netguard: nf_tables isn't available here; stopping" >&2
+  echo "network guard: this machine can't load the firewall it needs (nftables), so the guard stopped. Agents can't be kept off your home network here." >&2
   exit 3
 fi
 # The hold table first (BOS-576): it needs no lookups, so the guard is healthy before the runner has a network.
 if ! ruleset hold | nft -f -; then
-  echo "netguard: nftables works but the rules were refused; stopping" >&2
+  echo "network guard: the machine refused the firewall rules, so the guard stopped and the runner stays paused." >&2
   exit 4
 fi
-echo "netguard: private networks blocked; waiting for the full rules"
+echo "network guard: private networks blocked; waiting for the full rules"
 last=""
 while :; do
   wake=0
@@ -205,13 +205,13 @@ while :; do
   if [ "$rules" != "$last" ]; then
     if printf '%s\n' "$rules" | nft -f -; then
       last="$rules"
-      echo "netguard: rules applied for $NETGUARD_ALLOW"
+      echo "network guard: rules applied for $NETGUARD_ALLOW"
     elif [ -z "$last" ]; then
       # The full rules never loaded. The hold table stays (nothing private is reachable); stop, so the launcher sees it.
-      echo "netguard: nftables works but the rules were refused; stopping" >&2
+      echo "network guard: the machine refused the firewall rules, so the guard stopped and the runner stays paused." >&2
       exit 4
     else
-      echo "netguard: could not apply the new rules; keeping the old ones" >&2
+      echo "network guard: couldn't apply the changed rules, so the previous rules stay in place. Check the allowed addresses (BOSSMAN_NETGUARD_ALLOW) for a typo; the guard tries again on its next cycle." >&2
     fi
   fi
   sleep "${NETGUARD_EVERY:-15}" &

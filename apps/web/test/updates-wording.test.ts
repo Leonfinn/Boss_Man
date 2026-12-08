@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { atTime, checkSentence, drainTiming, deployerLine, historyReason, historyTag, historyWhat, inAbout, isReplaced, runsSentence, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
+import { atTime, checkSentence, drainTiming, deployerLine, historyReason, historyTag, historyWhat, inAbout, isReplaced, previousResultWords, runsSentence, updateStatus, waitCancelLabel, waitLine, wrapUpFor, type DeployWaitView, type HistoryRow, type RunnerCheckView, type SelfDeployView, type WrapUpRun } from "../src/pages/settings/updates";
 import { when } from "../src/pages/Runs";
 
 // BOS-1846: the sentences the owner reads in Settings → Updates, pinned with a fixed clock. Clock times are built
@@ -73,7 +73,7 @@ describe("waitLine", () => {
   });
   it("sent, window and handover", () => {
     expect(waitLine(w({ phase: "sent" }))).toBe(`The update to 01234567 has gone to the machine.${held}`);
-    expect(waitLine(w({ phase: "window", windowUntil: iso(10) }))).toBe(`The update is live; its standby window runs until ${when(iso(10))}.${held}`);
+    expect(waitLine(w({ phase: "window", windowUntil: iso(10) }))).toBe(`The update is live; its trial runs until ${when(iso(10))}.${held}`);
     expect(waitLine(w({ phase: "window" }))).toContain(`until ${when(iso(30))}`);
     expect(waitLine(w({ phase: "handover" }))).toBe(`The update is live; waiting for the runner update to start.${held}`);
   });
@@ -199,5 +199,35 @@ describe("wrapUpFor (BOS-2056)", () => {
     expect(wrapUpFor({ kind: "update", wrapSince: iso(0), since: iso(-5) })).toEqual({ forUpdate: "runner", at: iso(0) });
     expect(wrapUpFor({ kind: "wrapup", since: iso(-5) })).toEqual({ forUpdate: "none", at: iso(-5) });
     expect(wrapUpFor({ kind: "update", wrapSince: undefined, since: undefined })).toEqual({ forUpdate: "runner", at: null });
+  });
+});
+
+// BOS-3643: the "Previous attempt" line says how the last attempt ended in words, for every value the host or Boss Man stores.
+describe("previous attempt line (BOS-3643)", () => {
+  // The host's own results (self-deploy.ts Status), then the ones Recent updates adds (replaced, cancelled, not_sent, by_hand, unknown).
+  const STORED = ["deployed", "nothing_new", "rejected", "failed", "partial", "rolled_back", "replaced", "cancelled", "not_sent", "by_hand", "unknown"];
+  const line = (result: string, target: "server" | "runner" = "server") => {
+    const prev = { result, message: "", target, to_commit: "1a2b3c4d5e6f", ended: iso(-10), started: iso(-12) };
+    const view = { enabled: true, pending: false, status: prev, previousRun: prev, active: { phase: "waiting", what: "Update the server", since: iso(-1) }, available: { tip: "aaaaaaa1", deployed: "aaaaaaa1", checkedAt: iso(-1) }, deployer: { reportedAt: iso(-1), late: false } } as unknown as SelfDeployView;
+    return updateStatus(view, null, null, NOW).more;
+  };
+
+  it("no stored value shows as its bare word or with an underscore", () => {
+    for (const result of STORED) {
+      const more = line(result);
+      expect(more, result).toMatch(/^Previous attempt: /);
+      expect(more, result).not.toMatch(/_/);
+      const words = more.replace(/^Previous attempt: /, "").split(",")[0] ?? "";
+      expect(words, result).not.toBe(result);
+      expect(words, result).not.toBe(result.replace(/_/g, " "));
+    }
+  });
+
+  it("each value has its own words, and a value it does not know still reads as a sentence", () => {
+    expect(line("rolled_back")).toContain("Previous attempt: switched back to the old version, server update 1a2b3c4d,");
+    expect(line("deployed", "runner")).toContain("Previous attempt: went live, runner update 1a2b3c4d,");
+    expect(line("failed")).toContain("Previous attempt: did not go through,");
+    expect(line("something_new")).toContain("Previous attempt: ended in a way this page has no words for,");
+    expect(new Set(STORED.map(previousResultWords)).size).toBe(STORED.length);
   });
 });

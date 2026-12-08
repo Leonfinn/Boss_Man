@@ -60,7 +60,7 @@ export function followUpJoinsFeature(feature: { status: string } | null | undefi
 }
 
 export const followUpInheritsLine = (feature: { title: string; status: string }): string =>
-  `**Why it is in the feature "${feature.title}":** it carries work the feature (not released yet) still promises, so it belongs to it (BOS-2682).`;
+  `**Why it is in the feature "${feature.title}":** it carries work the feature (not released yet) still promises, so it belongs to it.`;
 
 /**
 /**
@@ -174,11 +174,18 @@ export async function followUpLiveRefusal(db: Db, ctx: { companyId: string; tick
 /** BOS-2927 (item 3): a follow-up is ready to build with a criterion besides the usability gate and a size. */
 export const followUpReady = (criteria: readonly Criterion[], size: number | null | undefined): boolean => criteria.some((c) => !isUsabilityCriterion(c)) && isTaskSize(size);
 
+/** The footer line of a follow-up ticket's body, as Boss Man writes it now (BOS-3646: it had an internal ticket number before). */
+export const FOLLOW_UP_FOOTER = "Opened by Boss Man as a follow-up when the ticket above closed.";
+/** The start of the line follow-ups opened until BOS-3646 carry in their body (it went on with a ticket number, left out here). */
+const FOLLOW_UP_FOOTER_BEFORE = "Opened by Boss Man from the closing ticket's followUps";
+/** True when a ticket body was written by openFollowUps: with today's footer, or the earlier one (tickets opened before the wording changed). */
+export const isFollowUpBody = (body: string | null | undefined): boolean => !!body && (body.includes(FOLLOW_UP_FOOTER) || body.includes(FOLLOW_UP_FOOTER_BEFORE));
+
 /** BOS-2927 (item 3): assign_ticket's refusal for a ticket Boss Man opened from followUps that still lacks criteria or a size; null when fine. */
 export async function followUpNotReadyRefusal(db: Db, ticketId: string): Promise<string | null> {
   const [t] = await db.select({ criteria: tickets.acceptanceCriteria, size: tickets.size, body: tickets.body }).from(tickets).where(eq(tickets.id, ticketId));
   // A primary-key read first: every follow-up Boss Man opens carries this footer line, so an ordinary ticket never reaches the activity scan.
-  if (!t || !t.body?.includes("Opened by Boss Man from the closing ticket's followUps")) return null;
+  if (!t || !isFollowUpBody(t.body)) return null;
   const [opened] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.kind, "follow_up"), sql`${activity.detail}->>'followUpTicketId' = ${ticketId}`)).limit(1);
   if (!opened) return null;
   const hasCriteria = readCriteria(t.criteria).some((c) => !isUsabilityCriterion(c));
@@ -271,12 +278,18 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
       : [];
     // BOS-2927: a follow-up with no criterion of its own (the usability gate does not count) or no size is not ready to build.
     const ready = followUpReady(carry, f.size);
-    const needs = ready ? [] : [`**Needs criteria and size (BOS-2927):** this ticket has ${carry.some((c) => !isUsabilityCriterion(c)) ? "" : "no acceptance criteria of its own, "}${isTaskSize(f.size) ? "" : "no size, "}so it stays in backlog with no assignee and assign_ticket refuses it. Set both with update_ticket (the closing agent or the CEO writes the criteria), then assign it.`, ""];
+    const needs = ready ? [] : [`**Needs criteria and size:** this ticket has ${carry.some((c) => !isUsabilityCriterion(c)) ? "" : "no acceptance criteria of its own, "}${isTaskSize(f.size) ? "" : "no size, "}so it stays in backlog with no assignee until both are set. The agent that closed the ticket above, or the CEO, adds them.`, ""];
     const joins = followUpJoinsFeature(feature, carry) ? feature : null;
+    // The owner reads this body on the ticket page: the plain words come first, and the tool names an agent needs are in the last line.
+    const forAgent = [
+      ...(ready ? [] : ["set both with update_ticket (criteria and size), then assign it with assign_ticket, which refuses it until both are set"]),
+      ...(joins ? [] : ["to put this ticket under a feature, use update_ticket featureId, or create one with create_feature"]),
+    ];
     const footer = [
       "",
-      "Opened by Boss Man from the closing ticket's followUps (BOS-1361).",
-      joins ? followUpInheritsLine(joins) : `Not put under a feature (BOS-2682): a delivered feature is baselined, so an enhancement belongs in a new feature. Attach this ticket to one with update_ticket featureId, or create one with create_feature, when someone decides it is wanted.`,
+      FOLLOW_UP_FOOTER,
+      joins ? followUpInheritsLine(joins) : "Not under a feature: the feature it came from is already delivered. The CEO puts it under a new one if it is wanted.",
+      ...(forAgent.length ? ["", `For the agent: ${forAgent.join("; ")}.`] : []),
     ];
     const body = [`**Why:** ${f.why}`, "", ...suggestion, ...needs, ...carried, `Handed on by ${ref} ("${t.title}") when it closed: [${ref}](#/tickets/${t.id}).`, ...footer].join("\n");
     const made = await work.createTicket(t.projectId, { title: f.title, body, risk: t.risk ?? "medium", state: ready ? "ready" : "backlog", overLimit: opts.isManager, ...(ready ? { assigneeAgentId: assigneeIds[i]! } : {}), ...(isTaskSize(f.size) ? { size: f.size } : {}), featureId: joins?.id ?? null, createdByAgentId: byAgentId, ...(carry.length ? { acceptanceCriteria: carry } : {}) });

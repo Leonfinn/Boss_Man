@@ -142,6 +142,8 @@ p { margin: 0; }
 /* BOS-3582: a title with a long word and no spaces (a path, a link) wraps inside the heading instead of widening the page. */
 .page-head > div { min-width: 0; max-width: 100%; }
 .page-head .sub { color: var(--muted); }
+/* BOS-3809: Secrets and Permissions are drawn inside Settings, whose own title is the page's one h1, so their inner title is an h2 drawn like the page title. */
+.embedded-page .page-head h2 { font-family: var(--display); font-weight: 800; font-size: 22px; line-height: 1.1; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .embedded-page .page-head h1 { font-size: 22px; }
 :root { --board-gutter: 40px; }
 @media (max-width: 640px) {
@@ -190,6 +192,8 @@ p { margin: 0; }
 .tag.red { --dot: var(--red-ink); background: var(--red-soft); color: var(--red-ink); }
 .tag.amber { --dot: var(--amber-ink); background: var(--amber-soft); color: var(--amber-ink); }
 .tag.green { --dot: var(--green-ink); background: var(--green-soft); color: var(--green-ink); }
+/* BOS-3630: a tag that is a link (the Watchdog health pill) is a tap target, so it is at least 24 px tall. */
+.tag[href] { min-height: 24px; }
 .state { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; padding: 40px 16px; }
 .state img { max-height: 240px; max-width: 100%; }
 .state h2 { font-size: 20px; font-weight: 600; }
@@ -287,7 +291,21 @@ p { margin: 0; }
    side padding with negative margins so it runs from the menu to the window edge and the screen clips
    the columns. The same amount returns as its own side padding: a gutter before the first column (so
    at rest it still lines up with the page heading) and after the last one. */
-.board-scroll { overflow-x: auto; overflow-y: hidden; padding-bottom: 8px; margin-inline: calc(var(--board-gutter) * -1); padding-inline: var(--board-gutter); }
+.board-scroll { overflow-x: auto; overflow-y: hidden; padding-bottom: 8px; margin-inline: calc(var(--board-gutter) * -1); padding-inline: var(--board-gutter); scrollbar-width: none; }
+.board-scroll::-webkit-scrollbar { display: none; }
+/* BOS-3685: the board's own sideways bar sat at the bottom of a board taller than the window, out of
+   reach once the page was scrolled down. `.sideways-bar` (components/SidewaysBar.tsx) replaces it: it
+   mirrors the board's scroll and sticks to the window's bottom edge while the board is on screen.
+   Sticky works against `.board-frame`, so past the board's end the bar sits right under the columns.
+   Sideways-only for the same reason as the board (BOS-554). The bar is drawn always-visible, since a
+   Mac hides an overlay bar until something scrolls. Safari and Chrome draw a ::-webkit-scrollbar
+   bar always; Chrome ignores those rules once `scrollbar-color` is set, so that is kept for Firefox only. */
+.sideways-bar { position: sticky; bottom: 0; z-index: 4; overflow-x: auto; overflow-y: hidden; margin-inline: calc(var(--board-gutter) * -1); padding-top: 2px; background: var(--ground); }
+@supports not selector(::-webkit-scrollbar) { .sideways-bar { scrollbar-color: var(--muted) var(--lane); } }
+.sideways-bar > div { height: 1px; }
+.sideways-bar::-webkit-scrollbar { height: 12px; }
+.sideways-bar::-webkit-scrollbar-track { background: var(--lane); }
+.sideways-bar::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 6px; border: 2px solid var(--lane); }
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: 12px; align-items: start; }
 .board-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .board-bar > div, .board-bar label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -469,10 +487,16 @@ p { margin: 0; }
 .ticket .note a { color: var(--type-ink); }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
-.fchip { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; padding: 2px 8px 2px 3px; border-radius: 999px; background: var(--purple-soft); color: var(--purple-ink); }
-/* One line, cut with an ellipsis; the full title is the chip's tooltip. */
-.fchip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fchip b { font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
+.fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }
+/* BOS-3600: the badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px.
+   BOS-3880: back to the compact card (BOS-1157): the name is cut, not wrapped. `.cut2` keeps it to one line with "…", or two
+   when one line cannot show ~14 characters; either way the rest is cut with "…" and the full name is in the tooltip and the
+   card's expand arrow. The expanded card shows the full name, wrapping where it needs to. */
+.fchip > span { min-width: 0; overflow-wrap: anywhere; }
+.fchip > span.cut2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+a.fchip { text-decoration: none; }
+a.fchip:hover > span { text-decoration: underline; }
+.fchip b { flex: none; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
 .done-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .done-list li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; gap: 8px; align-items: flex-start; }
 .done-list svg { flex: none; margin-top: 2px; color: var(--green-ink); }
@@ -500,7 +524,13 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .by-company li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 /* The figures keep their width; the name takes what is left, and only drops to its own line when it can't fit in one. */
 .by-company li > span:first-child { flex: 1 1 12ch; min-width: 0; }
-.by-company li > span:last-child { flex: none; }
+.by-company li > span.mono { flex: none; }
+/* The four-way token split under a figure (BOS-3593): its own line, wrapping inside the card rather than widening it. */
+/* "Who used it" rows: the name, then the figures at the right, the split on its own line (the name and figure ran together). */
+details.weeks ul:has(> li > .tk-split) { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
+details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.day-split { list-style: none; margin: 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+.tk-split { display: block; flex: 1 0 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
 .big { font-family: var(--display); font-weight: 700; font-size: 32px; line-height: 1.15; }
 .big small { font-family: var(--sans); font-size: 15px; font-weight: 500; color: var(--muted); }
@@ -995,6 +1025,13 @@ button.preset-card { cursor: pointer; }
 /* The menu itself is the only page footer; the wizard sits under it (wide screens put it top right). */
 @media (min-width: 900px) { .set-layout .set-wizard { display: none; } }
 
+/* Settings → Funding → Budgets (BOS-3744): each project's spend is its own section, divided by a rule, with the project
+   name as the section's top heading and the spend sub-headings smaller and one level down. */
+.project-spend-block { padding: 24px 0; }
+.project-spend-block:first-child { padding-top: 0; }
+.project-spend-block + .project-spend-block { border-top: 1px solid var(--line-strong); }
+.project-spend-name { font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+
 /* ---------- Roadmap cards (Now / Next / Later) ---------- */
 .rm-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .rm-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 8px; background: var(--card); }
@@ -1222,7 +1259,11 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .messenger .chat-form textarea { flex: 1 1 220px; }
 @media (max-width: 760px) {
   .messenger { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; }
+  /* BOS-3675: the open thread's card fills the window (below), so its list must fill the card too: a 55dvh cap
+     stopped the list early and left the message box floating mid-card with a large blank band under it. The
+     team list (no thread picked) keeps a cap so a short list does not stretch the card. */
   .messenger .chat-log { max-height: 55dvh; min-height: 100px; }
+  .messenger[data-picked="yes"] .chat-log { max-height: none; }
   .messenger[data-picked="no"] .messenger-chat { display: none; }
   .messenger[data-picked="yes"] .messenger-list { display: none; }
   .messenger-list { border-right: 0; }
@@ -1254,6 +1295,9 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-agent.live { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
 .dash-agent .who { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .dash-agent .who a { color: var(--ink); text-decoration: none; }
+/* BOS-3652: the agent's current model, a small muted line under the name that never widens the card;
+   a long model name is cut with an ellipsis and the full setup is on the title (hover/long-press). */
+.dash-agent .agent-model { font-size: 12px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dash-agent .what { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-size: 14px; }
 .dash-agent .what a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .dash-agent .when { font-size: 12px; text-align: right; margin-top: auto; }
@@ -2140,6 +2184,13 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .shortcuts-tip-text { margin: 0; font-size: 14px; }
 .shortcuts-tip-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .shortcuts-tip-actions .btn { min-height: 40px; }
+/* BOS-3630: the tip's "Got it" is a tap target too; 23 px tall was under the 24 px minimum. */
+.shortcuts-tip-actions .linkish { min-height: 24px; display: inline-flex; align-items: center; }
+/* BOS-3807: while the tip is drawn, keep the page's last 200 px free for it, so Tab (and "Skip to main
+   content") never scrolls a control to rest under the tip (WCAG 2.2 2.4.11; measured 122 px tall, 60 px up).
+   Tied to the tip being in the page, not to its position, so a browser without :has just drops the rule. */
+html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
+@media (max-width: 640px) { html:has(.shortcuts-tip) { scroll-padding-bottom: 0; } }
 /* BOS-2330: the card j/k moved to. Inside the outline, as a lane's scroll box would clip one drawn outside. */
 [data-shortcut-card]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .search-snippet { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2211,7 +2262,7 @@ details.pushes[open] > summary { margin-bottom: 8px; }
 .side.collapsed .nav-groups .side-shortcuts + section { border-top: 1px solid var(--line); padding-top: 8px; }
 /* The toast after a press: bottom centre, above everything but the menu sheet, with room for Undo. */
 .pin-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; max-width: min(520px, calc(100vw - 24px)); padding: 10px 16px; border-radius: 10px; background: var(--raise); color: var(--head); border: 1px solid var(--line-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4); font-size: 14px; }
-.pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.pin-toast-undo { flex: none; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 8px; background: none; color: var(--link-hover); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
 @media (max-width: 640px) { .pin-toast-undo { min-height: 44px; } }
 
 /* ---------- Setup wizard: "How do you want to connect your first agent?" (BOS-2815) ---------- */
@@ -2254,14 +2305,25 @@ details.pushes[open] > summary { margin-bottom: 8px; }
   .messenger .chat-form:has(.image-previews) textarea { height: 64px; }
   .messenger .chat-form .btn { padding-left: 10px; padding-right: 10px; min-height: 44px; flex: none; }
   .messenger-chat { min-width: 0; }
-  .messenger-head > div { min-width: 0; flex: 1 1 auto; }
-  .messenger-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* BOS-3583: the name block is wide enough to read (160px at least) and the name wraps, so the owner sees
+     who they are talking to; Download and search drop to a second row only when they would squeeze it (a short name
+     keeps the one-row head, so the message list keeps its height), and sit right. The block is as wide as its name
+     needs, up to 200px, then the name wraps. */
+  .messenger-head { flex-wrap: wrap; }
+  .messenger-head > div { min-width: 0; flex: 0 1 auto; max-width: 200px; }
+  .messenger-head h2 { overflow-wrap: anywhere; white-space: normal; }
+  .messenger-head .btn:not(.star) { margin-left: auto; }
+  .messenger-head .btn:not(.star) + .btn { margin-left: 0; }
   .messenger-head { gap: 6px; padding: 6px 10px; }
   .messenger-head > div small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .messenger-head .btn { padding-left: 10px; padding-right: 10px; flex: none; }
   .messenger-head .back { min-width: 36px; padding: 0; }
-  /* Chat on a phone: the page heading goes, and the find bar and Go to date open from a search button. */
-  .chat-page > .page-head { display: none; }
+  /* On the narrowest phones the round picture goes (the name says who it is) so a short name still fits the
+     one-row head and the message list keeps its height (BOS-3365 measures this at 360x640). */
+  @media (max-width: 400px) { .messenger-head .avatar { display: none; } }
+  /* Chat on a phone: the page heading takes no room, but its h1 stays in the accessibility tree so the page
+     keeps one level-one heading at every width (BOS-3629). The find bar and Go to date open from a search button. */
+  .chat-page > .page-head { display: block; position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   .chat-page { gap: 8px; }
   .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }

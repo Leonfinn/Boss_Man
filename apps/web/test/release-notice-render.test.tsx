@@ -132,7 +132,7 @@ describe.skipIf(!browser)("release notice in a real browser (BOS-2663)", () => {
       try {
         await p.setContent(page(installing), { waitUntil: "load" });
         const a = await p.evaluate(read);
-        expect(a.text).toContain("Watching the new version");
+        expect(a.text).toContain("Watching the update");
         expect(a.buttons).toHaveLength(0);
         expect(a.inside).toBe(true);
         expect(a.overflow).toBeLessThanOrEqual(1);

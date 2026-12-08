@@ -15,6 +15,7 @@ import { Loader } from "../components/Loader";
 import { statusLineText, type StatusLine } from "./MergeQueue";
 import { hashQuery, useHasCode, usePoll } from "../hooks";
 import { useWheelToPage } from "../wheel-to-page";
+import { SidewaysBar } from "../components/SidewaysBar";
 import { DRAFT_CHANGED, clearDraft, readDraftJson, saveFormDraft } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
 import { away } from "../server-watch";
@@ -670,8 +671,23 @@ export function BulkBar({ count, agents, busy, result, onRun, onClear }: { count
   );
 }
 
-function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
+/** BOS-3880: the Feature chip on a Board card. Cut to one line (two when even a short name can't fit one) while the card is
+ * collapsed, in full once it is expanded; hover shows the full name. `onCut` lets the card show BOS-1157's expand arrow. */
+function FeatureChip({ title, href, open, onCut }: { title: string; href: string | null; open: boolean; onCut: (cut: boolean) => void }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const cut = useCut(ref, title, open);
+  useEffect(() => onCut(cut), [cut, onCut]);
+  const inner = (
+    <>
+      <b>Feature</b> <span ref={ref} className={open ? undefined : "cut2"} title={cut && !open ? title : undefined}>{title}</span>
+    </>
+  );
+  return href ? <a className="fchip" href={href}>{inner}</a> : <span className="fchip">{inner}</span>;
+}
+
+export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, companyId, tiers, numberOf, onRunNow, runState, mergeLine, quiet, select }: { sameAs?: BoardTicket[]; waiters?: BoardTicket[]; select?: { checked: boolean; onClick: (id: string, shift: boolean) => void }; quiet?: boolean; runState?: { busy: boolean; error?: string }; mergeLine?: StatusLine; t: BoardTicket; mine: boolean; merging: boolean; who: Company["agents"][number] | undefined; name: string; prefix: string | null | undefined; companyId?: string; tiers: RiskTiers; numberOf: (id: string) => number | null | undefined; onRunNow: (id: string) => void }) {
   const [open, setOpen] = useState(false);
+  const [featureCut, setFeatureCut] = useState(false);
   const bodyId = useId();
   const titleRef = useRef<HTMLAnchorElement>(null);
   const noteRef = useRef<HTMLSpanElement>(null);
@@ -789,11 +805,10 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
         </span>
       )}
       {t.parentTitle && <span className="note">Sub-task of {t.parentTitle}</span>}
+      {/* BOS-3880: back to BOS-1157's compact card: the feature name is cut to one line (two when it can't fit one),
+          in full once the card is expanded, and on hover. The chip still opens its feature (BOS-3600). */}
       {t.featureTitle && (
-        <span className="fchip" title={t.featureTitle}>
-          <b>Feature</b>
-          <span>{t.featureTitle}</span>
-        </span>
+        <FeatureChip title={t.featureTitle} href={t.featureId && companyId ? `#/features/${companyId}/${t.featureId}` : null} open={open} onCut={setFeatureCut} />
       )}
       {blockers.length > 0 &&
         (open ? (
@@ -887,7 +902,7 @@ function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefix, tier
             // The time in state already says how long; the last-activity age beside it would show the age twice.
             return <>{(!sa || t.dueDate || (t.working?.length ?? 0) > 0) && <span className="mono">{t.dueDate ? `Due ${t.dueDate}` : t.working?.length ? workingFor(t.workingSince) : age(t.lastActivityAt)}</span>}{sa ? <span className={`mono state-age${sa.old ? " old" : ""}`} title={sa.old ? `${sa.label}: more than 3 days in this state` : `Time in this state: ${sa.label}`} style={sa.old ? { color: "var(--amber-ink)" } : undefined}>{sa.label}</span> : null}</>;
           })()}
-          {(titleCut || noteCut || waitsCut || open) && (
+          {(titleCut || noteCut || waitsCut || featureCut || open) && (
             <button type="button" className="icon-btn expand" aria-expanded={open} aria-controls={bodyId} aria-label={`${open ? "Show less of" : "Show all of"} ${ticketRefText}`} onClick={() => setOpen(!open)}>
               <svg width="16" height="16" {...iconProps} style={{ transform: open ? "rotate(180deg)" : undefined }}><path d="M6 9l6 6 6-6" /></svg>
             </button>
@@ -1450,6 +1465,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
       {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
       {view !== "features" && (
+      <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
         <div className="board">
           {!board.data && current && !board.error && (
@@ -1487,6 +1503,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                 who={t.assigneeAgentId ? agents.get(t.assigneeAgentId) : undefined}
                 name={named(t)}
                 prefix={company?.ticketPrefix}
+                companyId={company?.id}
                 tiers={tiers}
                 numberOf={(id) => (board.data?.columns ?? []).flatMap((c) => c.tickets).find((x) => x.id === id)?.number}
                 onRunNow={(id) => void runNow(id)}
@@ -1617,6 +1634,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             );
           })}
         </div>
+      </div>
+      {/* BOS-3685: the sideways scrollbar stays at the bottom of the window while the board is on screen. */}
+      <SidewaysBar />
       </div>
       )}
     </>

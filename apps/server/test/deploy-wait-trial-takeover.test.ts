@@ -63,7 +63,7 @@ describe("trial soft hold across a blue/green takeover (BOS-2789)", () => {
 
     await c.deployWait.step(); // before any selfDeploy.sync(), as on 27 Nov
     const w = await c.wait();
-    // Before the fix the row was gone here ("deployed; no standby window") and the parked checks started.
+    // Before the fix the row was gone here ("deployed; no trial") and the parked checks started.
     expect(w?.phase).toBe("window");
     expect(w?.windowUntil).toBe(new Date(ended + 15 * MIN).toISOString());
     expect((await softHold(c.db, new Date(t0))).on).toBe(true);
