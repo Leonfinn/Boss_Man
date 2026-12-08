@@ -58,6 +58,17 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
     expect(f.announced).toEqual([[cut]]);
   });
 
+  // BOS-4011: BOS-3670's first run ended at 53 minutes and its re-run was only 37 minutes in when the gate gave up at 90
+  // minutes from the first push, because the re-run of a cancelled run did not restart the count.
+  it("BOS-4011: a re-run of a cancelled run gets the 90-minute ceiling counted from the re-run", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cancelled: CiStatus = { state: "cancelled", failed: [], waiting: [], billing: false, cancelled: [{ id: 5, name: "check", url: "", runId: 9 }] };
+    // 10 minutes a read: cancelled after 50, then another 50 for the re-run: about 100 in all, passing 90 from the first push.
+    const f = fake([pending, pending, pending, pending, cancelled, pending, pending, pending, pending, pending, passed], 10);
+    expect(await wait(f.deps)).toEqual({ kind: "passed" });
+    expect(f.reruns).toEqual(["run 5"]);
+  });
+
   it("a re-run still going 90 minutes after it started ends as the gate's own time-out", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = fake([pending, timedOut, pending], 10);
