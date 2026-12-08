@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkSocket, prepareLauncherKeyDir, prepareUpdaterKey, runSetup } from "../src/setup.js";
+import { checkSocket, prepareLauncherKeyDir, prepareUpdaterKey, runSetup, setupLines } from "../src/setup.js";
 import { containerSpec, netguardSpec, parseImageRef, type LauncherConfig } from "../src/spec.js";
 import { dropToUnprivileged, hostPathOfMount, noteSocketGroup } from "../src/startup.js";
 
@@ -79,8 +79,27 @@ describe("setup", () => {
     expect(existsSync(path.join(dir, "master.key.tmp"))).toBe(false);
   });
   it("refuses a folder that is not there", () => {
-    expect(() => runSetup(path.join(tmp(), "nope"), tmp())).toThrow(/not a folder/);
-    expect(() => runSetup(tmp(), path.join(tmp(), "nope"))).toThrow(/not a folder/);
+    // BOS-3769: a plain sentence with a next step, and no container path in it.
+    const missing = path.join(tmp(), "nope");
+    expect(() => runSetup(missing, tmp())).toThrow("Setup couldn't find its storage folder. Run docker compose up -d again; if it keeps failing, see the install guide's Setup section.");
+    expect(() => runSetup(tmp(), missing)).toThrow("Setup couldn't find its storage folder");
+    try {
+      runSetup(missing, tmp());
+    } catch (err) {
+      expect((err as Error).message).not.toContain(missing);
+      expect((err as Error).message).not.toContain("is not a folder");
+    }
+  });
+});
+
+describe("setup's key lines (BOS-3769)", () => {
+  it("says what Kept means, once, only when it kept a key", () => {
+    expect(setupLines({ created: ["master.key"], kept: ["db_password"] })).toEqual([
+      "Created master.key",
+      "Kept db_password (already there; not changed)",
+      "Kept means it was made on an earlier install; nothing was lost.",
+    ]);
+    expect(setupLines({ created: ["master.key", "db_password"], kept: [] })).toEqual(["Created master.key", "Created db_password"]);
   });
 });
 

@@ -19,12 +19,14 @@ import { leftLineSince, lineEvent, type CheckWay } from "./merge-line.js";
 import { tellCeoLineHolderSentBack } from "./line-holder.js";
 import { logFailureKey } from "./check-failure-key.js";
 import { landingTurns } from "./landing-turn.js";
-import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, FULL_CHECK_NEXT, gateBounceRecord, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_ACTIVITY_MS, MERGE_WAIT_MS, NOTHING_CHANGED, ReviewError, RUNNER_WAIT_MS, type CarriedInfo, type InfraCause, type LandOptions } from "./review-common.js";
+import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, FULL_CHECK_NEXT, gateBounceRecord, INFRA_CAUSE_TEXT, INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, MERGE_ACTIVITY_MS, MERGE_WAIT_MS, NOTHING_CHANGED, ReviewError, ReviewHeldError, RUNNER_WAIT_MS, type CarriedInfo, type InfraCause, type LandOptions } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
-import { failedQuickCheck } from "./review-holds.js";
+import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
+import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
+import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
 import { recordTicketMerge } from "./ticket-merges.js";
 
@@ -337,6 +339,12 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     }
   };
   // A failed check: wait for the lock, a stuck check, or the ticket goes back with the output (shared by both ways of checking).
+  const mainRedHold = async (tk: { id: string; companyId: string; projectId: string }, tests: string[]): Promise<ReviewHeldError | null> => {
+    if (!(await redCovers(db, tk, tests))) return null;
+    const { added } = await ensureSystemHold(db, tk.id, [], "Its merge check failed only on main's own broken test; it merges once main is fixed.");
+    if (added) await record(db, { companyId: tk.companyId, ticketId: tk.id, kind: CHECK_MAIN_FAULT_KIND, summary: `Approved and held: the merge check failed only on main's own broken test (${tests.join(", ").slice(0, 300)}), which this branch doesn't change. Nothing was sent back; the merge waits in line for main's fix. Nothing to do.`, detail: { why: "red", files: tests, source: "merge" } });
+    return new ReviewHeldError(`The merge check failed only on a test that is broken on main itself (${tests.join(", ").slice(0, 300)}), and this branch doesn't change it. The ticket stays approved in "Passed, held"; its merge waits in line for main's fix. Leave it in review and change nothing.`);
+  };
   const checkFailed = async (command: string, v: VerifyResult): Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }> => {
     // Only the wait for the shared lock ran out: no step ran, so nothing is wrong with the work. land() tries again.
     if (checkWaitedForLock(v)) return { outcome: "lock_wait", delivered: null, detail: { ...v, command } };
@@ -364,9 +372,13 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // BOS-3747: a same-file ordering link (the overlap hold's) doesn't: it says nothing about the failure.
     const waiting = await holdForWaits(ticketId, { afterFailure: true });
     if (waiting) throw waiting;
+    // BOS-3567 rule C: main is red and every failing test is one of main's red files, which this branch doesn't change: main's
+    // fault, not the author's. The ticket stays approved; its merge starts again and waits in line behind main's fix.
+    const mainsFault = await mainRedHold(t, failingTestFiles(v.output, v.keptLog?.jobId)).catch(() => null);
+    if (mainsFault) throw mainsFault;
     // BOS-3247: the same failing line on other tickets whose branches don't touch what it names is one fault for the infra
     // engineer, not this author's to chase: hold the ticket on it (tried again when it closes) instead of sending it back.
-    const failKey = logFailureKey(v.output);
+    const failKey = logFailureKey(v.output, v.keptLog?.jobId);
     if (failKey) {
       const shared = await holdForSharedFailure(ticketId, { ...failKey, source: "gate_check", ...(v.keptLog ? { jobId: v.keptLog.jobId } : {}) });
       if (shared) throw shared;

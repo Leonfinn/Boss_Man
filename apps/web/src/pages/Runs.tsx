@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
-import { runLabel, type RunOrigin } from "@boss-man/shared";
+import { runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
 import { api, NO_LIST_PRICE_CHECK, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
@@ -299,7 +299,7 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
                 {waitingFor(w.createdAt)}
                 {w.status === "deferred" && (
                   <div className="muted" style={{ fontSize: 13 }}>
-                    Held{w.statusReason ? `: ${w.statusReason}` : ""}
+                    Held{w.statusReason ? `: ${runHeldWords(w.statusReason)}` : ""}
                     {w.notBefore ? ` until ${when(w.notBefore)}` : ""}
                   </div>
                 )}
@@ -617,7 +617,7 @@ export function Runs({ companies }: { companies: Company[] }) {
           </label>
           <label className="label" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             Search by ticket
-            <input type="search" value={typed} maxLength={100} placeholder="BOS-2250 or words in the title" onChange={(e) => setTyped(e.target.value)} />
+            <input type="search" value={typed} maxLength={100} placeholder={`${(company ?? companies[0])?.ticketPrefix || "BOS"}-12 or words in the title`} onChange={(e) => setTyped(e.target.value)} />
           </label>
         </div>
         {shown?.length ? (

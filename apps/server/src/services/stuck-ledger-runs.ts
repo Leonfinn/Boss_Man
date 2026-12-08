@@ -14,6 +14,7 @@ import { actionClaim, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, tickets, wakes } from "../db/schema.js";
 import { canStartNow } from "./agent-wip.js";
+import { isUsedUpReason } from "./account-used-up.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
@@ -86,6 +87,10 @@ function causeOf(w: { statusReason: string; agentId: string }): string {
   return w.statusReason === HELD_BUSY_AGENT ? `busy-agent:${w.agentId}` : w.statusReason.replace(/\d+/g, "#").slice(0, 120);
 }
 const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+/** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
+const BUSY_RECHECK_MS = 15 * 60_000;
+/** BOS-3714: the grace stuck-ledger.ts WAIT_END_GRACE_MS gives an update wait past its end (a copy: this file imports only its types). */
+const UPDATE_END_GRACE_MS = 5 * 60_000;
 
 export const RUN_RULES: Record<RunKind, ExpectRule> = {
   // Design 4 class B (B9, H1; BOS-3000): the owner approved a plan and 15 minutes later no run has started. Boss Man starts it.
@@ -201,6 +206,7 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
   },
   // Design 10 row 4 (C7, C8, H5): a wake has been held (an update hold, a busy agent, the run cap) for 15 minutes, or 5 for an
   // urgent ticket or the owner's chat. One fault per hold cause; it joins an open update-wait fault for the same hold.
+  // BOS-3714: a hold with a known cause that has not outlived its own end raises nothing (knownCause).
   "wake-held-long": {
     dueAfterMin: 15,
     actByMin: 30,
@@ -211,6 +217,32 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       if (w.status !== "queued" && w.status !== "deferred") return `the wake ${w.status === "launched" ? "started" : w.status}`;
       if (!w.statusReason) return "the hold was lifted";
       return BY_DESIGN_HOLD(w.statusReason) ? "the hold is by design (quiet or working hours)" : null;
+    },
+    // BOS-3714: the holds Boss Man already explains are not stalls while they last. On 2-5 Dec 12 of the 14 held wakes were
+    // held only because their agent was busy, and 1,164 finds were raised. Each cause has its own end, and its own alert past it.
+    async knownCause(db, row, { now, waits }) {
+      const [w] = UUID.test(row.subject) ? await db.select().from(wakes).where(eq(wakes.id, row.subject)) : [];
+      const reason = w?.statusReason;
+      if (!w || !reason) return null;
+      // Busy with a run inside the company's run time limit: the wake starts when that run ends, and a run past the limit is
+      // run-time-limit.ts's alert. No live run (the agent counts as busy for nothing) is a real stall and still raises.
+      if (reason === HELD_BUSY_AGENT) {
+        const live = await db
+          .select({ startedAt: runs.startedAt, limit: companies.maxRunMinutes })
+          .from(runs)
+          .innerJoin(companies, eq(companies.id, runs.companyId))
+          .where(and(eq(runs.agentId, w.agentId), isNull(runs.endedAt), sql`(${runs.purpose} is null or ${runs.purpose} not in ('chat', 'reply'))`));
+        const ends = live.map((r) => (r.limit ? r.startedAt.getTime() + r.limit * 60_000 : now.getTime() + BUSY_RECHECK_MS)).filter((e) => e > now.getTime());
+        return ends.length ? { cause: "its agent is busy with a run inside its time limit", until: new Date(Math.min(Math.max(...ends), now.getTime() + BUSY_RECHECK_MS)) } : null;
+      }
+      // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
+      if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
+      // An update still inside its own end: past it, update-wait-overdue raises and this joins it (joinKey).
+      if (isUpdateHold(reason)) {
+        const ends = (await waits()).map((x) => Date.parse(x.endsAt) + UPDATE_END_GRACE_MS).filter((e) => e > now.getTime());
+        return ends.length ? { cause: "an update is in progress, inside its own end time", until: new Date(Math.max(...ends)) } : null;
+      }
+      return null;
     },
     async fixer(db, row) {
       const ref = row.subjectRef as Partial<HeldRef>;

@@ -125,7 +125,7 @@ export class MergeTrain {
   private seed: { order: string[]; until: number } | null = null;
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
-  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number }) {}
+  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number; spare?: () => number }) {}
 
   private now() {
     return (this.opts.now ?? Date.now)();
@@ -261,7 +261,11 @@ export class MergeTrain {
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
-    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
+    // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
+    // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
+    // reads it again on every poll, and a member just seated counts as unproven at once, so the line can't overshoot it.
+    const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
+    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP) + spare) return false;
     return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
   }
 
@@ -546,6 +550,14 @@ const seatCounts = new Map<string, number>();
 // lost on restart, harmless because every landing's trainFor() call sets it again from the merge_train_unproven_cap setting (BOS-3859).
 const unprovenCaps = new Map<string, number>();
 
+// lost on restart, harmless because a landing waiting for a seat sets it again on every poll (BOS-3940), and without it the cap holds as before.
+const spares = new Map<string, number>();
+
+/** BOS-3940: free check slots with nothing queued to use them, for the project's train (see MergeTrain's `spare`). */
+export function setTrainSpare(projectId: string, n: number) {
+  spares.set(projectId, Math.max(0, n));
+}
+
 /**
  * BOS-1803: the tier a wait ranks at: background lane (2) once it has waited `ageMs` ranks as ordinary (1); `ageMs` <= 0 never
  * ages. Here (pure) so the train and the check queue rank the same way; the setting lives beside checkPriority in check-gate.ts.
@@ -569,7 +581,7 @@ export function trainFor(projectId: string, seats: number, laneAgeMs?: number, u
   if (laneAgeMs !== undefined) setTrainLaneAge(laneAgeMs);
   const had = trains.get(projectId);
   if (had) return { train: had, created: false };
-  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge, unprovenCap: () => unprovenCaps.get(projectId) ?? TRAIN_UNPROVEN_CAP });
+  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge, unprovenCap: () => unprovenCaps.get(projectId) ?? TRAIN_UNPROVEN_CAP, spare: () => spares.get(projectId) ?? 0 });
   trains.set(projectId, train);
   return { train, created: true };
 }
@@ -623,6 +635,7 @@ export function resetTrains() {
   trains.clear();
   seatCounts.clear();
   unprovenCaps.clear();
+  spares.clear();
   mainGens.clear();
   laneAge = 0;
 }

@@ -539,6 +539,8 @@ export function mergeQueueService(
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
     runnerUpdateOn?: () => Promise<boolean>;
+    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart. */
+    restartCapHeld?: (ticketId: string) => boolean;
     /** BOS-2786: a wrap-up (the owner's or Boss Man's own) is holding new checks. */
     wrapUpOn?: () => Promise<boolean>;
     /** BOS-1486: whether the launcher is on, so the screen may point at Start runner in Settings. */
@@ -999,9 +1001,16 @@ export function mergeQueueService(
           waiting.push({ ...base, state: "waiting_for_slot", label: `waiting for the server update${why}`, stuck: false, next: "New checks start once the server update is done (it waits for a quiet machine, then runs its trial).", actor: "system", decisionId: null });
           continue;
         }
+        // BOS-3950: after a server restart only a few merges start again at once; this one has not started, and a free slot
+        // does not change that. Said from the cap's own list, so it can't fall through to "next in line for a check… a slot is free".
+        if (deps.restartCapHeld?.(r.id)) {
+          blockerOf.set(r.id, "Merges that restarted after the server update go first, a few at a time.");
+          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them has passed its check`, stuck: false, next: "Boss Man starts it by itself; nothing to do.", actor: "system", decisionId: null });
+          continue;
+        }
         // BOS-1517: a merge waiting for a seat in the merge train has no check to wait for yet: its check starts once it is
         // seated. Saying "waiting for a check slot (21 ahead)" here counted the whole queue and named the wrong thing.
-        const alone = detail?.heldAlone?.find((h) => h.ticketId === r.id);
+        const alone =detail?.heldAlone?.find((h) => h.ticketId === r.id);
         if (alone) {
           // BOS-1515: held to land on main alone. Say who it clashed with and in which files, and what happens next.
           const clash = clashWords(alone.clashWith, alone.files);

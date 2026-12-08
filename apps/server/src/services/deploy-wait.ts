@@ -222,7 +222,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const choice = leak
       ? hand
         ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand (recommended)?`
-        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the standby window ends). Keep waiting, update now (recommended), or cancel the update?`
+        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now (recommended), or cancel the update?`
       : hand
         ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory as on 3 Nov)?`
         : `Keep waiting, update now anyway (it may run short of memory and be switched back, as on 3 Nov), or cancel the update?`;
@@ -272,7 +272,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     if (until && Date.parse(until) > now().getTime()) {
       await save({ ...w, phase: "window", windowUntil: until });
       await markSeen(await deps.status());
-    } else await end("deployed; no standby window");
+    } else await end("deployed; no trial");
   }
 
   /**
@@ -332,7 +332,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         }
         // Anything further along can't take a second update now: the answer is refused with the reason, so the card
         // stays open and the owner reads why at once.
-        const where = have.phase === "sent" ? "is with the host now" : have.phase === "waiting" ? "is waiting for you to apply it by hand" : "is live and in its standby window, where the host takes no other update";
+        const where = have.phase === "sent" ? "is with the host now" : have.phase === "waiting" ? "is waiting for you to apply it by hand" : "is live and on trial; the host takes no other update until the trial ends";
         throw new AnswerError(`Not sent: the update to ${short(have.commit)} ${where}. Boss Man takes one server update at a time, so this card stays open: answer it again once that one has finished (Settings → Server and runner → Updates shows it).`);
       }
       const t = now();
@@ -478,7 +478,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           await save(next);
           return next;
         }
-        await end("standby window over");
+        await end("trial over");
         return null;
       }
 
@@ -510,7 +510,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
       if (!w) return { cancelled: false };
       if (w.phase === "window" || w.phase === "handover") {
         // The update is already live: cancelling only lifts the hold early.
-        await end("cancelled by the owner after it went live", { level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the standby window carries on as usual.` });
+        await end("cancelled by the owner after it went live", { level: "note", title: "Update hold lifted", body: `The update to ${short(w.commit)} is already live. Merge checks and runs are back to normal; the trial carries on as usual.` });
         return { cancelled: true };
       }
       // Sent and not in the inbox any more: the host has it, so it goes ahead and the hold stays until it ends.

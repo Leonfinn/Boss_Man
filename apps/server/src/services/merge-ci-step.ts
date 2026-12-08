@@ -8,6 +8,7 @@ import { agents, checkJobs, checkResults, companies, projects, ticketMessages, t
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
@@ -57,8 +58,14 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       if (ciToken) ci = { ...ci, actionsToken: ciToken };
     }
   }
+  // BOS-3952: how long GitHub gets after Boss Man's own check passed, from its recent runs (a caller's fixed `afterGatePassMs`, as
+  // tests give, wins). Set by each publishAndWait below; the give-up card reads it to say what the wait was.
+  let ciWait: CiWaitBudget | null = null;
+  const ciWaitMs = () => (ciWait ? ciWait.ms : ciAfterGatePassMs(ciTiming));
   // The push and the read live in ci-publish.ts (BOS-1664), where the pre-flight run reuses them.
-  const publishAndWait = (prep: { commit: string; tree: string; targetSha: string }, stop: CiStop): Promise<CiOutcome> => {
+  const publishAndWait = async (prep: { commit: string; tree: string; targetSha: string }, stop: CiStop): Promise<CiOutcome> => {
+    if (ciTiming.afterGatePassMs === undefined) ciWait = await readCiWaitBudget(deps.gitHosts!, ci!, defaultBranch);
+    const timing = ciWait ? { ...ciTiming, afterGatePassMs: ciWait.ms } : ciTiming;
     // BOS-1871: the wait's start and end in the merge-line records, so a CI wait can be told from a stall afterwards.
     // The start row is written once, on the first wait report; the end row (awaited after it) says how the wait ended.
     let ciWaitFrom: number | null = null;
@@ -74,7 +81,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       {
         hosts: deps.gitHosts!,
         target: ci!,
-        timing: ciTiming,
+        timing,
         passedTrees: ciPassedTrees,
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
         publish: async (commit) => {
@@ -83,7 +90,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           return ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
         },
         announce: async (branch) => {
-          await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Pushed the merge commit ${prep.commit.slice(0, 12)} to ${branch} for GitHub CI; Boss Man's own check runs at the same time. Nothing to do.` });
+          await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Pushed the merge commit ${prep.commit.slice(0, 12)} to ${branch} for GitHub CI; Boss Man's own check runs at the same time. GitHub gets ${ciWait ? describeCiWait(ciWait) : `${Math.round(ciWaitMs() / 60_000)} minutes`} after that check passes. Nothing to do.` });
         },
         announceRerun: async (commit, timedOut) => {
           const summary = timedOut?.length
@@ -443,7 +450,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         return null;
       case "timeout": {
         // BOS-3542: still running this long after Boss Man's own check passed: the seat is given up (retry once, then a card).
-        if (o.capped) return giveUp(prep, `was still running ${Math.round(ciAfterGatePassMs(ciTiming) / 60_000)} minutes after Boss Man's own check of this merge passed${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, { ci: "timeout", waiting: o.waiting, capped: true });
+        // BOS-3952: the card says how long the wait was and what GitHub's recent runs took, so a wait that is too short shows.
+        if (o.capped) return giveUp(prep, gaveUpReason(ciWaitMs(), ciWait, o.waiting), { ci: "timeout", waiting: o.waiting, capped: true, waitMinutes: Math.round(ciWaitMs() / 60_000), ...(ciWait ? { recentRuns: ciWait.runs, medianMinutes: ciWait.medianMs === null ? null : Math.round(ciWait.medianMs / 60_000), slowestMinutes: ciWait.slowestMs === null ? null : Math.round(ciWait.slowestMs / 60_000) } : {}) });
         const mins = Math.round(ciTiming.ceilingMs / 60_000);
         await checkStuck(t, "GitHub CI", `was still running after ${mins} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}`, "");
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI was still running after ${mins} minutes; the merge card is with the CEO first.` });

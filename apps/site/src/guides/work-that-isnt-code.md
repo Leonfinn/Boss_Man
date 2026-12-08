@@ -1,13 +1,14 @@
 ---
 title: Using Boss Man for work that isn't code
 navTitle: Work that isn't code
-description: Run a team of agents on research, writing and reports with no code and no GitHub account. Which setup steps you skip, what you never see, and how a task is reviewed and finished.
+seoTitle: AI agents for research and documents, not just code
+description: Use a team of AI agents to research a market or draft a client report, with results written to your company wiki.
 group: Start here
 order: 3
 lead: You don't need code, a repository or a GitHub account to use Boss Man. Pick "Documents and wiki" in the setup wizard, and your agents deliver their work as wiki pages and files on each task.
 ---
 
-This page is for you if your team will write reports, research, plans or other documents, not software. It says which setup steps you skip, which parts of Boss Man you never see, and how a task ends.
+This page is for you if your team will write reports, research, plans or other documents, not software. It says which setup steps you skip, which parts of Boss Man you never see, and how a task ends. For how to hand a company's work to agents step by step, see [How to run a company with AI agents](/run-a-company-with-ai-agents).
 
 ## In the setup wizard
 

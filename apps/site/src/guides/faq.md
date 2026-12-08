@@ -1,7 +1,8 @@
 ---
 path: /faq
 title: FAQ
-description: Short answers about what Boss Man is, what it costs, what you need to run it, and how safe it is.
+seoTitle: Boss Man FAQ: cost, Claude plans, Paperclip, safety
+description: Short answers: cost, which AI accounts it uses, how it differs from Paperclip, whether agents can push code without you, and what you need to run it.
 group: Questions
 order: 15
 lead: Short answers to the questions people ask first.
@@ -77,7 +78,7 @@ No. There is one owner account, which controls every company on the server.
 
 ## Is there a hosted version?
 
-No. Boss Man is self-hosted only.
+No. Boss Man is self-hosted only. For other tools that run AI agents on your own machine, see [Self-hosted AI agent orchestration tools compared](/self-hosted-ai-agent-tools-compared).
 
 ## How is it different from Paperclip?
 

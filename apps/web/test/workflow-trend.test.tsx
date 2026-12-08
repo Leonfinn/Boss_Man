@@ -40,5 +40,9 @@ describe("Workflow: week by week", () => {
       ["24 Nov (this week so far)", "1", "–", "–", "–", "–"],
     ]);
     expect(rows[2]!.className).toBe("muted");
+    // BOS-3804: the table scrolls sideways on a phone, so a keyboard user must be able to focus it.
+    const region = within(h.closest("section")!).getByRole("region", { name: "Week by week, table, scrolls sideways" });
+    expect(region.getAttribute("tabindex")).toBe("0");
+    expect(region.querySelector("table")).not.toBeNull();
   });
 });
