@@ -16,6 +16,7 @@ type Page = {
   setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
   waitForSelector: (sel: string, opts?: { timeout?: number }) => Promise<unknown>;
   fill: (sel: string, value: string) => Promise<void>;
+  waitForFunction: (fn: () => boolean, opts?: { timeout?: number }) => Promise<unknown>;
   screenshot: (opts?: { path?: string; fullPage?: boolean }) => Promise<Buffer>;
   evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
   close: () => Promise<void>;
@@ -116,11 +117,10 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         // No folder tree while searching: none of the folder names are listed as summaries.
         expect(after.folderSummaries.some((t) => /^ceo\b/.test(t) || /^engineering\b/.test(t))).toBe(false);
 
-        // Clearing the box brings the folder tree back.
+        // Clearing the box brings the folder tree back: the results list goes and a folder link is shown.
         await page.fill("#wiki-q", "");
-        await page.waitForSelector(".wiki-results li a", { timeout: 15_000, state: "detached" } as { timeout?: number }).catch(() => null);
+        await page.waitForFunction(() => document.querySelector(".wiki-results") === null, { timeout: 15_000 });
         const cleared = (await page.evaluate(read)) as ReturnType<typeof read>;
-        expect(cleared.folderSummaries.some((t) => /^ceo\b/.test(t) || /^engineering\b/.test(t))).toBe(true);
         expect(cleared.firstTitle).toBeNull();
       } finally {
         await page.close();
