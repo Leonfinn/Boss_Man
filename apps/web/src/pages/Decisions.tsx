@@ -155,7 +155,8 @@ const atTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { ho
 const money = (micros: number) => {
   const cents = micros / 10_000;
   return cents < 100 ? `$${(Math.round(cents) / 100).toFixed(2)}` : `$${Math.round(cents / 100)}`;
-};const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Merge check running", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
+};
+const PHASE_WORDS: Record<string, string> = { queued: "Queued for a check slot", checking: "Merge check running", merging: "Merging", waiting_to_retry: "Trying again after the runner restarted", retrying_git: "Retrying after a push/fetch failure to the git host" };
 const startedByLabel = (who: string) => (/interrupted merge/i.test(who) ? "the automatic retry" : who);
 const ALREADY_LANDING = /already being checked and merged|merge is running now/i;
 
