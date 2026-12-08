@@ -488,9 +488,12 @@ p { margin: 0; }
 .type { align-self: flex-start; }
 .type.sub { background: none; border: 1px solid var(--line-strong); }
 .fchip { align-self: flex-start; display: inline-flex; align-items: flex-start; gap: 6px; max-width: 100%; font-size: 12px; line-height: 16px; padding: 2px 8px 2px 3px; border-radius: 10px; background: var(--purple-soft); color: var(--purple-ink); }
-/* BOS-3600: the name wraps instead of being cut, since a 200 px lane cut even "Changelog page" and a touch screen has no tooltip.
-   The badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px. */
+/* BOS-3600: the badge stays on the first line; the rounder pill radius would clip a two-line chip, so it is 10 px.
+   BOS-3880: back to the compact card (BOS-1157): the name is cut, not wrapped. `.cut2` keeps it to one line with "…", or two
+   when one line cannot show ~14 characters; either way the rest is cut with "…" and the full name is in the tooltip and the
+   card's expand arrow. The expanded card shows the full name, wrapping where it needs to. */
 .fchip > span { min-width: 0; overflow-wrap: anywhere; }
+.fchip > span.cut2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 a.fchip { text-decoration: none; }
 a.fchip:hover > span { text-decoration: underline; }
 .fchip b { flex: none; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; padding: 0 5px; border-radius: 999px; background: #5a4a8f; color: #f1ecff; text-transform: uppercase; }
@@ -521,7 +524,13 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .by-company li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 /* The figures keep their width; the name takes what is left, and only drops to its own line when it can't fit in one. */
 .by-company li > span:first-child { flex: 1 1 12ch; min-width: 0; }
-.by-company li > span:last-child { flex: none; }
+.by-company li > span.mono { flex: none; }
+/* The four-way token split under a figure (BOS-3593): its own line, wrapping inside the card rather than widening it. */
+/* "Who used it" rows: the name, then the figures at the right, the split on its own line (the name and figure ran together). */
+details.weeks ul:has(> li > .tk-split) { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
+details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.day-split { list-style: none; margin: 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+.tk-split { display: block; flex: 1 0 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
 .big { font-family: var(--display); font-weight: 700; font-size: 32px; line-height: 1.15; }
 .big small { font-family: var(--sans); font-size: 15px; font-weight: 500; color: var(--muted); }
@@ -1028,6 +1037,13 @@ button.preset-card { cursor: pointer; }
 /* The menu itself is the only page footer; the wizard sits under it (wide screens put it top right). */
 @media (min-width: 900px) { .set-layout .set-wizard { display: none; } }
 
+/* Settings → Funding → Budgets (BOS-3744): each project's spend is its own section, divided by a rule, with the project
+   name as the section's top heading and the spend sub-headings smaller and one level down. */
+.project-spend-block { padding: 24px 0; }
+.project-spend-block:first-child { padding-top: 0; }
+.project-spend-block + .project-spend-block { border-top: 1px solid var(--line-strong); }
+.project-spend-name { font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+
 /* ---------- Roadmap cards (Now / Next / Later) ---------- */
 .rm-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .rm-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 8px; background: var(--card); }
@@ -1291,6 +1307,9 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-agent.live { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
 .dash-agent .who { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .dash-agent .who a { color: var(--ink); text-decoration: none; }
+/* BOS-3652: the agent's current model, a small muted line under the name that never widens the card;
+   a long model name is cut with an ellipsis and the full setup is on the title (hover/long-press). */
+.dash-agent .agent-model { font-size: 12px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dash-agent .what { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-size: 14px; }
 .dash-agent .what a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .dash-agent .when { font-size: 12px; text-align: right; margin-top: auto; }
