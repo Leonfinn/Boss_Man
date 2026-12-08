@@ -125,6 +125,32 @@ describe("secrets store", () => {
     expect(cleared.json().secret.expiresAt).toBeNull();
   });
 
+  it("changes a stored secret's end date on its own, and a cleared date stores null (BOS-4012)", async () => {
+    const saved = await t.app.inject({ method: "POST", url: "/api/secrets", headers: { cookie }, payload: { name: "Claude setup-token edit", kind: "claude_oauth_token", value: TOKEN, endsOn: "2027-11-27" } });
+    expect(saved.statusCode).toBe(201);
+    const secretId = saved.json().secret.id;
+    expect(saved.json().secret.expiresAt).toBe("2027-11-27");
+    // A PATCH sets a new date without touching the value; the version stays (the value didn't change).
+    const changed = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: "2028-02-02" } });
+    expect(changed.statusCode).toBe(200);
+    expect(changed.json().secret.expiresAt).toBe("2028-02-02");
+    expect(changed.json().secret.version).toBe(1);
+    // A PATCH with the date cleared stores null: this is what unticking "This secret expires" sends.
+    const cleared = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: null } });
+    expect(cleared.json().secret.expiresAt).toBeNull();
+    // A PATCH with an empty body also clears it (the form sends null, but an absent field must not keep the old date).
+    const reshaped = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: { endsOn: "2028-05-05" } });
+    expect(reshaped.json().secret.expiresAt).toBe("2028-05-05");
+    const gone = await t.app.inject({ method: "PATCH", url: `/api/secrets/${secretId}`, headers: { cookie }, payload: {} });
+    expect(gone.json().secret.expiresAt).toBeNull();
+    // The value itself is untouched: a PATCH only changes the end date.
+    const [row] = await t.db.select().from(secrets).where(eq(secrets.id, secretId));
+    expect(decryptSecret(t.master, row!)).toBe(TOKEN);
+    expect(row!.version).toBe(1);
+    // A missing secret says so.
+    expect((await t.app.inject({ method: "PATCH", url: `/api/secrets/${randomUUID()}`, headers: { cookie }, payload: { endsOn: null } })).statusCode).toBe(404);
+  });
+
   it("keeps companies' secrets apart and refuses two grants on one variable", async () => {
     const appCo = await company("App Co");
     const homelab = await company("Homelab Co");

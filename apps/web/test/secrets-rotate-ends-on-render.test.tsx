@@ -45,6 +45,10 @@ beforeAll(async () => {
   // Open the token's detail, as the owner would to rotate it.
   rtl.fireEvent.click(container.querySelectorAll("button.secret-head")[0]!);
   await rtl.waitFor(() => expect(container.querySelector("#rotate-s1")).toBeTruthy());
+  // The date box is opt-in now (BOS-4012): it isn't there until the owner ticks "This secret expires".
+  expect(container.querySelector("#rotate-ends-s1")).toBeNull();
+  rtl.fireEvent.click(container.querySelector("#rotate-expires-s1") as HTMLInputElement);
+  await rtl.waitFor(() => expect(container.querySelector("#rotate-ends-s1")).toBeTruthy());
   html = container.innerHTML;
 });
 

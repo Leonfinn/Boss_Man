@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { defaultEndsOn, endsOnDay } from "@boss-man/shared";
+import { defaultTokenLifeDays, endsOnDay } from "@boss-man/shared";
 import { api, type Agent, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
@@ -59,10 +59,12 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
   const [value, setValue] = useState("");
   const [env, setEnv] = useState("");
   const [existing, setExisting] = useState("");
-  // The day a new token stops working (BOS-2825). Filled in when the owner picks a token kind; they can change it or clear it.
+  // An end date is opt-in (BOS-4012): unticked by default, so a new token saves with no end date unless the owner asks
+  // for one. The date starts blank (never a pre-filled today), because an untouched date box reads as already filled in.
+  const [expires, setExpires] = useState(false);
   const [endsOn, setEndsOn] = useState("");
   const act = useAction();
-  const sv = useSaveState({ choice, name, value, env, existing, endsOn });
+  const sv = useSaveState({ choice, name, value, env, existing, endsOn, expires });
   const c = CREDENTIALS[choice];
   // A pasted key file (e.g. a Google service-account JSON) only fits "Other".
   const looksLikeJson = !!c && c.kind !== "generic" && value.trim().startsWith("{");
@@ -111,11 +113,19 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
 
   const add = (e: FormEvent) => {
     e.preventDefault();
+    // A ticked "expires" with no date is refused before saving: the server would store it with no end date, which is
+    // not what the owner asked for once they ticked the box.
+    if (!existing && expires && !endsOn) {
+      void act.run(async () => {
+        throw new Error("Choose the date this secret expires, or untick 'This secret expires' for one that never expires.");
+      });
+      return;
+    }
     void act.run(async () => {
       let secretId = existing;
       let warnings: string[] = [];
       if (!secretId) {
-        const created = await api<{ secret: { id: string }; warnings: string[] }>("/api/secrets", { method: "POST", body: { name: name.trim() || defaultName, kind: c!.kind, value, ...(endsOn ? { endsOn } : {}) } });
+        const created = await api<{ secret: { id: string }; warnings: string[] }>("/api/secrets", { method: "POST", body: { name: name.trim() || defaultName, kind: c!.kind, value, ...(expires && endsOn ? { endsOn } : {}) } });
         secretId = created.secret.id;
         warnings = created.warnings;
       }
@@ -126,8 +136,9 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       setExisting("");
       setChoice(-1);
       setEnv("");
+      setExpires(false);
       setEndsOn("");
-      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "" });
+      sv.markSaved({ choice: -1, name: "", value: "", env: "", existing: "", endsOn: "", expires: false });
       grants.reload();
       secrets.reload();
       onChanged?.();
@@ -201,8 +212,9 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
               const i = Number(e.target.value);
               setChoice(i);
               setEnv(CREDENTIALS[i]!.env);
-              // A token kind fills in how long one usually lasts (90 days, or a year for Claude); it can be changed or cleared.
-              setEndsOn(defaultEndsOn(CREDENTIALS[i]!.kind) ?? "");
+              // Changing what is being added starts expiry fresh: unticked, with no date (BOS-4012).
+              setExpires(false);
+              setEndsOn("");
             }}
           >
             <option value="" disabled>
@@ -245,10 +257,18 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
           <label htmlFor="cred-env">Variable name</label>
           <input id="cred-env" className="mono" autoComplete="off" required pattern="[A-Z_][A-Z0-9_]*" value={env} onChange={(e) => setEnv(e.target.value.toUpperCase())} />
         </div>
-        {!existing && c && defaultEndsOn(c.kind) !== null && (
+        {!existing && c && defaultTokenLifeDays(c.kind) !== null && (
           <div className="field">
-            <label htmlFor="cred-ends">Ends on</label>
-            <input id="cred-ends" type="date" aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
+            <label htmlFor="cred-expires" style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 400 }}>
+              <input type="checkbox" id="cred-expires" aria-describedby="cred-ends-hint" checked={expires} onChange={(e) => setExpires(e.target.checked)} />
+              This secret expires
+            </label>
+            {expires && (
+              <>
+                <label htmlFor="cred-ends">Ends on</label>
+                <input id="cred-ends" type="date" required aria-describedby="cred-ends-hint" value={endsOn} onChange={(e) => setEndsOn(e.target.value)} />
+              </>
+            )}
           </div>
         )}
         <div style={{ display: "flex", gap: 8 }}>
@@ -275,9 +295,9 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
           {c.help.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}
         </p>
       )}
-      {!existing && c && defaultEndsOn(c.kind) !== null && (
+      {!existing && c && defaultTokenLifeDays(c.kind) !== null && (
         <p id="cred-ends-hint" className="muted" style={{ fontSize: 13 }}>
-          <strong>Ends on</strong> is the day this token stops working. Boss Man fills in how long one usually lasts ({c.kind === "claude_oauth_token" ? "a year" : "90 days"}); change it if your token lasts a different time, or clear it if it never expires. A week before, you get one card saying how to replace it, and it closes by itself once you paste a new one. A token saved with no date gets no reminder.
+          <strong>This secret expires</strong> is optional. Leave it unticked for a token that never expires, and none is saved as ending. Tick it to choose the day the token stops working; a week before, you get one card saying how to replace it, and it closes by itself once you paste a new one.
         </p>
       )}
       {act.view}

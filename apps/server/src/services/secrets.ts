@@ -148,6 +148,19 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
       return { secret: row!, warnings, verified };
     },
 
+    /**
+     * The end date of a stored secret, changed on its own (BOS-4012). The value is untouched, so this is how the owner
+     * clears an end date from a token they got without one, or adds one they left off. A null or empty date stores null
+     * (no end date); only a token kind can end, so a date given for any other kind is ignored and stored as null.
+     */
+    async setEndsOn(id: string, endsOn: string | null) {
+      const [existing] = await db.select({ kind: secrets.kind }).from(secrets).where(eq(secrets.id, id));
+      if (!existing) return null;
+      const date = TOKEN_KINDS.has(existing.kind as SecretKind) ? endOfDay(endsOn) : null;
+      const [row] = await db.update(secrets).set({ expiresAt: date, updatedAt: new Date() }).where(eq(secrets.id, id)).returning(publicFields);
+      return { secret: row! };
+    },
+
     /** Checks a value without saving it: its format, then the provider when Boss Man can ask one (R58). */
     async check(kind: SecretKind, raw: string) {
       const value = normaliseSecret(kind, raw);

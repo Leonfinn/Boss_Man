@@ -2159,6 +2159,16 @@ export async function buildApp(opts: AppOptions) {
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 
+    // Changes only a stored secret's end date, leaving its value alone (BOS-4012): the owner can clear it for a token
+    // that never expires, or add one they left off. An explicit null clears it (stored as null), which is what unticking
+    // the form's "This secret expires" box sends.
+    owner.patch("/api/secrets/:id", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const { endsOn } = SecretInput.pick({ endsOn: true }).parse(req.body);
+      const result = await secretsSvc.setEndsOn(id, endsOn ?? null);
+      return result ?? reply.code(404).send({ error: "not_found" });
+    });
+
     owner.delete("/api/secrets/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
       return (await secretsSvc.remove(id)) ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });

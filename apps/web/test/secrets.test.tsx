@@ -221,3 +221,109 @@ describe("adding a credential", () => {  it("starts with no kind chosen and poin
     expect(kind.value).toBe("");
   });
 });
+
+describe("end date is opt-in (BOS-4012)", () => {
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const stub = () =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") posts.push({ url, body: JSON.parse(String(init.body)) });
+        return json(init?.method === "POST" && url === "/api/secrets" ? { secret: { id: "s9" }, warnings: [] } : init?.method === "POST" ? {} : []);
+      }),
+    );
+  afterEach(() => posts.splice(0));
+
+  const fillClaudeToken = async () => {
+    const kind = (await screen.findByLabelText("Add")) as HTMLSelectElement;
+    fireEvent.change(kind, { target: { value: "0" } }); // Claude setup-token, a kind that can expire
+    fireEvent.change(screen.getAllByLabelText("Value").at(-1)!, { target: { value: "sk-ant-oat01-abcdefghijklmnop" } });
+  };
+
+  it("starts unticked, shows no date box, and saves with no end date", async () => {
+    stub();
+    render(<Credentials company={company} />);
+    await fillClaudeToken();
+    const tick = screen.getByLabelText("This secret expires") as HTMLInputElement;
+    expect(tick.checked).toBe(false);
+    expect(screen.queryByLabelText("Ends on")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets")?.body).toBeTruthy());
+    expect(posts.find((p) => p.url === "/api/secrets")!.body).not.toHaveProperty("endsOn");
+  });
+
+  it("ticking shows a date box and saves the date with the secret", async () => {
+    stub();
+    render(<Credentials company={company} />);
+    await fillClaudeToken();
+    fireEvent.click(screen.getByLabelText("This secret expires"));
+    const date = screen.getByLabelText("Ends on") as HTMLInputElement;
+    expect(date.value).toBe("");
+    fireEvent.change(date, { target: { value: "2027-03-01" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(posts.find((p) => p.url === "/api/secrets")?.body.endsOn).toBe("2027-03-01"));
+  });
+
+  it("refuses to save while ticked with no date, and names what to do", async () => {
+    stub();
+    const { container } = render(<Credentials company={company} />);
+    await fillClaudeToken();
+    fireEvent.click(container.querySelector("#cred-expires") as HTMLInputElement);
+    expect((container.querySelector("#cred-expires") as HTMLInputElement).checked).toBe(true);
+    fireEvent.submit(container.querySelector("form")!);
+    expect((await screen.findByRole("alert")).textContent).toContain("untick 'This secret expires'");
+    expect(posts.find((p) => p.url === "/api/secrets")).toBeUndefined();
+  });
+});
+
+describe("editing a stored secret's end date (BOS-4012)", () => {
+  const patches: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+  const list = [
+    { id: "s1", name: "Ends one", kind: "claude_oauth_token", hint: "1234", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: "2027-11-27" },
+    { id: "s2", name: "Never ends", kind: "claude_oauth_token", hint: "5678", version: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z", expiresAt: null },
+  ];
+  const stub = () => {
+    patches.splice(0);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "PATCH") patches.push({ url, method: "PATCH", body: JSON.parse(String(init.body)) });
+        if (url === "/api/secrets") return json(list);
+        if (url.includes("/access-log")) return json({ entries: [], summary: { total: 0, byCompany: [], byPurpose: { run: 0, deploy: 0, merge: 0, other: 0 }, perDay: new Array(30).fill(0) } });
+        return json([]);
+      }),
+    );
+  };
+  afterEach(() => patches.splice(0));
+
+  it("shows the tickbox ticked with the saved date, and unticking it stores null", async () => {
+    stub();
+    const { container } = render(<Secrets companies={[company]} companyId="c1" />);
+    fireEvent.click(await screen.findByRole("button", { name: /Ends one/ }));
+    await screen.findByRole("button", { name: "Save end date" });
+    const tick = container.querySelector("#edit-expires-s1") as HTMLInputElement;
+    expect(tick.checked).toBe(true);
+    expect((container.querySelector("#edit-ends-s1") as HTMLInputElement).value).toBe("2027-11-27");
+    fireEvent.click(tick);
+    fireEvent.click(screen.getByRole("button", { name: "Save end date" }));
+    await vi.waitFor(() => expect(patches.find((p) => p.url === "/api/secrets/s1")?.body.endsOn).toBeNull());
+  });
+
+  it("opens unticked for a secret with no end date", async () => {
+    stub();
+    const { container } = render(<Secrets companies={[company]} companyId="c1" />);
+    fireEvent.click(await screen.findByRole("button", { name: /Never ends/ }));
+    await screen.findByRole("button", { name: "Save end date" });
+    const tick = container.querySelector("#edit-expires-s2") as HTMLInputElement;
+    expect(tick.checked).toBe(false);
+    expect(container.querySelector("#edit-ends-s2")).toBeNull();
+  });
+
+  it("the list shows 'no end date' for a secret that has none, never a date", async () => {
+    stub();
+    render(<Secrets companies={[company]} companyId="c1" />);
+    const heads = await screen.findAllByRole("button", { name: /Never ends/ });
+    expect(heads.some((h) => /no end date/.test(h.textContent ?? ""))).toBe(true);
+    expect(heads.some((h) => /ends 27 Nov 2027/.test(h.textContent ?? ""))).toBe(false);
+  });
+});

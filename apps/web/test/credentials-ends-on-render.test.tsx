@@ -38,12 +38,16 @@ beforeAll(async () => {
   );
   const { container, findByText } = (await import("@testing-library/react")).render(<Credentials company={company} />);
   await findByText("CLAUDE_CODE_OAUTH_TOKEN");
-  // Pick the Claude kind so the "Ends on" date field is drawn, as the owner would.
+  // Pick the Claude kind, then tick "This secret expires" so the "Ends on" date field is drawn, as the owner would
+  // (BOS-4012: the date is opt-in now, not shown until the box is ticked).
   const { fireEvent, waitFor } = await import("@testing-library/react");
   const select = container.querySelector("#cred-kind") as HTMLSelectElement;
   fireEvent.change(select, { target: { value: String([...select.options].findIndex((o) => o.textContent === "Claude setup-token")) } });
+  fireEvent.click(container.querySelector("#cred-expires") as HTMLInputElement);
   await waitFor(() => expect(container.querySelector("#cred-ends")).toBeTruthy());
-  html = container.innerHTML;
+  // React sets .checked, not the attribute, so the serialized markup would show it unticked; mark it for the screenshot.
+  expect((container.querySelector("#cred-expires") as HTMLInputElement).checked).toBe(true);
+  html = container.innerHTML.replace(/(id="cred-expires"[^>]*?)>/, "$1 checked>");
 });
 
 afterAll(async () => {
@@ -126,7 +130,7 @@ const read = () => {
     cells,
     looksLikeDate: cells.map((c) => /^\d{1,2} [A-Z][a-z]{2} \d{4}$/.test(c.text) || c.text === "No date"),
     dateFieldShown: !!ib && ib.width > 0 && ib.height > 0,
-    dateFieldLabel: txt(dateField?.querySelector("label") ?? null),
+    dateFieldLabel: txt(document.querySelector("label[for='cred-ends']") ?? null),
     dateFieldInsideForm: !!fb && !!ib && ib.left >= fb.left - 0.5 && ib.right <= fb.right + 0.5,
     dateFieldValue: input?.value ?? "",
     hintShown: !!hint && (hint.getBoundingClientRect().height > 0),
