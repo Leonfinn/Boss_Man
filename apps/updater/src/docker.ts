@@ -74,7 +74,8 @@ export function socketTransport(socketPath: string, timeoutMs = 60_000): Transpo
 /** The create body the updater may send: a one-shot container with one named volume, no capability, nothing host-wide. */
 export function assertSafeCreate(spec: unknown, allow: { volume: string; network: string; labelKey: string; labelValue: string }): void {
   const refuse = (why: string): never => {
-    throw new UpdaterError("docker_refused", `The updater refused to create a container: ${why}.`);
+    console.error(`[updater] refused to create a container: ${why}`);
+    throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
   };
   if (!spec || typeof spec !== "object") return refuse("no spec");
   const s = spec as { Image?: unknown; Labels?: Record<string, string>; HostConfig?: Record<string, unknown>; User?: unknown };
@@ -105,7 +106,8 @@ export type ServerAllow = { labelKey: string; labelValue: string; networks: stri
  */
 export function assertSafeServerCreate(spec: unknown, allow: ServerAllow): void {
   const refuse = (why: string): never => {
-    throw new UpdaterError("docker_refused", `The updater refused to create a container: ${why}.`);
+    console.error(`[updater] refused to create a container: ${why}`);
+    throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
   };
   if (!spec || typeof spec !== "object") return refuse("no spec");
   const s = spec as { Image?: unknown; Labels?: Record<string, string>; HostConfig?: Record<string, unknown>; User?: unknown; Env?: unknown };
@@ -149,7 +151,10 @@ export type DockerOptions = { installLabel: string; volume: string; network: str
 export function dockerClient(transport: Transport, opts: DockerOptions) {
   const [labelKey = "", labelValue = ""] = opts.installLabel.split("=", 2);
   const call = async (method: Allowed["method"], path: string, body?: unknown): Promise<Raw> => {
-    if (!ALLOWED_CALLS.some((a) => a.method === method && a.pattern.test(path))) throw new UpdaterError("docker_refused", `The updater refused a Docker call it is not allowed to make (${method}).`);
+    if (!ALLOWED_CALLS.some((a) => a.method === method && a.pattern.test(path))) {
+      console.error(`[updater] refused a Docker call it is not allowed to make: ${method} ${path}`);
+      throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
+    }
     return transport(method, path, body);
   };
   const json = <T>(r: Raw): T | null => {
@@ -168,7 +173,10 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
     const r = await call("GET", `/containers/${encodeURIComponent(id)}/json`);
     if (r.status === 404) return null;
     const info = r.status === 200 ? json<ContainerInfo>(r) : fail(r, "Inspecting the container failed");
-    if (!info || info.Config?.Labels?.[labelKey] !== labelValue) throw new UpdaterError("docker_refused", "The updater refused to touch a container that is not part of this install.");
+    if (!info || info.Config?.Labels?.[labelKey] !== labelValue) {
+      console.error(`[updater] refused to touch a container that is not part of this install: ${id}`);
+      throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
+    }
     return info;
   }
   const ours = async (id: string): Promise<ContainerInfo> => {
@@ -237,13 +245,19 @@ export function dockerClient(transport: Transport, opts: DockerOptions) {
     },
     /** Attaches a container to one of the install's networks (never another). With aliases, they are the only extra names. */
     async connect(network: string, id: string, aliases: string[]) {
-      if (!(opts.networks ?? [opts.network]).includes(network)) throw new UpdaterError("docker_refused", "The updater refused to attach a container to a network that is not part of this install.");
+      if (!(opts.networks ?? [opts.network]).includes(network)) {
+        console.error(`[updater] refused to attach a container to a network that is not part of this install: ${network}`);
+        throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
+      }
       await ours(id);
       const r = await call("POST", `/networks/${encodeURIComponent(network)}/connect`, { Container: id, EndpointConfig: { Aliases: aliases } });
       if (r.status !== 200 && !(r.status === 403 && /already exists/i.test(r.body.toString("utf8")))) fail(r, "Attaching the container to the network failed");
     },
     async disconnect(network: string, id: string) {
-      if (!(opts.networks ?? [opts.network]).includes(network)) throw new UpdaterError("docker_refused", "The updater refused to detach a container from a network that is not part of this install.");
+      if (!(opts.networks ?? [opts.network]).includes(network)) {
+        console.error(`[updater] refused to detach a container from a network that is not part of this install: ${network}`);
+        throw new UpdaterError("docker_refused", "Boss Man refused an unsafe step and changed nothing. Tell support.");
+      }
       await ours(id);
       const r = await call("POST", `/networks/${encodeURIComponent(network)}/disconnect`, { Container: id, Force: false });
       // "is not connected" (a retry after a restart) is the state we wanted.

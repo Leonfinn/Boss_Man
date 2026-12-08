@@ -262,7 +262,8 @@ export function SpendTable({ data, by }: { data: SpendData; by: Split }) {
   const list = prev ? (by === "agent" ? prev.agents : by === "feature" ? prev.features : by === "project" ? prev.projects : prev.models) : undefined;
   const lines = prev ? withPrevious(totals, list) : totals.map((t) => ({ ...t, before: 0, gone: false }));
   return (
-    <div className="table-wrap">
+    // BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only.
+    <div className="table-wrap" role="region" aria-label={`Spend by ${heading.toLowerCase()}`} tabIndex={0}>
       <table style={{ minWidth: 0 }}>
         <thead>
           <tr>
@@ -326,7 +327,8 @@ export function ModelTable({ models, previous, modelCoverage }: { models: SpendM
     : models.map((m) => ({ key: m.model, name: m.model, micros: m.micros, m, before: 0, gone: false }));
   const prevAll = previous?.models.reduce((n, m) => n + m.micros, 0) ?? 0;
   return (
-    <div className="table-wrap">
+    // BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only.
+    <div className="table-wrap" role="region" aria-label="Spend by model" tabIndex={0}>
       <table style={{ minWidth: 0 }}>
         <thead>
           <tr>
@@ -385,7 +387,8 @@ export function TopTicketsTable({ data }: { data: SpendData }) {
   return (
     <section>
       <h2>Costliest tickets</h2>
-      <div className="table-wrap">
+      {/* BOS-3839: a sideways-scrolling table must be reachable (and scrollable) by keyboard, not mouse only. */}
+      <div className="table-wrap" role="region" aria-label="Costliest tickets" tabIndex={0}>
         <table style={{ minWidth: 0 }}>
           <thead>
             <tr>

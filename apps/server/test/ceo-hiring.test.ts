@@ -697,7 +697,7 @@ describe("the CEO assigns tickets, including to a planned hire", () => {
     // A plain save that moves to the pay-as-you-go source is refused until the owner confirms.
     const asked = await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id });
     expect(asked.statusCode).toBe(409);
-    expect(asked.json()).toMatchObject({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API" });
+    expect(asked.json()).toEqual({ error: "confirm_payg", from: "Claude Max", to: "Anthropic API", message: "This moves the agent from the plan Claude Max to Anthropic API, which is paid for per use. Save again to confirm." });
     expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!.fundingSourceId).toBe(c.funding.id);
     // The second press with the confirmation moves it.
     expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: payg.id, confirmFunding: true })).statusCode).toBe(200);
