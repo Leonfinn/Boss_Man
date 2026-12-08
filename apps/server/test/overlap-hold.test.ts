@@ -11,7 +11,6 @@ import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, 
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
-import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -148,7 +147,9 @@ describe("held before review behind approved work (BOS-2968)", () => {
     // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
     const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "merged" });
-    const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, STALE_REASON)));
+    // BOS-3682: the "checking an old card" re-read wake is gone for everyone, so neither ticket gets one; the plain
+    // waiter's note is still marked out of date, which is what the held ticket is spared.
+    const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, "checking an old card")));
 
     await ctx.db.update(tickets).set({ mergeCommit: "aaa1111", mergedAt: new Date() }).where(eq(tickets.id, a.id));
     await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "aaa1111" });
@@ -159,8 +160,9 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await staleWakes(b.id)).toEqual([]);
     expect((await row(b.id)).stateNoteStaleAt).toBeNull();
     expect((await notes(b.id)).at(-1)).toContain("Still held:");
-    // The plain waiter is still asked to re-check: only the same-files hold is exempt.
-    expect(await staleWakes(w.id)).toHaveLength(1);
+    // The plain waiter's note is still marked out of date: only the same-files hold is exempt. Nobody is woken for it.
+    expect((await row(w.id)).stateNoteStaleAt).not.toBeNull();
+    expect(await staleWakes(w.id)).toEqual([]);
 
     // The last merge lifts the hold: the one wake B gets is "unblocked", never a re-check on top of it.
     await ctx.db.update(tickets).set({ mergeCommit: "ccc3333", mergedAt: new Date() }).where(eq(tickets.id, c.id));
