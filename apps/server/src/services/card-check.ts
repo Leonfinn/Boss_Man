@@ -272,6 +272,8 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "rule_proposal",
   "goal_check",
   "feature_portal_hold",
+  // BOS-3670: Allow or Block on a connected project's own agent instruction files.
+  "instruction_review",
   // BOS-3690: a report the owner asked for is done; only they read it, and the CEO must not clear it from their queue.
   "report_ready",
 ]);

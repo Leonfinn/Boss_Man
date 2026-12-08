@@ -12,7 +12,7 @@ import { guardSecrets } from "./mcp-secret-guard.js";
 
 /** The shared registrars still living in mcp.ts, handed in so this file never imports mcp.ts at run time. */
 export type PaTools = {
-  registerSharedTools: (server: McpServer, db: Db, services: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents">, scope: Scope) => void;
+  registerSharedTools: (server: McpServer, db: Db, services: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "work">, scope: Scope) => void;
   registerViewImage: (server: McpServer, images: Services["images"], scope: Scope) => void;
   registerBoard: (server: Pick<McpServer, "registerTool">, db: Db, scope: Scope) => void;
   registerListMyWork: (server: Pick<McpServer, "registerTool">, db: Db, scope: Scope) => void;
@@ -42,11 +42,11 @@ function readOnly(server: McpServer, runId: string): Pick<McpServer, "registerTo
 }
 
 /** The PA's server: the read tools plus pa_reply and pa_escalate, and nothing that writes (R87). */
-export function buildPaServer(db: Db, { notes, wiki, skills, skillProposals, review, agents: team, pa, images }: Services, scope: Scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork }: PaTools) {
+export function buildPaServer(db: Db, { notes, wiki, skills, skillProposals, review, agents: team, pa, images, work }: Services, scope: Scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork }: PaTools) {
   // pa_reply goes to the owner and is stored, so it gets the same secret check as every other writing tool (BOS-2760).
   const server = guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" }));
   const reads = readOnly(server, scope.runId);
-  registerSharedTools(reads as McpServer, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope);
+  registerSharedTools(reads as McpServer, db, { notes, wiki, skills, skillProposals, review, agents: team, work }, scope);
   registerViewImage(server, images, scope);
   registerBoard(reads, db, scope);
   registerListMyWork(reads, db, scope);

@@ -26,6 +26,7 @@ const KNOWN_FEATURES = [
   "ci-publish-main-workflows",
   "branch-head",
   "migration-adopt",
+  "instruction-files",
   "antigravity",
 ] as const;
 

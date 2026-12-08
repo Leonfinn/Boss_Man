@@ -20,7 +20,14 @@ const tag = process.env.SHOT_TAG ?? "after";
 const mk = (id: string, name: string, extra: object = {}) => ({ id, companyId: "c1", name, repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null, gitApiBase: null, starred: false, ticketCostCapMicros: null, monthlyCapMicros: null, archivedAt: null, ...extra });
 const projects = [mk("p1", "Development", { repoUrl: "https://example.com/acme/dev.git", starred: true }), mk("p2", "Marketing site", { landing: "pull_request", repoUrl: "https://example.com/acme/site.git" }), mk("p3", "Internal tools")];
 const presets = { detected: [], standard: [], none: { id: "none", label: "Nothing", command: null, plain: "No check.", needs: [] }, tools: null, error: null };
-const api = { ...API, "/api/companies/c1/projects": projects, ...Object.fromEntries(projects.map((p) => [`/api/projects/${p.id}/check-presets`, presets])) };
+// A project with a repository also asks for where its own agent instruction files stand (BOS-3670); the stub answers the real shape.
+const instructionReview = { status: "no_files", held: false, files: [] };
+const api = {
+  ...API,
+  "/api/companies/c1/projects": projects,
+  ...Object.fromEntries(projects.map((p) => [`/api/projects/${p.id}/check-presets`, presets])),
+  ...Object.fromEntries(projects.map((p) => [`/api/projects/${p.id}/instruction-review`, instructionReview])),
+};
 
 const PROFILES = [
   { name: "phone-1667-brave", width: 1667, height: 1668, touch: true, ratio: 3 },

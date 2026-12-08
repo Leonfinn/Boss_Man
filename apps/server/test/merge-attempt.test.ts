@@ -1,7 +1,7 @@
 // BOS-3909: direct tests of the landing outcomes in services/merge-attempt.ts (landOnce and mergePullRequest), from the
 // BOS-3903 coverage sweep. Every case calls the real review service's landOnce on a real (PGlite) database, with a fake
 // runner answering only the commands each outcome needs; mergePullRequest's outcomes sit below with a small stub context,
-// because it only reads and writes through ctx, never the database directly.
+// because it reads and writes through ctx (its one direct write is the gate's merge record, BOS-3670, caught by a stub db).
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desc, eq } from "drizzle-orm";
@@ -256,7 +256,11 @@ describe("mergePullRequest", () => {
       get: vi.fn(async () => opts.get ?? { merged: false, closed: false }),
       merge: vi.fn(async () => opts.merge ?? { merged: true, commit: MERGE }),
     };
+    // BOS-3670: a merge the host accepts is kept as the gate's own (ticket_merges.gate_pushed), so the stub holds a db that records the insert.
+    const merges: Array<Record<string, unknown>> = [];
+    const db = { insert: () => ({ values: (v: Record<string, unknown>) => ({ onConflictDoNothing: () => ({ returning: async () => { merges.push(v); return [{ id: "m1" }]; } }) }) }) };
     const c = {
+      db,
       deps: { gitHosts },
       ticketWithRepo: async () => ({ t, repoUrl: "https://github.com/Leonfinn/customer-app.git", defaultBranch: "main", gitHost: "github", gitApiBase: "https://api.github.com" }),
       prTarget: async () => ({ cfg: { kind: "github", apiBase: "https://api.github.com", owner: "Leonfinn", repo: "customer-app" }, token: "not-a-real-token" }),
@@ -265,7 +269,7 @@ describe("mergePullRequest", () => {
       carriedOnHost: async () => opts.carried ?? [],
       wait,
     } as unknown as ReviewCtx;
-    return { ctx: c, closeAfterMerge, wait, gitHosts, t };
+    return { ctx: c, closeAfterMerge, wait, gitHosts, t, merges };
   }
 
   it("merged: a pull request already merged on the host finishes the ticket", async () => {
@@ -282,6 +286,14 @@ describe("mergePullRequest", () => {
     expect(r).toMatchObject({ outcome: "merged" });
     expect(s.gitHosts.merge).toHaveBeenCalledWith(expect.anything(), "not-a-real-token", 5, expect.objectContaining({ headSha: HEAD }));
     expect(s.closeAfterMerge).toHaveBeenCalledWith(s.t, MERGE);
+    // BOS-3670: Boss Man's own merge call is recorded as the gate's, so the instruction-file review excuses that commit.
+    expect(s.merges).toEqual([expect.objectContaining({ ticketId: "t1", commit: MERGE.toLowerCase(), gatePushed: true })]);
+  });
+
+  it("a pull request already merged on the host (by hand) is not recorded as the gate's", async () => {
+    const s = stub({ get: { merged: true, mergeCommit: MERGE } });
+    await mergePullRequest.call({} as ReviewSelf, s.ctx, "t1");
+    expect(s.merges).toEqual([]);
   });
 
   it("pull_request: the host will not merge it yet, so the ticket waits with the host's reason", async () => {

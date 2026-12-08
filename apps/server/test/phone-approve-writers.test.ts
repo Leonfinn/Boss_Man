@@ -142,6 +142,7 @@ const WRITERS: Record<string, { counts: Record<string, number>; why: string }> =
   "src/services/feature-portal.ts": { counts: { insert: 1, question: 1 }, why: "type feature_portal_hold (BOS-1358): no raising agent, one card per held-off feature, owner-only answer (Keep off the portal / Publish)" },
   "src/services/fence-default.ts": { counts: { insert: 3, question: 3 }, why: "types fence_default (BOS-940), fence_unavailable (BOS-373) and guard_unavailable (BOS-938): no raising agent, owner-only answer" },
   "src/services/goal-check.ts": { counts: { insert: 1 }, why: "kind approval: goal_check" },
+  "src/services/instruction-reviews.ts": { counts: { insert: 1, question: 1 }, why: "BOS-3670: the one owner card for a project's own agent instruction files (Allow or Block); no raising agent, no approveSummary, and it must not be phone-approved because Allow lets agents load files the Security Reviewer may have flagged" },
   "src/services/loop-guards.ts": { counts: { insert: 3, question: 2 }, why: "no raising agent, one option (repeated-failure and account-outage notices)" },
   "src/services/maintenance.ts": { counts: { insert: 1 }, why: "kind approval: maintenance" },
   "src/services/policy-rules.ts": { counts: { insert: 1, question: 1 }, why: "type rule_proposal" },

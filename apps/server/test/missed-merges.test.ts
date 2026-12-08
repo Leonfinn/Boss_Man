@@ -461,6 +461,8 @@ describe("a ticket merged twice keeps both merges (BOS-2653)", () => {
       [sha("c"), true],
       [sha("d"), false],
     ]);
+    // BOS-3670: both were pushed by the gate itself, so both are marked as such (the instruction-file review reads that mark).
+    expect(kept.map((m) => m.gatePushed)).toEqual([true, true]);
     expect(await allMergeOrder(c.db, c.company.id)).toEqual([sha("0"), sha("c"), sha("d")]);
 
     // Runners built before both merges, server on the second: the first merge's runner change makes an update needed
@@ -560,7 +562,10 @@ describe("a ticket merged twice keeps both merges (BOS-2653)", () => {
     expect([(await c.row(open.id)).mergeCommit, (await c.row(open.id)).systemState]).toEqual([sha("c"), "review"]);
     expect([(await c.row(old.id)).mergeCommit, (await c.row(old.id)).systemState]).toEqual([sha("5"), "in_progress"]);
     expect([(await c.row(done.id)).mergeCommit, (await c.row(done.id)).systemState]).toEqual([sha("d"), "done"]);
-    expect((await c.db.select().from(ticketMerges).where(eq(ticketMerges.ticketId, done.id))).map((m) => m.commit)).toEqual([sha("e")]);
+    const keptDone = await c.db.select().from(ticketMerges).where(eq(ticketMerges.ticketId, done.id));
+    expect(keptDone.map((m) => m.commit)).toEqual([sha("e")]);
+    // BOS-3670: found by its message alone, so never marked as pushed by the gate.
+    expect(keptDone.map((m) => m.gatePushed)).toEqual([false]);
     expect(await c.wakesOf(c.worker.id, "merge recorded late")).toHaveLength(0);
   });
 

@@ -24,6 +24,7 @@ import type { runnersService } from "../services/runners.js";
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
 import { importChecklist } from "../services/import-checklist.js";
+import { instructionReviewsService, runnerReader } from "../services/instruction-reviews.js";
 import { RecommendedError, type recommendedSetupService } from "../services/recommended-setup.js";
 import { WorkError, type workService } from "../services/work.js";
 
@@ -53,6 +54,21 @@ export function projectRoutes(
   },
 ) {
   const { work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch } = deps;
+  // BOS-3670: a connected project's own agent instruction files are read when it is connected, and reviewed before agents load them.
+  const instructions = instructionReviewsService(db, {
+    read: runnerReader(db, runners),
+    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    closeReview: (ticketId, note, outcome) => work.updateTicket(ticketId, { state: "done", outcome, stateNote: note }),
+    now: deps.now,
+  });
+
+  /** Where the project's own agent instruction files stand: not read yet, none, waiting for the review or the owner, allowed or blocked. */
+  owner.get("/api/projects/:id/instruction-review", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const [p] = await db.select({ id: projects.id }).from(projects).where(eq(projects.id, id));
+    if (!p) return reply.code(404).send({ error: "not_found" });
+    return instructions.view(id);
+  });
 
   /** The project's own policy, or null when it uses the company's. */
   owner.get("/api/projects/:id/review-policy", async (req, reply) => {
@@ -243,6 +259,9 @@ export function projectRoutes(
       .returning();
     // A new repo address (or archiving) changes which git host the company's runner may reach.
     if (p && (fields.repoUrl !== undefined || archived !== undefined)) void launch.syncAllow(p.companyId);
+    // BOS-3670: a repository was connected (or changed): its agent instruction files are read now, marked first so a runner
+    // that is away at this moment can't make a new connection look like an existing project. Never held up for the answer.
+    if (p?.repoUrl && fields.repoUrl) void instructions.markConnecting(id).then(() => instructions.scan(id, "connect")).catch(() => undefined);
     if (!p) return reply.code(404).send({ error: "not_found" });
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);

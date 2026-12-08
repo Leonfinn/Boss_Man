@@ -297,6 +297,91 @@ export function GithubWatch({ projectId }: { projectId: string }) {
   );
 }
 
+/** BOS-3670: what GET /api/projects/:id/instruction-review answers. Kept here, beside its one reader. */
+export type InstructionReviewView = {
+  status: "not_checked" | "no_files" | "not_asked" | "waiting_for_review" | "waiting_for_owner" | "allowed" | "blocked";
+  held: boolean;
+  files: Array<{ path: string; size: number }>;
+  verdict?: string;
+  verdictSummary?: string;
+  findings?: Array<{ file: string; lineStart: number; lineEnd: number; title: string; severity: string }>;
+  decisionId?: string | null;
+  decidedAt?: string;
+  decidedBy?: string;
+};
+
+/** Where a project's own agent instruction files stand, in plain words (BOS-3670). Read only: the answer is on the owner's card. */
+export function instructionReviewWords(v: InstructionReviewView): string {
+  const when = v.decidedAt ? ` on ${new Date(v.decidedAt).toLocaleDateString()}` : "";
+  switch (v.status) {
+    case "not_checked":
+      return "Not read yet. Boss Man reads them when the project is connected, and again whenever main changes.";
+    case "no_files":
+      return "None found. This repository has no CLAUDE.md, AGENTS.md or agent settings and skills folders, so there is nothing to review.";
+    case "not_asked":
+      return "These files were already here when this project was set up, so agents load them as before. You are asked only when they next change in a commit Boss Man did not merge.";
+    case "waiting_for_review":
+      return "Held. The Security Reviewer is reading them. Until you answer, runs on this project start without them, and each ticket says so.";
+    case "waiting_for_owner":
+      return "Held for you. Allow or Block them on the card in your cards list. Until you answer, runs on this project start without them, and each ticket says so.";
+    case "allowed":
+      return `Allowed by you${when}. Runs on this project load them.`;
+    case "blocked":
+      return `Blocked by you${when}. Runs on this project never load them. A later change to them asks you again.`;
+  }
+}
+
+/** The project's own agent instruction files (CLAUDE.md, AGENTS.md, agent settings, skills folders): what was found, what the reviewer said, what you answered. */
+export function InstructionFiles({ projectId }: { projectId: string }) {
+  const read = usePoll((signal) => api<InstructionReviewView>(`/api/projects/${projectId}/instruction-review`, { signal }), 60_000, `instruction-review-${projectId}`);
+  return <InstructionFilesPanel v={read.data} failed={!!read.error} />;
+}
+
+/** The panel itself, from what the server answered (split out so a browser test can draw each state). */
+export function InstructionFilesPanel({ v, failed }: { v: InstructionReviewView | null; failed: boolean }) {
+  return (
+    <div data-testid="instruction-files" style={{ display: "grid", gap: 6, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+      <p style={{ fontWeight: 600, margin: 0 }}>Agent instruction files</p>
+      <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+        The CLAUDE.md, AGENTS.md, agent settings and skills folders in this project's own repository steer every agent that works here. Boss Man lists them, has the Security Reviewer read them, and asks you before agents load them.
+      </p>
+      {!v ? (
+        <p className="muted" style={{ fontSize: 14, margin: 0 }}>{failed ? "Couldn't read where they stand. It tries again in a minute." : "Loading."}</p>
+      ) : (
+        <>
+          <p className={v.held ? "" : "muted"} style={{ fontSize: 14, margin: 0 }}>
+            {instructionReviewWords(v)}
+            {v.status === "waiting_for_owner" && v.decisionId ? <> <a href={`#/decisions/${v.decisionId}`}>Open the card</a></> : null}
+          </p>
+          {v.verdict ? (
+            <p style={{ fontSize: 14, margin: 0 }}>
+              Security Reviewer: {v.verdict}. {v.verdictSummary}
+            </p>
+          ) : null}
+          {v.files.length ? (
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, overflowWrap: "anywhere" }}>
+              {v.files.map((f) => (
+                <li key={f.path}>
+                  <span className="mono">{f.path}</span> <span className="muted">({f.size} bytes)</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {v.findings?.length ? (
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, overflowWrap: "anywhere" }}>
+              {v.findings.map((f, i) => (
+                <li key={i}>
+                  {f.severity}: {f.title} (<span className="mono">{f.file}</span>, lines {f.lineStart} to {f.lineEnd})
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** The project's brief page (a map of the code the CEO writes for other agents), and the button that asks for it. */
 export function ProjectBrief({ p }: { p: Project }) {
   const brief = usePoll((signal) => api<{ slug: string; exists: boolean; commit: string | null; branch: string | null; updatedAt: string | null; ticketId: string | null; autoNote?: string | null }>(`/api/projects/${p.id}/brief`, { signal }), 30_000, `brief-${p.id}`);
@@ -432,6 +517,7 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
       <div id={`settings-${p.id}`} hidden={!open} style={{ marginTop: 10 }}>
         <ProjectRow p={p} agents={agents} onChanged={onChanged} />
         <GithubWatch projectId={p.id} />
+        {p.repoUrl ? <InstructionFiles projectId={p.id} /> : null}
       </div>
     </div>
   );

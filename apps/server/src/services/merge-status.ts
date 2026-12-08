@@ -8,6 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
+import { instructionReviewsService, runnerReader } from "./instruction-reviews.js";
 import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
@@ -417,6 +418,22 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
       } catch {
         // A runner away or too slow: the next pass tries again.
       }
+    }
+    // BOS-3670: after the merges above are recorded, so a commit Boss Man merged is known as its own, read main's agent
+    // instruction files. A change in a commit Boss Man did not merge opens a review; there is no timer of its own, this rides
+    // the look at main that already happens (every 3 minutes, and after every landing).
+    const instructions = instructionReviewsService(db, {
+      read: runnerReader(db, deps.runners),
+      createTicket: (projectId, input) => deps.work.createTicket(projectId, input),
+      closeReview: (ticketId, note, outcome) => deps.work.updateTicket(ticketId, { state: "done", outcome, stateNote: note }),
+    });
+    // Only the gate's own record excuses a change (instruction-reviews.ts bossMerged), so a project whose gate push is going
+    // now (pushed, not yet recorded: markPushing keeps it until land() ends) waits for the next pass, which runs right after
+    // that landing (afterLandingSweep); otherwise the gate's own merge would be read as an outside change.
+    const pushingIds = [...ctx.pushing.keys()].filter((id) => ctx.landings.get(id)?.state === "running");
+    const pushingProjects = new Set(pushingIds.length ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(inArray(tickets.id, pushingIds)).catch(() => [])).map((r) => r.projectId) : []);
+    for (const p of rows) {
+      if (p.repoUrl && !pushingProjects.has(p.id)) await instructions.scan(p.id, "main").catch(() => undefined);
     }
     for (const [companyId, onMain] of read) await wakeCeoIfLiveUnplaced(db, companyId, onMain, reviewState.wake).catch(() => false);
   })();

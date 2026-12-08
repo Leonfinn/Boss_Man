@@ -15,16 +15,23 @@ export function mergeFacts(files: readonly string[] | null | undefined): { touch
   return files ? { touchesRunner: touchesRunnerCode(files), touchesRunnerUpdate: touchesRunnerUpdate(files), deploysNothing: deploysNothing(files) } : { touchesRunner: true, touchesRunnerUpdate: null, deploysNothing: null };
 }
 
-/** Records one merge of a ticket; a merge already recorded is left as it is. Returns true when it was new. */
+/**
+ * Records one merge of a ticket; a merge already recorded is left as it is. Returns true when it was new.
+ * `gate` (BOS-3670): the merge gate itself pushed this commit (or merged it through the git host's API and was handed the
+ * sha). Only the gate says so: a row found by the missed-merges sweep, which matches a commit by its message, never does.
+ * A row the sweep wrote first is marked by the gate's own record of the same commit, never the other way round.
+ */
 export async function recordTicketMerge(
   db: Db,
-  m: { companyId: string; ticketId: string; commit: string; at: Date; files?: readonly string[] | null },
+  m: { companyId: string; ticketId: string; commit: string; at: Date; files?: readonly string[] | null; gate?: boolean },
 ): Promise<boolean> {
+  const commit = m.commit.toLowerCase();
   const rows = await db
     .insert(ticketMerges)
-    .values({ companyId: m.companyId, ticketId: m.ticketId, commit: m.commit.toLowerCase(), mergedAt: m.at, ...mergeFacts(m.files) })
+    .values({ companyId: m.companyId, ticketId: m.ticketId, commit, mergedAt: m.at, ...mergeFacts(m.files), gatePushed: m.gate === true })
     .onConflictDoNothing({ target: [ticketMerges.ticketId, ticketMerges.commit] })
     .returning({ id: ticketMerges.id });
+  if (m.gate && !rows.length) await db.update(ticketMerges).set({ gatePushed: true }).where(and(eq(ticketMerges.ticketId, m.ticketId), eq(ticketMerges.commit, commit)));
   return rows.length > 0;
 }
 
