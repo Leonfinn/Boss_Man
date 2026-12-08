@@ -101,7 +101,7 @@ const cfg: LauncherConfig = {
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
   cpus: parseCpus(env.BOSSMAN_RUNNER_CPUS),
   guardMode: parseGuardMode(env.BOSSMAN_NETGUARD),
-  guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW),
+  guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW, "BOSSMAN_NETGUARD_ALLOW"),
   runnerImage: parseImageRef("BOSSMAN_RUNNER_IMAGE", env.BOSSMAN_RUNNER_IMAGE),
   netguardImage: parseImageRef("BOSSMAN_NETGUARD_IMAGE", env.BOSSMAN_NETGUARD_IMAGE),
 };
@@ -139,7 +139,7 @@ const keyFile = env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key";
 if (!existsSync(keyFile)) writeFileSync(keyFile, randomBytes(32).toString("base64url"), { mode: 0o600 });
 const key = Buffer.from(readFileSync(keyFile, "utf8").trim());
 if (key.length < 32) {
-  console.error(`The key in ${keyFile} is too short.`);
+  console.error("The launcher's key file is damaged. Delete it and start the launcher again; it makes a new one.");
   process.exit(1);
 }
 

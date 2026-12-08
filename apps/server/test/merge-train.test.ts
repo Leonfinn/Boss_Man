@@ -563,3 +563,63 @@ describe("merge train: the unproven cap (BOS-3859)", () => {
     expect(tr.facts().emptySeatSince).toBeNull();
   });
 });
+
+// BOS-3940 (7 Dec 10:00): two seated members waited on GitHub CI, three tickets waited for a seat, and 4 of 5 check slots were idle.
+// A free check slot with no queued check to take it lets one more member be unproven.
+describe("merge train: idle check slots lift the unproven cap (BOS-3940)", () => {
+  const spared = (n: { v: number }, seats = 5, clock = { t: 0 }) => new MergeTrain({ seats: () => seats, now: () => clock.t, spare: () => n.v });
+  const join = (tr: MergeTrain, ids: string[]) => ids.forEach((id, i) => tr.join(id, { priority: 1, place: 10 + i }));
+
+  it("seats the waiting tickets while two members wait on GitHub and slots are idle, then holds again when the slots fill", () => {
+    const spare = { v: 3 };
+    const tr = spared(spare);
+    join(tr, ["a", "b", "c", "d", "e"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    tr.ciState("a", "A1", "pending");
+    tr.passed("b");
+    tr.ciState("b", "B1", "pending");
+    // Both seated members have passed their own check and wait for GitHub: two unproven, the cap, seats free, three slots idle.
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.seated("d")).toBe(true);
+    expect(tr.seated("e")).toBe(true);
+    expect(tr.seatedIds()).toEqual(["a", "b", "c", "d", "e"]);
+  });
+
+  it("lets in no more than the idle slots allow: with one idle slot only one more ticket is seated", () => {
+    const spare = { v: 1 };
+    const tr = spared(spare);
+    join(tr, ["a", "b", "c", "d", "e"]);
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.passed("a");
+    tr.ciState("a", "A1", "pending");
+    tr.passed("b");
+    tr.ciState("b", "B1", "pending");
+    expect(tr.seated("c")).toBe(true);
+    expect(tr.seated("d")).toBe(false);
+    expect(tr.seatedIds()).toEqual(["a", "b", "c"]);
+  });
+
+  it("with no idle slot the cap holds exactly as before (BOS-3859)", () => {
+    const spare = { v: 0 };
+    const tr = spared(spare);
+    join(tr, ["a", "b", "c"]);
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    spare.v = 2; // slots free up: the held ticket is seated on the next poll
+    expect(tr.seated("c")).toBe(true);
+  });
+
+  it("the empty-seat stall clock does not run while the cap holds a ticket and no slot is idle", () => {
+    const clock = { t: 1000 };
+    const tr = spared({ v: 0 }, 4, clock);
+    join(tr, ["a", "b", "c"]);
+    tr.seated("a");
+    clock.t = 9000;
+    expect(tr.facts()).toMatchObject({ seated: ["a", "b"], waiting: ["c"], emptySeatSince: null });
+  });
+});

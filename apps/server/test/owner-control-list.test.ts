@@ -132,8 +132,9 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Agents.tsx": "Agents",
   "pages/Auth.tsx": "Log in",
   "pages/Board.tsx": "Board",
-  // A project's Budget tab (also shown on Settings → Funding).
+  // A project's Budget tab (also shown on Settings → Funding): the block's markup is in ProjectBudgetBlock.
   "pages/ProjectBudget.tsx": "Board",
+  "pages/ProjectBudgetBlock.tsx": "Board",
   "pages/Chat.tsx": "Chat",
   "pages/Dashboard.tsx": "Any screen",
   "pages/Decisions.tsx": "Decisions",
@@ -422,7 +423,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
   it("lists every section heading the Settings pages show", () => {
     // Only the pages a Settings tab or a project tab shows; other screens (Skills, Agents) have their own headings.
     const settingsText = webFiles(join(WEB, "pages/settings")).map((f) => readFileSync(f, "utf8")).join("\n")
-      + ["Settings", "Funding", "Secrets", "Rules", "ProjectBudget"].map((n) => readFileSync(join(WEB, `pages/${n}.tsx`), "utf8")).join("\n");
+      + ["Settings", "Funding", "Secrets", "Rules", "ProjectBudget", "ProjectBudgetBlock"].map((n) => readFileSync(join(WEB, `pages/${n}.tsx`), "utf8")).join("\n");
     const shown = [
       ...[...settingsText.matchAll(/<Section\s+id="[^"]+"\s+title="([^"{]+)"/g)].map((m) => m[1]!),
       ...[...settingsText.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)].map((m) => m[1]!.trim()),

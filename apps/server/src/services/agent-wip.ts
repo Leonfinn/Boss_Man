@@ -216,13 +216,19 @@ export async function startHoldExempt(db: Db, t: Pick<typeof tickets.$inferSelec
  * quick checks and for cards that need the owner ("6 need you (limit 5)", the Dashboard badge's own words, R43); every one
  * that applies is named. Null when no setting is on, every count is under its limit, or the ticket passes them all.
  */
-export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect, "companyId" | "urgent" | "fixesLive" | "assigneeAgentId">): Promise<WipHold | null> {
+export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect, "companyId" | "urgent" | "fixesLive" | "assigneeAgentId" | "noCode">): Promise<WipHold | null> {
   if (!startHoldCounts) return null;
   const [c] = await db.select({ merges: companies.holdStartsMergesWaiting, checks: companies.holdStartsQuickChecksQueued, owner: companies.holdStartsOwnerWaiting }).from(companies).where(eq(companies.id, t.companyId));
   if (!c || (c.merges == null && c.checks == null && c.owner == null)) return null;
   // One exemption for all three limits (BOS-2201), read only when a limit is on.
   if (await startHoldExempt(db, t)) return null;
-  const { merges, checks, owner } = c;
+  // BOS-3956: a no-code ticket (research, report, wiki) never takes a merge seat or a check slot, so the merge-line and quick-check
+  // limits don't hold it, on every start path (they all reach here through agentWipHold). It can still raise owner cards, so the
+  // "cards need you" limit still holds it.
+  const { owner } = c;
+  const merges = t.noCode ? null : c.merges;
+  const checks = t.noCode ? null : c.checks;
+  if (merges == null && checks == null && owner == null) return null;
   const counts = await startHoldCounts(t.companyId, { owner: owner != null });
   const parts: string[] = [];
   let limit = 0;
