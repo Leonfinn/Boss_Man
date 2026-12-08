@@ -12,6 +12,12 @@ export type BreakdownPart = {
   note?: string | null;
   /** The same part a week ago, when it is known (null or absent: no change is shown, never a guess). */
   weekAgo?: number | null;
+  /**
+   * BOS-3548: the most this part is expected to hold, for a part that has a clean-up with a ceiling (the disk card's runner folders).
+   * A number: the ceiling. Null: this kind of part is watched against a ceiling and none is set. Absent: the card does not use ceilings.
+   * Never added to anything: it is for display and for the server's watch.
+   */
+  ceiling?: number | null;
 };
 
 export type Breakdown = {
