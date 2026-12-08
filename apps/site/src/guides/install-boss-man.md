@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man
-description: Pick the machine you are installing on, TrueNAS SCALE, Proxmox or another Linux machine, and follow one page with only its steps. Building from source is the second option.
+seoTitle: Install Boss Man: self-hosted AI agents with Docker
+description: Download two release files and run three Docker commands. Pick your machine (Linux, Proxmox or TrueNAS) and follow its page.
 group: Start here
 order: 2
 lead: Pick the machine you are installing on. Each choice opens one page with only that machine's steps, from an empty machine to the Boss Man web page in your browser.
