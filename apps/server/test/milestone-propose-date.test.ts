@@ -131,6 +131,17 @@ describe("roadmap propose_date (BOS-3745)", () => {
     await c.close();
   });
 
+  it("the roadmap tool's schema and description name propose_date, so the PM finds it", async () => {
+    const c = await agent(ctx.pm.id);
+    const tools = await c.listTools();
+    const roadmap = tools.tools.find((t) => t.name === "roadmap")!;
+    const action = (roadmap.inputSchema as { properties?: { action?: { enum?: string[] } } }).properties?.action?.enum ?? [];
+    expect(action).toContain("propose_date");
+    expect(roadmap.description).toContain("propose_date");
+    expect(roadmap.description).toMatch(/never ask the owner to edit dates by hand/i);
+    await c.close();
+  });
+
   it("a proposal with the date it already has is refused", async () => {
     const c = await agent(ctx.pm.id);
     const res = await c.callTool({ name: "roadmap", arguments: { action: "propose_date", milestoneId: ctx.milestone.id, targetDate: "2026-10-10", reason: "Same." } });
