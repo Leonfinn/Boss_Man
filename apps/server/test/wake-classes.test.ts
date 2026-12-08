@@ -476,7 +476,7 @@ describe("wake classes: what the CEO gets at once and what waits in its batch (B
       ["after-merge check reported", "check ticket assigned", "check_result", "chased", "ci passed", "engagement", "event arrived", "event check ending", "feedback", "note request", "nudge", "setup steps corrected", "skill decided", "watched check failed"].sort(),
     );
     // The reasons a person, a card or the ladder waits on never wait in the batch.
-    for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
+    for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "run repeating", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
   });
 
   it("never batches a wake of high priority, on an urgent ticket, in the reply lane or resuming a run", () => {

@@ -219,6 +219,8 @@ const CEO_TREATMENT = {
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",
+  // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
+  "run repeating": "immediate",
   "milestone at risk": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
