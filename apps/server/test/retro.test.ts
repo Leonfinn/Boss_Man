@@ -12,7 +12,7 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agentChanges, agentSkills, agents, companies, decisions, retros, skillProposals, skills, ticketReviews, tickets, wakes, wikiPages, workflowChanges } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
-import { LESSON_ADD, LESSON_DROP } from "../src/services/project-brief.js";
+import { LESSON_ADD, LESSON_DROP, briefSlug, companyLessons } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
 import { retroService } from "../src/services/retro.js";
 
@@ -728,6 +728,20 @@ describe("proposing a change", () => {
     await c.db.delete(decisions).where(eq(decisions.id, id));
     expect(await retro.skipOrphanLessons(c.company.id, { changeId: ch.id, reason: "Overlaps an existing lesson." })).toEqual([ch.id]);
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]).toMatchObject({ status: "skipped", reason: "Overlaps an existing lesson." });
+  });
+
+  it("a retro lesson answered with 'Every project in this company' is applied as a company-wide lesson", async () => {
+    const { c, p } = await ready();
+    await p({ lever: "lesson", target: "notes", change: { lesson: "Always cover the null case in importers." }, metric: "meanRework", scope: { role: "engineer" } });
+    const { ch, id } = await decisionOf(c, "lesson");
+    // The owner ticks "Every project in this company" beside Add. The scope must reach the retro hook, or the
+    // change stays proposed for good because the line is never in the project brief.
+    const answered = await c.req("POST", `/api/decisions/${id}/answer`, { answer: LESSON_ADD, company: true, note: "Applies to every project." });
+    expect(answered.statusCode).toBe(200);
+    expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]).toMatchObject({ status: "applied" });
+    // It lives on the company's lessons, not the project's brief.
+    expect(await companyLessons(c.db, c.company.id)).toEqual(["Always cover the null case in importers."]);
+    expect((await c.db.select().from(wikiPages).where(eq(wikiPages.slug, briefSlug(c.project.id))))[0]?.body ?? "").not.toContain("null case");
   });
 
   it("measures a handoff pair and the whole company", async () => {
