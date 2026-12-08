@@ -8810,6 +8810,9 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "brief_auto": {
+          "name": "brief_auto"
         }
       },
       "indexes": {},

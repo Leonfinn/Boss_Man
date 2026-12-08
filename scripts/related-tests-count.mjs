@@ -83,8 +83,8 @@ function given(root, files) {
   return [...new Set(files.map((f) => path.resolve(root, f)).filter((p) => existsSync(p)))];
 }
 
-/** The number of test files `vitest related <files>` reaches: the given ones and everything that imports them, at any depth. */
-export function relatedTestCount(pkgDir, files) {
+/** The test files `vitest related <files>` reaches, relative to the package, sorted: the given ones and everything that imports them, at any depth. */
+export function relatedTests(pkgDir, files) {
   const root = path.resolve(pkgDir);
   const importers = graph(root);
   const seen = new Set(given(root, files));
@@ -97,9 +97,12 @@ export function relatedTestCount(pkgDir, files) {
       todo.push(i);
     }
   }
-  let n = 0;
-  for (const f of seen) if (TEST.test(f)) n++;
-  return n;
+  return [...seen].filter((f) => TEST.test(f)).map((f) => path.relative(root, f)).sort();
+}
+
+/** The number of test files `vitest related <files>` reaches (see relatedTests). */
+export function relatedTestCount(pkgDir, files) {
+  return relatedTests(pkgDir, files).length;
 }
 
 /**
@@ -130,11 +133,17 @@ export function nearTests(pkgDir, files, { hubTests = 50, max = 30 } = {}) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   const near = args[0] === "--near";
-  if (near) args.shift();
+  const list = args[0] === "--list";
+  if (near || list) args.shift();
   const [pkgDir, ...files] = args;
   if (!pkgDir) {
-    console.error("usage: related-tests-count.mjs [--near] <package dir> <file>...");
+    console.error("usage: related-tests-count.mjs [--near | --list] <package dir> <file>...");
     process.exit(2);
+  }
+  if (list) {
+    // BOS-3878: the files `vitest related` runs, one per line, so a later step of the same check can leave them out.
+    for (const f of relatedTests(pkgDir, files)) console.log(f);
+    process.exit(0);
   }
   if (near) {
     const num = (v, d) => (/^[0-9]+$/.test(v ?? "") ? Number(v) : d);
