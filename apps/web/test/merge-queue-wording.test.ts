@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actingText, ciWaitText, clockText, emptyQuickChecksSlotText, freeSlotsText, quickChecksOf, rowState } from "../src/pages/MergeQueue";
+import { actingText, attemptText, ciWaitText, clockText, earlierRestartsText, emptyQuickChecksSlotText, freeSlotsText, quickChecksOf, rowState } from "../src/pages/MergeQueue";
 
 // BOS-1846: the sentences the owner reads on the Merge queue page, pinned with a fixed clock. Clock times are built
 // from the reader's own locale in the test, so the pin holds on any runner's time zone and language.
@@ -19,6 +19,25 @@ describe("ciWaitText", () => {
   });
   it("never shows negative minutes", () => {
     expect(ciWaitText({ minutes: -3, waiting: [] })).toContain(", 0 min so far");
+  });
+  it("BOS-3945: beside the current run, the total wait since it took its seat when the run restarted", () => {
+    expect(ciWaitText({ minutes: 6, waiting: ["CI"], restarts: [{ at: NOW.toISOString(), reason: "a run" }], seatMinutes: 31 })).toBe(
+      "Waiting for GitHub CI: CI, 6 min so far (31 min since it took its seat). It merges only once CI passes.",
+    );
+  });
+  it("BOS-3945: no total and no restart wording when the run never restarted", () => {
+    expect(ciWaitText({ minutes: 6, waiting: ["CI"], seatMinutes: 6 })).toBe("Waiting for GitHub CI: CI, 6 min so far. It merges only once CI passes.");
+  });
+});
+
+describe("CI restart lines (BOS-3945)", () => {
+  it("counts the attempt from the restart count, and says the count", () => {
+    expect(attemptText(1)).toBe("Attempt 2 (1 restart).");
+    expect(attemptText(3)).toBe("Attempt 4 (3 restarts).");
+  });
+  it("rolls earlier restarts into one short line", () => {
+    expect(earlierRestartsText(1)).toBe("+1 earlier restart");
+    expect(earlierRestartsText(2)).toBe("+2 earlier restarts");
   });
 });
 

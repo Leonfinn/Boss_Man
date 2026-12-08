@@ -1,0 +1,68 @@
+{
+  "/api/companies/c1/merge-queue": {
+    "companyId": "c1",
+    "slots": 2,
+    "running": [
+      {
+        "ticketId": "t1",
+        "ref": "BOS-3615",
+        "title": "Wait for GitHub CI on the merge copy",
+        "phase": "checking",
+        "startedAt": "2026-12-08T04:40:00.000Z",
+        "startedBy": "Kit - Senior Dev",
+        "minutes": 32,
+        "what": "merge_check",
+        "slot": 1,
+        "overLimit": false,
+        "ci": {
+          "minutes": 6,
+          "waiting": ["CI"],
+          "seatMinutes": 37,
+          "restarts": [
+            { "at": "2026-12-08T04:50:00.000Z", "reason": "the ticket ahead changed" },
+            { "at": "2026-12-08T04:56:00.000Z", "reason": "main moved and the merge copy was rebuilt" },
+            { "at": "2026-12-08T05:02:00.000Z", "reason": "its GitHub run failed" }
+          ]
+        }
+      }
+    ],
+    "waiting": [
+      {
+        "ticketId": "t2",
+        "ref": "BOS-3616",
+        "title": "A landing waiting only on GitHub CI",
+        "minutes": 6,
+        "state": "waiting_for_ci",
+        "label": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)",
+        "stuck": false,
+        "next": "It merges by itself once GitHub CI passes.",
+        "actor": "system",
+        "decisionId": null,
+        "risk": "low",
+        "urgent": false,
+        "failedCheck": false,
+        "ci": {
+          "minutes": 6,
+          "waiting": ["CI"],
+          "seatMinutes": 31,
+          "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge train" }]
+        },
+        "statusLine": {
+          "step": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)",
+          "since": "2026-12-08T05:01:00.000Z",
+          "next": "It merges by itself once GitHub CI passes.",
+          "blocker": null,
+          "ci": {
+            "minutes": 6,
+            "waiting": ["CI"],
+            "seatMinutes": 31,
+            "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge train" }]
+          }
+        }
+      }
+    ],
+    "recent": [],
+    "waitingCount": 1,
+    "lineCount": 2
+  }
+}
