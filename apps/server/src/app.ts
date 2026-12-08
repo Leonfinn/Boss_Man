@@ -949,10 +949,6 @@ export async function buildApp(opts: AppOptions) {
       void pa.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "PA relay failed"));
       void ticketChat.onAgentMessage(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "ticket reply failed"));
     }
-    // BOS-3656: the runner gave the run a message; one the chat passed in is now answered by it.
-    if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
-      void chat.onMessageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat steer confirm failed"));
-    }
     // The Thinking trace (BOS-1368): every step a run takes, kept for its owner-chat reply. The runner
     // clips and redacts before it emits, and runner_events redacts the same fields again as it stores
     // them (security review), so no raw secret is kept there; this service redacts once more for the
@@ -1050,6 +1046,10 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3731: a run counts as told to wrap up only once the runner says the message reached it.
     if (event.type === "run.update" && (event.update as { kind?: string } | null)?.kind === "message_delivered") {
       await maintenance.messageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "recording a delivered wrap-up failed"));
+      // BOS-3656: the runner gave the run a message; one the chat passed in is now answered by it. Awaited here, before the
+      // runner's next event (the reply, the run's end) is applied and before the scheduler can start another chat run, so a
+      // confirmation never lands after the run it belongs to has moved on and the same message is answered twice.
+      await chat.onMessageDelivered(event.runId, String((event.update as { text?: unknown }).text ?? "")).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chat steer confirm failed"));
     }
     await closeStallAlertForRun(db, clearing, event.runId)
       .then((closed) => (closed ? notes.syncDecisions() : null))

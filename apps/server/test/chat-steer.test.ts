@@ -1,13 +1,28 @@
 // BOS-3656: an owner chat message sent while the agent is already answering goes into that live run (no interrupt, no second
 // run), and counts as answered only once the runner says the run got it before its reply. Otherwise the queued wake answers it.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { ownerChatMessages, runners, wakes } from "../src/db/schema.js";
 import { NO_REPLY_NOTE, STEER_PREFIX, STEERED_STATE } from "../src/services/chat.js";
+
+// A step the test runs inside the confirmation's own wait (the report-back read), to send a message exactly then. Off unless a test sets it.
+const inWait = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
+vi.mock("../src/services/chat-report-back.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/services/chat-report-back.js")>();
+  return {
+    ...actual,
+    reportBackSection: async (...args: Parameters<typeof actual.reportBackSection>) => {
+      const step = inWait.run;
+      inWait.run = null;
+      if (step) await step();
+      return actual.reportBackSection(...args);
+    },
+  };
+});
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -120,6 +135,36 @@ describe("a message sent while the agent is answering (BOS-3656)", () => {
     await c.until("the second message claimed", async () => (await c.messages(c.ceo.id))[1]!.runId === runId);
     expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, null]);
     expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["queued"]);
+  });
+
+  it("the runner's confirmation is applied before the event is acknowledged: claimed and the wake dropped with no waiting", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.say("Second.", c.ceo.id);
+    // No `until`: the next runner event (the reply, the run's end) and the scheduler may follow at once, so the claim must be done by now.
+    await c.delivered(runId, `${STEER_PREFIX}Second.`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["dropped"]);
+    await c.reply(runId, "Both are answered.");
+    await c.end(runId);
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    expect(c.starts()).toHaveLength(0);
+  });
+
+  it("a third message arrives while the second is being confirmed: its fallback wake is not dropped from under it", async () => {
+    const c = await setup();
+    const runId = await c.live(c.ceo.id, "First.");
+    await c.say("Second.", c.ceo.id);
+    // The third message lands between the "anything unclaimed?" check and the drop of the wake: it joins the same queued wake.
+    inWait.run = async () => void (await c.say("Third.", c.ceo.id));
+    await c.delivered(runId, `${STEER_PREFIX}Second.`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, null]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["queued"]);
+    // Had its steer missed the run, the wake would answer it; and when the steer does arrive it is confirmed and the wake is dropped.
+    await c.delivered(runId, `${STEER_PREFIX}Third.`);
+    expect((await c.messages(c.ceo.id)).map((m) => m.runId)).toEqual([runId, runId, runId]);
+    expect((await c.chatWakes(c.ceo.id)).filter((w) => !w.runId).map((w) => w.status)).toEqual(["dropped"]);
   });
 
   it("the same words sent twice: one delivery confirms one of them", async () => {

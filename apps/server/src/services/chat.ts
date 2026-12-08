@@ -5,7 +5,7 @@
 // Boss Man's board tools is refused. Each agent has its own conversation and answers one
 // message batch at a time.
 import path from "node:path";
-import { and, count, desc, eq, gt, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { agentIdentity, builtInRulesFor } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
@@ -272,10 +272,20 @@ export function chatService(
       if (open) return;
       // A report-back the same wake carries is read only when a run starts, so that wake is kept.
       if ((await reportBackSection(db, r.companyId, r.agentId, now()).catch(() => ["report"])).length) return;
+      // The check above and the report-back read above are awaits: a message the owner sends meanwhile adds an unclaimed row and
+      // joins this same queued wake. So the drop itself checks again, in the one statement, that no owner message is still unclaimed.
       await db
         .update(wakes)
         .set({ status: "dropped", statusReason: `answered in the live chat run ${runId}` })
-        .where(and(eq(wakes.agentId, r.agentId), eq(wakes.reason, CHAT_REASON), isNull(wakes.runId), inArray(wakes.status, ["queued", "deferred"])));
+        .where(
+          and(
+            eq(wakes.agentId, r.agentId),
+            eq(wakes.reason, CHAT_REASON),
+            isNull(wakes.runId),
+            inArray(wakes.status, ["queued", "deferred"]),
+            sql`not exists (select 1 from owner_chat_messages m where m.company_id = ${r.companyId} and m.agent_id = ${r.agentId} and m.role = 'owner' and m.run_id is null)`,
+          ),
+        );
     },
 
     /** The owner's draft task or feature goes to the CEO, with how to question them about it before creating it. */
