@@ -239,7 +239,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       }
       // BOS-3756: a wake held at a run-slot limit (background / infinite-mode, company, or all-companies) is not a stall while
       // live runs hold those slots inside their time limit. No live run behind the hold, or any live run past its time limit
-      // (which run-time-limit.ts alerts on), still raises.
+      // (which run-time-limit.ts alerts on), falls through to the update-hold check below (a server update soft hold caps slots
+      // to zero, leaving no live run) and still raises when no update hold is active.
       const limitKind = runLimitHoldKind(reason);
       if (limitKind) {
         const live = await db
@@ -266,7 +267,6 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
             return { cause: label, until: new Date(Math.min(Math.min(...ends), now.getTime() + BUSY_RECHECK_MS)) };
           }
         }
-        return null;
       }
       // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
       if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
