@@ -73,7 +73,9 @@ import { closeStallAlertForRun, sweepService, type SweepLimits } from "./service
 import { stuckLedger } from "./services/stuck-ledger.js";
 import { trainSeatList } from "./services/stuck-line-reconcile.js";
 import { ownerSignedOffHeld } from "./services/line-owner-held.js";
-import { joinMainCiFailure, logFailureKey, noteCheckFailure } from "./services/check-failure-key.js";
+import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } from "./services/check-failure-key.js";
+import { isMainRerun } from "./services/main-rerun.js";
+import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
@@ -474,6 +476,8 @@ export async function buildApp(opts: AppOptions) {
     wake: (a, w) => checkWake?.(a, w) ?? Promise.resolve(null),
     log: (m) => app.log.warn(m),
     onEnded: async (job) => {
+      // BOS-3567: a re-run on main's tip belongs to a merged ticket; its result is main's (check-queue mainTipResult), nothing to settle.
+      if (isMainRerun(job)) return;
       await ciPreflightLate?.onQuickEnded(job).catch(() => undefined);
       return checkHold?.onEnded(job);
     },
@@ -1448,12 +1452,20 @@ export async function buildApp(opts: AppOptions) {
     ci: (ticketId, head) => ciPreflightLate!.holdState(ticketId, head),
     // BOS-3247: a failed quick check is recorded for the stuck-work ledger's shared-check-failure (the ticket still goes back).
     checkFailed: async (ticketId, job) => {
-      const key = logFailureKey(job.logTail ?? "");
+      const key = logFailureKey(job.logTail ?? "", job.id);
       const [t] = key ? await db.select().from(tickets).where(eq(tickets.id, ticketId)) : [];
       if (!key || !t) return;
+      // BOS-3567: settle calls this before judging main's fault, and a held ticket is settled again every sweep: once per job.
+      if (await failureRecorded(db, ticketId, job.id)) return;
       // Evidence only (judge: false): the pre-review bounce sends the ticket back and wakes its author, so a fault raised from here
       // would say "held, not sent back" while it was. Holding these tickets is a follow-up; a later gate failure still counts them.
       await noteCheckFailure(db, {}, t, { ...key, source: "pre_review", jobId: job.id, judge: false });
+    },
+    // BOS-3567 rule C: a failed quick check whose only failing tests are main's (main red on them, or a re-run of them on main
+    // still to report) is not sent back; the ticket keeps its place and is checked again once main is fixed.
+    mainFault: async (ticketId, job) => {
+      const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId, projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId));
+      return t ? mainFaultFor(db, t, job) : null;
     },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);
