@@ -127,6 +127,27 @@ describe("Buttons keep an outline in forced colours (BOS-3800)", () => {
     }
   }, 120_000);
 
+  // The guide page's "Read the install guide" button and the guide page's own buttons too: the rule is on `.btn`,
+  // so a rendering check runs on a guide page as well as the home page.
+  needsBrowser("on a guide page the buttons draw the same 2px border", async () => {
+    const page = await browser!.newPage({ viewport: { width: 1667, height: 1100 } });
+    try {
+      await page.emulateMedia({ forcedColors: "active" });
+      const buttons = [
+        { route: "/guides/install-boss-man", selector: ".top nav a.btn", label: "guide page header Install" },
+        { route: "/guides/install-boss-man", selector: ".btn", label: "guide page .btn" },
+      ];
+      for (const button of buttons) {
+        const border = await probe(page, button.route, button.selector);
+        expect(border, `${button.label} is on ${button.route}`).not.toBeNull();
+        expect(border!.style, button.label).toBe("solid");
+        expect(parseFloat(border!.width), `${button.label} border width (${border!.width})`).toBeGreaterThanOrEqual(2);
+      }
+    } finally {
+      await page.close();
+    }
+  }, 120_000);
+
   // Without forced colours the amber fill is the button's shape, so the border stays off: this is a forced-colours
   // fix, not a change to the normal design. (The rule is inside the media query, so this proves it did not leak.)
   needsBrowser("with forced colours off the amber button is unchanged, its border still 0", async () => {
