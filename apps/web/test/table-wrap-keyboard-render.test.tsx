@@ -1,15 +1,16 @@
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { afterAll, describe, expect, it } from "vitest";
+import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 // BOS-3891: the .table-wrap boxes on Runs, Agents, Funding, Secrets, Engagements and Features scroll sideways on a
 // phone, so a keyboard user must be able to focus them (axe: scrollable-region-focusable). Part 1 reads each page's
-// source and requires every .table-wrap to carry tabIndex, role="region" and a name. Part 2 lays the same markup out
-// with the real styles.css in Chromium at 390 px: Tab reaches the box, the ring is drawn, ArrowRight scrolls it.
-// Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
+// source and requires every .table-wrap to carry tabIndex, role="region" and a name. Part 2 mounts each REAL page
+// (Vite, the real styles.css, seeded /api answers with long unbreakable cells) in Chromium at 390 px and checks every
+// .table-wrap that really overflows sideways is a named region, Tab reaches it, the ring is drawn and ArrowRight
+// scrolls it. axe-core is not installed here, so the rule is checked by hand: scrollWidth > clientWidth, focusable,
+// named (axe's scrollable-region-focusable asks for exactly that). Skipped, not failed, where no browser is installed.
 
 const here = (p: string) => new URL(p, import.meta.url);
-const css = readFileSync(here("../src/styles.css"), "utf8");
 
 const PAGES: Record<string, number> = { Runs: 3, Agents: 1, Funding: 1, Secrets: 1, Engagements: 2, Features: 1 };
 
@@ -29,77 +30,140 @@ describe("every .table-wrap on the six pages is a named, focusable region", () =
   }
 });
 
-type Page = {
-  setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  keyboard: { press: (k: string) => Promise<void> };
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  close: () => Promise<void>;
-};
-
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
-  try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    return null;
-  }
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath } : {});
-    } catch {
-      // try the next one
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
+const browser = await launch({ scrollbars: true });
+const server = await startVite();
 afterAll(async () => {
   await browser?.close();
+  await server?.close();
 });
 
-const cell = (n: number) => `<td>${"value".repeat(8)}-${n}</td>`;
-const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>${css}</style></head><body>
-<main><div class="table-wrap" tabindex="0" role="region" aria-label="Team record"><table>
-<thead><tr>${Array.from({ length: 8 }, (_, i) => `<th scope="col">Column ${i}</th>`).join("")}</tr></thead>
-<tbody><tr>${Array.from({ length: 8 }, (_, i) => cell(i)).join("")}</tr></tbody></table></div></main></body></html>`;
+const LONG = "Unbreakable-name-that-does-not-wrap-".repeat(3);
+const iso = new Date().toISOString();
+const agent = (id: string, name: string) => ({ id, name, role: "worker", status: "idle", agentKind: "claude", companyId: "c1", model: "opus", fundingSourceId: null, paused: false, starred: false, duty: "Builds", instructions: "", funding: null, fundingKind: null, retiredAt: null, current: null, openTickets: 0, pa: null, month: { costMicros: 1000, runs: 1, tokens: 10 } });
+const run = (id: string, finished: boolean) => ({ id, companyId: "c1", agent: LONG, agentId: "a1", ticketId: "t1", ticket: LONG, model: "claude-opus-5-5-20261201", startedAt: iso, endedAt: finished ? iso : null, outcome: finished ? "done" : null, costMicros: 1234, purpose: "work", reason: "assigned", runTicketRef: "BOS-1", inputTokens: 1000, outputTokens: 2000, account: LONG });
+const reasonRows = [{ reason: "assigned", runs: 40, costMicros: 5000000, share: 0.5 }];
+const wake = { id: "w1", agentId: "a1", agent: LONG, ticketId: "t1", ticket: LONG, ticketRef: "BOS-1", reason: "assigned", status: "queued", statusReason: null, notBefore: null, createdAt: iso };
+const engagement = { id: "e1", title: LONG, status: "in_progress", requester: LONG, provider: LONG, budgetCapUsd: 20, stateSince: iso, summary: null };
+const feature = { id: "f1", companyId: "c1", areaId: null, parentId: null, title: LONG, description: "A feature", status: "in_progress", effort: 3, driverScores: {}, milestoneId: null, objectiveId: null, horizon: null, rank: null, portalVisible: false, keepOffPortal: false, publicSummary: null, publicTitle: null, showPublicly: false, createdAt: iso, updatedAt: iso, releasedAt: null, demand: 3, insightCount: 0, customerCount: 0, value: 2.4, demandPart: 0, priority: 2.4, lastMovedAt: null, tickets: { total: 1, done: 0, items: [{ id: "t1", title: "Task", state: "backlog", outcome: null, assignee: null }] } };
 
-describe.skipIf(!browser)("a sideways-scrolling .table-wrap works from the keyboard at 390 px", () => {
-  it("Tab reaches it, the ring is drawn, ArrowRight scrolls it", async () => {
-    const page = await browser!.newPage({ viewport: { width: 390, height: 800 } });
-    try {
-      await page.setContent(html, { waitUntil: "load" });
-      const overflows = await page.evaluate(() => {
-        const w = document.querySelector(".table-wrap") as HTMLElement;
-        return w.scrollWidth > w.clientWidth;
-      });
-      expect(overflows).toBe(true);
-      await page.keyboard.press("Tab");
-      const state = await page.evaluate(() => {
-        const w = document.querySelector(".table-wrap") as HTMLElement;
-        const cs = getComputedStyle(w);
-        return { focused: document.activeElement === w, outline: cs.outlineStyle, width: parseFloat(cs.outlineWidth), name: w.getAttribute("aria-label") };
-      });
-      expect(state.focused).toBe(true);
-      expect(state.outline).not.toBe("none");
-      expect(state.width).toBeGreaterThan(0);
-      expect(state.name).toBeTruthy();
-      await page.keyboard.press("ArrowRight");
-      // Scrolling is smooth or instant depending on the browser: wait for the position to move, with a deadline.
-      const deadline = Date.now() + 5000;
-      let left = 0;
-      while (Date.now() < deadline) {
-        left = await page.evaluate(() => (document.querySelector(".table-wrap") as HTMLElement).scrollLeft);
-        if (left > 0) break;
-        await new Promise((r) => setTimeout(r, 50));
+const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOS", nextTicketNumber: 12, agents: [agent("a1", "Bramble")], projects: [] };
+const api: Record<string, unknown> = {
+  ...API,
+  "/api/companies": [company],
+  "/api/health": { role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: iso },
+  "/api/bluegreen": { enabled: false },
+  "/api/self-deploy": { enabled: false },
+  "/api/kill-switch": { paused: false },
+  "/api/runner-report": { live: [], update: null },
+  "/api/release-watch": { active: false },
+  "/api/devices": [],
+  "/api/funding-sources": [],
+  "/api/companies/c1/projects": [],
+  "/api/companies/c1/grants": [],
+  "/api/companies/c1/deploy-targets": [],
+  "/api/notifications/unseen": { count: 0 },
+  "/api/runs": [run("r1", false)],
+  "/api/runs/recent": [run("r2", true)],
+  "/api/runs/reasons": reasonRows,
+  "/api/companies/c1/wakes/waiting": [wake],
+  "/api/companies/c1/agents": [agent("a1", LONG)],
+  "/api/companies/c1/agent-records": { agents: [{ agentId: "a1", name: LONG, finished: 12, runs: 30, failedRuns: 2, passedFirstTime: 9, sendBacks: 3, medianMergeMs: 3600000, costPerFinishedMicros: 2500000 }] },
+  "/api/companies/c1/models": { runner: {}, api: [] },
+  "/api/agent-templates": { templates: [] },
+  "/api/budgets": [{ policy: { id: "b1", scopeKind: "company", scopeId: "c1", windowKind: "calendar_month", limitMicros: 50000000, onLimit: "pause" }, status: { usedMicros: 1000000, limitMicros: 50000000, fractionUsed: 0.02, state: "ok", unpriced: { runs: 4, models: [LONG] } } }],
+  "/api/secrets": [{ id: "s1", name: LONG, kind: "generic", hint: null, version: 1, createdAt: iso, updatedAt: iso, expiresAt: null }],
+  "/api/secrets/s1/grants": [],
+  "/api/secrets/s1/access-log": { entries: [{ id: "l1", at: iso, company: LONG, runId: "r1", purpose: "run" }], summary: { total: 1, byCompany: [{ company: "Boss Man Co", reads: 1 }], byPurpose: { run: 1, deploy: 0, merge: 0, other: 0 }, perDay: Array(30).fill(0) } },
+  "/api/engagements": [engagement],
+  "/api/engagements/e1": { ...engagement, scope: "Do it", deliverables: null, acceptanceCriteria: [], spentUsd: 1, tickets: [{ id: "t1", ref: "BOS-1", title: LONG, state: "done", assignee: LONG, spentUsd: 1 }], counterTerms: null, delivery: null, thread: [] },
+  "/api/companies/c1/features": { settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 5, features: [feature] },
+  "/api/companies/c1/feedback-settings": { demandWeight: 1, ceoTriage: false, portalEnabled: true, portalToken: null, portalTitle: null, portalIntro: null, hasLogo: false, drivers: [], areas: [] },
+};
+
+// Each case: the page's hash, how wide, and the names of the wrappers that must show up. "Features" is checked at 660 px,
+// just over the 640 px line where the page swaps its table for cards: on a real phone it has no table to scroll.
+const CASES: Array<{ page: string; hash: string; width: number; names: string[]; open?: string }> = [
+  { page: "Runs", hash: "#/runs", width: 390, names: ["Runs in progress", "Finished runs", "Waiting run starts", "Why runs started, last 7 days"], open: "details > summary" },
+  { page: "Agents", hash: "#/agents?recordSort=name", width: 390, names: ["Team record"] },
+  { page: "Funding", hash: "#/settings/c1/funding", width: 390, names: ["Caps for companies"] },
+  { page: "Secrets", hash: "#/settings/c1/secrets", width: 390, names: ["Recent use of secrets"], open: ".secret-head" },
+  { page: "Engagements", hash: "#/engagements", width: 390, names: ["Engagements"] },
+  { page: "Engagement", hash: "#/engagements/e1", width: 390, names: ["Tickets in this engagement"] },
+  { page: "Features", hash: "#/features/c1", width: 660, names: ["Features"] },
+];
+
+describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-wrap work from the keyboard", () => {
+  for (const c of CASES) {
+    it(`${c.page} at ${c.width} px: each overflowing wrapper is named, focusable, reached by Tab and scrolls`, async () => {
+      const page = (await browser!.newPage({ viewport: { width: c.width, height: 900 } })) as Page;
+      try {
+        const errors: string[] = [];
+        page.on("pageerror", (e: Error) => errors.push(e.message));
+        await stubApi(page, api);
+        await page.goto(`${server!.resolvedUrls.local[0]}${c.hash}`, { waitUntil: "networkidle" });
+        if (c.open) {
+          // Open every closed <details> / the first secret, so the table inside is drawn.
+          await page.evaluate((sel: string) => {
+            if (sel === "details > summary") document.querySelectorAll("details:not([open]) > summary").forEach((s) => (s as HTMLElement).click());
+            else (document.querySelector(sel) as HTMLElement | null)?.click();
+          }, c.open);
+        }
+        for (const name of c.names) {
+          try {
+            await page.waitForSelector(`.table-wrap[aria-label="${name}"]`, { timeout: 15_000 });
+          } catch (e) {
+            // Say what the page did show, so a failure is not just "timed out".
+            const shown = await page.evaluate(() => document.body.innerText.slice(0, 600));
+            throw new Error(`${name} never appeared on ${c.hash}: ${(e as Error).message.split("\n")[0]}. The page showed: ${shown} | console: ${errors.join(" | ").slice(0, 600)}`);
+          }
+        }
+        const wraps: Array<{ name: string | null; role: string | null; tab: string | null; overflows: boolean }> = await page.evaluate(() =>
+          Array.from(document.querySelectorAll(".table-wrap")).map((w) => ({ name: w.getAttribute("aria-label"), role: w.getAttribute("role"), tab: w.getAttribute("tabindex"), overflows: w.scrollWidth > w.clientWidth })),
+        );
+        // The rule: every wrapper on the page that scrolls sideways is focusable, a region and named.
+        for (const w of wraps.filter((x) => x.overflows)) {
+          expect(w.tab).toBe("0");
+          expect(w.role).toBe("region");
+          expect(w.name).toBeTruthy();
+        }
+        // The seeded rows are wide enough that each table this page draws really overflows (so the rule above is not vacuous).
+        for (const name of c.names) {
+          const w = wraps.find((x) => x.name === name);
+          expect(w, `${name} on the page`).toBeTruthy();
+          expect(w!.overflows, `${name} overflows at ${c.width} px`).toBe(true);
+        }
+        // One wrapper per page: Tab to it, see the ring, scroll it with ArrowRight.
+        const name = c.names[0];
+        await page.evaluate((n: string) => (document.querySelector(`.table-wrap[aria-label="${n}"]`) as HTMLElement).focus(), name);
+        const state = await page.evaluate(() => {
+          const w = document.activeElement as HTMLElement;
+          const cs = getComputedStyle(w);
+          return { isWrap: w.classList.contains("table-wrap"), outline: cs.outlineStyle, width: parseFloat(cs.outlineWidth) };
+        });
+        expect(state.isWrap).toBe(true);
+        expect(state.outline).not.toBe("none");
+        expect(state.width).toBeGreaterThan(0);
+        // Real Tab reaches it: walk forward from the page start until a .table-wrap is the active element.
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        let reached = false;
+        for (let i = 0; i < 400 && !reached; i++) {
+          await page.keyboard.press("Tab");
+          reached = await page.evaluate((n: string) => (document.activeElement as HTMLElement | null)?.getAttribute("aria-label") === n, name);
+        }
+        expect(reached, `Tab reaches ${name}`).toBe(true);
+        await page.keyboard.press("ArrowRight");
+        // Scrolling is smooth or instant depending on the browser: wait for the position to move, with a deadline.
+        const deadline = Date.now() + 5000;
+        let left = 0;
+        while (Date.now() < deadline) {
+          left = await page.evaluate(() => (document.activeElement as HTMLElement).scrollLeft);
+          if (left > 0) break;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(left).toBeGreaterThan(0);
+      } finally {
+        await page.close();
       }
-      expect(left).toBeGreaterThan(0);
-    } finally {
-      await page.close();
-    }
-  });
+    }, 60_000);
+  }
 });
