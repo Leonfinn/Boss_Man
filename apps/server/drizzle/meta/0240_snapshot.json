@@ -1,5 +1,5 @@
 {
-  "id": "7b943497-ff47-4a91-bc6d-b09d0d4454e8",
+  "id": "14605cfa-4dd4-483b-b6f9-5a1f9bb62381",
   "prevId": "a4525c95-9146-4ac4-bfce-f99c6728bd56",
   "version": "7",
   "dialect": "postgresql",
@@ -5459,6 +5459,18 @@
           "notNull": true,
           "default": false
         },
+        "signin_state": {
+          "name": "signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "signin_checked_at": {
+          "name": "signin_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "used_up_until": {
           "name": "used_up_until",
           "type": "timestamp with time zone",
@@ -6779,19 +6791,6 @@
         },
         "read_at": {
           "name": "read_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "reminded_count": {
-          "name": "reminded_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "reminded_at": {
-          "name": "reminded_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -10185,6 +10184,18 @@
         },
         "sandbox_checked_at": {
           "name": "sandbox_checked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_state": {
+          "name": "agy_signin_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "agy_signin_checked_at": {
+          "name": "agy_signin_checked_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -15371,7 +15382,8 @@
         "gateway",
         "openrouter",
         "ollama",
-        "synthetic"
+        "synthetic",
+        "google"
       ]
     },
     "public.quota_overage_mode": {

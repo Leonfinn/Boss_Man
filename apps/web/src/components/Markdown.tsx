@@ -90,7 +90,7 @@ export function Markdown({ text, wikiCompanyId, linkContext, headingAction }: { 
           // A picture opens enlarged over the page rather than in a new window (BOS-330).
           img: MarkdownImage,
           table: ({ children }) => (
-            <div className="md-table">
+            <div className="md-table" tabIndex={0} role="region" aria-label="Table, scrolls sideways">
               <table>{children}</table>
             </div>
           ),

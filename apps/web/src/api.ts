@@ -11,6 +11,10 @@ export class ApiError extends Error {
     message: string,
     /** Which field a save conflict is about (BOS-905): title, body or acceptanceCriteria. */
     readonly field?: string,
+    /** True when the server sent its own sentence (a `message`), not only a code. */
+    readonly sentByServer = false,
+    /** The server's short code, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -23,6 +27,7 @@ const PLAIN_ERROR_CODES: Record<string, string> = {
   unknown_reference: "Something this refers to has been removed. Reload and try again.",
   constraint_violated: "That change clashes with existing data, so it wasn't saved.",
   internal_error: "Something went wrong on the server. Try again; if it keeps happening, tell the CEO.",
+  already_set_up: "This Boss Man already has an owner account. Sign in instead.",
 };
 
 /** What a failed request means in plain words, for when the server sent no message of its own. */
@@ -32,6 +37,10 @@ export function plainStatus(status: number, error?: unknown): string {
   if (status === 401) return "You have been signed out. Sign in again, then repeat that.";
   const plain = typeof error === "string" && Object.hasOwn(PLAIN_ERROR_CODES, error) ? PLAIN_ERROR_CODES[error] : undefined;
   if (plain) return plain;
+  // A code we have no words for: say so in a sentence and keep the code only as a reference at the end.
+  if (typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error)) {
+    return `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening. Reference: ${error}.`;
+  }
   return typeof error === "string" && error ? error : `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening.`;
 }
 
@@ -107,7 +116,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
   if (!res.ok) {
     // A rejected secret lists what's wrong with it; other errors carry a message.
     const problems = Array.isArray(data.problems) ? (data.problems as string[]).join(" ") : null;
-    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined);
+    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined, problems !== null || typeof data.message === "string", typeof data.error === "string" ? data.error : undefined);
     reportFailure(failed);
     throw failed;
   }
@@ -289,6 +298,8 @@ export type Ticket = {
   wipExempt?: "waits" | "plan" | "live" | "busy" | null;
   /** BOS-2879: this In progress ticket's own quick check is queued or running; it counts as "being checked", not "in progress". */
   ownCheck?: boolean;
+  /** BOS-3531: on an In progress ticket with no run going, the server's own reason: held by a server/runner update, or waiting after a failed check. Null otherwise (the card's own fields, or "no reason recorded"). */
+  idleReason?: "update_hold" | "failed_check" | null;
   /** BOS-1908: the ticket this In progress ticket's agent is running instead ("Agent busy on BOS-N"). */
   busyOnTicketId?: string | null;
   busyOnNumber?: number | null;
@@ -390,7 +401,22 @@ export type OtherProjectRun = { id: string; agent: string | null; purpose: strin
 export type BoardTicket = Omit<Ticket, "plan"> & { hasPlan: boolean };
 export type Board = { project: Project; workingAgents: number; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
 
-export type FundingSource = { id: string; name: string; kind: string; provider: string; monthlyGrantMicros: number | null; cycleAnchor?: string | null; quotaHoldAt?: number; quotaOverage?: "pause" | "urgent" | "all"; quotaDisabledWindows?: string[]; secretId?: string | null; fallbackRank?: number | null };
+export type FundingSource = {
+  id: string;
+  name: string;
+  kind: string;
+  provider: string;
+  monthlyGrantMicros: number | null;
+  cycleAnchor?: string | null;
+  quotaHoldAt?: number;
+  quotaOverage?: "pause" | "urgent" | "all";
+  quotaDisabledWindows?: string[];
+  secretId?: string | null;
+  fallbackRank?: number | null;
+  /** A Google subscription only (BOS-3379): what Google's agy on the runner last said, and when. */
+  signinState?: "signed_in" | "signed_out" | "unknown" | null;
+  signinCheckedAt?: string | null;
+};
 /**
  * A run's tokens, all four kinds (BOS-3425). `total` is the sum of the four; a card's token figure is this total,
  * with the breakdown shown under it, so the figure checks out against the plan's usage % and list price.
@@ -514,11 +540,23 @@ export type RunRow = {
   cachedWriteTokens?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
+  /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
+  costCheck?: string | null;
   /** The funding account the run was paid from, by name (BOS-1943). */
   account?: string | null;
 };
+/**
+ * How much of a run-derived money total has a price (BOS-3381, the same shape the server's `pricedCoverage` returns).
+ * A run on a model Boss Man has no price for is stored at $0 (BOS-3208), so a screen shows this beside the total and
+ * never a bare figure when `unpricedRuns > 0`. When it is absent (an endpoint that predates it), the total is treated
+ * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
+ */
+export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number };
+/** The cost check's stored value for a run whose model has no price (BOS-1866/3208). One constant on the web, as
+ * `NO_LIST_PRICE_CHECK` is on the server (BOS-3381): a display path compares against this, never a raw string. */
+export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
 export type TranscriptItem = { seq: number; type: string; at: string; event: Record<string, unknown> & { update?: Record<string, unknown> } };
-export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number }; items: TranscriptItem[]; next: number; more: boolean };
+export type Transcript = { run: RunRow & { endedAt: string | null; outcome: string | null; costMicros: number; pricedCoverage?: PricedCoverage }; items: TranscriptItem[]; next: number; more: boolean };
 
 export type EngagementSummary = {
   openByState: Record<string, number>;
