@@ -15,7 +15,9 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, decisions, projects, reviewHolds, reviewRequests, settings, ticketDependencies, tickets } from "../src/db/schema.js";
-import { createHold } from "../src/services/review-holds.js";
+import { createHold, ensureSystemHold, mergeHolds } from "../src/services/review-holds.js";
+import { RELEASE_WINDOW_LIMIT_MS, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
+import { isSignoffPending } from "../src/services/review.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -48,10 +50,12 @@ async function setup() {
   await db.update(projects).set({ gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, project.id));
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const state = { prepares: 0, finishes: 0 };
+  const ticketFiles = new Map<string, string[]>();
   built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") {
-      const diff: WorkspaceDiff = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "diff --git a/src/a.ts b/src/a.ts", truncated: false };
+      const files = (ticketFiles.get((c as unknown as { ticketId?: string }).ticketId ?? "") ?? ["src/a.ts"]).map((path) => ({ path, added: 1, removed: 0 }));
+      const diff: WorkspaceDiff = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files, diff: `diff --git a/${files[0]!.path} b/${files[0]!.path}`, truncated: false };
       reply(diff);
     }
     if (c.type === "workspace.carried") reply({ carried: [] });
@@ -69,9 +73,10 @@ async function setup() {
     return true;
   }, ["carried-check"]);
   await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
-  const newTicket = async (title: string) => {
+  const newTicket = async (title: string, diffFiles: string[] = ["src/a.ts"]) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };
-    await db.update(tickets).set({ branch: `bossman/${t.id}`, diffFiles: ["src/a.ts"] }).where(eq(tickets.id, t.id));
+    ticketFiles.set(t.id, diffFiles);
+    await db.update(tickets).set({ branch: `bossman/${t.id}`, diffFiles }).where(eq(tickets.id, t.id));
     // The quick check of the head passed, so nothing else holds it (BOS-2303).
     await db.insert(checkJobs).values({ companyId: company.id, projectId: project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: HEAD, tree: `tree-${t.id}`, state: "passed", requestedBy: worker.id });
     const [review] = await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: ceo.id, round: 1, seq: 0, status: "approved" }).returning();
@@ -106,7 +111,7 @@ async function setup() {
     const reviews = await db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, ticketId));
     return reviews.length > 0 && reviews.every((x) => x.status === "approved");
   };
-  return { db, company, ceo, worker, project, req, newTicket, waitFor, startGate, passGate, landing, ticketRow, openHolds, lineRows, holdActivities, approvalsKept, state };
+  return { db, built, company, ceo, worker, project, reg, req, newTicket, waitFor, mergeJobs, startGate, passGate, landing, ticketRow, openHolds, lineRows, holdActivities, approvalsKept, state };
 }
 
 describe("every hold kind added while the merge check runs stops the push (BOS-3925)", () => {
@@ -215,5 +220,133 @@ describe("every hold kind added while the merge check runs stops the push (BOS-3
     expect(c.state.finishes).toBe(1);
     expect(await c.openHolds(t.id)).toEqual([]);
     expect(await c.lineRows(t.id, "hold_started")).toEqual([]);
+  });
+
+  it("release window opened mid-check (BOS-3211): stops workflow-file push, writes hold_started, keeps approvals", async () => {
+    const c = await setup();
+    const t = await c.newTicket("Workflow change", [".github/workflows/ci.yml"]);
+    await c.req("POST", `/api/tickets/${t.id}/review`, { verdict: "approved" });
+    await c.startGate(t.id);
+    const now = new Date();
+    const windowState: ReleaseWindowState = {
+      record: "b".repeat(40),
+      seen: true,
+      checkedAt: now.toISOString(),
+      open: { record: "b".repeat(40), openedAt: now.toISOString(), closesBy: new Date(now.getTime() + RELEASE_WINDOW_LIMIT_MS).toISOString() },
+    };
+    await c.db.insert(settings).values({ key: releaseWindowKey(c.project.id), value: windowState }).onConflictDoUpdate({ target: settings.key, set: { value: windowState } });
+    await c.passGate(t.id);
+    expect(await c.waitFor(async () => (await c.landing(t.id))?.state === "finished")).toBe(true);
+    expect(c.state.finishes).toBe(0);
+    expect((await c.landing(t.id))?.outcome).toBe("held");
+    expect(await c.openHolds(t.id)).toHaveLength(1);
+    expect(await c.lineRows(t.id, "hold_started")).toEqual([expect.objectContaining({ hold: "release_window" })]);
+    expect((await c.ticketRow(t.id)).systemState).toBe("review");
+    expect((await c.ticketRow(t.id)).mergedAt).toBeNull();
+    expect(await c.approvalsKept(t.id)).toBe(true);
+  });
+
+  it("waits-on link already held before push writes no duplicate hold_started row (added/beforePush split)", async () => {
+    const c = await setup();
+    const t = await c.newTicket("Already-held waits-on change");
+    const blocker = await c.newTicket("Already-linked blocker");
+    await c.req("POST", `/api/tickets/${t.id}/review`, { verdict: "approved" });
+    await c.startGate(t.id);
+    // Both the waits-on link and its system hold are already in place before heldBeforePush runs.
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerTicketId: blocker.id, until: "merged" });
+    await ensureSystemHold(c.db, t.id, [blocker.id], "Waits on blocker");
+    await c.passGate(t.id);
+    expect(await c.waitFor(async () => (await c.landing(t.id))?.state === "finished")).toBe(true);
+    expect(c.state.finishes).toBe(0);
+    expect((await c.landing(t.id))?.outcome).toBe("held");
+    // Because the system hold already existed (added === false), no new hold_started or review_hold_started row is written.
+    expect(await c.lineRows(t.id, "hold_started")).toEqual([]);
+    expect(await c.holdActivities(t.id)).toEqual([]);
+  });
+
+  it("visible land() path with sign-off card added mid-check writes exactly one hold_started row and no merge card (BOS-471)", async () => {
+    const c = await setup();
+    const t = await c.newTicket("Visible land sign-off change");
+    // Enter the merge line with an approved event, then invoke the visible land() path directly.
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: t.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Chief" } });
+    const landingPromise = c.built.review.land(t.id, "Chief").catch((err) => err);
+    await c.startGate(t.id);
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", raisedByAgentId: null, question: "Merge it, or send it back?", options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", context: { type: "risk_review", ticketId: t.id, head: HEAD } })
+      .returning();
+    await c.passGate(t.id);
+    const err = await landingPromise;
+    expect(isSignoffPending(err)).toBe(true);
+    expect(c.state.finishes).toBe(0);
+    expect(await c.lineRows(t.id, "hold_started")).toEqual([expect.objectContaining({ hold: "sign_off", decisionId: card!.id })]);
+    // No merge-retry card raised (only the sign-off card exists).
+    const allCards = await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    expect(allCards).toHaveLength(1);
+    expect((await c.ticketRow(t.id)).systemState).toBe("review");
+    expect(await c.approvalsKept(t.id)).toBe(true);
+  });
+
+  it("server restart partway through a mid-check hold keeps the hold and releases cleanly once the blocker merges (BOS-3955)", async () => {
+    const c = await setup();
+    const t = await c.newTicket("Restart-resilient held change");
+    const blocker = await c.newTicket("Blocker that merges after restart");
+    await c.req("POST", `/api/tickets/${t.id}/review`, { verdict: "approved" });
+    await c.startGate(t.id);
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: t.id, blockerTicketId: blocker.id, until: "merged" });
+    await c.passGate(t.id);
+    expect(await c.waitFor(async () => (await c.landing(t.id))?.state === "finished")).toBe(true);
+    expect(c.state.finishes).toBe(0);
+    expect(await c.openHolds(t.id)).toHaveLength(1);
+
+    // Simulate a server restart: close the current app and start a fresh buildApp against the same database.
+    await c.built.app.close();
+    app = undefined;
+    const restarted = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+    const afterRestart = { prepares: 0, finishes: 0 };
+    restarted.runners.connect(c.reg.runnerId, (cmd: RunnerCommand) => {
+      const reply = (data: unknown) => queueMicrotask(() => restarted.runners.resolveReply({ requestId: (cmd as { requestId: string }).requestId, ok: true, data }));
+      if (cmd.type === "workspace.diff") {
+        const diff: WorkspaceDiff = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, subject: "Work" }], files: [{ path: "src/a.ts", added: 1, removed: 0 }], diff: "diff --git a/src/a.ts b/src/a.ts", truncated: false };
+        reply(diff);
+      }
+      if (cmd.type === "workspace.carried") reply({ carried: [] });
+      if (cmd.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
+      if (cmd.type === "workspace.merge") {
+        const x = cmd as unknown as { phase?: string; commit?: string };
+        if (x.phase === "prepare") {
+          afterRestart.prepares++;
+          reply(PREP);
+        } else {
+          afterRestart.finishes++;
+          reply({ status: "merged", commit: x.commit });
+        }
+      }
+      return true;
+    }, ["carried-check"]);
+    try {
+      // After restart, the ticket is still held and releaseHolds leaves it alone while the blocker is open.
+      expect((await mergeHolds(c.db, t.id)).length).toBeGreaterThan(0);
+      expect(await restarted.review.releaseHolds(t.id)).toEqual([]);
+      expect((await c.ticketRow(t.id)).systemState).toBe("review");
+      expect(await c.approvalsKept(t.id)).toBe(true);
+
+      // Blocker merges: releaseHolds on the restarted server releases the hold and starts a fresh merge attempt.
+      await c.db.update(tickets).set({ systemState: "done", mergeCommit: "e".repeat(40), mergedAt: new Date() }).where(eq(tickets.id, blocker.id));
+      expect(await restarted.review.releaseHolds(t.id)).toEqual([t.id]);
+      expect(await c.openHolds(t.id)).toEqual([]);
+      expect(await c.waitFor(async () => afterRestart.prepares === 1)).toBe(true);
+      // Pass the new merge job (or reused pass); wait for the push to finish.
+      const jobs = await c.mergeJobs(t.id);
+      for (const j of jobs) {
+        if (j.state === "queued" || j.state === "running") {
+          await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date(), exitCode: 0 }).where(eq(checkJobs.id, j.id));
+        }
+      }
+      expect(await c.waitFor(async () => afterRestart.finishes === 1)).toBe(true);
+      expect(await c.waitFor(async () => (await c.ticketRow(t.id)).mergedAt !== null)).toBe(true);
+    } finally {
+      await restarted.app.close();
+    }
   });
 });

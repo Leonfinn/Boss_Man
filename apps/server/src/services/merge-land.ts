@@ -16,7 +16,7 @@ import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
 import { openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
-import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, type LandingStatus, type LandOptions } from "./review-common.js";
+import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, SignoffPendingError, type LandingStatus, type LandOptions } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 
@@ -306,7 +306,8 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
     if (!t) throw err;
     // A sign-off that arrived while the merge ran is the owner's next answer, not a failed merge: no card (BOS-471).
     if (isSignoffPending(err)) {
-      await lineEvent(db, t, { event: "hold_started", hold: "sign_off" });
+      const decisionId = err instanceof SignoffPendingError ? err.decisionId : undefined;
+      await lineEvent(db, t, { event: "hold_started", hold: "sign_off", ...(decisionId ? { decisionId } : {}) });
       throw err;
     }
     // A reviewer's hold (BOS-808) is a wait too: no failure trail, no merge card.

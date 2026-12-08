@@ -685,10 +685,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!waits.length) return null;
     const refs = await refsOf(waits);
     const { added } = await ensureSystemHold(db, t.id, waits, `Waits on ${refs}: it merges by itself once ${waits.length > 1 ? "they are" : "that is"} merged and live.`);
-    if (added || o.beforePush) {
-      await lineEvent(db, t, { event: "hold_started", hold: "waits_on", note: `waits on ${refs}`.slice(0, 200) });
-    }
     if (added) {
+      await lineEvent(db, t, { event: "hold_started", hold: "waits_on", note: `waits on ${refs}`.slice(0, 200) });
       const why = o.beforePush ? `added while the merge check ran, so nothing was pushed` : `so the check didn't run and nothing was sent back`;
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the merge waits on ${refs}, ${why}. It merges by itself once ${refs} is merged and live; the reviews and any sign-off stand. Nothing to do.` });
     }
@@ -751,7 +749,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * Boss Man's own hold, with no waits, puts it in "Passed, held" with the approvals kept; the check's end starts the
    * merge again (checkHold.onEnded, or the release sweep after a restart), and a failure there sends it back.
    */
-  async function holdForCheck(ticketId: string, commit: string, github = false, o: { beforePush?: boolean } = {}): Promise<ReviewHeldError> {
+  async function holdForCheck(ticketId: string, commit: string, github = false): Promise<ReviewHeldError> {
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     // BOS-3118: GitHub's CI before review uses the same bossman-ci branch as the merge's CI, so a merge now would cancel it.
     const what = github ? `GitHub's CI before review (on ${commit.slice(0, 8)})` : `Its quick check of ${commit.slice(0, 8)}`;
@@ -760,10 +758,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       : `${what} hasn't finished, so nothing was merged and no merge copy went to GitHub. It stays approved in "Passed, held": a pass starts the merge by itself, and a failure sends it back to its agent. Leave it in review.`;
     if (!t) return new ReviewHeldError(text);
     const { added } = await ensureSystemHold(db, t.id, [], github ? `Approved while its GitHub CI before review was running: it merges by itself once that run ends.` : `Approved while its quick check of ${commit.slice(0, 8)} was running: it merges by itself once that check passes.`);
-    if (added || o.beforePush) {
-      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
-    }
     if (added) {
+      await lineEvent(db, t, { event: "hold_started", hold: "quick_check", note: `${github ? GITHUB_WAIT_LABEL : CHECK_WAIT_LABEL} (${commit.slice(0, 8)})` });
       await record(db, {
         companyId: t.companyId,
         ticketId: t.id,
@@ -781,17 +777,15 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
    * waits, puts it in "Passed, held: release window (…)" with the approvals kept; releaseReadyHolds leaves it while the
    * window is open, and the window's close starts the merge again. Null when the window doesn't hold it.
    */
-  async function holdForWindow(ticketId: string, o: { beforePush?: boolean } = {}): Promise<ReviewHeldError | null> {
+  async function holdForWindow(ticketId: string): Promise<ReviewHeldError | null> {
     const w = await releaseWindowHold(db, ticketId);
     if (!w) return null;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const text = `Passed, held: ${w.label}. The Release Manager's docs check is on main, and a Release can't use it if main's workflow files change before the Release runs, so this change to the workflow files waits. It stays approved and merges by itself when the window closes; leave it in review.`;
     if (!t) return new ReviewHeldError(text);
     const { added } = await ensureSystemHold(db, t.id, [], `Release window: it changes workflow files, so it merges by itself once the next Release run ends.`);
-    if (added || o.beforePush) {
-      await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
-    }
     if (added) {
+      await lineEvent(db, t, { event: "hold_started", hold: "release_window", note: w.label.slice(0, 200) });
       await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: ${w.label}. It changes workflow files, which would stop the next Release from using the docs check now on main. It merges by itself when the window closes; the reviews and any sign-off stand. Nothing to do.` });
     }
     return new ReviewHeldError(text);
@@ -812,40 +806,39 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     const holds = await mergeHolds(db, ticketId);
     const [first] = holds;
     if (!first) return;
-    const [t] = o.beforePush ? await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
-    if (first.kind === "signoff") {
-      if (t) await lineEvent(db, t, { event: "hold_started", hold: "sign_off", decisionId: first.id });
-      throw new SignoffPendingError();
-    }
-    // BOS-2303: Boss Man's own hold placed for the quick check says so, not the reviewer's wording.
+    if (first.kind === "signoff") throw new SignoffPendingError(first.id);
+    // BOS-2303 / BOS-3211 / BOS-3925: Boss Man's own system hold delegates to the specific hold helper so it keeps the right
+    // wording and never writes a duplicate hold_started row; only a reviewer's hold logs `review_hold`.
     const check = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
-    if (first.kind === "hold" && check) {
+    if (first.kind === "hold") {
       const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId) throw await holdForCheck(ticketId, check.commit, !!check.github, o);
-    }
-    // BOS-3211: Boss Man's own hold placed for the release window says so too.
-    if (first.kind === "hold" && holds.some((h) => h.kind === "release_window")) {
-      const h = await openHold(db, ticketId);
-      if (h && !h.reviewerAgentId && !h.reviewRequestId && !holds.some((x) => x.kind === "waits")) {
-        const w = await holdForWindow(ticketId, o);
+      const isSystem = !!h && !h.reviewerAgentId && !h.reviewRequestId;
+      if (isSystem && check) throw await holdForCheck(ticketId, check.commit, !!check.github);
+      if (isSystem && holds.some((x) => x.kind === "waits")) {
+        const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
+        if (waiting) throw waiting;
+      }
+      if (isSystem && holds.some((x) => x.kind === "release_window")) {
+        const w = await holdForWindow(ticketId);
         if (w) throw w;
       }
-    }
-    if (first.kind === "hold") {
-      if (t) {
-        const h = await openHold(db, ticketId);
-        await lineEvent(db, t, { event: "hold_started", hold: "review_hold", ...(h?.reason ? { note: h.reason.slice(0, 200) } : {}) });
+      if (o.beforePush && !isSystem) {
+        const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+        if (t) await lineEvent(db, t, { event: "hold_started", hold: "review_hold", ...(h?.reason ? { note: h.reason.slice(0, 200) } : {}) });
       }
       throw new ReviewHeldError();
     }
     if (first.kind === "card") {
-      if (t) await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: first.id, note: "an open card holds this merge" });
+      if (o.beforePush) {
+        const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+        if (t) await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: first.id, note: "an open card holds this merge" });
+      }
       throw cardHeld(first.id);
     }
-    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github, o);
+    if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
     const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
     if (waiting) throw waiting;
-    const window = await holdForWindow(ticketId, o);
+    const window = await holdForWindow(ticketId);
     if (window) throw window;
   }
 
