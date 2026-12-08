@@ -33,6 +33,9 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
 DEPTH="${RELEASE_PICK_DEPTH:-30}"
 CI_WORKFLOW="${RELEASE_CI_WORKFLOW:-ci.yml}"
 GATE="${RELEASE_DOCS_GATE_SH:-$HERE/release-docs-gate.sh}"
+# BOS-4006: hours a weekly run waits after the newest beta (5 days: a Tuesday release, then Wed to Fri lines skip, and the
+# next week's first line is 7 days on). 0 switches the wait off.
+MIN_AGE_HOURS="${RELEASE_MIN_AGE_HOURS:-120}"
 
 say() { echo "release-pick: $*" >&2; }
 die() { echo "release-pick: $*" >&2; exit 1; }
@@ -40,9 +43,9 @@ die() { echo "release-pick: $*" >&2; exit 1; }
 # The newest beta release by number (not by date), as JSON {t: tag, k: [major, minor, patch, n]}, or nothing.
 latest_beta() {
   local list
-  list="$(gh release list --limit 200 --json tagName)" || die "could not list the releases"
-  echo "$list" | jq -c '[.[] | .tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
-    | {t: ., k: (ltrimstr("v") | split("-beta.") | [(.[0] | split(".") | map(tonumber)), [(.[1] | tonumber)]] | add)}]
+  list="$(gh release list --limit 200 --json tagName,publishedAt)" || die "could not list the releases"
+  echo "$list" | jq -c '[.[] | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))
+    | {t: .tagName, p: (.publishedAt // ""), k: (.tagName | ltrimstr("v") | split("-beta.") | [(.[0] | split(".") | map(tonumber)), [(.[1] | tonumber)]] | add)}]
     | sort_by(.k) | last // empty'
 }
 
@@ -77,6 +80,18 @@ cmd_pick() {
     n="$(echo "$tag" | sed -E 's/^.*-beta\.([0-9]+)$/\1/')"
     prev="$(gh api "repos/$REPO/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
     [[ "$prev" =~ ^[0-9a-f]{40}$ ]] || prev=""
+    # BOS-4006: the schedule has several lines in a week (GitHub starts and drops scheduled runs late), so only the first
+    # run that gets through releases: a run within RELEASE_MIN_AGE_HOURS of the newest beta ends with a skip. No date known
+    # (an old fixture, a release GitHub lists without one) means no wait.
+    local published age_h
+    published="$(echo "$latest" | jq -r '.p // ""')"
+    if [ -n "$published" ] && [ "$MIN_AGE_HOURS" -gt 0 ] && published="$(date -u -d "$published" +%s 2>/dev/null)"; then
+      age_h=$(( ( $(date -u +%s) - published ) / 3600 ))
+      if [ "$age_h" -lt "$MIN_AGE_HOURS" ]; then
+        echo "skip=Weekly release skipped: $tag was released $age_h hours ago, and a weekly run waits $MIN_AGE_HOURS hours (the schedule has several lines in a week in case GitHub drops one)."
+        return 0
+      fi
+    fi
   else
     core="0.1.0"
   fi
