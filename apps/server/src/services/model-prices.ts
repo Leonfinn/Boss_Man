@@ -420,10 +420,11 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   }
 
   /** What the Funding page's "Prices used" fold shows: each price with its source and times, and when the daily read last ran. */
-  async function view(): Promise<ModelPricesView> {
+  async function view(provider?: string): Promise<ModelPricesView> {
     const [last] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, PRICE_REFRESH_KEY));
     const at = (last?.value as { at?: string } | undefined)?.at;
-    return { refreshedAt: at && Number.isFinite(Date.parse(at)) ? at : null, prices: (await list()).map(priceView) };
+    const rows = provider ? await db.select().from(modelPrices).where(eq(modelPrices.provider, provider)).orderBy(modelPrices.model) : await list();
+    return { refreshedAt: at && Number.isFinite(Date.parse(at)) ? at : null, prices: rows.map(priceView) };
   }
 
   return { ensure, beforeRunEvent, retryDue, sweepUnpriced, refreshAll, refreshIfDue, tick, decideHeld, list, listHeld, view };

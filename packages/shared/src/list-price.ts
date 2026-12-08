@@ -308,8 +308,16 @@ export function unpricedModelWarning(
 ): string | null {
   if (!kind || !DOLLAR_KINDS.includes(kind)) return null;
   if (!model || !model.trim() || model.trim().toLowerCase() === "default") return null;
-  return hasListPrice(model, provider, fetched) ? null : "Boss Man has no price for this model: its cost won't be counted.";
+  if (hasListPrice(model, provider, fetched)) return null;
+  // BOS-3485: a provider with a published price list Boss Man can read gets the price when the model first runs; one with none
+  // (Bedrock, Foundry, a gateway) really is uncounted, so the warning says so up front.
+  return provider && PRICE_SOURCE_PROVIDERS.includes(priceProviderOf(provider, model) ?? provider)
+    ? "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then."
+    : "Boss Man has no price for this model: its cost won't be counted.";
 }
+
+/** The funding providers whose own published price list Boss Man reads (apps/server price-sources.ts keeps the same list; a test checks they agree). */
+export const PRICE_SOURCE_PROVIDERS: readonly string[] = ["ollama", "openrouter", "anthropic", "openai"];
 
 /**
  * The provider whose published price list prices a run (BOS-3485): an "ollama-cloud/" or "ollama/" model prefix proves

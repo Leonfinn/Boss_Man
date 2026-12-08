@@ -1,6 +1,7 @@
 // BOS-3485: each provider's published price list is read by its header names, and a page that changed shape fails loudly.
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FUNDING_PROVIDERS, PRICE_SOURCE_PROVIDERS } from "@boss-man/shared";
 import { fetchPage, parseAnthropicPricing, parseLiteLlm, parseOllamaPricing, parseOpenRouterModels, PriceSourceError, sourcesFor } from "../src/services/price-sources.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/price-sources/${name}`, import.meta.url), "utf8");
@@ -102,6 +103,10 @@ describe("the LiteLLM catalogue (the next-best source)", () => {
     expect(sourcesFor("openai").map((s) => s.kind)).toEqual(["community catalogue"]);
     expect(sourcesFor("anthropic").map((s) => s.kind)).toEqual(["own page", "community catalogue"]);
     expect(sourcesFor("bedrock")).toEqual([]);
+  });
+
+  it("agrees with the list the pre-approval warning uses: every funding provider with a source, and no other", () => {
+    for (const provider of FUNDING_PROVIDERS) expect([provider, sourcesFor(provider).length > 0]).toEqual([provider, PRICE_SOURCE_PROVIDERS.includes(provider)]);
   });
 });
 

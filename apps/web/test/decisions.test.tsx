@@ -725,7 +725,8 @@ describe("model change cards (BOS-128)", () => {
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-opus-4-5" } });
     expect(screen.queryByText(warning)).toBeNull();
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:14b" } });
-    expect(screen.getByText(warning)).toBeTruthy();
+    // BOS-3485: Ollama has a price list Boss Man reads, so for an Ollama account the warning says the price is read when the model first runs.
+    expect(screen.getByText("Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then.")).toBeTruthy();
     // BOS-3377: an Ollama Cloud model the Ollama table prices is quiet, now that the warning sees the source's provider.
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "ollama/kimi-k3.1-pro" } });
     expect(screen.queryByText(warning)).toBeNull();

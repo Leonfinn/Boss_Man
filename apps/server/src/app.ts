@@ -2428,9 +2428,6 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/funding-sources", async () => funding.list());
 
-    // BOS-3485: the prices Boss Man read from each provider's own list, with the address they came from and when (Funding page, "Prices used").
-    owner.get("/api/model-prices", async () => modelPrices.view());
-
     // Cost events keep their amounts, but readers use the source's current kind, so a kind change also recounts past spend.
     owner.patch("/api/funding-sources/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
@@ -2505,7 +2502,11 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
-      return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
+      const status = await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ));
+      if (!status) return reply.code(404).send({ error: "not_found" });
+      // BOS-3485: the prices Boss Man read from this provider's own list, each with where and when ("Prices used"). Left out when there are none.
+      const prices = await modelPrices.view(status.source.provider);
+      return prices.prices.length ? { ...status, prices } : status;
     });
 
     /**

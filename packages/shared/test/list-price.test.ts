@@ -1,6 +1,6 @@
 // BOS-1866: the list-price table and the band a recorded cost must sit in.
 import { describe, expect, it } from "vitest";
-import { checkRunCost, embeddingPriceFor, expectedCostMicros, hasListPrice, listPriceFor, recordsPlanCost, standardCostMicros, unpricedModelWarning } from "../src/list-price.js";
+import { checkRunCost, embeddingPriceFor, expectedCostMicros, fetchedListPrice, hasListPrice, listPriceFor, PRICE_SOURCE_PROVIDERS, priceKey, priceProviderOf, recordsPlanCost, standardCostMicros, unpricedModelWarning } from "../src/list-price.js";
 
 const M = 1_000_000;
 
@@ -193,6 +193,7 @@ describe("Ollama Cloud prices", () => {
 
 describe("unpricedModelWarning (BOS-3384)", () => {
   const line = "Boss Man has no price for this model: its cost won't be counted.";
+  const lookedUp = "Boss Man has no price for this model yet: it reads it from the provider's own price list when the model first runs, and counts the cost then.";
   it("warns for an unpriced model on a source measured in dollars", () => {
     // BOS-3377 priced Ollama Cloud's models, so an Ollama-prefixed model is no longer the unpriced example; a
     // Synthetic model has no first-party price and stays unpriced.
@@ -210,7 +211,61 @@ describe("unpricedModelWarning (BOS-3384)", () => {
   it("uses the funding provider, as the card and forms do (BOS-3377)", () => {
     // A bare Ollama name on an Ollama account is priced; on another account it is not (a local Ollama costs nothing).
     expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "ollama")).toBeNull();
-    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "openai")).toBe(line);
+    // BOS-3485: OpenAI has a price list Boss Man reads, so the warning says the price is read when the model first runs.
+    expect(unpricedModelWarning("api_payg", "kimi-k3.1-pro", "openai")).toBe(lookedUp);
     expect(unpricedModelWarning("api_payg", "synthetic/kimi-k3.1-pro", "synthetic")).toBe(line);
+  });
+  it("says the cost won't be counted only where no published price list can be read (BOS-3485)", () => {
+    for (const provider of ["bedrock", "foundry", "gateway"]) expect(unpricedModelWarning("api_payg", "acme-large", provider)).toBe(line);
+    for (const provider of PRICE_SOURCE_PROVIDERS) expect(unpricedModelWarning("api_payg", "acme-large", provider)).toBe(lookedUp);
+  });
+  it("uses a fetched price: a model the built-in list lacks is quiet once its price was read (BOS-3485)", () => {
+    const fetched = fetchedListPrice({ input: 1.1, output: 3.3, cacheRead: null, cacheWrite: null });
+    expect(unpricedModelWarning("api_payg", "ergo", "ollama", fetched)).toBeNull();
+    expect(unpricedModelWarning("api_payg", "ergo", "ollama")).toBe(lookedUp);
+  });
+});
+
+describe("a fetched price (BOS-3485)", () => {
+  const t = { input: M, output: 100_000, cacheRead: 200_000, cacheWrite: 0 };
+  const ergo = fetchedListPrice({ input: 1.1, output: 3.3, cacheRead: 0.033, cacheWrite: null });
+
+  it("prices a model the built-in list lacks, on every cost function that takes it", () => {
+    expect(hasListPrice("ollama-cloud/ergo", "ollama")).toBe(false);
+    expect(hasListPrice("ollama-cloud/ergo", "ollama", ergo)).toBe(true);
+    // 1M in at $1.10 + 100k out at $3.30 + 200k cached at $0.033 = $1.4366
+    expect(standardCostMicros("ollama-cloud/ergo", t, "ollama", ergo)).toBe(1_436_600);
+    expect(expectedCostMicros("ollama-cloud/ergo", t, "ollama", ergo)).toEqual({ lo: 1_436_600, hi: 1_436_600 });
+    expect(checkRunCost("ollama-cloud/ergo", t, 1_436_600, "ollama", ergo).status).toBe("ok");
+    expect(checkRunCost("ollama-cloud/ergo", t, 1_436_600, "ollama").status).toBe("skipped");
+  });
+
+  it("wins over the built-in list for the same model, and the built-in list is the fallback without one", () => {
+    const moved = fetchedListPrice({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: null });
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama", moved)).toBe(4 * M);
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBe(2 * M);
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: M, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama", null)).toBe(2 * M);
+  });
+
+  it("uses a published cache-write price when the source has one (OpenRouter, Anthropic)", () => {
+    const withWrite = fetchedListPrice({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
+    expect(standardCostMicros("x-model", { input: 0, output: 0, cacheRead: 0, cacheWrite: M }, "openrouter", withWrite)).toBe(5 * M);
+  });
+
+  it("gives one key to a run's model id and the provider's own name for it", () => {
+    expect(priceKey("ollama", "ollama-cloud/kimi-k3.1-pro")).toBe("kimi-k3.1-pro");
+    expect(priceKey("ollama", "kimi-k3.1-pro:cloud")).toBe("kimi-k3.1-pro");
+    expect(priceKey("ollama", "Kimi-K3.1-Pro")).toBe("kimi-k3.1-pro");
+    expect(priceKey("openrouter", "moonshotai/kimi-k3.1-pro")).toBe("moonshotai/kimi-k3.1-pro");
+    expect(priceKey("openrouter", "openrouter/moonshotai/kimi-k3.1-pro")).toBe("moonshotai/kimi-k3.1-pro");
+    for (const name of ["claude-opus-5-5-20261001", "claude-opus-5.5", "Claude Opus 5.5", "anthropic/claude-opus-5-5"]) expect(priceKey("anthropic", name)).toBe("opus-5-5");
+    expect(priceKey("openai", "openai/gpt-5")).toBe("gpt-5");
+  });
+
+  it("says which provider's list prices a run: an Ollama prefix proves Ollama, else the funding provider", () => {
+    expect(priceProviderOf("openrouter", "ollama-cloud/kimi-k3.1-pro")).toBe("ollama");
+    expect(priceProviderOf("openrouter", "moonshotai/kimi-k3.1-pro")).toBe("openrouter");
+    expect(priceProviderOf(null, "kimi-k3.1-pro")).toBeNull();
+    expect(priceProviderOf("ollama", "kimi-k3.1-pro")).toBe("ollama");
   });
 });

@@ -488,9 +488,29 @@ export type FundingStatus = {
    * Runs this source paid for in the last 7 days whose model Boss Man has no price for, so their cost is not counted
    * (BOS-3377, BOS-3208): the card says so instead of showing a bare $0.00. Empty when every run was priced.
    */
-  unpricedRuns?: { runs: number; models: string[]; tokens: number };
+  unpricedRuns?: { runs: number; models: string[]; tokens: number; /** BOS-3485: those models whose published price is being looked up now. */ lookingUp?: string[] };
+  /** BOS-3485: the prices Boss Man read from this provider's own price list, with where and when; absent when none were read. */
+  prices?: ModelPricesView;
   coverage: string;
 };
+export type ModelPriceView = {
+  provider: string;
+  providerName: string;
+  model: string;
+  /** "applied" (in use), "held" (a new price waits for the CEO), "pending" (being looked up), "failed" (no price known). */
+  status: "applied" | "held" | "pending" | "failed";
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  source: string | null;
+  sourceKind: string | null;
+  fetchedAt: string | null;
+  lastCheckedAt: string | null;
+  held: { input: number; output: number; source: string | null; at: string | null } | null;
+  lastError: string | null;
+  nextTryAt: string | null;
+};
+export type ModelPricesView = { refreshedAt: string | null; prices: ModelPriceView[] };
 export type BudgetRow = {
   policy: { id: string; scopeKind: string; scopeId: string; windowKind: string; limitMicros: number; onLimit: string };
   status: {
@@ -551,7 +571,7 @@ export type RunRow = {
  * never a bare figure when `unpricedRuns > 0`. When it is absent (an endpoint that predates it), the total is treated
  * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
  */
-export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number };
+export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number; /** BOS-3485: those of `unpricedModels` whose published price is being looked up now. */ lookingUp?: string[] };
 /** The cost check's stored value for a run whose model has no price (BOS-1866/3208). One constant on the web, as
  * `NO_LIST_PRICE_CHECK` is on the server (BOS-3381): a display path compares against this, never a raw string. */
 export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
