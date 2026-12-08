@@ -132,12 +132,14 @@ describe.skipIf(skip)("the In review lane accounts for its sibling lanes, in a r
     it(`${label}: header counts and names every sibling-lane ticket, each seeded ticket is on the board, the hint fits and does not overlap`, async () => {
       const page = await open(w, h, touch, board());
       try {
-        // Bring the plain In review lane into view sideways, so the phone screenshot actually shows it.
+        // Bring the plain In review lane into view, sideways and vertically, so the phone screenshot actually shows it.
         await page.evaluate(() => {
-          const lane = Array.from(document.querySelectorAll("section.lane")).find((s) => s.querySelector("h2")?.textContent === "In review");
+          const lane = Array.from(document.querySelectorAll("section.lane")).find((s) => s.querySelector("h2")?.textContent === "In review") as HTMLElement | null;
           const scroller = document.querySelector(".board-scroll") as HTMLElement | null;
-          const box = lane?.getBoundingClientRect();
-          if (scroller && box) scroller.scrollLeft = scroller.scrollLeft + box.left - 12;
+          if (!lane) return;
+          const box = lane.getBoundingClientRect();
+          if (scroller) scroller.scrollLeft = scroller.scrollLeft + box.left - 12;
+          lane.scrollIntoView({ block: "start" });
         });
         const r = await page.evaluate(measure);
 
