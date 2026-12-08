@@ -14,7 +14,7 @@ import { tellOnce } from "./tell-once.js";
 import { findReleaseManager } from "./release-log.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { withActionsToken } from "./ci-publish.js";
-import { errorLines, readFailureLog, MAX_LINE, MAX_LINES, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
+import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** The owner's switch: absent means on. Server-wide, like the other background watchers. */
 export const MAIN_CI_SWITCH = "main_ci_watch";
@@ -25,6 +25,12 @@ const EVENTS = new Set(["push", "schedule", "workflow_dispatch", "workflow_run"]
 const BAD = new Set(["failure", "timed_out"]);
 /** BOS-3969: GitHub hiccups — a run cancelled or never started is not a code failure when no job/step failed. */
 const HICCUP = new Set(["startup_failure", "cancelled"]);
+/**
+ * BOS-3969: only automated push runs may be auto-re-run on a hiccup. Manual (workflow_dispatch), scheduled (e.g.
+ * Release, which explicitly never retries), and downstream workflow_run runs are never auto-re-run so the watcher
+ * cannot re-trigger a Release or manual run the owner intentionally cancelled.
+ */
+const AUTO_RERUN_EVENTS = new Set(["push"]);
 /** BOS-3969: most times the watcher will ask GitHub to re-run a single hiccup run, so it can never loop. */
 const MAX_HICCUP_RERUNS = 1;
 /** BOS-2795: the website republish (BOS-2787) is this job of this workflow (.github/workflows/install-test.yml). */
@@ -83,6 +89,8 @@ type ProjectState = {
   judged?: Record<string, number>;
   /** BOS-3969: run id → how many times the watcher asked GitHub to re-run a hiccup, capped at MAX_HICCUP_RERUNS. */
   reruns?: Record<string, number>;
+  /** BOS-3969: open non-code hiccup tickets (refused/capped re-runs, or non-push startup_failure), kept apart from R40's `open`. */
+  hiccups?: Record<string, { ticketId: string; workflow: string; runs: string[] }>;
   gaps?: ReadGap[];
 };
 
@@ -227,7 +235,21 @@ export function mainCiService(
     const out: Failure[] = [];
     let annotations: Awaited<ReturnType<typeof deps.gitHosts.commitAnnotations>> | null = null;
     for (const job of jobs) {
-      if (!BAD.has(String(job.conclusion))) continue;
+      if (!BAD.has(String(job.conclusion))) {
+        // BOS-3114 / BOS-3969: GitHub reports a job cut off at its timeout-minutes as "cancelled", not "timed_out".
+        // Check annotations only for cancelled jobs that actually started on a runner, so queued cancels cost no extra
+        // read while a real timeout regression on main is never masked as a GitHub hiccup.
+        if (job.conclusion === "cancelled" && job.runner && typeof deps.gitHosts.jobAnnotations === "function") {
+          const limit = jobTimeLimit(await deps.gitHosts.jobAnnotations(cfg, token, job.id));
+          if (limit !== null) {
+            const log = await readFailureLog(cfg, job.id, () => deps.gitHosts.jobLog(cfg, token, job.id));
+            const timeoutLine = `Job exceeded its ${limit}-minute timeout-minutes limit.`;
+            const lines = log.readable && log.lines.length && log.lines[0] !== "(The job log was empty.)" ? [timeoutLine, ...log.lines].slice(0, MAX_LINES) : [timeoutLine];
+            out.push({ key: keyOf(run.name, job.name, "(timed out)"), workflow: run.name, job: job.name, step: "(timed out)", jobUrl: job.url || run.url, lines });
+          }
+        }
+        continue;
+      }
       const steps = job.steps.filter((s) => BAD.has(String(s.conclusion)));
       const log = await readFailureLog(cfg, job.id, () => deps.gitHosts.jobLog(cfg, token, job.id));
       let lines = log.lines;
@@ -348,9 +370,61 @@ export function mainCiService(
     return !!t;
   };
 
+  /**
+   * BOS-3969: opens (or updates) a plain-English ticket when a hiccup cannot be auto-resolved (refused re-run, capped
+   * repeat, or non-push startup_failure such as broken YAML in release.yml/publish.yml). Kept in `state.hiccups`
+   * rather than `state.open` so it doesn't masquerade as a code failure or block the merge line as an unknown-scope red.
+   */
+  async function openHiccupTicket(
+    p: { id: string; companyId: string; name: string; defaultBranch: string },
+    state: ProjectState,
+    run: WorkflowRun,
+    workflow: string,
+    reason: string,
+  ) {
+    const hiccups = (state.hiccups ??= {});
+    const hKey = keyOf(workflow, "(hiccup)", String(run.conclusion));
+    const known = hiccups[hKey];
+    if (known && (await ticketOpen(known.ticketId))) {
+      if (!known.runs.includes(run.url)) {
+        known.runs.push(run.url);
+        const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, known.ticketId));
+        if (t) await say(t.companyId, known.ticketId, `Happened again on ${p.defaultBranch}: ${run.url} (${run.conclusion}, ${reason}).`);
+      }
+      return;
+    }
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    const isStartup = run.conclusion === "startup_failure";
+    const title = (isStartup
+      ? `Main's CI couldn't start: ${workflow} (startup_failure)`
+      : `Main's CI was cancelled without a failing job: ${workflow}`
+    ).slice(0, 200);
+    const body = [
+      isStartup
+        ? `GitHub Actions ended a "${workflow}" run on ${p.defaultBranch} in ${p.name} as startup_failure with zero jobs created.`
+        : `GitHub Actions ended a "${workflow}" run on ${p.defaultBranch} in ${p.name} as cancelled with no failing job or step.`,
+      "",
+      `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
+      `- Workflow: ${workflow}${run.path ? ` (${run.path})` : ""}`,
+      `- Why this ticket was opened: ${reason}`,
+      "",
+      isStartup
+        ? `Check ${run.path ?? "the workflow file"} for a YAML syntax or configuration error. If the workflow file is valid and this was a GitHub hiccup, trigger a manual re-run in Actions.`
+        : `No code or test failure was reported. Check GitHub Actions and trigger a manual re-run if needed.`,
+      "",
+      "Boss Man opens one ticket per workflow hiccup and says here when main is green again.",
+    ].join("\n");
+    const t = await deps.createTicket(p.id, { title, body, assigneeAgentId: ceo?.id ?? null, urgent: isStartup, risk: "medium", state: "ready" });
+    hiccups[hKey] = { ticketId: t.id, workflow, runs: [run.url] };
+    await writeState(p.id, state);
+    if (ceo?.id && deps.notify) {
+      await tellOnce(`main CI hiccup ticket ${t.id}`, () => deps.notify!(ceo.id, { ticketId: t.id, reason: "main CI hiccup", note: `${title}: ${reason}`, priority: isStartup ? 2 : 1 }), deps.log);
+    }
+  }
+
   async function watchProject(p: { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null; defaultBranch: string }) {
     const prev: ProjectState = (await readState(p.id)) ?? { status: { state: "green" as const, detail: "", at: "" }, open: {} };
-    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}) };
+    const state: ProjectState = { status: prev.status, open: { ...prev.open }, judged: { ...prev.judged }, reruns: { ...prev.reruns }, hiccups: { ...prev.hiccups }, gaps: [...(prev.gaps ?? [])], ...(prev.low !== undefined ? { low: prev.low } : {}), ...(prev.seen ? { seen: prev.seen } : {}) };
     const stamp = now().toISOString();
     const setStatus = (s: MainCiStatus) => (state.status = { ...s, at: stamp });
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
@@ -471,18 +545,35 @@ export function mainCiService(
           // Stop here: newer pending runs of this workflow wait too, so the order is kept and nothing is marked seen past the unread run.
           break;
         }
-        // BOS-3969: a cancelled or startup-failed run with no failing job/step is a GitHub hiccup, not a code fault.
-        // Never open a "fix the code" ticket or clear existing open failures; re-run it once if not superseded.
+        // BOS-3969: a cancelled or startup-failed run with no failing job/step (and no timeout-minutes cut-off) is not
+        // a code fault. Never open a "fix the code" ticket or clear existing open failures; auto-re-run only automated
+        // push runs once, and open a plain-English hiccup/workflow ticket when a re-run is refused/capped or a non-push
+        // workflow hits startup_failure (e.g. broken YAML in release.yml or publish.yml).
         if (hiccup && !found.length) {
           const superseded = runs.some((r) => r.name === workflow && r.id > run.id);
+          const canAutoRerun = AUTO_RERUN_EVENTS.has(run.event);
           const count = reruns[run.id] ?? 0;
           const capped = count >= MAX_HICCUP_RERUNS || run.attempt > 1;
           if (superseded) {
             deps.log?.(`main CI: ${workflow}: run ${run.id} ended as ${run.conclusion} with no failing job (superseded by a newer run); skipping`);
+          } else if (!canAutoRerun) {
+            if (run.conclusion === "startup_failure") {
+              const reason = `${run.event} runs are not auto-re-run`;
+              const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" (${run.event}) ended as startup_failure with no jobs (${run.url}); not auto-re-running, opened a ticket.`;
+              deps.log?.(`main CI: ${summary}`);
+              await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "startup_failure_non_push" }, at: now() });
+              await openHiccupTicket(p, state, run, workflow, reason);
+            } else {
+              const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" (${run.event}) was cancelled with no failing job (${run.url}); not auto-re-running a non-push run.`;
+              deps.log?.(`main CI: ${summary}`);
+              await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "skipped_non_push" }, at: now() });
+            }
           } else if (capped) {
+            const reason = "already re-run once and still ended with no failing job";
             const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); already re-run once, not re-running again.`;
             deps.log?.(`main CI: ${summary}`);
-            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, conclusion: run.conclusion, url: run.url, action: "capped" }, at: now() });
+            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "capped" }, at: now() });
+            await openHiccupTicket(p, state, run, workflow, reason);
           } else if (typeof deps.gitHosts.rerunRun === "function") {
             const actionsToken = await deps.gitCiToken?.(p.companyId);
             const { got } = await withActionsToken({ cfg, token, ...(actionsToken ? { actionsToken } : {}) }, (t) => deps.gitHosts.rerunRun(cfg, t, run.id), Boolean);
@@ -491,11 +582,13 @@ export function mainCiService(
               ? `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); requested a re-run.`
               : `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); GitHub refused the re-run (a manual re-run is needed).`;
             deps.log?.(`main CI: ${summary}`);
-            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, conclusion: run.conclusion, url: run.url, action: got ? "rerun_requested" : "rerun_refused" }, at: now() });
+            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: got ? "rerun_requested" : "rerun_refused" }, at: now() });
+            if (!got) await openHiccupTicket(p, state, run, workflow, "GitHub refused the automatic re-run");
           } else {
             const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}).`;
             deps.log?.(`main CI: ${summary}`);
-            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, conclusion: run.conclusion, url: run.url, action: "recorded" }, at: now() });
+            await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "recorded" }, at: now() });
+            if (run.conclusion === "startup_failure") await openHiccupTicket(p, state, run, workflow, "automatic re-run is unavailable");
           }
           judged[run.id] = run.attempt;
           await writeState(p.id, state);
@@ -517,6 +610,16 @@ export function mainCiService(
           if (t) await say(t.companyId, o.ticketId, `Main's CI is green again for this: "${workflow}" passed (${run.url}). If your fix is what turned it green, you can close this ticket.`);
         }
         delete state.open[key];
+      }
+      if (!isFailure && state.hiccups) {
+        for (const [key, h] of Object.entries(state.hiccups)) {
+          if (h.workflow !== workflow) continue;
+          if (await ticketOpen(h.ticketId)) {
+            const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, h.ticketId));
+            if (t) await say(t.companyId, h.ticketId, `Main's CI is green again for this: "${workflow}" passed (${run.url}). You can close this ticket.`);
+          }
+          delete state.hiccups[key];
+        }
       }
       for (const f of found) {
         // BOS-3247: an open shared-check fault for this workflow, job and step takes main's failure as one more finding.

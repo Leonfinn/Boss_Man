@@ -67,6 +67,7 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     tree: null as string[] | null,
     reruns: [] as Array<{ id: number; token: string }>,
     rerunOk: true as boolean | ((id: number, token: string) => boolean),
+    jobAnnotations: {} as Record<number, unknown[]>,
   };
   const gitHosts = {
     // Keyed "from...to"; an unset pair answers like a token without Contents read.
@@ -89,6 +90,7 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
       return gh.log;
     },
     commitAnnotations: async () => [],
+    jobAnnotations: async (_c: unknown, _t: unknown, jobId: number) => gh.jobAnnotations[jobId] ?? [],
     rerunRun: async (_c: unknown, token: string, id: number) => {
       gh.reruns.push({ id, token });
       return typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
@@ -698,14 +700,26 @@ describe("the main-CI watcher", () => {
       await c.service.run();
       expect(c.gh.reruns).toHaveLength(1);
 
-      // Attempt 2 also hits startup_failure: capped at 1 re-run, still no "fix the code" ticket.
-      c.gh.runs = [run(701, "startup_failure", sha("a"), { attempt: 2, updatedAt: "2026-11-11T03:25:00Z" })];
+      // Attempt 2 also hits startup_failure: capped at 1 re-run, still no "fix the code" ticket,
+      // but opens a plain-English hiccup/workflow ticket so broken YAML is never a silent blind spot.
+      c.gh.runs = [run(701, "startup_failure", sha("a"), { attempt: 2, path: ".github/workflows/ci.yml", updatedAt: "2026-11-11T03:25:00Z" })];
       await c.service.run();
       expect(await c.failingTickets()).toHaveLength(0);
       expect(c.gh.reruns).toHaveLength(1);
       const hiccups2 = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
       expect(hiccups2).toHaveLength(2);
       expect(hiccups2[1]!.summary).toContain("already re-run once");
+      const hiccupTickets = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(hiccupTickets).toHaveLength(1);
+      expect(hiccupTickets[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(hiccupTickets[0]!.body).toContain(".github/workflows/ci.yml");
+      expect(hiccupTickets[0]!.body).not.toContain(NEVER_WEAKEN);
+      expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(0);
+
+      // A later green run clears the hiccup ticket.
+      c.gh.runs.unshift(run(702, "success", sha("b"), { updatedAt: "2026-11-11T03:30:00Z" }));
+      await c.service.run();
+      expect((await c.notesOn(hiccupTickets[0]!.id)).join("\n")).toContain("green again");
     });
 
     it("does not open a failure ticket or clear an open failure for a cancelled run with no failing jobs; re-runs it once", async () => {
@@ -732,13 +746,15 @@ describe("the main-CI watcher", () => {
       const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
       expect(hiccups).toHaveLength(1);
       expect(hiccups[0]!.summary).toContain("cancelled");
+      const [status] = await c.service.statuses();
+      expect("detail" in status!.status ? status!.status.detail : "").toContain("GitHub hiccup");
     });
 
-    it("records a refused re-run plainly without opening a code-fault ticket", async () => {
+    it("records a refused re-run plainly and opens a non-code hiccup ticket instead of a code-fault ticket", async () => {
       ctx = await setup({ ciToken: "ci-tok" });
       const c = ctx;
       c.gh.rerunOk = false;
-      c.gh.runs = [run(720, "startup_failure", sha("c"))];
+      c.gh.runs = [run(720, "startup_failure", sha("c"), { path: ".github/workflows/ci.yml" })];
       c.gh.jobs[720] = [];
       await c.service.run();
       expect(await c.failingTickets()).toHaveLength(0);
@@ -750,6 +766,62 @@ describe("the main-CI watcher", () => {
       const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
       expect(hiccups).toHaveLength(1);
       expect(hiccups[0]!.summary).toContain("refused the re-run");
+      const made = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(made).toHaveLength(1);
+      expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(made[0]!.body).toContain("refused the automatic re-run");
+      expect(made[0]!.body).not.toContain(NEVER_WEAKEN);
+    });
+
+    it("never auto-re-runs a cancelled workflow_dispatch or Release run", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(725, "cancelled", sha("e"), { name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml" })];
+      c.gh.jobs[725] = [{ ...job("resolve", [["Check", "cancelled"]]), conclusion: "cancelled" }];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      expect(await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).toHaveLength(0);
+      const hiccups = (await c.db.select().from(activity).where(eq(activity.companyId, c.company.id))).filter((a) => a.kind === "main_ci_hiccup");
+      expect(hiccups).toHaveLength(1);
+      expect(hiccups[0]!.summary).toContain("non-push");
+    });
+
+    it("opens a plain-English startup_failure ticket without auto-re-running for non-push workflows like Release", async () => {
+      ctx = await setup();
+      const c = ctx;
+      c.gh.runs = [run(726, "startup_failure", sha("f"), { name: "Release", event: "schedule", path: ".github/workflows/release.yml" })];
+      c.gh.jobs[726] = [];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      expect(await c.failingTickets()).toHaveLength(0);
+      const made = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("Main's CI couldn't start"));
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI couldn't start: Release (startup_failure)");
+      expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+      expect(made[0]!.body).toContain(".github/workflows/release.yml");
+      expect(made[0]!.body).not.toContain(NEVER_WEAKEN);
+      expect(await mainCiFailures(c.db, c.project.id)).toHaveLength(0);
+    });
+
+    it("treats a cancelled job cut off by timeout-minutes as a genuine failure, not a hiccup", async () => {
+      ctx = await setup();
+      const c = ctx;
+      const timedJob: WorkflowJob = { ...job("check", [["Run tests", "cancelled"]]), id: 977, conclusion: "cancelled", runner: "GitHub Actions 4" };
+      c.gh.runs = [run(728, "cancelled", sha("g"))];
+      c.gh.jobs[728] = [timedJob];
+      c.gh.jobAnnotations[977] = [{ message: "The job running on runner GitHub Actions 4 has exceeded the maximum execution time of 70 minutes." }];
+      await c.service.run();
+      expect(c.gh.reruns).toHaveLength(0);
+      const made = await c.failingTickets();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Main's CI is failing: CI / check / (timed out)");
+      expect(made[0]!.body).toContain("70-minute timeout-minutes");
+      const [status] = await c.service.statuses();
+      expect(status!.status.state).toBe("failing");
+      // Next pass keeps the failing status.
+      await c.service.run();
+      const [statusAfter] = await c.service.statuses();
+      expect(statusAfter!.status.state).toBe("failing");
     });
 
     it("still opens a failure ticket when a cancelled run actually has a failing job/step, or when a re-run fails genuinely", async () => {
