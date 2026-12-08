@@ -79,6 +79,29 @@ describe("costing a run whose source changed to one that can price its model (BO
     expect(rows[0]!.costMicros).toBe(2_000_000);
   });
 
+  it("prices a Kimi run already booked to Ollama that carries a $0 row on Ollama itself and is still marked unpriced", async () => {
+    // The owner's Ollama card named runs that were never moved: booked to Ollama and still "no price", with a $0 cost
+    // row left by the run's own tool on the same account. They must be priced at start too, with one row, not two.
+    const c = (ctx = await setup());
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }).returning();
+    const startedAt = new Date(Date.now() - DAY);
+    const [run] = await c.db
+      .insert(runs)
+      .values({ companyId: c.company.id, fundingSourceId: ollama!.id, model: "ollama-cloud/kimi-k3.1-pro", inputTokens: 1_000_000, outputTokens: 100_000, costCheck: "skipped:no_list_price", startedAt })
+      .returning();
+    // The $0 row the run's tool recorded on the Ollama account itself.
+    await c.db.insert(costEvents).values({ fundingSourceId: ollama!.id, companyId: c.company.id, runId: run!.id, model: "ollama-cloud/kimi-k3.1-pro", costMicros: 0, occurredAt: startedAt });
+
+    await repriceRunsOnSourceChange(c.db);
+    const rows = await c.db.select().from(costEvents).where(eq(costEvents.runId, run!.id));
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.fundingSourceId).toBe(ollama!.id);
+    // $2.00 in / $10.00 out per million: 1M in + 100k out = $3.00.
+    expect(rows[0]!.costMicros).toBe(3_000_000);
+    expect(rows[0]!.basis).toBe("list_estimate");
+    expect((await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.costCheck).toBe("ok");
+  });
+
   it("prices ollama-cloud/glm-5.4 now that Ollama publishes a price for it", async () => {
     const c = (ctx = await setup());
     const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }).returning();
