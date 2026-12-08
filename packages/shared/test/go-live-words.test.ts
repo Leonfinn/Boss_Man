@@ -7,6 +7,7 @@ import {
   ownerApprovedFiles,
   touchesRunnerCode,
   touchesRunnerUpdate,
+  boardWatchEnd,
   watchEndsAt,
   WATCH_DEFAULT_DAYS,
 } from "../src/go-live.js";
@@ -68,6 +69,29 @@ describe("watchEndsAt (BOS-1907)", () => {
   it("is null when the ticket has neither a watch date nor a go-live or merge time", () => {
     expect(watchEndsAt({})).toBeNull();
     expect(watchEndsAt({ watchUntil: null, liveAt: null, mergedAt: null })).toBeNull();
+  });
+});
+
+describe("boardWatchEnd (BOS-3949)", () => {
+  const sha = "a".repeat(40);
+  it("uses the merged ticket's own watch end and marks explicit vs 14-day default", () => {
+    const exp = boardWatchEnd({ mergeCommit: sha, watchUntil: "2026-12-20T00:00:00.000Z", liveAt: "2026-12-01T00:00:00.000Z" });
+    expect(exp.endsAt?.toISOString()).toBe("2026-12-20T00:00:00.000Z");
+    expect(exp.explicit).toBe(true);
+
+    const def = boardWatchEnd({ mergeCommit: sha, watchUntil: null, liveAt: "2026-12-01T00:00:00.000Z" });
+    expect(def.endsAt?.toISOString()).toBe("2026-12-15T00:00:00.000Z");
+    expect(def.explicit).toBe(false);
+  });
+
+  it("inherits the merged build's watch end for a split-out check ticket, and returns null otherwise", () => {
+    const parent = { mergeCommit: sha, watchUntil: "2026-12-22T00:00:00.000Z", liveAt: "2026-12-01T00:00:00.000Z" };
+    const inherited = boardWatchEnd({ mergeCommit: null }, parent);
+    expect(inherited.endsAt?.toISOString()).toBe("2026-12-22T00:00:00.000Z");
+    expect(inherited.explicit).toBe(true);
+
+    expect(boardWatchEnd({ mergeCommit: null }, { mergeCommit: null, watchUntil: "2026-12-22T00:00:00.000Z" })).toEqual({ endsAt: null, explicit: false });
+    expect(boardWatchEnd({ mergeCommit: sha, watchUntil: null, liveAt: null, mergedAt: null })).toEqual({ endsAt: null, explicit: false });
   });
 });
 
