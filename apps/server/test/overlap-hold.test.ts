@@ -10,7 +10,8 @@ import { openPglite } from "../src/db/client.js";
 import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
-import { OVERLAP_HOLD_KIND, overlapHold, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -101,6 +102,74 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await reviews(b.id)).length).toBeGreaterThan(0);
   });
 
+  it("held by two: the first merge posts 'Still held' naming the other; the last posts exactly one 'no longer held' (BOS-3663)", async () => {
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    const merge = async (id: string, commit: string) => {
+      await ctx.db.update(tickets).set({ mergeCommit: commit, mergedAt: new Date() }).where(eq(tickets.id, id));
+      await lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "merged", commit });
+      await ctx.scheduler.onTicketMerged(id);
+    };
+    const released = async () => (await notes(b.id)).filter((n) => n.includes("No longer held"));
+
+    await merge(a.id, "aaa1111");
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await released()).toEqual([]);
+    expect((await notes(b.id)).at(-1)).toBe(`Still held: ${ref(a.number)} is on main, but this ticket still waits on ${ref(c.number)}. Leave it where it is: it is released when that clears.`);
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toEqual([]);
+    // A second merge signal for A posts nothing more.
+    const count = (await notes(b.id)).length;
+    await ctx.scheduler.onTicketMerged(a.id);
+    expect(await notes(b.id)).toHaveLength(count);
+
+    await merge(c.id, "ccc3333");
+    await ctx.scheduler.onTicketMerged(c.id);
+    expect((await row(b.id)).systemState).not.toBe("blocked");
+    expect(await released()).toEqual([`No longer held before review: ${ref(c.number)} is on main, so nothing holds this ticket any more.`]);
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+  });
+
+  it("a blocker's merge does not wake the held author to re-check its note, but still wakes a plain waiter (BOS-3752)", async () => {
+    // BOS-3583 was held behind four tickets and woken once per merge ("The owner acted (a ticket it is about merged)"); each run
+    // could only say "still held". The hold's own notes and the lift (return to review, or one "unblocked" wake) say it all.
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await row(b.id)).stateNote).toContain("Held before review");
+    // A plain waiter: an ordinary waits-on link to A and a note of its own, held for no same-files reason.
+    const w = await mk("Docs for reporting", { systemState: "blocked", stateNote: "Waits for the reporting ticket to merge." });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: w.id, blockerTicketId: a.id, until: "merged" });
+    const staleWakes = (id: string) => ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, id), eq(wakes.reason, STALE_REASON)));
+
+    await ctx.db.update(tickets).set({ mergeCommit: "aaa1111", mergedAt: new Date() }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "merged", commit: "aaa1111" });
+    await ctx.scheduler.onTicketMerged(a.id);
+
+    // B is still held behind C: no re-check wake and its note is not marked out of date. (Its "Still held" line is posted.)
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await staleWakes(b.id)).toEqual([]);
+    expect((await row(b.id)).stateNoteStaleAt).toBeNull();
+    expect((await notes(b.id)).at(-1)).toContain("Still held:");
+    // The plain waiter is still asked to re-check: only the same-files hold is exempt.
+    expect(await staleWakes(w.id)).toHaveLength(1);
+
+    // The last merge lifts the hold: the one wake B gets is "unblocked", never a re-check on top of it.
+    await ctx.db.update(tickets).set({ mergeCommit: "ccc3333", mergedAt: new Date() }).where(eq(tickets.id, c.id));
+    await lineEvent(ctx.db, { id: c.id, companyId: ctx.co.company.id }, { event: "merged", commit: "ccc3333" });
+    await ctx.scheduler.onTicketMerged(c.id);
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toHaveLength(1);
+    expect(await staleWakes(b.id)).toEqual([]);
+  });
+
   it("A sent back out of the merge line without merging: the sweep step lets B go", async () => {
     const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
@@ -118,6 +187,42 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await deps(b.id)).toEqual([]);
     expect((await row(b.id)).systemState).toBe("ready");
     expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+    expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
+  });
+
+  it("one hold lifts while others stand: the note names what still holds it and never says 'no longer held' (BOS-3663)", async () => {
+    const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    const c = await mk("Deployer log line", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    await approve(c.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
+    await ctx.scheduler.onTicketReview(b.id, null);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect(await deps(b.id)).toHaveLength(2);
+    // And a waits-on link of its own, to work still in progress.
+    const d = await mk("Deployer config", { systemState: "in_progress", assigneeAgentId: ctx.other.id });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: b.id, blockerTicketId: d.id, until: "merged" });
+
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, a.id));
+    await lineEvent(ctx.db, { id: a.id, companyId: ctx.co.company.id }, { event: "left", to: "in_progress" });
+    expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
+
+    expect((await row(b.id)).systemState).toBe("blocked");
+    const last = (await notes(b.id)).at(-1)!;
+    expect(last).not.toContain("No longer held");
+    expect(last).not.toContain("Move this ticket to review");
+    expect(last).toContain(`Still held: ${ref(a.number)} left the merge line without merging`);
+    expect(last).toContain(ref(c.number));
+    expect(last).toContain(ref(d.number));
+    expect(await unblockedWakes(ctx.dev.id, b.id)).toEqual([]);
+  });
+});
+
+describe("overlapLeftNote (BOS-3663)", () => {
+  it("says 'no longer held' only with nothing left, and names every hold still in place otherwise", () => {
+    expect(overlapLeftNote(["APP-1"], [])).toBe("No longer held before review: APP-1 left the merge line without merging, so it is no longer ahead. Move this ticket to review again when it's ready.");
+    expect(overlapLeftNote(["APP-1", "APP-2"], ["APP-3"])).toBe("Still held: APP-1 and APP-2 left the merge line without merging, so they are no longer ahead, but this ticket still waits on APP-3. Leave it where it is: it is released when that clears.");
+    expect(overlapLeftNote(["APP-1"], ["APP-3", "an open card"])).toContain("still waits on APP-3 and an open card. Leave it where it is: it is released when those clear.");
   });
 });
 

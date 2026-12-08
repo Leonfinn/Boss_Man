@@ -1,7 +1,8 @@
 ---
 path: /faq
 title: FAQ
-description: Short answers about what Boss Man is, what it costs, what you need to run it, and how safe it is.
+seoTitle: Boss Man FAQ: cost, Claude plans, Paperclip, safety
+description: Short answers: cost, which AI accounts it uses, how it differs from Paperclip, whether agents can push code without you, and what you need to run it.
 group: Questions
 order: 15
 lead: Short answers to the questions people ask first.
@@ -42,7 +43,7 @@ Both are explained in [Agents and models](/guides/agents-and-models#when-a-plan-
 
 Open the project's **Budget** tab (the same figures are under **Settings > Funding > Budgets**). There are two reasons the numbers look apart:
 
-- **Cached tokens.** "In" counts new input only. Prompt text that is re-read or written to the cache shows on the **Cache read / written** line under each in / out figure. The dollar figures include it.
+- **Cached tokens.** The token figures count all four kinds: cached read, cached write, output and input, with the split beside each total.
 - **Subscription runs.** The token figures count every run, subscription runs included. The dollar figures are list-price estimates for API and credit runs only.
 
 ## How many agents should I start with?
@@ -81,7 +82,11 @@ No. Boss Man is self-hosted only.
 
 ## How is it different from Paperclip?
 
-Boss Man was inspired by Paperclip and written from scratch. It does not depend on Paperclip. You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
+Boss Man was inspired by Paperclip. It is written from scratch, so it runs on its own and does not need Paperclip installed. Both are open source, and many people will be well served by either.
+
+In short: Paperclip is older, has a far bigger community, works with more agent tools and lets several people log in. Boss Man reviews every task by its risk, asks you before agents push, publish or delete, and fences agents in on Linux. See [Boss Man vs Paperclip](/boss-man-vs-paperclip) for a dated side-by-side table.
+
+You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
 
 ## Is it ready to use?
 

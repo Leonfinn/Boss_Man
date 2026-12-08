@@ -2,6 +2,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SelfDeploy } from "../src/pages/Settings";
+import { runnerReadyLine } from "../src/pages/settings/updates";
 
 afterEach(() => {
   cleanup();
@@ -84,24 +85,32 @@ describe("Settings → Updates lists the changes waiting to go live (BOS-875)", 
     expect(link!.getAttribute("href")).toBe(`#/tickets/${ticketId(7)}`);
   });
 
-  it("says the update changes the runners when runnerChanged is true, and not otherwise", async () => {
-    stub(view({ runnerChanged: true, commits: [merge("Only change", ticketId(1))] }));
+  it("says the runner answer in the server's own words, the same the card acts on (BOS-3720)", async () => {
+    // The Updates panel follows the server's one answer (runnerUpdate), not the host's separate runnerChanged flag.
+    stub({ ...view({ commits: [merge("Only change", ticketId(1))], runnerChanged: false }), runnerUpdate: { state: "needed", words: "Runner update needed: BOS-1 changes what the runners are built from.", tickets: ["BOS-1"] } });
     const { unmount } = render(<SelfDeploy go={() => {}} />);
-    const line = await screen.findByText(/This one also needs a runner update: after it goes in, press Build and update runners under Other actions\./);
+    const line = await screen.findByText(/Runner update needed: BOS-1 changes what the runners are built from\. Choose "Deploy, then update runners after the trial" on the card to have it start by itself once the trial ends\./);
     expect(line.textContent).toContain("Pages keep working while it goes in");
     unmount();
 
-    stub(view({ runnerChanged: false }));
-    render(<SelfDeploy go={() => {}} />);
-    await screen.findByRole("button", { name: "Review and deploy" });
-    expect(screen.queryByText(/also needs a runner update/)).toBeNull();
+    // Can't tell: the answer's own fault words, still pointing at the combined action.
+    stub({ ...view({ commits: [merge("Only change", ticketId(1))], runnerChanged: false }), runnerUpdate: { state: "unknown", words: "Boss Man can't tell whether a runner update is needed, because the image is unknown.", tickets: [] } });
+    const u = render(<SelfDeploy go={() => {}} />);
+    const unknown = await screen.findByText(/Boss Man can't tell whether a runner update is needed/);
+    expect(unknown.textContent).toContain('Choose "Deploy, then update runners after the trial"');
+    u.unmount();
+
+    // Not needed, and no answer: said in plain words / not at all (unit-checked so a stale panel can't mask it).
+    expect(runnerReadyLine({ state: "not_needed", words: "Runners are up to date.", tickets: [] })).toBe(" Runners don't need updating for this one.");
+    expect(runnerReadyLine(null)).toBe("");
+    expect(runnerReadyLine({ state: "needed", words: "Runner update needed: BOS-1.", tickets: ["BOS-1"] })).toContain('Choose "Deploy, then update runners after the trial"');
   });
 
-  it("says nothing about runners when an older server leaves runnerChanged out", async () => {
+  it("says nothing about runners when the server sends no runner answer", async () => {
     stub(view({ commits: undefined }));
     render(<SelfDeploy go={() => {}} />);
     await screen.findByRole("button", { name: "Review and deploy" });
-    expect(screen.queryByText(/also needs a runner update/)).toBeNull();
+    expect(screen.queryByText(/also need a runner update/)).toBeNull();
   });
 
   it("shows the section as today when an older server sends no commits", async () => {

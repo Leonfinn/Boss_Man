@@ -100,6 +100,42 @@ describe("host warning: the CEO's run (BOS-3369)", () => {
     expect((await c.hostWakes()).filter((w) => w.status === "queued")).toHaveLength(0);
   });
 
+  it("starts a run with the card while a CEO work run is already live, so the wake is never folded into it and lost (BOS-3370)", async () => {
+    const c = (ctx = await setup());
+    // A long CEO work run already under way when the warning is raised: the 2 Dec "busy CEO" shape (cause b).
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: new Date("2026-12-02T17:58:00Z"), origin: "owner_chat" });
+    await c.lasting();
+    const [w] = await c.hostWakes();
+    expect(w).toMatchObject({ agentId: c.ceo.id, status: "queued", runId: null });
+    expect(w!.note).toContain((await c.card())!.id);
+    // The dedicated host-warning wake keeps its own reply-lane slot, so a run on the card starts even while the work run
+    // is open: the wake is never steered into the busy run and lost there.
+    await c.scheduler.tick();
+    expect(c.ceoStarts()).toHaveLength(1);
+    const [started] = await c.db.select().from(runs).where(and(eq(runs.agentId, c.ceo.id), eq(runs.origin, "host warning")));
+    expect(started).toMatchObject({ origin: "host warning", purpose: "reply" });
+    expect(c.ceoStarts()[0]!.prompt).toContain("Settings → This host");
+  });
+
+  it("re-offers a held (deferred) host-warning wake and starts a run once the hold lets it go (BOS-3370)", async () => {
+    const c = (ctx = await setup());
+    await c.lasting();
+    // The CEO's wake was held (deferred) by a hold that lifts a few minutes on.
+    const [deferred] = await c.db.update(wakes).set({ status: "deferred", statusReason: "subscription cap", notBefore: new Date("2026-12-02T18:03:00Z") }).where(eq(wakes.reason, "host warning")).returning();
+    expect(deferred).toMatchObject({ status: "deferred" });
+    // Nothing started inside the hold: the card's wake is still waiting, so a re-wake joins it (still one wake).
+    await c.scheduler.tick();
+    expect(c.ceoStarts()).toHaveLength(0);
+    c.advance(5);
+    await c.report({ [KEY]: "1" });
+    await c.hostWarnings.check();
+    expect((await c.hostWakes()).filter((x) => x.status === "queued" || x.status === "deferred")).toHaveLength(1);
+    // The hold lifts: the waiting wake starts a CEO run on the card.
+    await c.scheduler.tick();
+    expect(c.ceoStarts()).toHaveLength(1);
+    expect((await c.db.select().from(runs).where(and(eq(runs.agentId, c.ceo.id), eq(runs.origin, "host warning"))))[0]).toMatchObject({ origin: "host warning" });
+  });
+
   it("raises a new card when the same warning comes back after the CEO answered, and the panel does not show the old answer", async () => {
     const c = (ctx = await setup());
     await c.lasting();

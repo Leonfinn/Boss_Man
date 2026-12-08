@@ -1,6 +1,7 @@
 ---
 title: "What agents cost: funding sources and limits"
-description: How Boss Man pays for your agents' work, the limits you can set, what happens when a limit is reached, and where to see what your agents have spent.
+seoTitle: What AI agents cost: plans, API keys and spend limits
+description: Boss Man is free. See what your own AI accounts cost, how to cap spend per task, project or agent and why tokens and dollars differ.
 group: Set it up your way
 order: 5
 lead: Every agent's work is paid from a Claude plan or an API key. Boss Man records what each one spends, and you can set limits so a bill never surprises you.
@@ -41,12 +42,14 @@ Boss Man's caps count its own estimates. They do not see extra usage or top-up c
 
 ## Where to see what agents spend
 
-- **Dashboard.** One card shows this month's spend: **API spend this month** in dollars, or **Subscription tokens this month** for a plan. Choose it for more detail.
+- **Dashboard.** One card shows this month's spend: **API spend this month** in dollars, or **Subscription tokens this month** for a plan. Choose it for more detail. It counts every kind of token, cached read and cached write included, and shows the split.
 - **Spend.** Spend by day, by agent and by feature, and the costliest tickets. Open it from the Dashboard card, or from a project's **Budget** tab with **See spend by day, agent and feature**.
 - **A project's Budget tab.** This month's pay-as-you-go spend against its cap, with a forecast of when it reaches the limit, and its costliest tasks.
-- **Settings → Funding.** Each funding source, each plan's allowance, and the **Spending limits** table with how much of each limit is used.
+- **Settings → Funding.** Each funding source, each plan's allowance, and the **Caps** table with how much of each cap is used.
 
-**Spend that is not an agent's.** Boss Man makes a few paid calls of its own on an API key, such as an OpenRouter key. They are the meaning search, which finds wiki pages, tickets and past answers by meaning rather than exact words, and the optional second opinion, where a model gives its view on a permission card before it reaches you. On that key's card in **Settings → Funding**, open **Who used it, last 7 days**. These calls are listed in their own group, **Boss Man itself (not an agent run)**, by what made them: **Wiki search embeddings**, **Ticket meaning search**, **Owner-answer meaning search** and **Permission second opinion**. They count in the card's total and in **Last 8 weeks**, but not under any agent or project. Where the provider reports the cost of a call, Boss Man uses that figure. Otherwise it is an estimate from list prices, and a model with no known price shows tokens with no dollar figure. As with agents' work, it is not a bill: your provider's own usage page has the real figure.
+**What the token figures count.** Every token figure on the Dashboard, a project's Budget tab and **Settings → Funding** adds up all four kinds of token a run uses: input, output, cached read and cached write. Cached read is prompt text a run reads back from the model's cache instead of sending it again. Cached write is text it saves to the cache the first time. On a long run these two are more than 99% of the tokens, so a plan card can show hundreds of millions of tokens in a week. The split under each total lets you check it against the plan's usage % and list price.
+
+**Spend that is not an agent's.** Boss Man makes a few paid calls of its own on an API key, such as an OpenRouter key. They are the meaning search, which finds wiki pages, tickets and past answers by meaning rather than exact words, and the optional second opinion, where a model gives its view on a permission card before it reaches you. On that key's card in **Settings → Funding**, open **Who used it, last 7 days**. These calls are listed in their own group, **Boss Man itself (not an agent run)**, by what made them: **Wiki search embeddings** (how Boss Man turns wiki text into numbers so it can search by meaning), **Ticket meaning search**, **Owner-answer meaning search** and **Permission second opinion**. They count in the card's total and in **Last 8 weeks**, but not under any agent or project. Where the provider reports the cost of a call, Boss Man uses that figure. Otherwise it is an estimate from list prices, and a model with no known price shows tokens with no dollar figure. As with agents' work, it is not a bill: your provider's own usage page has the real figure.
 
 **What the provider says.** An OpenRouter key's card also shows OpenRouter's own figure under Boss Man's total, for example "OpenRouter says: $2.75 used (this API key, all time; as of 3 min ago)". It is the key's usage since it was made, or your whole account's when OpenRouter does not report the key's usage, and the line says which. If the key has a spending limit, the line gives that limit too. Boss Man counts only its own runs over its own period, so the two figures differ. A gap between them is spend that did not go through Boss Man, or spend from before Boss Man used the key. Boss Man reads the figure at most every 5 minutes with the key in **Settings → Secrets**, and never shows or stores the key. Other providers show no such line: OpenAI and Anthropic only give usage to an admin key.
 
