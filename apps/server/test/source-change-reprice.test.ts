@@ -116,6 +116,52 @@ describe("costing a run whose source changed to one that can price its model (BO
     expect((await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.costCheck).toBe("ok");
   });
 
+  it("re-marks a zero-token run still marked unpriced as no tokens, with no cost row, so it stops counting as no price", async () => {
+    // Kind (a): a run on a then-unpriced model that recorded no tokens is stored `no_list_price` and the card counts it.
+    // It costs nothing, so it is never "unpriced"; the catch-up re-marks it `skipped:no_tokens` and writes no row.
+    const c = (ctx = await setup());
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }).returning();
+    const [run] = await c.db
+      .insert(runs)
+      .values({ companyId: c.company.id, fundingSourceId: ollama!.id, model: "ollama-cloud/kimi-k3.1-pro", inputTokens: 0, outputTokens: 0, costCheck: "skipped:no_list_price", startedAt: new Date(Date.now() - DAY) })
+      .returning();
+    await repriceRunsOnSourceChange(c.db);
+    expect((await c.db.select().from(costEvents).where(eq(costEvents.runId, run!.id))).length).toBe(0);
+    expect((await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.costCheck).toBe("skipped:no_tokens");
+  });
+
+  it("prices an older run with no account of its own but a cost row on the Ollama account, as the card counts it there", async () => {
+    // Kind (c): a run from before the run recorded its own account, whose cost row was booked to Ollama. The card counts
+    // it on Ollama through servedBy's fallback; the catch-up must use the same reader, not require the run's own account.
+    const c = (ctx = await setup());
+    const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }).returning();
+    const startedAt = new Date(Date.now() - DAY);
+    const [run] = await c.db
+      .insert(runs)
+      .values({ companyId: c.company.id, fundingSourceId: null, model: "ollama-cloud/kimi-k3.1-pro", inputTokens: 1_000_000, outputTokens: 100_000, costCheck: "skipped:no_list_price", startedAt })
+      .returning();
+    // Its $0 row on the Ollama account is the only record of which account served it.
+    await c.db.insert(costEvents).values({ fundingSourceId: ollama!.id, companyId: c.company.id, runId: run!.id, model: "ollama-cloud/kimi-k3.1-pro", costMicros: 0, occurredAt: startedAt });
+
+    await repriceRunsOnSourceChange(c.db);
+    const rows = await c.db.select().from(costEvents).where(eq(costEvents.runId, run!.id));
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.fundingSourceId).toBe(ollama!.id);
+    expect(rows[0]!.costMicros).toBe(3_000_000);
+    expect((await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.costCheck).toBe("ok");
+  });
+
+  it("leaves a run with no account by either record unattributed, never guessing a provider", async () => {
+    const c = (ctx = await setup());
+    const [run] = await c.db
+      .insert(runs)
+      .values({ companyId: c.company.id, fundingSourceId: null, model: "ollama-cloud/kimi-k3.1-pro", inputTokens: 1_000_000, costCheck: "skipped:no_list_price", startedAt: new Date(Date.now() - DAY) })
+      .returning();
+    await repriceRunsOnSourceChange(c.db);
+    expect((await c.db.select().from(costEvents).where(eq(costEvents.runId, run!.id))).length).toBe(0);
+    expect((await c.db.select().from(runs).where(eq(runs.id, run!.id)))[0]!.costCheck).toBe("skipped:no_list_price");
+  });
+
   it("leaves a model the new source still has no price for as the card shows it (never guessed)", async () => {
     const c = (ctx = await setup());
     const [ollama] = await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "api_payg", provider: "ollama" }).returning();

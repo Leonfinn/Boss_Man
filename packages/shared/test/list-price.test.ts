@@ -70,6 +70,13 @@ describe("checkRunCost", () => {
     expect(checkRunCost("claude-sonnet-5-5", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, 5 * M)).toEqual({ status: "skipped", reason: "no_tokens" });
     expect(checkRunCost("claude-sonnet-5-5", { input: 100, output: 100, cacheRead: 0, cacheWrite: 0 }, 10_000)).toEqual({ status: "skipped", reason: "too_small" });
   });
+  it("calls a run with no tokens 'no tokens' whatever its model's price, so it is never stored as unpriced (BOS-3970)", () => {
+    const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    // Zero tokens on a model with no price: costs nothing, so "no tokens", not "no price" (the bug that left it counted).
+    expect(checkRunCost("qwen3:8b", none, 0)).toEqual({ status: "skipped", reason: "no_tokens" });
+    // Zero tokens on a priced model with nothing recorded: still "no tokens", not "no cost recorded".
+    expect(checkRunCost("claude-sonnet-5-5", none, 0)).toEqual({ status: "skipped", reason: "no_tokens" });
+  });
 });
 
 describe("standardCostMicros (BOS-3312)", () => {

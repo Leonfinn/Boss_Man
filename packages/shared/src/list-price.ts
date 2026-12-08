@@ -248,6 +248,10 @@ export type CostCheck =
 
 /** Compares a run's recorded cost with its tokens at list price. Skips (never flags) what it cannot judge. */
 export function checkRunCost(model: string | null | undefined, t: RunTokens, recordedMicros: number, provider?: string | null): CostCheck {
+  // A run with no tokens costs nothing, so it is never "unpriced": this is asked first, before the price lookup, so a
+  // zero-token run on a model with no price is not stored as `no_list_price` and does not count as "no price" on a card
+  // (BOS-3970). Checked on the raw tokens, since with zero tokens no price is needed to know the cost is nothing.
+  if (t.input + t.output + t.cacheRead + t.cacheWrite <= 0) return { status: "skipped", reason: "no_tokens" };
   const expected = expectedCostMicros(model, t, provider);
   if (!expected) return { status: "skipped", reason: "no_list_price" };
   if (recordedMicros <= 0) return { status: "skipped", reason: "no_recorded_cost" };
