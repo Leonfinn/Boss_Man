@@ -142,6 +142,8 @@ p { margin: 0; }
 /* BOS-3582: a title with a long word and no spaces (a path, a link) wraps inside the heading instead of widening the page. */
 .page-head > div { min-width: 0; max-width: 100%; }
 .page-head .sub { color: var(--muted); }
+/* BOS-3809: Secrets and Permissions are drawn inside Settings, whose own title is the page's one h1, so their inner title is an h2 drawn like the page title. */
+.embedded-page .page-head h2 { font-family: var(--display); font-weight: 800; font-size: 22px; line-height: 1.1; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .embedded-page .page-head h1 { font-size: 22px; }
 :root { --board-gutter: 40px; }
 @media (max-width: 640px) {
@@ -1014,6 +1016,13 @@ button.preset-card { cursor: pointer; }
 /* The menu itself is the only page footer; the wizard sits under it (wide screens put it top right). */
 @media (min-width: 900px) { .set-layout .set-wizard { display: none; } }
 
+/* Settings → Funding → Budgets (BOS-3744): each project's spend is its own section, divided by a rule, with the project
+   name as the section's top heading and the spend sub-headings smaller and one level down. */
+.project-spend-block { padding: 24px 0; }
+.project-spend-block:first-child { padding-top: 0; }
+.project-spend-block + .project-spend-block { border-top: 1px solid var(--line-strong); }
+.project-spend-name { font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+
 /* ---------- Roadmap cards (Now / Next / Later) ---------- */
 .rm-cards { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .rm-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 8px; background: var(--card); }
@@ -1277,6 +1286,9 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); text-
 .dash-agent.live { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
 .dash-agent .who { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .dash-agent .who a { color: var(--ink); text-decoration: none; }
+/* BOS-3652: the agent's current model, a small muted line under the name that never widens the card;
+   a long model name is cut with an ellipsis and the full setup is on the title (hover/long-press). */
+.dash-agent .agent-model { font-size: 12px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dash-agent .what { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-size: 14px; }
 .dash-agent .what a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
 .dash-agent .when { font-size: 12px; text-align: right; margin-top: auto; }
