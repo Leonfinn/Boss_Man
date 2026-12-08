@@ -47,7 +47,8 @@ Good lines are things anyone can check: "has a source for every figure", "under 
 | **Ready** | Ready for an agent to pick up. | The CEO or you mark it ready. A task whose agent is busy also waits here, and starts by itself when the agent is free. |
 | **In progress** | An agent is working on it. | An agent starts it, or a reviewer sends it back for changes. |
 | **Blocked** | Waiting, with nothing to work on yet. | It waits on another task, on a card from you, or on a set date. |
-| **Review** | Being checked. | The agent finishes and reports pass or fail for each Done when line. |
+| **Watching** | Merged, and waiting for its after-merge checks. This column shows only when a task is in it. | The change is merged but cannot be fully checked until it is running. |
+| **In review** | Being checked. | The agent finishes and reports pass or fail for each Done when line. |
 | **Done** | Finished. | Every review approves it. In a code project it is also merged. |
 
 Agents move almost every task. You do not need to drag anything. When a task needs you, it shows in the **Your review** lane and a card waits on **Decisions**.
@@ -58,6 +59,6 @@ If you have a Scrum Master and a task stops moving for too long, the board marks
 
 ## Related
 
-- [The board and Decisions](/guides/board-and-decisions): the review lanes, Blocked, the in-progress limits and the task page.
-- [Review and risk](/guides/review-and-risk): who checks the work in the Review column.
+- [The board and Decisions](/guides/board-and-decisions): the review lanes, Blocked, Watching, the in-progress limits and the task page.
+- [Review and risk](/guides/review-and-risk): who checks the work in the In review column.
 - [Features, tasks and sub-tasks](/guides/how-boss-man-works#features-tasks-and-sub-tasks): how tasks build a feature.

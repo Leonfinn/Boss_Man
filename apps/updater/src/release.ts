@@ -30,8 +30,11 @@ export async function fetchLimited(url: string, cfg: Pick<Config, "allowedHosts"
       current = new URL(loc, current).toString();
       continue;
     }
-    if (res.status === 404) throw new UpdaterError("release_not_found", "GitHub has no such release, or it has no signed release.json.");
-    if (res.status !== 200) throw new UpdaterError("fetch_failed", `GitHub answered ${res.status} for the release download. Nothing was changed; try again later.`);
+    if (res.status === 404) throw new UpdaterError("release_not_found", "GitHub has no such release, or it isn't signed.");
+    if (res.status !== 200) {
+      console.error(`[updater] GitHub answered ${res.status} for the release download`);
+      throw new UpdaterError("fetch_failed", "GitHub is not answering right now. Nothing was changed; try again later.");
+    }
     const declared = Number(res.headers.get("content-length") ?? "0");
     if (declared > cfg.maxReleaseBytes) throw new UpdaterError("fetch_size", "The release file is larger than this updater accepts, so it was refused.");
     const chunks: Buffer[] = [];
@@ -69,14 +72,14 @@ export async function getVerifiedRelease(cfg: Config, version: string, deps: Rel
   try {
     bundle = JSON.parse(sig.toString("utf8"));
   } catch {
-    throw new UpdaterError("not_signed", "The signature file is not readable, so the release was refused.");
+    throw new UpdaterError("not_signed", "The release's signature file is damaged.");
   }
   await verifyRelease({ repo: cfg.repo, data, bundle, tufCachePath: path.join(cfg.stateDir, "tuf"), tufMirrorURL: cfg.tufMirror }, deps.verifyFn);
   let json: unknown;
   try {
     json = JSON.parse(data.toString("utf8"));
   } catch {
-    throw new UpdaterError("bad_release", "release.json is not usable: it is not JSON.");
+    throw new UpdaterError("bad_release", "The release's information file is damaged, so nothing was changed.");
   }
   return parseRelease(json, { version, registry: cfg.registry, arch: cfg.arch });
 }

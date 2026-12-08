@@ -33,7 +33,7 @@ Open **Notifications** in the sidebar and find **How you're told**.
 
 ## Send notifications to your phone
 
-Build-from-source install only. You need Tailscale set up first (see [Add-ons](/guides/add-ons)), because your phone reaches ntfy over your tailnet. The full steps are in [`docs/31-phone-notifications.md`](@repo/blob/main/docs/31-phone-notifications.md), and work on any Linux host.
+Build-from-source install only. You need Tailscale set up first (see [Add-ons](/guides/add-ons)), because your phone reaches ntfy over your tailnet (your own private Tailscale network). The full steps are in [`docs/31-phone-notifications.md`](@repo/blob/main/docs/31-phone-notifications.md), and work on any Linux host.
 
 1. Add `NTFY_BASE_URL=https://<host-name>.<tailnet>.ts.net:8443` to `.env`.
 2. Start ntfy as its own Compose project with `docker compose -p boss-man-ntfy --env-file .env -f deploy/ntfy.yml --profile ntfy up -d`.
@@ -47,7 +47,7 @@ Build-from-source install only. You need Tailscale set up first (see [Add-ons](/
 
 Not yet confirmed on a real host (28 Nov 2026). The file passes Docker Compose's own check, but nobody has run these steps with a phone yet.
 
-ntfy comes as one more release file, `docker-compose.ntfy.images.yml`. It runs as its own Compose project, `boss-man-ntfy`, with its own Tailscale device, `boss-man-ntfy`. That device publishes only ntfy, not Boss Man's page. Boss Man updates never touch it. The two **Set up for me** buttons on the Notifications page do not work here, so you make the ntfy users with commands and type the values in yourself.
+ntfy comes as one more release file, `docker-compose.ntfy.images.yml`. It runs as its own Compose project, `boss-man-ntfy`, with its own entry on your Tailscale network, `boss-man-ntfy`. That entry shares only ntfy, not Boss Man's page. Boss Man updates never touch it. The two **Set up for me** buttons on the Notifications page do not work here, so you make the ntfy users with commands and type the values in yourself.
 
 You need:
 
@@ -60,7 +60,7 @@ The steps, with every command in full, are in [`docs/31-phone-notifications.md`,
 1. Download `docker-compose.ntfy.images.yml` from the release you installed.
 2. Add `NTFY_BASE_URL=https://boss-man-ntfy.<tailnet>.ts.net:8443` and `TS_AUTHKEY=<one-time key>` to `images.env`.
 3. Start it with `docker compose -p boss-man-ntfy --env-file images.env -f docker-compose.ntfy.images.yml --profile ntfy up -d`. Then delete the `TS_AUTHKEY` line. **It worked if** the same command with `ps` in place of `up -d` shows `ntfy` and `tailscale` as `healthy` within a minute.
-4. Make a publish user for Boss Man and a read-only user for your phone, give them your topic, and make Boss Man's token.
+4. Make a user that is allowed to send for Boss Man and a read-only user for your phone, give them your topic, and make Boss Man's token.
 5. In Boss Man, open **Notifications**. Under **How you're told**, set **ntfy server** to `http://ntfy:80`, then fill in your **Topic**, the **Access token** and **Boss Man's address on your phone**, and choose **Save**.
 6. On your phone, add your `NTFY_BASE_URL` address in the ntfy app, log in as the phone user and subscribe to your topic. Then choose **Send a test to my phone**.
 

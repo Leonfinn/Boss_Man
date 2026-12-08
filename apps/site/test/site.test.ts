@@ -123,6 +123,17 @@ describe("build", () => {
     for (const m of read("guides/troubleshooting.html").matchAll(/>From: <a href="(\/guides\/[a-z0-9-]+)/g)) expect(existsSync(path.join(dist, `${m[1].slice(1)}.html`))).toBe(true);
   });
 
+  it("names each glossary link by its guide, not a 'Guide N' number nobody sees, and keeps the terms A to Z under each letter", () => {
+    const md = readFileSync(new URL("../src/guides/glossary.md", import.meta.url), "utf8");
+    expect(md.match(/\[Guide \d+\]/g) ?? []).toEqual([]);
+    for (const section of md.split(/^## /m).slice(1)) {
+      const terms = [...section.matchAll(/^- \*\*([^*]+)\*\*/gm)].map((m) => m[1]);
+      // Word by word, as a dictionary sorts: "Check worker" before "Checks before merging".
+      const sorted = [...terms].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+      expect(terms, `glossary letter ${section.slice(0, 1)}`).toEqual(sorted);
+    }
+  });
+
   it("builds the Boss Man vs Paperclip page with its dated table, and links it from the FAQ and the Paperclip guide (BOS-3605)", () => {
     const html = read("boss-man-vs-paperclip.html");
     expect(html).toContain("<h1>Boss Man vs Paperclip: self-hosted AI agent tools compared</h1>");
