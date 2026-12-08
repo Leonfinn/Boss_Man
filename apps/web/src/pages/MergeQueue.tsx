@@ -393,8 +393,12 @@ function StopMerge({ row, onStopped }: { row: WaitingRow; onStopped: () => void 
   );
 }
 
-/** `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the last number equals the tab's count. */
-export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1, filtered, total, onClearFilter }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
+/**
+ * `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the
+ * last number equals the tab's count. `places` (BOS-3944) maps each ticket to its real place in the full line, so a row found
+ * by a search keeps its true position rather than being renumbered in the filtered list.
+ */
+export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1, places, filtered, total, onClearFilter }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number; places?: Map<string, number>; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
   const firstStuck = rows.findIndex((r) => r.actor !== "owner" && r.state !== "check_failed_retrying" && r.stuck);
   const fact = filtered && total !== undefined ? `In merge order: urgent first, then the longest wait · ${shownCountText(rows.length, total)}` : "In merge order: urgent first, then the longest wait";
@@ -412,7 +416,7 @@ export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1,
               <article key={r.ticketId} id={i === firstFailed ? "mq-first-failed" : i === firstStuck ? "mq-first-stuck" : undefined} tabIndex={i === firstFailed || i === firstStuck ? -1 : undefined} className={`card mq-item${edge}`} data-stuck={r.stuck ? "true" : undefined} data-state-word={s.word}>
                 <div className="mq-head">
                   <span className="mq-title">
-                    <span className="mq-pos">{firstNumber + i}</span>
+                    <span className="mq-pos">{places?.get(r.ticketId) ?? firstNumber + i}</span>
                     <TicketLink id={r.ticketId} ref={r.ref} title={r.title} />
                   </span>
                   <span className="mq-wait">{r.state === "waiting_for_ci" ? `on GitHub ${waited(r.minutes)}` : `waiting ${waited(r.minutes)}`}</span>
@@ -542,6 +546,7 @@ export const quickChecksOf = (rows: CheckRow[]): CheckRow[] => rows.filter((r) =
  * BOS-2507: the number on a waiting check = its place in the line shown, so the last one equals the tab count. The server's
  * `position` counts every waiting check, merge checks too (which this tab leaves out), so it cannot be shown as it is.
  * Running checks stay unnumbered; held ones (no position) too.
+ * BOS-3944: `all` is the unfiltered list, so a search keeps each row's real place; QueuedChecks keeps places from it.
  */
 export const quickCheckPlaces = (rows: CheckRow[]): Map<string, number> => {
   let n = rows.filter((r) => r.state === "running").length;
@@ -550,13 +555,15 @@ export const quickCheckPlaces = (rows: CheckRow[]): Map<string, number> => {
   return places;
 };
 
-/** The "Quick checks" tab (BOS-1174, BOS-1800): every non-merge check running or waiting in the server's check queue. Read-only. */
-export function QueuedChecks({ data, heldBehind, paused, filtered, total, onClearFilter }: { data: CheckQueueData; heldBehind?: HeldSummary | null; paused?: PausedSummary | null; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
+/**
+ * The "Quick checks" tab (BOS-1174, BOS-1800): every non-merge check running or waiting in the server's check queue. Read-only.
+ * `allRows` (BOS-3944) is the unfiltered list the places are numbered from, so a searched row keeps its true place.
+ */
+export function QueuedChecks({ data, allRows, heldBehind, paused, filtered, total, onClearFilter }: { data: CheckQueueData; allRows?: CheckRow[]; heldBehind?: HeldSummary | null; paused?: PausedSummary | null; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const held = data.rows.filter((r) => r.heldByMain).length;
   const free = Math.max(0, data.slots - data.running);
-  const all = quickChecksOf(data.rows);
-  const rows = all;
-  const places = quickCheckPlaces(rows);
+  const rows = quickChecksOf(data.rows);
+  const places = quickCheckPlaces(quickChecksOf(allRows ?? data.rows));
   const filteredPart = filtered && total !== undefined && total !== rows.length ? ` · showing ${rows.length} of ${total}` : "";
   return (
     <section>
@@ -668,9 +675,12 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   // each section says "x of y" while a filter is on.
   const match = (ref: string | null, title: string, agent: string | null | undefined) => !filtering || matchesFilter(words, searchableText(ref, title, agent));
   const runningRows = data ? data.running.filter((r) => match(r.ref, r.title, r.startedBy)) : [];
-  const waitingRows = data ? data.waiting.filter((r) => match(r.ref, r.title, r.card?.raisedBy ?? null)) : [];
+  const waitingRows = data ? data.waiting.filter((r) => match(r.ref, r.title, null)) : [];
   const recentRows = data ? data.recent.filter((r) => match(r.ref, r.title, null)) : [];
   const checkRows = cq ? quickChecksOf(cq.rows) : [];
+  // BOS-3944: each waiting merge's real place in the full line, from the unfiltered rows, so a searched row keeps its number.
+  const waitingPlaces = new Map<string, number>();
+  data?.waiting.forEach((r, i) => waitingPlaces.set(r.ticketId, data.running.length + 1 + i));
   const checkMatch = (r: CheckRow) => !filtering || matchesFilter(words, searchableText(r.ref, r.title, r.requestedBy));
   const cqFiltered: CheckQueueData | null = cq
     ? { ...cq, rows: cq.rows.filter((r) => r.kind === "merge" || checkMatch(r)), finished: cq.finished?.filter((f) => !filtering || matchesFilter(words, searchableText(f.ref, f.title, null))) }
@@ -704,10 +714,10 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
     stuck > 0 && { key: "stuck", tone: "red", text: figureText("mergeQueue.overAnHour", stuck), href: tab === "merges" ? undefined : base, onClick: jump("mq-first-stuck", "merges") },
   ].filter(Boolean) as { key: string; tone: string; text: string; href: string | undefined; onClick: ((e: MouseEvent<HTMLAnchorElement>) => void) | undefined }[];
 
-  const tabButton = (t: Tab, label: string, count: number | null, figure: OwnerFigureName, warn: boolean) => (
+  const tabButton = (t: Tab, label: string, count: number | null, figure: OwnerFigureName, warn: boolean, shown?: number) => (
     <button key={t} type="button" role="tab" id={`mq-tab-${t}`} aria-selected={tab === t} aria-controls={`mq-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => pick(t)} onKeyDown={onKey}>
       {label}
-      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`} aria-label={figureText(figure, count)} title={figureText(figure, count)}>{count}</span>}
+      {count !== null && <span className={`tab-count${warn ? " warn" : ""}`} aria-label={figureText(figure, count)} title={figureText(figure, count)}>{shown !== undefined ? shownCountText(shown, count) : count}</span>}
     </button>
   );
 
@@ -735,12 +745,12 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
           <p className="muted mq-calm">Nothing needs you. Everything here is moving by itself.</p>
         ))}
       <div className="tabs" role="tablist" aria-label="Merge queue views">
-        {tabButton("merges", "Merges", data ? inLineOf(data) : null, "mergeQueue.inLine", needsYou.length > 0)}
-        {tabButton("checks", "Quick checks", cq ? quickChecksOf(cq.rows).length : null, "checkQueue.queued", heldChecks > 0)}
+        {tabButton("merges", "Merges", data ? inLineOf(data) : null, "mergeQueue.inLine", needsYou.length > 0, data ? runningRows.length + waitingRows.length : undefined)}
+        {tabButton("checks", "Quick checks", cq ? quickChecksOf(cq.rows).length : null, "checkQueue.queued", heldChecks > 0, cq ? cqFiltered!.rows.filter((r) => r.kind !== "merge").length : undefined)}
       </div>
       {tab === "checks" ? (
         <div role="tabpanel" id="mq-panel-checks" aria-labelledby="mq-tab-checks">
-          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the quick checks. It will try again shortly.</p> : cqFiltered ? <QueuedChecks data={cqFiltered} heldBehind={heldBehind} paused={pausedLine} filtered={filtering} total={checkRows.length} onClearFilter={clearFilter} /> : <Loader label="Loading the quick checks" />}
+          {cqPoll.error && !cqPoll.data ? <p className="banner" role="alert">Couldn't load the quick checks. It will try again shortly.</p> : cqFiltered ? <QueuedChecks data={cqFiltered} allRows={checkRows} heldBehind={heldBehind} paused={pausedLine} filtered={filtering} total={checkRows.length} onClearFilter={clearFilter} /> : <Loader label="Loading the quick checks" />}
         </div>
       ) : (
         <div role="tabpanel" id="mq-panel-merges" aria-labelledby="mq-tab-merges">
@@ -766,7 +776,7 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
                 <p key={t.projectId} className="mq-held-fix" role="status" data-landing-turn="true">{landingTurnText(t)}</p>
               ))}
               <Running rows={runningRows} slots={data.slots} paused={pausedLine} serverHost={data.serverHost} slotSplit={data.slotSplit} updateWait={data.updateWait} ciWaiting={data.waiting.filter((w) => w.state === "waiting_for_ci").length} filtered={filtering} total={data.running.length} onClearFilter={clearFilter} />
-              <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} rows={waitingRows} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} filtered={filtering} total={data.waiting.length} onClearFilter={clearFilter} />
+              <Waiting serverHost={data.serverHost} firstNumber={data.running.length + 1} places={waitingPlaces} rows={waitingRows} companyId={companyId} onMoved={() => { mq.reload(); cqPoll.reload(); }} filtered={filtering} total={data.waiting.length} onClearFilter={clearFilter} />
               <Recent rows={recentRows} filtered={filtering} onClearFilter={clearFilter} />
             </>
           ) : null}

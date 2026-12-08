@@ -23,9 +23,9 @@ const out = process.env.BOSSMAN_SCRATCH;
 
 const base = { stuck: false, risk: "low", urgent: false, failedCheck: false, actor: "system" as const, decisionId: null, minutes: 4 };
 const waiting = [
-  { ...base, ticketId: "t1", ref: "BOS-3379", title: "Search the merge queue", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
-  { ...base, ticketId: "t2", ref: "BOS-3401", title: "Fix the ticket page layout", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
-  { ...base, ticketId: "t3", ref: "BOS-3410", title: "Search box on the runs page", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
+  { ...base, ticketId: "t1", ref: "BOS-3401", title: "Fix the ticket page layout", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
+  { ...base, ticketId: "t2", ref: "BOS-3410", title: "Search box on the runs page", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
+  { ...base, ticketId: "t3", ref: "BOS-3379", title: "Search the merge queue", state: "waiting_for_slot" as const, label: "next in line for a check", next: null },
 ];
 const mergeQueue = {
   companyId: "c1",
@@ -34,7 +34,7 @@ const mergeQueue = {
   waiting,
   recent: [],
   waitingCount: waiting.length,
-  lineCount: waiting.length,
+  lineCount: waiting.length + 1,
 };
 const checkRows = [
   { id: "c1", ticketId: "q1", ref: "BOS-3430", title: "Quick check for the search work", kind: "quick" as const, requestedBy: "George - Developer", state: "waiting" as const, position: 1, minutes: 2, fixesMain: false, why: null, heldBy: null, heldByMain: false },
@@ -77,12 +77,21 @@ describe.skipIf(!can)("Merge queue search box (BOS-3944, real page)", () => {
           await page.locator("#mq-panel-merges").screenshot({ path: path.join(out, `merge-queue-search-before-${p.name}.png`) });
         }
 
-        // A bare number matches the reference.
+        // A bare number matches the reference. 3379 is third in line, so it keeps its real place (3 waiting + 1 running = 4),
+        // not "1" as if it were first in the filtered list (Rex's review: the place in line must not be renumbered).
         await box.fill("3379");
         titles = await waitTitles(page);
         expect(titles).toHaveLength(1);
         expect(titles[0]).toContain("BOS-3379");
+        const place3379 = await page.evaluate(() => {
+          const row = [...document.querySelectorAll("#mq-panel-merges [data-waiting-list] article.mq-item")].find((a) => (a.textContent ?? "").includes("BOS-3379"));
+          return row?.querySelector(".mq-pos")?.textContent ?? null;
+        });
+        expect(place3379).toBe("4");
+        // The section says "1 of 3", and the tab count reads "x of y" too while the search is on.
         expect(await page.getByText("1 of 3").count()).toBeGreaterThanOrEqual(1);
+        const mergesTabCount = await page.locator("#mq-tab-merges .tab-count").textContent();
+        expect(mergesTabCount).toBe("1 of 4");
 
         // Clearing the box shows every row again.
         await box.fill("");
@@ -100,12 +109,11 @@ describe.skipIf(!can)("Merge queue search box (BOS-3944, real page)", () => {
         expect(await page.getByText("Running merge for the quiet ticket").count()).toBe(1);
         if (out) await page.locator("#mq-panel-merges").screenshot({ path: path.join(out, `merge-queue-search-after-${p.name}.png`) });
 
-        // Nothing matches: a plain line with a way to clear it, and the tab counts stay the full totals.
+        // Nothing matches: a plain line with a way to clear it, and the tab counts keep the full totals in "x of y".
         await box.fill("zzz-no-such-thing");
         await page.getByText("Nothing here matches your search.").first().waitFor();
-        const tabs = await page.locator("[role=tab]").allTextContents();
-        expect(tabs.join(" ")).toContain("3");
-        expect(tabs.join(" ")).toContain("2");
+        expect(await page.locator("#mq-tab-merges .tab-count").textContent()).toBe("0 of 4");
+        expect(await page.locator("#mq-tab-checks .tab-count").textContent()).toBe("0 of 2");
 
         // The search is kept in the address and follows to the other tab. The address is written on the change
         // event, so wait for it rather than reading it the instant the keystroke lands (a fix for a flake).
