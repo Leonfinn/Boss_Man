@@ -44,6 +44,28 @@ export function classify(r: { outcome: string; errno: string | null; ms: number 
   return r.outcome === "error" && r.errno === "EHOSTUNREACH" && r.ms < 1000 ? "on" : "absent";
 }
 
+// What the owner reads for each outcome (Settings → Permissions, the Runner page, the "work is held" card, the
+// Paused line). They are plain sentences: the raw error code stays in the report's `errno`, which the runner's
+// container log prints, and never in a sentence the owner reads. probeGuardWhenReady matches NO_ROUTE_REASON by
+// this constant, so a rewording here can't leave its wait loop looking for the old text.
+export const NO_ROUTE_REASON = "The runner has no network route to your router yet; it keeps trying.";
+export const noRouteAfterReason = (seconds: number) => `The runner still has no network route to your router after ${seconds} s; it keeps trying.`;
+export const GUARD_REASONS = {
+  blocked: "The test connection to your router was blocked, as it should be.",
+  connected: "The test connection to your router went through, so it was not blocked and agents could reach your home network.",
+  noAnswer: "The test connection to your router got no answer instead of being blocked, so the network guard is not proven to work and agents might reach your home network.",
+  otherFailure: "The test connection to your router failed, but not the way the network guard blocks it, so the guard is not proven to work.",
+  couldNotRun: "The test connection to your router could not run, so the network guard is not proven to work.",
+} as const;
+
+/** The plain sentence for one connect attempt's result. */
+export function guardReason(state: GuardReport["state"], r: { outcome: string }): string {
+  if (state === "on") return GUARD_REASONS.blocked;
+  if (r.outcome === "connected") return GUARD_REASONS.connected;
+  if (r.outcome === "timeout") return GUARD_REASONS.noAnswer;
+  return GUARD_REASONS.otherFailure;
+}
+
 /**
  * The launcher starts the runner with no network (BOS-576) and connects it once the guard has loaded, so for a few
  * seconds after start there is no default route. That is not "absent": wait for the route (up to waitMs), then probe.
@@ -55,8 +77,8 @@ export async function probeGuardWhenReady(opts: { routeFile?: string; port?: num
   const deadline = Date.now() + waitMs;
   for (;;) {
     const report = await probeGuard(opts);
-    if (report.reason !== "no default gateway found") return report;
-    if (Date.now() >= deadline) return { ...report, reason: `no default gateway found after ${Math.round(waitMs / 1000)} s` };
+    if (report.reason !== NO_ROUTE_REASON) return report;
+    if (Date.now() >= deadline) return { ...report, reason: noRouteAfterReason(Math.round(waitMs / 1000)) };
     await new Promise((r) => setTimeout(r, pollMs));
   }
 }
@@ -68,9 +90,8 @@ export async function probeGuard(opts: { routeFile?: string; port?: number; time
   } catch {
     gateway = null;
   }
-  if (!gateway) return { state: "absent", reason: "no default gateway found", errno: null, ms: 0 };
+  if (!gateway) return { state: "absent", reason: NO_ROUTE_REASON, errno: null, ms: 0 };
   const r = await tryConnect(gateway, opts.port ?? 9, opts.timeoutMs ?? 3000);
   const state = classify(r);
-  const reason = state === "on" ? "connect to the gateway was refused at once (EHOSTUNREACH)" : r.outcome === "connected" ? "connect to the gateway succeeded" : r.outcome === "timeout" ? "connect to the gateway timed out, so it was not refused" : `connect to the gateway failed with ${r.errno}`;
-  return { state, reason, errno: r.errno, ms: r.ms };
+  return { state, reason: guardReason(state, r), errno: r.errno, ms: r.ms };
 }
