@@ -11,8 +11,8 @@ import { Group } from "../src/components/TicketRelated";
 // This renders the real Group component (TicketRelated itself fetches its rows, so static markup of it is
 // empty) with the real styles.css inside the ticket page's 290 px Properties column, in a headless browser
 // at the owner's two devices and a phone width (where the column goes full width), and checks each row
-// stays one line: the title is cut, the state chip and the "until merged" tag are whole, the wording is
-// also in the link's hover title, and nothing runs off the column. On the old code the rows measured
+// stays one line: the title is cut but keeps real room, the state chip and the "until done" tag are whole,
+// the until wording is in the link's hover title, and nothing runs off the column. On the old code the rows measured
 // 90 px (54 px on the phone) against a 42 px limit.
 //
 // Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
@@ -86,6 +86,7 @@ const read = () => {
       height: box.height,
       lineHeight,
       titleCut: title.scrollWidth > title.clientWidth,
+      titleWidth: title.getBoundingClientRect().width,
       untilOneLine: until ? oneLine(until) : null,
       untilWhole: until ? until.scrollWidth <= until.clientWidth + 0.5 : null,
       tagOneLine: oneLine(tag),
@@ -117,18 +118,25 @@ describe.skipIf(!browser)("ticket page Related > Waits on rows in a real browser
           expect(r.inside).toBe(true);
           expect(r.overflow).toBeLessThanOrEqual(1);
         }
-        expect(merged.untilText).toBe("until merged");
+        // "until merged" is the default (BOS-3480): only in the hover title, so the title keeps its room.
+        // The rarer "until done" is a whole tag after the chip.
+        expect(merged.untilText).toBeNull();
         expect(done.untilText).toBe("until done");
         expect(block.untilText).toBeNull();
-        for (const r of [merged, done]) {
-          expect(r.untilOneLine).toBe(true);
-          expect(r.untilWhole).toBe(true);
-        }
-        // The wording also reaches the link's hover title; a row with no wait keeps the plain title.
+        expect(done.untilOneLine).toBe(true);
+        expect(done.untilWhole).toBe(true);
+        // The wording always reaches the link's hover title; a row with no wait keeps the plain title.
         expect(merged.hoverTitle).toBe(`${waitsOn[0]!.title} (waits until merged)`);
+        expect(done.hoverTitle).toBe(`${waitsOn[1]!.title} (waits until done)`);
         expect(block.hoverTitle).toBe(blocks[0]!.title);
-        // The long titles are cut with "…" rather than pushing the chips out (not on the phone's wide column).
-        if (d.name !== "phone-390") expect(merged.titleCut).toBe(true);
+        // The long titles are cut with "…" rather than pushing the chips out, and still show more than a letter
+        // or two (the first fix left "C…" beside a visible "until merged"); not on the phone's wide column.
+        if (d.name !== "phone-390") {
+          expect(merged.titleCut).toBe(true);
+          expect(done.titleCut).toBe(true);
+          expect(merged.titleWidth).toBeGreaterThan(60);
+          expect(done.titleWidth).toBeGreaterThan(40);
+        }
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });
       } finally {

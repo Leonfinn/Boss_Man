@@ -17,8 +17,9 @@ function Row({ t }: { t: RelatedTicket }) {
         <span className="related-title">{t.title}</span>
       </a>
       <span className={`tag ${t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.cancelled ? "Cancelled" : (STATE_LABEL[t.state] ?? t.state)}</span>
-      {/* BOS-4009: a fixed-width tag after the chip; as a shrinking .muted span it broke one letter per line. */}
-      {t.until && <span className="related-until">until {t.until}</span>}
+      {/* BOS-4009: as a shrinking .muted span the until wording broke one letter per line. "until merged" is the default
+          (BOS-3480) and lives in the hover title; only the rarer "until done" earns a fixed tag after the chip. */}
+      {t.until === "done" && <span className="related-until">until done</span>}
     </li>
   );
 }
