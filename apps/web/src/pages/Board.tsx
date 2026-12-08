@@ -1533,7 +1533,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <span className="mono">{shown.length}</span>
                     </div>
                     <span className="lane-hint">
-                      {REVIEW_STAGE_WORDS.passedHeld}
+                      {REVIEW_STAGE_WORDS.passedHeld}{" "}
+                      {tickets.every((t) => t.hold?.system)
+                        ? "Here the merge waits on another ticket to be merged and live. Nothing is wrong: each one merges by itself afterwards."
+                        : "A reviewer passed these but is holding the merge on purpose. Nothing is wrong, and nobody is woken until the hold ends."}
                     </span>
                     {heldSummary(mergeLines.data) && <HeldBehindFixLine held={heldSummary(mergeLines.data)!} />}
                   </header>
