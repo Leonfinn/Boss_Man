@@ -132,6 +132,13 @@ describe("OWNER_FORMS: secrets", () => {
     expect(form.notChecked![0]!.label).toBe("Add");
     expect(form.notChecked![0]!.why).toMatch(/\S/);
   });
+
+  it("asks for an end date only when the step says the secret expires", () => {
+    expect(form.groups).toHaveLength(1);
+    const group = form.groups![0]!;
+    expect(group.when).toBe(String.raw`\bexpires?\b`);
+    expect(group.fields.map((f) => f.label)).toEqual(["Ends on"]);
+  });
 });
 
 describe("OWNER_FORMS: tool server", () => {
