@@ -74,7 +74,7 @@ const waitingCi = {
   title: "A landing waiting only on GitHub CI",
   minutes: 6,
   state: "waiting_for_ci" as const,
-  label: "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)",
+  label: "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)",
   stuck: false,
   next: "It merges by itself once GitHub CI passes.",
   actor: "system" as const,
@@ -83,7 +83,7 @@ const waitingCi = {
   urgent: false,
   failedCheck: false,
   ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge train" }] },
-  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge train" }] } },
+  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge train" }] } },
 };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
@@ -147,7 +147,7 @@ describe.skipIf(!browser)("merge queue GitHub CI restarts in a real browser (BOS
         expect(three.restarts).toBe("3");
         expect(three.attempt).toBe("Attempt 4 (3 restarts).");
         expect(three.latest).toContain("its GitHub run failed");
-        expect(three.text).toContain("(37 min since it took its seat)");
+        expect(three.text).toContain("(37 min since it took its place in the merge line)");
         expect(three.foldText).toBe("+2 earlier restarts");
         expect(three.foldOpen).toBe(false);
         expect(three.inside).toBe(true);

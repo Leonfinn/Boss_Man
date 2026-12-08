@@ -20,9 +20,9 @@ describe("ciWaitText", () => {
   it("never shows negative minutes", () => {
     expect(ciWaitText({ minutes: -3, waiting: [] })).toContain(", 0 min so far");
   });
-  it("BOS-3945: beside the current run, the total wait since it took its seat when the run restarted", () => {
+  it("BOS-3945: beside the current run, the total wait since it took its place in the merge line when the run restarted", () => {
     expect(ciWaitText({ minutes: 6, waiting: ["CI"], restarts: [{ at: NOW.toISOString(), reason: "a run" }], seatMinutes: 31 })).toBe(
-      "Waiting for GitHub CI: CI, 6 min so far (31 min since it took its seat). It merges only once CI passes.",
+      "Waiting for GitHub CI: CI, 6 min so far (31 min since it took its place in the merge line). It merges only once CI passes.",
     );
   });
   it("BOS-3945: no total and no restart wording when the run never restarted", () => {

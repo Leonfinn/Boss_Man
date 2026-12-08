@@ -435,7 +435,7 @@ export function carriedNoteText(note: string | null | undefined): string {
  */
 export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkPassedMs?: number; seatMinutes?: number | null }): string {
   const passed = ci.checkPassedMs === undefined ? "" : ` (its check passed at ${new Date(ci.checkPassedMs).toISOString().slice(11, 16)})`;
-  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its seat)`;
+  const seat = ci.seatMinutes === undefined || ci.seatMinutes === null || ci.seatMinutes <= ci.minutes ? "" : ` (${ci.seatMinutes} min since it took its place in the merge line)`;
   return `waiting for GitHub CI on its merge copy${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${seat}${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
 }
 

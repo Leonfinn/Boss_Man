@@ -84,7 +84,7 @@ function waited(minutes: number): string {
 
 /** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
 export function ciWaitText(ci: { minutes: number; waiting: string[]; restarts?: CiRestart[]; seatMinutes?: number | null }): string {
-  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its seat)` : "";
+  const seat = ci.restarts?.length && ci.seatMinutes != null && ci.seatMinutes > ci.minutes ? ` (${ci.seatMinutes} min since it took its place in the merge line)` : "";
   return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far${seat}. It merges only once CI passes.`;
 }
 
