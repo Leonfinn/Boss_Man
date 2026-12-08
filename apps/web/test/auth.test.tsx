@@ -49,3 +49,28 @@ describe("first run (BOS-2826)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("first run refusals (BOS-3640)", () => {
+  const submitFirstRun = () => {
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
+    fireEvent.change(screen.getByLabelText("Password", { selector: "input" }), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create owner account" }));
+  };
+
+  it("says an owner account exists and offers the sign-in form", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "already_set_up" }), { status: 409 })));
+    render(<Auth firstRun={true} onDone={() => {}} />);
+    submitFirstRun();
+    expect((await screen.findByRole("alert")).textContent).toBe("This Boss Man already has an owner account. Sign in instead.");
+    expect(screen.getByRole("button", { name: "Log in" })).toBeTruthy();
+    expect(screen.queryByLabelText("Type the password again")).toBeNull();
+  });
+
+  it("shows the server's own sentence for a refused input, not the fixed 12-character line", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "weak_password", message: "That password is on a list of common passwords." }), { status: 400 })));
+    render(<Auth firstRun={true} onDone={() => {}} />);
+    submitFirstRun();
+    expect((await screen.findByRole("alert")).textContent).toBe("That password is on a list of common passwords.");
+  });
+});

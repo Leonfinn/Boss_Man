@@ -211,7 +211,7 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     const card = cards[0]!;
     expect(card.tier).toBe("owner");
     expect(card.raisedByAgentId).toBeNull();
-    expect(card.options).toEqual(["Got it"]);
+    expect(card.options).toEqual(["Got it", "Ask a question"]);
     expect(card.question).toContain("APP-1");
     expect(card.question).toContain("Write the recommendation");
     expect(card.question).toContain("is done");

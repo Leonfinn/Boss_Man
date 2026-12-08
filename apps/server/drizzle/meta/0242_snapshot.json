@@ -1,5 +1,5 @@
 {
-  "id": "7c178fe0-32b0-4fe3-965a-f44ca2d4ab1f",
+  "id": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "prevId": "bad4a6c9-edcc-45eb-8ee3-a3f5fdc5a87d",
   "version": "7",
   "dialect": "postgresql",
@@ -5368,93 +5368,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.funding_readbacks": {
-      "name": "funding_readbacks",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "funding_source_id": {
-          "name": "funding_source_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "verdict": {
-          "name": "verdict",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "words": {
-          "name": "words",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "funding_readbacks_source_day": {
-          "name": "funding_readbacks_source_day",
-          "columns": [
-            {
-              "expression": "funding_source_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "day",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "funding_readbacks_funding_source_id_funding_sources_id_fk": {
-          "name": "funding_readbacks_funding_source_id_funding_sources_id_fk",
-          "tableFrom": "funding_readbacks",
-          "tableTo": "funding_sources",
-          "columnsFrom": [
-            "funding_source_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.funding_sources": {
       "name": "funding_sources",
       "schema": "",
@@ -8890,6 +8803,13 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "brief_auto": {
+          "name": "brief_auto",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "created_at": {
           "name": "created_at",
