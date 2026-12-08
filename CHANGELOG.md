@@ -102,6 +102,24 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
+## 8 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: cards are compact again. The purple Feature chip on a collapsed card is one line, cut with "…". Hover the chip or use the card's expand arrow to see the full name. The chip still opens the feature.
+- Board: an In progress card with no run going now says why, for example "held back by a server or runner update" or "waiting to be woken after a failed check". The count of agents running now is the same figure as on the Dashboard.
+- Funding cards add up. The header, the per-day chart, "by company" and "Who used it" all cover the same 7 days. Every token figure shows cached read, cached write, input and output separately.
+- Settings: when you pick a Settings page with the keyboard, focus moves to that page's title instead of the top of the page. Each Settings page has its own name in the browser tab, for example "Settings: Secrets · Boss Man Co".
+- Decision cards: the note box is worded for its button. A question button says "Type your question", a paste button says "Paste your output", and a plain note button says "Leave a note".
+- Plainer words on the Ticket, Skills and Runs pages. "Worktree" is now "working copy". A held run says "waiting for a slot: all the agents this server can run at once are busy". The Runs search box shows your company's own ticket prefix. "Slot", "harness", "checkpoint" and "landing turn" are in the glossary.
+- Updates: the Install messages in Settings → Server and runner → Updates say what happened and what to do. The raw detail goes to the log. Update status lines say "the new version", "the old version" and "the trial".
+- The first-run screen no longer shows a bare code such as "already_set_up". It says "This Boss Man already has an owner account. Sign in instead."
+- Every wiki page shows which ticket created it, and which tickets changed it later.
+- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge line is long.
+- Agents can look up a colleague's model setup and which account paid for that colleague's last runs, so they ask you less. No costs or prompts are shown.
+- Screen readers and keyboards: in the setup guide, each "Fix this" button says what it fixes, and the tick and circle marks are read as "Ready" and "Still needed". On the Board, the hidden sideways scroll bar is no longer an unnamed Tab stop. Nothing looks different.
+- Website: a clearer focus ring on light pages. The guide list scrolls inside its own box, so you can reach its last links. On a phone, the menu is in reading order and closes when you Tab out of it.
+
 ## 7 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

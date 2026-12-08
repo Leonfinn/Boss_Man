@@ -22,7 +22,7 @@ import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
-import { agentWipHold, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, cantMoveSql, nothingToDoFor, readWipLimits, ticketIsBlocked, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
@@ -1356,12 +1356,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           eq(agents.paused, false),
           isNull(agents.retiredAt),
           eq(companies.paused, false),
-          or(eq(tickets.planFirst, false), isNotNull(tickets.planApprovedAt)),
           lte(tickets.lastActivityAt, new Date(t.getTime() - limits.missedAfterMs)),
           // Waiting on a scheduled check is a plan, not missed work.
           isNull(tickets.monitorAt),
-          // Work that can't move (waiting on an unfinished ticket, a plan, a go-live check) isn't forgotten work (DR-061 Q3).
-          sql`not ${cantMoveSql}`,
+          // Work that can't move (waiting on an unfinished ticket, an open plan card, a go-live check) isn't forgotten work (DR-061 Q3, BOS-4008).
+          sql`not ${cantMoveFor(tickets, { planByCard: true })}`,
           // A watched tree that has stopped is the watcher's to handle: it was woken about this exact state (watch_stopped_fp is cleared when the tree moves).
           sql`not exists (select 1 from tickets watch_root where watch_root.watch_stopped_fp is not null and watch_root.id in (${tickets.id}, ${tickets.parentTicketId}))`,
         ),
@@ -1471,10 +1470,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           eq(agents.paused, false),
           isNull(agents.retiredAt),
           eq(companies.paused, false),
-          or(eq(tickets.planFirst, false), isNotNull(tickets.planApprovedAt)),
           lte(tickets.lastActivityAt, new Date(t.getTime() - limits.urgentIdleAfterMs)),
           isNull(tickets.monitorAt),
-          sql`not ${cantMoveSql}`,
+          sql`not ${cantMoveFor(tickets, { planByCard: true })}`,
         ),
       )
       .orderBy(asc(tickets.lastActivityAt));
@@ -1555,11 +1553,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           eq(agents.paused, false),
           isNull(agents.retiredAt),
           eq(companies.paused, false),
-          or(eq(tickets.planFirst, false), isNotNull(tickets.planApprovedAt)),
           lte(tickets.lastActivityAt, new Date(t.getTime() - limits.idleFillAfterMs)),
           // A booked check is a plan (DR-027): that agent is woken when it is due.
           isNull(tickets.monitorAt),
-          sql`not ${cantMoveSql}`,
+          sql`not ${cantMoveFor(tickets, { planByCard: true })}`,
           sql`not exists (select 1 from tickets watch_root where watch_root.watch_stopped_fp is not null and watch_root.id in (${tickets.id}, ${tickets.parentTicketId}))`,
         ),
       );
@@ -1688,13 +1685,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           eq(agents.paused, false),
           isNull(agents.retiredAt),
           eq(companies.paused, false),
-          // Plan-first tickets wait for their plan's approval, as in missed work.
-          or(eq(tickets.planFirst, false), isNotNull(tickets.planApprovedAt)),
+          // Plan-first tickets wait for approval only while an open plan card exists, as in missed work (BOS-4008).
+          sql`not ${awaitingPlanApprovalSql}`,
           // Quiet as long as tier 1 asks, so a ticket just assigned (its "assigned" wake) or just handed back isn't doubled. A held start isn't: it was refused for room.
           or(isNotNull(tickets.wipHeldAt), lte(tickets.lastActivityAt, new Date(t.getTime() - limits.idleFillAfterMs))),
           isNull(tickets.monitorAt),
           sql`not exists (select 1 from tickets watch_root where watch_root.watch_stopped_fp is not null and watch_root.id in (${tickets.id}, ${tickets.parentTicketId}))`,
-          or(isNotNull(tickets.wipHeldAt), sql`not exists (select 1 from tickets doing where doing.assignee_agent_id = ${tickets.assigneeAgentId} and doing.system_state = 'in_progress' and doing.monitor_at is null and not ${nothingToDoFor(doing)})`),
+          or(isNotNull(tickets.wipHeldAt), sql`not exists (select 1 from tickets doing where doing.assignee_agent_id = ${tickets.assigneeAgentId} and doing.system_state = 'in_progress' and doing.monitor_at is null and not ${nothingToDoFor(doing, { planByCard: true })})`),
         ),
       );
     const rank = (c: (typeof rows)[number]) => Math.min(c.krPriority ?? 99, c.msPriority ?? 99);

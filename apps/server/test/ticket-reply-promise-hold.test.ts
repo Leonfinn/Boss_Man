@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { runners, ticketMessages, tickets } from "../src/db/schema.js";
+import { runners, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { WAKE_CLASS } from "../src/services/wake-classes.js";
 import { issueRunToken } from "../src/mcp.js";
 
 // BOS-3550: a CEO reply or chat message that promises later work is held (ticket reply) or noted (chat reply) until the
@@ -144,5 +145,54 @@ describe("a CEO chat reply that promises later work (BOS-3550)", () => {
     await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
     await c.settle(async () => (await replyOf(c)).includes("merge wait follow-up"));
     expect(await replyOf(c)).not.toContain("Boss Man check: this reply promises later work");
+  });
+
+  // BOS-3565: the reason is written out, not imported, so on main this fails on the missing wake and not on a missing export.
+  const promiseWakes = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "unbacked promise")));
+  const SENTENCE = "I'll make sure a follow-up gets raised for the wait.";
+
+  it("wakes the CEO once with the promise sentence, and the run that starts reads it (BOS-3565)", async () => {
+    const c = (ctx = await setup());
+    const first = await chatRun(c);
+    // A run that replies twice, both promising, still wakes the CEO once.
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: `It is being worked on. ${SENTENCE}` } });
+    await c.settle(async () => (await replyOf(c)) !== "");
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: `Still going. ${SENTENCE}` } });
+    await c.settle(async () => (await replyOf(c)).includes("Still going"));
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
+
+    const rows = await promiseWakes(c);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.note).toContain(SENTENCE);
+    expect(rows[0]!.note).toContain("create_ticket");
+    expect(rows[0]!.causedByRunId).toBe(first.runId);
+    expect(WAKE_CLASS["unbacked promise"]).toBe("waiting");
+    // The reply says the CEO was woken, and still opens with the BOS-3550 words.
+    const reply = await replyOf(c);
+    expect(reply).toContain("Boss Man check: this reply promises later work");
+    expect(reply).toContain("Boss Man has woken the CEO to file the ticket.");
+
+    // The CEO's next run reads the sentence.
+    await c.scheduler.tick();
+    const woken = c.starts().at(-1)!;
+    expect(woken.runId).not.toBe(first.runId);
+    expect(woken.prompt).toContain(SENTENCE);
+  });
+
+  it("does not wake the CEO when the run made a ticket or the reply names one, or for a reply that promises nothing (BOS-3565)", async () => {
+    const c = (ctx = await setup());
+    const first = await chatRun(c);
+    const ceo = await c.mcp(first.runId, c.ceo.id);
+    expect(textOf(await ceo.callTool({ name: "create_ticket", arguments: { size: 2, title: "Merge wait follow-up", body: "A follow-up for the merge wait." } }))).toMatch(/^Created /);
+    await ceo.close();
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: `Filed it. ${SENTENCE}` } });
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
+    await c.settle(async () => (await replyOf(c)).includes("Filed it"));
+
+    const second = await chatRun(c);
+    await c.emit({ type: "run.update", runId: second.runId, update: { kind: "agent_message", text: "The merge wait is cleared and nothing is left to do." } });
+    await c.emit({ type: "run.ended", runId: second.runId, stopReason: "end_turn", error: null });
+    await c.settle(async () => (await replyOf(c)).includes("nothing is left to do"));
+    expect(await promiseWakes(c)).toHaveLength(0);
   });
 });
