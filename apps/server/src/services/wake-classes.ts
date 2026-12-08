@@ -37,6 +37,8 @@ const WAKE_TABLE = {
   "priority watch": "waiting",
   // Merge stall (BOS-1515): the CEO is told the merge train has an empty seat or no landing while tickets wait. Never dropped.
   "merge line stalled": "waiting",
+  // BOS-3667: report-only note that a live run repeats itself or spends with nothing to show; once per run. Never dropped.
+  "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
@@ -75,6 +77,9 @@ const WAKE_TABLE = {
   // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
   // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
   "host warning": "waiting",
+  // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
+  // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
+  "unbacked promise": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -214,9 +219,12 @@ const CEO_TREATMENT = {
   fault: "immediate",
   "update fault": "immediate",
   "host warning": "immediate",
+  "unbacked promise": "immediate",
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",
+  // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
+  "run repeating": "immediate",
   "milestone at risk": "immediate",
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
