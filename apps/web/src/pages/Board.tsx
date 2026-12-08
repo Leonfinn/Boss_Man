@@ -1087,7 +1087,9 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     if (lane.merging) cur.merging += n;
     if (lane.held) cur.held += n;
     if (lane.checking) cur.checking += n;
-    if (lane.mine) cur.yours += n;
+    // BOS-3971: "Your review" carries every waitingOnOwner ticket from every column, so count only those in
+    // the review state here: a Blocked or In-progress ticket waiting on the owner must not inflate "In review".
+    if (lane.mine) cur.yours += lane.tickets.filter((t) => t.systemState === "review" && passes(t)).length;
     reviewElsewhere.set(lane.col.id, cur);
   }
   const downloadCsv = () => {
@@ -1502,14 +1504,28 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             // checked, the owner's review) so its header can name them rather than read "Nothing to review".
             const isReviewBase = col.systemState === "review" && !mine && !merging && !held && !checking && !parkedUntil;
             const elsewhere = isReviewBase ? reviewElsewhere.get(col.id) : undefined;
-            const elsewhereParts = elsewhere
+            // BOS-3971: every ticket in this review column, search/filters aside, so the empty text can say review tickets
+            // exist (hidden by a search) rather than fall through to "Nothing to review".
+            const reviewLooksEmpty = isReviewBase && (tickets.length > 0 || !!elsewhere);
+            // BOS-3971: Being checked renders BEFORE the plain In review lane, and "Your review" (a ticket in the review
+            // state waiting on the owner) is hoisted to the first lane when it has cards. So name the left-side ones to the
+            // left and the right-side ones to the right; a single "→" sent phone users the wrong way.
+            const yoursOnLeft = lanes.find((l) => l.mine)?.tickets.some((t) => t.systemState === "review" && passes(t)) ?? false;
+            const leftParts = elsewhere
+              ? ([
+                  [elsewhere.checking, "being checked"],
+                  ...(yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
+                ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
+              : [];
+            const rightParts = elsewhere
               ? ([
                   [elsewhere.merging, "merging"],
                   [elsewhere.held, "held"],
-                  [elsewhere.checking, "being checked"],
-                  [elsewhere.yours, "in Your review"],
+                  ...(!yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
                 ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
               : [];
+            const elsewhereParts = [...leftParts, ...rightParts];
+            const rightSuffix = rightParts.length ? ` → ${rightParts.join(" · ")}` : "";
             const reviewElsewhereCount = elsewhere ? elsewhere.merging + elsewhere.held + elsewhere.checking + elsewhere.yours : 0;
             const renderCard = (t: (typeof shown)[number]) => (
               <TicketCard
@@ -1590,10 +1606,10 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
-                    {/* BOS-3971: the plain In review lane names what sits in its sibling lanes to the right, so its header never reads "Nothing to review" while review tickets exist. */}
+                    {/* BOS-3971: the plain In review lane names what sits in its sibling lanes, so its header never reads "Nothing to review" while review tickets exist. Left-side lanes point left, right-side lanes point right. */}
                     {isReviewBase && elsewhereParts.length > 0 && (
                       <span className="lane-hint" data-testid="lane-review-elsewhere">
-                        {shown.length} waiting for review · {elsewhereParts.join(" · ")} →
+                        {leftParts.length > 0 ? `${leftParts.join(" · ")} ← · ` : ""}{shown.length} waiting for review{rightSuffix}
                       </span>
                     )}
                     {/* BOS-3081: every card the strip's "in progress" leaves out (the strip filters on wipExempt: busy agent, plan with owner, waits on another). With a work limit the heading shows "n / limit" over counted cards only, so it already differs on purpose and the hint is skipped. */}
@@ -1626,7 +1642,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     </button>
                   </p>
                 ) : (
-                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && elsewhereParts.length > 0 ? `Nothing is waiting for a reviewer right now. ${elsewhereParts.join(" · ")} to the right.` : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
+                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && elsewhereParts.length > 0 ? `Nothing is waiting for a reviewer right now.${leftParts.length ? ` ${leftParts.join(" · ")} ←` : ""}${rightParts.length ? ` ${rightParts.join(" · ")} →` : ""}` : reviewLooksEmpty ? "No review tasks match your search or filters." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
                 )}
                 {done ? (
                   <>
