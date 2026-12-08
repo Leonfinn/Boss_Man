@@ -26,6 +26,7 @@ import { getHold, type maintenanceService } from "../services/maintenance.js";
 import { MERGE_TURN_MAX_MIN, type reviewService } from "../services/review.js";
 import type { runnersService } from "../services/runners.js";
 import { DEFAULT_LIMITS, type schedulerService } from "../services/scheduler.js";
+import { CEO_BATCH_SETTING, ceoBatchMinutes, DEFAULT_CEO_BATCH_MINUTES, MAX_CEO_BATCH_MINUTES } from "../services/ceo-batch.js";
 import { serverCompanyView, setServerCompany } from "../services/server-company.js";
 import { record } from "../services/activity.js";
 
@@ -80,6 +81,8 @@ export function settingsLimitsRoutes(
       // BOS-1634: the numbers the scheduler really uses (all companies, background) and whether new merge checks are paused,
       // each differing from the saved one only with a reason (a server update's hold).
       inForce: await scheduler.limitsInForce(),
+      // BOS-3703: the CEO's batch window, shown beside the run limits.
+      ceoBatch: await ceoBatch(),
     };
   };
   owner.get("/api/run-limits", async () => runLimits());
@@ -97,6 +100,14 @@ export function settingsLimitsRoutes(
     // the launcher is told, and the runners that would change are recreated through the settings drain as each company goes idle.
     if (launch.enabled && agentsAtOnce(merged) !== agentsAtOnce({ instance: before?.instance ?? scheduler.limits.instance, company: before?.company ?? scheduler.limits.company, background: before?.background ?? scheduler.limits.background })) await pushToRunners();
     return runLimits();
+  });
+  // BOS-3703: how long a colleague's note for the CEO may wait to be read with the others in one CEO run; 0 = a run per note, as before.
+  const ceoBatch = async () => ({ minutes: await ceoBatchMinutes(db), default: DEFAULT_CEO_BATCH_MINUTES, max: MAX_CEO_BATCH_MINUTES });
+  owner.get("/api/ceo-batch", async () => ceoBatch());
+  owner.put("/api/ceo-batch", async (req) => {
+    const value = z.object({ minutes: z.number().int().min(0).max(MAX_CEO_BATCH_MINUTES) }).parse(req.body);
+    await db.insert(settings).values({ key: CEO_BATCH_SETTING, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return ceoBatch();
   });
   /** Tells the launcher both settings and starts the settings drain when a runner would change. Never fails the save. */
   const pushToRunners = async (): Promise<boolean> => {
@@ -173,9 +184,13 @@ export function settingsLimitsRoutes(
     // `train` is optional, so an older page that doesn't send it leaves the switch as it was.
     // BOS-1602: `runnerPolicy` is optional too (an older page leaves it as it was); kept for merges can't exceed the slots.
     // BOS-1503: the server queue is the only mode. A page from before still sends `mode: "server"`, which is accepted and
-    // ignored; "legacy" is refused with the reason rather than quietly not applied.
+    // ignored; any other mode is refused in the owner's words rather than quietly not applied (BOS-3648).
+    const sentMode = (req.body as { mode?: unknown } | null)?.mode;
+    if (sentMode !== undefined && sentMode !== "server") {
+      throw Object.assign(new Error("That setting no longer exists: checks always go through the server's queue. Reload the page."), { statusCode: 400 });
+    }
     const b = z
-      .object({ mode: z.literal("server", { error: "The legacy check mode was removed (BOS-1503): checks always go through the server queue." }).optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
+      .object({ mode: z.literal("server").optional(), slots: z.number().int().min(1).max(MAX_CHECK_SLOTS), train: z.boolean().optional(), runnerPolicy: Policy.optional(), laneAgeMinutes: z.number().int().min(0).max(MAX_BACKGROUND_LANE_AGE_MINUTES).optional() })
       .refine((v) => !v.runnerPolicy || v.runnerPolicy.mergeKept <= v.slots, { message: "Kept for merges can't be more than the runner's check slots." })
       .parse(req.body);
     const slotsWere = await checkQueueSvc.slots();

@@ -1,7 +1,8 @@
 ---
 path: /faq
 title: FAQ
-description: Short answers about what Boss Man is, what it costs, what you need to run it, and how safe it is.
+seoTitle: Boss Man FAQ: cost, Claude plans, Paperclip, safety
+description: Short answers: cost, which AI accounts it uses, how it differs from Paperclip, whether agents can push code without you, and what you need to run it.
 group: Questions
 order: 15
 lead: Short answers to the questions people ask first.
@@ -40,7 +41,7 @@ Both are explained in [Agents and models](/guides/agents-and-models#when-a-plan-
 
 ## Why don't a project's tokens match its dollars?
 
-Open the project's **Budget** tab (the same figures are under **Settings > Funding > Budgets**). There are two reasons the numbers look apart:
+Open the project's **Budget** tab (the same figures are under **Settings > Funding > Caps per project**). There are two reasons the numbers look apart:
 
 - **Cached tokens.** The token figures count all four kinds: cached read, cached write, output and input, with the split beside each total.
 - **Subscription runs.** The token figures count every run, subscription runs included. The dollar figures are list-price estimates for API and credit runs only.
@@ -77,11 +78,15 @@ No. There is one owner account, which controls every company on the server.
 
 ## Is there a hosted version?
 
-No. Boss Man is self-hosted only.
+No. Boss Man is self-hosted only. For other tools that run AI agents on your own machine, see [Self-hosted AI agent orchestration tools compared](/self-hosted-ai-agent-tools-compared).
 
 ## How is it different from Paperclip?
 
-Boss Man was inspired by Paperclip and written from scratch. It does not depend on Paperclip. You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
+Boss Man was inspired by Paperclip. It is written from scratch, so it runs on its own and does not need Paperclip installed. Both are open source, and many people will be well served by either.
+
+In short: Paperclip is older, has a far bigger community, works with more agent tools and lets several people log in. Boss Man reviews every task by its risk, asks you before agents push, publish or delete, and fences agents in on Linux. See [Boss Man vs Paperclip](/boss-man-vs-paperclip) for a dated side-by-side table.
+
+You can move a company over from Paperclip: see [Moving a company from Paperclip](/guides/move-from-paperclip).
 
 ## Is it ready to use?
 

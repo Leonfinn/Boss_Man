@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { api, ApiError, type ActiveRun, type Company, type Decision, type DecisionTally, type NoticeFeed, type TeamAlert, type AdvisedDecision, type ClosedNoticeCard } from "./api";
 import { art } from "./brand";
 import { companyFigure, Sidebar } from "./components/Sidebar";
@@ -10,7 +10,7 @@ import { setHold, useHold } from "./hold";
 import { checkNow, serverDown, subscribeServer } from "./server-watch";
 import { Auth } from "./pages/Auth";
 import { lazyPage, PageSuspense } from "./lazy-page";
-import { settingsRedirect } from "./pages/settings-redirect";
+import { SETTINGS_PAGE_TITLES, settingsRedirect, type SettingsPage } from "./pages/settings-redirect";
 import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
 import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
@@ -54,6 +54,22 @@ const SetupChecklist = lazyPage(() => import("./pages/Setup"), "SetupChecklist")
 
 type Session = { state: "loading" } | { state: "setup" } | { state: "login" } | { state: "in"; username: string; preferences: OwnerPreferences } | { state: "offline" };
 
+/** BOS-3624: the "Skip to main content" link (WCAG 2.4.1). It is the app's first focusable element and moves
+ *  focus to `main` itself (`tabIndex -1`), so the next Tab reaches the page's first control instead of the whole
+ *  side menu. Its own styles are `.skip-link` in styles.css: off screen until focused, then over the page. */
+export function SkipToMain({ target }: { target: RefObject<HTMLElement | null> }) {
+  const go = (e: MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    target.current?.focus();
+    target.current?.scrollIntoView({ block: "start" });
+  };
+  return (
+    <a className="skip-link" href="#main-content" onClick={go}>
+      Skip to main content
+    </a>
+  );
+}
+
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
 /**
@@ -81,6 +97,56 @@ function useFeedNotifications(feed: NoticeFeed | null) {
       n.close();
     };
   }, [feed]);
+}
+
+/**
+ * Each screen's name for the browser tab and the page title (WCAG 2.4.2, BOS-3806). Every route here names itself:
+ * Settings says "Settings: <page> · <company>", the others "<page> · Boss Man". A page not in the map falls back to
+ * the app's name, so a new screen never leaves the last page's title showing.
+ */
+const PAGE_TITLES: Readonly<Record<string, string>> = {
+  dashboard: "Dashboard",
+  board: "Tickets",
+  tickets: "Ticket",
+  decisions: "Decisions",
+  chat: "Chat",
+  wiki: "Wiki",
+  agents: "Agents",
+  skills: "Skills",
+  features: "Features",
+  feedback: "Feedback",
+  roadmap: "Roadmap",
+  plan: "Plan",
+  runs: "Runs",
+  "merge-queue": "Merge queue",
+  "merge-history": "Merge history",
+  search: "Search",
+  "scrum-master": "Scrum Master log",
+  workflow: "Workflow report",
+  notifications: "Notifications",
+  spend: "Spend",
+  projects: "Projects",
+  engagements: "Engagements",
+  setup: "Setup",
+  "shortcut-gone": "Shortcut",
+};
+
+/** The words in the tab for an address: e.g. "Settings: Updates · Fernleaf Studio" or "Decisions · Boss Man". */
+export function pageTitle(route: readonly string[], companyName: string | undefined): string {
+  const page = route[0] || "dashboard";
+  const company = companyName ?? "this company";
+  if (page === "settings") {
+    const entry = SETTINGS_PAGE_TITLES[route[2] as SettingsPage] as string | undefined;
+    return entry ? `Settings: ${entry} · ${company}` : `Settings · ${company}`;
+  }
+  return `${PAGE_TITLES[page] ?? "Boss Man"} · Boss Man`;
+}
+
+function usePageTitle(route: readonly string[], companyName: string | undefined) {
+  const title = pageTitle(route, companyName);
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
 }
 
 /** Screens whose address names a company, e.g. #/wiki/<company>/… (R72). */
@@ -365,6 +431,8 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   useEffect(() => {
     if (inRoute && inRoute !== chosen) remember(inRoute, setChosen);
   }, [inRoute, chosen]);
+  // The browser tab names the page (WCAG 2.4.2, BOS-3806), so tabs and history can be told apart.
+  usePageTitle(rawRoute, current?.name);
   // The Decisions menu badge (BOS-969): what needs the owner now, from the server's one count (the
   // Decisions page heading asks the same function), so the two can't drift. It follows the chosen
   // company and refreshes on the same poll as the queue, and on every answer.
@@ -433,11 +501,13 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // projects load, or if they can't be read, the answer is yes, so a code company never loses a screen.
   const codeProjects = usePoll((signal) => (companyId ? api<{ repoUrl: string | null }[]>(`/api/companies/${companyId}/projects`, { signal }) : Promise.resolve(null)), 60_000, `has-code-${companyId ?? "none"}`);
   const hasCode = !Array.isArray(codeProjects.data) || codeProjects.data.some((p) => p.repoUrl);
+  const pageMain = useRef<HTMLElement>(null);
   return (
     <HasCodeContext.Provider value={hasCode}>
     <PreferencesContext.Provider value={preferences}>
     <PinnedProvider companyId={companyId}>
     <div className={`app${collapsed ? " side-collapsed" : ""}`}>
+      <SkipToMain target={pageMain} />
       <Sidebar
         collapsed={collapsed}
         onToggleCollapsed={() => rememberCollapsed(!collapsed, setCollapsed)}
@@ -465,7 +535,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
       />
       <SearchPalette companyId={companyId} go={go} prefix={current?.ticketPrefix} />
       <Shortcuts go={go} hasProjects={(current?.projects?.length ?? 0) > 0} singleLetterKeys={prefs.singleLetterKeys} onTurnKeysOn={() => void save({ singleLetterKeys: true })} keyboardTipSeen={prefs.keyboardTipSeen} onTipSeen={() => void save({ keyboardTipSeen: true }).catch(() => {})} />
-      <main>
+      <main id="main-content" ref={pageMain} tabIndex={-1}>
         <UpdateBanner m={maintenance.data} />
         <HoldBanner />
         <ServerBanner />

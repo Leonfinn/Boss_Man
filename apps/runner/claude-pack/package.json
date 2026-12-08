@@ -8,6 +8,6 @@
     "@anthropic-ai/claude-code": "2.1.316"
   },
   "overrides": {
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.1"
   }
 }

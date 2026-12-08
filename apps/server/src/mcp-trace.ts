@@ -23,7 +23,7 @@ export function forgetRunTrace(runId: string) {
  * silently: it is either a read (add it here) or a change (add a case in changeTrace).
  */
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "agent_instructions", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
+  "agent_instructions", "agent_setup", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
   "server_status", "sizing_guide", "tickets", "whats_new",
 ]);
 
@@ -141,7 +141,7 @@ async function changeTrace(name: string, input: Record<string, unknown>, ref: (i
     case "review":
       return action === "submit"
         ? `reviewed a ticket (${input.verdict === "approved" ? "approved" : "asked for changes"})`
-        : action === "sequence" || action === "overrule" || action === "retry_merge" || action === "prioritise_merge"
+        : action === "sequence" || action === "overrule" || action === "retry_merge" || action === "cancel_merge" || action === "prioritise_merge"
           ? "arranged a ticket's reviews"
           : null;
     case "request_note":

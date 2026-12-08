@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -259,9 +259,9 @@ function ProjectLabel({ d }: { d: Pick<Decision, "projects"> }) {
 const shortSha = (sha: string) => sha.slice(0, 8);
 
 const HAND_EFFECT: Record<NonNullable<DeployUpdate["handEffect"]>, string> = {
-  deployer: "This changes the script that runs deploys on your server (scripts/host-deployer.sh); Boss Man's own server doesn't change.",
+  deployer: "This changes the script that runs deploys on your server; Boss Man's own server doesn't change.",
   server: "This changes how Boss Man runs on your server: its compose file, Dockerfiles or other deploy scripts.",
-  both: "This changes both the script that runs deploys on your server (scripts/host-deployer.sh) and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
+  both: "This changes both the script that runs deploys on your server and how Boss Man runs: its compose file, Dockerfiles or other deploy scripts.",
 };
 
 /**
@@ -334,7 +334,7 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
       {/* BOS-3074: why it is by hand is said once, on the card ("data-hand-why"), not again here. */}
       {u.handEffect && <p style={{ margin: "2px 0" }}>{HAND_EFFECT[u.handEffect]}</p>}
       {u.needsDeployerCopy !== undefined && (
-        <p style={{ margin: "2px 0" }}>Deployer copy: {u.needsDeployerCopy ? "needed" : "not needed"}.</p>
+        <p style={{ margin: "2px 0" }}>You copy the deploy script into place by hand: {u.needsDeployerCopy ? "yes" : "no"}.</p>
       )}
       {u.needsRunnerUpdate !== undefined && (
         <p style={{ margin: "2px 0" }}>Runner update afterwards: {u.needsRunnerUpdate ? "needed" : "not needed"}.</p>
@@ -511,6 +511,11 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
     const models = listed.data?.api?.find((a) => a.fundingSourceId === s.id)?.models.map((m) => m.value) ?? [];
     return { id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank ?? null, ...(s.kind === "subscription" ? { accountsForModels: true } : {}), ...(models.length ? { models } : {}) };
   });
+  // The models to suggest while typing (BOS-3716): the harness's list from the runner, narrowed to what the chosen
+  // provider's account can run (an Ollama account gets the Ollama Cloud models), plus the source's own API list.
+  const apiModels = listed.data?.api?.find((a) => a.fundingSourceId === form.fundingSourceId)?.models ?? [];
+  const suggestions = [...((listed.data?.runner as ModelLists["runner"] | undefined)?.[form.harness]?.models ?? []), ...apiModels]
+    .filter((m, i, all) => m.value !== "default" && all.findIndex((x) => x.value === m.value) === i && !modelFitProblem(form.harness, form.provider, m.value));
   const nowFits = fitsFundingSources(form.harness, form.model, fits, form.fundingSourceId || null);
   const picked = nowFits.find((s) => s.id === form.fundingSourceId) ?? nowFits[0] ?? null;
   const beforeFit = fits.find((s) => s.id === before.fundingSourceId) ?? null;
@@ -589,7 +594,20 @@ function ModelChange({ d, editing, onEdit, onCancel, onSubmit, busy }: { d: Deci
             </div>
             <div className="field">
               <label htmlFor={`mc-model-${d.id}`}>Model</label>
-              <input id={`mc-model-${d.id}`} className="mono" required value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              <input id={`mc-model-${d.id}`} className="mono" required list={suggestions.length ? `mc-models-${d.id}` : undefined} value={form.model} onChange={(e) => moveTo({ model: e.target.value })} />
+              {suggestions.length > 0 && (
+                <datalist id={`mc-models-${d.id}`}>
+                  {suggestions.map((m) => (
+                    <option key={m.value} value={m.value}>{m.name === m.value ? undefined : m.name}</option>
+                  ))}
+                </datalist>
+              )}
+              {/* BOS-3716: never a silent empty list: say why none shows and that a typed ID works. */}
+              {!suggestions.length && (
+                <small className="muted" role="status">
+                  {listed.data ? "No model list yet for this setup: the runner has not reported one." : "Looking for the model list…"} Type the model ID{form.provider === "ollama" ? ", for an Ollama Cloud model as ollama-cloud/<name>" : ""}.
+                </small>
+              )}
             </div>
             <div className="field">
               <label htmlFor={`mc-funding-${d.id}`}>Paid from</label>
@@ -693,6 +711,16 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   const [reasonLinks, setReasonLinks] = useState<Record<string, string>>({});
   // The owner's own answer to an agent's question, being written; absent while not.
   const [ownWords, setOwnWords] = useState<Record<string, string>>({});
+  // BOS-3865: the info-only card whose "Ask a question" box is open (the question text is kept in `notes`), so the box
+  // stays hidden until that option is pressed and never reads as a paste prompt.
+  const [questionOpen, setQuestionOpen] = useState<Record<string, boolean>>({});
+  const forgetAsking = (id: string) => {
+    setQuestionOpen((a) => {
+      const next = { ...a };
+      delete next[id];
+      return next;
+    });
+  };
   const editOwn = (id: string, text: string) => {
     setOwnWords((w) => ({ ...w, [id]: text }));
     saveDraft(draftOwn(id), text);
@@ -889,6 +917,20 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
   // BOS-2742: an option that promises a screenshot is pressed only with one attached on this card; otherwise the card
   // stays open and says so (the server refuses it too).
   const pressOption = (d: Decision, o: string) => {
+    // BOS-3865: "Ask a question" on an info-only card opens a "Your question" box first; it is sent only with the
+    // question itself, so the card never shows a paste prompt or closes before the owner has said anything.
+    if (isAskAQuestion(o)) {
+      if (!questionOpen[d.id]) {
+        setQuestionOpen((a) => ({ ...a, [d.id]: true }));
+        setTimeout(() => document.getElementById(`note-${d.id}`)?.focus(), 0);
+        return;
+      }
+      if (!notes[d.id]?.trim()) {
+        setErrors((e) => ({ ...e, [d.id]: "Write your question first, then send it." }));
+        document.getElementById(`note-${d.id}`)?.focus();
+        return;
+      }
+    }
     const need = optionNeeds(o, d.context);
     if (need === "attachment" && !attachedTo(d.id).length) {
       setErrors((e) => ({ ...e, [d.id]: `${ATTACH_FIRST}: paste it into the box under the answers, or use Attach file, then press "${o}" again.` }));
@@ -898,7 +940,10 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
     // BOS-2798 (DR-078): an option that needs a note is disabled while the note is empty; this catches any other way of
     // pressing it (a keyboard shortcut) with the same words the server uses.
     if (need === "note" && !notes[d.id]?.trim() && !attachedTo(d.id).length) {
-      setErrors((e) => ({ ...e, [d.id]: `${NOTE_FIRST}: paste or write it in the box above the answers, then press "${o}" again.` }));
+      // BOS-3865: word it after the option. A question option wants the question written; a plain note wants a note; an
+      // output option wants it pasted.
+      const kind = noteBoxKind(o);
+      setErrors((e) => ({ ...e, [d.id]: kind === "question" ? `Write your question in the box above the answers, then press "${o}" again.` : kind === "note" ? `Write a note in the box above the answers, then press "${o}" again.` : `${NOTE_FIRST}: paste or write it in the box above the answers, then press "${o}" again.` }));
       document.getElementById(`note-${d.id}`)?.focus();
       return;
     }
@@ -922,6 +967,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
       // The card is answered, so its kept note and answer are done with, and the attachments went with it.
       forgetNote(d.id);
       forgetOwn(d.id);
+      forgetAsking(d.id);
       if (attachFor === d.id) {
         img.clear();
         setAttachFor(null);
@@ -1405,7 +1451,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                           <div className="muted" data-lint-override style={{ fontSize: 12 }}>
                             {(d.context.lint.override.entries ?? [{ reason: d.context.lint.override.reason, findings: d.context.lint.override.findings }]).map((e, i) => (
                               <p key={i} style={{ margin: 0 }}>
-                                Boss Man flagged {e.findings.map((f) => `step ${f.step}${f.rule ? ` (${f.rule})` : ""}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
+                                Boss Man flagged {e.findings.map((f) => `step ${f.step}: ${f.problem}`).join("; ")}. The CEO says: {e.reason}
                               </p>
                             ))}
                           </div>
@@ -1556,7 +1602,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                               <label htmlFor={`reason-${d.id}`}>Why (shown on the Changes table, required)</label>
                               <DraftTextarea draftKey={draftNote(d.id)} ref={(el) => {
                                 reasonBoxes.current.set(d.id, el);
-                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for BOS-172" />
+                              }} id={`reason-${d.id}`} rows={2} maxLength={500} required value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} placeholder="e.g. adds a skill; waits for another ticket" />
                             </div>
                             <div className="field">
                               <label htmlFor={`reason-link-${d.id}`}>Wiki page that explains it (optional)</label>
@@ -1639,6 +1685,11 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                             // BOS-3140: a plan card's note ("Keep planning") takes a picture or file too, like a to-do's.
                             const attachable = shotFor.length > 0 || d.context?.type === "owner_todo" || d.options.includes("Keep planning");
                             const noteFor = d.options.filter((o) => optionNeeds(o, d.context) === "note");
+                            // BOS-3865: word the note box after its option. "Paste your output" only where the option really
+                            // hands something over; a question gets a question box, and a plain note a note box, so a card
+                            // like "I have a question (in my note)" never reads as "paste something here".
+                            const noteKinds = noteFor.map((o) => noteBoxKind(o));
+                            const noteKind: NoteBoxKind | null = noteKinds.length ? (noteKinds.every((k) => k === "question") ? "question" : noteKinds.every((k) => k === "note") ? "note" : "output") : null;
                             const noteEmpty = !notes[d.id]?.trim() && !attachedTo(d.id).length;
                             const hasBase = noted || d.context?.type === "owner_todo";
                             const shotLine = shotFor.length ? `Screenshot for "${shotFor.join('" or "')}": paste it here or use Attach file.` : attachable ? "Paste a screenshot here or use Attach file." : null;
@@ -1648,7 +1699,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                 <div className="field" data-testid={noteFor.length ? "card-note" : attachable ? "card-attach" : undefined}>
                                   {/* The wording stays inline in the label: the owner-controls list guard reads field labels from here. */}
                                   <label htmlFor={`note-${d.id}`}>
-                                    {noteFor.length ? `Paste your output here for "${noteFor.join('" or "')}"` : d.options.includes("Edit") && d.options.includes("Add") ? "Your one-line reason, or the corrected lesson (needed for Edit)" : d.context?.type === "owner_todo" ? "What went wrong (if a step failed)" : noted ? `Note for ${d.context?.type === "risk_review" ? (d.context.builder ?? "the builder") : agentOf(d)}, sent with "${d.options.find((o) => o === "Keep planning" || o === "Send it back")}"` : null}
+                                     {noteFor.length ? noteKind === "question" ? `Type your question (only if you press "${noteFor.join('" or "')}")` : noteKind === "note" ? `Leave a note (only if you press "${noteFor.join('" or "')}")` : `Paste your output here for "${noteFor.join('" or "')}"` : d.options.includes("Edit") && d.options.includes("Add") ? "Your one-line reason, or the corrected lesson (needed for Edit)" : d.context?.type === "owner_todo" ? "What went wrong (if a step failed)" : noted ? `Note for ${d.context?.type === "risk_review" ? (d.context.builder ?? "the builder") : agentOf(d)}, sent with "${d.options.find((o) => o === "Keep planning" || o === "Send it back")}"` : null}
                                     {(hasBase || noteFor.length) && shotLine ? `. ${shotLine}` : shotLine}
                                   </label>
                                   <DraftTextarea
@@ -1678,8 +1729,35 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                   )}
                                 </div>
                               );
+                            // BOS-3865: on an info-only card (a finished report), "Ask a question" opens this box, labelled
+                            // "Your question", and it is hidden until that option is pressed, so the card never looks like it
+                            // wants a paste. The text goes in the card's note, which is required to send it.
+                            const askingHere = d.options.some((o) => isAskAQuestion(o)) && !!questionOpen[d.id];
+                            const questionField = !askingHere ? null : (
+                              <div className="field" data-testid="card-question">
+                                <label htmlFor={`note-${d.id}`}>Your question</label>
+                                <DraftTextarea draftKey={draftNote(d.id)} id={`note-${d.id}`} rows={3} value={notes[d.id] ?? ""} onChange={(text) => editNote(d.id, text)} />
+                                <div className="actions">
+                                  <button type="button" className="btn primary" disabled={busy === d.id || !notes[d.id]?.trim()} onClick={() => pressOption(d, ASK_A_QUESTION)}>
+                                    Send my question
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    onClick={() => {
+                                      forgetAsking(d.id);
+                                      forgetNote(d.id);
+                                      setErrors(({ [d.id]: _, ...rest }) => rest);
+                                    }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            );
                             return (
                               <>
+                                {questionField}
                                 {noteFor.length > 0 && noteField}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
                                 <div className={`actions${stacked ? " stacked" : d.kind === "question" ? " wide" : ""}`} role="group" data-shortcut-open aria-labelledby={modelEdits[d.id] ? undefined : `answer-label-${d.id}`} onClickCapture={(e) => {
@@ -1713,7 +1791,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                   )}
                                   {!modelEdits[d.id] && noteFor.length > 0 && noteEmpty && (
                                     <p className="muted" id={`note-first-${d.id}`} style={{ fontSize: 13 }}>
-                                      {NOTE_FIRST}: &quot;{noteFor.join('" or "')}&quot; can be pressed once the box above has your output or answer.
+                                      {noteKind === "question" ? `Write your question first: "${noteFor.join('" or "')}" can be pressed once the box above has it.` : noteKind === "note" ? `Write a note first: "${noteFor.join('" or "')}" can be pressed once the box above has it.` : `${NOTE_FIRST}: "${noteFor.join('" or "')}" can be pressed once the box above has your output or answer.`}
                                     </p>
                                   )}
                                 </div>
@@ -1820,19 +1898,23 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
           )}
           {recheckCards.length > 0 && (
             // (BOS-1691) In place of each card being re-checked: who has it, after what, and when it is back at the latest.
-            <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-              {recheckCards.map((d) => (
-                <li key={d.id} id={`decision-${d.id}`} role="status" className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
-                  <TicketRefs about={d.about} />
-                  <strong className="strip-title">{d.question.split("\n")[0]}</strong>
-                  <div style={{ fontSize: 13 }}>
-                    Being re-checked by {d.rechecking!.by}
-                    {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
-                    {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
-                  </div>
-                </li>
-              ))}
-            </ul>
+            // (BOS-3628) The live region is this wrapper, not the list items: role="status" is not allowed on an li
+            // and took the list role away, so screen readers lost the list structure.
+            <div role="status">
+              <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
+                {recheckCards.map((d) => (
+                  <li key={d.id} id={`decision-${d.id}`} className={`strip amber stack-narrow${d.id === linkedId ? " linked" : ""}`} aria-current={d.id === linkedId ? "true" : undefined} style={{ marginBottom: 6 }}>
+                    <TicketRefs about={d.about} />
+                    <strong className="strip-title">{d.question.split("\n")[0]}</strong>
+                    <div style={{ fontSize: 13 }}>
+                      Being re-checked by {d.rechecking!.by}
+                      {d.staleReason ? (/^the owner\b/i.test(d.staleReason) ? ` after ${fromYou(d.staleReason)}` : ` because ${d.staleReason}`) : ""}.{" "}
+                      {d.rechecking!.backBy ? `Back on your list by ${atTime(d.rechecking!.backBy)}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this page says why.
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           {waitingCards.length > 0 && (
             // (BOS-551) Cards whose ticket is back with an agent, or that the agent is re-checking: not the

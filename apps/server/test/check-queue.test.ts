@@ -3,7 +3,9 @@ import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { checkJobs, checkWorkers, companies, projects, settings, tickets } from "../src/db/schema.js";
 import { CHECK_SLOTS_KEY, checkQueue } from "../src/services/check-queue.js";
-import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
+import { DEPLOY_WAIT_KEY, SOFT_HOLD_MAX_MS } from "../src/services/deploy-wait-hold.js";
+import { serverWaitChecks } from "../src/services/runner-busy.js";
+import { WAIT_RULES, ruleProblems } from "../src/services/update-waits.js";
 import { FULL_LOG_MAX } from "@boss-man/shared";
 const OTHER_RUNNER = "00000000-0000-4000-8000-000000000001";
 
@@ -65,6 +67,49 @@ describe("check queue", () => {
     await s.close();
   });
 
+  it("BOS-3654: in the update's standby window the company runner runs one quick check at a time; merges and full checks stay parked", async () => {
+    const s = await setup();
+    const merge = (await s.req({ tree: "m" })).job;
+    const full = (await s.req({ tree: "f", kind: "pre_review", scope: "full" })).job;
+    const q1 = (await s.req({ tree: "q1", kind: "pre_review", scope: "quick" })).job;
+    const q2 = (await s.req({ tree: "q2", kind: "pre_review", scope: "quick" })).job;
+    const state = async (id: string) => (await s.db.select().from(checkJobs).where(eq(checkJobs.id, id)))[0]!.state;
+    // Waiting for a quiet machine and building: the company runner starts nothing, so a running check never stretches the wait.
+    for (const phase of ["waiting", "sent", "handover"]) {
+      await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase, approvedAt: T(0).toISOString() } });
+      expect(await s.q.claimOn(null, 3, T(1), s.companyId), phase).toEqual([]);
+    }
+    expect(await serverWaitChecks(s.db)).toBe(0);
+    // Live, in its standby window: three free slots, one quick check starts, the oldest first.
+    await s.db.update(settings).set({ value: { phase: "window", approvedAt: T(0).toISOString() } }).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    const first = await s.q.claimOn(null, 3, T(2), s.companyId);
+    expect(first.map((j) => j.id)).toEqual([q1.id]);
+    // While it runs, the next quick check waits, and the pause says why.
+    const busy = await s.q.claimOnWhy(null, 3, T(3), s.companyId);
+    expect(busy.jobs).toEqual([]);
+    expect(busy.declined).toMatchObject({ jobId: q2.id, code: "update_hold", expected: true });
+    await s.q.complete(q1.id, { commit: q1.commit, exitCode: 0, logTail: "ok", runnerId: null });
+    expect((await s.q.claimOn(null, 3, T(4), s.companyId)).map((j) => j.id)).toEqual([q2.id]);
+    expect([await state(merge.id), await state(full.id)]).toEqual(["queued", "queued"]);
+    // The window's wait counts no check, so a running quick check never delays the update's end.
+    expect(WAIT_RULES["server-window"].waitsFor).toEqual([]);
+    expect(ruleProblems("server-window")).toEqual([]);
+    // Hold lifted: the merge and the full check start as usual.
+    await s.q.complete(q2.id, { commit: q2.commit, exitCode: 0, logTail: "ok", runnerId: null });
+    await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    expect((await s.q.claimOn(null, 3, T(5), s.companyId)).map((j) => j.id).sort()).toEqual([merge.id, full.id].sort());
+  });
+
+  it("BOS-3654: a hold past its 3-hour cap parks nothing, whatever its phase", async () => {
+    const s = await setup();
+    const merge = (await s.req({ tree: "m" })).job;
+    await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: T(0).toISOString() } });
+    expect(await s.q.claimOn(null, 3, T(1), s.companyId)).toEqual([]);
+    const past = new Date(T(0).getTime() + SOFT_HOLD_MAX_MS + 60_000);
+    expect((await s.q.claimOn(null, 3, past, s.companyId)).map((j) => j.id)).toEqual([merge.id]);
+  });
+
   it("serves merge jobs first, then fixes of main, urgent, oldest; one slot by default", async () => {
     const s = await setup();
     const pre = (await s.req({ tree: "a", kind: "pre_review", scope: "quick" })).job;
@@ -122,7 +167,9 @@ describe("check queue", () => {
     await s.close();
   });
 
-  it("a quick check that has waited 10 minutes is served in queue-time order with the merges (DR-056)", async () => {
+  // BOS-3932 replaced DR-056's "an aged quick check is served in queue-time order with the merges": every queued merge starts
+  // before any queued pre-review check, however old; the slots−1 reserve still gives a waiting quick check the last slot.
+  it("a queued merge starts before an older quick check, and a quick check still gets the last slot (BOS-3932)", async () => {
     const s = await setup();
     await s.db.insert(settings).values({ key: CHECK_SLOTS_KEY, value: 3 });
     const m1 = (await s.req({ tree: "m1" })).job; // oldest
@@ -130,8 +177,8 @@ describe("check queue", () => {
     const m2 = (await s.req({ tree: "m2" })).job; // queued after q1
     const q2 = (await s.req({ tree: "q2", kind: "pre_review", scope: "quick" })).job;
     const later = new Date(Date.now() + 11 * 60_000);
-    // All quick checks are 11 minutes old, so the order is m1, q1, m2, q2 (queue time): the 3 slots go to the first three.
-    expect((await s.q.claimNext(null, later)).map((j) => j.id)).toEqual([m1.id, q1.id, m2.id]);
+    // All quick checks are 11 minutes old, yet the order is m1, m2, q1, q2: the merges take two slots, the quick check the last.
+    expect((await s.q.claimNext(null, later)).map((j) => j.id)).toEqual([m1.id, m2.id, q1.id]);
     expect(q2.id).toBeTruthy();
     // Young quick checks (not yet 10 minutes) stay behind the merges.
     const s2 = await setup();

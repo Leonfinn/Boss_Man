@@ -60,17 +60,56 @@ function checkFeed(dist, problems, siteUrl) {
   if (!text.includes("<entry>")) problems.push("whats-new.xml has no entries");
 }
 
+/**
+ * The guide markup must be usable without a mouse (BOS-3782): a sideways-scrolling code block is a named, focusable
+ * region (`scrollable-region-focusable`), two landmarks (`role=region` or `aside`) never share a name
+ * (`landmark-unique`), no header cell is empty (`empty-table-header`), and each Copy button has its own name.
+ * Contrast, focus rings and keyboard order need a browser and are not checked here.
+ */
+export function accessibilityProblems(html) {
+  const problems = [];
+  for (const pre of html.match(/<pre\b[^>]*>/gi) ?? []) {
+    if (attr(pre, "tabindex") === undefined) problems.push("a code block is not focusable (its <pre> has no tabindex)");
+    if (!attr(pre, "aria-label")) problems.push("a code block has no name (its <pre> has no aria-label)");
+  }
+  const names = new Map();
+  for (const [tag, re] of [
+    ["region", /<(\w+)\b[^>]*\brole="region"[^>]*>/gi],
+    ["aside", /<aside\b[^>]*>/gi],
+  ]) {
+    for (const m of html.matchAll(re)) {
+      const label = attr(m[0], "aria-label");
+      if (!label) continue;
+      const key = `${tag}: ${label}`;
+      if (names.has(key)) problems.push(`two ${tag} landmarks share the name "${label}"`);
+      else names.set(key, true);
+    }
+  }
+  for (const th of html.match(/<th\b[^>]*>[\s\S]*?<\/th>/gi) ?? []) {
+    if (!th.replace(/<[^>]*>/g, "").trim()) problems.push("a table header cell is empty");
+  }
+  for (const button of html.match(/<button\b[^>]*\bdata-copy\b[^>]*>/gi) ?? []) {
+    if (!attr(button, "aria-label")) problems.push("a Copy button has no aria-label");
+  }
+  return problems;
+}
+
 /** `umami` ({ scriptUrl, origin, websiteId }, from checkUmami in build.mjs) makes every page need the Umami script and the policy allow it. */
 export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
   const problems = [];
   const pages = readdirSync(dist, { recursive: true }).map(String).filter((f) => f.endsWith(".html")).sort();
   if (pages.length === 0) problems.push("no pages found in " + dist);
 
+  const linkedTo = new Set(); // the built page files that some page links to, for the orphan check
   const internal = (page, kind, url) => {
     if (!url || /^(https?:|mailto:|tel:|#|data:)/i.test(url)) return;
     if (siteUrl && url.startsWith(siteUrl)) url = url.slice(siteUrl.length) || "/";
     if (!url.startsWith("/")) return problems.push(`${page}: ${kind} "${url}" is not an absolute site path`);
     if (!resolves(dist, url)) problems.push(`${page}: ${kind} "${url}" does not exist`);
+    // Record which built page this link lands on, the same way resolves() finds it, so "is anyone linking here?" is exact.
+    const clean = url.split(/[?#]/)[0];
+    const base = clean === "" || clean === "/" ? "index.html" : clean.slice(1);
+    for (const f of [`${base}.html`, path.join(base, "index.html"), base]) if (existsSync(path.join(dist, f)) && !f.endsWith(path.sep)) { linkedTo.add(f); break; }
   };
 
   checkRobots(dist, problems, siteUrl);
@@ -98,6 +137,10 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
       if (seen.has(value)) problems.push(`${page}: same ${what} as ${seen.get(value)}`);
       else seen.set(value, page);
     }
+    // Google truncates by width; these character ceilings keep titles and snippets shown in full on desktop and mobile.
+    if (title && title.length > 60) problems.push(`${page}: title is ${title.length} characters, over the 60 limit`);
+    const description = metaContent("name", "description");
+    if (description && description.length > 160) problems.push(`${page}: description is ${description.length} characters, over the 160 limit`);
     // 404 is the one page that may keep itself out of search; every other page must not.
     if (page !== "404.html" && /noindex/i.test(metaContent("name", "robots") ?? "")) problems.push(`${page}: has a noindex robots tag on a public page`);
     if (page === "index.html") {
@@ -110,6 +153,7 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
     const h1s = (html.match(/<h1[\s>]/gi) ?? []).length;
     if (h1s !== 1) problems.push(`${page}: has ${h1s} h1 headings, expected 1`);
     if (!/id="main"/.test(html)) problems.push(`${page}: no #main target for the skip link`);
+    for (const problem of accessibilityProblems(html)) problems.push(`${page}: ${problem}`);
     // The Content-Security-Policy allows only the site's own files, so an inline style or script would silently not apply.
     if (/<style[\s>]/i.test(html) || /\sstyle=["']/i.test(html)) problems.push(`${page}: inline style (the Content-Security-Policy blocks it)`);
     if (/<script(?![^>]*(\ssrc=|type="application\/ld\+json"))[^>]*>/i.test(html)) problems.push(`${page}: inline script (the Content-Security-Policy blocks it)`);
@@ -144,6 +188,12 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
     for (const t of tags("script")) internal(page, "script", attr(t, "src"));
     internal(page, "og:image", metaContent("property", "og:image"));
     internal(page, "twitter:image", metaContent("name", "twitter:image"));
+  }
+
+  // Orphan check: every public page (all but the 404) must be linked to from at least one other page.
+  for (const page of pages) {
+    if (page === "404.html") continue;
+    if (!linkedTo.has(page)) problems.push(`${page}: no other page links to it (an orphan page)`);
   }
 
   if (umami) {
