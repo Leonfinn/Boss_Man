@@ -102,7 +102,7 @@ Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is 
 
 - A run that goes quiet for 5 minutes is flagged (15 minutes while it is running a command). A **Stalled run** card goes to the Scrum Master, then the CEO, with **Keep waiting** or **Cancel run**. It does not come to you. After **Keep waiting**, it is asked again 30 minutes later if the run is still quiet.
 - A ticket that is ready or in progress, with no activity for 30 minutes and no run going, wakes its agent to carry on.
-- The **Run time limit** in **Settings > How the team works > Team and CEO** stops any run after the number of minutes you choose. It is off by default. When it stops a run, a card lets you raise the limit.
+- The **Run time limit** in **Settings > Team and CEO** stops any run after the number of minutes you choose. It is off by default. When it stops a run, a card lets you raise the limit.
 
 ## A stopped agent left processes behind
 
