@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -267,6 +267,28 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
     .limit(1);
   if (!row || (row.detail as unknown as MergeLineEvent).event !== "ci_wait_started") return null;
   return now.getTime() - row.at.getTime() <= OPEN_CI_WAIT_MAX_MS ? row.at : null;
+}
+
+/**
+ * BOS-4020: every open wait for GitHub CI of a ticket still in review, across projects: the same test as openCiWaitSince (the
+ * ticket's newest `ci_wait_started` or `ci_wait_ended` row is a start, not older than OPEN_CI_WAIT_MAX_MS), read in one query
+ * for the stuck-work ledger's no-landing clock. `since` is the start row's time.
+ */
+export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: string; projectId: string; companyId: string; since: Date }>> {
+  const rows = await db
+    .select({ ticketId: activity.ticketId, projectId: tickets.projectId, companyId: tickets.companyId, at: activity.at, detail: activity.detail })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, new Date(now.getTime() - OPEN_CI_WAIT_MAX_MS)), eq(tickets.systemState, "review"), isNull(tickets.mergedAt), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
+    .orderBy(desc(activity.at));
+  const seen = new Set<string>();
+  const out: Array<{ ticketId: string; projectId: string; companyId: string; since: Date }> = [];
+  for (const r of rows) {
+    if (!r.ticketId || !r.projectId || seen.has(r.ticketId)) continue;
+    seen.add(r.ticketId);
+    if ((r.detail as unknown as MergeLineEvent).event === "ci_wait_started") out.push({ ticketId: r.ticketId, projectId: r.projectId, companyId: r.companyId, since: r.at });
+  }
+  return out;
 }
 
 /**

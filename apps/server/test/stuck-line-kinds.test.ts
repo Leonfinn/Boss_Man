@@ -21,6 +21,7 @@ import { lineEvent } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { CI_WAIT_OVER_MIN } from "../src/services/stuck-line-rules.js";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -166,6 +167,148 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     ctx.advance(46);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  // BOS-4020 (8 Dec): four seats passed their merge checks and waited 25 to 30 minutes on GitHub CI while the last landing was 45
+  // minutes old, and the alert fired, was answered "Not a fault", and fired again with a new "since" time.
+  describe("a line that waits on GitHub CI, and a \"Not a fault\" answer (BOS-4020)", () => {
+    const at = (minutes: number) => new Date(new Date("2026-12-02T14:00:00Z").getTime() + minutes * MIN);
+    const ciWaitStarted = (t: typeof tickets.$inferSelect, minutes: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, at(minutes));
+    const ciWaitEnded = (t: typeof tickets.$inferSelect, minutes: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_ended", commit: "e".repeat(40), outcome: "passed", waitedMs: 30 * MIN }, at(minutes));
+    /** A seat whose merge check passed at `minutes` and which then waits on GitHub CI (the shape BOS-3790, 3871, 4005 and 4010 had). */
+    const seatOnCi = async (title: string, minutes: number) => {
+      const t = await ctx.ticket(title);
+      await ctx.job(t.id, { state: "passed", startedAt: at(minutes - 20), endedAt: at(minutes) });
+      await ciWaitStarted(t, minutes);
+      return t;
+    };
+    const passUntil = async (minutes: number, step = 5) => {
+      while (clock.getTime() < at(minutes).getTime()) {
+        ctx.advance(Math.min(step, (at(minutes).getTime() - clock.getTime()) / MIN));
+        await ctx.built.ledger.pass();
+      }
+    };
+    const answerNotAFault = async (id: string) => ctx.db.update(decisions).set({ status: "answered", answer: "Not a fault", answeredAt: clock }).where(eq(decisions.id, id));
+
+    it("seats that passed their checks and wait on GitHub CI are not 'nothing merged': no alert 45 minutes after the last landing", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last); // 14:00
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id); // a check still waits in the line from 14:00
+      await ctx.built.ledger.pass();
+      await passUntil(42);
+      const a = await seatOnCi("Seat A", 42);
+      const b = await seatOnCi("Seat B", 43);
+      await passUntil(80); // 80 minutes after the landing, 38 after the passes: CI is still running and inside its limit
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      // CI finishes and both land: still nothing raised, and the clock counts from the landing.
+      await ciWaitEnded(a, 81);
+      await ciWaitEnded(b, 81);
+      ctx.advance(1);
+      await ctx.landed(a);
+      await ctx.landed(b);
+      await passUntil(100);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    });
+
+    it("a GitHub CI wait past its limit is the alert: it says how long and on which ticket, in one card", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id);
+      await ctx.built.ledger.pass();
+      await passUntil(42);
+      const a = await seatOnCi("Seat A", 42);
+      await passUntil(42 + CI_WAIT_OVER_MIN - 1);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(42 + CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toMatch(/^Waiting on GitHub CI for 7\d minutes on [A-Z]+-\d+ in "Site"/);
+      expect(cards[0]!.question).not.toContain("merge checks wait or run");
+      expect((cards[0]!.context as { fault: { key: string } }).fault.key).toContain(`:ci:${a.id}:`);
+      // It does not repeat while the same wait goes on.
+      await passUntil(42 + CI_WAIT_OVER_MIN + 40);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    });
+
+    it("a CI wait past its limit is the alert even when no merge check is queued", async () => {
+      await seatOnCi("Seat A", 0);
+      await passUntil(CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Waiting on GitHub CI for");
+    });
+
+    it("a line with no seat on GitHub CI and nothing landing still raises the plain alert at 45 minutes", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id);
+      await passUntil(44);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(47);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+    });
+
+    // The 8 Dec shape: the row from the last landing fired at 45 minutes; a second row, from a later "since" (the oldest queued
+    // check changed), came due nine minutes after the answer and fired again.
+    it("'Not a fault' holds the alert for the same cause: the second row, with a later since, raises nothing", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last); // 14:00
+      const first = await ctx.ticket("First queued");
+      const firstJob = await ctx.job(first.id);
+      await ctx.built.ledger.pass();
+      await passUntil(9);
+      const second = await ctx.ticket("Second queued");
+      await ctx.db.update(checkJobs).set({ state: "passed", endedAt: clock }).where(eq(checkJobs.id, firstJob.id));
+      await ctx.job(second.id, { queuedAt: at(9) }); // the oldest live check is now from 14:09
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      await answerNotAFault(cards[0]!.id);
+      await passUntil(70);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1); // still just the answered one
+      const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'no-landing'`));
+      expect(open).toHaveLength(0);
+    });
+
+    it("'Not a fault' stops holding when a seat joins the line after the answer", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const first = await ctx.ticket("First queued");
+      await ctx.job(first.id);
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      await answerNotAFault(cards[0]!.id);
+      await passUntil(60);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+      const joined = await ctx.ticket("Joined later");
+      await ctx.job(joined.id, { queuedAt: clock });
+      await passUntil(110);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(2);
+    });
+
+    it("'Not a fault' stops holding after a landing: the next quiet 45 minutes raises again", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const first = await ctx.ticket("First queued");
+      await ctx.job(first.id);
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      await answerNotAFault(cards[0]!.id);
+      ctx.advance(2);
+      const landedLater = await ctx.ticket("Landed later");
+      await ctx.landed(landedLater);
+      await ctx.built.ledger.pass();
+      await passUntil(46 + 2 + 44);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+      await passUntil(46 + 2 + 48);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(2);
+    });
   });
 
   it("owner-signed-off work held over 2 hours is the one case that may reach the owner", async () => {
