@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on Proxmox
-description: Take a Proxmox server to the Boss Man web page: a new virtual machine, Docker, two files, the keys, start, and your owner account, from ready-made images.
+seoTitle: Run AI agents on Proxmox: install Boss Man in a VM
+description: Install Boss Man in a Proxmox VM or LXC container with Docker, step by step, with checks.
 group: Start here
 order: 2
 lead: This page takes you from a Proxmox server to the Boss Man web page in your browser. Boss Man runs inside a new virtual machine, from ready-made images.
