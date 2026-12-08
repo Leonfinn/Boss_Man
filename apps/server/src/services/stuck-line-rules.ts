@@ -247,9 +247,13 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 30,
     source: "table",
     async met(db, row) {
-      const [j] = await db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, row.subject));
+      const [j] = await db.select({ state: checkJobs.state, startedAt: checkJobs.startedAt }).from(checkJobs).where(eq(checkJobs.id, row.subject));
       if (!j) return "the check is gone";
-      return j.state === "running" ? null : `the check ended (${j.state})`;
+      if (j.state !== "running") return `the check ended (${j.state})`;
+      // BOS-3996: a server takeover or a lost check worker puts the job back in the line and it starts again with a newer
+      // `startedAt`. This row counted the run that was cut off; the reconcile writes a row for the new start (own clock), so this
+      // one is closed, not raised on the new run's time.
+      return j.startedAt && j.startedAt.getTime() > row.startedAt.getTime() ? "the check was restarted (a newer run of the same job has its own row)" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
