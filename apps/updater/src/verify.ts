@@ -32,12 +32,12 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  * A file already in the newer layout passes through unchanged.
  */
 export function toSigstoreBundle(raw: unknown, data: Buffer): object {
-  if (!isObject(raw)) throw new UpdaterError("not_signed", "The signature file is not a Sigstore bundle.");
+  if (!isObject(raw)) throw new UpdaterError("not_signed", "The release's signature file is damaged.");
   if (typeof raw["mediaType"] === "string" && isObject(raw["verificationMaterial"])) return raw;
   const rekor = raw["rekorBundle"];
   const payload = isObject(rekor) ? rekor["Payload"] : undefined;
   if (typeof raw["cert"] !== "string" || typeof raw["base64Signature"] !== "string" || !isObject(rekor) || !isObject(payload)) {
-    throw new UpdaterError("not_signed", "The signature file is not a Sigstore bundle.");
+    throw new UpdaterError("not_signed", "The release's signature file is damaged.");
   }
   try {
     const der = new X509Certificate(Buffer.from(raw["cert"], "base64").toString("utf8")).raw;
@@ -59,7 +59,7 @@ export function toSigstoreBundle(raw: unknown, data: Buffer): object {
       messageSignature: { messageDigest: { algorithm: "SHA2_256", digest: createHash("sha256").update(data).digest("base64") }, signature: raw["base64Signature"] },
     };
   } catch {
-    throw new UpdaterError("not_signed", "The signature file is not a Sigstore bundle.");
+    throw new UpdaterError("not_signed", "The release's signature file is damaged.");
   }
 }
 
@@ -69,7 +69,7 @@ const codeOf = (e: unknown): string => (e && typeof e === "object" && "code" in 
 const ROOT_CODES = new Set(["CERTIFICATE_ERROR", "TLOG_INCLUSION_PROMISE_ERROR", "TLOG_INCLUSION_PROOF_ERROR", "TLOG_BODY_ERROR", "TIMESTAMP_ERROR"]);
 
 export const ROOT_MESSAGE =
-  "The updater could not check this release because its Sigstore trusted root looks out of date and it could not refresh it (no connection to the Sigstore mirror). Nothing was changed. Once the mirror is reachable, try again; if that does not help, install the newer updater from the release notes and recreate only the updater container.";
+  "The updater's list of trusted signers is out of date and it could not refresh it (there is no connection to the signers' mirror). Nothing was changed. Once the mirror is reachable, try again; if that does not help, install the newer updater from the release notes and recreate only the updater container.";
 
 /**
  * Verifies release.json's signature against the pinned identity. Order: refresh the trusted root through TUF and verify. If TUF

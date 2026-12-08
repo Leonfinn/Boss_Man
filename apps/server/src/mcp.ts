@@ -93,6 +93,7 @@ import { registerGithubReply } from "./mcp-github-reply.js";
 import type { githubWatchService } from "./services/github-watch.js";
 import { registerPermissionReport } from "./mcp-permission-report.js";
 import { registerOwnerAnswers } from "./mcp-owner-answers.js";
+import { registerAgentSetup } from "./mcp-agent-setup.js";
 import { registerCompanySettings } from "./mcp-company-settings.js";
 import type { Embedder } from "./services/wiki-semantic.js";
 
@@ -275,6 +276,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerPermissionReport(server, db, scope);
   registerCompanySettings(server, db, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
+  registerAgentSetup(server, db, scope);
   return server;
 }
 
@@ -567,7 +569,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       // BOS-1797 (R48): a question Boss Man's record answers. Settled and fresh: refused with the value, unless
       // stillNeeded says why the record may be wrong. Stale, or raised anyway: the card carries the record line at its
       // head and goes to the CEO first. Read from the question and options only: steps are what the owner does.
-      const recordAnswer = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons }, [question, ...options]);
+      const recordAnswer = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [question, ...options]);
       if (recordAnswer?.kind === "settled" && !stillNeeded?.trim()) return fail(recordAnswer.message);
       const recordLine = recordAnswer ? recordHeadLine(recordAnswer, stillNeeded) : "";
       if (holdsMerge && !blocksTicketId) return fail("holdsMerge holds a ticket's merge, so it goes with blocksTicketId set to that ticket.");
@@ -1110,7 +1112,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       }
       // BOS-1797: a notification that asks the owner something Boss Man's record already answers is refused with the value.
       if (!input.stillNeeded?.trim()) {
-        const answered = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons }, [input.title, input.body]);
+        const answered = await ownerFactAnswered(db, { host: () => hostFacts.sync(), addons, companyId: scope.companyId }, [input.title, input.body]);
         if (answered?.kind === "settled") return fail(`Not sent. Boss Man already knows the answer to what this asks: ${answered.line}. Use that rather than asking the owner. If you believe the record is out of date, send it again with stillNeeded saying why.`);
       }
       const link = input.link ?? (input.ticketId ? `#/tickets/${input.ticketId}` : `#/runs/${scope.runId}`);
@@ -1804,6 +1806,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
+  registerAgentSetup(server, db, scope);
   const ownTicket = async (id: string) => (await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, id), eq(tickets.companyId, scope.companyId))))[0] ?? null;
   const workFail = (err: unknown) => {
     if (err instanceof WorkError) return fail(err.message);
