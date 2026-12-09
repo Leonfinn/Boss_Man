@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -7,10 +7,12 @@ import { checkSite, xmlProblem } from "../scripts/check.mjs";
 
 let tmp: string;
 let dist: string;
+const realSrc = path.join(__dirname, "..", "src");
 beforeAll(() => {
   tmp = mkdtempSync(path.join(tmpdir(), "site-test-"));
   dist = path.join(tmp, "dist");
-  build({ outDir: dist, siteUrl: "", portalUrl: "" });
+  // Builds the real src/ unchanged, so a ticket number left in a real guide or page fails the build.
+  build({ srcDir: realSrc, outDir: dist, siteUrl: "", portalUrl: "" });
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -180,7 +182,7 @@ describe("build", () => {
   it("adds canonical links and a sitemap only when SITE_URL is set", () => {
     expect(existsSync(path.join(dist, "sitemap.xml"))).toBe(false);
     const withUrl = path.join(tmp, "dist-url");
-    build({ outDir: withUrl, siteUrl: "https://example.test/", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test/", portalUrl: "" });
     expect(readFileSync(path.join(withUrl, "guides/install-boss-man.html"), "utf8")).toContain('<link rel="canonical" href="https://example.test/guides/install-boss-man">');
     const sitemap = readFileSync(path.join(withUrl, "sitemap.xml"), "utf8");
     expect(sitemap).toContain("<loc>https://example.test/guides/install-boss-man</loc>");
@@ -195,7 +197,7 @@ describe("build", () => {
     expect(read("index.html")).not.toContain("whats-new.xml");
     expect(read("whats-new.html")).not.toContain("Follow by feed");
     const withUrl = path.join(tmp, "dist-feed");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     const feed = readFileSync(path.join(withUrl, "whats-new.xml"), "utf8");
     const source = readFileSync(path.join(__dirname, "..", "..", "..", "CHANGELOG.md"), "utf8");
     const first = /^## (.+)$/m.exec(source)![1];
@@ -219,7 +221,7 @@ describe("build", () => {
     const days = Array.from({ length: 25 }, (_, i) => `## ${25 - i} October 2026\n\n**In image 0.1.0-beta.1**\n\n- Change ${i}\n`).join("\n");
     writeFileSync(f, `# Title\n\n${days}`);
     const out = path.join(tmp, "dist-long");
-    build({ outDir: out, siteUrl: "https://example.test", portalUrl: "", changelogFile: f });
+    build({ srcDir: realSrc, outDir: out, siteUrl: "https://example.test", portalUrl: "", changelogFile: f });
     const feed = readFileSync(path.join(out, "whats-new.xml"), "utf8");
     expect(feed.match(/<entry>/g)).toHaveLength(20);
     expect(feed).toContain("<updated>2026-10-25T00:00:00Z</updated>\n  <entry>");
@@ -228,7 +230,7 @@ describe("build", () => {
 
   it("the site check fails when the feed is missing or not well-formed", () => {
     const withUrl = path.join(tmp, "dist-feed-check");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     const file = path.join(withUrl, "whats-new.xml");
     const good = readFileSync(file, "utf8");
     writeFileSync(file, good.replace("</feed>", ""));
@@ -266,6 +268,51 @@ describe("build", () => {
     // The built page's <title> and <h1> show no quote marks, whichever page used quoted front matter.
     expect(read("boss-man-vs-paperclip.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
     expect(read("guides/what-agents-cost.html")).not.toMatch(/<title>[^<]*&quot;|<h1>[^<]*&quot;/);
+  });
+  it("fails the build for a ticket number in a guide or a page, naming the file and the number (BOS-3793)", () => {
+    const src = path.join(tmp, "ticket-src");
+    const out = path.join(tmp, "ticket-out");
+    cpSync(realSrc, src, { recursive: true });
+    const guide = (body: string) =>
+      writeFileSync(path.join(src, "guides", "add-ons.md"), `---\ntitle: Add-ons\ndescription: Add-ons\ngroup: Start here\norder: 1\nlead: Add-ons.\npath: /guides/add-ons\n---\n${body}\n`);
+
+    guide("The release files are being worked on (BOS-2913).");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/add-ons\.md: "BOS-2913" looks like a ticket number/);
+
+    // The include a guide pulls in is checked too.
+    writeFileSync(path.join(src, "guides", "_shared", "block.md"), "See BOS-12 for the fix.\n");
+    guide("{{> block}}");
+    expect(() => build({ srcDir: src, outDir: dist, siteUrl: "", portalUrl: "" })).toThrow(/["\u201c]BOS-12["\u201d] looks like a ticket number/);
+
+    // A page's body is checked, but an HTML comment in it is not.
+    guide("Plain words only.");
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<p>See BOS-7.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/owned\.html: "BOS-7" looks like a ticket number/);
+    writeFileSync(path.join(src, "pages", "owned.html"), "---\ntitle: A\ndescription: A\npath: /a\n---\n<!-- approved on BOS-1080 -->\n<p>Plain words.</p>\n");
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).not.toThrow();
+
+    // The real site's CSS carries ticket numbers in its comments and is never checked.
+    expect(readFileSync(path.join(__dirname, "..", "src", "styles.css"), "utf8")).toMatch(/BOS-\d+/);
+    expect(() => build({ srcDir: realSrc, outDir: dist, siteUrl: "", portalUrl: "" })).not.toThrow();
+    rmSync(src, { recursive: true, force: true });
+  });
+
+  it("matches the ticket-number check against a number added to a real guide (BOS-3793)", () => {
+    const src = path.join(tmp, "ticket-real");
+    const out = path.join(tmp, "ticket-real-out");
+    cpSync(realSrc, src, { recursive: true });
+    const file = path.join(src, "guides", "how-boss-man-works.md");
+    const original = readFileSync(file, "utf8").replace(/^(---\n[\s\S]*?\n---\n)/, "$1\nFixed in BOS-4242.\n\n");
+    writeFileSync(file, original);
+    expect(() => build({ srcDir: src, outDir: out, siteUrl: "", portalUrl: "" })).toThrow(/how-boss-man-works\.md: "BOS-4242" looks like a ticket number/);
+    rmSync(src, { recursive: true, force: true });
+  });
+
+  it("has no allowed list: a ticket number is refused on the What's new page and in a guide alike", () => {
+    expect(() => parseChangelog("## 1 December 2026\n**In image 0.1.0**\n- A change (BOS-1658).\n")).toThrow(/"BOS-1658" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>BOS-7</p>\n", "a.html")).toThrow(/a\.html: "BOS-7" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>Fixed in bos-7.</p>\n", "a.html")).toThrow(/"bos-7" looks like a ticket number/);
+    expect(() => parsePage("---\ntitle: A\ndescription: A\npath: /a\n---\n<p>Version BOSS-7 and BOS7 are not ticket numbers.</p>\n", "a.html")).not.toThrow();
   });
 });
 
@@ -468,7 +515,7 @@ describe("roadmap portal link", () => {
 
   it("shows in the menu, the footer and the home page, in the same tab, once an address is set", () => {
     const out = path.join(tmp, "dist-portal");
-    build({ outDir: out, siteUrl: "", portalUrl: "https://roadmap.example.com/p/abc" });
+    build({ srcDir: realSrc, outDir: out, siteUrl: "", portalUrl: "https://roadmap.example.com/p/abc" });
     const html = readFileSync(path.join(out, "index.html"), "utf8");
     expect(html.match(/href="https:\/\/roadmap\.example\.com\/p\/abc"/g)?.length).toBe(3); // menu, home box, footer
     expect(html).toContain("Open the Boss Man roadmap");
@@ -564,7 +611,7 @@ describe("check", () => {
     expect(blocked).toContain("robots.txt blocks the whole site (Disallow: /)");
     expect(missing).toContain("robots.txt is missing");
     const withUrl = path.join(tmp, "dist-robots");
-    build({ outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
+    build({ srcDir: realSrc, outDir: withUrl, siteUrl: "https://example.test", portalUrl: "" });
     writeFileSync(path.join(withUrl, "robots.txt"), "User-agent: *\nAllow: /\n");
     expect(checkSite(withUrl, { siteUrl: "https://example.test" })).toContain("robots.txt does not point to sitemap.xml");
   });
@@ -624,7 +671,7 @@ describe("Umami page statistics", () => {
   let tracked: string;
   beforeAll(() => {
     tracked = path.join(tmp, "dist-umami");
-    build({ outDir: tracked, siteUrl: "https://example.test", portalUrl: "https://roadmap.example.com/p/abc", umamiScriptUrl: scriptUrl, umamiWebsiteId: websiteId });
+    build({ srcDir: realSrc, outDir: tracked, siteUrl: "https://example.test", portalUrl: "https://roadmap.example.com/p/abc", umamiScriptUrl: scriptUrl, umamiWebsiteId: websiteId });
   });
   const umami = { scriptUrl, origin: "https://stats.example.com", websiteId };
 

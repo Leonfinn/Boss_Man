@@ -28,6 +28,7 @@ const KNOWN_JOINS: Record<string, number> = {
   "services/no-blocker-alert.ts": 1, // BOS-3568: the Board's "no blocker recorded" set; uses ticketBlockerOpenSql
   "services/stuck-ledger.ts": 1, // startForBlockers (BOS-3245): uses ticketBlockerFinished, then reads the stored finish time
   "services/overlap-hold.ts": 1, // releaseLeftOverlapHolds (BOS-2968): uses ticketBlockerFinished, then asks inMergeLine
+  "services/remerge-pending.ts": 1, // releaseStrandedRemergeYields (BOS-3889): uses ticketBlockerFinished, then asks holdsSameFilesPlace
 };
 
 function files(dir: string): string[] {

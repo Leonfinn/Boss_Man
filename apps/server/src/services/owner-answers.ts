@@ -17,6 +17,7 @@ import { companies, decisions, ownerAnswerEmbeddings, tickets } from "../db/sche
 import { ANSWERED_LOOKBACK_MS, answeredBefore, answerHoldsAsFact, decisionTicketIds, quotedAnswer } from "./stale-requests.js";
 import { PA_BRIEF_START } from "./pa.js";
 import type { Embedder } from "./wiki-semantic.js";
+import { safeLoop } from "../background.js";
 
 export type OwnerAnswerKind = "card" | "ticket_reply" | "chat" | "note";
 export const OWNER_ANSWER_KINDS: readonly OwnerAnswerKind[] = ["card", "ticket_reply", "chat", "note"];
@@ -319,10 +320,11 @@ export async function embedMissingOwnerAnswers(db: Db, companyId: string, e: Emb
 /**
  * Keeps owner-answer embeddings current for every company that has meaning search on: every
  * `intervalMs` it embeds what is new since the last pass, a batch at a time. Word search covers the
- * minutes between an answer and its embedding. Errors are logged by the embedder and retried next pass.
+ * minutes between an answer and its embedding. A company's embedding error is logged and retried next pass;
+ * an error reading the company list (the database timing out, BOS-4031) is logged and backed off by safeLoop,
+ * never left to end the process.
  */
 export function ownerAnswerEmbedLoop(db: Db, deps: { companies: () => Promise<string[]>; embedder: (companyId: string) => Promise<Embedder | null>; intervalMs?: number; log?: (m: string) => void }) {
-  let busy: Promise<void> | null = null;
   const pass = async () => {
     for (const companyId of await deps.companies()) {
       const e = await deps.embedder(companyId).catch(() => null);
@@ -334,11 +336,8 @@ export function ownerAnswerEmbedLoop(db: Db, deps: { companies: () => Promise<st
       }
     }
   };
-  const run = () => (busy ??= pass().finally(() => (busy = null)));
   // shortcut: an in-process timer; a restart just starts it again and the next pass catches up.
-  const timer = setInterval(() => void run(), deps.intervalMs ?? 120_000);
-  timer.unref();
-  return { run, stop: () => clearInterval(timer), drain: async () => void (await busy) };
+  return safeLoop({ name: "owner-answer embeddings", everyMs: deps.intervalMs ?? 120_000, run: pass, onError: (err, name, wait) => deps.log?.(`${name}: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`) });
 }
 
 /**
