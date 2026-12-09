@@ -330,7 +330,7 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
   const longAgo = () => new Date(Date.now() - 25 * 60_000);
   const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.status, "open")))).filter((d) => d.question.includes("No agent can review it"));
 
-  it("ticket past the grace, no review open, sharing files with approved work: parked in Blocked, no owner card", async () => {
+  it("ticket past the grace, no review open, sharing files with approved work: held in Review, no owner card", async () => {
     const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
@@ -338,8 +338,13 @@ describe('no "no agent can review" card for a ticket the same-files hold is abou
     expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
 
     expect(await openCards()).toEqual([]);
-    expect((await row(b.id)).systemState).toBe("blocked");
+    const after = await row(b.id);
+    expect(after.systemState).toBe("review"); // BOS-3884: held finished work stays in Review
+    expect(after.reviewHeldAt).not.toBeNull();
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+    // A second sweep still raises no card while the hold is active.
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await openCards()).toEqual([]);
   });
 
   it("the same ticket with nothing ahead of it still gets its card (the hold is not a way to skip one)", async () => {
