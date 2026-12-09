@@ -9,7 +9,8 @@ import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
 import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneRunnerEvents, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
-import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.js";
+import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents } from "./services/check-limit.js";
+import { checkWorkersService } from "./services/check-workers.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
@@ -73,6 +74,9 @@ const checkQueueSvc = checkQueue(db);
 const checkLimit = checkLimitReconciler({
   slots: () => checkQueueSvc.slots(),
   agents: () => readRunnerAgents(db, scheduler.limits),
+  // BOS-4032: each company's own agents and checks, so runners are sized together against the host. Only the saved workers'
+  // settings are read (enabled, takes, companies), so this second handle on the table needs no live sockets.
+  companies: async () => readCompanyNeeds(db, scheduler.limits, await checkWorkersService(db).list()),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
   startDrain: () => maintenance.start({ kind: "settings" }),

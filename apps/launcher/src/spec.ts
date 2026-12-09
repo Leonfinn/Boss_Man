@@ -281,19 +281,21 @@ export type KeptMemory = { bytes: number; slots: number; agents: number };
 export const RUNNER_MIN_BYTES = 4 * GIB;
 /**
  * BOS-4032: memory kept back on the host for the server, database, proxy, Docker and the host's own system, which have no limit.
- * The larger of HOST_RESERVE_MIN_BYTES and HOST_RESERVE_SHARE of the host; BOSSMAN_HOST_RESERVE replaces it. It was a flat 2 GB per
- * runner (BOS-993), which on 8 Dec 2026 left the server and database to swap once three runners together were promised 75 GB of a
- * 39 GB machine.
+ * HOST_RESERVE_SHARE of the host, but at least HOST_RESERVE_MIN_BYTES; on a small machine (under 10 GB) that minimum shrinks to
+ * HOST_RESERVE_SMALL_SHARE of it, so a 5 GB machine still gives its one runner 3 GB. BOSSMAN_HOST_RESERVE replaces it.
+ * It was a flat 2 GB per runner (BOS-993), which on 8 Dec 2026 left the server and database to swap once three runners together
+ * were promised 75 GB of a 39 GB machine. On that 39 GB machine it is now 5.9 GB.
  */
 export const HOST_RESERVE_MIN_BYTES = 4 * GIB;
 export const HOST_RESERVE_SHARE = 0.15;
-/** @deprecated BOS-4032: the old flat reserve; kept for readers of the name. Use hostReserveBytes(cfg). */
-export const HOST_RESERVE_BYTES = HOST_RESERVE_MIN_BYTES;
+export const HOST_RESERVE_SMALL_SHARE = 0.4;
 /** The least the shared budget gives one runner when the machine is too small for all of them. */
 export const RUNNER_FLOOR_BYTES = 1 * GIB;
 export function hostReserveBytes(cfg: Pick<LauncherConfig, "hostMemoryBytes" | "hostReserveBytes">): number {
   if (cfg.hostReserveBytes !== undefined) return cfg.hostReserveBytes;
-  return Math.max(HOST_RESERVE_MIN_BYTES, Math.round((cfg.hostMemoryBytes ?? 0) * HOST_RESERVE_SHARE));
+  const host = cfg.hostMemoryBytes ?? 0;
+  const min = Math.min(HOST_RESERVE_MIN_BYTES, Math.round(host * HOST_RESERVE_SMALL_SHARE));
+  return Math.max(min, Math.round(host * HOST_RESERVE_SHARE));
 }
 
 /** BOS-4032: what one company's runner carries (see LauncherConfig.companies). */

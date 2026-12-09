@@ -3,10 +3,10 @@
 // BOS-993 pushed the setting to the launcher only when the owner changed it or a runner was recreated. A launcher that lost its copy
 // (a rebuilt or replaced launcher with no saved file) fell back to 1 slot, the server never sent the setting again, and the panel
 // showed "1 at once" with no reason because the launcher's number was not the setting it had been sent. This service closes that gap.
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, count, eq, isNotNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { projects, settings } from "../db/schema.js";
-import type { LauncherChecks } from "./launcher.js";
+import { agents, projects, settings } from "../db/schema.js";
+import { RUNNER_SLUG_KEY, type LauncherChecks } from "./launcher.js";
 
 type RunLimits = { instance: number; company: number; background: number };
 /**
@@ -16,9 +16,36 @@ type RunLimits = { instance: number; company: number; background: number };
 export const agentsAtOnce = (l: RunLimits) => Math.min(l.company, l.instance) + l.background;
 /** The same from the owner's saved run limits (settings.run_limits), else `defaults`. */
 export async function readRunnerAgents(db: Db, defaults: RunLimits): Promise<number> {
+  return agentsAtOnce(await readRunLimits(db, defaults));
+}
+async function readRunLimits(db: Db, defaults: RunLimits): Promise<RunLimits> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "run_limits"));
   const v = row?.value as Partial<RunLimits> | undefined;
-  return agentsAtOnce({ instance: v?.instance ?? defaults.instance, company: v?.company ?? defaults.company, background: v?.background ?? defaults.background });
+  return { instance: v?.instance ?? defaults.instance, company: v?.company ?? defaults.company, background: v?.background ?? defaults.background };
+}
+
+/** BOS-4032: what one company's runner carries, keyed by its launcher slug (the launcher's PUT /checks `companies`). */
+export type CompanyNeeds = Record<string, { agents: number; checks: boolean }>;
+/**
+ * BOS-4032: each company's real need, so its runner is sized for itself and not for the busiest company. Agents: the run limit
+ * (agentsAtOnce without the background slots) but never more than the company's unpaused agents, plus the background slots.
+ * Checks: checksRunHere for that company. Only companies that have a runner slug are listed. Before this every runner was sized
+ * from the one instance-wide number, so a company with 3 agents was given Boss Man Co's 25 GB (8 Dec 2026 outage).
+ */
+export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[]): Promise<CompanyNeeds> {
+  const l = await readRunLimits(db, defaults);
+  const cap = Math.min(l.company, l.instance);
+  const slugRows = await db.select({ key: settings.key, value: settings.value }).from(settings).where(like(settings.key, `${RUNNER_SLUG_KEY}%`));
+  const counts = new Map((await db.select({ companyId: agents.companyId, n: count() }).from(agents).where(eq(agents.paused, false)).groupBy(agents.companyId)).map((r) => [r.companyId, Number(r.n)] as const));
+  const withRepo = new Set((await db.selectDistinct({ companyId: projects.companyId }).from(projects).where(isNotNull(projects.repoUrl))).map((r) => r.companyId));
+  const out: CompanyNeeds = {};
+  for (const r of slugRows) {
+    const companyId = r.key.slice(RUNNER_SLUG_KEY.length);
+    if (typeof r.value !== "string") continue;
+    const checks = withRepo.has(companyId) && !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === companyId));
+    out[r.value] = { agents: Math.min(cap, counts.get(companyId) ?? 0) + l.background, checks };
+  }
+  return out;
 }
 
 /**
@@ -48,12 +75,28 @@ const gb = (b: number) => `${Math.round((b / 1024 ** 3) * 10) / 10} GB`;
  */
 export function memoryLine(lc: LauncherChecks | null, slug?: string, checksHere = true): string | null {
   if (!lc?.why) return null;
-  const line = capacityLine(lc, checksHere) ?? lc.why;
   const mine = lc.runners.filter((r) => slug === undefined || r.slug === slug);
-  const off = mine.filter((r) => r.memoryBytes !== lc.memoryBytes);
+  // BOS-4032: a launcher that shares the host between runners gives each its own size and line; the company's own line leads,
+  // then how the machine is shared out.
+  const own = slug !== undefined ? mine.find((r) => r.why) : undefined;
+  const shared = budgetLine(lc);
+  const line = own?.why ? `${own.why}${shared ? ` ${shared}` : ""}` : `${capacityLine(lc, checksHere) ?? lc.why}${shared ? ` ${shared}` : ""}`;
+  const off = mine.filter((r) => r.memoryBytes !== (r.plannedBytes ?? lc.memoryBytes));
   if (!off.length) return line;
   const now = [...new Set(off.map((r) => gb(r.memoryBytes)))].join(" or ");
   return `Has ${now} now; from its next restart, ${line}`;
+}
+
+/**
+ * BOS-4032: one line on how the machine's memory is shared: "Runners: 27 of 33 GB; 6 GB kept for the server and database." and,
+ * when the limits add up to more than the machine has, says so. Null from a launcher that doesn't share the host out.
+ */
+export function budgetLine(lc: Pick<LauncherChecks, "budget">): string | null {
+  const b = lc.budget;
+  if (!b) return null;
+  const others = b.otherLimitedBytes ? `, ${gb(b.otherLimitedBytes)} for other containers` : "";
+  const base = `All runners together: ${gb(b.runnersBytes)} of this ${gb(b.hostBytes)} machine${others}; ${gb(b.reserveBytes)} kept for the server and database.`;
+  return b.over ? `${base} That is more than the machine has, so it may run out of memory.` : base;
 }
 
 /** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 3 GB per check. */
@@ -93,11 +136,20 @@ export async function checksRunHere(db: Db, workers: { companies: { id: string }
   return rows.some((r) => !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === r.companyId)));
 }
 
+function sameNeeds(a: CompanyNeeds, b: CompanyNeeds | undefined): boolean {
+  if (!b) return false;
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k]!.agents === b[k]!.agents && a[k]!.checks === b[k]!.checks);
+}
+
 type Deps = {
   slots: () => Promise<number>;
   /** BOS-1498: the agents number (agentsAtOnce) that sizes the runner's memory. */
   agents?: () => Promise<number>;
-  launch: { enabled: boolean; setChecks: (n: number, agents?: number) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
+  /** BOS-4032: each company's own need (readCompanyNeeds), so the launcher sizes all runners together against the host. */
+  companies?: () => Promise<CompanyNeeds>;
+  launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
   startDrain: () => Promise<unknown>;
@@ -121,12 +173,16 @@ export function checkLimitReconciler(deps: Deps) {
       const agents = await deps.agents?.();
       // A launcher too old for the agents number reports no `agents` at all: only the slots are compared, so it isn't pushed every minute.
       const agentsOff = agents !== undefined && lc.agents !== undefined && lc.agents !== agents;
-      if (lc.requested !== setting || agentsOff) {
-        await deps.launch.setChecks(setting, agents);
+      // BOS-4032: a launcher that reports a `budget` (null or not) takes the per-company list; an older one never sees it.
+      const companies = lc.budget !== undefined ? await deps.companies?.() : undefined;
+      const companiesOff = companies !== undefined && !sameNeeds(companies, lc.companies);
+      if (lc.requested !== setting || agentsOff || companiesOff) {
+        await deps.launch.setChecks(setting, agents, companies);
         lc = (await deps.launch.checks()) ?? lc;
         did = "pushed";
       }
-      const off = lc.runners.some((r) => r.slots !== lc!.slots || r.memoryBytes !== lc!.memoryBytes);
+      // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
+      const off = lc.runners.some((r) => r.slots !== (r.plannedSlots ?? lc!.slots) || r.memoryBytes !== (r.plannedBytes ?? lc!.memoryBytes));
       if (!off) return did;
       if (await deps.holdActive()) return "waiting";
       if (now() - lastStart < cooldown) return "waiting";

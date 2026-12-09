@@ -32,7 +32,12 @@ export type LauncherChecks = {
   slots: number;
   memoryBytes: number;
   reason: string | null;
-  runners: { slug: string; slots: number; memoryBytes: number }[];
+  /** plannedBytes, plannedSlots and why (BOS-4032): what this runner would be made with now, its share of the host. */
+  runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string }[];
+  /** BOS-4032: how the host's memory is shared between runners; null before the launcher knows the host or the settings. Absent from an older launcher. */
+  budget?: LauncherBudget | null;
+  /** BOS-4032: the per-company list the launcher was last sent. */
+  companies?: Record<string, { agents: number; checks: boolean }>;
   /** BOS-1498: the agents number the launcher sizes runners from (null before it has been sent one). Absent from a launcher too old to take it. */
   agents?: number | null;
   /** BOS-1498: the launcher's one line on what a runner made now is given and why. Absent from an older launcher. */
@@ -41,7 +46,23 @@ export type LauncherChecks = {
   ceilingBytes?: number | null;
 };
 
+/** BOS-4032: the launcher's GET /checks `budget` (apps/launcher/src/spec.ts MemoryBudget). */
+export type LauncherBudget = {
+  hostBytes: number;
+  reserveBytes: number;
+  otherLimitedBytes: number;
+  others: { name: string; memoryBytes: number }[];
+  unlimited: string[];
+  budgetBytes: number;
+  needBytes: number;
+  runnersBytes: number;
+  scaled: boolean;
+  over: boolean;
+};
+
 const SLUG_KEY = "runner-slug:";
+/** The settings key prefix that holds each company's runner slug (BOS-4032 reads it to size runners per company). */
+export const RUNNER_SLUG_KEY = SLUG_KEY;
 
 /** A company name as a launcher slug: lower case, dashes, at most 40 characters. */
 export function slugify(name: string): string {
@@ -404,10 +425,11 @@ export function launcherService(
     /** BOS-993: tells the launcher the owner's "Checks at once", so runners it makes from now on get that many slots and the memory to match. */
     // BOS-1498: with the agents number (Agents at once) too, which sizes the runner's memory. A launcher from before BOS-1498
     // refuses any body but { slots } (it answers 400, seen here as 502), so on a refusal the slots alone are sent again.
-    async setChecks(slots: number, agents?: number): Promise<void> {
+    async setChecks(slots: number, agents?: number, companies?: Record<string, { agents: number; checks: boolean }>): Promise<void> {
       if (agents === undefined) return void (await call("PUT", "/checks", { slots }));
       try {
-        await call("PUT", "/checks", { slots, agents });
+        // BOS-4032: companies only to a launcher that reported a budget (the reconciler decides), so an older one never gets a 400.
+        await call("PUT", "/checks", companies ? { slots, agents, companies } : { slots, agents });
       } catch (e) {
         if (!(e instanceof LauncherError) || e.status !== 502) throw e;
         await call("PUT", "/checks", { slots });
@@ -429,6 +451,8 @@ export function launcherService(
           ...(typeof r.agents === "number" || r.agents === null ? { agents: r.agents } : {}),
           ...(typeof r.why === "string" ? { why: r.why } : {}),
           ...(typeof r.ceilingBytes === "number" || r.ceilingBytes === null ? { ceilingBytes: r.ceilingBytes } : {}),
+          ...(r.budget === null || (r.budget && typeof r.budget === "object" && typeof r.budget.hostBytes === "number") ? { budget: r.budget } : {}),
+          ...(r.companies && typeof r.companies === "object" ? { companies: r.companies } : {}),
         };
       } catch {
         return null;
