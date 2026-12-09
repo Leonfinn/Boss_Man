@@ -51,7 +51,7 @@ describe("opencodeVacuumAlerts", () => {
     for (const heldSeconds of [3, 89, 90, 1800]) {
       await alerts.onCut(runner, cut(heldSeconds), new Date("2026-11-07T10:00:00Z"));
     }
-    expect(inputs.map((i) => /after (\d+) min/.exec(i.question)![1])).toEqual(["1", "1", "2", "30"]);
+    expect(inputs.map((i) => /held every new OpenCode run for (\d+) min/.exec(i.question)![1])).toEqual(["1", "1", "2", "30"]);
   });
 
   it("dedupes per runner per UTC day", async () => {
