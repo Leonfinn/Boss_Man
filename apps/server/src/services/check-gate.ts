@@ -25,7 +25,7 @@ export function isBackgroundLaneTitle(agentTitle: string | null | undefined): bo
  * Where a ticket's check starts in the line: 0 for owner-marked urgent work and a ticket marked as fixing the merge check,
  * 1 for ordinary tickets, 2 for background-lane tickets, which go last (BOS-1403). It only orders the start; every merge still
  * runs its full check, and a lane ticket with nothing ahead of it starts at once. The owner's Move to front sorts above all of
- * this, and a fix for a red main (fixesMain, main-rot.ts fixesRedMain) above that. BOS-3569 rule E: a title starting "arch fix"
+ * this, and a fix for a red main (fixesMain, fix-first.ts fixFirstReason) above that. BOS-3569 rule E: a title starting "arch fix"
  * no longer gives tier 0; it was a priority anyone could claim by naming a ticket that way. `title` is still accepted and ignored.
  */
 export function checkPriority(t: { urgent?: boolean | null; fixesMergeCheck?: boolean | null; title?: string | null; background?: boolean | null }): number {

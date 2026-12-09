@@ -9,14 +9,18 @@
  * re-runs (check-queue serving()). Once main is no longer red, queued jobs lose the mark.
  *
  * The check dispatcher runs syncFixFirst at the top of every pump, so a mark set while a job waits (main turning red, the CEO
- * marking the ticket, the branch's files recorded later) takes effect before the next start. It returns the tickets picked
- * for the first time in this red spell; the dispatcher wakes the CEO with fixFirstNote for each.
+ * marking the ticket, the branch's files recorded later) takes effect before the next start. Each ticket picked for the first
+ * time in this red spell is told to the CEO (fixFirstNote) and then recorded, so a restart between the two repeats the
+ * notice rather than losing it. A pre-review job is also marked when it is queued (check-request.ts, fixFirstOnEnqueue),
+ * after recording the branch's files, so a fresh fix ticket doesn't wait for the first pump or for the move to review's
+ * own file record.
  */
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { and, eq, gte, inArray, ne, sql } from "drizzle-orm";
+import { ticketRef, type WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, projects, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { recordDiffFiles } from "./branch-overlaps.js";
 import { isGateRerun } from "./check-queue.js";
 import { isMainRerun, sameFile } from "./main-rerun.js";
 import { mainRedFiles } from "./main-rot.js";
@@ -43,6 +47,20 @@ export async function fixFirstReason(db: Db, t: { id: string; projectId: string;
   return null;
 }
 
+/**
+ * At enqueue (request_check, the move to review's hold): record the branch's files from the runner diff just read, then say
+ * whether the job carries fixesMain. Before this the files were recorded only after the job was queued (the move to review's
+ * unawaited recordFiles) or never (request_check), so a fresh fix ticket's quick check missed the mark. Never throws.
+ */
+export async function fixFirstOnEnqueue(db: Db, t: { id: string; projectId: string; fixesMergeCheck: boolean }, d: Pick<WorkspaceDiff, "files" | "staleBase">): Promise<boolean> {
+  try {
+    await recordDiffFiles(db, t.id, d);
+    return !!(await fixFirstReason(db, t));
+  } catch {
+    return false;
+  }
+}
+
 /** The ticket's check jobs that a fix mark applies to: its own quick and merge checks, not a re-run of main or of GitHub's tests. */
 const markable = (j: { kind: string; command: string | null }) => (j.kind === "pre_review" || j.kind === "merge") && !isMainRerun(j) && !isGateRerun(j);
 
@@ -51,9 +69,10 @@ export type FixFirstPick = { companyId: string; ticketId: string; ref: string | 
 /**
  * Sets fixesMain on the queued jobs of tickets that fix a red main, and clears it on queued jobs whose project's main is no
  * longer red. Returns the tickets picked for the first time in their project's current red spell (each recorded once on the
- * ticket), for the caller to tell the CEO. Never throws for the caller.
+ * ticket). With `tell`, each new pick is told first (true: got through, or there is no one to tell) and recorded only then;
+ * the check dispatcher passes its CEO notice. Never throws for the caller.
  */
-export async function syncFixFirst(db: Db, now = new Date()): Promise<FixFirstPick[]> {
+export async function syncFixFirst(db: Db, now = new Date(), tell?: (p: FixFirstPick) => Promise<boolean>): Promise<FixFirstPick[]> {
   // not state: per-call locals.
   const picks: FixFirstPick[] = [];
   try {
@@ -86,14 +105,19 @@ export async function syncFixFirst(db: Db, now = new Date()): Promise<FixFirstPi
         const lift = jobs.filter((j) => !j.fixesMain).map((j) => j.id);
         if (lift.length) await db.update(checkJobs).set({ fixesMain: true }).where(and(inArray(checkJobs.id, lift), eq(checkJobs.state, "queued")));
         const spell = since ? since.toISOString() : "";
+        // Led by company and time so Postgres reads activity_company_at, not the whole table, on every pump of a red spell.
+        // The pick is written at or after `since` (below), so this range always holds it.
         const [told] = await db
           .select({ id: activity.id })
           .from(activity)
-          .where(and(eq(activity.ticketId, t.id), eq(activity.kind, FIX_FIRST_KIND), sql`${activity.detail}->>'since' = ${spell}`))
+          .where(and(eq(activity.companyId, t.companyId), since ? gte(activity.at, since) : undefined, eq(activity.ticketId, t.id), eq(activity.kind, FIX_FIRST_KIND), sql`${activity.detail}->>'since' = ${spell}`))
           .limit(1);
         if (told) continue;
         const pick: FixFirstPick = { companyId: t.companyId, ticketId: t.id, ref: ticketRef(t.prefix, t.number), title: t.title, reason };
-        await record(db, { companyId: t.companyId, ticketId: t.id, kind: FIX_FIRST_KIND, summary: fixFirstSummary(reason), detail: { projectId, since: spell, why: reason.why, files: reason.why === "touches" ? reason.files : [] }, at: now });
+        // The CEO is told before the pick is recorded: a restart or a failed wake in between means the next pump tells again
+        // (at worst a second notice), never that the notice is lost. A tell that did not get through is not recorded.
+        if (tell && !(await tell(pick).catch(() => false))) continue;
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: FIX_FIRST_KIND, summary: fixFirstSummary(reason), detail: { projectId, since: spell, why: reason.why, files: reason.why === "touches" ? reason.files : [] }, at: since && now < since ? since : now });
         picks.push(pick);
       }
     }

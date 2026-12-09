@@ -172,13 +172,17 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     }
   }
 
-  /** BOS-3569: the CEO's notice that a ticket was picked as the fix for a red main (fix-first.ts). Logged, not retried, if it fails. */
-  async function tellCeoFixFirst(p: FixFirstPick) {
+  /**
+   * BOS-3569: the CEO's notice that a ticket was picked as the fix for a red main (fix-first.ts). True when it got through or
+   * there is no one to tell (no wake, no CEO): syncFixFirst then records the pick. False (the wake failed or was dropped): the
+   * pick stays unrecorded and the next pump tells again; tellOnce logs each failure.
+   */
+  async function tellCeoFixFirst(p: FixFirstPick): Promise<boolean> {
     const wake = deps.wake;
-    if (!wake) return;
+    if (!wake) return true;
     const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-    if (!ceo) return;
-    await tellOnce(`fix first ${p.ticketId}`, async () => wake(ceo.id, { ticketId: p.ticketId, reason: FIX_FIRST_WAKE, note: fixFirstNote(p), priority: 2 }), deps.log);
+    if (!ceo) return true;
+    return !!(await tellOnce(`fix first ${p.ticketId}`, async () => wake(ceo.id, { ticketId: p.ticketId, reason: FIX_FIRST_WAKE, note: fixFirstNote(p), priority: 2 }), deps.log));
   }
 
   async function ended(job: CheckJob) {
@@ -234,8 +238,8 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   /** Start whatever the free slots allow. Safe to call any time: a job is never claimed twice. */
   async function pump(): Promise<void> {
     // BOS-3569 rule D: while main is red, the queued quick and merge checks of its fix are marked to start first; the CEO is
-    // told once per ticket and red spell which ticket was picked and why.
-    for (const p of await syncFixFirst(db)) await tellCeoFixFirst(p).catch((err: Error) => deps.log?.(`fix first notice for ${p.ticketId} failed: ${err.message}`));
+    // told once per ticket and red spell which ticket was picked and why, before the pick is recorded (a restart repeats it, never loses it).
+    await syncFixFirst(db, new Date(), tellCeoFixFirst);
     // The runner is about to be swapped: a job started now would be killed by it, so the runner takes nothing new.
     // BOS-2108: a check worker follows the drain's row in WAIT_RULES, which does not block "quick-check-worker". The swap
     // does not touch the worker's container, and the drain does not wait for worker jobs (runner-busy counts runner jobs

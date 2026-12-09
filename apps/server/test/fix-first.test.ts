@@ -3,13 +3,16 @@
 // changes one of main's red files, or one the CEO or owner marked, now has its quick and merge jobs marked fixesMain (first in
 // line), and the CEO is told once which ticket was picked and why. Real database throughout.
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
+import type { WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, companies, projects, tickets } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, runners, tickets } from "../src/db/schema.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { checkRequestService } from "../src/services/check-request.js";
+import { GATE_RERUN_MARK } from "../src/services/ci-flake.js";
 import { FIX_FIRST_KIND, FIX_FIRST_WAKE, fixFirstReason, syncFixFirst } from "../src/services/fix-first.js";
-import { MAIN_RED_KIND } from "../src/services/main-rerun.js";
+import { MAIN_RED_KIND, MAIN_RERUN_MARK } from "../src/services/main-rerun.js";
 import { resetTrains, trainFor } from "../src/services/merge-train.js";
 
 const shared = openPglite();
@@ -152,4 +155,113 @@ describe("rule D: while main is red its fix goes first (BOS-3569)", () => {
     expect(byTicket.get(marked.id)).toContain('BOS-102 "Gate repair"');
     expect(byTicket.get(marked.id)).toContain("the CEO or owner marked it as fixing the merge check");
   });
+
+  // BOS-3955 item: the order at more than one slot count. The fix is queued last, behind an urgent quick check, older ordinary
+  // ones and a merge check; whatever the free slots, it is the first job started, and the red main still holds the other merge.
+  it.each([1, 3, 5])("at %i slot(s) the fix's quick check starts first and the other merge check stays held", async (n) => {
+    const s = await setup();
+    await s.q.setSlots(n);
+    const merging = await s.ticket();
+    await s.job(merging.id, { kind: "merge", minutesAgo: 90 });
+    const urgent = await s.ticket({ urgent: true });
+    await s.job(urgent.id, { kind: "pre_review", minutesAgo: 30, priority: 0 });
+    for (let i = 0; i < n + 1; i++) await s.job((await s.ticket()).id, { kind: "pre_review", minutesAgo: 20 - i });
+    const fix = await s.ticket({ diffFiles: [RED] });
+    await s.job(fix.id, { kind: "pre_review", minutesAgo: 1 });
+    await s.redden([RED]);
+    await syncFixFirst(s.db);
+
+    const claimed = await s.q.claimNext(null, new Date(), s.co);
+    expect(claimed.length).toBe(n);
+    expect(claimed[0]!.ticketId).toBe(fix.id);
+    if (n > 1) expect(claimed.map((j) => j.ticketId)).toContain(urgent.id);
+    expect(claimed.some((j) => j.ticketId === merging.id)).toBe(false);
+  });
+
+  // BOS-3955 item: a server restart partway through the wait. The marks are on the queued rows and the one-notice-per-spell
+  // record is in activity, so a fresh dispatcher and queue keep both and don't tell the CEO again.
+  it("a restart partway through keeps the marks and doesn't tell the CEO twice", async () => {
+    const s = await setup();
+    const fix = await s.ticket({ diffFiles: [RED] });
+    await s.job(fix.id, { kind: "pre_review", minutesAgo: 1 });
+    await s.job(fix.id, { kind: "merge", minutesAgo: 1 });
+    await s.redden([RED]);
+    const woken: string[] = [];
+    const deps = { send: () => false, isConnected: () => false, can: () => false, wake: async (_a: string, w: { ticketId?: string | null }) => (woken.push(w.ticketId!), { id: `w${woken.length}` }) };
+    await checkDispatcher(s.db, deps).pump();
+    expect(woken).toEqual([fix.id]);
+    expect(await s.fixes(fix.id)).toEqual(["merge:true", "pre_review:true"]);
+
+    // Restart: the in-memory train is gone, and a new queue and dispatcher are built over the same database.
+    resetTrains();
+    const after = checkDispatcher(s.db, deps);
+    await after.pump();
+    await after.pump();
+    expect(woken).toEqual([fix.id]);
+    expect(await s.fixes(fix.id)).toEqual(["merge:true", "pre_review:true"]);
+    expect((await checkQueue(s.db).list(s.co)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId)[0]).toBe(fix.id);
+  });
+
+  // The notice goes before the record: a wake that fails (or a restart between the two) leaves the pick unrecorded, so the next
+  // pump tells the CEO then, rather than the notice being lost.
+  it("a failed CEO notice is not recorded, and the next pump after a restart tells the CEO", async () => {
+    const s = await setup();
+    const fix = await s.ticket({ diffFiles: [RED] });
+    await s.job(fix.id, { kind: "pre_review", minutesAgo: 1 });
+    await s.redden([RED]);
+    const logs: string[] = [];
+    const base = { send: () => false, isConnected: () => false, can: () => false, log: (m: string) => logs.push(m) };
+    await checkDispatcher(s.db, { ...base, wake: async () => { throw new Error("wake store down"); } }).pump();
+    // Marked (it still goes first), but not recorded as told.
+    expect(await s.fixes(fix.id)).toEqual(["pre_review:true"]);
+    expect(await s.db.select().from(activity).where(and(eq(activity.ticketId, fix.id), eq(activity.kind, FIX_FIRST_KIND)))).toHaveLength(0);
+    expect(logs.some((l) => l.includes("wake store down"))).toBe(true);
+
+    const woken: string[] = [];
+    const after = checkDispatcher(s.db, { ...base, wake: async (_a, w) => (woken.push(w.ticketId!), { id: "w1" }) });
+    await after.pump();
+    await after.pump();
+    expect(woken).toEqual([fix.id]);
+    expect(await s.db.select().from(activity).where(and(eq(activity.ticketId, fix.id), eq(activity.kind, FIX_FIRST_KIND)))).toHaveLength(1);
+  });
+
+  it("a main re-run or a gate re-run of the fixing ticket is never marked", async () => {
+    const s = await setup();
+    const fix = await s.ticket({ diffFiles: [RED] });
+    const rerun = (await s.q.enqueue({ companyId: s.co, projectId: s.project, ticketId: fix.id, kind: "pre_review", scope: "quick", commit: "main-tip", tree: "main-tree", priority: 1, command: `${MAIN_RERUN_MARK}\n# files: ${RED}` })).job.id;
+    const gate = (await s.q.enqueue({ companyId: s.co, projectId: s.project, ticketId: fix.id, kind: "merge", scope: "full", commit: "merge-copy", tree: "merge-tree", priority: 1, command: `${GATE_RERUN_MARK}\nrun ${RED}` })).job.id;
+    await s.redden([RED]);
+    expect(await syncFixFirst(s.db)).toEqual([]);
+    const rows = await s.db.select({ id: checkJobs.id, f: checkJobs.fixesMain }).from(checkJobs).where(inArray(checkJobs.id, [rerun, gate]));
+    expect(rows.map((r) => r.f)).toEqual([false, false]);
+  });
+});
+
+// Dougal's review: the real pre-review paths. A fresh fix ticket (no files recorded yet) is marked as its quick check is queued,
+// by request_check while In progress and by the move to review's hold, with no pump in between.
+describe("rule D at enqueue: check-request records the branch's files first (BOS-3569)", () => {
+  const diff = (files: string[]): WorkspaceDiff => ({ baseCommit: "b", head: `h-${Math.random()}`, tree: `t-${Math.random()}`, commits: [{ sha: "h", subject: "fix" }], files: files.map((path) => ({ path, added: 1, removed: 0 })), diff: "", truncated: false });
+
+  for (const path of ["request", "holdForReview"] as const) {
+    it(`${path}: a fresh ticket changing main's red file gets fixesMain on its quick job at once`, async () => {
+      const s = await setup();
+      await s.db.insert(runners).values({ companyId: s.co, name: "r", tokenHash: `h${Math.random()}` } as never);
+      const [dev] = await s.db.insert(agents).values({ companyId: s.co, name: "Dev", role: "worker", agentKind: "claude" } as never).returning();
+      const fix = await s.ticket({ systemState: "in_progress", assigneeAgentId: dev!.id, diffFiles: [] });
+      const other = await s.ticket({ systemState: "in_progress", assigneeAgentId: dev!.id, diffFiles: [] });
+      await s.redden([RED]);
+      const svc = (files: string[]) => checkRequestService(s.db, { diff: async () => diff(files) });
+      const ask = (t: string, files: string[]) =>
+        path === "request" ? svc(files).request({ companyId: s.co, agentId: dev!.id, ticketId: t }) : svc(files).holdForReview({ companyId: s.co, agentId: dev!.id, ticketId: t });
+      await ask(other.id, ["apps/server/src/other.ts"]);
+      await ask(fix.id, ["apps/server/src/services/stuck-ledger.ts", RED]);
+
+      expect(await s.fixes(fix.id)).toEqual(["pre_review:true"]);
+      expect(await s.fixes(other.id)).toEqual(["pre_review:false"]);
+      const [row] = await s.db.select({ files: tickets.diffFiles }).from(tickets).where(eq(tickets.id, fix.id));
+      expect(row!.files).toEqual(["apps/server/src/services/stuck-ledger.ts", RED]);
+      // Ahead of the job queued before it, with no pump run.
+      expect((await s.order())[0]).toBe(fix.id);
+    });
+  }
 });
