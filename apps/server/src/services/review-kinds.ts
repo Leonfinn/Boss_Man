@@ -178,6 +178,82 @@ export async function openReviewLines(db: Db, t: Ticket): Promise<string[]> {
   return ["Open reviews:", ...open.map((o) => `- ${o.kind}: held by ${o.holder ?? "the owner (no agent can take it)"}${o.reason ? ` (stand-in: ${o.reason})` : ""}`)];
 }
 
+/**
+ * BOS-3943 (companion to reversing R85's mover-skip): a short note for the move's tool result when the agent who moved a ticket to review
+ * also holds one or more of its open reviews (including a stand-in review). Empty when they hold none.
+ */
+export async function moverReviewNote(db: Db, t: Ticket, agentId: string, ref?: string | null): Promise<string> {
+  const mine = activeRows(await latestRows(db, t.id)).filter((r) => r.reviewerAgentId === agentId);
+  if (!mine.length) return "";
+  const items = await Promise.all(
+    mine.map(async (r) => {
+      const why = await fallbackReason(db, t, r);
+      return `the ${r.kind} review${why ? ` as stand-in (${why})` : ""}`;
+    }),
+  );
+  const one = mine.length === 1;
+  return `\n\nYou hold ${items.join(" and ")} of ${ref ?? t.id}: do ${one ? "it" : "them"} now, or ${one ? "it waits" : "they wait"} for your next run.`;
+}
+
+const REVIEW_BLOCK_SPLIT = /^(?=- [0-9a-f-]{36} )/m;
+
+/**
+ * BOS-3943 (companion to reversing R85's mover-skip): once a reviewer has no pending active review left on `ticketId` (e.g. the mover
+ * submitted their stand-in review in the same run), drop any queued/deferred review wake for that
+ * ticket — or strip that ticket's block from a multi-ticket review wake — so no redundant run starts.
+ */
+export async function dropAnsweredReviewWakes(db: Db, reviewerAgentId: string | null, ticketId: string): Promise<number> {
+  if (!reviewerAgentId) return 0;
+  const stillMine = activeRows(await latestRows(db, ticketId)).some((r) => r.reviewerAgentId === reviewerAgentId);
+  if (stillMine) return 0;
+  const rows = await db
+    .select()
+    .from(wakes)
+    .where(and(eq(wakes.agentId, reviewerAgentId), eq(wakes.reason, REVIEW_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), or(eq(wakes.ticketId, ticketId), like(wakes.note, `%- ${ticketId} %`))));
+  let touched = 0;
+  for (const w of rows) {
+    const blocks = (w.note ?? "").split(REVIEW_BLOCK_SPLIT).filter((b) => b.trim());
+    const kept = blocks.filter((b) => b.match(/^- ([0-9a-f-]{36}) /)?.[1] !== ticketId);
+    if (!kept.length || (!blocks.length && w.ticketId === ticketId)) {
+      await db.update(wakes).set({ status: "dropped", statusReason: "review already answered" }).where(eq(wakes.id, w.id));
+      touched++;
+    } else {
+      const next = kept.join("");
+      const nextTicketId = w.ticketId === ticketId ? (kept[0]?.match(/^- ([0-9a-f-]{36}) /)?.[1] ?? null) : w.ticketId;
+      if (next !== w.note || nextTicketId !== w.ticketId) {
+        await db.update(wakes).set({ note: next, ticketId: nextTicketId }).where(eq(wakes.id, w.id));
+        touched++;
+      }
+    }
+  }
+  return touched;
+}
+
+/**
+ * BOS-3943 (companion to reversing R85's mover-skip): scheduler backstop before launching a review wake. Drops or trims blocks for tickets
+ * whose review round already exists and leaves no pending active review for this agent. Synthetic
+ * wakes whose ticket has no review rows at all are left alone.
+ */
+export async function trimAnsweredReviewWake(db: Db, wake: { agentId: string; note: string | null }): Promise<{ dropped: true } | { dropped: false; note?: string }> {
+  const blocks = (wake.note ?? "").split(REVIEW_BLOCK_SPLIT).filter((b) => b.trim());
+  if (!blocks.length) return { dropped: false };
+  const kept: string[] = [];
+  let changed = false;
+  for (const block of blocks) {
+    const tid = block.match(/^- ([0-9a-f-]{36}) /)?.[1];
+    if (!tid) {
+      kept.push(block);
+      continue;
+    }
+    const rows = await latestRows(db, tid);
+    if (!rows.length || activeRows(rows).some((r) => r.reviewerAgentId === wake.agentId)) kept.push(block);
+    else changed = true;
+  }
+  if (!changed) return { dropped: false };
+  if (!kept.length) return { dropped: true };
+  return { dropped: false, note: kept.join("") };
+}
+
 /** Wakes the reviewers of these rows, one wake per agent however many reviews it holds. */
 export async function wakeReviewers(db: Db, t: Ticket, rows: ReviewRow[], notify: Notify, skip: Array<string | null> = [], causedByRunId?: string | null) {
   const byAgent: Record<string, ReviewRow[]> = {};
@@ -261,12 +337,15 @@ export async function listReviews(db: Db, ticketId: string) {
     .then((rows) => rows.map(({ r, reviewer }) => ({ waitingOn: r.status === "pending" ? waiting : null, standIn: r.status === "pending" && r.round === latestRound ? (reasons.get(r.kind) ?? null) : null, id: r.id, kind: r.kind, round: r.round, seq: r.seq, status: r.status, reviewer, reviewerAgentId: r.reviewerAgentId, notes: r.notes, overruleReason: r.overruleReason, createdAt: r.createdAt, decidedAt: r.decidedAt })));
 }
 
-/** Who each ticket's open reviews are waiting on and why, one short line per ticket ("Sam is busy on BOS-7"). Tickets nobody is holding up are left out. */
+/** Who each ticket's open reviews are waiting on and why, one short line per ticket ("Sam is busy on BOS-7"). Tickets nobody is holding up are left out, except stand-in-held reviews which always show a line with their reason (BOS-3943). */
 export async function reviewWaits(db: Db, ticketIds: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>(); // not state: built per call and returned
   for (const ticketId of ticketIds) {
+    const active = activeRows(await latestRows(db, ticketId));
+    if (!active.length) continue;
+    const [tk] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
     const lines: string[] = [];
-    for (const r of activeRows(await latestRows(db, ticketId))) {
+    for (const r of active) {
       if (!r.reviewerAgentId) continue;
       const [who] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, r.reviewerAgentId));
       const [live] = await db
@@ -277,15 +356,19 @@ export async function reviewWaits(db: Db, ticketIds: string[]): Promise<Map<stri
         .where(and(eq(runs.agentId, r.reviewerAgentId), isNull(runs.endedAt), or(isNull(runs.purpose), ne(runs.purpose, "chat"))))
         .limit(1);
       const name = who?.name ?? "The reviewer";
-      if (live?.ticketId === ticketId) lines.push(`${name} is reviewing it now`);
-      else if (live) lines.push(`${name} is busy on ${ticketRef(live.prefix, live.number) ?? "another run"}`);
+      const reason = tk ? await fallbackReason(db, tk, r) : null;
+      const standIn = reason ? ` (stand-in: ${reason})` : "";
+      const label = `${name}${standIn}`;
+      if (live?.ticketId === ticketId) lines.push(`${label} is reviewing it now`);
+      else if (live) lines.push(`${label} is busy on ${ticketRef(live.prefix, live.number) ?? "another run"}`);
       else {
         const [w] = await db
           .select({ status: wakes.status, reason: wakes.statusReason })
           .from(wakes)
           .where(and(eq(wakes.agentId, r.reviewerAgentId), eq(wakes.reason, REVIEW_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), like(wakes.note, `%- ${ticketId} %`)))
           .limit(1);
-        if (w) lines.push(w.reason && w.status === "queued" ? `${name} is next, but is held up: ${w.reason}` : `${name} is about to start`);
+        if (w) lines.push(w.reason && w.status === "queued" ? `${label} is next, but is held up: ${w.reason}` : `${label} is about to start`);
+        else if (reason) lines.push(`waiting for ${name} for the ${r.kind} review${standIn}`);
       }
     }
     if (lines.length) out.set(ticketId, [...new Set(lines)].join("; "));

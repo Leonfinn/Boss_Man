@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, isNull } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, decisions, runs, ticketDependencies, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { agents, companies, decisions, reviewRequests, runs, settings, ticketDependencies, tickets, wakes, watchdogActions, watchdogFlags } from "../src/db/schema.js";
+import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 
 // Rules 3 and 4 of the idle-capacity rules (BOS-659): the company is under-used while work waits, so the CEO is
 // told. The company's run limit is 10 here, so rule 3 fires below 9 busy and rule 4 below 8 busy for 20 minutes.
@@ -224,5 +225,62 @@ describe("rule 1 and 2 hand-offs reach the Scrum Master (BOS-659)", () => {
     await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, busyB.id));
     await ctx.watchdog.run();
     expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).map((f) => f.rule)).toEqual(["unstarted"]);
+  });
+
+  it("rule 2 (BOS-4003): merge-queue start hold keeps unstarted quiet and avoids a wasted fixed-step wake until the line clears", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    await ctx.db.update(companies).set({ holdStartsMergesWaiting: 2 }).where(eq(companies.id, ctx.companyId));
+    // Two approved tickets waiting to merge meet the limit of 2.
+    const approvedIds: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const m = await ctx.ticket({ title: `Approved ${i}`, systemState: "review", stateChangedAt: ctx.ago(5) });
+      await ctx.db.insert(reviewRequests).values({ ticketId: m.id, kind: "code", round: 1, status: "approved" });
+      approvedIds.push(m.id);
+    }
+    const blocker = await ctx.ticket({ title: "Blocker", systemState: "done", stateChangedAt: ctx.ago(30) });
+    // Live BOS-3913 shape: unblocked, in Ready with wipHeldAt set by the merge-queue hold.
+    const released = await ctx.ticket({ title: "Held by merge queue", stateChangedAt: ctx.ago(30), wipHeldAt: ctx.ago(25) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: released.id, blockerTicketId: blocker.id });
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).toHaveLength(0);
+    expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, released.id), eq(wakes.reason, WATCHDOG_REWAKE_REASON)))).toHaveLength(0);
+    // Once the merge queue drops below the limit, the watchdog wakes the assignee if it still hasn't started.
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, approvedIds[0]!));
+    await ctx.watchdog.run();
+    expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).map((f) => f.rule)).toEqual(["unstarted"]);
+    expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, released.id), eq(wakes.reason, WATCHDOG_REWAKE_REASON)))).toHaveLength(1);
+  });
+
+  it("rule 2 (BOS-4003): company WIP limit and Next up holds keep unstarted quiet until they clear, while agent-limit keeps BOS-2875's 24h wait", async () => {
+    await ctx.switchOn();
+    const other = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Other Dev" })).json() as { id: string };
+    // Company WIP limit of 1 filled by another agent (dev itself has 0 in progress).
+    await ctx.db.insert(settings).values({ key: "wip_limits", value: { agent: 2, company: 1 } }).onConflictDoUpdate({ target: settings.key, set: { value: { agent: 2, company: 1 } } });
+    const companyBusy = await ctx.ticket({ title: "Company slot", systemState: "in_progress", assigneeAgentId: other.id, stateChangedAt: ctx.ago(5), monitorAt: ctx.ago(-60) });
+    const blocker = await ctx.ticket({ title: "Blocker", systemState: "done", stateChangedAt: ctx.ago(30) });
+    const released = await ctx.ticket({ title: "Held by company WIP", stateChangedAt: ctx.ago(30), wipHeldAt: ctx.ago(25) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: released.id, blockerTicketId: blocker.id });
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).toHaveLength(0);
+    // Clear company WIP limit, then test Next up (dev has a live run on another ticket).
+    await ctx.db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, companyBusy.id));
+    const running = await ctx.ticket({ title: "Running now", systemState: "in_progress", stateChangedAt: ctx.ago(5) });
+    const [liveRun] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: running.id, purpose: "work", startedAt: ctx.ago(2) }).returning();
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).toHaveLength(0);
+    // End the live run and fill dev's own agent limit (2): BOS-2875 still flags after 24 h (not skipped forever).
+    await ctx.db.update(runs).set({ endedAt: ctx.now(), outcome: "end_turn" }).where(eq(runs.id, liveRun!.id));
+    await ctx.db.update(settings).set({ value: { agent: 2, company: null } }).where(eq(settings.key, "wip_limits"));
+    const second = await ctx.ticket({ title: "Second WIP", systemState: "in_progress", stateChangedAt: ctx.ago(5), monitorAt: ctx.ago(-60) });
+    await ctx.db.update(tickets).set({ monitorAt: ctx.ago(-60) }).where(eq(tickets.id, running.id));
+    await ctx.watchdog.run();
+    expect(await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id))).toHaveLength(0);
+    // Advance 24 h: BOS-2875 agent-limit hold flags unstarted with queuedBehind.
+    ctx.advance(24 * 60);
+    await ctx.db.update(tickets).set({ monitorAt: ctx.ago(-60) }).where(eq(tickets.id, running.id));
+    await ctx.db.update(tickets).set({ monitorAt: ctx.ago(-60) }).where(eq(tickets.id, second.id));
+    await ctx.watchdog.run();
+    const flags = await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, released.id));
+    expect(flags.map((f) => f.rule)).toEqual(["unstarted"]);
   });
 });

@@ -6,7 +6,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { classify, defaultGateway, probeGuard, probeGuardWhenReady, tryConnect } from "../src/guard-probe.js";
+import { classify, defaultGateway, GUARD_REASONS, guardReason, NO_ROUTE_REASON, noRouteAfterReason, probeGuard, probeGuardWhenReady, tryConnect } from "../src/guard-probe.js";
 
 const HEADER = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
 
@@ -47,7 +47,7 @@ describe("classification", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "bm-guard-"));
     try {
       writeFileSync(path.join(dir, "route"), HEADER);
-      expect(await probeGuard({ routeFile: path.join(dir, "route") })).toMatchObject({ state: "absent", reason: "no default gateway found" });
+      expect(await probeGuard({ routeFile: path.join(dir, "route") })).toMatchObject({ state: "absent", reason: NO_ROUTE_REASON });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -66,8 +66,8 @@ describe("probe right after a runner swap (BOS-1362)", () => {
       writeFileSync(route, HEADER); // runner started with no network
       setTimeout(() => writeFileSync(route, HEADER + LOOPBACK_GW), 150); // network attached a moment later
       const report = await probeGuardWhenReady({ routeFile: route, port, pollMs: 20, waitMs: 10_000 });
-      // It got past "no default gateway": it probed the gateway (which here accepts, so not the guard: absent, for that reason).
-      expect(report.reason).toBe("connect to the gateway succeeded");
+      // It got past "no route yet": it probed the gateway (which here accepts, so not the guard: absent, for that reason).
+      expect(report.reason).toBe(GUARD_REASONS.connected);
     } finally {
       await new Promise((r) => server.close(r));
       rmSync(dir, { recursive: true, force: true });
@@ -81,7 +81,7 @@ describe("probe right after a runner swap (BOS-1362)", () => {
     try {
       writeFileSync(path.join(dir, "route"), HEADER + LOOPBACK_GW);
       const report = await probeGuardWhenReady({ routeFile: path.join(dir, "route"), port, pollMs: 10, waitMs: 1000 });
-      expect(report).toMatchObject({ state: "absent", reason: "connect to the gateway succeeded" });
+      expect(report).toMatchObject({ state: "absent", reason: GUARD_REASONS.connected });
     } finally {
       await new Promise((r) => server.close(r));
       rmSync(dir, { recursive: true, force: true });
@@ -93,10 +93,70 @@ describe("probe right after a runner swap (BOS-1362)", () => {
       writeFileSync(path.join(dir, "route"), HEADER);
       const report = await probeGuardWhenReady({ routeFile: path.join(dir, "route"), pollMs: 10, waitMs: 100 });
       expect(report.state).toBe("absent");
-      expect(report.reason).toMatch(/^no default gateway found after /);
+      expect(report.reason).toBe(noRouteAfterReason(0)); // waitMs 100 rounds to 0 s
+      expect(report.reason).toMatch(/^The runner still has no network route to your router after /);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// BOS-3772 (R1): the sentences the owner reads on Settings → Permissions, the Runner page, the "work is held" card and the
+// Paused line. Each names the router or the home network and carries no raw error code; the code stays in `errno`.
+describe("the guard's reasons are plain sentences", () => {
+  const outcomes: Array<{ name: string; reason: () => string; text: string }> = [
+    { name: "blocked at once", reason: () => guardReason(classify({ outcome: "error", errno: "EHOSTUNREACH", ms: 1 }), { outcome: "error" }), text: "The test connection to your router was blocked, as it should be." },
+    { name: "went through", reason: () => guardReason("absent", { outcome: "connected" }), text: GUARD_REASONS.connected },
+    { name: "no answer", reason: () => guardReason("absent", { outcome: "timeout" }), text: GUARD_REASONS.noAnswer },
+    { name: "refused", reason: () => guardReason(classify({ outcome: "error", errno: "ECONNREFUSED", ms: 1 }), { outcome: "error" }), text: GUARD_REASONS.otherFailure },
+    { name: "no route yet", reason: () => NO_ROUTE_REASON, text: "The runner has no network route to your router yet; it keeps trying." },
+  ];
+  for (const o of outcomes) {
+    it(`${o.name}: one sentence naming your router or your home network, with no error code`, () => {
+      const reason = o.reason();
+      expect(reason).toBe(o.text);
+      expect(reason).toMatch(/your router|your home network/);
+      expect(reason).not.toMatch(/EHOSTUNREACH|ECONNREFUSED|ENETUNREACH|ETIMEDOUT|errno|gateway/i);
+    });
+  }
+  it("the other two reasons (still no route after the wait, the probe could not run) read the same way", () => {
+    for (const reason of [noRouteAfterReason(60), GUARD_REASONS.couldNotRun]) {
+      expect(reason).toMatch(/your router/);
+      expect(reason).not.toMatch(/EHOSTUNREACH|ECONNREFUSED|gateway|probe failed/i);
+    }
+    expect(noRouteAfterReason(60)).toContain("after 60 s");
+  });
+  it("a real refused connect gives the 'not the way the guard blocks it' sentence and keeps the code in errno", async () => {
+    const server = net.createServer((s) => s.destroy());
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as net.AddressInfo).port;
+    await new Promise((r) => server.close(r));
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-guard-"));
+    try {
+      writeFileSync(path.join(dir, "route"), HEADER + "eth0\t00000000\t0100007F\t0003\t0\t0\t0\t00000000\t0\t0\t0\n");
+      const report = await probeGuard({ routeFile: path.join(dir, "route"), port });
+      expect(report).toMatchObject({ state: "absent", reason: GUARD_REASONS.otherFailure, errno: "ECONNREFUSED" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("the wait loop still recognises the no-route reason after the rewording (the old text is gone)", async () => {
+    // The loop keeps polling only while the reason is exactly NO_ROUTE_REASON. If it still compared with the old
+    // "no default gateway found", the first no-route result would be returned at once instead of waiting.
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-guard-"));
+    try {
+      writeFileSync(path.join(dir, "route"), HEADER);
+      const report = await probeGuardWhenReady({ routeFile: path.join(dir, "route"), pollMs: 20, waitMs: 300 });
+      expect(report.reason).toContain("still has no network route to your router");
+      expect(NO_ROUTE_REASON).not.toContain("no default gateway found");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("the runner's probe-failed path keeps the raw error in the log, not in the reason", () => {
+    const main = readFileSync(path.join(__dirname, "../src/main.ts"), "utf8");
+    expect(main).not.toContain("reason: `probe failed");
+    expect(main).toContain("reason: GUARD_REASONS.couldNotRun");
   });
 });
 

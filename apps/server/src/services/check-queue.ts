@@ -658,7 +658,7 @@ export function checkQueue(db: Db) {
     if (use.merge + use.check >= limit) return { jobs: [], declined: null };
     // BOS-3654: under the window's hold, only `runnerQuick` quick checks at once (candidates are quick ones only: longHeld).
     const windowRoom = runnerQuick ? runnerQuick - (use.check - use.longCheck) : Infinity;
-    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's standby window", true));
+    if (windowRoom <= 0) return no(declineOf(candidates[0]!, "update_hold", "one quick check at a time runs during a server update's trial", true));
     const quickWaits = candidates.some((j) => !isLong(j));
     let otherQuickRoom = 0;
     if (quickWaits) for (const o of opts.others ?? []) otherQuickRoom += quickRoom(o.limit, o.policy, await useOn(tx as unknown as Db, machineCond(o.workerId, companyId)), o.quickOnly);

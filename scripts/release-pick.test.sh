@@ -230,6 +230,31 @@ awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /workflows-match "\$SHA"/{if
 grep -qE '^          git checkout "\$RELEASE_SHA" -- docker-compose.images.yml ' "$REPO_ROOT/.github/workflows/release.yml" \
   || fail "release.yml must take the signed compose files from the released commit on every run"
 
+# 12. BOS-4006: GitHub started this repo's scheduled runs hours late and dropped some (the Release schedule never fired
+# once), so the schedule has several lines in a week and only the first run that gets through releases. A run within the
+# wait (default 120 hours) of the newest beta skips; an older beta, or a release with no date, does not hold it back.
+reset; good "$C4"
+recent="$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)"; old="$(date -u -d '130 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
+echo '[{"tagName":"v0.1.0-beta.3","publishedAt":"2026-01-01T00:00:00Z"},{"tagName":"v0.1.0-beta.10","publishedAt":"'"$recent"'"}]' >"$S/fake/releases.json"
+out="$(pick)"
+case "$out" in skip=*"v0.1.0-beta.10 was released 2 hours ago"*"waits 120 hours"*) ;; *) fail "a run 2 hours after the newest beta must skip, got: $out" ;; esac
+[ "$(echo "$out" | wc -l)" = 1 ] || fail "the wait is exactly one skip line, got: $out"
+[ -z "$(field "$out" sha)" ] || fail "the wait must name no commit"
+echo '[{"tagName":"v0.1.0-beta.10","publishedAt":"'"$old"'"}]' >"$S/fake/releases.json"
+out="$(pick)"
+[ "$(field "$out" version)" = "0.1.0-beta.11" ] || fail "a beta 130 hours old must not hold a weekly run back, got: $out"
+# The newest beta by number sets the wait, not the newest date: an old-numbered beta published just now does not count.
+echo '[{"tagName":"v0.1.0-beta.3","publishedAt":"'"$recent"'"},{"tagName":"v0.1.0-beta.10","publishedAt":"'"$old"'"}]' >"$S/fake/releases.json"
+out="$(pick)"
+[ "$(field "$out" version)" = "0.1.0-beta.11" ] || fail "the wait follows the newest beta by number, got: $out"
+# The workflow carries more than one weekly line, each off :00 and :30 (BOS-3198) and in the same Tuesday-to-Friday week.
+crons="$(sed -n 's/^ *- cron: "\(.*\)"$/\1/p' "$REPO_ROOT/.github/workflows/release.yml")"
+[ "$(echo "$crons" | wc -l)" -ge 2 ] || fail "release.yml must have more than one schedule line, got: $crons"
+while read -r min hour dom mon dow; do
+  case "$min" in 0|30) fail "a schedule line must not start at :00 or :30, got: $min $hour $dom $mon $dow" ;; esac
+  [[ "$dow" =~ ^[2-5](,[2-5])*$ ]] || fail "a schedule line must run Tuesday to Friday, got: $dow"
+done <<< "$crons"
+
 # --- notes -------------------------------------------------------------------------------------------------------------
 N="$REPO_ROOT/scripts/release-notes.sh"
 notes="$(cd "$G" && "$N" "$C1" "$C4")"
