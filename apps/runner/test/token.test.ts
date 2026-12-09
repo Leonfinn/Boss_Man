@@ -39,6 +39,28 @@ describe("the runner's own token", () => {
     expect(() => safeRunnerToken({})).toThrow(/BOSSMAN_RUNNER_TOKEN_FILE/);
   });
 
+  // BOS-3772 (R16): the first-start messages point at the page, not at an API route, and a bad file path says what to fix.
+  it("with no token, says where the owner gets one, in words, with no API route", () => {
+    expect(() => safeRunnerToken({})).toThrow("Set BOSSMAN_RUNNER_TOKEN_FILE to a file holding the runner token from Settings → Server and runner. The file must be readable by user id 1000.");
+    let message = "";
+    try {
+      safeRunnerToken({});
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).not.toMatch(/POST|\/api\//);
+  });
+
+  it("a token file that is missing or unreadable gives a sentence, not a bare error code", () => {
+    const missing = path.join(mkdtempSync(path.join(tmpdir(), "bm-token-")), "no-such-file");
+    expect(() => safeRunnerToken({ BOSSMAN_RUNNER_TOKEN_FILE: missing })).toThrow(`The runner token file ${missing} can't be read. Check the path in BOSSMAN_RUNNER_TOKEN_FILE.`);
+    try {
+      safeRunnerToken({ BOSSMAN_RUNNER_TOKEN_FILE: missing });
+    } catch (err) {
+      expect((err as Error).message).not.toMatch(/ENOENT|EACCES|open '/);
+    }
+  });
+
   it("keeps the environment's token readable in /proc after the variable is deleted, so the fence must shut /proc", () => {
     // The child deletes its own copy, then sleeps; its /proc/PID/environ still holds the original block.
     const child = spawn(process.execPath, ["-e", "delete process.env.PROBE_TOKEN; if (process.env.PROBE_TOKEN !== undefined) process.exit(1); setTimeout(() => {}, 30_000);"], { env: { ...process.env, PROBE_TOKEN: "still-readable" }, stdio: "ignore" });

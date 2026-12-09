@@ -73,7 +73,9 @@ import { closeStallAlertForRun, sweepService, type SweepLimits } from "./service
 import { stuckLedger } from "./services/stuck-ledger.js";
 import { trainSeatList } from "./services/stuck-line-reconcile.js";
 import { ownerSignedOffHeld } from "./services/line-owner-held.js";
-import { joinMainCiFailure, logFailureKey, noteCheckFailure } from "./services/check-failure-key.js";
+import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } from "./services/check-failure-key.js";
+import { isMainRerun } from "./services/main-rerun.js";
+import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
 import { recheckDeadlines, runnerRebuilt, securityAlertChanged, ticketStateChanged } from "./services/stale-requests.js";
 import { closeInvalidCards } from "./services/card-validity.js";
@@ -126,13 +128,13 @@ import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/c
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
 import { ownerMoveRefusal, watchingSweep } from "./services/watching-state.js";
-import { splitStuckWatches } from "./services/after-merge-check-tickets.js";
+import { parkWaitingChecks, splitStuckWatches } from "./services/after-merge-check-tickets.js";
 import { landingTurnAlertSweep, usualCiWait, usualMergeCheck } from "./services/landing-turn-eta.js";
 import { softHold } from "./services/deploy-wait-hold.js";
 import { checkGate } from "./services/check-gate.js";
 import { RetroError, retroService } from "./services/retro.js";
 import { workflowService } from "./services/workflow.js";
-import { skillsService } from "./services/skills.js";
+import { SkillError, skillsService } from "./services/skills.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
@@ -189,6 +191,7 @@ import { createLeader, type Leader } from "./leader.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
 import { DEFAULT_LOGIN_LIMITS, loginLimiter, lockoutNoticeGate, type LoginLimits } from "./login-limit.js";
+import { refusedInputMessage } from "./refused-input.js";
 import { policyRulesService } from "./services/policy-rules.js";
 import { notificationsService } from "./services/notifications.js";
 import { webhookDeliveryService } from "./services/webhook-delivery.js";
@@ -436,7 +439,7 @@ export async function buildApp(opts: AppOptions) {
     const write = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
     // Check bundles (BOS-1436) live in the leader's folder only, so a standby refuses their downloads too.
     const blocked = path.startsWith("/api/runner/") || path.startsWith("/api/check-worker/") || path.startsWith("/api/check-bundles/") || path === "/mcp" || (write && path.startsWith("/api/") && !STANDBY_WRITES.has(path));
-    if (blocked) return reply.code(503).header("retry-after", "2").send({ error: "standby", message: "This server is on standby (another copy is in charge); changes go to the leader. Retry in a moment." });
+    if (blocked) return reply.code(503).header("retry-after", "2").send({ error: "standby", message: "Boss Man is switching to its new copy. Try again in a moment." });
   });
   // The server-owned check queue (DR-003, BOS-316), always on since BOS-1503; wake is filled in once the scheduler exists.
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
@@ -474,6 +477,8 @@ export async function buildApp(opts: AppOptions) {
     wake: (a, w) => checkWake?.(a, w) ?? Promise.resolve(null),
     log: (m) => app.log.warn(m),
     onEnded: async (job) => {
+      // BOS-3567: a re-run on main's tip belongs to a merged ticket; its result is main's (check-queue mainTipResult), nothing to settle.
+      if (isMainRerun(job)) return;
       await ciPreflightLate?.onQuickEnded(job).catch(() => undefined);
       return checkHold?.onEnded(job);
     },
@@ -729,7 +734,7 @@ export async function buildApp(opts: AppOptions) {
         agentId: null,
         level: last.reason === "crash or out of memory" ? "flag" : "note",
         title: `Runner restarted: ${last.reason}`,
-        body: `${last.detail}${last.reason === "crash or out of memory" ? " Runs that were going are resumed by crash recovery. If this repeats, raise the runner's memory (BOSSMAN_RUNNER_MEMORY) or ask Infrastructure to look at Settings → Server and runner." : ""}`,
+        body: `${last.detail}${last.reason === "crash or out of memory" ? " Runs that were going are resumed by crash recovery. If this repeats, raise the runner's memory (BOSSMAN_RUNNER_MEMORY) or ask the CEO to look at Settings → Server and runner." : ""}`,
         link: "#/settings",
       })
       .catch((err) => app.log.warn({ err }, "runner restart notice failed")),
@@ -1068,6 +1073,8 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: serverCo,
     // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
     detected: (f) => ledger.raiseDetected(f),
+    // BOS-4010: a merge the restart cap held over an hour raises "restart-cap-held" through the ledger.
+    lineFault: (kind, f) => ledger.found(kind, f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
@@ -1084,6 +1091,7 @@ export async function buildApp(opts: AppOptions) {
     // DR-080 (BOS-3108): then merged watches still in Blocked or In progress move to Watching (columns added first).
     eventChecks: async () => {
       await splitStuckWatches(db, work, { log: (line) => app.log.info(line) });
+      await parkWaitingChecks(db, { log: (line) => app.log.info(line) }); // BOS-3886
       await watchingSweep(db, { now: opts.now, log: (line) => app.log.info(line) });
       return watchEndSweeps(db, { now: opts.now, notify: (agentId, input) => scheduler.notify(agentId, input), close: (ticketId) => work.updateTicket(ticketId, { state: "done", outcome: "completed", overLimit: true }) });
     },
@@ -1205,7 +1213,16 @@ export async function buildApp(opts: AppOptions) {
     ended: (companyId, proposalId) => retro.proposalEnded(companyId, proposalId),
     now: opts.now,
   });
-  decisionsSvc.setSkillHook((ctx, companyId, answer, by) => skillProposals.decide(companyId, ctx.proposalId, answer, by));
+  decisionsSvc.setSkillHook(async (ctx, companyId, answer, by) => {
+    try {
+      await skillProposals.decide(companyId, ctx.proposalId, answer, by);
+    } catch (err) {
+      // A refusal the install could not settle (GitHub rate-limiting, a failed lookup, a 5xx): the card reopens, and the owner is
+      // told in words why nothing happened and that Add can be pressed again, not shown an empty "internal error" (BOS-3617).
+      if (err instanceof SkillError) throw new AnswerError(`Nothing was installed. ${err.message} Your answer was not lost: the card is still open, so press it again in a little while.`);
+      throw err;
+    }
+  });
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });
@@ -1447,12 +1464,20 @@ export async function buildApp(opts: AppOptions) {
     ci: (ticketId, head) => ciPreflightLate!.holdState(ticketId, head),
     // BOS-3247: a failed quick check is recorded for the stuck-work ledger's shared-check-failure (the ticket still goes back).
     checkFailed: async (ticketId, job) => {
-      const key = logFailureKey(job.logTail ?? "");
+      const key = logFailureKey(job.logTail ?? "", job.id);
       const [t] = key ? await db.select().from(tickets).where(eq(tickets.id, ticketId)) : [];
       if (!key || !t) return;
+      // BOS-3567: settle calls this before judging main's fault, and a held ticket is settled again every sweep: once per job.
+      if (await failureRecorded(db, ticketId, job.id)) return;
       // Evidence only (judge: false): the pre-review bounce sends the ticket back and wakes its author, so a fault raised from here
       // would say "held, not sent back" while it was. Holding these tickets is a follow-up; a later gate failure still counts them.
       await noteCheckFailure(db, {}, t, { ...key, source: "pre_review", jobId: job.id, judge: false });
+    },
+    // BOS-3567 rule C: a failed quick check whose only failing tests are main's (main red on them, or a re-run of them on main
+    // still to report) is not sent back; the ticket keeps its place and is checked again once main is fixed.
+    mainFault: async (ticketId, job) => {
+      const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId, projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId));
+      return t ? mainFaultFor(db, t, job) : null;
     },
   });
   releaseGoLive = (companyId) => review.releaseGoLiveWaiters(companyId);
@@ -1464,7 +1489,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
-    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCapSince(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
@@ -1777,11 +1802,8 @@ export async function buildApp(opts: AppOptions) {
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
   app.setErrorHandler((err, req, reply) => {
-    // `message` is what the web app shows, so it names the first problem and its field.
-    if (err instanceof ZodError) {
-      const i = err.issues[0];
-      return reply.code(400).send({ error: "invalid_request", message: i ? `${i.path.length ? `${i.path.join(".")}: ` : ""}${i.message}` : "The request isn't valid.", issues: err.issues });
-    }
+    // `message` is what the web app shows, so it names the first problem and its field in words (BOS-3641).
+    if (err instanceof ZodError) return reply.code(400).send({ error: "invalid_request", message: refusedInputMessage(err.issues[0]), issues: err.issues });
     if (err instanceof SecretRejected) return reply.code(422).send({ error: "secret_rejected", problems: err.problems });
     if (err instanceof WorkError || err instanceof FeedbackError) return reply.code(err.status).send({ error: err instanceof WorkError && err.field ? "conflict" : "rejected", message: err.message, ...(err instanceof WorkError && err.field ? { field: err.field } : {}) });
     const code = pgCode(err);
@@ -1862,7 +1884,7 @@ export async function buildApp(opts: AppOptions) {
   app.post("/api/setup", async (req, reply) => {
     const body = Credentials.parse(req.body);
     const [row] = await db.select({ n: count() }).from(owners);
-    if ((row?.n ?? 0) > 0) return reply.code(409).send({ error: "already_set_up" });
+    if ((row?.n ?? 0) > 0) return reply.code(409).send({ error: "already_set_up", message: "This Boss Man already has an owner account. Sign in instead." });
     const [owner] = await db.insert(owners).values({ username: body.username, passwordHash: await hashPassword(body.password) }).returning();
     await startSession(req, reply, owner!.id);
     return reply.code(201).send({ username: owner!.username });
@@ -1920,7 +1942,7 @@ export async function buildApp(opts: AppOptions) {
     const [owner] = await db.select().from(owners).where(eq(owners.username, body.username));
     if (!owner || !(await verifyPassword(body.password, owner.passwordHash))) {
       logins.failed(req.ip, body.username, !!owner);
-      return reply.code(401).send({ error: "wrong_username_or_password" });
+      return reply.code(401).send({ error: "wrong_username_or_password", message: "That username and password don't match. Try again." });
     }
     logins.succeeded(req.ip, body.username);
     await startSession(req, reply, owner.id);
@@ -2036,7 +2058,7 @@ export async function buildApp(opts: AppOptions) {
             ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
             : {};
       // Enforce changes what an agent can do without asking (BOS-325): not selectable until BOS-323 has closed the git gap.
-      if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence (BOS-323)." });
+      if (b.fenceMode === "enforce" && !FENCE_ENFORCE_AVAILABLE) return reply.code(400).send({ error: "fence_enforce_locked", message: "Enforce isn't available yet: it waits for the fix that stops a fenced agent running programs outside the fence." });
       if (b.fenceMode && b.fenceMode !== "off") {
         const [r] = await db.select({ id: runnersTable.id, sandbox: runnersTable.sandbox }).from(runnersTable).where(eq(runnersTable.companyId, id));
         if (b.fenceMode === "enforce" && r?.sandbox?.level !== "full" && r?.sandbox?.level !== "partial") return reply.code(400).send({ error: "fence_unavailable", message: "This company's runner can't fence agents, so enforce can't be switched on." });
@@ -2244,7 +2266,7 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const b = z.object({ feature: z.enum(["guard", "fence"]), run: z.boolean() }).parse(req.body);
       const [r] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, id));
-      if (!r) return reply.code(404).send({ error: "no_runner" });
+      if (!r) return reply.code(404).send({ error: "no_runner", message: "No runner is connected, so this can't be saved yet. Try again once the runner is back." });
       const at = new Date();
       if (b.feature === "guard") await chooseGuard(db, id, b.run, at);
       else await chooseFence(db, id, b.run, at);
@@ -2580,7 +2602,7 @@ export async function buildApp(opts: AppOptions) {
 
     owner.post("/api/budget-policies", async (req, reply) => {
       const { limitUsd, scopeId, ...rest } = PolicyInput.parse(req.body);
-      if (rest.scopeKind !== "instance" && !scopeId) return reply.code(400).send({ error: "scope_id_required" });
+      if (rest.scopeKind !== "instance" && !scopeId) return reply.code(400).send({ error: "scope_id_required", message: "Choose the agent or project this budget is for." });
       return reply.code(201).send(await funding.createPolicy({ ...rest, scopeId: rest.scopeKind === "instance" ? NIL_UUID : scopeId!, limitMicros: usdToMicros(limitUsd) }));
     });
 
@@ -2845,7 +2867,7 @@ export async function buildApp(opts: AppOptions) {
       const job = await checkQueueSvc.moveToFront(id, ticketId, by, "owner chose Move to front");
       // BOS-1516: a ticket still waiting for a train seat has no job to mark: move it on the train instead.
       const seat = await checkQueueSvc.moveSeatWaiter(id, ticketId, by, "owner chose Move to front");
-      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge train, so there is nothing to move." });
+      if (!job && !seat) return reply.code(409).send({ error: "That merge isn't waiting for a check slot or a place in the merge line, so there is nothing to move." });
       return { ok: true };
     });
 

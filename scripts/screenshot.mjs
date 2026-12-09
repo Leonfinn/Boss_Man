@@ -26,6 +26,7 @@
 // Options: --route R (hash route like "#board/p1", default "#board/p1") | --url U (full URL, skips the local server)
 //          --width N (CSS px, default 1280) --height N (default 900) --ratio N (device pixel ratio, default 1)
 //          --touch (touch + mobile) --full-page --wait SELECTOR (required) --timeout MS (default 20000)
+//          --forced-colours (BOS-3800: emulate Windows High Contrast, Playwright's emulateMedia forcedColors:active)
 //          --out FILE (required) --dist DIR (default apps/web/dist) --api FILE
 //          --click SELECTOR (repeatable: after --wait, each is waited for until visible, within --timeout, then
 //          clicked, in the order given; for a state behind a button, tab or fold, BOS-2547)
@@ -51,7 +52,7 @@ import { addPngText, SCREENSHOT_MARKER_KEY, SCREENSHOT_MARKER_SEEDED } from "./p
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function parseArgs(argv) {
-  const o = { route: "#board/p1", width: 1280, height: 900, ratio: 1, touch: false, fullPage: false, timeout: 20000, dist: join(repoRoot, "apps/web/dist"), clicks: [], keys: [], attach: [] };
+  const o = { route: "#board/p1", width: 1280, height: 900, ratio: 1, touch: false, fullPage: false, forcedColours: false, timeout: 20000, dist: join(repoRoot, "apps/web/dist"), clicks: [], keys: [], attach: [] };
   const num = (k, v) => {
     const n = Number(v);
     if (!Number.isFinite(n) || n <= 0) fail(`${k} needs a positive number, got "${v}"`);
@@ -79,6 +80,7 @@ export function parseArgs(argv) {
     else if (a === "--api") o.api = val();
     else if (a === "--before") o.before = true;
     else if (a === "--touch") o.touch = true;
+    else if (a === "--forced-colours") o.forcedColours = true;
     else if (a === "--full-page") o.fullPage = true;
     else fail(`unknown option ${a}`);
   }
@@ -327,6 +329,8 @@ async function main() {
       target = `http://127.0.0.1:${server.address().port}/${o.route.startsWith("#") ? o.route : `#${o.route.replace(/^\/+/, "")}`}`;
     }
     const page = await browser.newPage({ viewport: { width: o.width, height: o.height }, deviceScaleFactor: o.ratio, hasTouch: o.touch, isMobile: o.touch });
+    // BOS-3800: for a picture of the page with Windows High Contrast on; before the goto, so the first paint is in it.
+    if (o.forcedColours) await page.emulateMedia({ forcedColors: "active" });
     if (!o.url) await page.route("**/api/**", (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(api[new URL(r.request().url()).pathname] ?? {}) }));
     // BOS-3426: an attached picture's address is /api/ticket-images/<id>; answer it with the app's own icon so a thumbnail shows, unless --api has that path.
     if (!o.url) {

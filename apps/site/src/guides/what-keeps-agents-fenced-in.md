@@ -13,7 +13,7 @@ lead: Your agents run commands on your machine, so Boss Man keeps them in. Two l
 Agents never run on your machine directly. Each company's agents work in its **runner**: a separate, locked-down space on the machine that runs Boss Man. The runner:
 
 - has no special system rights, and cannot gain any
-- cannot start or stop other containers, because it has no access to Docker
+- cannot start or stop other programs on your machine that run in Docker
 - sees only its own company's folders, never your machine's files or another company's work
 - gets your keys and passwords (secrets) one run at a time, and only the ones granted to that company or that agent
 
@@ -21,7 +21,7 @@ Inside the runner, two locks do the rest.
 
 ## The agent fence: each agent keeps to its own folders
 
-The agent fence is a limit, set by the Linux kernel, on which files an agent's commands can touch. It covers everything the agent starts: its shell commands, file edits and browsers.
+The agent fence is a limit set by the core of the Linux system (the kernel) on which files an agent's commands can touch. It covers everything the agent starts: its shell commands, file edits and browsers.
 
 An agent **can** change:
 
@@ -38,9 +38,9 @@ An agent **cannot reach**:
 
 - other tasks' folders or other agents' home folders
 - the runner's own key and your company's git login
-- other runs' temporary folders, and the runner's shared temporary folder (`/tmp`)
+- other runs' temporary folders, and the shared temporary folder (`/tmp`)
 
-When the fence refuses something, the agent sees "Permission denied", and Boss Man writes it to the permission log. The fence never asks you anything and does not change which permission cards you get. Permission cards are a separate check: see [Permissions and the CEO-first rule](/guides/permissions).
+When the fence refuses something, the agent sees "Permission denied", and Boss Man writes it to the permission log. The fence never asks you anything and does not change which permission cards you get. Permission cards are a separate check: see [Permissions: who is asked first](/guides/permissions).
 
 ### Where to see it
 
@@ -93,7 +93,7 @@ Your choice is kept for this machine. A new machine or kernel asks again.
 
 ## Which machines give the full fence
 
-Both locks need Linux. The agent fence needs a Linux kernel with Landlock, version 5.19 or newer. A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits.
+Both locks need Linux. The agent fence needs a Linux kernel that has a feature called Landlock, which limits what files a program can touch (version 5.19 or newer). A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits.
 
 | Machine | Agent fence | Network guard |
 |---|---|---|
@@ -102,11 +102,11 @@ Both locks need Linux. The agent fence needs a Linux kernel with Landlock, versi
 | TrueNAS SCALE, or a Proxmox virtual machine | if its kernel has it (see above) | yes |
 | Docker Desktop on a Mac with Apple silicon (preview) | yes | not proven yet |
 | Docker Desktop on Windows (preview) | not tested yet | not proven yet |
-| Proxmox LXC container | not supported yet | usually no |
+| Proxmox LXC container | if its kernel has it | only if it loads; the one-command install sets agents to wait for it |
 | 32-bit ARM, Podman, rootless Docker | not supported yet | not supported yet |
 
 To check your own machine, look at **Settings > Permissions > Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).
 
 ## What the locks don't cover
 
-The locks limit where an agent can go. They don't judge what it does there. An agent with a git token can still push to that repository, and an agent with an API key can still spend on it. Those are covered by reviews, permission cards and spending limits. See [Permissions and the CEO-first rule](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
+The locks limit where an agent can go. They don't judge what it does there. An agent with a git token can still push to that repository, and an agent with an API key can still spend on it. Those are covered by reviews, permission cards and spending limits. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
