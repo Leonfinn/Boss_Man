@@ -14,13 +14,22 @@ on_exit() {
   if ((rc != 0 && rc != 143)) && [[ -z $failed_loud && -n $last_err ]]; then
     echo "FAIL: host-deployer-watch.test.sh stopped (exit $rc) at $last_err"
   fi
-  kill "${srv_pid:-0}" 2>/dev/null || true
+  # test-lines-ok: exit trap cleanup; stub HTTP server may already have exited
+  if [[ -n ${srv_pid:-} ]]; then kill "$srv_pid" 2>/dev/null || true; fi
   rm -rf "$T"
 }
 trap on_exit EXIT
-fail() { failed_loud=1; echo "FAIL: $*"; [[ -z ${DEBUG:-} ]] || { echo "--- DL ---"; cat "$DL" 2>/dev/null || true; echo "--- LOG ---"; cat "$D/deployer.log" 2>/dev/null || true; }; exit 1; }
-has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $(cat "$1" 2>/dev/null))"; }
-hasnt() { ! grep -qF -- "$2" "$1" 2>/dev/null || fail "$1 should not have: $2"; }
+fail() {
+  failed_loud=1
+  echo "FAIL: $*"
+  if [[ -n ${DEBUG:-} ]]; then
+    echo "--- DL ---"; if [[ -f $DL ]]; then cat "$DL"; fi
+    echo "--- LOG ---"; if [[ -f $D/deployer.log ]]; then cat "$D/deployer.log"; fi
+  fi
+  exit 1
+}
+has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2 (has: $([[ -f $1 ]] && cat "$1" || echo "<missing>"))"; }
+hasnt() { [[ ! -f $1 ]] || ! grep -qF -- "$2" "$1" || fail "$1 should not have: $2"; }
 jget() { node -e 'const fs=require("fs");const o=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const p=process.argv[2].split(".");let v=o;for(const k of p)v=v==null?undefined:v[k];process.stdout.write(v===undefined?"undefined":String(v))' "$1" "$2"; }
 
 # --- Local stub HTTP server: /api/ready (control via file), /ntfy/*, /hook, /heartbeat ---
@@ -97,8 +106,8 @@ PORT="$(cat "$W/http.port")"
 # --- Fake git repo + deployer layout ---
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 git init -q --bare -b main "$T/origin.git"
-git clone -q "$T/origin.git" "$T/src" 2>/dev/null || true
-(cd "$T/src" && echo hi >README.md && git add README.md && git commit -q -m init && git push -q -u origin main)
+git init -q -b main "$T/src"
+(cd "$T/src" && git remote add origin "$T/origin.git" && echo hi >README.md && git add README.md && git commit -q -m init && git push -q -u origin main)
 D="$T/deployer"
 mkdir -p "$D/inbox" "$D/outbox" "$D/state" "$D/proxy"
 chmod 700 "$D/state"
@@ -111,6 +120,7 @@ cat >"$T/bin/docker" <<'FAKE'
 set -euo pipefail
 W="${WATCH_WORLD:?}"
 DL="$W/docker.log"
+rd() { [[ -f $1 ]] && cat "$1" || printf '%s' "${2:-}"; }
 echo "docker $*" >>"$DL"
 if [[ -f $W/docker.stuck ]]; then exit 124; fi
 case "${1:-}" in
@@ -125,15 +135,15 @@ case "${1:-}" in
   inspect)
     fmt=""
     if [[ ${2:-} == -f ]]; then fmt=$3; cid=$4; else cid=$2; fi
-    if [[ $cid == "$(cat "$W/ntfy.cid" 2>/dev/null || true)" && $fmt == *NetworkSettings.Networks* ]]; then
-      cat "$W/ntfy.ip" 2>/dev/null || true
+    if [[ $cid == "$(rd "$W/ntfy.cid")" && $fmt == *NetworkSettings.Networks* ]]; then
+      [[ -f $W/ntfy.ip ]] && cat "$W/ntfy.ip" || true
       exit 0
     fi
-    svc="$(cat "$W/svc.$cid" 2>/dev/null || echo "$cid")"
-    run="$(cat "$W/run.$svc" 2>/dev/null || echo false)"
-    health="$(cat "$W/health.$svc" 2>/dev/null || echo none)"
-    exitc="$(cat "$W/exit.$svc" 2>/dev/null || echo 0)"
-    oom="$(cat "$W/oom.$svc" 2>/dev/null || echo false)"
+    svc="$(rd "$W/svc.$cid" "$cid")"
+    run="$(rd "$W/run.$svc" false)"
+    health="$(rd "$W/health.$svc" none)"
+    exitc="$(rd "$W/exit.$svc" 0)"
+    oom="$(rd "$W/oom.$svc" false)"
     if [[ $fmt == "{{.State.Running}} {{if .State.Health}}"* ]]; then
       echo "$run $health"
     elif [[ $fmt == "{{.Id}} {{.State.StartedAt}}"* ]]; then
@@ -170,8 +180,8 @@ case "${1:-}" in
       # Simulate ntfy publish fallback: record env-passed topic/token (redacted verify) and stdin body
       body="$(cat)"
       printf 'EXEC_NTFY topic_ok=%s token_ok=%s title=%s priority=%s body=%s\n' \
-        "$([[ $env_top == "$(cat "$W/ntfy.topic" 2>/dev/null)" ]] && echo yes || echo no)" \
-        "$([[ $env_tok == "$(cat "$W/ntfy.token" 2>/dev/null)" ]] && echo yes || echo no)" \
+        "$([[ $env_top == "$(rd "$W/ntfy.topic")" ]] && echo yes || echo no)" \
+        "$([[ $env_tok == "$(rd "$W/ntfy.token")" ]] && echo yes || echo no)" \
         "${5:-}" "${6:-}" "$body" >>"$W/exec-ntfy.log"
       exit 0
     fi
@@ -183,7 +193,7 @@ case "${1:-}" in
         if [[ ${2:-} == -a ]]; then
           echo "NAME STATUS"
           for s in server-blue server-green server db proxy; do
-            [[ -f $W/cid.$s ]] && echo "$s $([[ $(cat "$W/run.$s" 2>/dev/null) == true ]] && echo Up || echo Exited)"
+            [[ -f $W/cid.$s ]] && echo "$s $([[ $(rd "$W/run.$s") == true ]] && echo Up || echo Exited)"
           done
           exit 0
         fi
@@ -233,7 +243,7 @@ case "${1:-}" in
       exec)
         # compose exec -T <svc> ...
         svc="$3"
-        role="$(cat "$W/role.$svc" 2>/dev/null || echo "")"
+        role="$(rd "$W/role.$svc")"
         if [[ -n $role ]]; then
           printf '{"ok":true,"role":"%s","commit":"%s"}\n' "$role" "$(printf 'a%.0s' $(seq 1 40))"
           exit 0
@@ -418,6 +428,7 @@ old_ts="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
 printf '{"id":"dep-stuck-1","target":"server","result":"running","started":"%s","to_commit":"%s"}\n' "$old_ts" "$(printf 'b%.0s' $(seq 1 40))" >"$D/outbox/status.json"
 tick; tick
 [[ $(grep -c '"watch_deploy_stuck"' "$W/hook.log") == 1 ]] || fail "S4 expected exactly 1 stuck-deploy alert, got: $(cat "$W/hook.log")"
+# test-lines-ok: cleanup of background flock holder that may already have exited
 kill "$lock_pid" 2>/dev/null || true; wait "$lock_pid" 2>/dev/null || true
 
 # Soak stand-aside
@@ -616,9 +627,10 @@ for bad in \
   "NTFY_ALERT_TOPIC='bad/topic'" \
   "HEARTBEAT_URL='not-a-url'"; do
   write_conf "$bad"
-  if WATCH_WORLD="$W" BOSSMAN_DEPLOYER="$D" "$HD" --self-check >/dev/null 2>&1; then
+  if WATCH_WORLD="$W" BOSSMAN_DEPLOYER="$D" "$HD" --self-check >"$T/selfcheck.out" 2>&1; then
     fail "S10 --self-check accepted invalid setting: $bad"
   fi
+  [[ -s $T/selfcheck.out ]] || fail "S10 --self-check failed without message: $bad"
 done
 
 # Evidence rotation & hard size ceiling (< 512 KiB across 2 files)
