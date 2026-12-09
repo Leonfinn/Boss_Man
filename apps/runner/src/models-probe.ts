@@ -10,6 +10,7 @@ import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, opencodeEnv, stderrTail, withoutGitCredentials } from "./session-manager.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
+import { prepareOpencodeConfigHome, reopenOpencodeConfigHome } from "./opencode-config-home.js";
 
 export type ProbedModels = Array<{ value: string; name: string; description: string | null }>;
 
@@ -52,6 +53,18 @@ export async function probeModels(
   Object.assign(env, rest, { DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   // The same OpenCode settings as a run, so the list leaves out models a run can't use (its hosted provider).
   if (agentKind === "opencode") Object.assign(env, opencodeEnv(rest.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, "deny"));
+  // BOS-4044: `opencode acp` + session/new is the first start that ran the 3 to 8+ GB plugin install (BOS-4037). The probe gets
+  // its own config folder in the throwaway home, closed before OpenCode starts; a rebuilt runner's own ~/.config is fresh.
+  const probeXdg = path.join(home, ".config");
+  if (agentKind === "opencode") {
+    try {
+      env.XDG_CONFIG_HOME = probeXdg;
+      prepareOpencodeConfigHome(probeXdg);
+    } catch (err) {
+      rmSync(home, { recursive: true, force: true });
+      throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
+    }
+  }
   const child = spawn(opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));
@@ -89,6 +102,7 @@ export async function probeModels(
     connection.close();
     killGroup(child);
     try {
+      if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
       rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     } catch {
       // A leftover temp folder doesn't change the result.
