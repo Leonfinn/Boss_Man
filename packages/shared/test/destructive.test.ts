@@ -1387,6 +1387,20 @@ describe("a program run in a container or cluster that is only known when it run
     "env A=1 kubectl exec p -- $X",
     "timeout 5 oc exec p -- $X",
     "/usr/bin/kubectl exec p -- $X",
+    // E. bwrap has the same `--` shape as `inside` (infra review round 1).
+    "bwrap --ro-bind / / -- $X -rf /",
+    "bwrap --ro-bind / / -- $X",
+    "bwrap --ro-bind / / -- rm -rf /x",
+    "sudo bwrap --ro-bind / / -- $X",
+    // F. lxc-attach / lxc-execute without `--` (it is optional when the command has no options of its own).
+    "lxc-attach -n c $X",
+    "lxc-attach -n c $X -rf /",
+    "lxc-execute -n c $X",
+    "lxc-attach -n c rm -rf /data",
+    "lxc-execute -n c rm -rf /data",
+    "lxc-attach -n c sh -c 'rm -rf /data'",
+    "echo ok; lxc-attach -n c $X",
+    "sudo lxc-attach -n c $X",
   ])("sends %j to the owner, recommended Deny", (c) => {
     expect(destroys(c), c).toBe(true);
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
@@ -1426,6 +1440,15 @@ describe("a program run in a container or cluster that is only known when it run
     "nerdctl run --rm alpine ls",
     "finch ps",
     "lxc-attach -n c -- ls",
+    "lxc-attach -n c ls",
+    "lxc-attach -n c ls -la /tmp",
+    "lxc-attach -n $C ls",
+    "lxc-attach -n $C -- ls",
+    "lxc-attach -n c",
+    "lxc-execute -n c ls",
+    "bwrap --ro-bind / / -- ls",
+    "bwrap --ro-bind / / -- ls -la",
+    "bwrap --ro-bind $SRC /src -- ls",
     "lxc-ls",
     "docker --tlscacert ca.pem ps",
   ])("leaves %j alone", (c) => {

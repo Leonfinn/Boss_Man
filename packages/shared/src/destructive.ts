@@ -804,7 +804,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           // the program can't be told: judge every position as elsewhere, like docker exec (BOS-571).
           const rest = afterOptions(args);
           rest.forEach((x, i) => {
-            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-"))) return;
+            // After `--` no word is an option's value: `bwrap --ro-bind / / -- $X` runs $X (BOS-4034).
+            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-") && rest[i - 1]!.text !== "--")) return;
             judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
           });
           return;
@@ -1199,8 +1200,10 @@ export function commandRisks(command: string | string[]): Risk[] {
           return;
         }
         if (prog === "lxc-attach" || prog === "lxc-execute") {
+          // `--` is optional when the command has no options of its own (`lxc-attach -n c $X`), so without it the
+          // whole argument list is judged the same way (-n's value is passed over like any option's value).
           const dash = args.findIndex((a) => a.text === "--");
-          if (dash >= 0) inside(args.slice(dash));
+          inside(dash >= 0 ? args.slice(dash) : args);
           return;
         }
         // Other tools that sync a folder to cloud storage and delete what the source lacks (BOS-1064).
