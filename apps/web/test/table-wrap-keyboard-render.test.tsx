@@ -102,11 +102,21 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
         await stubApi(page, api);
         await page.goto(`${server!.resolvedUrls.local[0]}${c.hash}`, { waitUntil: "networkidle" });
         if (c.open) {
-          // Open every closed <details> / the first secret, so the table inside is drawn.
-          await page.evaluate((sel: string) => {
-            if (sel === "details > summary") document.querySelectorAll("details:not([open]) > summary").forEach((s) => (s as HTMLElement).click());
-            else (document.querySelector(sel) as HTMLElement | null)?.click();
-          }, c.open);
+          // Open every closed <details> / the first secret, so the table inside is drawn. The page may not have drawn
+          // the control yet on a slow machine, so open again until it is there; each try only opens what is still closed.
+          const deadline = Date.now() + 20_000;
+          let opened = false;
+          while (!opened && Date.now() < deadline) {
+            await page.evaluate((sel: string) => {
+              if (sel === "details > summary") document.querySelectorAll("details:not([open]) > summary").forEach((s) => (s as HTMLElement).click());
+              else {
+                const b = document.querySelector(sel) as HTMLElement | null;
+                if (b && b.getAttribute("aria-expanded") !== "true") b.click();
+              }
+            }, c.open);
+            opened = await page.evaluate((n: string) => !!document.querySelector(`.table-wrap[aria-label="${n}"]`), c.names[c.names.length - 1]);
+            if (!opened) await page.waitForTimeout(250);
+          }
         }
         for (const name of c.names) {
           try {
