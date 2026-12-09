@@ -77,7 +77,7 @@ export type MergeCheckEnd = { at: number; passed: boolean };
  */
 export function checkEndWords(end: MergeCheckEnd): string {
   const at = new Date(end.at).toISOString().slice(11, 16);
-  return end.passed ? `its check passed at ${at}` : `its check failed at ${at}; waiting on the seat ahead before it is retried or restacked`;
+  return end.passed ? `its check passed at ${at}` : `its check failed at ${at}; waiting on the merge ahead of it before it is retried or restacked`;
 }
 
 /**

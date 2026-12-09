@@ -13,7 +13,7 @@ describe("ciWaitLabel (BOS-2137)", () => {
     const at = Date.parse("2026-12-08T21:42:27Z");
     expect(ciWaitLabel({ minutes: 5, waiting: [], checkEnd: { at, passed: true } })).toBe("waiting for GitHub CI on its merge copy, 5 min so far (its check passed at 21:42)");
     expect(ciWaitLabel({ minutes: 5, waiting: [], checkEnd: { at, passed: false } })).toBe(
-      "waiting for GitHub CI on its merge copy, 5 min so far (its check failed at 21:42; waiting on the seat ahead before it is retried or restacked)",
+      "waiting for GitHub CI on its merge copy, 5 min so far (its check failed at 21:42; waiting on the merge ahead of it before it is retried or restacked)",
     );
   });
 

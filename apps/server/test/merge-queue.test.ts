@@ -638,7 +638,7 @@ describe("merge queue screen in server mode (BOS-597)", () => {
       };
       await c.db.insert(checkJobs).values({ ...job, state: "failed", endedAt: new Date("2026-12-08T21:42:27Z") } as never);
       const failed = await labelNow();
-      expect(failed).toContain("its check failed at 21:42; waiting on the seat ahead before it is retried or restacked");
+      expect(failed).toContain("its check failed at 21:42; waiting on the merge ahead of it before it is retried or restacked");
       expect(failed).not.toMatch(/passed/);
       // A later cancelled check (superseded) is neither: the clause is left out rather than naming a pass.
       await c.db.insert(checkJobs).values({ ...job, state: "cancelled", endedAt: new Date("2026-12-08T21:50:00Z") } as never);

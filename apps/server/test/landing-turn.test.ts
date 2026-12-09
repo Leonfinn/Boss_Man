@@ -200,7 +200,7 @@ describe("mergeState waiting on GitHub CI (BOS-2605)", () => {
   it("never says passed for a check that failed (BOS-4023: BOS-4010 on 8 Dec, check failed 21:42, seat waiting on the seat ahead)", () => {
     const since = Date.parse("2026-12-08T22:11:00Z");
     const failed = Date.parse("2026-12-08T21:42:27Z");
-    const want = "waiting for GitHub CI since 22:11 UTC (its check failed at 21:42; waiting on the seat ahead before it is retried or restacked)";
+    const want = "waiting for GitHub CI since 22:11 UTC (its check failed at 21:42; waiting on the merge ahead of it before it is retried or restacked)";
     expect(ciPhaseWords(since, { at: failed, passed: false })).toBe(want);
     expect(holderPhase({ ...(ctx({ ci: since }) as object), landings: new Map(), phases: new Map() } as never, "a", { at: failed, passed: false })).toBe(want);
     expect(want).not.toMatch(/passed/);
