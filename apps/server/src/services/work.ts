@@ -392,15 +392,20 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           .filter((d) => !signoffs.has(d.id) && !hiddenCards.has(d.id))
           .map((d) => [d.id, d.question] as const),
       );
+      // BOS-3636: a blocker from another project is loaded by id (in byId) but has no row on this board, so the review-lane
+      // sets below would miss it and its label would fall back to the stored state ("in review") even when approved and held.
+      // Include those cross-project review blockers so the lane signals cover them the same way as a blocker on this board.
+      const offBoardReview = [...byId.values()].filter((t) => t.systemState === "review" && !sent.has(t.id)).map((t) => t.id);
       // A review no agent could take (the CEO did the work and nobody else can review it) waits on the owner too.
       const inReview = rows.filter((r) => r.t.systemState === "review").map((r) => r.t.id);
+      const inReviewAny = [...inReview, ...offBoardReview];
       const unreviewed = new Set(
-        (inReview.length ? await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReview), eq(reviewRequests.status, "pending"), isNull(reviewRequests.reviewerAgentId))) : []).map((r) => r.ticketId),
+        (inReviewAny.length ? await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReviewAny), eq(reviewRequests.status, "pending"), isNull(reviewRequests.reviewerAgentId))) : []).map((r) => r.ticketId),
       );
       // A ticket in review with no open review at all (none pending or approved, no sign-off decision, no pull request) has nobody to approve it, so it is the owner's too.
       // An approved request means the ticket is landing (a background merge, or a pull request waiting on CI), which is not the owner's to act on.
       const pendingAny = new Set(
-        (inReview.length ? await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReview), inArray(reviewRequests.status, ["pending", "approved"]))) : []).map((r) => r.ticketId),
+        (inReviewAny.length ? await db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReviewAny), inArray(reviewRequests.status, ["pending", "approved"]))) : []).map((r) => r.ticketId),
       );
       // DR-021: the owner's lane follows the derived sign-off state, card or not. "Approved with no open card"
       // used to read as landing, so a ticket whose card was lost vanished from Your review (BOS-494).
@@ -410,9 +415,17 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const d = await derivedSignoff(db, r.t);
         if (d.state === "waiting") signoffWaiting.set(r.t.id, d.reviewer);
       }
-      const withPr = new Set(rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id));
+      // BOS-3636: a cross-project blocker's sign-off still makes it "waiting for you", so its label says so too.
+      for (const id of offBoardReview) {
+        if (signoffWaiting.has(id)) continue;
+        const t = byId.get(id);
+        if (!t) continue;
+        const d = await derivedSignoff(db, t);
+        if (d.state === "waiting") signoffWaiting.set(t.id, d.reviewer);
+      }
+      const withPr = new Set([...rows.filter((r) => r.t.pullRequestUrl).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.pullRequestUrl)]);
       // BOS-1906: a ticket "Being checked" has no review open on purpose; it is not the owner's until its check has passed.
-      const beingChecked = new Set(rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id));
+      const beingChecked = new Set([...rows.filter((r) => r.t.systemState === "review" && r.t.checkHoldAt).map((r) => r.t.id), ...offBoardReview.filter((id) => byId.get(id)?.checkHoldAt)]);
       // BOS-1910: the watchdog's open flag per ticket is the "Looks stuck" verdict (the same flag that goes to the Scrum Master).
       const flagIds = rows.filter((r) => r.t.systemState !== "done" && r.t.systemState !== "backlog").map((r) => r.t.id);
       const stuckFlags = new Map<string, StuckFlag>();
@@ -452,7 +465,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         const q = await checkQueue(db).status(p.companyId);
         for (const j of [...q.running, ...q.queued]) if (inProgressIds.has(j.ticketId) && j.kind === "pre_review") ownCheck.add(j.ticketId);
       }
-      for (const id of inReview) if (!beingChecked.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
+      for (const id of inReviewAny) if (!beingChecked.has(id) && !pendingAny.has(id) && !withPr.has(id) && !signoffWaiting.has(id) && !deps.some((d) => d.blockedTicketId === id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))) unreviewed.add(id);
       // Who is running on each ticket right now, so a card can show live work. A run counts for a
       // ticket when it is on it, was about it without being on it (a nudge that named it), or a
       // wake's note names it (a review wake can list several tickets in one run). Chat runs don't.
@@ -513,9 +526,9 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const waits = await reviewWaits(db, inReview);
       // Approved by every reviewer, so only the merge is left (BOS-667): the board shows these apart from
       // tickets still waiting on a reviewer, so a long merge line doesn't read as a reviewer shortage.
-      const passed = await passedReviewTickets(db, inReview);
+      const passed = await passedReviewTickets(db, inReviewAny);
       const holds = new Map<string, HoldView>();
-      for (const id of await heldTicketIds(db, inReview)) {
+      for (const id of await heldTicketIds(db, inReviewAny)) {
         const v = await holdView(db, id);
         if (v) holds.set(id, v);
       }
@@ -593,8 +606,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const queuedBehind = readyRows.length ? await queuedBehindByTicket(db, readyRows, prefixRow?.prefix, (await readWipLimits(db)).agent) : new Map<string, string[]>();
       const updateCards = rows.some((r) => r.t.goLiveWait && r.t.systemState !== "done") ? await openUpdateCards(db, p.companyId) : { server: null, runner: null };
       // BOS-3636: the Board lane signals for any ticket (on this board or a blocker from elsewhere), so a blocker's
-      // label uses the same rule that picks its own lane. Signals the sets don't cover (another project's ticket) fall
-      // back to its stored state.
+      // label uses the same rule that picks its own lane. A cross-project review blocker is folded into the sets above
+      // (inReviewAny), so "approved, waiting to merge" and "being checked" hold for it too.
       const laneSignals = (t: typeof tickets.$inferSelect) => {
         const waitingDecisionId = t.systemState === "review" ? (deps.find((d) => d.blockedTicketId === t.id && d.blockerDecisionId && signoffs.has(d.blockerDecisionId))?.blockerDecisionId ?? null) : null;
         // A sign-off still open on a ticket no longer in review (moved, blocked) must not vanish from the owner's lane.
