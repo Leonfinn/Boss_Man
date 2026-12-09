@@ -87,6 +87,7 @@ const read = () => {
       lineHeight,
       titleCut: title.scrollWidth > title.clientWidth,
       titleWidth: title.getBoundingClientRect().width,
+      titleFontSize: parseFloat(getComputedStyle(title).fontSize),
       untilOneLine: until ? oneLine(until) : null,
       untilWhole: until ? until.scrollWidth <= until.clientWidth + 0.5 : null,
       tagOneLine: oneLine(tag),
@@ -132,11 +133,14 @@ describe.skipIf(!browser)("ticket page Related > Waits on rows in a real browser
         expect(block.hoverTitle).toBe(blocks[0]!.title);
         // The long titles are cut with "…" rather than pushing the chips out, and still show more than a letter
         // or two (the first fix left "C…" beside a visible "until merged"); not on the phone's wide column.
+        // The room is counted in the title's font size, not pixels: the font stack falls back to whatever the
+        // machine has, and GitHub's wider fallback font gave the "until done" title 32.6 px (2.3 em) where the
+        // runner's gave over 40 px. 2 em is two letters and the "…" in a wide font; "C…" is about 1.4 em.
         if (d.name !== "phone-390") {
           expect(merged.titleCut).toBe(true);
           expect(done.titleCut).toBe(true);
-          expect(merged.titleWidth).toBeGreaterThan(60);
-          expect(done.titleWidth).toBeGreaterThan(40);
+          expect(merged.titleWidth).toBeGreaterThan(merged.titleFontSize * 4);
+          expect(done.titleWidth).toBeGreaterThan(done.titleFontSize * 2);
         }
         const path = await shotPath(d.name);
         if (path) await page.screenshot({ path, fullPage: true });
