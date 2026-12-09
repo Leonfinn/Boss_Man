@@ -8,7 +8,8 @@ import { RISK_TIERS, riskOf, ruleFor, type RiskTier } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, reviewHolds, reviewRequests, ticketDependencies, ticketReviews, tickets } from "../db/schema.js";
 import { APPROVE_MERGE, supersedeSignoffs } from "./decisions.js";
-import { evaluate, latestRows } from "./review-kinds.js";import { effectivePolicy } from "./review-policy.js";
+import { evaluate, latestRows } from "./review-kinds.js";
+import { effectivePolicy } from "./review-policy.js";
 import { addTicketDependency } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
 import { record } from "./activity.js";
@@ -302,6 +303,41 @@ export async function sweepMissingSignoffs(db: Db, tellCeo?: (companyId: string,
 }
 
 /**
+ * BOS-4024: the review kinds the owner holds on a ticket's newest round, because no agent could take them (a pending
+ * review with no reviewer). Empty when every open review has an agent. A ticket with nothing to sign off returns none.
+ */
+export async function ownerHeldReviewKinds(db: Db, ticketId: string): Promise<string[]> {
+  return (await latestRows(db, ticketId)).filter((r) => r.status === "pending" && !r.reviewerAgentId).map((r) => r.kind);
+}
+
+/**
+ * BOS-4024: the owner's one approval settles every review kind they hold. Marks each of the newest round's pending
+ * owner-held reviews approved, so the reviews pass and the merge goes through on that one press; a reply is then
+ * not needed from a card that doesn't exist. Returns the kinds it settled.
+ */
+export async function settleOwnerHeldReviews(db: Db, ticketId: string, at: Date = new Date()): Promise<string[]> {
+  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "pending" && !r.reviewerAgentId);
+  if (!rows.length) return [];
+  for (const r of rows) await db.update(reviewRequests).set({ status: "approved", decidedAt: at, notes: r.notes ?? "Approved by the owner on the ticket's card (no agent could take this review)." }).where(eq(reviewRequests.id, r.id));
+  // The owner's approval is also the sign-off (DR-013): record it as the ticket's newest review verdict, so a ticket
+  // with no commit (no code repo) derives "signed off" and lands on this one press instead of asking again. Only once
+  // every review is settled: an agent's review still open is that reviewer's wait, never signed off ahead of it.
+  const after = await latestRows(db, ticketId);
+  if (after.length && after.every((r) => r.status === "approved" || r.status === "overruled")) await db.insert(ticketReviews).values({ ticketId, reviewer: "the owner", verdict: "approved", createdAt: at });
+  return rows.map((r) => r.kind);
+}
+
+/** BOS-4024: "the code and security reviews", "the security review". Used to build the card's sentence. */
+function ownerReviewsList(kinds: string[]): string {
+  return kinds.length === 1 ? `the ${kinds[0]} review` : `the ${kinds.slice(0, -1).join(", ")} and ${kinds[kinds.length - 1]} reviews`;
+}
+
+/** BOS-4024: "Approves the code and security reviews", or null when the owner holds none. Used on the card and in notes. */
+export function ownerReviewsPhrase(kinds: string[]): string | null {
+  return kinds.length ? `Approves ${ownerReviewsList(kinds)}` : null;
+}
+
+/**
  * BOS-2582 (DR-021 amended): a ticket in review that no agent can review is the owner's, and an owner task always has a
  * card. This raises the one card for it (the same "Merge it, or send it back?" kind: "Approve and merge" lands it as the
  * owner, "Send it back" sends it back), when the board would show it as "No agent can review this" and nothing else holds
@@ -346,14 +382,18 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
   // BOS-3875: say which rule left each listed reviewer out (pickFromList records it as the review's fallback note).
   const [fb] = await db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "review_fallback"))).orderBy(desc(activity.at)).limit(1);
   const why = fb ? ` Why: ${fb.summary}.` : "";
+  // BOS-4024: name every review kind the owner holds, so one approval settles them all and the card says what it covers.
+  const kinds = await ownerHeldReviewKinds(db, t.id);
+  const settles = ownerReviewsPhrase(kinds);
+  const which = settles ? ` Your one approval also approves ${ownerReviewsList(kinds)}.` : "";
   const id = await raiseSignoffCard(db, t, {
     reviewer: "the owner",
     reviewerAgentId: null,
     head,
-    question: `Merge "${t.title}"? No agent can review it, so it is yours to approve.${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${APPROVE_MERGE}" to land it, or "Send it back".`,
+    question: `Merge "${t.title}"? No agent can review it, so it is yours to approve.${which}${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${APPROVE_MERGE}" to land it, or "Send it back".`,
     clearWhen: [{ kind: "noReviewerGone", ticketId: t.id }],
   });
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_restored", summary: "No agent can review this ticket, so Boss Man raised a card for the owner to approve it or send it back." });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_restored", summary: `No agent can review this ticket, so Boss Man raised a card for the owner to approve it or send it back.${settles ? ` ${settles}.` : ""}` });
   return id;
 }
 

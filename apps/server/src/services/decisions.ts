@@ -4216,8 +4216,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
-        else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
+        if (answer === APPROVE_MERGE) {
+          // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
+          // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
+          // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
+          const { settleOwnerHeldReviews } = await import("./signoff.js");
+          await settleOwnerHeldReviews(db, ctx.ticketId, now());
+          await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
+        } else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
       } else if (ctx.type === "check_stuck") {
         if (answer === CHECK_SEND_BACK) await loopHooks?.sendBack(ctx.ticketId, `The review was approved, but ${ctx.command ? `the check \`${ctx.command}\`` : "the merge"} couldn't finish, so the ticket can't be merged yet. Fix it, then move the ticket back to review.\n\nLast output:\n${ctx.output}`, "the owner");
         else

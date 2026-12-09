@@ -14,7 +14,7 @@ import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
+import { derivedSignoff, openSignoffCard, ownerHeldReviewKinds, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
@@ -688,7 +688,17 @@ export async function requireSignoff(this: ReviewSelf, ctx: ReviewCtx, t: typeof
     await restoreSignoffCard(db, t, "a merge was about to start without it", head || null, because);
     throw new SignoffPendingError();
   }
-  if (d.state === "reviews_pending") throw new ReviewError(409, "This ticket needs the owner's sign-off and its reviews aren't all in, so it wasn't merged.");
+  if (d.state === "reviews_pending") {
+    // BOS-4024: when the only reviews still open are ones no agent could take (held by the owner), this is the owner's
+    // wait, not a gate fault: raise the one card they need and treat it as a sign-off wait. Otherwise a merge attempt
+    // raised a fresh retry card and a "merges keep failing" alert each time, with no card to answer the review itself.
+    const pending = (await latestRows(db, t.id)).filter((r) => r.status === "pending");
+    if (pending.length && pending.every((r) => !r.reviewerAgentId)) {
+      await restoreNoReviewerCard(db, t, new Date(), async () => head || null);
+      throw new SignoffPendingError();
+    }
+    throw new ReviewError(409, "This ticket needs the owner's sign-off and its reviews aren't all in, so it wasn't merged.");
+  }
   // Signed off, but for another commit: the code changed after the owner approved it.
   throw new ReviewError(409, `The owner signed off commit ${d.head!.slice(0, 8)}, but ${head!.slice(0, 8)} would merge, so nothing was merged. It needs a new review and sign-off.`);
 }
