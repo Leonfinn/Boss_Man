@@ -28,11 +28,13 @@ export type OpencodeConfigHomeResult = {
 
 /**
  * Makes `<xdgConfigHome>/opencode` exist as a real folder the agent program cannot write to.
- * `xdgConfigHome` must already be a real folder (the caller makes the agent's home folders through real folders only).
+ * `xdgConfigHome` is made when it is missing (a fresh or rebuilt runner has no `/home/node/.config`, and OpenCode would
+ * then make `opencode` under it open); when it is there, the caller has already made it through real folders only.
  * The agent owns its home and could have left a link where the folder should be: chmod follows links, so a link
  * is removed (never what it points at) and the folder made new, so the runner never changes a mode elsewhere.
  */
 export function prepareOpencodeConfigHome(xdgConfigHome: string, opts: { isRoot?: boolean } = {}): OpencodeConfigHomeResult {
+  mkdirSync(xdgConfigHome, { recursive: true });
   const dir = path.join(xdgConfigHome, "opencode");
   const st = lstatSync(dir, { throwIfNoEntry: false });
   let before: OpencodeConfigHomeResult["before"] = "existing";
@@ -46,4 +48,13 @@ export function prepareOpencodeConfigHome(xdgConfigHome: string, opts: { isRoot?
   chmodSync(dir, 0o555);
   const isRoot = opts.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
   return { dir, before, closed: !isRoot };
+}
+
+/** Undoes the close so a folder the runner owns (a probe's throwaway home) can be emptied and removed. Never throws. */
+export function reopenOpencodeConfigHome(xdgConfigHome: string): void {
+  try {
+    chmodSync(path.join(xdgConfigHome, "opencode"), 0o755);
+  } catch {
+    // Nothing there to reopen.
+  }
 }

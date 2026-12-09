@@ -58,6 +58,10 @@ in 4 starts, still climbing at 5.0, 5.0 and 8.0 GB in 3 more).
   `--load <session id>` with `--data` and `--cwd` (reopen a stored session), `--idle`, `--settle`. The header of `soak.mjs` lists them all.
 - To delete an agent's whole home on a runner, open its config folder first (`chmod 755 <agent home>/.config/opencode`):
   the runner closes it, and a folder that is not writable cannot be emptied.
+- Every place the runner starts OpenCode closes the config folder first: an agent run (fenced: the agent's home; unfenced:
+  `$XDG_CONFIG_HOME` or `~/.config`, made when it is missing, as on a rebuilt runner), the model probe (its own throwaway
+  home, removed after) and the hourly session prune (`<runner-data>/opencode-prune/config`). A new place that starts OpenCode
+  must do the same (`prepareOpencodeConfigHome`).
 
 ## Project `.opencode` folders
 

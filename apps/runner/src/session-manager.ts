@@ -1357,7 +1357,8 @@ export class SessionManager {
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
       const xdg = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : null);
-      if (xdg && existsSync(xdg)) {
+      // No existsSync: a fresh or rebuilt runner has no .config yet, and OpenCode would make its folder open (prepare makes the parent).
+      if (xdg) {
         try {
           this.closeOpencodeConfigHome(xdg);
         } catch (err) {
