@@ -15,7 +15,8 @@ import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
 import { Journal } from "./journal.js";
-import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
+import type { OpencodeDatabaseReport } from "@boss-man/shared";
+import { DEFAULT_VACUUM_TIMEOUT_MS, inspectOpencodeDatabases, keepDaysFrom, maxDbBytesFrom, opencodeDataHomes, pruneOpencodeSessions, type OpencodePruneFailureState } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
 import { SessionManager } from "./session-manager.js";
@@ -223,10 +224,18 @@ let lastDiskReport: Awaited<ReturnType<typeof workspaces.housekeeping>> | null =
 /** The report with the volume's free space, measured now. */
 // BOS-3455: the whole size of the folders this runner keeps on the host's disk, measured every few hours in the background.
 const folderSizes = folderMeter({ paths: folderPaths(env, workspacesRoot, dataDir) });
+// BOS-4049: per-database OpenCode sizes, session counts, oldest session ages and consecutive prune failures.
+let lastOpencodeDatabases: OpencodeDatabaseReport[] | undefined;
 const withFreeSpace = (report: NonNullable<typeof lastDiskReport>) => {
   const space = diskGuard.read();
   const folders = folderSizes.peek();
-  return { ...report, ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}), ...(folders ? { folders } : {}), holding: diskGuard.hold() !== null };
+  return {
+    ...report,
+    ...(space ? { freeBytes: space.freeBytes, totalBytes: space.totalBytes } : {}),
+    ...(folders ? { folders } : {}),
+    ...(lastOpencodeDatabases ? { opencodeDatabases: lastOpencodeDatabases } : {}),
+    holding: diskGuard.hold() !== null,
+  };
 };
 const housekeeping = async () => {
   try {
@@ -245,30 +254,40 @@ setInterval(() => {
   if (lastDiskReport && diskGuard.state() !== "ok") connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
 }, 5 * 60_000).unref();
 
-// OpenCode never deletes its old sessions (BOS-616): drop ones untouched for
-// BOSSMAN_OPENCODE_SESSION_DAYS (default 14, 0 = off), 50 per database per pass, then give the
+// OpenCode never deletes its old sessions (BOS-616, BOS-4049): drop ones untouched for
+// BOSSMAN_OPENCODE_SESSION_DAYS (default 3, 0 = off) and cap each database at
+// BOSSMAN_OPENCODE_MAX_DB_GB (default 10 GB, 0 = off), 50 per database per pass, then give the
 // space back (one VACUUM per database while no OpenCode run is live, small steps after that).
 // Each database is backed up and checked into runner-data/opencode-prune before its first delete.
 const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
+const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
+const opencodeFailures: OpencodePruneFailureState = new Map();
 let pruning = false;
 const pruneOpencode = async () => {
-  if (pruning || opencodeKeepDays <= 0) return;
+  if (pruning) return;
   pruning = true;
   try {
     const agentsRoot = path.join(dataDir, "agents");
-    const r = await pruneOpencodeSessions({
-      keepDays: opencodeKeepDays,
-      dataHomes: opencodeDataHomes(env, agentsRoot),
-      agentsRoot,
-      stateDir: path.join(dataDir, "opencode-prune"),
-      activeSessionIds: () => sessions.activeSessionIds(),
-      // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
-      whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
-      onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
-      log,
-    });
-    if (r.deleted || r.failed || r.reclaimedBytes > 0)
-      log(`OpenCode sessions older than ${opencodeKeepDays} days: ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+    const dataHomes = opencodeDataHomes(env, agentsRoot);
+    if (opencodeKeepDays > 0) {
+      const r = await pruneOpencodeSessions({
+        keepDays: opencodeKeepDays,
+        maxDbBytes: opencodeMaxDbBytes,
+        dataHomes,
+        agentsRoot,
+        stateDir: path.join(dataDir, "opencode-prune"),
+        activeSessionIds: () => sessions.activeSessionIds(),
+        // The prune kills its VACUUM at 30 minutes (BOS-622); the hold lets go 5 minutes later whatever happens.
+        whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
+        onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
+        failureCounts: opencodeFailures,
+        log,
+      });
+      if (r.deleted || r.failed || r.reclaimedBytes > 0)
+        log(`OpenCode sessions older than ${opencodeKeepDays} days: ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+    }
+    lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
+    if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
   } catch (err) {
     log(`OpenCode session prune failed: ${(err as Error).message}`);
   } finally {

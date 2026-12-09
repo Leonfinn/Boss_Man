@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, decisions, runners, tickets } from "../src/db/schema.js";
+import { activity, agents, companies, decisions, runners, settings, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -31,12 +31,19 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
   const ticket = async (title: string) => (await req("POST", `/api/projects/${project.id}/tickets`, { title })).json() as { id: string };
   let seq = 0;
-  const report = async (tickets: Array<{ ticketId: string; bytes: number }>, extra = 0, space: { freeBytes: number; totalBytes: number; holding?: boolean } = { freeBytes: 0, totalBytes: 0 }, folders?: Extract<RunnerEvent, { type: "runner.disk" }>["folders"]) => {
+  const report = async (
+    tickets: Array<{ ticketId: string; bytes: number }>,
+    extra = 0,
+    space: { freeBytes: number; totalBytes: number; holding?: boolean } = { freeBytes: 0, totalBytes: 0 },
+    folders?: Extract<RunnerEvent, { type: "runner.disk" }>["folders"],
+    opencodeDatabases?: Extract<RunnerEvent, { type: "runner.disk" }>["opencodeDatabases"],
+  ) => {
     const event: RunnerEvent = {
       type: "runner.disk",
       // An old runner sends no free-space figures at all (totalBytes 0 here is left out).
       ...(space.totalBytes > 0 ? space : {}),
       ...(folders ? { folders } : {}),
+      ...(opencodeDatabases ? { opencodeDatabases } : {}),
       usedBytes: tickets.reduce((a, t) => a + t.bytes, 0) + extra,
       tickets: tickets.map((t) => ({ ...t, projectId: project.id })),
       repos: [{ projectId: project.id, bytes: extra }],
@@ -155,5 +162,45 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await c.report([{ ticketId: theirs.id, bytes: 100 }]);
     expect(c.sent).toEqual([]);
     expect((await c.db.select().from(companies).where(eq(companies.id, other.id)))[0]!.diskCapBytes).toBeNull();
+  });
+
+  it("persists per-database OpenCode readings and alerts once a day over 10 GB or on two consecutive prune failures (BOS-4049)", async () => {
+    const c = (ctx = await setup());
+    const agentId = randomUUID();
+    await c.db.insert(agents).values({
+      id: agentId,
+      companyId: c.company.id,
+      name: "Busy Developer",
+      role: "worker",
+      agentKind: "opencode",
+    });
+    const cards = () => c.db.select().from(decisions).where(eq(decisions.kind, "question"));
+
+    // Under 10 GB and only 1 failure: saved to settings, no owner card yet.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, [
+      { agentId, bytes: 6 * GB, sessions: 120, oldestSessionAgeMs: 3 * DAY, consecutiveFailures: 1, lastFailure: "database is locked" },
+    ]);
+    const [saved] = await c.db.select().from(settings).where(eq(settings.key, `opencode_dbs:${c.runnerRow.id}`));
+    expect(saved?.value).toMatchObject({
+      databases: [{ agentId, bytes: 6 * GB, sessions: 120, oldestSessionAgeMs: 3 * DAY, consecutiveFailures: 1 }],
+    });
+    expect(await cards()).toHaveLength(0);
+
+    // Over 10 GB AND 2 consecutive failures: raises one over-cap card and one prune-failure card, naming the agent.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, [
+      { agentId, bytes: 12.5 * GB, sessions: 300, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 2, lastFailure: "database is locked" },
+      { agentId: null, bytes: 1.5 * GB, sessions: 40, oldestSessionAgeMs: 2 * DAY, consecutiveFailures: 0 },
+    ]);
+    // Same day repeat adds no duplicates.
+    await c.report([], 0, { freeBytes: 0, totalBytes: 0 }, undefined, [
+      { agentId, bytes: 13 * GB, sessions: 310, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 3, lastFailure: "database is locked" },
+    ]);
+    const rows = await cards();
+    expect(rows).toHaveLength(2);
+    const capCard = rows.find((r) => r.dedupeKey?.startsWith("opencode-db-cap:"));
+    const failCard = rows.find((r) => r.dedupeKey?.startsWith("opencode-prune-fail:"));
+    expect(capCard?.question).toContain("Busy Developer (12.5 GB, 300 sessions, oldest 4.0 days old)");
+    expect(capCard?.question).toContain("14.0 GB across 2 databases in all");
+    expect(failCard?.question).toContain("Busy Developer (2 passes in a row: database is locked)");
   });
 });
