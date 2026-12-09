@@ -15,7 +15,7 @@ export function boardCardFields(t: typeof tickets.$inferSelect) {
   // BOS-3106: blockedUntil only when set (a null on every card would push the refresh past its size budget); the Board groups Blocked by it.
   return { id, number, title, systemState, outcome, columnId, assigneeAgentId, assignedToOwner, branch, risk, size, planFirst, planApprovedAt, featureId, lastActivityAt, stateChangedAt, urgent, urgentByOwner, recurring, watchingFor, watchUntil, mergeCommit, ...(blockedUntil ? { blockedUntil: blockedUntil.toISOString() } : {}), ...(watchTrigger ? { watchTrigger } : {}), ...(recurSchedule ? { recurSchedule: recurSchedule as RecurSchedule, recurNextAt: recurNextAt?.toISOString() ?? null, recurPaused } : {}) };
 }
-import { addsUsabilityCriterion, watchEndsAt, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
+import { addsUsabilityCriterion, boardWatchEnd, withUsabilityCriterion,columnProblems, withWatchingColumn, DEFAULT_COLUMNS, type GoLiveWait, effectiveDueDate, planFirstByDefault, readCriteria, nextRecurDue, type RecurSchedule, type ColumnSpec, type RiskTier, type Criterion, type SystemState, type TaskSize } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { boardBuildsFor, type BoardBuild } from "./board-build.js";
 import { record } from "./activity.js";
@@ -657,11 +657,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
           return parent?.systemState === "watching" ? { countedWithParent: true as const } : {};
         })(),
-        // BOS-3119: also on a split-out check ticket, so its card names its watch end beside what it waits for.
-        watchEndsAt: (() => {
-          const parent = t.checksTicketId ? byId.get(t.checksTicketId) : undefined;
-          return (t.mergeCommit ? watchEndsAt(t) : parent?.mergeCommit ? watchEndsAt(parent) : undefined)?.toISOString() ?? null;
-        })(),
+        // BOS-3119 / BOS-3949: also on a split-out check ticket, shared with the tickets MCP tool (boardWatchEnd) so Board and agents can't disagree.
+        watchEndsAt: boardWatchEnd(t, t.checksTicketId ? byId.get(t.checksTicketId) : undefined).endsAt?.toISOString() ?? null,
         // BOS-1910: null for Being checked, Merged watching (before its date) and Next up, whatever the watchdog holds.
         looksStuck: looksStuck(
           stuckFlags.get(t.id),

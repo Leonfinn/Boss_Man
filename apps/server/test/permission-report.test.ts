@@ -5,9 +5,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, decisions } from "../src/db/schema.js";
+import { agents, decisions, permissionDecisions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { formatPermissionReport, groupCards, permissionReport, routeOf, type CardRow } from "../src/services/permission-report.js";
+import { PERMISSION_REPORT_LIST_MAX_ROWS, formatPermissionReport, groupCards, listCards, permissionReport, routeOf, type CardRow } from "../src/services/permission-report.js";
 
 const T0 = new Date("2026-11-14T16:00:00Z");
 const row = (over: Partial<CardRow> & { ctx?: Record<string, unknown> }): CardRow => ({
@@ -33,6 +33,44 @@ describe("groupCards", () => {
     // Newest card is the example; it is still open, so no wait time.
     expect(g.example).toMatchObject({ at: "2026-11-14T17:05:00.000Z", waitMinutes: null, status: "open", agent: "Ann", ticket: "EX-1", company: "Example Co" });
     expect(r.groups[1]!.example.waitMinutes).toBe(1.5);
+  });
+
+  // BOS-3900: a week's review judges each card, not one example per rule group.
+  it("lists every card of one rule group, newest first, when the group has more than 3 different ownerWhy lines", () => {
+    const rows = [0, 1, 2, 3, 4].map((i) => row({
+      id: `card-${i}-full-id`, createdAt: new Date(T0.getTime() + i * 60_000), answeredAt: new Date(T0.getTime() + i * 60_000 + 90_000), answeredBy: i === 0 ? "owner" : null,
+      ctx: { explain: { title: `Ann wants to run command ${i}`, summary: "Deletes files.", ownerWhy: `Sent to you because reason ${i}.`, command: "rm -rf SECRET_PATH" } },
+    }));
+    const r = { ...groupCards(rows, T0, T0, 48), ...listCards(rows) };
+    expect(r.groups).toHaveLength(1);
+    expect(r.groups[0]!.ownerWhy).toHaveLength(3); // the group view still keeps only 3
+    expect(r.list.map((c) => c.cardId)).toEqual(["card-4-full-id", "card-3-full-id", "card-2-full-id", "card-1-full-id", "card-0-full-id"]);
+    expect(r.list.map((c) => c.ownerWhy)).toEqual([4, 3, 2, 1, 0].map((i) => `Sent to you because reason ${i}.`));
+    expect(r.list[0]).toMatchObject({ agent: "Ann", ticket: "EX-1", company: "Example Co", rule: "destructive-guard", route: "direct", waitMinutes: 1.5, answer: "Allow once", answeredBy: null, what: "Ann wants to run command 4. Deletes files." });
+    expect(r.list[4]!.answeredBy).toBe("owner");
+    expect(r.listOmitted).toBe(0);
+    const text = formatPermissionReport(r);
+    for (let i = 0; i < 5; i++) expect(text).toContain(`card card-${i}-full-id /`);
+    expect(JSON.stringify(r)).not.toContain("SECRET_PATH");
+    expect(text).not.toContain("SECRET_PATH");
+  });
+
+  it("cuts a long list at the row cap, keeps the newest, and says how many were left out", () => {
+    expect(PERMISSION_REPORT_LIST_MAX_ROWS).toBe(300);
+    const rows = [0, 1, 2, 3, 4].map((i) => row({ id: `card-${i}`, createdAt: new Date(T0.getTime() + i * 60_000) }));
+    const cut = listCards(rows, 3);
+    expect(cut.list.map((c) => c.cardId)).toEqual(["card-4", "card-3", "card-2"]);
+    expect(cut.listOmitted).toBe(2);
+    expect(formatPermissionReport({ ...groupCards(rows, T0, T0, 48), ...cut })).toContain("(3 of 5; 2 older cards left out by the 300-row cap)");
+    const big = listCards(Array.from({ length: PERMISSION_REPORT_LIST_MAX_ROWS + 25 }, (_, i) => row({ id: `c${i}`, createdAt: new Date(T0.getTime() + i * 1000) })));
+    expect(big.list).toHaveLength(PERMISSION_REPORT_LIST_MAX_ROWS);
+    expect(big.listOmitted).toBe(25);
+  });
+
+  it("leaves the default output unchanged: no list unless asked", () => {
+    const r = groupCards([row({})], T0, T0, 48);
+    expect(Object.keys(r).sort()).toEqual(["from", "groups", "hours", "to", "total"]);
+    expect(formatPermissionReport(r)).not.toContain("All cards");
   });
 
   it("never carries the command, only the card's title and summary", () => {
@@ -107,12 +145,31 @@ describe("permissionReport", () => {
     await c.close();
   });
 
-  const callAs = async (agentId: string | null) => {
+  it("the CEO tool returns the list only with list: true, over the live path", async () => {
+    for (const i of [0, 1, 2, 3, 4]) {
+      const [d] = await ctx.db.insert(decisions).values({ companyId: ctx.b.company.id, kind: "permission", question: "q", options: ["Allow once", "Deny"], recommendedOption: "Deny", tier: "owner", context: { type: "permission", rule: "destructive-guard", explain: { title: `t${i}`, summary: "s", ownerWhy: `why ${i}` } } } as never).returning();
+      await ctx.db.insert(permissionDecisions).values({ at: new Date(), companyId: ctx.b.company.id, runId: randomUUID(), rule: "destructive-guard", position: 1, outcome: "ask", tier: "owner", decisionId: d!.id, answeredBy: "owner" });
+    }
+    const token = await issueRunToken(ctx.db, { companyId: ctx.a.company.id, agentId: ctx.a.ceo.id, runId: randomUUID() });
+    const c = new Client({ name: "t", version: "0" });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+    const call = async (args: Record<string, unknown>) => JSON.parse(((await c.callTool({ name: "permission_report", arguments: args })) as { content: Array<{ text: string }> }).content[0]!.text) as { list?: Array<{ cardId: string; ownerWhy: string; answeredBy: string }>; listOmitted?: number };
+    expect((await call({ format: "json" })).list).toBeUndefined();
+    const withList = await call({ format: "json", list: true });
+    expect(withList.list).toHaveLength(5);
+    expect(new Set(withList.list!.map((x) => x.ownerWhy)).size).toBe(5);
+    expect(withList.list![0]!.cardId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(withList.list![0]!.answeredBy).toBe("owner");
+    expect(withList.listOmitted).toBe(0);
+    await c.close();
+  });
+
+  const callAs = async (agentId: string | null, args: Record<string, unknown> = { format: "json" }) => {
     const token = await issueRunToken(ctx.db, { companyId: ctx.a.company.id, agentId, runId: randomUUID() });
     const c = new Client({ name: "t", version: "0" });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     try {
-      return (await c.callTool({ name: "permission_report", arguments: { format: "json" } })) as { isError?: boolean; content: Array<{ text: string }> };
+      return (await c.callTool({ name: "permission_report", arguments: args })) as { isError?: boolean; content: Array<{ text: string }> };
     } finally {
       await c.close();
     }
@@ -122,7 +179,7 @@ describe("permissionReport", () => {
     await card(ctx.b.company.id);
     const [worker] = await ctx.db.insert(agents).values({ companyId: ctx.a.company.id, name: "Wes", role: "worker", agentKind: "claude" } as never).returning();
     for (const who of [worker!.id, null]) {
-      const out = await callAs(who);
+      const out = await callAs(who, { format: "json", list: true });
       expect(out.isError).toBe(true);
       expect(out.content[0]!.text).toContain("Only the CEO reads the permission report.");
       expect(out.content[0]!.text).not.toContain("Other Co");
@@ -138,12 +195,13 @@ describe("permissionReport", () => {
       command: "SECRET_COMMAND",
       explain: { title: "Ann wants to run a command", summary: "Deletes files.", ownerWhy: "Sent to you because X.", command: "SECRET_EXPLAIN_CMD", reason: "SECRET_EXPLAIN_REASON" },
     });
-    const r = await permissionReport(ctx.db);
+    const r = await permissionReport(ctx.db, { list: true });
     const both = JSON.stringify(r) + formatPermissionReport(r);
     expect(r.total).toBe(1);
+    expect(r.list).toHaveLength(1);
     expect(both).toContain("Deletes files.");
     expect(both).not.toContain("SECRET_");
-    const viaTool = await callAs(ctx.a.ceo.id);
+    const viaTool = await callAs(ctx.a.ceo.id, { format: "json", list: true });
     expect(viaTool.isError).toBeFalsy();
     expect(viaTool.content[0]!.text).not.toContain("SECRET_");
   });

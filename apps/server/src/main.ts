@@ -16,7 +16,10 @@ import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
+import { installRejectionGuard } from "./process-guards.js";
 
+// BOS-4031: first, so a missed rejection anywhere below (start-up included) is logged instead of ending the server.
+const rejectionGuard = installRejectionGuard();
 const env = process.env;
 // The password may live in a file (BOS-974); the rest of start-up, including the leader lock, then reads DATABASE_URL as before.
 const resolvedUrl = databaseUrl(env);
@@ -68,6 +71,9 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
     ...(env.BOSSMAN_STALL_MINUTES ? { stallAfterMs: Number(env.BOSSMAN_STALL_MINUTES) * 60_000 } : {}),
   },
 });
+
+// From here a missed rejection goes to the app log at error level, which the error buffer counts (BOS-2160).
+rejectionGuard.setLog((err) => app.log.error({ err }, "unhandled rejection (kept running, BOS-4031)"));
 
 const checkQueueSvc = checkQueue(db);
 const checkLimit = checkLimitReconciler({
@@ -185,9 +191,12 @@ let signalled = false; // shortcut: lost on restart, harmless because it only ma
 leader.onPromote(async () => {
   resumeMergesSince = new Date();
   const commit = env.BOSSMAN_COMMIT || null;
-  const cause = await takeoverCause(db, { first: promotions++ === 0, signalled, commit });
+  // BOS-4031: a slow database here must not stop startBackground() below (leader.run() would swallow the error and
+  // leave this server leading with no background loops), so both merge-line writes fall back and carry on.
+  const first = promotions++ === 0;
+  const cause = await takeoverCause(db, { first, signalled, commit }).catch((err) => (app.log.warn({ err }, "takeover cause unreadable; recorded as restart"), "restart" as const));
   signalled = false;
-  await recordTakeover(db, { cause, commit }); // one row per company, merge waiting or not
+  await recordTakeover(db, { cause, commit }).catch((err) => app.log.warn({ err }, "recording the takeover failed")); // one row per company, merge waiting or not
   await closeOpenOnStart(db, processStartedAt).catch((err) => app.log.warn({ err }, "closing runner connection rows left open failed")); // BOS-2459
   // BOS-3111: the move of today's watches onto event subscriptions. Idempotent; only watches the old trigger path already wakes are mapped, so it changes no wake.
   await backfillEventSubscriptions(db).catch((err) => app.log.warn({ err }, "event subscription backfill failed"));
@@ -215,13 +224,20 @@ process.on("SIGUSR2", () => {
 memory.start();
 
 const shutdown = async () => {
-  memory.stop();
-  await leader.stop();
-  await bg.stopBackground();
-  await semantic.drain(); // embed queued wiki pages instead of dropping them
-  await app.close();
-  await close();
-  process.exit(0);
+  let code = 0;
+  try {
+    memory.stop();
+    await leader.stop();
+    await bg.stopBackground();
+    await semantic.drain(); // embed queued wiki pages instead of dropping them
+    await app.close();
+    await close();
+  } catch (err) {
+    code = 1;
+    console.error(`boss-man: shutdown step failed: ${(err as Error)?.stack ?? String(err)}`); // BOS-4031: exit with the reason, not an unhandled rejection
+  } finally {
+    process.exit(code);
+  }
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

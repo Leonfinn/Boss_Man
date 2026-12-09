@@ -523,6 +523,11 @@ export class MergeTrain {
     return this.members.length + this.waiting.size;
   }
 
+  /** BOS-4010: true while this ticket has joined and waits for a seat (not seated, not left). */
+  isWaiting(ticketId: string): boolean {
+    return this.waiting.has(ticketId);
+  }
+
   /** Seated tickets, head first (BOS-1504: the check queue serves their merge jobs in this order). */
   seatedIds(): string[] {
     return this.members.map((m) => m.ticketId);
@@ -603,6 +608,16 @@ export function retierWaiting(projectId: string, ticketId: string, priority: num
 export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean } | null {
   const train = trains.get(projectId);
   return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id) } : null;
+}
+
+/**
+ * BOS-4010: true while the ticket's landing waits for a seat in any project's train on this server. Such a merge holds no check
+ * slot (its check starts once it is seated), so the restart cap after a server start must not count it: on 8 Dec restarted
+ * merges sat 2 to 2.5 hours in this wait, each holding one of the 4 restart places, while later approvals passed the held ones.
+ */
+export function waitingForSeat(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.isWaiting(ticketId)) return true;
+  return false;
 }
 
 /** BOS-1515: the train's facts (seats, who waits, held-alone clashes, stall clocks); null when this server has no train for it. */

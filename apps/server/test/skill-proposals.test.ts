@@ -17,6 +17,7 @@ import { SKILL_ADD, SKILL_CONDITIONS, SKILL_OVERRIDE, SKILL_REJECT } from "../sr
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 const clients: Client[] = [];
 afterEach(async () => {
+  Object.assign(down, { status: 0, headers: undefined, network: false });
   await Promise.all(clients.splice(0).map((c) => c.close().catch(() => undefined)));
   await ctx?.app.close();
   await ctx?.close();
@@ -29,8 +30,12 @@ const md = (extra = "") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${
 // A fake GitHub repo "acme/kit" with one skill; `repo.files` can change between calls.
 const repo = { commit: "1".repeat(40), files: { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" } as Record<string, string> };
 const plain: Record<string, string> = {};
+// BOS-3617: when set, GitHub fails every request this way (a status and headers, or a network error), as it does when it rate-limits.
+const down: { status: number; headers?: Record<string, string>; network?: boolean } = { status: 0 };
 const fakeFetch = (async (input: string | URL) => {
   const url = String(input);
+  if (down.network) throw new TypeError("fetch failed");
+  if (down.status) return new Response("", { status: down.status, headers: down.headers });
   const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
   if (url === "https://api.github.com/repos/acme/kit") return json({ default_branch: "main" });
   if (url.startsWith("https://api.github.com/repos/acme/kit/commits/")) return json({ sha: repo.commit });
@@ -565,6 +570,57 @@ describe("decision and install", () => {
     expect(row.status).toBe("stale");
     expect(await c.db.select().from(skills)).toHaveLength(0);
     expect((await c.db.select().from(activity)).find((l) => l.kind === "skill.stale")!.summary).toContain("notes.md");
+  });
+
+  // BOS-3617: the owner pressed Add on a pinned link and GitHub failed at install (HolidayHours, humanizer): the approval must survive.
+  it("a link: when GitHub fails at install the card stays open with a plain message, and a later Add installs", async () => {
+    const c = (ctx = await setup());
+    repo.commit = "7".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" };
+    const p = await c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: "https://github.com/acme/kit/tree/main/tidy", why: "x", agentIds: [c.worker.id] });
+    await review(c, p, "recommend", { findings: [] });
+    const [d] = await openDecision(c);
+    // Each way GitHub or the network can fail without saying anything about the files (a 404 is the only "gone", next test).
+    const failures: Array<[string, typeof down, RegExp]> = [
+      ["rate limit 429", { status: 429 }, /rate-limiting/],
+      ["primary limit, 403 with none left", { status: 403, headers: { "x-ratelimit-remaining": "0" } }, /rate-limiting/],
+      ["secondary limit, 403 with retry-after", { status: 403, headers: { "retry-after": "60" } }, /rate-limiting/],
+      ["plain 403 refusal (a 400 inside)", { status: 403 }, /refused the request/],
+      ["GitHub 500", { status: 500 }, /answered 500/],
+      ["GitHub 503", { status: 503 }, /answered 503/],
+      ["network error", { network: true, status: 0 }, /Couldn't reach/],
+    ];
+    for (const [label, how, said] of failures) {
+      Object.assign(down, { status: 0, headers: undefined, network: false }, how);
+      const r = await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: SKILL_ADD });
+      // The owner is told in words (before: an empty 500, or the proposal marked stale and the approval lost).
+      expect(r.statusCode, label).toBe(422);
+      expect(r.json().message, label).toMatch(said);
+      expect(r.json().message, label).toContain("still open");
+      expect((await c.svc.get(c.company.id, p.id)).status, label).toBe("awaiting_owner");
+      expect((await openDecision(c)).map((x) => x.id), label).toEqual([d!.id]);
+      expect(await c.db.select().from(skills), label).toHaveLength(0);
+    }
+    // GitHub recovers: the same card, answered again, installs the reviewed files.
+    Object.assign(down, { status: 0, headers: undefined, network: false });
+    expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: SKILL_ADD })).statusCode).toBe(200);
+    expect((await c.svc.get(c.company.id, p.id)).status).toBe("installed");
+    expect(await c.db.select().from(skills)).toHaveLength(1);
+    expect(await kinds(c)).not.toContain("skill.stale");
+  });
+
+  it("a link: a 404 on the pinned commit at install still marks the proposal stale and installs nothing", async () => {
+    const c = (ctx = await setup());
+    repo.commit = "8".repeat(40);
+    repo.files = { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" };
+    const p = await c.svc.propose({ companyId: c.company.id, byAgentId: c.ceo.id, source: "link", url: "https://github.com/acme/kit/tree/main/tidy", why: "x", agentIds: [c.worker.id] });
+    await review(c, p, "recommend", { findings: [] });
+    const [d] = await openDecision(c);
+    Object.assign(down, { status: 404, headers: undefined, network: false });
+    await c.decisions.answer(d!.id, SKILL_ADD, { by: "leon" });
+    expect((await c.svc.get(c.company.id, p.id)).status).toBe("stale");
+    expect((await c.db.select().from(activity)).find((l) => l.kind === "skill.stale")!.summary).toContain("no longer at its link");
+    expect(await c.db.select().from(skills)).toHaveLength(0);
   });
 
   it("a link that is unchanged installs the reviewed files at the pinned commit", async () => {
