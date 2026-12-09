@@ -2033,8 +2033,8 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {
-      void transport.close();
-      void server.close();
+      void transport.close().catch(() => undefined); // BOS-4031: a closing session never ends the process
+      void server.close().catch(() => undefined);
     });
     await server.connect(transport);
     await transport.handleRequest(req.raw, reply.raw, req.body);
