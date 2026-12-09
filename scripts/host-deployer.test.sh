@@ -78,6 +78,7 @@ exit "${STUB_RC:-0}"
 STUB
 cp "$(dirname "$0")/prune-images.sh" "$T/w/scripts/" # the real one: BOS-2925 checks the swap calls it once it has finished
 cp "$(dirname "$0")/prune-build-cache.sh" "$T/w/scripts/" # the real one: BOS-2924 checks the blue/green swap calls it
+cp "$(dirname "$0")/prune-backups.sh" "$T/w/scripts/" # the real one: BOS-4053 shared backup prune
 chmod +x "$T"/w/scripts/*.sh
 echo a >"$T/w/apps/server/a"
 git -C "$T/w" add -A; git -C "$T/w" commit -qm base; gpush "$T/w" origin HEAD:main

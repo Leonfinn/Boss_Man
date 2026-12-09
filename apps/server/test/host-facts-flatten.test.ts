@@ -163,6 +163,27 @@ describe("flattenHostRecord: docker disk use (BOS-2919)", () => {
   });
 });
 
+describe("flattenHostRecord: database backup sizes (BOS-4053)", () => {
+  it("flattens totalBytes and the three folder sizes and file counts", () => {
+    const flat = flattenHostRecord({
+      ...base(),
+      backups: {
+        totalBytes: 30_000_000_000,
+        bossman: { bytes: 12_000_000_000, files: 7 },
+        rebuild: { bytes: 2_000_000_000, files: 1 },
+        daily: { bytes: 16_000_000_000, files: 9 },
+      },
+    });
+    expect(flat["backups.totalBytes"]).toBe("30000000000");
+    expect(flat["backups.bossman.bytes"]).toBe("12000000000");
+    expect(flat["backups.bossman.files"]).toBe("7");
+    expect(flat["backups.rebuild.bytes"]).toBe("2000000000");
+    expect(flat["backups.rebuild.files"]).toBe("1");
+    expect(flat["backups.daily.bytes"]).toBe("16000000000");
+    expect(flat["backups.daily.files"]).toBe("9");
+  });
+});
+
 describe("flattenHostRecord: absent sections", () => {
   it("gives no memory, network or compose keys when the host reports those sections not at all", () => {
     const flat = flattenHostRecord(base());

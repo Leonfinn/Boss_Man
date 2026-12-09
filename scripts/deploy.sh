@@ -109,10 +109,12 @@ backup_db() {
   if ! { [[ -s $BACKUP.partial ]] && gzip -t "$BACKUP.partial"; }; then rm -f "$BACKUP.partial"; die "The backup is empty or damaged. Nothing was changed."; fi
   mv "$BACKUP.partial" "$BACKUP"
   say "Backup saved: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
-  # Only files named bossman-*.sql.gz in the backup folder are ever deleted.
-  local old
-  old="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP + 1)) | cut -d' ' -f2-)"
-  [[ -z $old ]] || { say "Removing backups older than the newest $KEEP:"; while IFS= read -r f; do say "  $f"; rm -f -- "$f"; done <<<"$old"; }
+  # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+  local pruner
+  pruner="$(dirname "${BASH_SOURCE[0]}")/prune-backups.sh"
+  if [[ -f $pruner && ! -L $pruner ]]; then
+    BOSSMAN_BACKUP_DIR="$BACKUP_DIR" BOSSMAN_BACKUP_KEEP="$KEEP" bash "$pruner" || true
+  fi
 }
 
 # The server image carries the container healthcheck from apps/server/Dockerfile (GET /api/health).

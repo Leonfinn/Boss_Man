@@ -57,9 +57,11 @@ record_failed() { # short plain-words reason (no quotes)
 }
 
 prune() {
-  local old f
-  old="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP + 1)) | cut -d' ' -f2-)"
-  [[ -z $old ]] || { say "Removing daily backups older than the newest $KEEP"; while IFS= read -r f; do say "  $f"; rm -f -- "$f"; done <<<"$old"; }
+  local pruner
+  pruner="$(dirname "${BASH_SOURCE[0]}")/prune-backups.sh"
+  if [[ -f $pruner && ! -L $pruner ]]; then
+    BOSSMAN_BACKUP_DIR="$BACKUP_DIR" BOSSMAN_BACKUP_KEEP="$KEEP" BOSSMAN_DAILY_MAX_HOURS="$MAX_HOURS" bash "$pruner" --daily-only || true
+  fi
 }
 
 dump_to() { (set -o pipefail; pg_dump | gzip >"$1") 2>/dev/null; }
@@ -78,7 +80,7 @@ pass() {
   mkdir -p "$BACKUP_DIR" || { record_failed "The backup folder cannot be created. Check that the disk has free space and that the backup folder is not read-only. $RETRY"; return 1; }
   cur="$(newest)"
   if [[ -n $cur && -z $(find "$cur" -mmin "-$((MAX_HOURS * 60))" 2>/dev/null) ]]; then cur=""; fi
-  if [[ -n $cur ]]; then record_ok "$cur" || true; prune; return 0; fi # recent enough: keep the status line right, and the count
+  if [[ -n $cur ]]; then prune; record_ok "$cur" || true; return 0; fi # recent enough: prune, then keep the status line right
 
   out="$BACKUP_DIR/daily-$(date +%F-%H%M).sql.gz"
   [[ ! -s $out ]] || { record_ok "$out" || true; return 0; }
@@ -93,8 +95,8 @@ pass() {
   if ! { chmod 600 "$out.partial" && mv -- "$out.partial" "$out"; }; then rm -f -- "$out.partial"; record_failed "The backup could not be saved. Check that the disk has free space and that the backup folder can be written to. $RETRY"; return 1; fi
   give_to_folder_owner "$out"
   say "Daily backup saved: $out ($(stat -c %s "$out") bytes)"
-  record_ok "$out" || say "Saved, but the status line could not be updated"
   prune
+  record_ok "$out" || say "Saved, but the status line could not be updated"
 }
 
 main() {

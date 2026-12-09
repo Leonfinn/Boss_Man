@@ -494,6 +494,27 @@ bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
 [[ $(bg_env_run $'# nothing here\n') == "BG=yes;COLOUR=" ]] || fail "an include with no colour must hand over an empty colour"
 # The values reach the reporter through the one block it reads.
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
-grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
+
+# 10. BOS-4053: backup folder sizes in host.json (both by hand and handed over by root via BOSSMAN_REPORT_BACKUPS).
+BKR="$T/bkreport"; mkdir -p "$BKR/daily"
+printf '1234567890' >"$BKR/bossman-2026-12-09-0100.sql.gz" # 10 bytes
+printf '12345' >"$BKR/bossman-2026-12-09-0200.sql.gz"      # 5 bytes (bossman total 15, 2 files)
+printf '1234567' >"$BKR/rebuild-2026-11-30-0100.sql.gz"    # 7 bytes (rebuild total 7, 1 file)
+printf '12345678901234567890' >"$BKR/daily/daily-2026-12-09-0300.sql.gz" # 20 bytes (daily total 20, 1 file)
+printf 'ignored-file-data' >"$BKR/restore-test-1.sql.gz"
+# By hand: reads the configured BOSSMAN_BACKUP_DIR directly.
+bko="$(cd "$I/src" && BOSSMAN_BACKUP_DIR="$BKR" BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh 2>"$T/bk.err")" || { cat "$T/bk.err"; fail "host-report failed reading backups"; }
+printf '%s\n' "$bko" >"$T/bk.json"
+has "$T/bk.json" '"backups": {"totalBytes": 42, "bossman": {"bytes": 15, "files": 2}, "rebuild": {"bytes": 7, "files": 1}, "daily": {"bytes": 20, "files": 1}}'
+# Handed over by root (e.g. private backup folder): report_backup_facts produces the exact 6-integer string and the reporter uses it.
+bk_fn="$(sed -n '/^report_backup_facts() {/,/^}/p' "$here/host-deployer.sh")"
+[[ $bk_fn == *"report_backup_facts() {"* ]] || fail "report_backup_facts is not in host-deployer.sh"
+handed_bk="$(BOSSMAN_BACKUP_DIR="$BKR" D="$I/deployer" bash -c "$bk_fn; report_backup_facts; printf '%s' \"\$BOSSMAN_REPORT_BACKUPS\"")"
+[[ $handed_bk == "15:2:7:1:20:1" ]] || fail "report_backup_facts gave '$handed_bk', want '15:2:7:1:20:1'"
+bk_blk="$(printf '%s=%s\0' BOSSMAN_REPORT_BACKUPS "100:2:50:1:200:3" | base64 -w0)"
+bkh="$(cd "$I/src" && env -i PATH="$PATH" TMPDIR="$T" BOSSMAN_DEPLOYER="$I/deployer" REPO="$I/src" BOSSMAN_REPORT_OUT=- BOSSMAN_REPORT_ENV="$bk_blk" bash scripts/host-report.sh 2>"$T/bkh.err")" || { cat "$T/bkh.err"; fail "host-report failed with handed BOSSMAN_REPORT_BACKUPS"; }
+printf '%s\n' "$bkh" >"$T/bkh.json"
+has "$T/bkh.json" '"backups": {"totalBytes": 350, "bossman": {"bytes": 100, "files": 2}, "rebuild": {"bytes": 50, "files": 1}, "daily": {"bytes": 200, "files": 3}}'
 
 echo "host-report.test.sh: ok"

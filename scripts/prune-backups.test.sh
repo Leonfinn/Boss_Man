@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# BOS-4053: checks scripts/prune-backups.sh across all rules:
+#   - rebuild-*.sql.gz older than 7 days is removed when a newer dump exists;
+#   - the newest dump of each kind (bossman, rebuild, daily) is never removed;
+#   - nothing is removed when the newest daily dump is missing or over 24 hours old;
+#   - count cap (14 per kind) and byte ceiling (balancing bossman and daily while dropping old rebuild first);
+#   - --daily-only touches only daily-*.sql.gz; --dry-run changes nothing; idempotent on a second run;
+#   - non-backup files and symlinks are never touched;
+#   - surviving newest dump remains valid gzip SQL and passes scripts/restore-test.sh.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+make_gz() { # path bytes [touch_date]
+  local p=$1 sz=$2 dt="${3:-}"
+  mkdir -p "$(dirname "$p")"
+  # Write valid gzip SQL padded with SQL comments to reach roughly the requested size.
+  {
+    printf 'CREATE TABLE IF NOT EXISTS check_restore (id int); INSERT INTO check_restore VALUES (1);\n'
+    if ((sz > 0)); then
+      # Non-compressible-ish deterministic padding via repeating comment lines so compressed size scales cleanly.
+      awk -v n="$sz" 'BEGIN { s = "-- "; for (i = 1; i <= n; i++) printf "-- row %08d %08d\n", i, (i * 2654435761) % 100000000 }'
+    fi
+  } | gzip -1 >"$p"
+  [[ -z $dt ]] || touch -d "$dt" "$p"
+}
+
+# ---------------------------------------------------------------------------
+# 1. Safety guard: missing daily OR newest daily > 24h old -> NOTHING removed.
+# ---------------------------------------------------------------------------
+B1="$T/case1"; mkdir -p "$B1/daily"
+make_gz "$B1/rebuild-2026-01-01-0000.sql.gz" 10 "20 days ago"
+make_gz "$B1/rebuild-2026-01-02-0000.sql.gz" 10 "10 days ago"
+for i in $(seq 1 16); do
+  make_gz "$B1/bossman-2026-01-$(printf %02d "$i")-0000.sql.gz" 10 "$((20 - i)) days ago"
+done
+# 1a. No daily dump at all -> nothing deleted, even with a tiny byte ceiling.
+before1="$(find "$B1" -type f | sort)"
+out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")"
+[[ "$(find "$B1" -type f | sort)" == "$before1" ]] || fail "1a: deleted files when no daily dump exists"
+[[ $out == *"skipped"* && $out == *"total"* ]] || fail "1a: missing skip/total log: $out"
+
+# 1b. Newest daily dump is 25 hours old (> 24h) -> STILL nothing deleted.
+make_gz "$B1/daily/daily-2026-01-19-0000.sql.gz" 10 "25 hours ago"
+before1b="$(find "$B1" -type f | sort)"
+out="$(BOSSMAN_BACKUP_DIR="$B1" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")"
+[[ "$(find "$B1" -type f | sort)" == "$before1b" ]] || fail "1b: deleted files when newest daily dump is > 24h old"
+[[ $out == *"older than 24h"* ]] || fail "1b: missing 24h guard log: $out"
+
+# ---------------------------------------------------------------------------
+# 2. rebuild-*.sql.gz older than 7 days removed when a newer dump exists,
+#    while the newest rebuild-* is NEVER removed and recent rebuild-* stay.
+# ---------------------------------------------------------------------------
+B2="$T/case2"; mkdir -p "$B2/daily"
+make_gz "$B2/daily/daily-fresh.sql.gz" 5 "2 hours ago"
+make_gz "$B2/bossman-fresh.sql.gz" 5 "1 hour ago"
+make_gz "$B2/rebuild-old-1.sql.gz" 5 "14 days ago"
+make_gz "$B2/rebuild-old-2.sql.gz" 5 "10 days ago"
+make_gz "$B2/rebuild-recent.sql.gz" 5 "3 days ago"
+# Non-backup files and symlinks must never be touched.
+printf 'keep\n' >"$B2/restore-test-1.sql.gz"
+printf 'keep\n' >"$B2/before-restore-1.sql.gz"
+printf 'keep\n' >"$B2/penpot-1.tar"
+ln -s "$B2/restore-test-1.sql.gz" "$B2/rebuild-link.sql.gz"
+
+# Dry run removes nothing.
+out="$(BOSSMAN_BACKUP_DIR="$B2" BOSSMAN_BACKUP_MAX_GB=off bash "$here/prune-backups.sh" --dry-run)"
+[[ -e $B2/rebuild-old-1.sql.gz && -e $B2/rebuild-old-2.sql.gz ]] || fail "2: --dry-run deleted files"
+[[ $out == *"would remove"* ]] || fail "2: --dry-run did not report removals: $out"
+
+# Real run: removes rebuild-old-1 and rebuild-old-2 (>7d), keeps rebuild-recent (3d), bossman-fresh, daily-fresh, and non-backups.
+out="$(BOSSMAN_BACKUP_DIR="$B2" BOSSMAN_BACKUP_MAX_GB=off bash "$here/prune-backups.sh")"
+[[ ! -e $B2/rebuild-old-1.sql.gz && ! -e $B2/rebuild-old-2.sql.gz ]] || fail "2: rebuild-* older than 7 days was not removed"
+[[ -e $B2/rebuild-recent.sql.gz ]] || fail "2: rebuild-* younger than 7 days was removed"
+[[ -e $B2/bossman-fresh.sql.gz && -e $B2/daily/daily-fresh.sql.gz ]] || fail "2: newest bossman/daily was removed"
+for keep in restore-test-1.sql.gz before-restore-1.sql.gz penpot-1.tar; do
+  [[ -e $B2/$keep ]] || fail "2: deleted non-backup file $keep"
+done
+[[ -L $B2/rebuild-link.sql.gz ]] || fail "2: touched symlink"
+
+# 2b. When ALL rebuild-* are older than 7 days, the older ones go and the newest rebuild-* STILL stays.
+B2b="$T/case2b"; mkdir -p "$B2b/daily"
+make_gz "$B2b/daily/daily-fresh.sql.gz" 5 "1 hour ago"
+make_gz "$B2b/rebuild-older.sql.gz" 5 "14 days ago"
+make_gz "$B2b/rebuild-newest-but-old.sql.gz" 5 "9 days ago"
+BOSSMAN_BACKUP_DIR="$B2b" BOSSMAN_BACKUP_MAX_GB=off bash "$here/prune-backups.sh" >/dev/null
+[[ ! -e $B2b/rebuild-older.sql.gz ]] || fail "2b: older rebuild-* not removed"
+[[ -e $B2b/rebuild-newest-but-old.sql.gz ]] || fail "2b: newest rebuild-* was removed"
+
+# ---------------------------------------------------------------------------
+# 3. Newest dump of each kind is NEVER removed, even under a 1-byte ceiling.
+# ---------------------------------------------------------------------------
+B3="$T/case3"; mkdir -p "$B3/daily"
+make_gz "$B3/daily/daily-1.sql.gz" 20 "3 days ago"
+make_gz "$B3/daily/daily-2.sql.gz" 20 "1 hour ago"
+make_gz "$B3/bossman-1.sql.gz" 20 "3 days ago"
+make_gz "$B3/bossman-2.sql.gz" 20 "1 hour ago"
+make_gz "$B3/rebuild-1.sql.gz" 20 "2 days ago"
+make_gz "$B3/rebuild-2.sql.gz" 20 "1 hour ago"
+out="$(BOSSMAN_BACKUP_DIR="$B3" BOSSMAN_BACKUP_MAX_BYTES=1 bash "$here/prune-backups.sh")"
+[[ -e $B3/daily/daily-2.sql.gz && ! -e $B3/daily/daily-1.sql.gz ]] || fail "3: daily newest not kept / older not trimmed"
+[[ -e $B3/bossman-2.sql.gz && ! -e $B3/bossman-1.sql.gz ]] || fail "3: bossman newest not kept / older not trimmed"
+[[ -e $B3/rebuild-2.sql.gz && ! -e $B3/rebuild-1.sql.gz ]] || fail "3: rebuild newest not kept / older not trimmed"
+[[ $out == *"keeping newest of each kind"* ]] || fail "3: expected ceiling warning when newest alone exceeds cap: $out"
+
+# ---------------------------------------------------------------------------
+# 4. Count cap (14 per kind) when byte ceiling is high/off.
+# ---------------------------------------------------------------------------
+B4="$T/case4"; mkdir -p "$B4/daily"
+for i in $(seq 1 16); do
+  make_gz "$B4/bossman-$(printf %02d "$i").sql.gz" 2 "$((17 - i)) hours ago"
+  make_gz "$B4/daily/daily-$(printf %02d "$i").sql.gz" 2 "$((17 - i)) hours ago"
+done
+BOSSMAN_BACKUP_DIR="$B4" BOSSMAN_BACKUP_MAX_GB=off bash "$here/prune-backups.sh" >/dev/null
+[[ $(find "$B4" -maxdepth 1 -name 'bossman-*.sql.gz' | wc -l) -eq 14 ]] || fail "4: bossman count not capped at 14"
+[[ $(find "$B4/daily" -maxdepth 1 -name 'daily-*.sql.gz' | wc -l) -eq 14 ]] || fail "4: daily count not capped at 14"
+[[ -e $B4/bossman-16.sql.gz && ! -e $B4/bossman-01.sql.gz ]] || fail "4: wrong bossman files pruned"
+[[ -e $B4/daily/daily-16.sql.gz && ! -e $B4/daily/daily-01.sql.gz ]] || fail "4: wrong daily files pruned"
+
+# ---------------------------------------------------------------------------
+# 5. Byte ceiling trims rebuild first, then balances bossman and daily so
+#    frequent deploys do not wipe out daily history.
+# ---------------------------------------------------------------------------
+B5="$T/case5"; mkdir -p "$B5/daily"
+# 6 bossman dumps (~10 KiB each), 6 daily dumps (~10 KiB each), 2 recent rebuild dumps (~10 KiB each).
+for i in $(seq 1 6); do
+  make_gz "$B5/bossman-$(printf %02d "$i").sql.gz" 800 "$((7 - i)) hours ago"
+  make_gz "$B5/daily/daily-$(printf %02d "$i").sql.gz" 800 "$(( (6 - i) * 24 + 1 )) hours ago"
+done
+make_gz "$B5/rebuild-01.sql.gz" 800 "2 days ago"
+make_gz "$B5/rebuild-02.sql.gz" 800 "1 day ago"
+one_sz="$(stat -c %s "$B5/bossman-06.sql.gz")"
+# Cap at ~7 files' worth: should keep 1 rebuild + ~3 bossman + ~3 daily (total <= cap).
+cap=$((one_sz * 7))
+BOSSMAN_BACKUP_DIR="$B5" BOSSMAN_BACKUP_MAX_BYTES="$cap" bash "$here/prune-backups.sh" >/dev/null
+tot="$(find "$B5" -type f -name '*.sql.gz' -printf '%s\n' | awk '{ s += $1 } END { printf "%.0f", s + 0 }')"
+((tot <= cap)) || fail "5: total $tot exceeded byte ceiling $cap"
+rb_c="$(find "$B5" -maxdepth 1 -name 'rebuild-*.sql.gz' | wc -l)"
+bm_c="$(find "$B5" -maxdepth 1 -name 'bossman-*.sql.gz' | wc -l)"
+dy_c="$(find "$B5/daily" -maxdepth 1 -name 'daily-*.sql.gz' | wc -l)"
+[[ $rb_c -eq 1 ]] || fail "5: expected 1 rebuild kept, got $rb_c"
+((bm_c >= 2 && dy_c >= 2)) || fail "5: byte ceiling did not balance bossman ($bm_c) and daily ($dy_c)"
+# Idempotent: a second run deletes nothing.
+out2="$(BOSSMAN_BACKUP_DIR="$B5" BOSSMAN_BACKUP_MAX_BYTES="$cap" bash "$here/prune-backups.sh")"
+[[ $out2 != *"removing"* ]] || fail "5: second run was not idempotent: $out2"
+
+# ---------------------------------------------------------------------------
+# 6. --daily-only touches ONLY daily-*.sql.gz (leaves bossman-*, rebuild-* alone).
+# ---------------------------------------------------------------------------
+B6="$T/case6"; mkdir -p "$B6"
+for i in $(seq 1 5); do
+  make_gz "$B6/daily-$(printf %02d "$i").sql.gz" 5 "$((6 - i)) hours ago"
+done
+make_gz "$B6/bossman-old.sql.gz" 5 "20 days ago"
+make_gz "$B6/rebuild-old.sql.gz" 5 "20 days ago"
+BOSSMAN_BACKUP_DIR="$B6" BOSSMAN_BACKUP_KEEP=3 BOSSMAN_BACKUP_MAX_GB=off bash "$here/prune-backups.sh" --daily-only >/dev/null
+[[ $(find "$B6" -maxdepth 1 -name 'daily-*.sql.gz' | wc -l) -eq 3 ]] || fail "6: --daily-only did not prune daily to 3"
+[[ -e $B6/bossman-old.sql.gz && -e $B6/rebuild-old.sql.gz ]] || fail "6: --daily-only touched non-daily files"
+
+# ---------------------------------------------------------------------------
+# 7. Post-prune restore drill: surviving newest dump passes gzip -t and
+#    scripts/restore-test.sh (Criterion 3).
+# ---------------------------------------------------------------------------
+R7="$T/restore7"; mkdir -p "$R7/bin"
+cat >"$R7/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+  *"df -Pk"*) printf "Filesystem 1024-blocks Used Available Capacity Mounted\nx 100 1 1000000 1%% /\n" ;;
+  *"SELECT pg_database_size"*) echo 1000000 ;;
+  *"LEFT JOIN"*) echo 0 ;;
+  *"-c SELECT count"*) echo 5 ;;
+  *"__drizzle_migrations"*) echo 48 ;;
+  *"pg_size_pretty"*) echo 10MB ;;
+  *"-d bossman_restore_test"*) grep -q "CREATE TABLE IF NOT EXISTS check_restore" || exit 1 ;;
+esac
+FAKE
+chmod +x "$R7/bin/docker"
+touch "$R7/docker-compose.yml"
+gzip -t "$B5/bossman-06.sql.gz" || fail "7: surviving newest bossman dump failed gzip -t"
+gzip -t "$B5/daily/daily-06.sql.gz" || fail "7: surviving newest daily dump failed gzip -t"
+(cd "$R7" && PATH="$R7/bin:$PATH" BOSSMAN_BACKUP_DIR="$B5" "$here/restore-test.sh" >"$R7/out") || fail "7: restore-test.sh failed on post-prune backup folder"
+grep -q "^OK:" "$R7/out" || fail "7: restore-test.sh did not print OK: $(cat "$R7/out")"
+
+echo "prune-backups.test.sh: ok"

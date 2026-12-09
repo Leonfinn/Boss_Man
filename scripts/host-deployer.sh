@@ -1135,7 +1135,7 @@ report_env_block() {
       BOSSMAN_BIND BOSSMAN_HOST_PORT BOSSMAN_PORTAL_BIND BOSSMAN_PORTAL_HOST_PORT PENPOT_BIND PENPOT_HOST_PORT NTFY_BIND NTFY_HOST_PORT \
       BOSSMAN_REPORT_DOCKER_DIR BOSSMAN_REPORT_PROBE BOSSMAN_REPORT_PROBE_AT BOSSMAN_REPORT_PROBE_ENC \
       BOSSMAN_REPORT_HOLD_SIZE BOSSMAN_REPORT_NETGUARD_ENV BOSSMAN_REPORT_NETGUARD_LINES \
-      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR; do
+      BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR BOSSMAN_REPORT_BACKUPS; do
       [[ -n ${!k:-} ]] && printf '%s=%s\0' "$k" "${!k}"
     done
   } | base64 -w0 2>/dev/null || true
@@ -1190,6 +1190,23 @@ report_bluegreen_facts() {
     # shellcheck disable=SC2034 # as above
     BOSSMAN_REPORT_LIVE_COLOUR="$(live_colour 2>/dev/null || true)"
   fi
+  return 0
+}
+# BOS-4053: database backup folder sizes (bytes and file counts only — never paths or file names), read by root
+# and handed to host-report.sh so even a private backup folder reports its sizes when the reporter runs as nobody.
+report_backup_facts() {
+  # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
+  BOSSMAN_REPORT_BACKUPS=""
+  local bdir="${BOSSMAN_BACKUP_DIR:-$D/..}"
+  [[ -d $bdir ]] || return 0
+  local bb=0 bf=0 rb=0 rf=0 db=0 df=0
+  read -r bb bf <<<"$(find "$bdir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+  read -r rb rf <<<"$(find "$bdir" -maxdepth 1 -type f -name 'rebuild-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+  if [[ -d $bdir/daily ]]; then
+    read -r db df <<<"$(find "$bdir/daily" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+  fi
+  # shellcheck disable=SC2034 # as above
+  BOSSMAN_REPORT_BACKUPS="${bb:-0}:${bf:-0}:${rb:-0}:${rf:-0}:${db:-0}:${df:-0}"
   return 0
 }
 report_env() { # $@ = a command; runs it with the reporter's short environment: PATH, the settings it reads, the facts' block
@@ -1407,6 +1424,7 @@ write_host_facts() { # BOS-986: writes outbox/host.json exactly as a tick does; 
   BOSSMAN_REPORT_NETGUARD_ENV="" BOSSMAN_REPORT_NETGUARD_LINES=""
   ((root_owned == 0)) || report_netguard_facts # sets both (empty when nothing is handed over)
   report_bluegreen_facts # BOS-3364: root's own reading of blue/green and the live colour, whoever the reporter runs as
+  report_backup_facts # BOS-4053: database backup folder sizes (integers only), so a private backup folder still reports
   # shellcheck disable=SC2034 # handed to the reporter by name: report_env_block reads each with ${!k}
   BOSSMAN_REPORT_DOCKER_DIR="$STATE/report-docker" BOSSMAN_REPORT_PROBE="$REPORT_PROBE" BOSSMAN_REPORT_PROBE_AT="$REPORT_PROBE_AT" BOSSMAN_REPORT_PROBE_ENC="$REPORT_PROBE_ENC"
   if ((EUID == 0)); then
@@ -1814,16 +1832,34 @@ wait_ready() { # service role commit seconds
   done
 }
 
+prune_backups() { # [dir]
+  local dir="${1:-${BOSSMAN_BACKUP_DIR:-$D/..}}"
+  [[ -f $REPO/scripts/prune-backups.sh && ! -L $REPO/scripts/prune-backups.sh ]] || return 0
+  (cd "$REPO" && BOSSMAN_BACKUP_DIR="$dir" timeout 120 bash "$REPO/scripts/prune-backups.sh") >>"$LOG" 2>&1 || true
+}
+
+# BOS-4053: run the shared backup prune once per UTC day on a normal tick so old rebuild-* dumps and over-ceiling
+# backups clear even when no server deploy runs for days. Never runs on --dry-run or --rollback; never fails the tick.
+daily_prune_backups() {
+  ((!DRY && !ROLLBACK)) || return 0
+  [[ -f $REPO/scripts/prune-backups.sh && ! -L $REPO/scripts/prune-backups.sh ]] || return 0
+  local today stamp="$STATE/prune-backups.day"
+  today="$(date -u +%Y-%m-%d)"
+  [[ -f $stamp && $(cat "$stamp" 2>/dev/null) == "$today" ]] && return 0
+  mkdir -p "$STATE" 2>/dev/null || return 0
+  prune_backups "${BOSSMAN_BACKUP_DIR:-$D/..}"
+  printf '%s\n' "$today" >"$stamp" 2>/dev/null || true
+}
+
 backup_database() {
-  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}" old f
+  local dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
   mkdir -p "$dir"
   BG_BACKUP="$dir/bossman-$(date +%F-%H%M).sql.gz"
   (set -o pipefail; umask 077; compose exec -T db pg_dump -U bossman bossman | gzip >"$BG_BACKUP.partial") || { rm -f "$BG_BACKUP.partial"; return 1; }
   { [[ -s $BG_BACKUP.partial ]] && gzip -t "$BG_BACKUP.partial"; } || { rm -f "$BG_BACKUP.partial"; return 1; }
   mv "$BG_BACKUP.partial" "$BG_BACKUP"
-  # Same retention as deploy.sh: only bossman-*.sql.gz, newest 14 kept.
-  old="$(find "$dir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
-  [[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+  # BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+  prune_backups "$dir"
   ensure_daily_backup
 }
 
@@ -2593,6 +2629,8 @@ handle_phone_login() {
 
 main() {
   local req="$INBOX/request.json"
+  # BOS-4053: once a day, prune old rebuild-* dumps and enforce the backup byte ceiling before the host report reads them.
+  daily_prune_backups
   # What this host says about itself (BOS-427), refreshed every tick, so an owner card's steps can be
   # checked against the real folders before they reach the owner. BOS-2890: the report itself is
   # scripts/host-report.sh, which runs without root; this hands it the settings and log. A failure here

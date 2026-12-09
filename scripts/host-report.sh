@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_BACKUPS)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -496,6 +496,25 @@ host_extra_facts() {
     [[ -n $vol_s ]] && dparts+="${dparts:+, }\"volumes\": {\"size\": $vol_s, \"reclaimable\": ${vol_r:-0}}"
     [[ -n $con_s ]] && dparts+="${dparts:+, }\"containers\": {\"size\": $con_s, \"reclaimable\": ${con_r:-0}}"
     out+="$sep\"docker\": {$dparts}"
+  fi
+  # --- BOS-4053: database backup folder sizes (bossman-*, rebuild-* and daily/daily-*). Root hands over six integers
+  # in BOSSMAN_REPORT_BACKUPS so even a private backup folder reports when the reporter runs as nobody; by hand, read
+  # the configured backup folder directly. Reports bytes and file counts only (no paths or file names).
+  local bk_bb="" bk_bf="" bk_rb="" bk_rf="" bk_db="" bk_df="" bk_dir="${BOSSMAN_BACKUP_DIR:-$D/..}"
+  if [[ ${BOSSMAN_REPORT_BACKUPS:-} =~ ^([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+    bk_bb="${BASH_REMATCH[1]}" bk_bf="${BASH_REMATCH[2]}" bk_rb="${BASH_REMATCH[3]}" bk_rf="${BASH_REMATCH[4]}" bk_db="${BASH_REMATCH[5]}" bk_df="${BASH_REMATCH[6]}"
+  elif [[ -d $bk_dir && -r $bk_dir ]]; then
+    read -r bk_bb bk_bf <<<"$(find "$bk_dir" -maxdepth 1 -type f -name 'bossman-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+    read -r bk_rb bk_rf <<<"$(find "$bk_dir" -maxdepth 1 -type f -name 'rebuild-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+    if [[ -d $bk_dir/daily && -r $bk_dir/daily ]]; then
+      read -r bk_db bk_df <<<"$(find "$bk_dir/daily" -maxdepth 1 -type f -name 'daily-*.sql.gz' -printf '%s\n' 2>/dev/null | awk '{ s += $1; n++ } END { printf "%.0f %d", s + 0, n + 0 }')"
+    else
+      bk_db=0 bk_df=0
+    fi
+  fi
+  if [[ $bk_bb =~ ^[0-9]+$ && $bk_bf =~ ^[0-9]+$ && $bk_rb =~ ^[0-9]+$ && $bk_rf =~ ^[0-9]+$ && $bk_db =~ ^[0-9]+$ && $bk_df =~ ^[0-9]+$ ]]; then
+    local bk_total=$((bk_bb + bk_rb + bk_db))
+    out+="$sep\"backups\": {\"totalBytes\": $bk_total, \"bossman\": {\"bytes\": $bk_bb, \"files\": $bk_bf}, \"rebuild\": {\"bytes\": $bk_rb, \"files\": $bk_rf}, \"daily\": {\"bytes\": $bk_db, \"files\": $bk_df}}"
   fi
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or

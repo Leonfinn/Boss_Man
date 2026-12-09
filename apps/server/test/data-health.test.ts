@@ -4,7 +4,7 @@ import { openPglite } from "../src/db/client.js";
 import { companies, decisions, runners, serverSizeReadings, settings } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
-import { maskQuery, dataHealthService, type DockerDf } from "../src/services/data-health.js";
+import { maskQuery, dataHealthService, HEALTH_LIMITS, type BackupsReport, type DockerDf } from "../src/services/data-health.js";
 import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -32,6 +32,7 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     // The tests that do not look at the new parts get none, so the figures they check stay as they were.
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
+    backupsReport: opts.backupsReport ?? (async () => null),
   });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
@@ -512,5 +513,61 @@ describe("where the used space goes (BOS-3455)", () => {
     expect(t.length).toBeLessThanOrEqual(5);
     expect(t[0]).toEqual({ name: expect.any(String), bytes: expect.any(Number) });
     expect(t.map((x) => x.bytes)).toEqual([...t.map((x) => x.bytes)].sort((a, b) => b - a));
+  });
+});
+
+// BOS-4053: backup folders' total from the host report, 35 GiB ceiling, and >20% 7-day growth alert.
+describe("database backup ceiling and disk alert (BOS-4053)", () => {
+  const makeBackups = (bossmanGb: number, rebuildGb: number, dailyGb: number): BackupsReport => ({
+    totalBytes: Math.round((bossmanGb + rebuildGb + dailyGb) * GB),
+    bossman: { bytes: Math.round(bossmanGb * GB), files: 8 },
+    rebuild: { bytes: Math.round(rebuildGb * GB), files: 2 },
+    daily: { bytes: Math.round(dailyGb * GB), files: 8 },
+  });
+
+  it("raises the disk alert card over 35 GiB with the three folder sizes, and not at or under 35 GiB", async () => {
+    // Under 35 GiB (34 GiB): no alert card raised.
+    const under = await setup({ backupsReport: async () => makeBackups(15, 2, 17) });
+    const hUnder = await under.svc.read();
+    expect(hUnder.warnings).toEqual([]);
+    expect(hUnder.backups?.ceilingBytes).toBe(HEALTH_LIMITS.backupsMaxBytes);
+    expect(hUnder.breakdown?.parts.find((p) => p.key === "backups")).toMatchObject({
+      label: "Database backups",
+      value: 34 * GB,
+      ceiling: 35 * GB,
+    });
+    expect(await under.svc.checkWarnings()).toBe(0);
+    expect(await under.db.select().from(decisions)).toHaveLength(0);
+    await close?.();
+
+    // At exactly 35 GiB: still not over the limit.
+    const exact = await setup({ backupsReport: async () => makeBackups(16, 2, 17) });
+    expect(await exact.svc.checkWarnings()).toBe(0);
+    await close?.();
+
+    // Over 35 GiB (36 GiB): raises the disk alert card naming all three folder sizes.
+    const over = await setup({ backupsReport: async () => makeBackups(16, 3, 17) });
+    expect(await over.svc.checkWarnings()).toBe(1);
+    expect(await over.svc.checkWarnings()).toBe(0); // deduped once per day
+    const [card] = await over.db.select().from(decisions).where(eq(decisions.companyId, over.companyId));
+    expect(card!.question).toMatch(/Database backups use 36\.0 GB, over the 35\.0 GB limit/);
+    expect(card!.question).toMatch(/update backups 16\.0 GB \(8\)/);
+    expect(card!.question).toMatch(/rebuild backups 3\.0 GB \(2\)/);
+    expect(card!.question).toMatch(/daily backups 17\.0 GB \(8\)/);
+  });
+
+  it("raises the disk alert card when backups grow more than 20% in 7 days even under 35 GiB, and not at 15%", async () => {
+    const { svc, db, companyId } = await setup({ backupsReport: async () => makeBackups(12, 1, 12) }); // 25 GiB today
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: 20 * GB } }); // +25% in 7 days
+    expect(await svc.checkWarnings()).toBe(1);
+    const [card] = await db.select().from(decisions).where(eq(decisions.companyId, companyId));
+    expect(card!.question).toMatch(/Database backups grew 25% in 7 days, from 20\.0 GB to 25\.0 GB/);
+    expect(card!.question).toMatch(/update backups 12\.0 GB \(8\), rebuild backups 1\.0 GB \(2\), daily backups 12\.0 GB \(8\)/);
+    await close?.();
+
+    // 15% growth (20 -> 23 GiB): no alert.
+    const ok = await setup({ backupsReport: async () => makeBackups(11, 1, 11) });
+    await ok.db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, parts: { allBackups: 20 * GB } });
+    expect(await ok.svc.checkWarnings()).toBe(0);
   });
 });
