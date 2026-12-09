@@ -193,11 +193,13 @@ export async function diskUsage(target: string): Promise<number> {
   const walk = async (p: string): Promise<void> => {
     const st = await lstat(p).catch(() => null);
     if (!st) return;
-    // Allocated blocks where the platform reports them, so sparse files aren't overcounted. Some
-    // filesystems (tmpfs, and overlay layers) report 0 blocks for a file that does hold data: there
-    // the file's size is the honest figure, so fall back to it rather than count the file as nothing.
+    // Allocated blocks, the way `du` counts, so a compressed file's small on-disk use is honoured. But some
+    // filesystems (tmpfs and overlay layers, and one check worker) report a tiny or zero block count for a file
+    // that really holds data: a 6 MiB file can read as two 512-byte blocks. There the file's size is the honest
+    // figure, so a file is never counted below its size. BOS-4051 acts on this figure (a 23 GiB scratch must be
+    // seen), and an over-count of a rare sparse file only warns a little sooner, while an under-count hides growth.
     const blocks = typeof st.blocks === "number" ? st.blocks * 512 : 0;
-    total += blocks > 0 || st.size === 0 ? blocks : st.size;
+    total += st.isDirectory() ? blocks : Math.max(blocks, st.size);
     if (!st.isDirectory()) return;
     const names = await readdir(p).catch(() => [] as string[]);
     for (const n of names) await walk(path.join(p, n));
