@@ -10,6 +10,8 @@ import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolder
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
+/** BOS-3476: how many of the biggest tables a day's reading keeps (the card shows the first five). */
+const TABLES_KEPT = 10;
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 const dayKey = (d: Date) => d.toISOString().slice(0, 10);
 
@@ -52,7 +54,7 @@ export type DataHealth = {
   /** BOS-3455: the used space as parts that add up to it (Docker, the runner's folders, the daily backups) and "Other", the rest. Null when the disk could not be read. */
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
-  biggestTables: { name: string; bytes: number }[];
+  biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -129,14 +131,14 @@ export function dataHealthService(
       }
     });
 
-  /** The database's five biggest tables (data and indexes), or none when this database cannot say. */
+  /** The database's ten biggest tables (data and indexes), or none when this database cannot say. The card shows five; the day's ten are kept (BOS-3476). */
   async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
     try {
       const r = (await db.execute(sql`
         select c.relname as name, pg_total_relation_size(c.oid)::bigint as bytes
           from pg_class c join pg_namespace n on n.oid = c.relnamespace
          where c.relkind = 'r' and n.nspname = 'public'
-         order by 2 desc limit 5`)) as unknown as { rows?: { name: string; bytes: string | number }[] } | { name: string; bytes: string | number }[];
+         order by 2 desc limit ${TABLES_KEPT}`)) as unknown as { rows?: { name: string; bytes: string | number }[] } | { name: string; bytes: string | number }[];
       const rows = Array.isArray(r) ? r : (r.rows ?? []);
       return rows.map((x) => ({ name: String(x.name), bytes: Number(x.bytes) }));
     } catch {
@@ -184,7 +186,7 @@ export function dataHealthService(
   }
 
   /** Keeps today's reading (first one of the day wins) and returns the readings from `days` days ago and the day before. */
-  async function recordAndRead(bytes: number | null, d: ReturnType<typeof disk>) {
+  async function recordAndRead(bytes: number | null, d: ReturnType<typeof disk>, tables: { name: string; bytes: number }[] = []) {
     const at = now();
     const day = dayKey(at);
     // BOS-2919: Docker's disk use and Boss Man's workspaces, when they are known. Their columns stay null when not
@@ -225,6 +227,8 @@ export function dataHealthService(
       }
       // Same rule for the parts: the first set of the day is kept, a later one only fills a day that has none.
       if (hasParts) await db.update(serverSizeReadings).set({ parts }).where(and(eq(serverSizeReadings.day, day), isNull(serverSizeReadings.parts)));
+      // BOS-3476: the same for the biggest tables, so a week later the card can say which table grew.
+      if (tables.length) await db.update(serverSizeReadings).set({ tables: Object.fromEntries(tables.map((t) => [t.name, t.bytes])) }).where(and(eq(serverSizeReadings.day, day), isNull(serverSizeReadings.tables)));
     }
     const since = dayKey(new Date(at.getTime() - 13 * DAY_MS));
     const rows = await db.select().from(serverSizeReadings).where(gte(serverSizeReadings.day, since)).orderBy(desc(serverSizeReadings.day));
@@ -250,7 +254,7 @@ export function dataHealthService(
     const wsWeekRaw = weekRow?.workspacesBytes ?? null;
     const workspaces = wsBytes === null ? null : { sizeBytes: wsBytes, weekAgoBytes: wsWeekRaw === null ? null : Number(wsWeekRaw) };
     const breakdown = d ? diskBreakdown({ usedBytes: d.totalBytes - d.freeBytes, docker, folders, elsewhereBytes, reservedBytes: d.reservedBytes, backupsBytes: backups, databaseBytes: bytes, weekAgoParts: weekRow?.parts ?? null }) : null;
-    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown };
+    return { dayAgo: near(1), weekAgo: near(7), history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, weekAgoTables: weekRow?.tables ?? null };
   }
 
   /** BOS-2918: the disk's 7-day rate, from today's used bytes against the reading 7 days ago. Null without a week-old reading. */
@@ -322,7 +326,8 @@ export function dataHealthService(
     async read(): Promise<DataHealth> {
       const d = disk();
       const bytes = await dbBytes();
-      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d);
+      const tables = await biggestTables();
+      const { dayAgo, weekAgo, history, diskHistory, diskWeekAgoUsed, docker, workspaces, breakdown, weekAgoTables } = await recordAndRead(bytes, d, tables);
       const trend = diskTrend(d, diskWeekAgoUsed);
       return {
         diskHistory,
@@ -333,7 +338,7 @@ export function dataHealthService(
         docker,
         workspaces,
         breakdown,
-        biggestTables: await biggestTables(),
+        biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
@@ -344,7 +349,7 @@ export function dataHealthService(
     async checkWarnings(): Promise<number> {
       const d = disk();
       const bytes = await dbBytes();
-      const { weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d);
+      const { weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown } = await recordAndRead(bytes, d, await biggestTables());
       const warnings = warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown);
       if (!warnings.length) return 0;
       let raised = 0;
