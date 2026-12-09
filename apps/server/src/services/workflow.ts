@@ -6,7 +6,6 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
 import { pricedCoverage } from "./cost-check.js";
-import { currentAgents } from "./agents.js";
 
 const DAY = 86_400_000;
 /** Durations for the critical path and the tail flag come from this window, whatever the scorecard's window is. */
@@ -200,7 +199,8 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const since = new Date(t.getTime() - days * DAY);
       const since90 = new Date(t.getTime() - HISTORY_DAYS * DAY);
       const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
-      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.companyId, companyId));
+      const current = team.filter((a) => a.retiredAt === null);
       const agentById = new Map(team.map((a) => [a.id, a]));
       const roleOf = (agentId: string | null | undefined) => {
         const a = agentId ? agentById.get(agentId) : undefined;
@@ -339,7 +339,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
           return { key: k, ...stats(d.get(k) ?? [], (f.get(k) ?? []).length, ans.length, ans.filter((x) => x.answer !== x.recommended).length, (who) => !!who && key(who) === k) };
         });
       };
-      const byRole = rowFor(roleOf).map(({ key, ...s }) => ({ role: key, agents: team.filter((a) => roleOf(a.id) === key).length, ...s })).sort((x, y) => y.done - x.done || x.role.localeCompare(y.role));
+      const byRole = rowFor(roleOf).map(({ key, ...s }) => ({ role: key, agents: current.filter((a) => roleOf(a.id) === key).length, ...s })).sort((x, y) => y.done - x.done || x.role.localeCompare(y.role));
       const byAgent = rowFor((id) => (agentById.has(id) ? id : null))
         .map(({ key, ...s }) => ({ agentId: key, name: agentById.get(key)!.name, title: agentById.get(key)!.title, role: roleOf(key)!, ...s }))
         .sort((x, y) => y.done - x.done || x.name.localeCompare(y.name));
