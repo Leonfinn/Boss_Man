@@ -1322,3 +1322,114 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
   });
 });
+
+describe("a program run in a container or cluster that is only known when it runs (BOS-4034)", () => {
+  it.each([
+    // A. The word after `--` is the program, not an option's value (the reported gap).
+    "kubectl exec p -- $X",
+    "kubectl exec p -- $X -rf /",
+    'kubectl exec p -- "$X"',
+    "kubectl exec p -- ${X}/x",
+    "kubectl exec -it p -- $X",
+    "kubectl -n ns exec p -c app -- $X",
+    "kubectl exec p --container app -- $(cat /tmp/prog)",
+    "podman exec c $X/x",
+    "docker exec c $X/x",
+    "docker exec c -- $X",
+    // B. The same shape in the tools that had no handler.
+    "oc exec p -- $X",
+    "oc exec p -- $X -rf /",
+    "oc rsh p $X",
+    "lxc exec c -- $X",
+    "lxc exec c -- $X -rf /",
+    "incus exec c -- $X",
+    "crictl exec c $X",
+    "nerdctl exec c $X",
+    "nerdctl run --rm alpine $X",
+    "nerdctl -n k8s.io exec c $X",
+    "lxc-attach -n c -- $X",
+    "lxc-execute -n c -- $X",
+    "kubectl debug node/n -it --image=busybox -- $X",
+    "kubectl run x --image=alpine -- $X",
+    "kubectl create job j --image=alpine -- $X",
+    // C. A command that is plainly destructive, in each tool.
+    "oc exec p -- rm -rf /data",
+    "oc rsh p rm -rf /data",
+    "oc delete project x",
+    "oc -n x delete pod p",
+    "lxc exec c -- rm -rf /data",
+    "lxc --project p exec c -- rm -rf /data",
+    "incus exec c -- rm -rf /data",
+    "incus exec c --env A=b -- sh -c 'rm -rf /data'",
+    "crictl exec c rm -rf /data",
+    "crictl --runtime-endpoint unix:///run/x.sock exec c rm -rf /data",
+    "nerdctl exec c rm -rf /data",
+    "nerdctl -n k8s.io exec c rm -rf /data",
+    "nerdctl run --rm -v /srv:/srv alpine rm -rf /srv/x",
+    "nerdctl rm c",
+    "nerdctl -n k8s.io rm c",
+    "nerdctl compose exec db rm -rf /data",
+    "finch exec c rm -rf /data",
+    "lxc-attach -n c -- rm -rf /data",
+    "lxc-execute -n c -- rm -rf /data",
+    "kubectl debug node/n -it --image=busybox -- rm -rf /host/data",
+    "kubectl run x --image=alpine -- rm -rf /data",
+    "kubectl run x --image=alpine --command -- sh -c 'rm -rf /data'",
+    "kubectl create job j --image=alpine -- rm -rf /data",
+    "docker --tlscacert ca.pem exec c rm -rf /data",
+    // D. A verb only known when it runs.
+    "oc $V p",
+    "lxc $V c",
+    "incus $V c",
+    "crictl $V c",
+    "echo ok; lxc exec c -- $X",
+    "sudo lxc exec c -- $X",
+    "env A=1 kubectl exec p -- $X",
+    "timeout 5 oc exec p -- $X",
+    "/usr/bin/kubectl exec p -- $X",
+  ])("sends %j to the owner, recommended Deny", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // Ordinary work stays allowed.
+    "kubectl exec p -- ls",
+    "kubectl exec p -- ls -la /app",
+    "kubectl exec -it p -- sh",
+    "kubectl exec $POD -- ls",
+    "kubectl exec -it $POD -- ls",
+    "kubectl -n $NS exec p -c $CTR -- ls",
+    "kubectl exec p -c $CTR -- ls",
+    "kubectl get pods",
+    "kubectl logs p",
+    "kubectl run x --image=nginx",
+    "kubectl debug p -it --image=busybox -- ls",
+    "oc exec p -- ls",
+    "oc rsh p ls",
+    "oc get pods",
+    "oc -n $NS get pods",
+    "oc logs p",
+    "lxc exec c -- ls",
+    "lxc exec $C -- ls",
+    "lxc list",
+    "lxc --project $P list",
+    "incus exec c -- ls",
+    "incus list",
+    "crictl ps",
+    "crictl --timeout 5s ps",
+    "crictl exec c ls",
+    "nerdctl exec c ls",
+    "nerdctl ps",
+    "nerdctl -n k8s.io ps",
+    "nerdctl run --rm alpine ls",
+    "finch ps",
+    "lxc-attach -n c -- ls",
+    "lxc-ls",
+    "docker --tlscacert ca.pem ps",
+  ])("leaves %j alone", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
