@@ -102,6 +102,9 @@ export async function runnerSocketRoutes(
               await opts.checks?.onHello(runner.id, msg.checkJobs, msg.checkSlots).catch((err) => app.log.error({ err, runnerId: runner.id }, "check queue hello failed"));
             });
             return;
+          case "harness.versions":
+            queue = queue.then(() => runners.updateHarnessVersions(runner, msg.harnessVersions)).catch((err) => app.log.warn({ err, runnerId: runner.id }, "updating the runner's harness versions failed"));
+            return;
           case "event":
             ingestWaiting++;
             queue = queue

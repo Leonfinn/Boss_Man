@@ -74,6 +74,17 @@ describe("runner protocol (R31)", () => {
     conn.stop();
   });
 
+  it("updates the harness versions when a later message re-sends them, without a restart (BOS-3995)", async () => {
+    const { conn } = runner();
+    conn.start();
+    await waitFor(async () => conn.isLive, Boolean);
+    // agy is installed by the first sign-in, after hello, so the runner sends the whole list again.
+    conn.sendDirect({ type: "harness.versions", harnessVersions: { "claude-code": "2.1.316", agy: "1.5.23" } });
+    const status = await waitFor(() => ctx.built.serverStatus.status(ctx.companyId), (s) => !!s.runner?.harnessVersions?.agy);
+    expect(status.runner?.harnessVersions).toEqual({ "claude-code": "2.1.316", agy: "1.5.23" });
+    conn.stop();
+  });
+
   it("stores the image commit from hello, and a later hello without one clears it (BOS-764)", async () => {
     const commit = "ABCDEF0123456789abcdef0123456789ABCDEF01";
     const journal = new Journal(path.join(mkdtempSync(path.join(tmpdir(), "bm-runner-")), "j.jsonl"));
