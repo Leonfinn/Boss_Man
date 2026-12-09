@@ -1,0 +1,136 @@
+// BOS-4032: the most memory one agent run may use. A runner has one Docker memory limit for all its agents and checks; before
+// this nothing smaller limited one agent, so on 8 Dec 2026 a single OpenCode process grew to 18-21 GB and took the whole
+// machine with it. Checks have had their own ceiling since BOS-1165 (scripts/check-mem-guard.mjs); this is the same for runs.
+//
+// Why a watch, not a limit: the runner can't write its cgroup (no sub-cgroups, BOS-1165), and ulimit -v can't work because a
+// healthy OpenCode reserves about 76 GB of address space (BOS-4033). So every couple of seconds the runner adds up, per run's
+// process group, the anonymous resident memory of its processes (RssAnon in /proc/<pid>/status) and stops a run over the ceiling.
+//
+// Why RssAnon: it is what the kernel can't give back (file pages are dropped under pressure), it is readable for every process
+// (smaps_rollup, for PSS, is not readable across sessions), and it doesn't count the shared program files many times over as
+// RSS does. Measured on this runner on 9 Dec 2026: the sum over all processes was 3.44 GiB against the cgroup's own anon
+// 3.46 GiB, while summed RSS came to about 28 GiB.
+//
+// Limits: a process that left its run's group (setsid) is counted nowhere; shared anonymous memory after a fork is counted in
+// each process (rare in agents' tools, and it only makes a stop earlier).
+import { readdirSync, readFileSync } from "node:fs";
+
+const GIB = 1024 ** 3;
+/** Default ceiling: half the runner's memory, but at least AGENT_MIN and at most AGENT_MAX. */
+export const AGENT_SHARE = 0.5;
+export const AGENT_MIN_BYTES = 4 * GIB;
+export const AGENT_MAX_BYTES = 12 * GIB;
+
+export type ProcMem = { pgrp: number; anonBytes: number };
+
+/** The process group from a /proc/<pid>/stat line (field 5, after the command name, which may hold spaces and ")"). */
+export function pgrpOf(stat: string): number | null {
+  const end = stat.lastIndexOf(")");
+  if (end < 0) return null;
+  const n = Number(stat.slice(end + 2).split(" ")[2]);
+  return Number.isInteger(n) ? n : null;
+}
+
+/** RssAnon from /proc/<pid>/status, in bytes; 0 for a kernel thread or a process that has gone. */
+export function anonOf(status: string): number {
+  const m = /^RssAnon:\s+(\d+) kB/m.exec(status);
+  return m ? Number(m[1]) * 1024 : 0;
+}
+
+type Read = (file: string) => string | null;
+const read: Read = (f) => {
+  try {
+    return readFileSync(f, "utf8");
+  } catch {
+    return null;
+  }
+};
+
+/** Every live process's group and anonymous memory. Only processes in `groups` are read in full (status), to keep a pass cheap. */
+export function readProcMem(groups: Set<number>, readFile: Read = read, list: () => string[] = () => readdirSync("/proc")): ProcMem[] {
+  const out: ProcMem[] = [];
+  let names: string[];
+  try {
+    names = list();
+  } catch {
+    return out; // no /proc (macOS): nothing to watch
+  }
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    const stat = readFile(`/proc/${name}/stat`);
+    const pgrp = stat ? pgrpOf(stat) : null;
+    if (pgrp === null || !groups.has(pgrp)) continue;
+    const status = readFile(`/proc/${name}/status`);
+    if (status) out.push({ pgrp, anonBytes: anonOf(status) });
+  }
+  return out;
+}
+
+/** The runner's own memory limit (cgroup v2 memory.max, or v1), or null when there is none. */
+export function runnerLimitBytes(readFile: Read = read): number | null {
+  for (const f of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
+    const raw = readFile(f);
+    if (raw === null) continue;
+    const v = Number(raw.trim());
+    return Number.isFinite(v) && v > 0 && v < 2 ** 50 ? v : null;
+  }
+  return null;
+}
+
+/**
+ * The ceiling: BOSSMAN_AGENT_MEMORY in bytes when set (0 = measure only), else half the runner's limit within 4 to 12 GB.
+ * With no runner limit, the 12 GB top. Never more than the runner's limit, where a stop would come after the runner's own OOM.
+ */
+export function agentCeilingBytes(env: string | undefined, runnerLimit: number | null): number {
+  if (env !== undefined && env.trim() !== "") {
+    const v = Number(env.trim());
+    if (Number.isFinite(v) && v >= 0) return Math.floor(v);
+  }
+  if (runnerLimit === null) return AGENT_MAX_BYTES;
+  return Math.min(runnerLimit, Math.max(AGENT_MIN_BYTES, Math.min(AGENT_MAX_BYTES, Math.floor(runnerLimit * AGENT_SHARE))));
+}
+
+const gb = (b: number) => `${(b / GIB).toFixed(1)} GB`;
+/** The plain reason a run stopped by the guard ends with. */
+export const overMessage = (used: number, ceiling: number) =>
+  `Stopped: this agent's programs used ${gb(used)} of memory, over the ${gb(ceiling)} a single agent may use, so it was ended before it could use up the runner's memory and stop other work. ` +
+  `The work is picked up again on the next wake. If an agent really needs more, the owner can raise BOSSMAN_AGENT_MEMORY in the host's .env.`;
+
+export type GuardDeps = {
+  /** Process groups of the agent runs live now: group id -> run id. */
+  runGroups: () => Map<number, string>;
+  /** Bytes; 0 = measure only. */
+  ceilingBytes: number;
+  /** Called once per run that goes over; the caller ends the run and kills its group. */
+  onOver: (runId: string, usedBytes: number, ceilingBytes: number) => void;
+  readProcs?: (groups: Set<number>) => ProcMem[];
+};
+
+export class RunMemGuard {
+  /** Highest use seen per live run, in bytes (BOS-4036 can report it with the run's end). */
+  readonly peaks = new Map<string, number>();
+  private readonly stopped = new Set<string>();
+  constructor(private readonly d: GuardDeps) {}
+
+  /** One pass: adds up each run's group and stops the runs over the ceiling. Returns the runs it stopped. */
+  sample(): string[] {
+    const groups = this.d.runGroups();
+    const live = new Set(groups.values());
+    for (const id of [...this.peaks.keys()]) if (!live.has(id)) this.peaks.delete(id);
+    for (const id of [...this.stopped]) if (!live.has(id)) this.stopped.delete(id);
+    if (!groups.size) return [];
+    const used = new Map<number, number>();
+    for (const p of (this.d.readProcs ?? readProcMem)(new Set(groups.keys()))) used.set(p.pgrp, (used.get(p.pgrp) ?? 0) + p.anonBytes);
+    const out: string[] = [];
+    for (const [pgrp, runId] of groups) {
+      const bytes = used.get(pgrp) ?? 0;
+      if (bytes > (this.peaks.get(runId) ?? 0)) this.peaks.set(runId, bytes);
+      if (this.d.ceilingBytes > 0 && bytes > this.d.ceilingBytes && !this.stopped.has(runId)) {
+        this.stopped.add(runId);
+        out.push(runId);
+        this.d.onOver(runId, bytes, this.d.ceilingBytes);
+      }
+    }
+    return out;
+  }
+}

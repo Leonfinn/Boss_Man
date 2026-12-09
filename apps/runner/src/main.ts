@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
+import { agentCeilingBytes, overMessage, RunMemGuard, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -307,10 +308,27 @@ const cpuSampler = new CpuSampler({
 const cpuBeat = setInterval(() => cpuSampler.sample(), 30_000);
 cpuBeat.unref();
 
+// BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
+// and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
+const agentCeiling = agentCeilingBytes(process.env.BOSSMAN_AGENT_MEMORY, runnerLimitBytes());
+const memGuard = new RunMemGuard({
+  runGroups: () => sessions.runGroups(),
+  ceilingBytes: agentCeiling,
+  onOver: (runId, used, ceiling) => {
+    const message = overMessage(used, ceiling);
+    log(`run ${runId} stopped for memory: ${Math.round(used / 1024 ** 2)} MB over ${Math.round(ceiling / 1024 ** 2)} MB`);
+    connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
+    sessions.stopForMemory(runId, message);
+  },
+});
+const memBeat = setInterval(() => memGuard.sample(), 2_000);
+memBeat.unref();
+
 const stop = () => {
   markStopped(dataDir);
   clearInterval(beat);
   clearInterval(cpuBeat);
+  clearInterval(memBeat);
   clearInterval(sweep);
   clearInterval(prune);
   rmSync(marker, { force: true });
