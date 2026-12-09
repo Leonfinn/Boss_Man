@@ -1597,7 +1597,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                       <h2 id="lane-being-checked" tabIndex={-1}>Being checked</h2>
                       <span className="mono">{shown.length}</span>
                     </div>
-                    <span className="lane-hint">Handed in. Boss Man is running each quick check, and nobody is asked to review until it passes. If it fails, the task goes back to its agent. Nothing is stuck.</span>
+                    <span className="lane-hint" data-testid="lane-being-checked-words">{REVIEW_STAGE_WORDS.beingChecked} Nobody is asked to review until it passes, and if it fails the task goes back to its agent.</span>
                   </header>
                 ) : liveCheck ? (
                   <WatchLaneHead tickets={shown} />

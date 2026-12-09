@@ -73,10 +73,11 @@ describe("Review lane stage words (BOS-3742)", () => {
     const held = screen.getByRole("region", { name: "Passed, held" });
     expect(held.textContent).toContain(meaning("passed-held"));
 
-    // "Being checked" first shows on the Board in its own lane, whose hint explains the quick check in full (and the
-    // ticket's wait line carries the owner terms meaning); its lane's own words are at least as plain as the list's.
+    // "Being checked" first shows on the Board in its own lane, whose hint carries the owner terms meaning of the word
+    // (and the ticket's wait line carries it too).
     const checking = screen.getByRole("region", { name: "Being checked" });
-    expect(checking.textContent).toContain("nobody is asked to review until it passes");
+    expect(checking.textContent).toContain(meaning("being-checked"));
+    expect(checking.textContent).toContain("Nobody is asked to review until it passes");
 
     const yourReview = screen.getByRole("region", { name: "Your review" });
     expect(within(yourReview).getByTestId("owner-asks-lane-stage-words").textContent).toBe(meaning("waiting-for-you"));
