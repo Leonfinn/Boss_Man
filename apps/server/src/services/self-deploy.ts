@@ -193,6 +193,11 @@ export type WatchStatus = z.infer<typeof WatchStatus>;
 const WATCH_INCIDENT_SEEN_KEY = "watch_incident_seen";
 /** One quiet owner card when the host watchman reports no outside alert channel (closed once ntfy or webhook is active). */
 const WATCH_ALERT_CHANNEL_CARD = "self-deploy:watch-alert-channel";
+export const WATCH_ALERT_CHANNEL_SKIP = "Skip outside alerts for now";
+export const WATCH_ALERT_CHANNEL_STEPS = [
+  "Option A (recommended): Open Settings → Notifications and press Set up ntfy for me. Once the bundled ntfy add-on is running, the host watchman picks it up automatically on the next minute.",
+  "Option B: Add NTFY_ALERT_URL (with NTFY_ALERT_TOPIC and NTFY_ALERT_TOKEN if needed) or WEBHOOK_URL to {{host.paths.deployer}}/host.conf on the host running Boss Man.",
+];
 
 /** The services only the owner's own step applies: a server update never restarts them (BOS-458, BOS-487). */
 const OWNER_SERVICES = ["db", "proxy"] as const;
@@ -2217,12 +2222,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       key: WATCH_ALERT_CHANNEL_CARD,
       ofDecisionId: "system",
       question: "Nobody would be told if Boss Man went down: set up the ntfy add-on or a host webhook so the host watchman can reach your phone when Boss Man stops answering.",
-      steps: [
-        "Option A (recommended): Open Settings → Notifications and press Set up ntfy for me. Once the bundled ntfy add-on is running, the host watchman picks it up automatically on the next minute.",
-        "Option B: Add NTFY_ALERT_URL (with NTFY_ALERT_TOPIC and NTFY_ALERT_TOKEN if needed) or WEBHOOK_URL to {{host.paths.deployer}}/host.conf on the host running Boss Man.",
-      ],
+      steps: WATCH_ALERT_CHANNEL_STEPS,
       check: "This card closes by itself on the next minute once the host reports an active outside alert channel (ntfy or webhook).",
-      extraOption: "Skip outside alerts for now",
+      extraOption: WATCH_ALERT_CHANNEL_SKIP,
     });
   }
 

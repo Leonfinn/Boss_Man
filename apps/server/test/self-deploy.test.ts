@@ -4543,6 +4543,34 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(closed!.answer).toContain("outside alert channel is now active");
     });
 
+    it("holds the watch-alert-channel card when the card check refuses its steps", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      setOwnerTodoFacts(async () => ({ values: { "paths.deployer": "{{unresolved}}" } }));
+      try {
+        await c.selfDeploy.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      const openCards = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(openCards).toHaveLength(0);
+      const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "owner-todo-fix:self-deploy:watch-alert-channel");
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
+      expect(fix[0]!.question).toContain("{{unresolved}}");
+    });
+
     it("ignores watch.json checkedAt-only rewrites in the unchanged() sync fingerprint", async () => {
       const c = (ctx = await setup());
       await c.available({});
