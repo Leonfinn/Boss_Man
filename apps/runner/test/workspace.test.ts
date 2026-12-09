@@ -599,7 +599,8 @@ describe("kept scratch per ticket (BOS-592)", () => {
     await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
     const dir = ws.scratchDir(ids.a);
     mkdirSync(dir, { recursive: true });
-    // A 6 GiB file that really allocates its blocks (a sparse file would count as nothing: diskUsage counts allocated blocks).
+    // A 6 MiB file that really holds data (a sparse file would count as nothing where blocks are reported: diskUsage counts
+    // allocated blocks, and falls back to the file's size where the filesystem reports 0 blocks for real data, as tmpfs does).
     writeFileSync(path.join(dir, "soak.bin"), Buffer.alloc(6 * 1024 ** 2, 7));
     const report = await ws.housekeeping();
     expect(report.removed).toEqual([]);

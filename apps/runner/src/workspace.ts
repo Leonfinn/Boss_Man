@@ -5,7 +5,8 @@
 //   tickets/<ticketId>        the ticket's copy, on branch bossman/<ticket>
 //   reviews/<ticketId>        a reviewer's own detached copy of that work
 //   patches/<ticketId>.patch  uncommitted work saved when a copy is released
-//   scratch/<ticketId>        a ticket's kept proofs and check logs (BOSSMAN_SCRATCH), unlike /tmp//
+//   scratch/<ticketId>        a ticket's kept proofs and check logs (BOSSMAN_SCRATCH), unlike /tmp
+//
 // A copy is the ticket's own clone that borrows the shared repo's objects read-only (a .git
 // folder, BOS-323). A clone keeps its branches, config and hooks to itself, so one ticket can't
 // plant code the runner later runs for another, or delete another ticket's branch. Its branch is
@@ -192,8 +193,11 @@ export async function diskUsage(target: string): Promise<number> {
   const walk = async (p: string): Promise<void> => {
     const st = await lstat(p).catch(() => null);
     if (!st) return;
-    // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    total += typeof st.blocks === "number" ? st.blocks * 512 : st.size;
+    // Allocated blocks where the platform reports them, so sparse files aren't overcounted. Some
+    // filesystems (tmpfs, and overlay layers) report 0 blocks for a file that does hold data: there
+    // the file's size is the honest figure, so fall back to it rather than count the file as nothing.
+    const blocks = typeof st.blocks === "number" ? st.blocks * 512 : 0;
+    total += blocks > 0 || st.size === 0 ? blocks : st.size;
     if (!st.isDirectory()) return;
     const names = await readdir(p).catch(() => [] as string[]);
     for (const n of names) await walk(path.join(p, n));

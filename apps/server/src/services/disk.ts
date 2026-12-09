@@ -107,7 +107,8 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         scratchAlerted = rows.length > 0;
       }
       // BOS-2182: the host's disk, not the cap. Warn below 10% free or 5 GB (the runner's own levels, via env), once a day.
-      let lowSpaceAlerted = false;      if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
+      let lowSpaceAlerted = false;
+      if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
         if (report.freeBytes < warnAt) {
           const users: { label: string; bytes: number }[] = [

@@ -245,7 +245,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     freshPrompt: z.string().optional(),
     /**
      * BOS-4051: how big this ticket's kept scratch (BOSSMAN_SCRATCH) was when the runner last measured it. The runner says
-     * so in the run's environment (BOSSMAN_SCRATCH_BYTES) once it is over SCRATCH_TICKET_CEILING_BYTES; absent means it is
+     * so in the run's environment (BOSSMAN_SCRATCH_SIZE and BOSSMAN_SCRATCH_LIMIT) once it is over SCRATCH_TICKET_CEILING_BYTES; absent means it is
      * under the ceiling or not measured yet. An older runner ignores it.
      */
     scratchBytes: z.number().nonnegative().optional(),
