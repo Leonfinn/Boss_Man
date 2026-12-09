@@ -135,8 +135,12 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
     expect(html).toMatch(/<div class="window roadmap-shot" tabindex="0" role="region" aria-label="[^"]+">/);
   });
 
-  needsBrowser("at 380px the roadmap picture really scrolls sideways, has a name and a region role, and axe reports no scrollable-region-focusable", async () => {
-    const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 380, height: 900 } });
+  needsBrowser("at 390px the roadmap picture really scrolls sideways, has a name and a region role, and axe reports no scrollable-region-focusable", async () => {
+    // 390px is the width the ticket names for the scroll (the walk found it at 390). axe's scrollable-region-focusable
+    // rule is exactly "a region that scrolls must be keyboard-focusable and have a name"; the direct checks below are
+    // that rule's condition, so they catch the regression even where axe-core is not installed (it is not a project
+    // dependency). When axe-core is present the real rule runs too.
+    const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 390, height: 900 } });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/index.html`, { waitUntil: "load" });
