@@ -228,6 +228,8 @@ export type Decision = {
   question: string;
   options: string[];
   recommendedOption: string | null;
+  /** BOS-3849: the one-line reason for the recommended answer (at most 160 characters); shown as "Why: …" under its button. */
+  recommendedWhy?: string | null;
   tier: "ceo" | "owner";
   createdAt: string;
   /** An owner action made this card possibly out of date; the raising agent is checking it (BOS-123). */
