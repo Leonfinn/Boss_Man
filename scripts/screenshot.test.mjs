@@ -211,6 +211,11 @@ test("the checked-in ticket-page fixtures are made-up /api maps for the same pat
   assert.doesNotMatch(text, /https?:\/\/|token|secret|password|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/i);
 });
 
+test("--forced-colours is off by default and turns on with the flag (BOS-3800)", () => {
+  assert.equal(parseArgs(base).forcedColours, false);
+  assert.equal(parseArgs([...base, "--forced-colours"]).forcedColours, true);
+});
+
 test("run as a script it still parses options (importing it above did not start a capture)", () => {
   let err = "";
   try {

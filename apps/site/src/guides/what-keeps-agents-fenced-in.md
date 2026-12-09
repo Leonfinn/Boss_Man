@@ -102,7 +102,7 @@ Both locks need Linux. The agent fence needs a Linux kernel that has a feature c
 | TrueNAS SCALE, or a Proxmox virtual machine | if its kernel has it (see above) | yes |
 | Docker Desktop on a Mac with Apple silicon (preview) | yes | not proven yet |
 | Docker Desktop on Windows (preview) | not tested yet | not proven yet |
-| Proxmox LXC container | not supported yet | usually no |
+| Proxmox LXC container | if its kernel has it | only if it loads; the one-command install sets agents to wait for it |
 | 32-bit ARM, Podman, rootless Docker | not supported yet | not supported yet |
 
 To check your own machine, look at **Settings → Permissions → Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).

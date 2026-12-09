@@ -87,6 +87,10 @@ a { color: inherit; text-underline-offset: 3px; }
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 0 26px; border-radius: 10px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 17px; text-decoration: none; border: 0; }
 .btn:hover { background: #f5c97f; }
 .btn.small { min-height: 44px; padding: 0 18px; font-size: 16px; }
+/* Forced colours (Windows High Contrast) drops the amber fill, so `.btn`'s `border: 0` left the Install and "Read the
+   install guide" buttons as plain text with nothing marking them as buttons (BOS-3800). Give them a real border that
+   forced colours paints in the system ButtonText colour; the Menu and Copy buttons keep a 2px border already. */
+@media (forced-colors: active) { .btn { border: 2px solid ButtonText; } }
 .textlink { font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); }
 
 /* Hero */

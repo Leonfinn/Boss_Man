@@ -1073,6 +1073,8 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: serverCo,
     // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
     detected: (f) => ledger.raiseDetected(f),
+    // BOS-4010: a merge the restart cap held over an hour raises "restart-cap-held" through the ledger.
+    lineFault: (kind, f) => ledger.found(kind, f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
@@ -1487,7 +1489,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
-    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCapSince(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
