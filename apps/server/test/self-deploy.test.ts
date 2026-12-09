@@ -1746,7 +1746,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(await svcCards(c)).toHaveLength(0);
       const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("owner-todo-fix:self-deploy:services:proxy:"));
       expect(fix).toHaveLength(1);
-      expect(fix[0]!.question).toContain("R31");
+      expect(fix[0]!.question).toContain("the copy that is not live");
     });
 
     it("waits for a quiet host: nothing is raised while it is busy, and the next pass raises it", async () => {
@@ -4496,6 +4496,260 @@ describe("phone card before a hand card (BOS-2901)", () => {
       const source = await readFile(path.join(import.meta.dirname, "../src/services/self-deploy.ts"), "utf8");
       const codeOnly = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
       expect(codeOnly).not.toMatch(/merge gate/i);
+    });
+  });
+
+  describe("host watchman (outbox/watch.json, BOS-4025)", () => {
+    it("exposes watch state in overview(), titles incidents by outcome, and persists dedupe across server restarts", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      const baseWatch = {
+        version: 1 as const,
+        checkedAt: "2026-06-15T03:05:00Z",
+        state: "healthy" as const,
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local" as const,
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+      };
+      const watchPayload = {
+        ...baseWatch,
+        lastIncident: {
+          id: "watch-1781492400-42",
+          startedAt: "2026-06-15T03:00:00Z",
+          recoveredAt: "2026-06-15T03:03:20Z",
+          cause: "server_exited",
+          action: "start_server",
+          outcome: "recovered",
+          paged: false,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      };
+      await c.outbox("watch.json", watchPayload);
+
+      const ov = await c.selfDeploy.overview();
+      expect(ov.watch).toEqual(watchPayload);
+
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+
+      const recoveredFlags = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man recovered from an outage");
+      expect(recoveredFlags).toHaveLength(1);
+      expect(recoveredFlags[0]!.level).toBe("flag");
+      expect(recoveredFlags[0]!.body).toContain("server_exited");
+      expect(recoveredFlags[0]!.body).toContain("start_server");
+      expect(recoveredFlags[0]!.body).toContain("Host diagnostics were saved before recovery");
+
+      const ceoWakes = (await c.db.select().from(wakes)).filter((w) => w.reason === "host warning" && w.note?.includes("watch-1781492400-42"));
+      expect(ceoWakes).toHaveLength(1);
+      expect(ceoWakes[0]!.note).toContain("/srv/bm/deployer/state/watch-evidence.log");
+
+      // "alerted" outcome (no recoveredAt yet) -> titled for active/recorded outage, persisted across server restart.
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T03:30:00Z",
+        lastIncident: {
+          id: "watch-alerted-1",
+          startedAt: "2026-06-15T03:25:00Z",
+          recoveredAt: null,
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "alerted",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      });
+      await c.selfDeploy.sync();
+      const alertedFlags1 = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man outage recorded on host");
+      expect(alertedFlags1).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-alerted-1"))).toHaveLength(1);
+
+      // Simulate server restart partway with a brand-new app/service instance on the same DB: seen-setting persists.
+      const restarted1 = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: c.dir });
+      try {
+        await restarted1.selfDeploy.sync();
+      } finally {
+        await restarted1.app.close();
+      }
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man outage recorded on host")).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-alerted-1"))).toHaveLength(1);
+
+      // "recovered_externally" outcome -> distinct title, also deduped across a server restart.
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T04:05:00Z",
+        lastIncident: {
+          id: "watch-1781496000-99",
+          startedAt: "2026-06-15T04:00:00Z",
+          recoveredAt: "2026-06-15T04:04:00Z",
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "recovered_externally",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      });
+      await c.selfDeploy.sync();
+      const extFlags = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man is back up after an outage");
+      expect(extFlags).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-1781496000-99"))).toHaveLength(1);
+
+      const restarted2 = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: c.dir });
+      try {
+        await restarted2.selfDeploy.sync();
+      } finally {
+        await restarted2.app.close();
+      }
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man is back up after an outage")).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-1781496000-99"))).toHaveLength(1);
+
+      // "deploy_stuck" incident -> titled as stuck deploy, never "recovered".
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T05:00:00Z",
+        lastIncident: {
+          id: "watch-stuck-dep-1",
+          startedAt: "2026-06-15T04:10:00Z",
+          recoveredAt: null,
+          cause: "deploy_stuck",
+          action: "none",
+          outcome: "alerted",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: null,
+        },
+      });
+      await c.selfDeploy.sync();
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man deploy stuck on host")).toHaveLength(1);
+    });
+
+    it("raises one quiet owner card when alertChannel is none and withdraws it once ntfy or webhook is active", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+
+      const openCards = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(openCards).toHaveLength(1);
+      expect(openCards[0]!.tier).toBe("owner");
+      expect(openCards[0]!.question).toContain("Nobody would be told if Boss Man went down");
+      const steps = (openCards[0]!.context as { steps: string[] }).steps;
+      expect(steps.join("\n")).toContain("Settings → Notifications");
+      expect(steps.join("\n")).toContain("Set up ntfy for me");
+      expect(steps.join("\n")).toContain("host.conf");
+
+      // Once an outside alert channel becomes active, the card closes automatically.
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:01:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      await c.selfDeploy.sync();
+
+      const stillOpen = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(stillOpen).toHaveLength(0);
+      const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, openCards[0]!.id));
+      expect(closed!.status).toBe("answered");
+      expect(closed!.answer).toContain("outside alert channel is now active");
+    });
+
+    it("holds the watch-alert-channel card when the card check refuses its steps", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      setOwnerTodoFacts(async () => ({ values: { "paths.deployer": "{{unresolved}}" } }));
+      try {
+        await c.selfDeploy.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      const openCards = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(openCards).toHaveLength(0);
+      const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "owner-todo-fix:self-deploy:watch-alert-channel");
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
+      expect(fix[0]!.question).toContain("{{unresolved}}");
+    });
+
+    it("ignores watch.json checkedAt-only rewrites in the unchanged() sync fingerprint", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      await c.selfDeploy.sync();
+
+      // Rewrite watch.json with ONLY a new checkedAt: sync() must skip without querying the DB.
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:01:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      c.made.length = 0;
+      await c.selfDeploy.sync();
+      expect(c.made).toHaveLength(0);
+
+      // Changing alertChannel DOES break the fingerprint and runs sync().
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:02:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      c.made.length = 0;
+      await c.selfDeploy.sync();
+      expect(c.made.length).toBeGreaterThan(0);
     });
   });
 });

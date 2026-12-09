@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { and, count, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { effectiveLevel, inQuietHours, isTimeZone, NOTIFY_LEVELS, sinceHours, type NotifyLevel } from "@boss-man/shared";
+import { ASK_A_QUESTION, effectiveLevel, inQuietHours, isTimeZone, NOTIFY_LEVELS, sinceHours, type NotifyLevel } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, notifications, settings } from "../db/schema.js";
 import { summarizeWeek } from "./notification-week.js";
@@ -486,7 +486,9 @@ export function notificationsService(db: Db, deps: { reveal: (secretId: string) 
         .limit(100);
       for (const { d, company } of open) {
         const options = d.options as string[];
-        const alertOnly = options.length === 1 && options[0] === "Got it";
+        // BOS-3865: the report card now offers "Got it" and "Ask a question". It is still an info-only card (nothing to
+        // do), so it stays a quiet "flag" (browser only) and never pushes to the phone like a card that needs an answer.
+        const alertOnly = (options.length === 1 && options[0] === "Got it") || (options.length === 2 && options[0] === "Got it" && options[1] === ASK_A_QUESTION);
         // A deploy card carrying the fix for a live problem (BOS-639) is paged, once per fix: a later card for
         // the same fix (main moved on) is a plain ask. Quiet hours still lower it, in notify, as for any page.
         const c = d.context as DecisionContext;

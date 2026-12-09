@@ -9,7 +9,7 @@
 // The wake is an ordinary owner_chat wake (same class, same merge into a waiting wake, same recovery after a restart),
 // so a wake queued across a runner swap still fires; the due list is on the ticket row, not in memory.
 import { and, asc, eq, gt, inArray, isNotNull, lte } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { ASK_A_QUESTION, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
@@ -85,7 +85,7 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
 
 const outcomeWords = (t: Due) => (t.systemState === "done" ? (t.outcome === "cancelled" ? "was cancelled" : "is done") : `went to ${t.systemState}`);
 
-/** BOS-3690: the one option a report card offers. */
+/** BOS-3690: the option that clears a report card. */
 export const REPORT_CARD_ACK = "Got it";
 
 /** The close a report card is deduped on: the time the ticket last changed state, so a second close of the same close adds no card. */
@@ -114,7 +114,9 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
       companyId: t.companyId,
       kind: "question",
       question: parts.join(" "),
-      options: [REPORT_CARD_ACK],
+      // BOS-3865: a plain "Ask a question" beside "Got it". It reveals a hidden "Your question" box (no note flag, so
+      // the card never shows a paste prompt), so the owner can ask about the report without it looking like a hand-over.
+      options: [REPORT_CARD_ACK, ASK_A_QUESTION],
       recommendedOption: REPORT_CARD_ACK,
       // Boss Man raises it itself: no raising agent, so no agent can answer it, and not a system card, so the CEO can't either.
       tier: "owner",
