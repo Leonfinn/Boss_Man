@@ -102,6 +102,10 @@ export { TREE_REASON, TREE_ROOT_LINE };
 
 export async function issueRunToken(db: Db, scope: Scope, ttlHours = 12): Promise<string> {
   const token = `bm_run_${randomBytes(32).toString("base64url")}`;
+  // Test seam (BOS-4018): the test setup gives a made-up run id a live run row first, so most tests' tokens pass the
+  // BOS-513 run-row check. It is a globalThis hook, not a vi.mock, so it also holds when the check lane shares a process
+  // between test files (vitest's `isolate: false`), where a setup file's vi.mock is not re-applied to later files.
+  await (globalThis as { __bossmanBeforeIssueRunToken?: (db: Db, scope: Scope) => Promise<void> }).__bossmanBeforeIssueRunToken?.(db, scope);
   await db.insert(runTokens).values({ tokenHash: hashToken(token), runId: scope.runId, companyId: scope.companyId, agentId: scope.agentId, expiresAt: new Date(Date.now() + ttlHours * 3_600_000) });
   return token;
 }

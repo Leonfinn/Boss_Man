@@ -41,7 +41,7 @@ Both are explained in [Agents and models](/guides/agents-and-models#when-a-plan-
 
 ## Why don't a project's tokens match its dollars?
 
-Open the project's **Budget** tab (the same figures are under **Settings > Funding > Budgets**). There are two reasons the numbers look apart:
+Open the project's **Budget** tab (the same figures are under **Settings > Funding > Caps per project**). There are two reasons the numbers look apart:
 
 - **Cached tokens.** The token figures count all four kinds: cached read, cached write, output and input, with the split beside each total.
 - **Subscription runs.** The token figures count every run, subscription runs included. The dollar figures are list-price estimates for API and credit runs only.
@@ -78,7 +78,7 @@ No. There is one owner account, which controls every company on the server.
 
 ## Is there a hosted version?
 
-No. Boss Man is self-hosted only.
+No. Boss Man is self-hosted only. For other tools that run AI agents on your own machine, see [Self-hosted AI agent orchestration tools compared](/self-hosted-ai-agent-tools-compared).
 
 ## How is it different from Paperclip?
 
