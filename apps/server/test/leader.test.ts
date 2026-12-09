@@ -136,6 +136,62 @@ describe.skipIf(!URL)("leader lock (real Postgres)", () => {
     }
   });
 
+  // BOS-4041: a copy that was moved away never contests the lock, whether it started on its own or was promoted.
+  describe("refuse (moved away)", () => {
+    const answers = () => {
+      const s = { reason: "this copy was moved away on 2026-11-05" as string | null, fail: false, calls: 0 };
+      const refuse = async () => {
+        s.calls++;
+        if (s.fail) throw new Error("relation \"settings\" does not exist");
+        return s.reason;
+      };
+      return { s, refuse };
+    };
+    const callsReach = (s: { calls: number }, n: number) => waitFor(() => s.calls >= n);
+
+    it("stays standby with its reason, also after SIGUSR2, and leads within seconds of the mark going away", async () => {
+      const { s, refuse } = answers();
+      const logs: string[] = [];
+      const a = mk({ refuse, log: (m) => logs.push(m) });
+      await a.start();
+      await callsReach(s, 4);
+      expect([a.isLeader(), a.role(), a.standbyReason()]).toEqual([false, "standby", s.reason]);
+      await a.promote(); // what SIGUSR2 runs
+      await callsReach(s, s.calls + 3);
+      expect(a.isLeader()).toBe(false);
+      expect(logs.filter((m) => m.includes("stays STANDBY")).length).toBe(1); // said once, not every 100 ms
+      s.reason = null; // the owner cleared the mark
+      await waitFor(() => a.isLeader());
+      expect(a.standbyReason()).toBeNull();
+    });
+
+    it("another server leads while a moved-away copy of the same database stays out", async () => {
+      const { s, refuse } = answers();
+      const moved = mk({ refuse });
+      const live = mk();
+      await Promise.all([moved.start(), live.start()]);
+      await callsReach(s, 3);
+      expect([moved.isLeader(), live.isLeader()]).toEqual([false, true]);
+    });
+
+    it("fails open when the mark cannot be read, but keeps an earlier refusal through a blip", async () => {
+      const { s, refuse } = answers();
+      s.fail = true;
+      const never = mk({ refuse });
+      await never.start();
+      await waitFor(() => never.isLeader()); // an old schema with no settings table: leads as before this guard existed
+      await never.stop(); // frees the lock, so "known" below stays out because of the mark and not because someone else leads
+
+      const { s: s2, refuse: refuse2 } = answers();
+      const known = mk({ refuse: refuse2 });
+      await known.start();
+      await callsReach(s2, 2);
+      s2.fail = true; // a blip after it had read "moved away"
+      await callsReach(s2, s2.calls + 3);
+      expect([known.isLeader(), known.standbyReason()]).toEqual([false, s2.reason]);
+    });
+  });
+
   describe("migrate step", () => {
     const folder = (n: number, sql = "select 1;") => {
       const dir = mkdtempSync(path.join(tmpdir(), "bm-mig-"));

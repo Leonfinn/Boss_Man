@@ -16,6 +16,7 @@
 // can only take the lock once Postgres ends this session, and that ends our socket, which steps down here at once.
 import { performance } from "node:perf_hooks";
 import { Client } from "pg";
+import type { Queryable } from "./services/moved-away.js";
 
 /** Advisory-lock key for "this server is in charge". The migrate lock is the next number (db/migrate-lib.ts). */
 export const LEADER_LOCK_KEY = 5_141_440_001;
@@ -25,6 +26,8 @@ export type Role = "leader" | "standby" | "single";
 export type Leader = {
   role(): Role;
   isLeader(): boolean;
+  /** Why this server is refusing to contest the lock (BOS-4041: "moved away"), or null. Shown on /api/health and /api/ready. */
+  standbyReason(): string | null;
   /** Callbacks run when this server becomes, or stops being, the leader. Register before start(). */
   onPromote(cb: () => void | Promise<void>): void;
   onDemote(cb: () => void | Promise<void>): void;
@@ -52,6 +55,12 @@ export type LeaderOptions = {
   queryTimeoutMs?: number;
   /** Heartbeats in a row without a reply before stepping down (BOSSMAN_LEADER_MISSES, default 2; 1 = the old behaviour). */
   maxMisses?: number;
+  /**
+   * BOS-4041: asked on the lock connection before every attempt on the lock (so also for SIGUSR2). A reason means
+   * "do not contest": the server stays standby and says why. null, or a throw, means go ahead: a broken check must
+   * never stop a healthy server from leading.
+   */
+  refuse?: (c: Queryable) => Promise<string | null>;
   log?: (message: string) => void;
 };
 
@@ -133,6 +142,9 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
   // true while a demotion finishes: the connection still holds the lock (advisory locks are re-entrant per session), so no re-acquiring yet.
   let stepping = false;
   let lastErr = "";
+  // BOS-4041: set while refuse() says this server must not contest the lock.
+  let refusal: string | null = null;
+  let lastRefuseErr = "";
   // The heartbeat still waiting for its reply, and how many heartbeats in a row have had none.
   let beat: Promise<unknown> | null = null;
   let beatSince = 0;
@@ -199,6 +211,26 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
     }
   };
 
+  /** BOS-4041: true when refuse() gives a reason (logged once per reason). A failing check counts as "not refused". */
+  const refused = async (c: Client) => {
+    if (!opts.refuse) return false;
+    let why: string | null = null;
+    try {
+      why = await query("moved-away check", opts.refuse(c));
+    } catch (err) {
+      const m = (err as Error).message;
+      if (m !== lastRefuseErr) log(`LEADER: could not read the moved-away mark (${m}); ${refusal ? "keeping the earlier answer: staying standby" : "contesting the lock as usual"}`);
+      lastRefuseErr = m;
+      // A copy already known to be moved away stays out on a blip; one that never read a mark leads as before.
+      return refusal !== null;
+    }
+    if (why !== refusal) {
+      log(why ? `LEADER: *** this server stays STANDBY and does not contest the lock: ${why} ***` : "LEADER: the moved-away mark is gone; contesting the lock");
+      refusal = why;
+    }
+    return why !== null;
+  };
+
   const attempt = async () => {
     if (stopped || single || stepping) return;
     try {
@@ -208,6 +240,7 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
       }
       if (!contesting) return;
       client ??= await connect();
+      if (await refused(client)) return;
       const r = await query("lock attempt", client.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [LEADER_LOCK_KEY]));
       if (!r.rows[0]?.ok) return;
       held = true;
@@ -262,6 +295,7 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
   return {
     role: () => (single ? "single" : held ? "leader" : "standby"),
     isLeader: () => held,
+    standbyReason: () => (held ? null : refusal),
     onPromote: (cb) => void promoted.push(cb),
     onDemote: (cb) => void demoted.push(cb),
     async start() {

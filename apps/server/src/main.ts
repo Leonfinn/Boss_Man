@@ -3,6 +3,7 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
+import { movedAwayReason } from "./services/moved-away.js";
 import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
 import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
@@ -40,6 +41,8 @@ const leader = createLeader({
   role: env.BOSSMAN_ROLE === "standby" ? "standby" : "auto",
   // Heartbeats in a row with no reply before stepping down (BOS-432). 1 = the old step-down-at-once behaviour.
   maxMisses: Number(env.BOSSMAN_LEADER_MISSES) >= 1 ? Number(env.BOSSMAN_LEADER_MISSES) : 2,
+  // BOS-4041: a copy the move guide marked "moved away" never contests the lock.
+  refuse: movedAwayReason,
   log: (m) => console.warn(m),
 });
 
