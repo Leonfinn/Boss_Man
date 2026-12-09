@@ -98,4 +98,40 @@ describe("ReleaseNotice", () => {
     fireEvent.click(screen.getByLabelText("Tell me about new releases"));
     await waitFor(() => expect(puts).toEqual([{ ntfy: true }, { enabled: false }]));
   });
+
+  it("shows updater server watch, outside heartbeat status, and the Docker/dead-host known limit (BOS-4040)", async () => {
+    const watch = {
+      version: 1 as const,
+      enabled: true,
+      checkedAt: "2026-12-09T03:00:00Z",
+      state: "healthy" as const,
+      consecutiveFails: 0,
+      alertChannel: "ntfy_local" as const,
+      heartbeatConfigured: false,
+      downSince: null,
+      pausedUntil: null,
+      lastIncident: null,
+    };
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch } } },
+    });
+    const { unmount } = render(<ReleaseNotice />);
+    const box = await screen.findByTestId("updater-watch");
+    expect(box.textContent).toContain("Server watch: Active (server answering)");
+    expect(box.textContent).toContain("Phone alerts: Connected (bundled ntfy)");
+    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
+    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    unmount();
+
+    stubFetchByUrl({
+      "/api/release-watch": {
+        ...base,
+        available: null,
+        install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch: { ...watch, heartbeatConfigured: true } } },
+      },
+    });
+    render(<ReleaseNotice />);
+    expect((await screen.findByTestId("updater-watch-heartbeat")).textContent).toContain("Outside heartbeat: Set");
+    expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+  });
 });

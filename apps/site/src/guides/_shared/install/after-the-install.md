@@ -8,6 +8,17 @@ Nothing updates by itself. Take a release from Boss Man's own update screen: the
 
 You do not run `docker compose pull` or `up -d` for a release any more. Do not run `setup` again: it is only for the first install. The **Build and update runners** button in Settings builds images from source, so it does not apply to this install.
 
+### Automatic crash recovery and outage alerts
+
+The built-in updater checks every minute that Boss Man is answering, stands aside during updates, and automatically restarts the server once (within safe limits) if it stops answering. If it cannot recover — or if the database is unhealthy — it sends one urgent alert to your phone (using your saved ntfy setup from Settings → Notifications, or `NTFY_ALERT_URL` / `WEBHOOK_URL` in `images.env`) and one more notice when Boss Man is back.
+
+**Known limit:** the updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Settings → Server and runner → Updates shows whether your outside heartbeat is set. To add one, put `HEARTBEAT_URL` in `images.env` and re-run the start command (not yet confirmed on a real host as of 2026-12-09):
+
+```sh Run in the folder with images.env
+printf '\nHEARTBEAT_URL=https://hc-ping.example.com/your-check-id\n' >> images.env
+docker compose --env-file images.env -f docker-compose.images.yml up -d
+```
+
 ### Start again from nothing
 
 This deletes everything this install made, including your company data, your keys and the database. Back up first if you want to keep anything. Docker keeps your data in named storage areas it calls volumes; the commands below use that word. Every step finds this install's own containers and volumes by its install label, so another install on the same machine is left alone. `boss-man` below is the project name unless you set another with `-p` or `COMPOSE_PROJECT_NAME`; use your own name in its place. Run each command in the folder with `images.env`. A command that finds nothing to remove prints nothing, and that is fine.

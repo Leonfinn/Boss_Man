@@ -6,9 +6,11 @@ import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { NotifyInput } from "./notifications.js";
 
 const KEY = "release-watch";
+const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DAY_MS = 24 * 3_600_000;
@@ -62,8 +64,44 @@ type Stored = {
 };
 const EMPTY: Stored = { enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, latest: null, notified: null, runnerAddons: null };
 
+/** BOS-4040: secret-free incident summary reported by the updater's watchman (same shape as BOS-4025's outbox/watch.json). */
+export type UpdaterWatchIncident = {
+  id: string;
+  startedAt: string;
+  recoveredAt: string | null;
+  cause: string;
+  action: string;
+  outcome: string;
+  paged: boolean;
+  alertUndelivered: boolean;
+  evidenceFile: string | null;
+};
+
+/** BOS-4040: secret-free watchman status from updater GET /status. */
+export type UpdaterWatchStatus = {
+  version: 1;
+  enabled: boolean;
+  checkedAt: string | null;
+  state: "healthy" | "degraded" | "down" | "paused";
+  consecutiveFails: number;
+  alertChannel: "ntfy_local" | "ntfy_url" | "webhook" | "none";
+  heartbeatConfigured: boolean;
+  downSince: string | null;
+  pausedUntil: string | null;
+  lastIncident: UpdaterWatchIncident | null;
+};
+
 /** What the updater says it is doing (its GET /status, trimmed to what the owner reads). */
-export type UpdaterProgress = { stage: string; version: string | null; error: { code: string; message: string } | null; report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null };
+export type UpdaterProgress = {
+  stage: string;
+  version: string | null;
+  error: { code: string; message: string } | null;
+  report: { level: "info" | "problem"; text: string; acknowledged: boolean } | null;
+  /** BOS-4040: updater watchman status; null or absent on older updaters. */
+  watch?: UpdaterWatchStatus | null;
+};
+
+export type WatchNtfyRoute = { url: string; topic: string; token: string | null };
 
 /** BOS-2713: whether this server can ask the updater to install, and what the updater is doing. */
 export type InstallView = { linked: boolean; updater: UpdaterProgress | null };
@@ -91,6 +129,10 @@ export type ReleaseWatchDeps = {
   log?: (msg: string) => void;
   /** Reads the updater's key file. Tests stand in for it. */
   readKey?: (file: string) => string;
+  /** BOS-4040: reads the saved ntfy publish route (url, topic, revealed token) to sync to the updater's watchman. */
+  readNtfyRoute?: () => Promise<WatchNtfyRoute | null>;
+  /** BOS-4040: wakes the CEO once when the updater watchman records an outage incident. */
+  wakeCeo?: (note: string, reason: string) => Promise<unknown>;
 };
 
 /** The first plain sentence or two of a release's notes, with Markdown marks and links removed. */
@@ -130,7 +172,7 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   const readKey = deps.readKey ?? ((f: string) => readFileSync(f, "utf8"));
 
   /** One call to the updater. Throws InstallError with a plain sentence when it cannot be reached or refuses. */
-  async function callUpdater(method: "GET" | "POST", path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
+  async function callUpdater(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
     let key: string;
     try {
       key = readKey(updaterKeyFile).trim();
@@ -152,14 +194,65 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     return { status: res.status, json };
   }
 
+  function parseWatchStatus(raw: unknown): UpdaterWatchStatus | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const w = raw as Record<string, unknown>;
+    if (w.version !== 1) return null;
+    const st = w.state;
+    if (st !== "healthy" && st !== "degraded" && st !== "down" && st !== "paused") return null;
+    const chan = w.alertChannel;
+    if (chan !== "ntfy_local" && chan !== "ntfy_url" && chan !== "webhook" && chan !== "none") return null;
+    if (typeof w.consecutiveFails !== "number" || !Number.isInteger(w.consecutiveFails) || w.consecutiveFails < 0) return null;
+    if (typeof w.heartbeatConfigured !== "boolean") return null;
+    let lastIncident: UpdaterWatchIncident | null = null;
+    if (w.lastIncident && typeof w.lastIncident === "object" && !Array.isArray(w.lastIncident)) {
+      const i = w.lastIncident as Record<string, unknown>;
+      if (
+        typeof i.id === "string" &&
+        i.id.length > 0 &&
+        typeof i.startedAt === "string" &&
+        typeof i.cause === "string" &&
+        typeof i.action === "string" &&
+        typeof i.outcome === "string" &&
+        typeof i.paged === "boolean"
+      ) {
+        lastIncident = {
+          id: i.id,
+          startedAt: i.startedAt,
+          recoveredAt: typeof i.recoveredAt === "string" ? i.recoveredAt : null,
+          cause: i.cause,
+          action: i.action,
+          outcome: i.outcome,
+          paged: i.paged,
+          alertUndelivered: i.alertUndelivered === true,
+          evidenceFile: typeof i.evidenceFile === "string" ? i.evidenceFile : null,
+        };
+      }
+    }
+    return {
+      version: 1,
+      enabled: w.enabled !== false,
+      checkedAt: typeof w.checkedAt === "string" ? w.checkedAt : null,
+      state: st,
+      consecutiveFails: w.consecutiveFails,
+      alertChannel: chan,
+      heartbeatConfigured: w.heartbeatConfigured,
+      downSince: typeof w.downSince === "string" ? w.downSince : null,
+      pausedUntil: typeof w.pausedUntil === "string" ? w.pausedUntil : null,
+      lastIncident,
+    };
+  }
+
   function progressOf(j: Record<string, unknown>): UpdaterProgress {
     const rep = j.report as { level?: unknown; text?: unknown; acknowledged?: unknown } | null | undefined;
     const err = j.error as { code?: unknown; message?: unknown } | null | undefined;
+    const watch = parseWatchStatus(j.watch);
     return {
       stage: typeof j.stage === "string" ? j.stage : "idle",
       version: typeof j.version === "string" ? j.version : null,
       error: err && typeof err.message === "string" ? { code: String(err.code ?? ""), message: err.message } : null,
       report: rep && typeof rep.text === "string" ? { level: rep.level === "problem" ? "problem" : "info", text: rep.text, acknowledged: rep.acknowledged === true } : null,
+      ...(watch ? { watch } : {}),
     };
   }
 
@@ -172,6 +265,79 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     } catch {
       return null;
     }
+  }
+
+  /** BOS-4040: secret-free watchman status from the updater, or null when unlinked/unavailable/older updater. */
+  async function watchStatus(): Promise<UpdaterWatchStatus | null> {
+    return (await updaterProgress())?.watch ?? null;
+  }
+
+  /**
+   * BOS-4040: syncs the owner's saved Settings → Notifications ntfy publish route to the updater over the private updater
+   * network so the updater can push urgent alerts even while the server is down. Quietly no-ops on older updaters (404/405).
+   */
+  async function syncAlertRoute(route?: WatchNtfyRoute | null): Promise<boolean> {
+    if (!linked) return false;
+    const target = route !== undefined ? route : deps.readNtfyRoute ? await deps.readNtfyRoute().catch(() => null) : undefined;
+    if (target === undefined) return false;
+    try {
+      const r = await callUpdater("PUT", "/watch/alert-route", { ntfy: target });
+      if (r.status === 200) return true;
+      if (r.status === 404 || r.status === 405) return false;
+      deps.log?.(`watch alert route sync: updater answered ${r.status}`);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * BOS-4040: once Boss Man is answering again after an updater watchman incident, raise one quiet browser-only owner flag
+   * (no phone push, since the updater already handles out-of-band phone alerts) and wake the CEO once, deduplicated by id.
+   */
+  async function syncWatchIncident(given?: UpdaterWatchStatus | null): Promise<boolean> {
+    if (!linked) return false;
+    const w = given !== undefined ? given : await watchStatus();
+    const inc = w?.lastIncident;
+    if (!inc?.id || inc.outcome === "ongoing") return false;
+    const [seenRow] = await db.select().from(settings).where(eq(settings.key, UPDATER_WATCH_INCIDENT_SEEN_KEY));
+    const seen = seenRow?.value as { id?: string } | undefined;
+    if (seen?.id === inc.id) return false;
+    const when = inc.recoveredAt ? `from ${inc.startedAt} to ${inc.recoveredAt}` : `starting at ${inc.startedAt}`;
+    const alertFailed = inc.alertUndelivered === true || inc.outcome === "alert_failed";
+    let title: string;
+    let body: string;
+    if (inc.outcome === "recovered") {
+      title = "Boss Man recovered from an outage";
+      body = `Boss Man stopped answering (${inc.cause}) and the updater restarted it automatically (${inc.action}). Outage window: ${when}.${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else if (inc.outcome === "recovered_externally") {
+      title = "Boss Man is back up after an outage";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered while down." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else {
+      title = alertFailed ? "Boss Man outage recorded (outside alert failed)" : "Boss Man outage recorded by updater";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    }
+    await deps.notify({
+      companyId: null,
+      agentId: null,
+      level: "flag",
+      noPush: true,
+      title,
+      body,
+      link: "#/settings/updates",
+    });
+    const pagedText = inc.paged ? "yes" : alertFailed ? "no (alert delivery failed)" : "no";
+    await deps
+      .wakeCeo?.(
+        `The updater watchman recorded a Boss Man incident (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${pagedText}.${inc.evidenceFile ? ` Pre-recovery evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
+        HOST_WARNING_REASON,
+      )
+      .catch((err: Error) => deps.log?.(`release-watch: waking the CEO about the watch incident failed: ${err.message}`));
+    await db
+      .insert(settings)
+      .values({ key: UPDATER_WATCH_INCIDENT_SEEN_KEY, value: { id: inc.id } })
+      .onConflictDoUpdate({ target: settings.key, set: { value: { id: inc.id } } });
+    return true;
   }
 
   async function load(): Promise<Stored> {
@@ -328,21 +494,32 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
   }
 
   /** Starts the timers: a first look a few minutes after start, then an hourly look at whether a check is due. Returns the stop. */
-  function start(opts: { firstMs?: number; everyMs?: number } = {}): () => void {
+  function start(opts: { firstMs?: number; everyMs?: number; watchSyncFirstMs?: number; watchSyncEveryMs?: number } = {}): () => void {
     if (!active) return () => undefined;
     const tick = () => {
       if (deps.isLeader && !deps.isLeader()) return;
       void due().then((d) => (d ? check() : undefined)).catch((e) => deps.log?.(`release check failed: ${(e as Error).message}`));
     };
+    const watchSyncTick = () => {
+      if (!linked || (deps.isLeader && !deps.isLeader())) return;
+      void syncAlertRoute().catch(() => undefined);
+      void syncWatchIncident().catch((e) => deps.log?.(`watch incident sync failed: ${(e as Error).message}`));
+    };
     const first = setTimeout(tick, opts.firstMs ?? 3 * 60_000);
     const every = setInterval(tick, opts.everyMs ?? 3_600_000);
+    const watchFirst = linked ? setTimeout(watchSyncTick, opts.watchSyncFirstMs ?? 10_000) : null;
+    const watchEvery = linked ? setInterval(watchSyncTick, opts.watchSyncEveryMs ?? 5 * 60_000) : null;
     first.unref();
     every.unref();
+    watchFirst?.unref();
+    watchEvery?.unref();
     return () => {
       clearTimeout(first);
       clearInterval(every);
+      if (watchFirst) clearTimeout(watchFirst);
+      if (watchEvery) clearInterval(watchEvery);
     };
   }
 
-  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons };
+  return { active, channel, check, status, setOptions, start, due, install, acknowledge, runnerAddonsChoice, setRunnerAddons, watchStatus, syncAlertRoute, syncWatchIncident };
 }
