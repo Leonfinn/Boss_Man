@@ -1455,3 +1455,127 @@ describe("a program run in a container or cluster that is only known when it run
     expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
   });
 });
+
+describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () => {
+  // Both positions raised a destructive-guard owner card before BOS-4027.
+  it.each([
+    "$BOSSMAN_SCRATCH/sweep.mjs",
+    '"$BOSSMAN_SCRATCH/sweep.mjs"',
+    "${BOSSMAN_SCRATCH}/sweep.mjs --flag val",
+    "${BOSSMAN_SCRATCH:-/tmp}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sub/sweep.mjs arg",
+    "FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "timeout 30 $BOSSMAN_SCRATCH/sweep.mjs",
+    "env FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "bash -c '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "TMPDIR=$BOSSMAN_SCRATCH/t; $BOSSMAN_SCRATCH/sweep.mjs",
+    "tar -x -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -C $BOSSMAN_SCRATCH/dir/",
+    "tar -x -C ${BOSSMAN_SCRATCH}/dir",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp}/dir",
+    "tar -xzf a.tgz -C $BOSSMAN_SCRATCH/dir",
+    "tar -xC $BOSSMAN_SCRATCH/dir -f a.tar",
+    "tar -x --directory $BOSSMAN_SCRATCH/dir",
+    "tar -x --directory=$BOSSMAN_SCRATCH/dir",
+    "tar -x -C$BOSSMAN_SCRATCH/dir",
+    "git archive HEAD | tar -x -C $BOSSMAN_SCRATCH/before",
+    "bash -c 'tar -x -C $BOSSMAN_SCRATCH/dir'",
+  ])("lets %j through without a destructive-guard card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("lets argv bash -lc forms through for both positions", () => {
+    for (const argv of [
+      ["bash", "-lc", "$BOSSMAN_SCRATCH/sweep.mjs"],
+      ["bash", "-lc", "tar -x -C $BOSSMAN_SCRATCH/dir"],
+    ]) {
+      expect(commandRisks(argv)).toEqual([]);
+      expect(evaluatePermission({ title: argv.join(" "), kind: "execute", rawInput: { command: argv } }, []).outcome).toBe("allow");
+    }
+  });
+
+  // Any other variable, unsafe path shape, destructive basename, reassignment, IFS or remote context still asks the owner.
+  it.each([
+    // Other variables in program position
+    "$A",
+    "$S",
+    "$T",
+    "$A/sweep.mjs",
+    "$S/sweep.mjs",
+    "$T/sweep.mjs",
+    '"$S/sweep.mjs"',
+    "$TMPDIR/sweep.mjs",
+    '"$TMPDIR/sweep.mjs"',
+    // Other variables in tar -C position
+    "tar -C $X",
+    "tar -x -C $X",
+    "tar -x -C $X/dir",
+    "tar -x -C $A/dir",
+    "tar -x -C $S/dir",
+    "tar -x -C $T/dir",
+    "tar -x -C $TMPDIR/dir",
+    "tar -x --directory=$X/dir",
+    "tar -x -C$X/dir",
+    // Bare, trailing slash on program, traversal, globs, braces or second variable
+    "$BOSSMAN_SCRATCH",
+    "$BOSSMAN_SCRATCH/",
+    "$BOSSMAN_SCRATCH/.",
+    "$BOSSMAN_SCRATCH/..",
+    "$BOSSMAN_SCRATCH/../x",
+    "$BOSSMAN_SCRATCH/a/../b",
+    "${BOSSMAN_SCRATCH}x/sweep.mjs",
+    "$BOSSMAN_SCRATCH2/sweep.mjs",
+    "$bossman_scratch/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-$HOME}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-rel}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:=/tmp}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-/tmp/..}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/*",
+    "$BOSSMAN_SCRATCH/{a,b}",
+    "$BOSSMAN_SCRATCH/$X",
+    "$BOSSMAN_SCRATCH/sweep.mjs$(rm -rf /)",
+    "tar -x -C $BOSSMAN_SCRATCH",
+    "tar -x -C $BOSSMAN_SCRATCH/",
+    "tar -x -C $BOSSMAN_SCRATCH///",
+    "tar -x -C $BOSSMAN_SCRATCH/..",
+    "tar -x -C $BOSSMAN_SCRATCH/../x",
+    "tar -x -C $BOSSMAN_SCRATCH/*",
+    "tar -x -C $BOSSMAN_SCRATCH/{a,b}",
+    "tar -x -C $BOSSMAN_SCRATCH/$X",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp/..}/dir",
+    // Destructive basenames under $BOSSMAN_SCRATCH are still judged
+    "$BOSSMAN_SCRATCH/rm -rf /",
+    "$BOSSMAN_SCRATCH/bash -c 'rm -rf /'",
+    `$BOSSMAN_SCRATCH/node -e 'require("fs").rmSync("/")'`,
+    'echo "rm -rf /" | $BOSSMAN_SCRATCH/sh',
+    "$BOSSMAN_SCRATCH/env rm -rf /",
+    // Destructive tar options or non--C positions
+    "tar -x -C $BOSSMAN_SCRATCH/dir --delete",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --to-command=rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --remove-files",
+    "tar -x -C $BOSSMAN_SCRATCH/dir -I rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir $X",
+    "tar -xfC $BOSSMAN_SCRATCH/dir",
+    "tar -x -f -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -- -C $BOSSMAN_SCRATCH/dir",
+    // Reassignment, quoted-space hiding, IFS splitting, remote/container execution
+    "BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "BOSSMAN_SCRATCH=/tmp/x; tar -x -C $BOSSMAN_SCRATCH/dir",
+    'BOSSMAN_SCRATCH="/tmp/a --to-command=rm "; tar -x -C $BOSSMAN_SCRATCH/dir',
+    'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs',
+    `bash -c 'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs'`,
+    "export BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "unset BOSSMAN_SCRATCH; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "IFS=/; $BOSSMAN_SCRATCH/sweep.mjs",
+    "IFS=0; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "docker exec c $BOSSMAN_SCRATCH/sweep.mjs",
+    "docker exec c tar -x -C $BOSSMAN_SCRATCH/dir",
+    "ssh host '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "$'\\x24BOSSMAN_SCRATCH'/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sweep.mjs; $S/other.mjs",
+  ])("still sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});
