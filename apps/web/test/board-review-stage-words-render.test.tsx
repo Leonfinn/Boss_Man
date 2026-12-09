@@ -111,7 +111,7 @@ describe.skipIf(skip)("Review lanes explain their stage words, in a real browser
           ["Your review", "waiting-for-you"],
         ] as const) {
           const want = meaning(id);
-          const r = await page.evaluate(measure, want);
+          const r = (await page.evaluate(measure, want)) as Measured;
           const l = r.lanes.find((x) => x.name === name);
           expect(l, `${name} lane is on screen`).toBeTruthy();
           expect(l!.meaningText, `${name} explains ${id}`).toContain(want);
