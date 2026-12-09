@@ -5,8 +5,7 @@
 //   tickets/<ticketId>        the ticket's copy, on branch bossman/<ticket>
 //   reviews/<ticketId>        a reviewer's own detached copy of that work
 //   patches/<ticketId>.patch  uncommitted work saved when a copy is released
-//   scratch/<ticketId>        a ticket's kept proofs and check logs (BOSSMAN_SCRATCH), unlike /tmp
-//
+//   scratch/<ticketId>        a ticket's kept proofs and check logs (BOSSMAN_SCRATCH), unlike /tmp//
 // A copy is the ticket's own clone that borrows the shared repo's objects read-only (a .git
 // folder, BOS-323). A clone keeps its branches, config and hooks to itself, so one ticket can't
 // plant code the runner later runs for another, or delete another ticket's branch. Its branch is
@@ -201,6 +200,13 @@ export async function diskUsage(target: string): Promise<number> {
   };
   await walk(target);
   return total;
+}
+
+/** A size in plain words for the agent and the log, e.g. "23.0 GiB", "640 MiB". */
+export function formatDiskSize(bytes: number): string {
+  const units: Array<[string, number]> = [["GiB", 1024 ** 3], ["MiB", 1024 ** 2], ["KiB", 1024]];
+  for (const [unit, size] of units) if (bytes >= size) return `${(bytes / size).toFixed(unit === "GiB" ? 1 : 0)} ${unit}`;
+  return `${Math.round(bytes)} B`;
 }
 
 /** BOS-1413: a merge pinned to the reviewed head refuses any other branch commit. No pin (an older server) keeps the old behaviour. */

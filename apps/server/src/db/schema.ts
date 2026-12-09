@@ -253,6 +253,11 @@ export const runners = pgTable("runners", {
   /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
   diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean }[] }>(),
+  /**
+   * BOS-4051: each ticket's kept scratch size (BOSSMAN_SCRATCH) from the runner's last report that had them (null until then), so
+   * the next run on a ticket over the ceiling is told how big its folder is. The whole list goes with the disk report.
+   */
+  diskScratch: jsonb("disk_scratch").$type<{ ticketId: string; bytes: number }[]>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */

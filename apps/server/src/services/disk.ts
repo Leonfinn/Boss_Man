@@ -4,6 +4,7 @@
 // owner hears once a day while a company is over its disk cap.
 import { eq, inArray } from "drizzle-orm";
 import type { DiskReport, RunnerCommand } from "@boss-man/shared";
+import { SCRATCH_TICKET_CEILING_BYTES, SCRATCH_TOTAL_CEILING_BYTES } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, decisions, runners, tickets } from "../db/schema.js";
 import { dataHealthService, type DockerDf } from "./data-health.js";
@@ -24,7 +25,10 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
     async onReport(runner: { id: string; companyId: string }, report: DiskReport, at: Date) {
       // BOS-3455: the folder sizes ride on only some reports; a report without them keeps the last ones.
       const diskFolders = report.folders ? { totalBytes: report.totalBytes ?? null, folders: report.folders } : undefined;
-      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders }).where(eq(runners.id, runner.id));
+      // BOS-4051: each ticket's kept scratch size, so a run on a ticket over the ceiling is told how big its folder is. A report
+      // from an older runner has none and keeps the last ones.
+      const diskScratch = report.scratch ? report.scratch.map((s) => ({ ticketId: s.ticketId, bytes: s.bytes })) : undefined;
+      await db.update(runners).set({ diskUsedBytes: report.usedBytes, diskCheckedAt: at, diskFolders, ...(diskScratch ? { diskScratch } : {}) }).where(eq(runners.id, runner.id));
 
       // Release worktrees whose ticket is long done, or gone.
       const ids = report.tickets.map((t) => t.ticketId);
@@ -72,9 +76,38 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
           .returning({ id: decisions.id });
         alerted = rows.length > 0;
       }
+      // BOS-4051: all of this runner's kept scratch together over the ceiling raises the disk alert card naming the two biggest
+      // tickets, once a day. Nothing is deleted for it: a live ticket's proofs live in its scratch, and the ticket's agent is told
+      // its own folder is over the per-ticket ceiling (the report it last sent is kept on the runner for that).
+      let scratchAlerted = false;
+      const scratchTotal = diskScratch ? diskScratch.reduce((a, s) => a + s.bytes, 0) : 0;
+      if (company && diskScratch && scratchTotal > SCRATCH_TOTAL_CEILING_BYTES) {
+        const biggest = [...diskScratch].filter((s) => s.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 2);
+        const named = biggest.length ? await db.select({ id: tickets.id, title: tickets.title }).from(tickets).where(inArray(tickets.id, biggest.map((b) => b.ticketId))) : [];
+        const names = biggest.map((b) => `"${named.find((t) => t.id === b.ticketId)?.title ?? b.ticketId}" (${gb(b.bytes)})`);
+        const rows = await db
+          .insert(decisions)
+          .values({
+            companyId: runner.companyId,
+            kind: "question",
+            question:
+              `The kept scratch (proofs and check logs) on the runner is ${gb(scratchTotal)}, over the ${gb(SCRATCH_TOTAL_CEILING_BYTES)} it should stay under.` +
+              (names.length ? ` The biggest are the scratch of ${names.join(" and ")}.` : "") +
+              ` A ticket's scratch over ${gb(SCRATCH_TICKET_CEILING_BYTES)} is shown to that ticket's agent on its next run, asking it to delete what it no longer needs.` +
+              ` Scratch of a closed ticket is removed by itself a few hours after its work is released, and any scratch is removed after a week without a write.` +
+              ` To free space sooner, finish or cancel tickets; the working files and scratch of tickets done more than ${limits.retentionDays} days ago are removed automatically.`,
+            options: ["Got it"],
+            recommendedOption: "Got it",
+            // Once a day at most.
+            dedupeKey: `scratch:${runner.companyId}:${at.toISOString().slice(0, 10)}`,
+            context: { type: "question" },
+          })
+          .onConflictDoNothing()
+          .returning({ id: decisions.id });
+        scratchAlerted = rows.length > 0;
+      }
       // BOS-2182: the host's disk, not the cap. Warn below 10% free or 5 GB (the runner's own levels, via env), once a day.
-      let lowSpaceAlerted = false;
-      if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
+      let lowSpaceAlerted = false;      if (company && report.freeBytes !== undefined && report.totalBytes !== undefined && report.totalBytes > 0) {
         const warnAt = Math.max(report.totalBytes * limits.warnPercent, limits.warnBytes);
         if (report.freeBytes < warnAt) {
           const users: { label: string; bytes: number }[] = [
@@ -107,7 +140,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
       }
       // BOS-2380: the server's own disk and database size ride on this hourly pass; one notice a day, and a failure here never fails the report.
       await health.checkWarnings().catch((err) => console.error("[data-health] check failed:", err instanceof Error ? err.message : err));
-      return { released, alerted, capBytes: cap, lowSpaceAlerted };
+      return { released, alerted, capBytes: cap, lowSpaceAlerted, scratchAlerted };
     },
   };
 }

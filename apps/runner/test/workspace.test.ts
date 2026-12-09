@@ -591,6 +591,23 @@ describe("kept scratch per ticket (BOS-592)", () => {
     expect(existsSync(mine)).toBe(false);
   });
 
+  // BOS-4051: a live ticket's scratch over the ceiling is reported, never deleted: its proofs live there.
+  it("keeps a live ticket's over-ceiling scratch and reports its size, so the agent can be warned", async () => {
+    const r = remote();
+    const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
+    const ws = new Workspaces(root);
+    await ws.ensure({ projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" });
+    const dir = ws.scratchDir(ids.a);
+    mkdirSync(dir, { recursive: true });
+    // A 6 GiB file that really allocates its blocks (a sparse file would count as nothing: diskUsage counts allocated blocks).
+    writeFileSync(path.join(dir, "soak.bin"), Buffer.alloc(6 * 1024 ** 2, 7));
+    const report = await ws.housekeeping();
+    expect(report.removed).toEqual([]);
+    expect(existsSync(path.join(dir, "soak.bin"))).toBe(true);
+    expect(report.scratch).toEqual([{ ticketId: ids.a, bytes: expect.any(Number) }]);
+    expect(report.scratch![0]!.bytes).toBeGreaterThanOrEqual(6 * 1024 ** 2);
+  });
+
   it("moves a ticket's own /tmp leftovers into its scratch, once, without following links or overwriting a kept file", () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-ws-root-"));
     const ws = new Workspaces(root);
