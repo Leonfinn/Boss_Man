@@ -3476,8 +3476,14 @@ watch_write_outbox() { # state(healthy|degraded|down|paused)
   mv -f "$OUTBOX/watch.json.tmp" "$OUTBOX/watch.json"
 }
 
-watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when delivery succeeds; retries next tick on failure
+watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when delivery succeeds; retries next tick on failure; never double-pages
   local title=$1 body=$2
+  if ((WS_PAGED == 1)); then
+    WS_LAST_PAGED=1
+    WS_LAST_OUTCOME="alerted"
+    WS_LAST_ALERT_FAILED=0
+    return 0
+  fi
   if watch_send_alert "watch_down" "$title" "5" "rotating_light" "$body"; then
     WS_PAGED=1
     WS_LAST_PAGED=1
@@ -3643,8 +3649,10 @@ watch_tick_inner() {
     WS_LAST_EVIDENCE="$WATCH_EVIDENCE_FILE"
   fi
 
-  # Already paged for this outage and no more attempts left: stay quiet (one alert per outage).
-  if ((WS_PAGED == 1)); then
+  # Already paged for this outage AND recovery is finished (exhausted/timed out): stay quiet (one alert per outage).
+  # If WS_RECOVERY_DONE == 0 (e.g. Docker, db, or a split-brain guard blocked recovery when we paged), keep checking
+  # each tick so bounded recovery runs once the precondition clears, without ever sending a second down alert.
+  if ((WS_PAGED == 1 && WS_RECOVERY_DONE == 1)); then
     watch_write_state
     watch_write_outbox "down"
     return 0
@@ -3653,9 +3661,11 @@ watch_tick_inner() {
   # Check Docker daemon health before touching any container.
   if ! have_docker || ! timeout 10 docker info >/dev/null 2>&1; then
     WS_LAST_CAUSE="docker_unresponsive" WS_LAST_ACTION="none"
-    log "Watch: Docker daemon is not answering (down since $WS_DOWN_SINCE); alerting without restarting Docker."
-    watch_deliver_down_alert "Boss Man is down (Docker not answering)" \
-      "Boss Man has not answered since $WS_DOWN_SINCE ($WATCH_PROBE_WHY), and Docker is not answering on the host. No container restart was attempted. Check: journalctl -u docker -n 50 and $WATCH_EVIDENCE_FILE."
+    if ((WS_PAGED == 0)); then
+      log "Watch: Docker daemon is not answering (down since $WS_DOWN_SINCE); alerting without restarting Docker."
+      watch_deliver_down_alert "Boss Man is down (Docker not answering)" \
+        "Boss Man has not answered since $WS_DOWN_SINCE ($WATCH_PROBE_WHY), and Docker is not answering on the host. No container restart was attempted. Check: journalctl -u docker -n 50 and $WATCH_EVIDENCE_FILE."
+    fi
     watch_write_state
     watch_write_outbox "down"
     return 0
@@ -3664,9 +3674,11 @@ watch_tick_inner() {
   # Check database health before bouncing the server.
   if ! watch_db_healthy; then
     WS_LAST_CAUSE="db_unhealthy" WS_LAST_ACTION="none"
-    log "Watch: database container (db) is down or unhealthy (down since $WS_DOWN_SINCE); alerting without restarting server or db."
-    watch_deliver_down_alert "Boss Man is down (database unhealthy)" \
-      "Boss Man has not answered since $WS_DOWN_SINCE and the database container (db) is stopped or unhealthy. No server or database restart was attempted. Check: docker compose ps and docker compose logs --tail 50 db (evidence: $WATCH_EVIDENCE_FILE)."
+    if ((WS_PAGED == 0)); then
+      log "Watch: database container (db) is down or unhealthy (down since $WS_DOWN_SINCE); alerting without restarting server or db."
+      watch_deliver_down_alert "Boss Man is down (database unhealthy)" \
+        "Boss Man has not answered since $WS_DOWN_SINCE and the database container (db) is stopped or unhealthy. No server or database restart was attempted. Check: docker compose ps and docker compose logs --tail 50 db (evidence: $WATCH_EVIDENCE_FILE)."
+    fi
     watch_write_state
     watch_write_outbox "down"
     return 0
@@ -3715,31 +3727,57 @@ watch_tick_inner() {
       local rec_at
       rec_at="$(now)"
       log "Watch: recovered Boss Man ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS)."
-      WS_LAST_OUTCOME="recovered" WS_LAST_RECOVERED="$rec_at" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0
-      if [[ $WATCH_NOTIFY_ON_RECOVERY == 1 ]]; then
-        watch_send_alert "watch_recovered" "Boss Man recovered automatically" "3" "white_check_mark" \
-          "Boss Man stopped answering at $WS_DOWN_SINCE ($WS_LAST_CAUSE) and recovered automatically via $WS_LAST_ACTION at $rec_at. Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: auto-recovery notice could not be delivered."
+      WS_LAST_OUTCOME="recovered" WS_LAST_RECOVERED="$rec_at" WS_LAST_ALERT_FAILED=0
+      if ((WS_PAGED == 1)); then
+        WS_LAST_PAGED=1
+        watch_send_alert "watch_recovered" "Boss Man is back up" "3" "white_check_mark" \
+          "Boss Man is answering again at $rec_at (was down since $WS_DOWN_SINCE; recovered automatically via $WS_LAST_ACTION). Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: back-up notice could not be delivered."
+      else
+        WS_LAST_PAGED=0
+        if [[ $WATCH_NOTIFY_ON_RECOVERY == 1 ]]; then
+          watch_send_alert "watch_recovered" "Boss Man recovered automatically" "3" "white_check_mark" \
+            "Boss Man stopped answering at $WS_DOWN_SINCE ($WS_LAST_CAUSE) and recovered automatically via $WS_LAST_ACTION at $rec_at. Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: auto-recovery notice could not be delivered."
+        fi
       fi
       WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
       watch_write_state
       watch_write_outbox "healthy"
       return 0
     fi
-    # Recovery did not succeed yet: if it timed out, was refused, or no attempts remain, stop recovering and alert now.
-    if ((W_TIMEOUT == 1)) || [[ $W_ACTION == none ]] || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
+    # Recovery did not succeed yet:
+    # - Timeout or exhausted recovery budget: stop recovering for this outage and alert once (if not already paged).
+    # - Precondition refusal (W_ACTION=none, e.g. wrong_colour_leading or proxy_include_missing): alert once, but keep
+    #   WS_RECOVERY_DONE=0 so recovery runs automatically if the precondition clears on a later tick.
+    if ((W_TIMEOUT == 1)) || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
       WS_RECOVERY_DONE=1
       if ((W_TIMEOUT == 1)); then
         WS_LAST_CAUSE="${WS_LAST_CAUSE}_timeout"
-        log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); sending alert."
-        watch_deliver_down_alert "Boss Man is down (recovery timed out)" \
-          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, timed out). Check on the host: docker compose ps, journalctl -u docker -n 50, and $WATCH_EVIDENCE_FILE."
+        if ((WS_PAGED == 0)); then
+          log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); sending alert."
+          watch_deliver_down_alert "Boss Man is down (recovery timed out)" \
+            "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, timed out). Check on the host: docker compose ps, journalctl -u docker -n 50, and $WATCH_EVIDENCE_FILE."
+        else
+          WS_LAST_OUTCOME="alerted"
+          log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); outage alert already sent."
+        fi
       else
-        log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); sending alert."
+        if ((WS_PAGED == 0)); then
+          log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); sending alert."
+          watch_deliver_down_alert "Boss Man is down (recovery failed)" \
+            "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS attempts). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
+        else
+          WS_LAST_OUTCOME="alerted"
+          log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); outage alert already sent."
+        fi
+      fi
+    elif [[ $W_ACTION == none ]]; then
+      if ((WS_PAGED == 0)); then
+        log "Watch: recovery refused ($WS_LAST_CAUSE, no container touched); sending alert."
         watch_deliver_down_alert "Boss Man is down (recovery failed)" \
-          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS attempts). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
+          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; no container restart was attempted). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
       fi
     else
-      WS_LAST_OUTCOME="ongoing"
+      ((WS_PAGED == 1)) || WS_LAST_OUTCOME="ongoing"
       log "Watch: recovery attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS did not restore leader yet; will retry next minute."
     fi
     watch_write_state
@@ -3751,14 +3789,16 @@ watch_tick_inner() {
   WS_RECOVERY_DONE=1
   WS_LAST_CAUSE="${WS_LAST_CAUSE:-server_down}"
   [[ -n $WS_LAST_ACTION ]] || WS_LAST_ACTION="none"
-  local alert_title="Boss Man is down (restart cap reached)"
-  case $WS_LAST_CAUSE in
-    *_timeout) alert_title="Boss Man is down (recovery timed out)" ;;
-    wrong_colour_leading | proxy_include_missing) alert_title="Boss Man is down (recovery failed)" ;;
-  esac
-  log "Watch: alerting without restarting (cause: $WS_LAST_CAUSE, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS outage, $daily/$WATCH_MAX_DAILY daily)."
-  watch_deliver_down_alert "$alert_title" \
-    "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; $WATCH_PROBE_WHY; automatic restarts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS this outage, $daily/$WATCH_MAX_DAILY in 24h). Check on the host: docker compose ps and $WATCH_EVIDENCE_FILE."
+  if ((WS_PAGED == 0)); then
+    local alert_title="Boss Man is down (restart cap reached)"
+    case $WS_LAST_CAUSE in
+      *_timeout) alert_title="Boss Man is down (recovery timed out)" ;;
+      wrong_colour_leading | proxy_include_missing) alert_title="Boss Man is down (recovery failed)" ;;
+    esac
+    log "Watch: alerting without restarting (cause: $WS_LAST_CAUSE, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS outage, $daily/$WATCH_MAX_DAILY daily)."
+    watch_deliver_down_alert "$alert_title" \
+      "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; $WATCH_PROBE_WHY; automatic restarts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS this outage, $daily/$WATCH_MAX_DAILY in 24h). Check on the host: docker compose ps and $WATCH_EVIDENCE_FILE."
+  fi
   watch_write_state
   watch_write_outbox "down"
   return 0

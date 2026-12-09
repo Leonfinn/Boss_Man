@@ -825,4 +825,102 @@ tick; tick; tick
 [[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S14 stale unlocked status.json suppressed watchman"
 echo "ok: S14 maintenance pause, deploy.sh marker, and stale status.json handling"
 
-echo "PASS: all 14 host-deployer watchman scenarios passed"
+# ==============================================================================
+# Scenario 15: Post-page recovery when transient Docker/db/split-brain clears
+# ==============================================================================
+# 15a: Docker unresponsive on threshold tick -> pages once; stays quiet on tick 4; Docker recovers on tick 5 -> starts exited server & sends back-up notice
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_NOTIFY_ON_RECOVERY=0"
+echo false >"$W/run.server-blue"; echo 1 >"$W/exit.server-blue"; echo 502 >"$W/ready.mode"
+touch "$W/docker.stuck"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == down ]] || fail "S15a tick3 state"
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == docker_unresponsive ]] || fail "S15a tick3 cause"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S15a tick3 paged"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15a tick3 expected 1 down alert"
+hasnt "$DL" "compose up"
+# Tick 4: Docker still stuck -> must NOT send duplicate down alert
+tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15a tick4 sent duplicate alert"
+hasnt "$DL" "compose up"
+# Tick 5: Docker answers again while server-blue is still exited -> starts server-blue, recovers, sends back-up notice
+rm -f "$W/docker.stuck"
+tick
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S15a tick5 did not recover: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == server_exited ]] || fail "S15a tick5 cause"
+[[ $(jget "$D/outbox/watch.json" lastIncident.action) == start_server ]] || fail "S15a tick5 action"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == recovered ]] || fail "S15a tick5 outcome"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S15a tick5 paged should stay true"
+has "$DL" "docker compose up -d --no-deps server-blue"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15a expected 1 down alert total"
+[[ $(grep -c '"watch_recovered"' "$W/hook.log") == 1 ]] || fail "S15a expected 1 back-up notice after paged recovery"
+
+# 15b: db unhealthy on threshold tick -> pages once; db recovers on later tick while server-blue is exited -> starts server-blue & sends back-up notice
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_NOTIFY_ON_RECOVERY=0"
+echo false >"$W/run.db"; echo unhealthy >"$W/health.db"
+echo false >"$W/run.server-blue"; echo 502 >"$W/ready.mode"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == db_unhealthy ]] || fail "S15b tick3 cause"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S15b tick3 paged"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15b tick3 expected 1 alert"
+hasnt "$DL" "compose up"
+# Tick 4: db still unhealthy -> no duplicate alert
+tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15b tick4 duplicate alert"
+# Tick 5: db recovers -> starts server-blue and sends back-up notice
+echo true >"$W/run.db"; echo healthy >"$W/health.db"
+tick
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S15b tick5 did not recover: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == recovered ]] || fail "S15b tick5 outcome"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S15b tick5 paged"
+has "$DL" "docker compose up -d --no-deps server-blue"
+[[ $(grep -c '"watch_recovered"' "$W/hook.log") == 1 ]] || fail "S15b expected 1 back-up notice"
+
+# 15c: wrong_colour_leading on threshold tick -> pages once, refuses promote; once old leader exits -> promotes standby & sends back-up notice
+reset_state
+set_bluegreen green
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'"
+echo true >"$W/run.server-blue"; echo leader >"$W/role.server-blue"
+echo true >"$W/run.server-green"; echo standby >"$W/role.server-green"; echo standby >"$W/ready.mode"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == wrong_colour_leading ]] || fail "S15c tick3 cause"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15c tick3 expected 1 alert"
+hasnt "$DL" "kill -s USR2 server-green"
+# Tick 4: still wrong_colour_leading -> stays quiet, still refuses
+tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15c tick4 duplicate alert"
+hasnt "$DL" "kill -s USR2 server-green"
+# Tick 5: server-blue exits -> server-green promoted with SIGUSR2 and back-up notice sent
+echo false >"$W/run.server-blue"; echo "" >"$W/role.server-blue"
+tick
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S15c tick5 did not recover: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == recovered ]] || fail "S15c tick5 outcome"
+[[ $(jget "$D/outbox/watch.json" lastIncident.action) == promote_standby ]] || fail "S15c tick5 action"
+has "$DL" "docker compose kill -s USR2 server-green"
+[[ $(grep -c '"watch_recovered"' "$W/hook.log") == 1 ]] || fail "S15c expected 1 back-up notice"
+
+# 15d: Docker recovers after paging, but server recovery fails -> respects WATCH_MAX_ATTEMPTS and never double-pages
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_MAX_ATTEMPTS=2"
+echo false >"$W/run.server-blue"; echo 502 >"$W/ready.mode"
+touch "$W/docker.stuck" "$W/recover.fail"
+tick; tick; tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15d tick3 expected 1 alert"
+rm -f "$W/docker.stuck"
+tick; tick # attempts 1 & 2 both fail
+[[ $(grep -c 'docker compose up -d --no-deps server-blue' "$DL") == 2 ]] || fail "S15d expected exactly 2 recovery attempts"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15d must not send a second down alert after recovery fails"
+# Tick 6: budget exhausted -> no more attempts, no second alert
+tick
+[[ $(grep -c 'docker compose up -d --no-deps server-blue' "$DL") == 2 ]] || fail "S15d restarted past WATCH_MAX_ATTEMPTS"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S15d tick6 sent duplicate alert"
+echo "ok: S15 post-page recovery after transient Docker/db/split-brain clears"
+
+echo "PASS: all 15 host-deployer watchman scenarios passed"
