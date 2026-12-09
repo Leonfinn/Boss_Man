@@ -10,7 +10,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { projects, reviewHolds, reviewRequests, ticketDependencies, tickets } from "../src/db/schema.js";
 
-type BlockedBy = { ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null };
+type BlockedBy = { ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null };
 type Card = { id: string; blockedBy: BlockedBy[] };
 let ctx: Awaited<ReturnType<typeof setup>>;
 
