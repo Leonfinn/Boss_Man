@@ -1523,6 +1523,9 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .ticket-layout.props-collapsed { grid-template-columns: minmax(0, 1fr) auto; }
 .ticket-layout.props-collapsed > .ticket-main { grid-column: 1; grid-row: 1; }
 .ticket-layout.props-collapsed > .ticket-props { grid-column: 2; grid-row: 1; min-width: 0; }
+/* Folded, the panel is a one-line card on every screen (BOS-3845, BOS-245): the heading says the status and
+   assignee, so a short laptop that starts it folded loses nothing, and Show brings the full panel back. */
+.props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ticket-props small { font-size: 12px; }
 /* Settings → This host (BOS-924): the reported facts fold away behind a one-line header. Long values
    (compose files, IP lists) wrap inside their column instead of running past the panel; the label column
@@ -1640,7 +1643,6 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .ticket-main > .activity { order: -1; }
   .activity-feed { max-height: none; overflow-y: visible; }
   .props-head { flex-wrap: wrap; }
-  .props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The description's fold and its Edit button need a thumb-sized target too. */
   .card > h2 > .link, .card > div > .btn { min-height: 44px; }
 }

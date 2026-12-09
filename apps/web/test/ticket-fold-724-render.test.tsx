@@ -88,10 +88,33 @@ const api = (state: string) => ({
   "/api/companies/c1/objectives": [],
 });
 
-async function open(state: string, opts: { width?: number; height?: number; touch?: boolean } = {}) {
+const longFeed = Array.from({ length: 18 }, (_, i) => ({
+  id: `m${i}`,
+  author: "agent",
+  agent: "Radagast",
+  runId: null,
+  text: `Reply number ${i + 1}: a message long enough to take a couple of lines in the conversation, so the feed really grows.`,
+  delivery: null,
+  createdAt: new Date(Date.now() - (18 - i) * 60_000).toISOString(),
+}));
+
+const openDecisionLink = {
+  dependencyId: "d1",
+  kind: "decision" as const,
+  id: "c1",
+  title: "Shall we put the new ticket page live now?",
+  state: "open",
+  open: true,
+  link: "#/decisions/c1",
+};
+
+async function open(state: string, opts: { width?: number; height?: number; touch?: boolean; feed?: boolean; openCard?: boolean } = {}) {
   const touch = opts.touch ?? true;
   const page = await browser!.newPage({ viewport: { width: opts.width ?? 1667, height: opts.height ?? 724 }, deviceScaleFactor: touch ? 3 : 1, hasTouch: touch, isMobile: touch });
-  await stubApi(page, api(state));
+  const fixtures: Record<string, unknown> = api(state);
+  if (opts.feed) fixtures["/api/tickets/t1/messages"] = { items: longFeed, hasMore: false, live: null };
+  if (opts.openCard) fixtures["/api/tickets/t1/links"] = { waitsOn: [openDecisionLink], blocks: [] };
+  await stubApi(page, fixtures);
   await page.goto(`${server!.resolvedUrls.local[0]}#/tickets/t1`, { waitUntil: "networkidle" });
   await page.waitForSelector(".activity .activity-compose textarea", { timeout: 15_000 });
   return page;
@@ -105,6 +128,7 @@ const measure = (page: any) =>
     return {
       winH: window.innerHeight,
       reply: top(document.querySelector(".activity-compose")),
+      openCards: top(document.querySelector('[data-testid="ticket-open-cards"]')),
       review: top(document.querySelector(".review-card")),
       approve: top(document.querySelector(".review-card .btn.primary")),
       // The Send button is the last thing the reply box needs on screen; if it fits, nothing in the box is clipped.
@@ -141,7 +165,35 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
       expect(m.send, `the Send button must be on screen, not clipped; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
       expect(m.overflow, `no sideways scroll; ${JSON.stringify(m)}`).toBeLessThanOrEqual(1);
       const edges = await page.evaluate(contentEdgeProblems, { boxSelector: ".activity" });
-      expect(edges, `text must stay inside the card's padding; ${JSON.stringify(edges)}`).toEqual([]);
+      expect(edges, `text must stay inside its card's padding; ${JSON.stringify(edges)}`).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  // BOS-1159: the pending-decision box is the owner's main action, so it stays above the conversation and the fold.
+  it("a ticket waiting on the owner's decision: the box starts above the fold", async () => {
+    const page = await open("review", { openCard: true });
+    try {
+      const m = await measure(page);
+      if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-open-card-1667x724.png` });
+      expect(m.openCards, `the decision box must render; ${JSON.stringify(m)}`).not.toBeNull();
+      expect(m.openCards, `the decision box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
+      expect(m.reply, `the decision box comes above the conversation; ${JSON.stringify(m)}`).toBeGreaterThan(m.openCards!);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  // A long conversation must not push the reply box or the decision box down: both sit above the feed.
+  it("a ticket with a long conversation: the reply box and decision box stay above it", async () => {
+    const page = await open("review", { feed: true, openCard: true });
+    try {
+      const m = await measure(page);
+      if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-long-feed-1667x724.png` });
+      expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
+      expect(m.send, `the Send button must be on screen; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
+      expect(m.openCards, `the decision box must stay above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
     } finally {
       await page.close();
     }
