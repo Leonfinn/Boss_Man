@@ -570,7 +570,8 @@ describe("stale blockers (R21)", () => {
       await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
       await ctx.ticket({ title: "Renew cert", state: "blocked", assigneeAgentId: ctx.worker.id }),
     ];
-    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: domain.id, until: "done" });
+    // The link is "until done" with a reason, the only way one exists against a long after-merge watch (BOS-3480).
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: domain.id, until: "done", untilReason: "Goes live with the domain." });
     ctx.advance(25 * HOUR);
 
     // The watch is the blocker working, not a stall: no card, and each link is released as "until merged".
@@ -599,7 +600,8 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
     const rows = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
     expect(rows).toHaveLength(1);
-    const ctxCard = rows[0]!.context as { blockedTicketIds?: string[]; blockedTicketId: string };
+    const [card] = await ctx.db.select().from(decisions).where(eq(decisions.id, rows[0]!.id));
+    const ctxCard = card!.context as { blockedTicketIds?: string[]; blockedTicketId: string };
     // The card names the blocker's one ticket on the card line, and every ticket it holds for a grouped answer.
     expect(rows[0]!.question).toContain('"Buy domain"');
     expect(new Set([ctxCard.blockedTicketId, ...(ctxCard.blockedTicketIds ?? [])])).toEqual(new Set(waiting.map((w) => w.id)));
