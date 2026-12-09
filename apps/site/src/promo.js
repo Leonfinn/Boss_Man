@@ -4,9 +4,13 @@
 //    and gets focus so a keyboard or screen-reader user lands on its controls;
 //  - a browser that prefers less motion starts no animation: it keeps the still and the play button, which starts the
 //    muted loop (or, once the person asked for it, the full video plays on its own);
-//  - anyone can stop the moving loop (WCAG 2.2.2, BOS-3783): a visible Pause/Play button beside it, whose state is
-//    announced, stops the loop and takes over its label. When the loop is stopped, the play button holds focus; the
-//    loop carries role="img" so screen readers read it as the labelled content it is, not as an unlabelled video.
+//  - anyone can stop the moving loop (WCAG 2.2.2, BOS-3783): a visible Pause/Play button beside it. One pattern only
+//    (BOS-3783 review): its visible text changes between "Pause" and "Play", and that text is its accessible name, so
+//    "click Pause" by voice matches what is on screen and there is no second aria-pressed state to contradict it.
+//    The button ships hidden in the HTML and is only revealed here: without JavaScript there is nothing to stop, so
+//    it must not appear. The loop carries role="img" so screen readers read it as the labelled content it is, not as an
+//    unlabelled video. When the loop is stopped the pause button keeps focus; when the reduced-motion Play button
+//    starts the loop it hands focus to that pause button.
 (function () {
   document.addEventListener("DOMContentLoaded", function () {
     var figure = document.querySelector(".promo");
@@ -17,7 +21,8 @@
     var play = figure.querySelector(".promo-play");
     var watch = figure.querySelector(".promo-watch");
     var pause = figure.querySelector(".promo-pause");
-    if (!loop || !full || !watch) return;
+    var pauseText = pause && pause.querySelector(".promo-pause-text");
+    if (!loop || !full || !watch || !pause || !pauseText) return;
 
     var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -30,19 +35,21 @@
       if (started && started.catch) started.catch(function () {});
     }
 
-    // The button's job; publish it on aria-pressed so the state change is announced (a switch: pressed = playing).
+    // One control does both jobs. Its visible text is its accessible name (no aria-label, no aria-pressed), so the
+    // words on screen, by voice and to a screen reader are always the same: "Pause" while it plays, "Play" while it
+    // stops. data-paused only drives the icon in CSS.
     function setPaused(paused) {
-      if (!pause) return;
-      pause.setAttribute("aria-pressed", paused ? "true" : "false");
+      pauseText.textContent = paused ? "Play" : "Pause";
+      if (paused) pause.setAttribute("data-paused", "true");
+      else pause.removeAttribute("data-paused");
       pause.setAttribute("aria-label", paused ? "Play the silent loop" : "Pause the silent loop");
-      pause.title = paused ? "Play" : "Pause";
     }
 
     function showFull() {
       loop.hidden = true;
       if (still) still.hidden = true;
       if (play) play.hidden = true;
-      if (pause) pause.hidden = true;
+      pause.hidden = true;
       full.hidden = false;
       watch.hidden = true;
       full.focus();
@@ -53,20 +60,18 @@
       if (play) play.hidden = true;
       if (still) still.hidden = true;
       loop.hidden = false;
-      if (pause) pause.hidden = false;
+      pause.hidden = false;
       setPaused(false);
       start(loop);
       // The Play button just hid itself: move the keyboard user to the control that now has the job.
-      if (pause) pause.focus();
+      pause.focus();
     }
 
     function toggleLoop() {
-      if (!pause) return;
       // One control does both jobs: it stops the loop in place and starts it again, so focus never leaves it.
-      if (loop.hidden || loop.paused) {
+      if (loop.paused || loop.ended) {
+        start(loop);
         setPaused(false);
-        if (loop.hidden) showLoop();
-        else start(loop);
         return;
       }
       loop.pause();
@@ -75,7 +80,16 @@
 
     watch.addEventListener("click", showFull);
     if (play) play.addEventListener("click", showLoop);
-    if (pause) pause.addEventListener("click", toggleLoop);
+    pause.addEventListener("click", toggleLoop);
+
+    // The controlled element's state drives the button marker, not a hand-set flag: it announces what actually
+    // happens (a codec that cannot play leaves the loop paused, and the button says "Play").
+    loop.addEventListener("play", function () {
+      setPaused(false);
+    });
+    loop.addEventListener("pause", function () {
+      setPaused(true);
+    });
 
     setPaused(false);
 
@@ -84,12 +98,16 @@
       // control only appears once the loop is actually moving (showLoop reveals it).
       loop.pause();
       loop.hidden = true;
-      if (pause) pause.hidden = true;
+      pause.hidden = true;
       if (still) still.hidden = false;
       if (play) play.hidden = false;
-    } else if (still) {
-      // The loop is playing (or about to): the still is only a fallback for a browser that shows no video at all.
-      still.hidden = true;
+    } else {
+      // The loop plays by itself: show its pause control, and the still only as a fallback for a browser that shows
+      // no video at all.
+      pause.hidden = false;
+      if (still) still.hidden = true;
+      // Some browsers refuse autoplay of a muted loop in some conditions; the button above it starts it then.
+      if (loop.paused) setPaused(true);
     }
   });
 })();

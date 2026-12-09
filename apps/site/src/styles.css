@@ -137,9 +137,12 @@ a { color: inherit; text-underline-offset: 3px; }
 .promo-pause:hover { border-color: var(--amber); color: #fff; }
 .promo-pause-glow { display: inline-grid; grid-auto-flow: column; gap: 4px; width: 14px; height: 14px; }
 .promo-pause-glow i { display: block; width: 5px; height: 14px; border-radius: 1px; background: var(--amber); }
-.promo-pause[aria-pressed="true"] .promo-pause-glow i { width: 0; height: 0; background: none; border-style: solid; }
-.promo-pause[aria-pressed="true"] .promo-pause-glow i:first-child { border-width: 7px 0 7px 11px; border-color: transparent transparent transparent var(--amber); }
-.promo-pause[aria-pressed="true"] .promo-pause-glow i:last-child { display: none; }
+.promo-pause[data-paused="true"] .promo-pause-glow i { width: 0; height: 0; background: none; border-style: solid; }
+.promo-pause[data-paused="true"] .promo-pause-glow i:first-child { border-width: 7px 0 7px 11px; border-color: transparent transparent transparent var(--amber); }
+.promo-pause[data-paused="true"] .promo-pause-glow i:last-child { display: none; }
+/* The bar stays out of the layout until promo.js reveals the pause button (with no JS there is no loop moving, so
+   there is nothing for it to stop). */
+.promo-bar:has(.promo-pause[hidden]) { display: none; }
 .promo-bar-note { font-size: 15px; color: var(--chalk-2); }
 /* The text version of the video (WCAG 1.2.1, BOS-3783): a details block, the site's usual folding pattern. */
 .promo-transcript { margin-top: 16px; max-width: 780px; color: var(--chalk-2); }
