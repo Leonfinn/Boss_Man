@@ -3,6 +3,8 @@
 //   BOSSMAN_RUNNER_NETWORK the compose network runners join (default boss-man_default)
 //   BOSSMAN_RUNNER_URL     where runners reach the server (default ws://server:3100/api/runner/connect)
 //   BOSSMAN_RUNNER_MEMORY  optional runner memory, e.g. 8g: an upper bound until the server sends Agents at once, then the size itself. Normally unset: "Agents at once" and "Checks at once" in Settings size it (BOS-993, BOS-1498)
+//   BOSSMAN_HOST_RESERVE   memory kept back for the server, database, Docker and the host when all runners are sized together (default: the larger of 4g and 15% of the host; BOS-4032)
+//   BOSSMAN_AGENT_MEMORY   the most one agent's programs may use before its runner stops it, e.g. 6g (default: half the runner, 3g to 12g; 0 = measure only; BOS-4032)
 //   BOSSMAN_RUNNER_PIDS    process and thread limit per runner (default 4096)
 //   BOSSMAN_RUNNER_CPU_SHARES  CPU weight per runner against 1024 for the server and database (default 512)
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
@@ -26,10 +28,10 @@ import { dockerClient } from "./docker.js";
 import { sweepOwnVolumes } from "./volume-sweep.js";
 import { clearLegacyVolumes, renderResult } from "./legacy-volumes.js";
 import { watchGuardEvents } from "./guard-events.js";
-import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
+import { CHECKS_FILE, launcher, launcherServer, parseCompanies } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parseOptionalMemory, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -58,15 +60,22 @@ function hostMemoryBytes(): number | undefined {
   }
 }
 /** What the server last sent, kept in a file under the data folder: "Checks at once" (BOS-993), the agents number and the kept memory (BOS-1498). */
-function saved(): { slots?: number; agents?: number; kept?: KeptMemory } {
+function saved(): { slots?: number; agents?: number; kept?: KeptMemory; companies?: Record<string, CompanyNeed> } {
   try {
-    const v = JSON.parse(readFileSync(path.join(dataRoot!, CHECKS_FILE), "utf8")) as { slots?: unknown; agents?: unknown; kept?: { bytes?: unknown; slots?: unknown; agents?: unknown } };
+    const v = JSON.parse(readFileSync(path.join(dataRoot!, CHECKS_FILE), "utf8")) as { slots?: unknown; agents?: unknown; kept?: { bytes?: unknown; slots?: unknown; agents?: unknown }; companies?: unknown };
+    // BOS-4032: a damaged per-company list is dropped on its own; the server sends a fresh one within a minute.
+    let companies: Record<string, CompanyNeed> | undefined;
+    try {
+      companies = v.companies === undefined ? undefined : parseCompanies(v.companies);
+    } catch {
+      companies = undefined;
+    }
     const whole = (x: unknown, lo: number, hi: number) => (typeof x === "number" && Number.isInteger(x) && x >= lo && x <= hi ? x : undefined);
     const slots = whole(v.slots, 1, 16);
     const agents = whole(v.agents, 0, MAX_AGENTS);
     const k = v.kept;
     const kept = k && whole(k.bytes, 1, Number.MAX_SAFE_INTEGER) !== undefined && whole(k.slots, 1, 16) !== undefined && whole(k.agents, 0, MAX_AGENTS) !== undefined ? (k as KeptMemory) : undefined;
-    return { ...(slots ? { slots } : {}), ...(agents !== undefined ? { agents } : {}), ...(kept ? { kept } : {}) };
+    return { ...(slots ? { slots } : {}), ...(agents !== undefined ? { agents } : {}), ...(kept ? { kept } : {}), ...(companies ? { companies } : {}) };
   } catch {
     return {};
   }
@@ -98,6 +107,10 @@ const cfg: LauncherConfig = {
   // BOS-1498: the agents number and kept memory come only with saved slots, so a stray file can't size a runner on its own.
   ...(savedSlots() && savedChecks.agents !== undefined ? { requestedAgents: savedChecks.agents } : {}),
   ...(savedSlots() && savedChecks.kept ? { kept: savedChecks.kept } : {}),
+  ...(savedSlots() && savedChecks.companies ? { companies: savedChecks.companies } : {}),
+  // BOS-4032: memory kept back for the server, database and Docker when sizing all runners together, and the per-agent ceiling.
+  ...(parseOptionalMemory(env.BOSSMAN_HOST_RESERVE, "BOSSMAN_HOST_RESERVE") !== undefined ? { hostReserveBytes: parseOptionalMemory(env.BOSSMAN_HOST_RESERVE, "BOSSMAN_HOST_RESERVE") } : {}),
+  ...(parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") !== undefined ? { agentMemoryBytes: parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") } : {}),
   opencodeSessionDays: parseOpencodeSessionDays(env.BOSSMAN_OPENCODE_SESSION_DAYS),
   cpuLanes: parseCpuLanes(env.BOSSMAN_CHECK_CPU_LANES),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),

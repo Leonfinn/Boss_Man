@@ -269,6 +269,10 @@ services:
       BOSSMAN_RUNNER_URL: ws://server:3100/api/runner/connect
       # Empty = no cap: "Checks at once" in Settings sizes the runner's memory (BOS-993). Set a value only to cap it.
       BOSSMAN_RUNNER_MEMORY: ${BOSSMAN_RUNNER_MEMORY:-}
+      # BOS-4032: all runners are sized together against the host; this much is kept back for the server, database and Docker.
+      # Empty = the larger of 4g and 15% of the host. The most one agent may use before its runner stops it: empty = half the runner (3g to 12g), 0 = measure only.
+      BOSSMAN_HOST_RESERVE: ${BOSSMAN_HOST_RESERVE:-}
+      BOSSMAN_AGENT_MEMORY: ${BOSSMAN_AGENT_MEMORY:-}
       BOSSMAN_RUNNER_PIDS: ${BOSSMAN_RUNNER_PIDS:-4096}
       BOSSMAN_RUNNER_CPU_SHARES: ${BOSSMAN_RUNNER_CPU_SHARES:-512}
       BOSSMAN_RUNNER_CPUS: ${BOSSMAN_RUNNER_CPUS:-}

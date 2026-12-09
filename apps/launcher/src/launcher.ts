@@ -4,12 +4,30 @@ import { timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { DockerError, type Docker } from "./docker.js";
+import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
 import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, SLUG, tokenFile, type LauncherConfig } from "./spec.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, tokenFile, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
-const MAX_BODY = 4096;
+/** 64 KB: room for the per-company list in PUT /checks (BOS-4032) for a few hundred companies. */
+const MAX_BODY = 65536;
+/** BOS-4032: the most companies one PUT /checks may list. */
+export const MAX_COMPANIES = 500;
+
+/** BOS-4032: { slug: { agents, checks } } from the server, checked entry by entry; throws a 400 with the first fault. */
+export function parseCompanies(v: unknown): Record<string, CompanyNeed> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new LauncherError(400, "companies must be { slug: { agents, checks } }.");
+  const entries = Object.entries(v as Record<string, unknown>);
+  if (entries.length > MAX_COMPANIES) throw new LauncherError(400, `At most ${MAX_COMPANIES} companies.`);
+  const out: Record<string, CompanyNeed> = {};
+  for (const [slug, e] of entries) {
+    const c = e as { agents?: unknown; checks?: unknown } | null;
+    if (!SLUG.test(slug) || !c || typeof c !== "object" || !Number.isInteger(c.agents) || (c.agents as number) < 0 || (c.agents as number) > MAX_AGENTS || typeof c.checks !== "boolean" || Object.keys(c).some((k) => k !== "agents" && k !== "checks"))
+      throw new LauncherError(400, `companies.${slug} must be { agents: 0 to ${MAX_AGENTS}, checks: true or false }.`);
+    out[slug] = { agents: c.agents as number, checks: c.checks };
+  }
+  return out;
+}
 /** Where setChecks keeps the owner's "Checks at once", under the data folder. */
 export const CHECKS_FILE = "launcher-checks.json";
 
@@ -237,6 +255,44 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (r && legacyOwn(r.Config.Labels, "runner", slug, cfg, r.Mounts)) await removeSettled(docker, r.Id);
   }
 
+  /** This launcher's own runners among listed containers: a runner stamped with another install's label is never ours (BOS-2904). */
+  const mineOf = (all: ContainerSummary[]) => all.filter((c) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels[COMPANY_LABEL] ?? "") && c.Names.includes(`/${containerName(c.Labels[COMPANY_LABEL]!, cfg.stack)}`));
+
+  /**
+   * BOS-4032: every running container on the host that isn't one of this launcher's runners, with its memory limit (0 = none):
+   * another stack's runners (staging), the server and database, and anything else on the machine. Empty when this Docker
+   * can't list them (an older stand-in), so runners are then sized against the host and reserve alone.
+   */
+  async function hostContainers(): Promise<HostContainer[]> {
+    if (!docker.listRunning) return [];
+    const own = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Id));
+    const out: HostContainer[] = [];
+    for (const c of await docker.listRunning()) {
+      if (own.has(c.Id)) continue;
+      const info = await docker.inspect(c.Id).catch(() => null);
+      if (!info) continue;
+      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0 });
+    }
+    return out;
+  }
+
+  /** BOS-4032: every company this launcher keeps a runner for (plus `extra`, one being made now), sized together against the host. */
+  async function sizing(extra?: string) {
+    // The same companies as wanted(): a runner of ours exists, or a token file is left (the self-heal makes it again).
+    const slugs = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Labels[COMPANY_LABEL]!));
+    try {
+      for (const d of readdirSync(path.join(cfg.dataRoot, "companies"))) if (SLUG.test(d) && existsSync(tokenFile(cfg, d))) slugs.add(d);
+    } catch {
+      /* no company folder yet */
+    }
+    if (extra) slugs.add(extra);
+    const others = await hostContainers().catch((err: unknown) => {
+      console.error(JSON.stringify({ at: new Date().toISOString(), msg: "couldn't list the host's other containers; runners are sized without their limits", error: String((err as Error)?.message ?? err) }));
+      return [] as HostContainer[];
+    });
+    return planMemory(cfg, [...slugs].sort(), others);
+  }
+
   async function create(slug: string, image?: string) {
     // Every bind source must exist first: Docker would make a missing one owned by root, which the runner can't write.
     for (const [sub] of MOUNTS) mkdirSync(path.join(companyDir(cfg, slug), sub), { recursive: true, mode: 0o700 });
@@ -257,7 +313,12 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (old) await removeSettled(docker, old.Id);
     // A daemon that won't say (or a fake in a test) just means "unknown" in the runner's platform fingerprint.
     const host = await docker.hostInfo().catch(() => null);
-    const id = await docker.create(containerName(slug, cfg.stack), containerSpec(cfg, slug, image, host));
+    // BOS-4032: this company's share of the host, worked out with every other runner and container (after the old runner is gone,
+    // so its own limit isn't counted twice). A failure falls back to the company's own plan, which is still within host − reserve.
+    const size = await sizing(slug)
+      .then((s) => s.sizes[slug])
+      .catch(() => undefined);
+    const id = await docker.create(containerName(slug, cfg.stack), containerSpec(cfg, slug, image, host, size));
     try {
       await holdNetwork(id);
       await docker.start(id);
@@ -280,9 +341,11 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
      * BOS-993: the owner's "Checks at once". Remembered in a file under the data folder (so a launcher restart keeps it)
      * and used for every runner made from now on; running runners change when they are recreated.
      */
-    async setChecks(slots: number, agents?: number) {
+    async setChecks(slots: number, agents?: number, companies?: Record<string, CompanyNeed>) {
       if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new LauncherError(400, "Slots must be a whole number from 1 to 16.");
       if (agents !== undefined && (!Number.isInteger(agents) || agents < 0 || agents > MAX_AGENTS)) throw new LauncherError(400, `Agents must be a whole number from 0 to ${MAX_AGENTS}.`);
+      // BOS-4032: what each company really carries; kept until the server sends another list (it sends one every minute).
+      if (companies !== undefined) cfg.companies = parseCompanies(companies);
       // BOS-1498: the first agents number this launcher hears. Runners made before it were sized on the old 13 GB base; their
       // memory is kept (planChecks) so the upgrade alone never shrinks one. A fresh install has no runners yet, so nothing is kept.
       if (agents !== undefined && cfg.requestedAgents === undefined && !cfg.kept) {
@@ -299,7 +362,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       if (agents !== undefined) cfg.requestedAgents = agents;
       try {
         const file = path.join(cfg.dataRoot, CHECKS_FILE);
-        const saved = { slots, ...(cfg.requestedAgents !== undefined ? { agents: cfg.requestedAgents } : {}), ...(cfg.kept ? { kept: cfg.kept } : {}) };
+        const saved = { slots, ...(cfg.requestedAgents !== undefined ? { agents: cfg.requestedAgents } : {}), ...(cfg.kept ? { kept: cfg.kept } : {}), ...(cfg.companies ? { companies: cfg.companies } : {}) };
         writeFileSync(`${file}.tmp`, JSON.stringify(saved), { mode: 0o600 });
         renameSync(`${file}.tmp`, file);
       } catch (e) {
@@ -312,16 +375,23 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     plannedChecks: () => planChecks(cfg),
 
     /** The plan, and what each running runner was made with (read from its container), so the panel shows the limit in force. */
+    // BOS-4032: each runner also says what it would be made with now (planned*, its share of the host) and the `budget` says how the
+    // host's memory is shared out. With no per-company list from the server (an older one) every runner has the same plan, and the
+    // top-level size is that plan's, so an older server's "every runner on lc.memoryBytes" comparison still settles.
     async checks() {
-      const plan = planChecks(cfg);
-      const runners: { slug: string; slots: number; memoryBytes: number }[] = [];
+      const { budget, sizes } = await sizing();
+      let plan = planChecks(cfg);
+      const common = Object.values(sizes)[0];
+      if (!cfg.companies && common) plan = { ...plan, memoryBytes: common.memoryBytes, slots: common.slots, why: common.why };
+      const runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string }[] = [];
       for (const r of await this.list()) {
         const c = await docker.inspect(containerName(r.slug, cfg.stack)).catch(() => null);
         if (!c) continue;
         const slots = Number((c.Config.Env ?? []).find((e) => e.startsWith("BOSSMAN_CHECK_SLOTS="))?.split("=")[1] ?? 1) || 1;
-        runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0 });
+        const s = sizes[r.slug];
+        runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why } : {}) });
       }
-      return { ...plan, runners };
+      return { ...plan, runners, budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */
@@ -385,7 +455,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       const all = await docker.list(listLabel(cfg.stack));
       const current = await docker.imageId(runnerImageOf(cfg));
       // BOS-2904: a runner stamped with another install's label is never ours, whatever its name.
-      const mine = all.filter((c) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels[COMPANY_LABEL] ?? "") && c.Names.includes(`/${containerName(c.Labels[COMPANY_LABEL]!, cfg.stack)}`));
+      const mine = mineOf(all);
       return Promise.all(
         mine.map(async (c) => {
           const slug = c.Labels[COMPANY_LABEL]!;
@@ -649,11 +719,11 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
         if (req.method === "GET") return send(200, await api.checks());
         if (req.method !== "PUT") throw new LauncherError(405, "Only GET or PUT here.");
         const body = await readJson(req);
-        // { slots } from an older server, { slots, agents } since BOS-1498; nothing else.
-        const b = body as { slots?: unknown; agents?: unknown };
+        // { slots } from an older server, { slots, agents } since BOS-1498, plus { companies } since BOS-4032; nothing else.
+        const b = body as { slots?: unknown; agents?: unknown; companies?: unknown };
         const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : null;
-        if (!keys || typeof b.slots !== "number" || !keys.every((k) => k === "slots" || k === "agents") || (keys.includes("agents") && typeof b.agents !== "number")) throw new LauncherError(400, "Send { slots } or { slots, agents }.");
-        return send(200, await api.setChecks(b.slots, b.agents as number | undefined));
+        if (!keys || typeof b.slots !== "number" || !keys.every((k) => k === "slots" || k === "agents" || k === "companies") || (keys.includes("agents") && typeof b.agents !== "number")) throw new LauncherError(400, "Send { slots }, { slots, agents } or { slots, agents, companies }.");
+        return send(200, await api.setChecks(b.slots, b.agents as number | undefined, keys.includes("companies") ? parseCompanies(b.companies) : undefined));
       }
       if (url.pathname === "/wanted") {
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");

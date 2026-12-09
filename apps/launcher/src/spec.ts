@@ -84,6 +84,15 @@ export type LauncherConfig = {
   requestedAgents?: number;
   /** BOS-1498: the memory runners already had when this launcher first heard the agents number, kept while neither setting is lowered. */
   kept?: KeptMemory;
+  /**
+   * BOS-4032: what each company's runner carries, pushed by the server with the slots: the agents that company can really run at
+   * once and whether its checks run on its runner. Unset = an older server: every runner is sized from `requestedAgents`.
+   */
+  companies?: Record<string, CompanyNeed>;
+  /** BOS-4032: BOSSMAN_HOST_RESERVE, the memory kept back for the server, database, Docker and the host itself. Unset = hostReserveBytes's default. */
+  hostReserveBytes?: number;
+  /** BOS-4032: BOSSMAN_AGENT_MEMORY, the most one agent's programs may use before the runner stops it. Unset = agentCeilingBytes's default; 0 = measure only. */
+  agentMemoryBytes?: number;
   /** BOSSMAN_OPENCODE_SESSION_DAYS: the runner deletes OpenCode sessions untouched this many days (BOS-616). Unset = the runner's default (14); 0 = never. */
   opencodeSessionDays?: number;
   /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
@@ -270,8 +279,50 @@ export const MAX_AGENTS = 64;
 export type KeptMemory = { bytes: number; slots: number; agents: number };
 /** The least a runner is given, even on a small host (the old default). */
 export const RUNNER_MIN_BYTES = 4 * GIB;
-/** Memory kept back on the host for the server, database and proxy when sizing a runner from the host's total. */
-export const HOST_RESERVE_BYTES = 2 * GIB;
+/**
+ * BOS-4032: memory kept back on the host for the server, database, proxy, Docker and the host's own system, which have no limit.
+ * The larger of HOST_RESERVE_MIN_BYTES and HOST_RESERVE_SHARE of the host; BOSSMAN_HOST_RESERVE replaces it. It was a flat 2 GB per
+ * runner (BOS-993), which on 8 Dec 2026 left the server and database to swap once three runners together were promised 75 GB of a
+ * 39 GB machine.
+ */
+export const HOST_RESERVE_MIN_BYTES = 4 * GIB;
+export const HOST_RESERVE_SHARE = 0.15;
+/** @deprecated BOS-4032: the old flat reserve; kept for readers of the name. Use hostReserveBytes(cfg). */
+export const HOST_RESERVE_BYTES = HOST_RESERVE_MIN_BYTES;
+/** The least the shared budget gives one runner when the machine is too small for all of them. */
+export const RUNNER_FLOOR_BYTES = 1 * GIB;
+export function hostReserveBytes(cfg: Pick<LauncherConfig, "hostMemoryBytes" | "hostReserveBytes">): number {
+  if (cfg.hostReserveBytes !== undefined) return cfg.hostReserveBytes;
+  return Math.max(HOST_RESERVE_MIN_BYTES, Math.round((cfg.hostMemoryBytes ?? 0) * HOST_RESERVE_SHARE));
+}
+
+/** BOS-4032: what one company's runner carries (see LauncherConfig.companies). */
+export type CompanyNeed = { agents: number; checks: boolean };
+/** BOS-4032: a running container on the host that isn't one of this launcher's runners, with its memory limit (0 = none). */
+export type HostContainer = { name: string; memoryBytes: number };
+/** BOS-4032: one company's runner size from the shared budget. */
+export type RunnerSize = { memoryBytes: number; slots: number; why: string };
+/** BOS-4032: how the host's memory is shared out (GET /checks `budget`). */
+export type MemoryBudget = {
+  hostBytes: number;
+  /** Kept back for the server, database, Docker and the host (hostReserveBytes). */
+  reserveBytes: number;
+  /** The limits of every other running container (other stacks' runners, tools), summed. */
+  otherLimitedBytes: number;
+  others: HostContainer[];
+  /** Running containers with no memory limit (the server and database among them): covered by the reserve, named for the owner. */
+  unlimited: string[];
+  /** What is left for this launcher's runners: host − reserve − other limits. */
+  budgetBytes: number;
+  /** What the runners need together, before any scaling. */
+  needBytes: number;
+  /** What the runners are given together. */
+  runnersBytes: number;
+  /** True when the runners got less than they need, to fit. */
+  scaled: boolean;
+  /** True when the runners' and other containers' limits together are more than host − reserve. */
+  over: boolean;
+};
 
 export type ChecksPlan = {
   /** What the owner set in Settings (null before the server has sent it). */
@@ -302,7 +353,10 @@ const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many
  * while neither setting is below what it was then: an upgrade alone never shrinks a runner, raising a setting only adds, and
  * only an owner who lowers one of the two settings moves to the smaller formula.
  */
-export function planChecks(cfg: LauncherConfig): ChecksPlan {
+export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {}): ChecksPlan {
+  const HOST_RESERVE = hostReserveBytes(cfg);
+  // BOS-4032: a company whose checks don't run on its runner (no code project, or a check worker takes them) needs no check memory.
+  const slotBytes = opts.checks === false ? 0 : RUNNER_PER_SLOT_BYTES;
   if (cfg.requestedSlots === undefined) {
     const why = `${gb(cfg.memoryBytes)}: ${cfg.envMemoryCap !== undefined ? "set by BOSSMAN_RUNNER_MEMORY in the host's .env" : "the starting size, until Boss Man sends your settings"}.`;
     return { requested: null, slots: cfg.checkSlots ?? 1, memoryBytes: cfg.memoryBytes, reason: null, agents: null, why, ceilingBytes: null };
@@ -315,16 +369,16 @@ export function planChecks(cfg: LauncherConfig): ChecksPlan {
   // With it (BOS-1498, the CEO's rules): a size the owner wrote in .env is used as it is, and on a small machine the host's limit
   // wins over the 4 GB floor, so the runner never takes the memory the server needs; the line then says it is under 4 GB.
   // The 1 GB floor only stops a nonsense limit on a host under 3 GB.
-  const hostCeiling = cfg.hostMemoryBytes ? Math.max(cfg.hostMemoryBytes - HOST_RESERVE_BYTES, sized ? GIB : RUNNER_MIN_BYTES) : Infinity;
+  const hostCeiling = cfg.hostMemoryBytes ? Math.max(cfg.hostMemoryBytes - HOST_RESERVE, sized ? GIB : RUNNER_MIN_BYTES) : Infinity;
   const envWins = sized && cfg.envMemoryCap !== undefined;
   const ceiling = envWins ? cfg.envMemoryCap! : sized ? hostCeiling : Math.max(Math.min(cfg.envMemoryCap ?? Infinity, hostCeiling), RUNNER_MIN_BYTES);
-  const fits = Number.isFinite(ceiling) ? Math.max(1, Math.floor((ceiling - base) / RUNNER_PER_SLOT_BYTES)) : Infinity;
+  const fits = Number.isFinite(ceiling) && slotBytes ? Math.max(1, Math.floor((ceiling - base) / slotBytes)) : Infinity;
   const slots = Math.min(want, cfg.envSlotsCap ?? Infinity, fits);
-  const need = base + RUNNER_PER_SLOT_BYTES * slots;
+  const need = base + slotBytes * slots;
   const kept = sized && cfg.kept && want >= cfg.kept.slots && agents >= cfg.kept.agents ? cfg.kept.bytes : 0;
   const target = Math.max(need, kept);
   const memoryBytes = envWins ? cfg.envMemoryCap! : Math.min(target, ceiling);
-  const what = sized ? `${n(agents, "agent", "agents")} at once and ${n(slots, "check", "checks")}` : `the earlier fixed size for ${n(slots, "check", "checks")} at once (13 GB plus 3 GB a check)`;
+  const what = sized ? `${n(agents, "agent", "agents")} at once ${slotBytes ? `and ${n(slots, "check", "checks")}` : "(no checks on this runner)"}` : `the earlier fixed size for ${n(slots, "check", "checks")} at once (13 GB plus 3 GB a check)`;
   const machine = cfg.hostMemoryBytes ? `this ${gb(cfg.hostMemoryBytes)} machine` : "this machine";
   let why: string;
   if (envWins) why = `${gb(memoryBytes)}: set by BOSSMAN_RUNNER_MEMORY in the host's .env (${what} would need ${gb(target)}).`;
@@ -332,7 +386,7 @@ export function planChecks(cfg: LauncherConfig): ChecksPlan {
     why =
       cfg.envMemoryCap !== undefined && cfg.envMemoryCap <= hostCeiling
         ? `${gb(memoryBytes)}: ${what} would need ${gb(target)}, but BOSSMAN_RUNNER_MEMORY in the host's .env caps it.`
-        : `${gb(memoryBytes)}: ${what} would need ${gb(target)}; ${machine} keeps ${gb(HOST_RESERVE_BYTES)} for the server and database.` +
+        : `${gb(memoryBytes)}: ${what} would need ${gb(target)}; ${machine} keeps ${gb(HOST_RESERVE)} for the server and database.` +
           (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have, so expect slow or failed runs: lower Agents at once or use a bigger machine.` : "");
   else if (kept > need) why = `${gb(memoryBytes)}: kept from before (${what} need ${gb(need)}). Lower Agents at once or Checks at once to use the smaller size.`;
   else if (!sized) why = `${gb(memoryBytes)}: ${what}, until Boss Man sends your Agents at once.`;
@@ -346,10 +400,62 @@ export function planChecks(cfg: LauncherConfig): ChecksPlan {
   return { requested: want, slots, memoryBytes, reason, agents: agents ?? null, why, ceilingBytes: sized && Number.isFinite(ceiling) ? ceiling : null };
 }
 
-/** The Docker create request for a company's runner. Snapshot-tested: change it on purpose only. */
-export function containerSpec(cfg: LauncherConfig, slug: string, image?: string, host?: { dockerVersion: string; osType: string } | null) {
+/** BOS-4032: one company's plan on its own: its own agents number and whether its checks run here, else the instance-wide ones. */
+export function planCompany(cfg: LauncherConfig, slug: string): ChecksPlan {
+  const c = cfg.companies?.[slug];
+  return c ? planChecks({ ...cfg, requestedAgents: c.agents }, { checks: c.checks }) : planChecks(cfg);
+}
+
+/**
+ * BOS-4032: every runner of this launcher sized together against the whole host. Before this each runner was capped at "host
+ * minus 2 GB" on its own, so three runners on a 39 GB machine were promised 75 GB between them (the 8 Dec 2026 outage).
+ *
+ * budget = host memory − reserve (hostReserveBytes) − the limits of every other running container (other stacks' runners, tools).
+ * Each runner first gets what its own company needs (planCompany). When they need more together than the budget, each gets the
+ * same share of its need (never under RUNNER_FLOOR_BYTES), rounded down to a MiB so the sum stays within the budget, and its check
+ * slots shrink to what fits. A size from BOSSMAN_RUNNER_MEMORY is used as it is, but counted, so `over` says when it overcommits.
+ * `over`: the runners' and other containers' limits add up to more than host − reserve (the floor can do that on a tiny host).
+ * With the host's memory unknown, or before the server has sent Agents at once, each runner keeps its own plan and `budget` is null.
+ */
+export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostContainer[]): { budget: MemoryBudget | null; sizes: Record<string, RunnerSize> } {
+  const plans = new Map(slugs.map((s) => [s, planCompany(cfg, s)] as const));
+  const sizes: Record<string, RunnerSize> = {};
+  for (const [s, p] of plans) sizes[s] = { memoryBytes: p.memoryBytes, slots: p.slots, why: p.why };
+  const host = cfg.hostMemoryBytes;
+  if (!host || cfg.requestedSlots === undefined || cfg.requestedAgents === undefined) return { budget: null, sizes };
+  const reserveBytes = hostReserveBytes(cfg);
+  const limited = others.filter((o) => o.memoryBytes > 0);
+  const otherLimitedBytes = limited.reduce((t, o) => t + o.memoryBytes, 0);
+  const unlimited = others.filter((o) => o.memoryBytes <= 0).map((o) => o.name).sort();
+  const budgetBytes = Math.max(0, host - reserveBytes - otherLimitedBytes);
+  const needBytes = [...plans.values()].reduce((t, p) => t + p.memoryBytes, 0);
+  const scaled = cfg.envMemoryCap === undefined && needBytes > budgetBytes;
+  if (scaled) {
+    const share = budgetBytes / needBytes;
+    const MIB = 1024 ** 2;
+    for (const [s, p] of plans) {
+      const c = cfg.companies?.[s];
+      const agents = c?.agents ?? cfg.requestedAgents;
+      const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
+      const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor((p.memoryBytes * share) / MIB) * MIB);
+      const slots = c?.checks === false ? p.slots : Math.max(1, Math.min(p.slots, Math.floor((memoryBytes - base) / RUNNER_PER_SLOT_BYTES)));
+      const why =
+        `${gb(memoryBytes)}: this company's share of this ${gb(host)} machine (${n(agents, "agent", "agents")} at once${c?.checks === false ? "" : ` and ${n(slots, "check", "checks")}`}; it would like ${gb(p.memoryBytes)}). ` +
+        `All runners together would need ${gb(needBytes)}, and ${gb(budgetBytes)} is left for them after ${gb(reserveBytes)} kept for the server and database` +
+        `${otherLimitedBytes ? ` and ${gb(otherLimitedBytes)} promised to other containers` : ""}.` +
+        (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have: lower Agents at once, move a company to another machine, or add memory.` : "");
+      sizes[s] = { memoryBytes, slots, why };
+    }
+  }
+  const runnersBytes = Object.values(sizes).reduce((t, z) => t + z.memoryBytes, 0);
+  const over = runnersBytes + otherLimitedBytes > host - reserveBytes;
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, others: limited, unlimited, budgetBytes, needBytes, runnersBytes, scaled, over }, sizes };
+}
+
+/** The Docker create request for a company's runner. Snapshot-tested: change it on purpose only. `size` (BOS-4032) is its share of the host; unset = its own plan. */
+export function containerSpec(cfg: LauncherConfig, slug: string, image?: string, host?: { dockerVersion: string; osType: string } | null, size?: RunnerSize) {
   if (!SLUG.test(slug)) throw new Error("bad slug");
-  const plan = planChecks(cfg);
+  const plan = size ?? planCompany(cfg, slug);
   if (cfg.network === "host" || cfg.network === "none" || cfg.network.startsWith("container:")) throw new Error("bad network");
   const dir = hostCompanyDir(cfg, slug);
   return {
@@ -364,6 +470,8 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
       ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
+      // BOS-4032: the owner's per-agent ceiling; unset, the runner works it out from its own memory limit (run-mem-guard.ts).
+      ...(cfg.agentMemoryBytes !== undefined ? [`BOSSMAN_AGENT_MEMORY=${cfg.agentMemoryBytes}`] : []),
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
       ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
     ],
@@ -398,12 +506,18 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
 }
 
 /** "4g", "512m" or bytes, as in compose's mem_limit. */
-export function parseMemory(v: string | undefined, fallback = 4 * 1024 ** 3): number {
+export function parseMemory(v: string | undefined, fallback = 4 * 1024 ** 3, name = "BOSSMAN_RUNNER_MEMORY"): number {
   if (!v) return fallback;
   const m = /^(\d+)([kmg]?)b?$/i.exec(v.trim());
-  if (!m) throw new Error(`BOSSMAN_RUNNER_MEMORY should look like 4g or 512m, not ${v}`);
+  if (!m) throw new Error(`${name} should look like 4g or 512m, not ${v}`);
   const unit = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2]!.toLowerCase() as "" | "k" | "m" | "g"];
   return Number(m[1]) * unit;
+}
+
+/** BOS-4032: an optional size from .env (BOSSMAN_HOST_RESERVE, BOSSMAN_AGENT_MEMORY): unset or empty = undefined, "0" = 0. */
+export function parseOptionalMemory(v: string | undefined, name: string): number | undefined {
+  if (!v || !v.trim()) return undefined;
+  return parseMemory(v, 0, name);
 }
 
 /** A positive whole number of processes and threads, as in compose's pids_limit. */
