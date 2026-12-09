@@ -642,16 +642,19 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
   });
 
   // BOS-835: the merge gate runs in the runner, so a server update alone leaves it on old code (BOS-690's
-  // renumbering was on main and live on the server, yet BOS-619 and BOS-708 still bounced).
-  it("names Build and update runners and the stale merge gate on a server card whose update changes runner code", async () => {
+  // renumbering was on main and live on the server, yet BOS-619 and BOS-708 still bounced). BOS-3720: on the one-click
+  // Deploy card the point lives in the question's own "after the trial" sentence, not in a repeated risk line, and the
+  // card no longer says "separate approval after this" or "Boss Man raises that card after the trial".
+  it("names Build and update runners and the stale merge gate in the question on a server card whose update changes runner code", async () => {
     const c = (ctx = await setup());
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d!.question).toContain("Settings → Server and runner → Updates → Build and update runners");
     expect(d!.question).toContain("the merge gate keeps running the old code");
-    const risks = (d!.context as { update: { risks: string[] } }).update.risks;
-    expect(risks.some((r) => r.includes("Build and update runners") && r.includes("merge gate"))).toBe(true);
+    expect(d!.question).not.toContain("separate approval after this");
+    expect(d!.question).not.toContain("Boss Man raises that card after the trial");
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
   });
 
   it("says nothing about the runners on a server card whose update leaves runner code alone", async () => {
@@ -1740,7 +1743,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(await svcCards(c)).toHaveLength(0);
       const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("owner-todo-fix:self-deploy:services:proxy:"));
       expect(fix).toHaveLength(1);
-      expect(fix[0]!.question).toContain("R31");
+      expect(fix[0]!.question).toContain("the copy that is not live");
     });
 
     it("waits for a quiet host: nothing is raised while it is busy, and the next pass raises it", async () => {
@@ -4125,6 +4128,106 @@ describe("a queued runner update, its cancel and the deploys behind it (BOS-1086
   });
 });
 
+describe("one rule decides the runner update on the Deploy card (BOS-3720)", () => {
+  // Seed Boss Man's own view of the runners (image built from A, live at A, merges A then B with the given runner
+  // touches) so the unified answer can answer for the deploy target B without any host runnerChanged flag.
+  async function withRunner(c: Awaited<ReturnType<typeof setup>>, touchesB: boolean | null) {
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co!.id));
+    const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Before the image", number: 3701, mergeCommit: A, mergedAt: new Date("2026-11-02T10:00:00Z"), touchesRunner: false });
+    await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "The change being deployed", number: 3702, mergeCommit: B, mergedAt: new Date("2026-11-02T11:00:00Z"), touchesRunner: touchesB });
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: A });
+    await c.db.insert(settings).values({ key: `live_release:${co!.id}`, value: { old: A, new: A } });
+  }
+
+  it("offers and recommends the combined answer when the rule says a runner update is needed, even if the host said no", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, true);
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
+    expect(d!.question).toContain('Choose "Deploy, then update runners after the trial"');
+    expect((d!.context as { runnerChanged?: boolean }).runnerChanged).toBe(true);
+    expect((d!.context as { update?: { needsRunnerUpdate?: boolean } }).update?.needsRunnerUpdate).toBe(true);
+  });
+
+  it("says plainly that the runners don't need updating when the rule says no, even if the host said yes", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, false);
+    await c.available({ deployed: A, tip: B, runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy");
+    expect(d!.question).toContain("Runners don't need updating for this one.");
+    expect(d!.question).not.toContain("After this,");
+    expect((d!.context as { runnerChanged?: boolean }).runnerChanged).toBeUndefined();
+  });
+
+  it("offers and recommends the combined answer when the rule can't tell (never a silent plain Deploy)", async () => {
+    const c = (ctx = await setup());
+    // A runner whose image never said its commit: the answer is "can't tell", so the combined answer is offered.
+    const [co] = await c.db.select().from(companies).limit(1);
+    await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: null });
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(d!.recommendedOption).toBe("Deploy, then update runners after the trial");
+  });
+
+  // Rod and Dougal (BOS-3720): the Updates panel's sentence reads overview().runnerUpdate. With a pending deploy it must be
+  // the answer for the version the Deploy card is about (the offered tip), not for what runs now, or the panel and the card
+  // disagree. Both directions: needed -> card offers the combined answer and the panel says needed; not needed -> card says
+  // plainly and the panel says so too.
+  it("the Updates panel's runner answer agrees with the Deploy card while a deploy is pending (needed)", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, true);
+    await c.available({ deployed: A, tip: B, runnerChanged: false });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const o = await c.selfDeploy.overview();
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
+    expect(o.runnerUpdate).toMatchObject({ state: "needed" });
+    expect(o.runnerUpdate!.words).toContain("will run"); // for a pending version, not "runs"
+  });
+
+  it("the Updates panel's runner answer agrees with the Deploy card while a deploy is pending (not needed)", async () => {
+    const c = (ctx = await setup());
+    await withRunner(c, false);
+    await c.available({ deployed: A, tip: B, runnerChanged: true });
+    await c.selfDeploy.sync();
+    const [d] = await c.open();
+    const o = await c.selfDeploy.overview();
+    expect(d!.options).toEqual(["Deploy", "Not now"]);
+    expect(d!.question).toContain("Runners don't need updating for this one.");
+    expect(o.runnerUpdate).toMatchObject({ state: "not_needed" });
+  });
+
+  it("once nothing is pending, the panel answers for what runs (the live commit)", async () => {
+    const before = process.env.BOSSMAN_COMMIT;
+    process.env.BOSSMAN_COMMIT = B;
+    try {
+      const c = (ctx = await setup());
+      await withRunner(c, true);
+      // The release log records B as live now, so the panel's answer is for what runs.
+      const [co] = await c.db.select().from(companies).limit(1);
+      await c.db.update(settings).set({ value: { old: A, new: B } }).where(eq(settings.key, `live_release:${co!.id}`));
+      await c.available({ deployed: B, tip: B, runnerChanged: false });
+      const o = await c.selfDeploy.overview();
+      expect(o.runnerUpdate).toMatchObject({ state: "needed" });
+      expect(o.runnerUpdate!.words).toContain("the server runs");
+      expect(o.runnerUpdate!.words).not.toContain("will run");
+    } finally {
+      if (before === undefined) delete process.env.BOSSMAN_COMMIT;
+      else process.env.BOSSMAN_COMMIT = before;
+    }
+  });
+});
+
 describe("the combined button: deploy, then update runners after the trial (BOS-1086)", () => {
   afterEach(() => vi.useRealTimers());
   const inbox = (c: Awaited<ReturnType<typeof setup>>) => path.join(c.dir, "inbox", "request.json");
@@ -4137,7 +4240,7 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.options).toEqual(["Deploy", "Deploy, then update runners after the trial", "Not now"]);
+    expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Deploy, then update runners after the trial" })).statusCode).toBe(200);
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "server", commit: B });
     await rm(inbox(c));
@@ -4151,10 +4254,14 @@ describe("the combined button: deploy, then update runners after the trial (BOS-
     await c.selfDeploy.sync();
     expect((await c.selfDeploy.overview()).runnerQueue).toMatchObject({ startsAt: expect.any(String) });
     await expect(readFile(inbox(c), "utf8")).rejects.toThrow();
+    // BOS-3720: a runner update queued from the Deploy card raises no separate "Update the runners" card for that version.
+    const runnerOpen = async () => (await c.open()).filter((x) => (x.context as { target?: string }).target === "runner");
+    expect(await runnerOpen()).toHaveLength(0);
     vi.setSystemTime(new Date("2026-11-10T17:16:30Z"));
     await hostTicks(c, "2026-11-10T17:16:30Z");
     await c.selfDeploy.sync();
     expect(JSON.parse(await readFile(inbox(c), "utf8"))).toMatchObject({ target: "runner", commit: B });
+    expect(await runnerOpen()).toHaveLength(0);
   });
 
   it("is cancelled, with the reason, when the deploy is switched back", async () => {
@@ -4257,6 +4364,260 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(source).not.toContain("Self-deploy is not set up");
       expect(source).not.toContain("staging lane is off");
       expect(source).not.toContain("in its standby window");
+    });
+  });
+
+  describe("host watchman (outbox/watch.json, BOS-4025)", () => {
+    it("exposes watch state in overview(), titles incidents by outcome, and persists dedupe across server restarts", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      const baseWatch = {
+        version: 1 as const,
+        checkedAt: "2026-06-15T03:05:00Z",
+        state: "healthy" as const,
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local" as const,
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+      };
+      const watchPayload = {
+        ...baseWatch,
+        lastIncident: {
+          id: "watch-1781492400-42",
+          startedAt: "2026-06-15T03:00:00Z",
+          recoveredAt: "2026-06-15T03:03:20Z",
+          cause: "server_exited",
+          action: "start_server",
+          outcome: "recovered",
+          paged: false,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      };
+      await c.outbox("watch.json", watchPayload);
+
+      const ov = await c.selfDeploy.overview();
+      expect(ov.watch).toEqual(watchPayload);
+
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+
+      const recoveredFlags = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man recovered from an outage");
+      expect(recoveredFlags).toHaveLength(1);
+      expect(recoveredFlags[0]!.level).toBe("flag");
+      expect(recoveredFlags[0]!.body).toContain("server_exited");
+      expect(recoveredFlags[0]!.body).toContain("start_server");
+      expect(recoveredFlags[0]!.body).toContain("Host diagnostics were saved before recovery");
+
+      const ceoWakes = (await c.db.select().from(wakes)).filter((w) => w.reason === "host warning" && w.note?.includes("watch-1781492400-42"));
+      expect(ceoWakes).toHaveLength(1);
+      expect(ceoWakes[0]!.note).toContain("/srv/bm/deployer/state/watch-evidence.log");
+
+      // "alerted" outcome (no recoveredAt yet) -> titled for active/recorded outage, persisted across server restart.
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T03:30:00Z",
+        lastIncident: {
+          id: "watch-alerted-1",
+          startedAt: "2026-06-15T03:25:00Z",
+          recoveredAt: null,
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "alerted",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      });
+      await c.selfDeploy.sync();
+      const alertedFlags1 = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man outage recorded on host");
+      expect(alertedFlags1).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-alerted-1"))).toHaveLength(1);
+
+      // Simulate server restart partway with a brand-new app/service instance on the same DB: seen-setting persists.
+      const restarted1 = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: c.dir });
+      try {
+        await restarted1.selfDeploy.sync();
+      } finally {
+        await restarted1.app.close();
+      }
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man outage recorded on host")).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-alerted-1"))).toHaveLength(1);
+
+      // "recovered_externally" outcome -> distinct title, also deduped across a server restart.
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T04:05:00Z",
+        lastIncident: {
+          id: "watch-1781496000-99",
+          startedAt: "2026-06-15T04:00:00Z",
+          recoveredAt: "2026-06-15T04:04:00Z",
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "recovered_externally",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      });
+      await c.selfDeploy.sync();
+      const extFlags = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man is back up after an outage");
+      expect(extFlags).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-1781496000-99"))).toHaveLength(1);
+
+      const restarted2 = await buildApp({ db: c.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, deployerDir: c.dir });
+      try {
+        await restarted2.selfDeploy.sync();
+      } finally {
+        await restarted2.app.close();
+      }
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man is back up after an outage")).toHaveLength(1);
+      expect((await c.db.select().from(wakes)).filter((w) => w.note?.includes("watch-1781496000-99"))).toHaveLength(1);
+
+      // "deploy_stuck" incident -> titled as stuck deploy, never "recovered".
+      await c.outbox("watch.json", {
+        ...baseWatch,
+        checkedAt: "2026-06-15T05:00:00Z",
+        lastIncident: {
+          id: "watch-stuck-dep-1",
+          startedAt: "2026-06-15T04:10:00Z",
+          recoveredAt: null,
+          cause: "deploy_stuck",
+          action: "none",
+          outcome: "alerted",
+          paged: true,
+          alertUndelivered: false,
+          evidenceFile: null,
+        },
+      });
+      await c.selfDeploy.sync();
+      expect((await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man deploy stuck on host")).toHaveLength(1);
+    });
+
+    it("raises one quiet owner card when alertChannel is none and withdraws it once ntfy or webhook is active", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+
+      const openCards = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(openCards).toHaveLength(1);
+      expect(openCards[0]!.tier).toBe("owner");
+      expect(openCards[0]!.question).toContain("Nobody would be told if Boss Man went down");
+      const steps = (openCards[0]!.context as { steps: string[] }).steps;
+      expect(steps.join("\n")).toContain("Settings → Notifications");
+      expect(steps.join("\n")).toContain("Set up ntfy for me");
+      expect(steps.join("\n")).toContain("host.conf");
+
+      // Once an outside alert channel becomes active, the card closes automatically.
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:01:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      await c.selfDeploy.sync();
+
+      const stillOpen = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(stillOpen).toHaveLength(0);
+      const [closed] = await c.db.select().from(decisions).where(eq(decisions.id, openCards[0]!.id));
+      expect(closed!.status).toBe("answered");
+      expect(closed!.answer).toContain("outside alert channel is now active");
+    });
+
+    it("holds the watch-alert-channel card when the card check refuses its steps", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      setOwnerTodoFacts(async () => ({ values: { "paths.deployer": "{{unresolved}}" } }));
+      try {
+        await c.selfDeploy.sync();
+      } finally {
+        setOwnerTodoFacts(null);
+      }
+      const openCards = (await c.todos()).filter((d) => d.dedupeKey === "self-deploy:watch-alert-channel");
+      expect(openCards).toHaveLength(0);
+      const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey === "owner-todo-fix:self-deploy:watch-alert-channel");
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
+      expect(fix[0]!.question).toContain("{{unresolved}}");
+    });
+
+    it("ignores watch.json checkedAt-only rewrites in the unchanged() sync fingerprint", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:00:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      await c.selfDeploy.sync();
+
+      // Rewrite watch.json with ONLY a new checkedAt: sync() must skip without querying the DB.
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:01:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      c.made.length = 0;
+      await c.selfDeploy.sync();
+      expect(c.made).toHaveLength(0);
+
+      // Changing alertChannel DOES break the fingerprint and runs sync().
+      await c.outbox("watch.json", {
+        version: 1,
+        checkedAt: "2026-06-15T03:02:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        pausedUntil: null,
+        lastIncident: null,
+      });
+      c.made.length = 0;
+      await c.selfDeploy.sync();
+      expect(c.made.length).toBeGreaterThan(0);
     });
   });
 });

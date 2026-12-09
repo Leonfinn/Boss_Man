@@ -86,6 +86,8 @@ export type LauncherConfig = {
   kept?: KeptMemory;
   /** BOSSMAN_OPENCODE_SESSION_DAYS: the runner deletes OpenCode sessions untouched this many days (BOS-616). Unset = the runner's default (14); 0 = never. */
   opencodeSessionDays?: number;
+  /** BOSSMAN_CHECK_CPU_LANES: "on" gives each queued check on the company runner its own CPUs (BOS-3871). Unset or off = as before. */
+  cpuLanes?: "on";
   /** PNPM_STORE_DIR: the shared pnpm store inside the runner, a folder under the workspaces volume (default: its .pnpm-store). */
   pnpmStoreDir?: string;
   /** How long to wait for a new guard to load its rules (default 20 s). */
@@ -129,9 +131,15 @@ export function parseGuardMode(v: string | undefined): GuardMode {
 }
 
 /** host:port entries, space or comma separated; anything else is an error, because it would silently not open the port. */
-export function parseAllow(v: string | string[] | undefined): string[] {
+export function parseAllow(v: string | string[] | undefined, setting?: string): string[] {
   const list = Array.isArray(v) ? v : (v ?? "").split(/[\s,]+/).filter(Boolean);
-  for (const e of list) if (!ALLOW_ENTRY.test(e) || Number(e.slice(e.lastIndexOf(":") + 1)) > 65535) throw new Error(`Not a host:port: ${e}`);
+  for (const e of list)
+    if (!ALLOW_ENTRY.test(e) || Number(e.slice(e.lastIndexOf(":") + 1)) > 65535)
+      throw new Error(
+        setting
+          ? `${setting} has an entry that isn't written as host:port: ${e} (for example example.com:443). The launcher didn't start; fix that line in your settings file.`
+          : `An allowed address isn't written as host:port: ${e} (for example example.com:443).`,
+      );
   return [...new Set(list)];
 }
 
@@ -354,6 +362,7 @@ export function containerSpec(cfg: LauncherConfig, slug: string, image?: string,
       `BOSSMAN_CLAUDE_PACK=${CLAUDE_PACK_TARGET}`,
       ...(plan.slots > 1 ? [`BOSSMAN_CHECK_SLOTS=${plan.slots}`] : []),
       ...(cfg.opencodeSessionDays !== undefined ? [`BOSSMAN_OPENCODE_SESSION_DAYS=${cfg.opencodeSessionDays}`] : []),
+      ...(cfg.cpuLanes === "on" ? ["BOSSMAN_CHECK_CPU_LANES=on"] : []),
       ...(cfg.pnpmStoreDir ? [`PNPM_STORE_DIR=${cfg.pnpmStoreDir}`] : []),
       // The runner has no Docker socket; it reports these with its kernel as the platform fingerprint (DR-049 point 1).
       ...(host ? [`BOSSMAN_HOST_DOCKER=${host.dockerVersion}`, `BOSSMAN_HOST_OS=${host.osType}`] : []),
@@ -416,6 +425,14 @@ export function parseOpencodeSessionDays(v: string | undefined): number | undefi
   if (!v || v.trim() === "") return undefined;
   if (!/^\d{1,4}$/.test(v.trim()) || Number(v) > 3650) throw new Error(`BOSSMAN_OPENCODE_SESSION_DAYS should be a whole number of days from 0 to 3650, not ${v}`);
   return Number(v);
+}
+
+/** BOSSMAN_CHECK_CPU_LANES for the company runner: "on" turns lanes on; unset, empty or "off" leaves them off. Anything else is refused, so a typo is not read as off. */
+export function parseCpuLanes(v: string | undefined): "on" | undefined {
+  const s = (v ?? "").trim().toLowerCase();
+  if (s === "" || s === "off") return undefined;
+  if (s === "on") return "on";
+  throw new Error(`BOSSMAN_CHECK_CPU_LANES should be on or off, not ${v}`);
 }
 
 /** The only writable volume a runner keeps between restarts, where the shared pnpm store must live. */

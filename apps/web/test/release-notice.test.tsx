@@ -53,7 +53,7 @@ describe("ReleaseNotice", () => {
   it("while the updater works: progress in plain words, no Install button", async () => {
     stubFetchByUrl({ "/api/release-watch": { ...base, available, install: { linked: true, updater: { stage: "pulling", version: "0.1.0-beta.3", error: null, report: null } } } });
     render(<ReleaseNotice />);
-    expect(await screen.findByText(/Downloading the new version/)).toBeTruthy();
+    expect(await screen.findByText(/Downloading the update/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Install/ })).toBeNull();
   });
 

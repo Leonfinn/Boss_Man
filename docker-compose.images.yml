@@ -112,7 +112,7 @@ services:
             if (set -o pipefail; pg_dump | gzip > $$out.partial) 2>/dev/null && gzip -t $$out.partial 2>/dev/null && [ "$$(gzip -dc $$out.partial | head -c 1 | wc -c)" -gt 0 ]; then
               mv -- $$out.partial $$out && say "Daily backup saved: $$out ($$(wc -c < $$out) bytes)"
             else
-              rm -f -- $$out.partial; bad "The database dump failed or was empty"
+              rm -f -- $$out.partial; bad "The database dump failed or was empty. Check that the database is running and that the disk has free space. Boss Man tries again in 15 minutes."
             fi
           fi
           newest="$$(find $$D -maxdepth 1 -type f -name 'daily-*.sql.gz' -mmin -1440 | sort | tail -n1)"
@@ -278,6 +278,7 @@ services:
         BOSSMAN_RESERVED_THREADS=${BOSSMAN_RESERVED_THREADS:-off}
         BOSSMAN_CHECK_SLOTS=${BOSSMAN_CHECK_SLOTS:-}
         BOSSMAN_OPENCODE_SESSION_DAYS=${BOSSMAN_OPENCODE_SESSION_DAYS:-}
+        BOSSMAN_CHECK_CPU_LANES=${BOSSMAN_CHECK_CPU_LANES:-}
         PNPM_STORE_DIR=${PNPM_STORE_DIR:-}
         BOSSMAN_NETGUARD=${BOSSMAN_NETGUARD:-auto}
         BOSSMAN_NETGUARD_ALLOW=${BOSSMAN_NETGUARD_ALLOW:-}

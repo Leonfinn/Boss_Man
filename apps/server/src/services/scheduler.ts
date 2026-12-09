@@ -4,10 +4,10 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
-import { dueChatReport } from "./chat-report-back.js";
+import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
 import { agentHold } from "./fence-default.js";
 import { runCapabilities } from "./run-capabilities.js";
 import { runFolder } from "./run-folder.js";
@@ -28,7 +28,7 @@ import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
-import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, wakeReviewers } from "./review-kinds.js";
+import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, trimAnsweredReviewWake, wakeReviewers } from "./review-kinds.js";
 import { buildBrief } from "./brief.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, holdReasonFor, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { createLaneWatch } from "./lane-watch.js";
@@ -50,7 +50,8 @@ import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { AGE_RANK_CAP, agedRank, duringUpdate, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 
@@ -148,6 +149,11 @@ export { REVIEW_REASON };
 /** The owner isn't a developer: replies lead in plain words, the technical report folds away under "Details:". */
 export const PLAIN_SUMMARY_RULE =
   "Write to the owner as a non-developer. Every ticket_reply starts with 1 to 3 plain sentences: what changed for them and whether they need to do anything. A ticket in review waits on its reviewer: when that is the owner, say what they need to do (review and approve, or send it back); never tell them there is nothing to do. Then a line that says only \"Details:\" followed by the technical report (files, commits, tests). Ticket state notes (set_ticket_state summary) are plain words too, with no file paths unless essential.";
+/** BOS-3713: how a worker (or the CEO) reports back, in a wake prompt. A review wake gets REVIEWER_REPORT_BACK instead: a reviewer commits nothing and opens no tickets. */
+export const WORKER_REPORT_BACK =
+  "Use the bossman tools to report back: ticket_reply to answer the owner on the ticket; wiki write (with the ticket's id) for any document you produce, such as research, a spec or a report, so the owner can read it from the ticket; set_ticket_state with \"review\" when the work is ready to check or \"done\" when it's finished (pass expected_version, the ticket's version above, so a move is refused if the ticket changed since you last saw it; a move to review, done or blocked needs a summary of up to 240 characters, which stays on the ticket for whoever reads it next); raise_decision (with your recommended answer) when you need the owner; create_ticket for follow-up work; request_engagement to ask another company for help; nudge (a colleague by name, why, and the ticket if it's about one) to hand something to a colleague or ask them a question. Routine updates are not nudges: put them in ticket_reply or the ticket's state note.";
+export const REVIEWER_REPORT_BACK =
+  "Use the bossman tools to report back: the review tool (diff, then submit) gives your verdict, and its followUps hand work on to someone; ticket_reply to answer the owner on the ticket; wiki write (with the ticket's id) for any document you produce, so the owner can read it from the ticket; nudge (a colleague by name, why, and the ticket if it's about one) to ask a colleague something. Your job here is the verdict: you don't commit work, move the ticket's state or open tickets. Say what is wrong in the verdict, and routine updates go in ticket_reply, not a nudge.";
 /** Reviewer guidance for every company (BOS-1465): the owner often found a sibling of a fault already fixed. */
 export const TWIN_PATHS_GUIDANCE =
   "For a fix to a fault the owner reported, list its twin paths and states, and for each say \"covered by test X\" or \"follow-up BOS-n\": server and runner, chat and ticket run, every company, after a restart or rebuild, every form of that kind, the state the owner presses it in.";
@@ -161,7 +167,7 @@ const fromOwner = (w: { reason: string; causedByRunId?: string | null }) => OWNE
 const LOOP_EXCHANGES = 4;
 
 /** How long after a run that made progress Boss Man wakes the agent to carry on, when it set no check itself. */
-export const CARRY_ON_MS = 15 * 60_000;
+export const CARRY_ON_MS = CARRY_ON_MINUTES * 60_000;
 export { CARRY_ON_NOTE } from "./check-wording.js";
 import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
 import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
@@ -263,6 +269,8 @@ export type WakeInput = {
   steerRunId?: string | null;
   /** A card the CEO must answer soon (a permission card): with a CEO run already open, also starts a reply-lane run (BOS-434). Not stored. */
   replyLane?: boolean;
+  /** BOS-3703: a "decision" wake for the CEO that can wait in the CEO's batch (a lesson card). Other reasons are placed by wake-classes.ts. Not stored. */
+  batch?: boolean;
 };
 
 /**
@@ -293,6 +301,17 @@ const PLAN_SUMMARY_LINE = `Open the plan with a paragraph that begins "${OWNER_S
 
 /** BOS-1571: the plan approver reads how the owner lives with a feature before any code is written. */
 const PLAN_REAL_USE_LINE = `If the ticket has a "Usability gate" criterion, end the plan with a "${REAL_USE_LABEL}" walk-through: day 1, after routine updates and restarts, a week on, the owner away, and every step the owner repeats with how often. ${OUTGOING_LINE}`;
+
+/** What one queue pass did (tickOnce); a tick() that joined a waiting pass gets that pass's result (BOS-3815). */
+export type TickResult = { launched: number; deferred: number; waiting: number; dropped: number; paused: boolean };
+
+/** BOS-3815: what a queue pass reads once about each ticket its wakes name, instead of once per wake per question. */
+type PassTicket = Pick<typeof tickets.$inferSelect, "systemState" | "stateChangedAt" | "assigneeAgentId" | "urgent" | "projectId" | "title"> & {
+  cap: (typeof tickets.$inferSelect)["costCapMicros"];
+  projectCap: (typeof projects.$inferSelect)["ticketCostCapMicros"];
+  projectName: string;
+  monthlyCap: (typeof projects.$inferSelect)["monthlyCapMicros"];
+};
 
 export function schedulerService(
   db: Db,
@@ -334,11 +353,23 @@ export function schedulerService(
 ) {
   const limits = { ...DEFAULT_LIMITS, ...deps.limits };
   let lane: Promise<unknown> = Promise.resolve();
+  // BOS-3815: the queue pass waiting behind a busy lane, not started yet, which a new tick() joins; and how many passes
+  // (queue or slow) are in the lane now. Lost on restart, harmless because they only merge calls in this process; the
+  // 5-second timer starts a fresh pass after a restart.
+  let queuedPass: Promise<TickResult> | null = null;
+  let lanePasses = 0;
   // lost on restart, harmless because it only carries wake ids from a pass's hold check to that same pass's launch()
   // calls (BOS-2088): tickOnce clears it at its start, and a wake not launched in that pass is checked again next pass.
   const passedHold = new Set<string>();
   // BOS-1955: a pass that never ends is named in the log (kind and how long) every minute, and the drain can say which one.
   const laneWatch = createLaneWatch({ log: (m) => deps.log?.(m) });
+  /** Runs one pass on the lane, after every pass already in it, counted while it waits or runs (BOS-3815). */
+  const inLane = <T>(fn: () => Promise<T>): Promise<T> => {
+    lanePasses++;
+    const pass = lane.then(fn).finally(() => lanePasses--);
+    lane = pass.catch(() => undefined);
+    return pass;
+  };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
 
@@ -405,6 +436,26 @@ export function schedulerService(
     return source.provider === "synthetic" || !rows.length ? rows : currentReportSamples(rows);
   }
 
+  /**
+   * BOS-3379: a Google subscription's allowance is per model group (`gemini.*`, `partner.*`), so an agent is held only by
+   * its own model's group: a used-up Claude/GPT group never holds a Gemini agent. With no model (a notice, a card's
+   * closer) only the groups the source's live agents use count. Every other source's samples pass unchanged.
+   */
+  /** BOS-3379: what Google's agy on the company's own runner last said (its sign-in lives on that runner's volume); null before any reading. */
+  async function companyAgyState(companyId: string): Promise<string | null> {
+    const [r] = await db.select({ state: runners.agySigninState }).from(runners).where(eq(runners.companyId, companyId));
+    return r?.state ?? null;
+  }
+
+  async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
+    if (source.provider !== "google") return samples;
+    const groups =
+      model !== undefined
+        ? new Set([antigravityModelGroup(model)])
+        : new Set((await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))).map((a) => antigravityModelGroup(a.model)));
+    return samples.filter((s) => groups.has(s.window.split(".")[0] as "gemini"));
+  }
+
   /** Windows that count towards the hold: the owner can switch any adapter-reported name off (BOS-227). A reading taken before its reset is empty, so it never holds (BOS-1409). */
   function holdingWindows(source: typeof fundingSources.$inferSelect, samples: (typeof quotaSamples.$inferSelect)[], t: Date) {
     const off = new Set(source.quotaDisabledWindows ?? []);
@@ -459,7 +510,7 @@ export function schedulerService(
     if (!source) return false;
     // A used-up account (BOS-3701) has no room until its reset, whatever its last reading said.
     if (usedUpView(source, now()).state !== "free") return false;
-    const samples = await latestQuotaWindows(source);
+    const samples = await sourceSamplesFor(source, await latestQuotaWindows(source));
     if (samples.length === 0) return false;
     return holdingWindows(source, samples, now()).length === 0;
   }
@@ -488,7 +539,7 @@ export function schedulerService(
     const infinite = await infiniteSourceIds();
     for (const source of sources) {
       if (infinite.has(source.id)) continue;
-      const samples = await latestQuotaWindows(source);
+      const samples = await sourceSamplesFor(source, await latestQuotaWindows(source));
       if (samples.length === 0) continue;
       const full = holdingWindows(source, samples, t);
       const overage = samples.some((s) => s.overageInUse);
@@ -851,6 +902,8 @@ export function schedulerService(
 
   async function prompt(w: typeof wakes.$inferSelect, agent: typeof agents.$inferSelect, companyName: string, briefAt: Date, notStarted?: string | null) {
     const me = agentIdentity(agent, companyName);
+    // BOS-3713: the wake text is built per role: a review wake tells the reviewer to give a verdict, not to commit or open tickets.
+    const reviewing = w.reason === REVIEW_REASON;
     // The CEO's notes and waiting note requests (BOS-85) go in this wake prompt, which every run gets,
     // rather than the chapter's frozen directive, so a note saved mid-chapter shows on the next run.
     const notes = agent.role === "ceo" ? await ceoNotesLines(db, agent.companyId, agent.id) : [];
@@ -900,8 +953,10 @@ export function schedulerService(
           "Keep working notes in the ticket's state note or the wiki, never as loose files in the repo.",
           "Keep proofs and check logs (a recording, a screenshot, a long test output, a check log) in $BOSSMAN_SCRATCH, this ticket's folder on the runner's kept disk: it survives runner restarts, where /tmp is wiped. scripts/check-quick.sh and scripts/check-all.sh write their logs there by themselves when it is set. If it isn't set on this run, /tmp is all you have; say where you put the proof in your state note. Never commit proofs or logs to the repo.",
         );
-        if (t.repoUrl) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
-        else lines.push("", NO_REPO_RESULT_LINE);
+        // BOS-3713: a reviewer doesn't commit to the ticket's branch: its folder is a copy, and its work is the verdict.
+        if (t.repoUrl) {
+          if (!reviewing) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
+        } else lines.push("", NO_REPO_RESULT_LINE);
         if ((agent.role === "ceo" || agent.role === "manager") && t.t.assigneeAgentId === agent.id) {
           const team = await db
             .select({ name: agents.name, role: agents.role, title: agents.title })
@@ -912,13 +967,9 @@ export function schedulerService(
             `You run the company. If a worker on your team can do this ticket, hand it to them with assign_ticket (ticketId, agent name, a note saying why), or split it into tickets for them with create_ticket and assignee. Give each a size (1, 2, 3, 5 or 8) by comparison with the reference tickets sizing_guide shows. Only do the work yourself when nobody on the team can. New functionality is a feature: reuse a matching one (feedback features) or create_feature (with the objectiveId it serves, if any), and give every ticket for it that featureId; bug fixes and chores are plain tasks.${t.t.featureId && /^plan:/i.test(t.t.title) ? " This is a feature's plan ticket, so keep it: create the build task (create_ticket with feature and assignee) and a QA task that waitsOn the build, assigned to your QA agent or else a reviewer, then move this plan ticket to review so the owner can approve it closed. Never hand the plan ticket itself to a worker." : ""}${team.length ? ` Your team: ${team.map((m) => `${m.name} (${m.title ?? m.role})`).join(", ")}.` : " You have no one else on the team yet."}`,
           );
         }
-        if (t.t.systemState === "in_progress")
-          lines.push(
-            "",
-            `If you are waiting on CI, a deploy, a review or an outside service, call schedule_check rather than ending without a plan: use waitFor (a reply, a state change, a merge, a check result or a card answered) so Boss Man wakes you when it is recorded, and your time is only the deadline; a time-only re-check needs outside, one line saying what Boss Man cannot see. If your ticket has to wait for another ticket, say so with update_ticket waitsOn (until merged, the default, or done), not only in a note: nothing acts on a note, and the link wakes you when that point is reached. If you stop with work still to do (the next batch of a long job), call schedule_check for when to carry on and say when in your state note; if you set nothing, Boss Man wakes you ${CARRY_ON_MS / 60_000} minutes after a run that made progress.`,
-          );
+        // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
-        lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
+        if (!reviewing) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
         if (t.t.planFirst && !t.t.planApprovedAt) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
         // BOS-3000: the first run since the owner approved the plan says so, so a "Starts when ... has a free slot" note isn't read as "wait".
@@ -964,7 +1015,7 @@ export function schedulerService(
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
-      "Use the bossman tools to report back: ticket_reply to answer the owner on the ticket; wiki write (with the ticket's id) for any document you produce, such as research, a spec or a report, so the owner can read it from the ticket; set_ticket_state with \"review\" when the work is ready to check or \"done\" when it's finished (pass expected_version, the ticket's version above, so a move is refused if the ticket changed since you last saw it; a move to review, done or blocked needs a summary of up to 240 characters, which stays on the ticket for whoever reads it next); raise_decision (with your recommended answer) when you need the owner; create_ticket for follow-up work; request_engagement to ask another company for help; nudge (a colleague by name, why, and the ticket if it's about one) to hand something to a colleague or ask them a question. Routine updates are not nudges: put them in ticket_reply or the ticket's state note.",
+      reviewing ? REVIEWER_REPORT_BACK : WORKER_REPORT_BACK,
       "Changes to the runner image (new tools in apps/runner/Dockerfile) go live when the owner clicks Settings → Server and runner → Updates → Build and update runners; ask them for that, not for commands on the host.",
       "Ending your turn does not move the ticket.",
       "Before you tell the owner they must do something, check the live state (their recent answers, what's deployed, and whether the linked tickets are done), not just your own earlier note. Don't repeat an old \"waiting on you\" note as fact. When it's done, withdraw the card with withdraw_decision and update the ticket's state note in the same run.",
@@ -1073,9 +1124,10 @@ export function schedulerService(
    * before. The ids are the ticket's other outlived wakes, so the whole replay goes in one step; a wake
    * beside them that still has work (a review, a watch, a nudge sent after the close) is left to launch.
    */
-  async function finishedTicketWake(w: typeof wakes.$inferSelect): Promise<{ finished: true; ids: string[]; reasons: string[] } | null> {
+  async function finishedTicketWake(w: typeof wakes.$inferSelect, known?: PassTicket | null): Promise<{ finished: true; ids: string[]; reasons: string[] } | null> {
     if (!w.ticketId) return null;
-    const [t] = await db.select({ systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, w.ticketId));
+    // BOS-3815: the pass hands in the ticket it read for all its wakes at once (null: no such ticket); alone, it reads it.
+    const [t] = known !== undefined ? (known ? [known] : []) : await db.select({ systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t || !replayOfClosed(w, t)) return null;
     const waiting = await db
       .select({ id: wakes.id, reason: wakes.reason, createdAt: wakes.createdAt })
@@ -1091,14 +1143,14 @@ export function schedulerService(
    * must not pull it out of Backlog or run the old agent on it. Only boss-started wakes of the kinds below:
    * a person's wake, a review, a watch or a card is left to its own handling.
    */
-  async function parkedTicketWake(w: typeof wakes.$inferSelect): Promise<string | null> {
+  async function parkedTicketWake(w: typeof wakes.$inferSelect, known?: PassTicket | null): Promise<string | null> {
     // BOS-2309: a nudge queued before the ticket was reassigned must not start the old assignee on it.
     if (w.ticketId && w.reason === "nudge" && !fromOwner(w)) {
       const holder = await currentHolderInstead(w.agentId, w.ticketId);
       if (holder) return `the ticket was given to ${holder}, so there was nothing to do`;
     }
     if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
-    const [t] = await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId));
+    const [t] = known !== undefined ? (known ? [{ state: known.systemState, assignee: known.assigneeAgentId }] : []) : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t) return null;
     if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
     if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
@@ -1133,14 +1185,14 @@ export function schedulerService(
    * or by id) and every one of them is finished. Only this class: a person's message, a card or a scheduled
    * wake is never dropped here.
    */
-  async function staleAgentWake(w: typeof wakes.$inferSelect): Promise<string | null> {
+  async function staleAgentWake(w: typeof wakes.$inferSelect, knownPrefix?: string | null): Promise<string | null> {
     if (w.ticketId || wakeClassOf(w) !== "agent") return null;
     // Work put back after an account limit refused its run (BOS-1438, limit-requeue.ts) waits for the reset, which can be days: it is not stale.
     if (w.statusReason?.startsWith("subscription limit hit:")) return null;
     const waited = now().getTime() - w.createdAt.getTime();
     if (waited > limits.staleWakeMs) return `it waited ${Math.round(waited / 3_600_000)} hours, so it is out of date`;
     if (!w.note) return null;
-    const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
+    const [company] = knownPrefix !== undefined ? [{ prefix: knownPrefix }] : await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, w.companyId));
     const named: Array<{ systemState: string; stateChangedAt: Date | null }> = [];
     const cols = { systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt };
     const ids = [...new Set(w.note.match(NOTE_TICKET_IDS) ?? [])];
@@ -1245,7 +1297,14 @@ export function schedulerService(
   }
 
   /** The launch of one wake, or why it doesn't start (BOS-256); see launch(). */
-  async function launch(w: typeof wakes.$inferSelect, onSource?: string): Promise<{ ok: true } | { ok: false; reason: string } | { ok: false; claimed: true }> {
+  async function launch(w: typeof wakes.$inferSelect, onSource?: string, pre?: { agent: boolean; company: boolean; runnerId: string | null }): Promise<{ ok: true } | { ok: false; reason: string; early?: true } | { ok: false; claimed: true }> {
+    // BOS-3815: a pass judges the two early outs from the rows it read once for all its wakes, so a burst of wakes waiting
+    // for an offline runner costs no reads here. A wake that gets past them reads its rows fresh below, as a start always has.
+    // `early` tells the pass nothing was written.
+    if (pre) {
+      if (!pre.agent || !pre.company) return { ok: false, reason: "agent or company gone", early: true };
+      if (!pre.runnerId || !deps.runners.isConnected(pre.runnerId)) return { ok: false, reason: RUNNER_OFFLINE, early: true };
+    }
     const [agent] = await db.select().from(agents).where(eq(agents.id, w.agentId));
     const [company] = await db.select().from(companies).where(eq(companies.id, w.companyId));
     const [runner] = await db.select().from(runners).where(eq(runners.companyId, w.companyId));
@@ -1599,6 +1658,7 @@ export function schedulerService(
       if (ceo.fundingSourceId && !isInfiniteModel(ceo.model)) {
         const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, ceo.fundingSourceId));
         if (source) {
+          if (source.provider === "google" && (await companyAgyState(companyId)) !== "signed_in") return false;
           // BOS-3701: the CEO can run when any account in its list (its own, or the owner's ranked Claude accounts) is not
           // used up and passes the quota test; before, only its own account was read, so a fallback with room didn't count.
           const accounts = await accountsFor(db, source);
@@ -1606,7 +1666,8 @@ export function schedulerService(
           let room = false;
           for (const a of accounts) {
             if (usedUpView(a, now()).state !== "free") continue;
-            const full = holdingWindows(a, await latestQuotaWindows(a), now());
+            // BOS-3379: a Google account is read for the CEO's own model group only.
+            const full = holdingWindows(a, await sourceSamplesFor(a, await latestQuotaWindows(a), ceo.model), now());
             if (!(full.length && (a.quotaOverage !== "all" || full.some((s) => s.utilization >= 1)))) room = true;
           }
           if (!room) return false;
@@ -1640,6 +1701,67 @@ export function schedulerService(
     async replyLaneFor(agentId: string, input: Pick<WakeInput, "reason" | "ticketId" | "note" | "causedByRunId" | "replyLane">) {
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       if (agent) await this.replyLane(agent, input);
+    },
+
+    /**
+     * BOS-3703: a wake for the CEO that is a colleague's or Boss Man's state-change note (wake-classes.ts CEO_WAKE_TREATMENT)
+     * joins the CEO's one open "ceo batch" wake, or opens it. The window is fixed from the first note, so a note waits at most
+     * one window; the quiet hours and working hours that held the note hold the batch too. tick() starts the batch once its
+     * time is up and the CEO has no run going, so it never runs beside another CEO run. A window of 0 (the owner's setting)
+     * switches this off. Returns undefined when the wake is not batched, and wake() carries on as before.
+     */
+    async batchForCeo(
+      agent: typeof agents.$inferSelect,
+      input: WakeInput,
+      base: { companyId: string; agentId: string; ticketId: string | null; reason: string; note: string | null; priority: number; causationDepth: number; causedByRunId: string | null; causedByAgentId: string | null; deployId: string | null; resumeRunId: string | null },
+      urgent: boolean,
+      hold: { until: Date; why: string } | undefined,
+    ): Promise<WakeResult | undefined> {
+      if (agent.role !== "ceo" || agent.retiredAt || !base.note) return undefined;
+      const facts = { reason: input.reason, priority: base.priority, highPriority: limits.highPriority, urgentTicket: urgent, replyLane: !!input.replyLane, resume: !!input.resumeRunId, marked: !!input.batch };
+      if (!ceoBatchable(facts)) return undefined;
+      const [ticket] = base.ticketId
+        ? await db
+            .select({ number: tickets.number, title: tickets.title, prefix: companies.ticketPrefix, systemState: tickets.systemState, mergeCommit: tickets.mergeCommit, urgent: tickets.urgent, fixesLive: tickets.fixesLive })
+            .from(tickets)
+            .innerJoin(companies, eq(companies.id, tickets.companyId))
+            .where(eq(tickets.id, base.ticketId))
+        : [];
+      // An open, unmerged ticket that fixes a live problem is as urgent as an urgent one (wake-classes.ts passesForTicket).
+      if (ticket && !ceoBatchable({ ...facts, urgentTicket: urgent || passesForTicket(ticket) })) return undefined;
+      const minutes = await ceoBatchMinutes(db);
+      if (minutes <= 0) return undefined;
+      const [from] = base.causedByAgentId && base.causedByAgentId !== agent.id ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, base.causedByAgentId)) : [];
+      const t = now();
+      const item: BatchItem = { reason: input.reason, ticketId: base.ticketId, ticketRef: ticket ? ticketRef(ticket.prefix, ticket.number) : null, ticketTitle: ticket?.title ?? null, fromAgent: from?.name ?? null, note: base.note, at: t.toISOString() };
+      // The batch is the only place its notes live, so the append is one transaction that locks the open batch row
+      // (SELECT ... FOR UPDATE): two notes arriving at the same moment queue behind each other and each reads the
+      // other's note, instead of both writing back a list that lacks the other's (BOS-3703 infra review).
+      const joined = await db.transaction(async (tx) => {
+        const [open] = await tx
+          .select()
+          .from(wakes)
+          .where(and(eq(wakes.agentId, agent.id), eq(wakes.reason, CEO_BATCH_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId)))
+          .orderBy(asc(wakes.createdAt))
+          .limit(1)
+          .for("update");
+        if (!open) return undefined;
+        const items = [...(open.batchItems ?? []), item];
+        const [row] = await tx
+          .update(wakes)
+          .set({ batchItems: items, note: renderBatch(items, minutes), priority: Math.max(open.priority, base.priority) })
+          .where(eq(wakes.id, open.id))
+          .returning();
+        return row;
+      });
+      if (joined) return outcomeOf(joined, true);
+      const due = new Date(t.getTime() + minutes * 60_000);
+      const held = hold && hold.until > due ? hold : null;
+      const [row] = await db
+        .insert(wakes)
+        .values({ ...base, reason: CEO_BATCH_REASON, ticketId: null, note: renderBatch([item], minutes), batchItems: [item], status: "deferred", statusReason: held?.why ?? CEO_BATCH_WAIT_WHY, notBefore: held?.until ?? due })
+        .returning();
+      return outcomeOf(row!);
     },
 
     /** Queues a wake, or drops it (and tells the owner) if it looks like a loop. */
@@ -1784,6 +1906,9 @@ export function schedulerService(
       // An urgent ticket's wake takes no wait at all (BOS-253): its window is minutes at most, and
       // a held wake of the same agent must not keep it out of the queue.
       const hold = urgent ? undefined : quietEnd && (!input.defer || quietEnd > input.defer.until) ? { until: quietEnd, why } : input.defer;
+      // BOS-3703: a colleague's note for the CEO waits in the CEO's one open batch instead of starting a run of its own.
+      const batched = await this.batchForCeo(agent, input, base, urgent, hold);
+      if (batched) return batched;
       const [row] = await db.insert(wakes).values(hold ? { ...base, status: "deferred", statusReason: hold.why, notBefore: hold.until } : base).returning();
       // Start it now rather than at the next timer pass (R85).
       if (!hold && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2038,10 +2163,22 @@ export function schedulerService(
     /**
      * One scheduling pass. Safe to call often: passes run one at a time, so two triggers
      * (the timer, a run ending, the API) can't both pass the same concurrency check.
+     *
+     * BOS-3815: calls merge. While a pass is in the lane, at most one more queue pass waits behind it, and every later call
+     * joins that waiting pass (and gets its result). A pass reads the wake queue when it starts, so it sees every wake made
+     * before the call that joined it. A call on an idle lane gets a pass of its own, which starts at once and is never
+     * joined: a call right after it may come after that pass has read the queue. Before this, a sweep that queued 96 wakes
+     * chained 96 full passes behind each other.
      */
-    tick() {
-      const pass = lane.then(() => laneWatch.run("queue", () => this.tickOnce()));
-      lane = pass.catch(() => undefined);
+    tick(): Promise<TickResult> {
+      if (queuedPass) return queuedPass;
+      const behindAnother = lanePasses > 0;
+      const pass: Promise<TickResult> = inLane(() => {
+        // Started: a call from now on needs a pass of its own after this one.
+        if (queuedPass === pass) queuedPass = null;
+        return laneWatch.run("queue", () => this.tickOnce());
+      });
+      if (behindAnother) queuedPass = pass;
       return pass;
     },
 
@@ -2052,7 +2189,7 @@ export function schedulerService(
      * slow pass is never half-done when a queue pass starts.
      */
     slow() {
-      const pass = lane.then(() => laneWatch.run("slow checks", async () => {
+      return inLane(() => laneWatch.run("slow checks", async () => {
         if (await globallyPaused()) return;
         await watchDue();
         await eventWaitsPass(db, now(), (agentId, input) => self.notify(agentId, input));
@@ -2060,8 +2197,6 @@ export function schedulerService(
         await budgetCoverageNotices(now()).catch((err) => deps.log?.(`budget coverage notices failed: ${(err as Error).message}`));
         await quotaNotices(now()).catch((err) => deps.log?.(`quota notices failed: ${(err as Error).message}`));
       }));
-      lane = pass.catch(() => undefined);
-      return pass;
     },
 
     /** Resolves once no scheduling pass is mid-flight (the drain uses it before counting runs). */
@@ -2069,8 +2204,8 @@ export function schedulerService(
     /** BOS-1955: the pass running now (its kind and how long), for the drain's "a pass has not ended" line. */
     passInfo: () => laneWatch.current(),
 
-    async tickOnce() {
-      const result = { launched: 0, deferred: 0, waiting: 0, dropped: 0, paused: false };
+    async tickOnce(): Promise<TickResult> {
+      const result: TickResult = { launched: 0, deferred: 0, waiting: 0, dropped: 0, paused: false };
       passedHold.clear();
       if (await globallyPaused()) return { ...result, paused: true };
       const t = now();
@@ -2235,6 +2370,45 @@ export function schedulerService(
         return !!a && runCapabilities(a, w.reason === CHAT_REASON && !!deps.chat).boardToolsOnly;
       };
 
+      // BOS-3815: the facts each wake is judged on (its agent, company, runner and ticket with its project's caps) are read
+      // once here for every wake in the pass, not once per wake per question: a sweep that queued 96 wakes made about 19,000
+      // single-row reads in 20 s, and the owner's pages waited behind them. Decisions are unchanged; only where the facts
+      // come from is. A fact is from this pass's start, as the paused flags, budgets and fence rows above already are; when
+      // the pass itself may have changed one (a start moves its ticket and stamps its agent, an idle run is ended), that
+      // agent's and ticket's facts are read fresh for the rest of the pass.
+      const readPassTickets = async (ids: string[]) =>
+        new Map<string, PassTicket>(
+          ids.length
+            ? (
+                await db
+                  .select({ id: tickets.id, systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt, assigneeAgentId: tickets.assigneeAgentId, urgent: tickets.urgent, projectId: tickets.projectId, title: tickets.title, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
+                  .from(tickets)
+                  .innerJoin(projects, eq(projects.id, tickets.projectId))
+                  .where(inArray(tickets.id, ids))
+              ).map(({ id, ...f }) => [id, f])
+            : [],
+        );
+      const readPassAgents = async (ids: string[]) => new Map(ids.length ? (await db.select().from(agents).where(inArray(agents.id, ids))).map((a) => [a.id, a]) : []);
+      const passCompanyIds = [...new Set(pass.map((w) => w.companyId))];
+      const passTicketIds = [...new Set(pass.flatMap((w) => (w.ticketId ? [w.ticketId] : [])))];
+      const passAgentIds = [...new Set(pass.map((w) => w.agentId))];
+      let passTickets = await readPassTickets(passTicketIds);
+      let passAgents = await readPassAgents(passAgentIds);
+      const passCompanies = new Map(passCompanyIds.length ? (await db.select({ id: companies.id, prefix: companies.ticketPrefix }).from(companies).where(inArray(companies.id, passCompanyIds))).map((c) => [c.id, c]) : []);
+      // The runner's agy sign-in state (BOS-3379) comes with it, so a Google agent's wake reads no runner row of its own.
+      const passRunners = new Map(passCompanyIds.length ? (await db.select({ id: runners.id, companyId: runners.companyId, agy: runners.agySigninState }).from(runners).where(inArray(runners.companyId, passCompanyIds))).map((r) => [r.companyId, r]) : []);
+      const changedAgents = new Set<string>();
+      const changedTickets = new Set<string>();
+      const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
+      const agentOf = async (id: string) => (changedAgents.has(id) ? await readPassAgents([id]) : passAgents).get(id);
+      // Ending another run (endIdleRunFor) can move tickets other than this wake's, so everything is read again, once.
+      const rereadAll = async () => {
+        passTickets = await readPassTickets(passTicketIds);
+        passAgents = await readPassAgents(passAgentIds);
+        changedTickets.clear();
+        changedAgents.clear();
+      };
+
       // Fair share (BOS-582, DR-032): a company with no work run going has its best wake looked at
       // first, so a busy company's steady stream of wakes can't hold it off the server for ever.
       // not state: this pass's closed-ticket drops (BOS-2172), so a wake dropped beside another isn't looked at again.
@@ -2273,7 +2447,8 @@ export function schedulerService(
         // waiting wakes go together, so the next pass doesn't start the one that was beside it.
         // Already dropped beside an earlier wake of its ticket in this pass.
         if (droppedClosed.has(w.id)) continue;
-        const finished = await finishedTicketWake(w);
+        const wt = w.ticketId ? await ticketOf(w.ticketId) : null;
+        const finished = await finishedTicketWake(w, wt);
         if (finished) {
           const ids = [w.id, ...finished.ids];
           for (const id of ids) droppedClosed.add(id);
@@ -2287,7 +2462,7 @@ export function schedulerService(
           continue;
         }
         // BOS-1791: a wake queued before the ticket was parked or reassigned never starts it.
-        const parked = await parkedTicketWake(w);
+        const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
           await tellNudgeSenders([w.id], parked);
@@ -2304,8 +2479,21 @@ export function schedulerService(
           result.dropped++;
           continue;
         }
+        // BOS-3943 (companion to reversing R85's mover-skip): a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
+        if (w.reason === REVIEW_REASON) {
+          const trimmed = await trimAnsweredReviewWake(db, w);
+          if (trimmed.dropped) {
+            await db.update(wakes).set({ status: "dropped", statusReason: "review already answered" }).where(eq(wakes.id, w.id));
+            result.dropped++;
+            continue;
+          }
+          if (trimmed.note !== undefined) {
+            await db.update(wakes).set({ note: trimmed.note }).where(eq(wakes.id, w.id));
+            w.note = trimmed.note;
+          }
+        }
         // A stale nudge or other agent-started wake with no ticket is dropped, not delivered (BOS-1136).
-        const stale = await staleAgentWake(w);
+        const stale = await staleAgentWake(w, passCompanies.get(w.companyId)?.prefix ?? null);
         if (stale) {
           await db.update(wakes).set({ status: "dropped", statusReason: stale }).where(eq(wakes.id, w.id));
           await db.update(nudges).set({ dropped: true }).where(eq(nudges.wakeId, w.id));
@@ -2325,11 +2513,16 @@ export function schedulerService(
           await wait("holding while the agent's check result is picked up");
           continue;
         }
+        // BOS-3703: the CEO's batch never starts beside another CEO run (work, chat or reply lane); it waits for the CEO to be idle.
+        if (w.reason === CEO_BATCH_REASON && ((byAgent.get(w.agentId) ?? 0) > 0 || chatting.has(w.agentId) || replying.has(w.agentId))) {
+          await wait(CEO_BATCH_BUSY_WHY);
+          continue;
+        }
         const isChat = w.reason === CHAT_REASON;
         const isReply = isReplyLane(w.reason);
         // An Infinite-mode agent (BOS-279) takes a background slot instead of the instance and company ones, and
         // no card slot is kept among the background ones: they are slow and low-priority by design.
-        const [waker] = isChat || isReply ? [] : await db.select({ model: agents.model }).from(agents).where(eq(agents.id, w.agentId));
+        const waker = isChat || isReply ? undefined : await agentOf(w.agentId);
         const backgroundWake = !isChat && !isReply && isInfiniteModel(waker?.model);
         // Chats with the owner are held only by their agent's one chat slot; work wakes face all three limits.
         const spare = wakeClassOf(w) === "waiting" ? 0 : reserved;
@@ -2368,19 +2561,12 @@ export function schedulerService(
             }
             if (left !== w.note) await db.update(wakes).set({ note: left }).where(eq(wakes.id, w.id));
           }
-          if (held === HELD_AGENT) await endIdleRunFor(w).catch((err) => deps.log?.(`ending an idle run failed: ${(err as Error).message}`, w.companyId));
+          if (held === HELD_AGENT && (await endIdleRunFor(w).catch((err) => (deps.log?.(`ending an idle run failed: ${(err as Error).message}`, w.companyId), false)))) await rereadAll();
           await wait(held);
           continue;
         }
 
-        const [agent] = await db.select().from(agents).where(eq(agents.id, w.agentId));
-        const [wt] = w.ticketId
-          ? await db
-              .select({ projectId: tickets.projectId, title: tickets.title, cap: tickets.costCapMicros, projectCap: projects.ticketCostCapMicros, projectName: projects.name, monthlyCap: projects.monthlyCapMicros })
-              .from(tickets)
-              .innerJoin(projects, eq(projects.id, tickets.projectId))
-              .where(eq(tickets.id, w.ticketId))
-          : [];
+        const agent = await agentOf(w.agentId);
         // Instance, company, project and agent budgets all apply (R28, R53).
         const inScope = (b: (typeof budgets)[number]) =>
           b.policy.scopeKind === "instance" ||
@@ -2448,7 +2634,7 @@ export function schedulerService(
         // Above high priority a wake, or any wake on an urgent ticket, still goes through the quota
         // check: under the default "pause" it is held at the limit, so nothing spends unapproved
         // extra usage (BOS-253).
-        const [urgentTicket] = w.ticketId && w.reason !== WATCH_REASON ? await db.select({ urgent: tickets.urgent }).from(tickets).where(eq(tickets.id, w.ticketId)) : [];
+        const urgentTicket = w.ticketId && w.reason !== WATCH_REASON && wt ? { urgent: wt.urgent } : undefined;
         // BOS-1943: a high priority alone no longer skips the hold. Resumes, check results, GitHub feedback
         // and "changes requested" wakes carry priority 3 but are routine work; they were starting on a held
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
@@ -2481,6 +2667,14 @@ export function schedulerService(
         }
         if (agent?.fundingSourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+          // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
+          // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
+          // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
+          const agyState = source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
+          if (source?.provider === "google" && agyState !== "signed_in") {
+            await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
+            continue;
+          }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
           // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
           if (source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
@@ -2497,7 +2691,7 @@ export function schedulerService(
                 checked.push({ source: a, rank: a.fallbackRank ?? 0, passes: false, hasRoom: false, full: [] });
                 continue;
               }
-              const samples = await latestQuotaWindows(a);
+              const samples = await sourceSamplesFor(a, await latestQuotaWindows(a), agent?.model ?? null);
               const full = holdingWindows(a, samples, t);
               // Urgent work passes the threshold in every mode; only "urgent" and "all" let it past
               // the limit itself, so the default "pause" never spends unapproved extra usage.
@@ -2539,7 +2733,12 @@ export function schedulerService(
           }
           onSource = usedUpProbe.id;
         }
-        const launched = await launch(w, onSource);
+        const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
+        // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
+        if (!("early" in launched)) {
+          changedAgents.add(w.agentId);
+          if (w.ticketId) changedTickets.add(w.ticketId);
+        }
         if (!launched.ok) {
           // Another pass already took it; leave its state alone.
           if ("claimed" in launched) continue;
@@ -2595,14 +2794,14 @@ export function schedulerService(
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
     },
 
-    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, unless they moved it or have it themselves (R85). */
-    async onTicketReview(ticketId: string, byAgentId: string | null, causedByRunId?: string | null) {
+    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
+    async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
       const rows = await requestReviews(db, t);
-      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [byAgentId, t.assigneeAgentId], causedByRunId);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId], causedByRunId);
     },
 
     /**
@@ -2734,7 +2933,7 @@ export function schedulerService(
       const [merged] = await db.select({ companyId: tickets.companyId, featureId: tickets.featureId }).from(tickets).where(eq(tickets.id, ticketId));
       // BOS-3249 (design 4G): a merged ticket may be the last of its feature; the ledger books its "not released" deadline.
       if (merged?.featureId) await startForFeatures(db, { featureIds: [merged.featureId] }).catch(() => 0);
-      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (merged) await ownerActed(db, { companyId: merged.companyId, ticketIds: [ticketId], reason: "a ticket it is about merged", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
     },
 
     /**
@@ -2755,7 +2954,7 @@ export function schedulerService(
       }
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
       const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
-      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", now: now(), wake: (input) => this.notify(input.agentId, input) });
+      if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });
       // BOS-1794: a check ticket writes its result on the criterion it was split out for before the parent is released,
       // so the parent's "unblocked" note already reads the recorded verdict.
       const reported = await reportCheckTicket(db, ticketId, now());
@@ -2765,6 +2964,9 @@ export function schedulerService(
       // R52 (BOS-1911): a ticket asked for in chat is reported back in that chat: one chat wake, whose run (or Boss Man's own line) tells the owner.
       const owed = await dueChatReport(db, ticketId, now(), causedByRunId);
       if (owed) await this.notify(owed.agentId, { reason: CHAT_REASON, priority: 4, causedByRunId });
+      // BOS-3690: the owner watches the Decisions queue for finished reports, so a marked report that closes also gets a
+      // plain "Got it" card naming the ticket and the page it wrote. Independent of the chat wake above.
+      await raiseReportCard(db, ticketId, now()).catch(() => []);
       const dependents = await db.select({ id: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, ticketId));
       for (const { id } of dependents) await this.releaseIfUnblocked(id, causedByRunId);
       // DR-085 (BOS-3245): as in onTicketMerged, from the stored done time.

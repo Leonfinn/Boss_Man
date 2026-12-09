@@ -1,8 +1,9 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, desc, eq, like } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 import { activity, agents, companies, decisions, objectives, projects, reviewRequests, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { MISSED_REASON, REVIEW_REASON, URGENT_IDLE_REASON } from "../src/services/scheduler.js";
 import { openReviewLines, requestReviews, wakeReviewers } from "../src/services/review-kinds.js";
@@ -20,8 +21,8 @@ async function setup(leader?: Leader, branchHead?: (ticketId: string) => Promise
   let offset = 0;
   const clock = () => new Date(Date.now() + offset);
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws", now: clock, leader, ...(branchHead ? { branchHead } : {}) });
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
@@ -80,7 +81,9 @@ describe("missed-work sweep (R82)", () => {
     const d = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.worker.id, question: "Which one?", options: ["A"], recommended: "A" });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: waitsOnDecision, blockerDecisionId: d.id });
     await ctx.forgotten("In review", { systemState: "review" });
-    await ctx.forgotten("Plan not approved", { planFirst: true });
+    // BOS-4008: a plan-first ticket is awaiting plan approval only while an open plan card exists.
+    const planAwaiting = await ctx.forgotten("Plan awaiting approval", { planFirst: true, plan: "Draft plan" });
+    await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "approval", question: "Approve plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", tier: "owner", status: "open", context: { type: "permission", plan: true, ticketId: planAwaiting, runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID() } });
     await ctx.forgotten("Nobody's", { assigneeAgentId: null });
 
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });

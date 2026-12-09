@@ -194,7 +194,14 @@ describe("set_ticket_state done with hand-off wording", () => {
     const made = (await ctx.db.select().from(tickets)).find((x) => x.title === "Attach the 34 features")!;
     expect(made.projectId).toBe(ctx.project.id);
     expect(made.featureId).toBeNull();
-    expect(made.body).toContain("Not put under a feature");
+    expect(made.body).toContain("Not under a feature: the feature it came from is already delivered. The CEO puts it under a new one if it is wanted.");
+    // BOS-3646: no bracketed ticket number anywhere in the body (the "BOS-958" is the agent's own `why`, which is not Boss Man's wording),
+    // and the tool names an agent needs sit in the last line.
+    const written = made.body!.replace("BOS-958 listed them but nothing attached them.", "");
+    expect(written).not.toMatch(/\((?:BOS|DR)-\d+/);
+    const lines = made.body!.trim().split("\n");
+    expect(lines[lines.length - 1]).toMatch(/^For the agent: .*update_ticket featureId.*create_feature/);
+    expect(lines.slice(0, -1).join("\n")).not.toMatch(/update_ticket|create_feature|assign_ticket/);
     expect(made.assigneeAgentId).toBe(ctx.co.ceo.id);
     expect(made.body).toContain(`#/tickets/${t.id}`);
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t.id)))[0]!.stateNote).toContain(`#/tickets/${made.id}`);
@@ -316,7 +323,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect(checks.map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
       const check = checks.find((x) => x.checksCriterion === 2)!;
       expect(check.acceptanceCriteria).toEqual([WATCH.text]);
-      expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "blocked", true]);
+      expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "backlog", true]); // BOS-3886: waits in Backlog with its link
       // One way only: the check waits on the follow-up's merge, and the follow-up waits on nothing, so it can start.
       const deps = await ctx.db.select().from(ticketDependencies);
       expect(deps.filter((d) => d.blockedTicketId === check.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
@@ -337,7 +344,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Show the release note")!;
       const checks = all.filter((x) => x.checksTicketId === made.id);
-      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.systemState])).toEqual([[2, [EVENT.text], "blocked"]]); // both criteria carried (neither reported), the event is 2nd
+      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.systemState])).toEqual([[2, [EVENT.text], "backlog"]]); // both criteria carried (neither reported), the event is 2nd
       const deps = await ctx.db.select().from(ticketDependencies);
       expect(deps.filter((d) => d.blockedTicketId === checks[0]!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
     });
@@ -434,6 +441,12 @@ describe("set_ticket_state done with hand-off wording", () => {
       const { r, made } = await open({ size: 2 });
       expect([made.systemState, made.assigneeAgentId]).toEqual(["backlog", null]);
       expect(made.body).toContain("Needs criteria and size");
+      // BOS-3646: the owner's part is in plain words; the tools are named only in the last line.
+      expect(made.body).toContain("The agent that closed the ticket above, or the CEO, adds them.");
+      expect(made.body).not.toMatch(/\((?:BOS|DR)-\d+/);
+      const lines = made.body!.trim().split("\n");
+      expect(lines[lines.length - 1]).toMatch(/^For the agent: set both with update_ticket .*assign_ticket/);
+      expect(lines.slice(0, -1).join("\n")).not.toMatch(/update_ticket|assign_ticket/);
       expect(textOf(r)).toContain("needs criteria and size");
       const ceo = await ctx.agent(ctx.co.ceo.id);
       const a = await ceo.callTool({ name: "assign_ticket", arguments: { ticketId: made.id, agent: "Dev", note: "please build" } });

@@ -7,6 +7,7 @@
 //   BOSSMAN_RUNNER_CPU_SHARES  CPU weight per runner against 1024 for the server and database (default 512)
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
 //   BOSSMAN_OPENCODE_SESSION_DAYS  days a runner keeps OpenCode sessions (default 14, 0 = never delete)
+//   BOSSMAN_CHECK_CPU_LANES  on = each queued check on the runner gets its own CPUs (BOS-3871); unset or off = as before
 //   PNPM_STORE_DIR         shared pnpm store for every agent install, a folder under the workspaces volume (default: its .pnpm-store)
 //   BOSSMAN_RUNNER_CPUS    optional hard CPU cap per runner, e.g. 4 (default none)
 //   BOSSMAN_RESERVED_THREADS  threads kept back for the server, database and proxy: off (default), auto (2 on hosts with 6+ threads), or a number
@@ -28,7 +29,7 @@ import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeSessionDays, parsePackVolume, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -98,10 +99,11 @@ const cfg: LauncherConfig = {
   ...(savedSlots() && savedChecks.agents !== undefined ? { requestedAgents: savedChecks.agents } : {}),
   ...(savedSlots() && savedChecks.kept ? { kept: savedChecks.kept } : {}),
   opencodeSessionDays: parseOpencodeSessionDays(env.BOSSMAN_OPENCODE_SESSION_DAYS),
+  cpuLanes: parseCpuLanes(env.BOSSMAN_CHECK_CPU_LANES),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
   cpus: parseCpus(env.BOSSMAN_RUNNER_CPUS),
   guardMode: parseGuardMode(env.BOSSMAN_NETGUARD),
-  guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW),
+  guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW, "BOSSMAN_NETGUARD_ALLOW"),
   runnerImage: parseImageRef("BOSSMAN_RUNNER_IMAGE", env.BOSSMAN_RUNNER_IMAGE),
   netguardImage: parseImageRef("BOSSMAN_NETGUARD_IMAGE", env.BOSSMAN_NETGUARD_IMAGE),
 };
@@ -139,7 +141,7 @@ const keyFile = env.BOSSMAN_LAUNCHER_KEY_FILE ?? "/run/launcher/key";
 if (!existsSync(keyFile)) writeFileSync(keyFile, randomBytes(32).toString("base64url"), { mode: 0o600 });
 const key = Buffer.from(readFileSync(keyFile, "utf8").trim());
 if (key.length < 32) {
-  console.error(`The key in ${keyFile} is too short.`);
+  console.error("The launcher's key file is damaged. Delete it and start the launcher again; it makes a new one.");
   process.exit(1);
 }
 

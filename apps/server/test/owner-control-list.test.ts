@@ -132,8 +132,9 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Agents.tsx": "Agents",
   "pages/Auth.tsx": "Log in",
   "pages/Board.tsx": "Board",
-  // A project's Budget tab (also shown on Settings → Funding).
+  // A project's Budget tab (also shown on Settings → Funding): the block's markup is in ProjectBudgetBlock.
   "pages/ProjectBudget.tsx": "Board",
+  "pages/ProjectBudgetBlock.tsx": "Board",
   "pages/Chat.tsx": "Chat",
   "pages/Dashboard.tsx": "Any screen",
   "pages/Decisions.tsx": "Decisions",
@@ -277,7 +278,8 @@ const NOT_FROM_BUTTONS: Partial<Record<OwnerScreen, string[]>> = {
   // The sign-off button: its label is a variable that depends on how the project lands work (BOS-471).
   Ticket: ["Approve", "Approve and open a pull request", "Approve and merge"],
   // The two tabs are drawn by one helper (tabButton) that adds the count, so their text is a variable (BOS-1239).
-  "Merge queue": ["Merges", "Quick checks"],
+  // BOS-3944: the search box is an <input> whose name is its aria-label, not button text.
+  "Merge queue": ["Merges", "Quick checks", "Search the merge queue"],
   // Retire is an item in the row's ⋯ menu (RowMenu), whose label is built from the agent's name (BOS-1256).
   Agents: ["Retire"],
   // The heading of the last Settings group (BOS-1492): cards still say "Click Settings, then click Server and runner".
@@ -422,7 +424,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
   it("lists every section heading the Settings pages show", () => {
     // Only the pages a Settings tab or a project tab shows; other screens (Skills, Agents) have their own headings.
     const settingsText = webFiles(join(WEB, "pages/settings")).map((f) => readFileSync(f, "utf8")).join("\n")
-      + ["Settings", "Funding", "Secrets", "Rules", "ProjectBudget"].map((n) => readFileSync(join(WEB, `pages/${n}.tsx`), "utf8")).join("\n");
+      + ["Settings", "Funding", "Secrets", "Rules", "ProjectBudget", "ProjectBudgetBlock"].map((n) => readFileSync(join(WEB, `pages/${n}.tsx`), "utf8")).join("\n");
     const shown = [
       ...[...settingsText.matchAll(/<Section\s+id="[^"]+"\s+title="([^"{]+)"/g)].map((m) => m[1]!),
       ...[...settingsText.matchAll(/<h3[^>]*>([A-Z][^<{]+)<\/h3>/g)].map((m) => m[1]!.trim()),

@@ -1,7 +1,8 @@
 ---
 title: Hiring your first team
 navTitle: Your first team
-description: Which agents a small research or writing team and a small software team need, what the model and thinking settings mean for cost and quality, and how to read the CEO's team plan card.
+seoTitle: Build your first AI agent team: which roles to hire
+description: Start with the CEO and one or two agents, and how to add a developer, reviewer and Scrum Master as your plan allows.
 group: Start here
 order: 4
 lead: A new company starts with the CEO alone. For a small team, hire two or three agents to begin with. The CEO usually suggests who to hire on a card, and you tick the ones you want.
@@ -40,9 +41,9 @@ Other roles that suit any kind of work: **Data & Analytics**, **Support**, **Scr
 | **Senior Developer** | Reviews plans and code for risky or complex work, and builds the hardest pieces. |
 | **QA** (optional) | Tests work before it ships and reports what breaks. |
 
-Other roles for code: **Designer** (screens and flows for an app), **Security Reviewer**, **Adversarial Reviewer**, **Senior Infrastructure Engineer** and **Release Manager**. If the words repo, branch and merge are new, see [Code words for owners](/guides/code-words).
+Other roles for code: **Designer** (screens and flows for an app), **Security Reviewer**, **Adversarial Reviewer** (a reviewer that tries to break the work), **Senior Infrastructure Engineer** and **Release Manager** (an agent that handles releases). If the words repo, branch and merge are new, see [Code words for owners](/guides/code-words).
 
-You don't need a Security Reviewer to add skills. Every skill is still your decision. With no Security Reviewer, a skill from a retro or an update check is read by the CEO first, and the card says so. A skill the CEO wrote itself is not reviewed by anyone: the card says that, lists what to check and recommends "Don't add it". Hire a Security Reviewer and new skills get an independent read before they reach you.
+You don't need a Security Reviewer to add skills. Every skill is still your decision. With no Security Reviewer, the CEO reads a new skill first, and the card says so. That covers a skill suggested by a retro (a regular look back at how the team's recent work went, which can propose small changes) and a newer version of a skill you added from a link. A skill the CEO wrote itself is not reviewed by anyone: the card says that, lists what to check and recommends "Don't add it". Hire a Security Reviewer and new skills get an independent read before they reach you.
 
 ### Do I need a reviewer?
 

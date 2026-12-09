@@ -4,6 +4,7 @@
 // the CEO gets one card naming the error. Usage-limit and sign-in errors keep their own path (limit-requeue
 // and the account card), and so do owner-chat runs. A deploy's run is never resumed (BOS-2362): one CEO card names the target.
 import { and, eq, gt, sql } from "drizzle-orm";
+import { AGY_SIGNIN_NEEDED } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, deployTargets, deploys, runs } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -14,6 +15,9 @@ export const RUN_ERROR_RESUME_KIND = "run_error_resume";
 /** Automatic resumes allowed per ticket in the window. */
 export const RUN_ERROR_RESUMES_PER_HOUR = 2;
 const WINDOW_MS = 3_600_000;
+export const AGY_SIGNIN_RESUME_KIND = "agy_signin_resume";
+/** BOS-3379: restarts allowed per ticket an hour for a Google run that started signed in and still said it needs a sign-in. */
+export const AGY_SIGNIN_RESUMES_PER_HOUR = 3;
 
 /** The wording of errors that pass by themselves: stream and SSE read timeouts, resets, 5xx and overloaded (529). */
 const TRANSIENT =
@@ -41,8 +45,6 @@ export function runErrorRetry(db: Db, deps: Deps) {
     async afterRun(runId: string): Promise<"resumed" | "card" | "skipped"> {
       const [run] = await db.select().from(runs).where(eq(runs.id, runId));
       if (!run?.agentId || !run.outcome || !/^error:/i.test(run.outcome) || run.purpose === "chat") return "skipped";
-      const kind = classifyRunError(run.outcome);
-      if (kind === "account") return "skipped";
       const at = deps.now();
       const error = run.outcome.replace(/^error:\s*/i, "").replace(/\s+/g, " ").trim().slice(0, 300);
       const scope = run.ticketId ? eq(activity.ticketId, run.ticketId) : and(sql`${activity.ticketId} is null`, eq(activity.agentId, run.agentId));
@@ -57,6 +59,30 @@ export function runErrorRetry(db: Db, deps: Deps) {
           dedupeKey: key,
           ...(run.ticketId ? { clearWhen: [{ kind: "ticketDone" as const, ticketId: run.ticketId }] } : {}),
         });
+      // BOS-3379: agy said it needs a sign-in. The work is put back at once: while the runner's reading says signed
+      // out the scheduler holds its wake and the owner has the one Google sign-in card, so such a run never starts
+      // and never counts here. A run that did start and still said so means the reading is healthy but this run
+      // could not use the sign-in (Freddy's round 3 blocker), so the resumes are capped like a passing error's and
+      // the CEO gets one card past the cap, instead of the run restarting forever with nobody told.
+      if (run.outcome.includes(AGY_SIGNIN_NEEDED)) {
+        const recentSignIn = await db
+          .select({ id: activity.id })
+          .from(activity)
+          .where(and(eq(activity.kind, AGY_SIGNIN_RESUME_KIND), scope, gt(activity.at, new Date(at.getTime() - WINDOW_MS))));
+        if (recentSignIn.length >= AGY_SIGNIN_RESUMES_PER_HOUR) {
+          await card(
+            `Google runs on this ticket said agy needs a sign-in ${recentSignIn.length + 1} times in the last hour, although the runner's reading said signed in when each one started, so Boss Man stopped restarting it. The run may not be reaching agy's sign-in on the runner. Latest error: ${error}`,
+            `agy-signin-limit:${run.ticketId ?? run.agentId}:${Math.floor(at.getTime() / WINDOW_MS)}`,
+          );
+          return "card";
+        }
+        const woke = (await deps.resume(runId)) as { outcome?: string } | null;
+        if (!woke || woke.outcome === "dropped") return "skipped";
+        await record(db, { companyId: run.companyId, agentId: run.agentId, ticketId: run.ticketId, kind: AGY_SIGNIN_RESUME_KIND, summary: `A Google run found agy signed out; put it back to wait for the sign-in: ${error}`, detail: { runId, error }, at });
+        return "resumed";
+      }
+      const kind = classifyRunError(run.outcome);
+      if (kind === "account") return "skipped";
       // BOS-2362: a deploy's run is never restarted by itself (steps may have half-run; only a new approval restarts it,
       // BOS-480). Whatever the error, the CEO gets one card naming the target. A deploy that already reported success is left alone.
       const [dep] = await db
