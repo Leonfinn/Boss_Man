@@ -5,8 +5,9 @@
 // showed "1 at once" with no reason because the launcher's number was not the setting it had been sent. This service closes that gap.
 import { and, count, eq, isNotNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, projects, settings } from "../db/schema.js";
-import { RUNNER_SLUG_KEY, type LauncherChecks } from "./launcher.js";
+import { agents, decisions, projects, settings } from "../db/schema.js";
+import type { AlertInput } from "./alert-ladder.js";
+import { RUNNER_SLUG_KEY, type LauncherBudget, type LauncherChecks } from "./launcher.js";
 
 type RunLimits = { instance: number; company: number; background: number };
 /**
@@ -136,6 +137,62 @@ export async function checksRunHere(db: Db, workers: { companies: { id: string }
   return rows.some((r) => !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === r.companyId)));
 }
 
+/** BOS-4032: where the leader keeps the launcher's last memory budget, for the alert's closer and server status. */
+export const RUNNER_BUDGET_KEY = "runner_memory_budget";
+export const RUNNER_MEMORY_ALERT_KEY = "alert:runner-memory-over";
+type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string };
+
+/** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
+export function runnerMemoryOverText(b: LauncherBudget): string {
+  const others = b.others.length ? ` Other containers' limits: ${b.others.map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ")}.` : "";
+  const unlimited = b.unlimited.length ? ` Running with no memory limit (covered only by the ${gb(b.reserveBytes)} kept back): ${b.unlimited.join(", ")}.` : "";
+  return (
+    `The memory limits on this ${gb(b.hostBytes)} machine add up to more than it has: Boss Man's runners ${gb(b.runnersBytes)} plus other containers ${gb(b.otherLimitedBytes)}, ` +
+    `against ${gb(b.hostBytes - b.reserveBytes)} once ${gb(b.reserveBytes)} is kept for the server, database and Docker.${others}${unlimited} ` +
+    `If they all fill up at once the machine runs out of memory and the server and database stall, as on 8 December.\n\n` +
+    `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then shares the memory out itself), lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
+    `This card closes itself once the limits fit.`
+  );
+}
+
+/**
+ * BOS-4032: after each reconciler pass, keeps the launcher's budget and raises one card while runners and other containers are
+ * promised more memory than the machine has. It starts with the CEO (who can hand it to the owner) and closes itself
+ * (runnerMemoryFits) once the sums fit. An older launcher sends no budget: nothing is kept or raised.
+ */
+export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean> }) {
+  const now = deps.now ?? (() => new Date());
+  const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
+  return async (b: LauncherBudget | null | undefined): Promise<"none" | "fits" | "open" | "raised"> => {
+    if (!b) return "none";
+    const value: SavedBudget = { over: b.over, runnersBytes: b.runnersBytes, otherLimitedBytes: b.otherLimitedBytes, hostBytes: b.hostBytes, reserveBytes: b.reserveBytes, at: now().toISOString() };
+    await db.insert(settings).values({ key: RUNNER_BUDGET_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    if (!b.over) return "fits";
+    if (await isOpen(RUNNER_MEMORY_ALERT_KEY)) return "open";
+    const companyId = await deps.homeCompany();
+    if (!companyId) return "none";
+    await deps.raise({
+      companyId,
+      kind: "runner_memory_over",
+      from: "ceo",
+      why: "only the CEO or the owner can change the host's .env or the run limits",
+      question: runnerMemoryOverText(b),
+      dedupeKey: RUNNER_MEMORY_ALERT_KEY,
+      clearWhen: [{ kind: "runnerMemoryFits" }],
+      context: { runnerMemory: { ...value, others: b.others, unlimited: b.unlimited } },
+    });
+    return "raised";
+  };
+}
+
+/** For the closer: why the card can go (the launcher's last budget fits, read in the last 10 minutes), or null. */
+export async function runnerMemoryFitsReason(db: Db, now: Date): Promise<string | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUNNER_BUDGET_KEY));
+  const v = row?.value as Partial<SavedBudget> | undefined;
+  if (!v || v.over !== false || typeof v.at !== "string" || now.getTime() - Date.parse(v.at) > 10 * 60_000) return null;
+  return `the runners' memory limits fit the machine again (${gb(v.runnersBytes ?? 0)} for runners, ${gb(v.otherLimitedBytes ?? 0)} for other containers, on ${gb(v.hostBytes ?? 0)} with ${gb(v.reserveBytes ?? 0)} kept back)`;
+}
+
 function sameNeeds(a: CompanyNeeds, b: CompanyNeeds | undefined): boolean {
   if (!b) return false;
   const ka = Object.keys(a).sort();
@@ -149,6 +206,8 @@ type Deps = {
   agents?: () => Promise<number>;
   /** BOS-4032: each company's own need (readCompanyNeeds), so the launcher sizes all runners together against the host. */
   companies?: () => Promise<CompanyNeeds>;
+  /** BOS-4032: told the launcher's budget after each pass (runnerBudgetWatch). */
+  onBudget?: (b: LauncherBudget | null | undefined) => Promise<unknown>;
   launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
@@ -181,6 +240,7 @@ export function checkLimitReconciler(deps: Deps) {
         lc = (await deps.launch.checks()) ?? lc;
         did = "pushed";
       }
+      await deps.onBudget?.(lc.budget);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
       const off = lc.runners.some((r) => r.slots !== (r.plannedSlots ?? lc!.slots) || r.memoryBytes !== (r.plannedBytes ?? lc!.memoryBytes));
       if (!off) return did;
