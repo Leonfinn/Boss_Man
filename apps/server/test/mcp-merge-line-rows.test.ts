@@ -49,6 +49,7 @@ describe("jobRow", () => {
       busy_at_start: 3,
       ran: "quick+full",
       steps: "typecheck=90 related_tests=120",
+      squeeze: null,
       repeats: 0,
       reason: null,
     });
@@ -102,6 +103,24 @@ describe("jobRow", () => {
     expect(jobRow(job({ stages: null })).steps).toBeNull();
     expect(jobRow(job({ stages: "not json" })).steps).toBeNull();
   });
+
+  it("turns squeeze entries into file=result pairs, in order, and drops invalid entries (BOS-4026)", () => {
+    expect(
+      jobRow(
+        job({
+          squeeze: JSON.stringify([
+            { file: "apps/server/test/ok.test.ts", result: "pass" },
+            { file: "apps/server/test/flaky.test.ts", result: "failed" },
+            { file: "", result: "pass" },
+            { file: "apps/server/test/bad.test.ts" },
+          ]),
+        }),
+      ).squeeze,
+    ).toBe("apps/server/test/ok.test.ts=pass apps/server/test/flaky.test.ts=failed");
+    expect(jobRow(job({ squeeze: JSON.stringify([]) })).squeeze).toBeNull();
+    expect(jobRow(job({ squeeze: null })).squeeze).toBeNull();
+    expect(jobRow(job({ squeeze: "not json" })).squeeze).toBeNull();
+  });
 });
 
 describe("reusedRow", () => {
@@ -122,6 +141,7 @@ describe("reusedRow", () => {
       busy_at_start: null,
       ran: null,
       steps: null,
+      squeeze: null,
       repeats: 1,
       reason: "Answered by an earlier pass on the same code, so it never ran.",
     });
@@ -149,6 +169,7 @@ describe("reusedRow", () => {
       busy_at_start: null,
       ran: null,
       steps: null,
+      squeeze: null,
       repeats: 1,
       reason: null,
     });
