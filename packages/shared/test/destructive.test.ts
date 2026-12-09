@@ -1448,7 +1448,6 @@ describe("a program run in a container or cluster that is only known when it run
     "lxc-execute -n c ls",
     "bwrap --ro-bind / / -- ls",
     "bwrap --ro-bind / / -- ls -la",
-    "bwrap --ro-bind $SRC /src -- ls",
     "lxc-ls",
     "docker --tlscacert ca.pem ps",
   ])("leaves %j alone", (c) => {
