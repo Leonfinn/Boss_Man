@@ -12,17 +12,20 @@ const openFirst = (rows: RelatedTicket[]) => [...rows.filter((r) => r.state !== 
 function Row({ t }: { t: RelatedTicket }) {
   return (
     <li className="related-row">
-      <a href={`#/tickets/${t.id}`} title={t.title}>
+      <a href={`#/tickets/${t.id}`} title={t.until ? `${t.title} (waits until ${t.until})` : t.title}>
         {t.ref ? <strong>{t.ref}</strong> : null}
         <span className="related-title">{t.title}</span>
       </a>
-      {t.until && <span className="muted" style={{ fontSize: 12 }}>(until {t.until})</span>}
       <span className={`tag ${t.cancelled ? "" : (STATE_TONE[t.state] ?? "")}`}>{t.cancelled ? "Cancelled" : (STATE_LABEL[t.state] ?? t.state)}</span>
+      {/* BOS-4009: as a shrinking .muted span the until wording broke one letter per line. "until merged" is the default
+          (BOS-3480) and lives in the hover title; only the rarer "until done" earns a fixed tag after the chip. */}
+      {t.until === "done" && <span className="related-until">until done</span>}
     </li>
   );
 }
 
-function Group({ label, rows }: { label: string; rows: RelatedTicket[] }) {
+/** One group of rows (exported for the render test). */
+export function Group({ label, rows }: { label: string; rows: RelatedTicket[] }) {
   const [all, setAll] = useState(false);
   if (!rows.length) return null;
   const sorted = openFirst(rows);
