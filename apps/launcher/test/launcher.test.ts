@@ -451,6 +451,38 @@ describe("the runner launcher (R55)", () => {
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
     });
 
+    it("BOS-4032 (reviews): its own guards and Claude pack installers aren't other containers; a failed listing keeps the last list", async () => {
+      const cfg: LauncherConfig = { ...config(), requestedSlots: 1, requestedAgents: 2, hostMemoryBytes: 40 * GIB };
+      const fake = fakeDocker();
+      const summary = (Id: string, name: string, Labels: Record<string, string>) => ({ Id, Names: [`/${name}`], Image: "x", State: "running", Status: "Up", Labels, Created: 0 }) as ContainerSummary;
+      let listFails = false;
+      const docker: Docker = {
+        ...fake.docker,
+        async listRunning() {
+          if (listFails) throw new DockerError(500, "Listing containers failed");
+          return [
+            ...[...fake.containers.entries()].map(([name, c]) => summary(c.id, name, c.labels)),
+            summary("pack-1", "boss-man-claude-pack-app-co", { "boss-man.claude-pack": "1", "boss-man.company": "app-co" }),
+            summary("tool-1", "some-tool", {}),
+          ];
+        },
+        async inspect(name: string) {
+          if (name === "tool-1") return { Id: "tool-1", Name: "/some-tool", Config: { Labels: {} }, HostConfig: { Memory: 6 * GIB }, State: { Status: "running" } } as ContainerInfo;
+          if (name === "pack-1") return { Id: "pack-1", Name: "/boss-man-claude-pack-app-co", Config: { Labels: {} }, HostConfig: { Memory: 2 * GIB }, State: { Status: "running" } } as ContainerInfo;
+          return fake.docker.inspect(name);
+        },
+      };
+      const api = launcher(cfg, docker);
+      await api.put("app-co", TOKEN);
+      expect(fake.containers.has("boss-man-netguard-app-co")).toBe(true);
+      const { budget } = await api.checks();
+      // Only the other app counts; this launcher's guard is counted once per runner (64 MB), the pack installer not at all.
+      expect(budget).toMatchObject({ others: [{ name: "some-tool", memoryBytes: 6 * GIB }], otherLimitedBytes: 6 * GIB, guardBytes: 64 * 1024 ** 2, over: false });
+      // Docker times out (likely when memory is short): the last list stands, so the tool's limit is still counted.
+      listFails = true;
+      expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 6 * GIB });
+    });
+
     it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
       const s = await serve();
       const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };

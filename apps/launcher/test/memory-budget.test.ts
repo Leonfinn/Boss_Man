@@ -1,12 +1,13 @@
 // BOS-4032: all runners are sized together against the whole host. Before this each runner was capped at "host minus 2 GB" on
 // its own, so on 8 Dec 2026 three 25 GB runners were promised 75 GB of a 39 GB machine and the server and database swapped.
 import { describe, expect, it } from "vitest";
-import { containerSpec, hostReserveBytes, planCompany, planMemory, type HostContainer, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, planCompany, planMemory, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
 
 const GIB = 1024 ** 3;
 const base: LauncherConfig = { dataRoot: "/mnt/data", network: "boss-man_default", serverUrl: "ws://server:3100/api/runner/connect", memoryBytes: 4 * GIB, pidsLimit: 4096 };
-// The instance-wide "agents at once" (what every runner was sized from before) and one check each.
-const pushed = { ...base, requestedSlots: 1, requestedAgents: 17 };
+// The instance-wide "agents at once" (what every runner was sized from before) and one check each. Network guards off, so the
+// figures below are round; "counts this launcher's own network guards" covers them.
+const pushed: LauncherConfig = { ...base, requestedSlots: 1, requestedAgents: 17, guardMode: "off" };
 // One big company (15 agents and a check: 20 GB) and two small ones (1 agent and a check: 6 GB each).
 const companies = { big: { agents: 15, checks: true }, small1: { agents: 1, checks: true }, small2: { agents: 1, checks: true } };
 // Another stack's two runners (staging, 4 GB each), a 6 GB tool, and the server and database with no limit.
@@ -97,6 +98,49 @@ describe("planMemory (BOS-4032)", () => {
     const { sizes } = planMemory(cfg, ["a", "b", "c"], others);
     expect(new Set(Object.values(sizes).map((s) => s.memoryBytes)).size).toBe(1);
     expect(sum(sizes)).toBeLessThanOrEqual(20 * GIB);
+  });
+
+  it("counts this launcher's own network guards, 64 MB per runner, and none with the guard off", () => {
+    const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB, guardMode: undefined };
+    const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
+    expect(budget).toMatchObject({ guardBytes: 3 * NETGUARD_MEMORY_BYTES, budgetBytes: 20 * GIB - 3 * NETGUARD_MEMORY_BYTES, over: false });
+    expect(sum(sizes) + 14 * GIB + 3 * NETGUARD_MEMORY_BYTES).toBeLessThanOrEqual(40 * GIB - 6 * GIB);
+    expect(planMemory({ ...cfg, guardMode: "off" }, ["big"], others).budget!.guardBytes).toBe(0);
+  });
+
+  it("rounds shares down to 256 MB, so a small container coming or going moves a runner by one step at most (infra review)", () => {
+    const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB };
+    const before = planMemory(cfg, ["big", "small1", "small2"], others).sizes;
+    for (const s of Object.values(before)) expect(s.memoryBytes % SIZE_STEP_BYTES).toBe(0);
+    // A 64 MB backup job starts elsewhere on the host.
+    const after = planMemory(cfg, ["big", "small1", "small2"], [...others, { name: "backup-job", memoryBytes: 64 * 1024 ** 2 }]).sizes;
+    for (const s of Object.keys(before)) expect(before[s]!.memoryBytes - after[s]!.memoryBytes).toBeLessThanOrEqual(SIZE_STEP_BYTES);
+  });
+
+  it("doesn't keep an earlier larger size (BOS-1498) when the runners must share: the others aren't cut for it (adversarial review)", () => {
+    // Boss Man Co's runner was made at 25 GB before; its settings now need 20 GB.
+    const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB, kept: { bytes: 25 * GIB, slots: 1, agents: 15 } };
+    expect(planCompany(cfg, "big").memoryBytes).toBe(25 * GIB);
+    const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
+    // Shared by the formula needs (20 / 6 / 6 of 20 GB), exactly as without the kept size.
+    expect(sizes.big!.memoryBytes).toBe(12.5 * GIB);
+    expect(sizes.small1!.memoryBytes).toBe(3.75 * GIB);
+    expect(sizes.big!.why).toMatch(/Its earlier, larger size \(25 GB\) is not kept/);
+    expect(budget!.over).toBe(false);
+    // With room for everything, the kept size stands.
+    expect(planMemory({ ...cfg, hostMemoryBytes: 64 * GIB }, ["big", "small1", "small2"], []).sizes.big!.memoryBytes).toBe(25 * GIB);
+  });
+
+  it("says the machine is over when running runners still have their old, larger limits, though the plan fits (infra review)", () => {
+    const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB };
+    const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
+    expect(budget!.over).toBe(false);
+    // The 8 Dec runners: 25 GB each, not yet recreated.
+    const stale = withActual(budget!, sizes, { big: 25 * GIB, small1: 25 * GIB, small2: 25 * GIB });
+    expect(stale).toMatchObject({ over: true, actualRunnersBytes: 75 * GIB });
+    // Once recreated at their shares it fits again.
+    const done = withActual(budget!, sizes, Object.fromEntries(Object.entries(sizes).map(([s, z]) => [s, z.memoryBytes])));
+    expect(done.over).toBe(false);
   });
 
   it("puts the company's share into its container, with its check slots and the per-agent ceiling", () => {

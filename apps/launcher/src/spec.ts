@@ -291,6 +291,13 @@ export const HOST_RESERVE_SHARE = 0.15;
 export const HOST_RESERVE_SMALL_SHARE = 0.4;
 /** The least the shared budget gives one runner when the machine is too small for all of them. */
 export const RUNNER_FLOOR_BYTES = 1 * GIB;
+/**
+ * BOS-4032 (infra review): a scaled share is rounded down to this step, so a small container starting or stopping elsewhere on the
+ * host (a 64 MB guard, a backup job) leaves every runner's planned size where it was, and the server doesn't recreate runners for it.
+ */
+export const SIZE_STEP_BYTES = 256 * 1024 ** 2;
+/** Each company's network guard container (netguardSpec). Counted per runner in the budget, not read from Docker, so a guard being remade doesn't move the plan. */
+export const NETGUARD_MEMORY_BYTES = 64 * 1024 ** 2;
 export function hostReserveBytes(cfg: Pick<LauncherConfig, "hostMemoryBytes" | "hostReserveBytes">): number {
   if (cfg.hostReserveBytes !== undefined) return cfg.hostReserveBytes;
   const host = cfg.hostMemoryBytes ?? 0;
@@ -311,6 +318,8 @@ export type MemoryBudget = {
   reserveBytes: number;
   /** The limits of every other running container (other stacks' runners, tools), summed. */
   otherLimitedBytes: number;
+  /** This launcher's own network guards, one per runner (NETGUARD_MEMORY_BYTES each; 0 with BOSSMAN_NETGUARD=off). */
+  guardBytes: number;
   others: HostContainer[];
   /** Running containers with no memory limit (the server and database among them): covered by the reserve, named for the owner. */
   unlimited: string[];
@@ -320,9 +329,11 @@ export type MemoryBudget = {
   needBytes: number;
   /** What the runners are given together. */
   runnersBytes: number;
+  /** What the running runners were made with together (their containers' limits now); set by the launcher's checks(). */
+  actualRunnersBytes?: number;
   /** True when the runners got less than they need, to fit. */
   scaled: boolean;
-  /** True when the runners' and other containers' limits together are more than host − reserve. */
+  /** True when the runners' (planned, or as made if larger) and other containers' limits together are more than host − reserve. */
   over: boolean;
 };
 
@@ -429,29 +440,53 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const limited = others.filter((o) => o.memoryBytes > 0);
   const otherLimitedBytes = limited.reduce((t, o) => t + o.memoryBytes, 0);
   const unlimited = others.filter((o) => o.memoryBytes <= 0).map((o) => o.name).sort();
-  const budgetBytes = Math.max(0, host - reserveBytes - otherLimitedBytes);
+  const guardBytes = cfg.guardMode === "off" ? 0 : slugs.length * NETGUARD_MEMORY_BYTES;
+  const budgetBytes = Math.max(0, host - reserveBytes - otherLimitedBytes - guardBytes);
   const needBytes = [...plans.values()].reduce((t, p) => t + p.memoryBytes, 0);
   const scaled = cfg.envMemoryCap === undefined && needBytes > budgetBytes;
   if (scaled) {
-    const share = budgetBytes / needBytes;
-    const MIB = 1024 ** 2;
+    // What each company's settings need by the formula, without memory kept from before (BOS-1498): kept memory is honoured only
+    // while everything fits, so a company holding an old large size doesn't take a share it doesn't need from the others.
+    const formula = new Map(
+      [...plans].map(([s, p]) => {
+        const c = cfg.companies?.[s];
+        const agents = c?.agents ?? cfg.requestedAgents!;
+        const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
+        return [s, { agents, base, bytes: Math.min(p.memoryBytes, base + (c?.checks === false ? 0 : RUNNER_PER_SLOT_BYTES * p.slots)) }] as const;
+      }),
+    );
+    const formulaBytes = [...formula.values()].reduce((t, f) => t + f.bytes, 0);
+    const share = formulaBytes > 0 ? Math.min(1, budgetBytes / formulaBytes) : 1;
     for (const [s, p] of plans) {
       const c = cfg.companies?.[s];
-      const agents = c?.agents ?? cfg.requestedAgents;
-      const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
-      const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor((p.memoryBytes * share) / MIB) * MIB);
+      const { agents, base, bytes } = formula.get(s)!;
+      // Rounded down to SIZE_STEP_BYTES: the sum stays within the budget, and a few MB moving elsewhere on the host doesn't change it.
+      const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor((bytes * share) / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
       const slots = c?.checks === false ? p.slots : Math.max(1, Math.min(p.slots, Math.floor((memoryBytes - base) / RUNNER_PER_SLOT_BYTES)));
       const why =
         `${gb(memoryBytes)}: this company's share of this ${gb(host)} machine (${n(agents, "agent", "agents")} at once${c?.checks === false ? "" : ` and ${n(slots, "check", "checks")}`}; it would like ${gb(p.memoryBytes)}). ` +
         `All runners together would need ${gb(needBytes)}, and ${gb(budgetBytes)} is left for them after ${gb(reserveBytes)} kept for the server and database` +
         `${otherLimitedBytes ? ` and ${gb(otherLimitedBytes)} promised to other containers` : ""}.` +
+        (p.memoryBytes > bytes ? ` Its earlier, larger size (${gb(p.memoryBytes)}) is not kept, because it doesn't fit beside the others.` : "") +
         (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have: lower Agents at once, move a company to another machine, or add memory.` : "");
       sizes[s] = { memoryBytes, slots, why };
     }
   }
   const runnersBytes = Object.values(sizes).reduce((t, z) => t + z.memoryBytes, 0);
-  const over = runnersBytes + otherLimitedBytes > host - reserveBytes;
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, others: limited, unlimited, budgetBytes, needBytes, runnersBytes, scaled, over }, sizes };
+  const over = runnersBytes + otherLimitedBytes + guardBytes > host - reserveBytes;
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, needBytes, runnersBytes, scaled, over }, sizes };
+}
+
+/**
+ * BOS-4032 (infra review): `over` from the limits the running runners were really made with, too. A drain that was cancelled or
+ * hasn't reached a runner yet leaves it at its old, larger limit; the plan alone would then say the machine fits when it doesn't.
+ */
+export function withActual(budget: MemoryBudget, sizes: Record<string, RunnerSize>, actual: Record<string, number>): MemoryBudget {
+  const slugs = new Set([...Object.keys(sizes), ...Object.keys(actual)]);
+  let promised = 0;
+  for (const s of slugs) promised += Math.max(sizes[s]?.memoryBytes ?? 0, actual[s] ?? 0);
+  const actualRunnersBytes = Object.values(actual).reduce((t, b) => t + b, 0);
+  return { ...budget, actualRunnersBytes, over: budget.over || promised + budget.otherLimitedBytes + budget.guardBytes > budget.hostBytes - budget.reserveBytes };
 }
 
 /** The Docker create request for a company's runner. Snapshot-tested: change it on purpose only. `size` (BOS-4032) is its share of the host; unset = its own plan. */
@@ -618,7 +653,7 @@ export function netguardSpec(cfg: LauncherConfig, slug: string, runnerId: string
       IpcMode: "private",
       ReadonlyRootfs: true,
       PidsLimit: 32,
-      Memory: 64 * 1024 ** 2,
+      Memory: NETGUARD_MEMORY_BYTES,
       RestartPolicy: { Name: "no" },
     },
   };

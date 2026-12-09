@@ -6,7 +6,10 @@ import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
 import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, tokenFile, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
+
+/** The Claude pack installer's label (claude-pack.ts packInstallerSpec). */
+const PACK_LABEL = "boss-man.claude-pack";
 
 const TOKEN = /^bmr_[A-Za-z0-9_-]{20,200}$/;
 /** 64 KB: room for the per-company list in PUT /checks (BOS-4032) for a few hundred companies. */
@@ -263,12 +266,15 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
    * another stack's runners (staging), the server and database, and anything else on the machine. Empty when this Docker
    * can't list them (an older stand-in), so runners are then sized against the host and reserve alone.
    */
+  // Infra review: this launcher's own guards (counted per runner in planMemory) and Claude pack installers (one-shot, gone within
+  // minutes) are left out, so making a runner doesn't move every runner's planned size and start another drain.
+  const ownHelper = (c: ContainerSummary) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels?.[COMPANY_LABEL] ?? "") && (c.Labels?.[NETGUARD_LABEL] === "1" || c.Labels?.[PACK_LABEL] === "1") && (cfg.stack ? c.Labels?.[STACK_LABEL] === cfg.stack : !c.Labels?.[STACK_LABEL]);
   async function hostContainers(): Promise<HostContainer[]> {
     if (!docker.listRunning) return [];
     const own = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Id));
     const out: HostContainer[] = [];
     for (const c of await docker.listRunning()) {
-      if (own.has(c.Id)) continue;
+      if (own.has(c.Id) || ownHelper(c)) continue;
       const info = await docker.inspect(c.Id).catch(() => null);
       if (!info) continue;
       out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0 });
@@ -286,12 +292,18 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       /* no company folder yet */
     }
     if (extra) slugs.add(extra);
-    const others = await hostContainers().catch((err: unknown) => {
-      console.error(JSON.stringify({ at: new Date().toISOString(), msg: "couldn't list the host's other containers; runners are sized without their limits", error: String((err as Error)?.message ?? err) }));
-      return [] as HostContainer[];
-    });
+    // Adversarial review: a failed listing (a Docker timeout, most likely when memory is short) keeps the last list that worked,
+    // so runners aren't sized as if nothing else had a limit and the over-the-machine card can still fire.
+    const others = await hostContainers().then(
+      (list) => (lastOthers = list),
+      (err: unknown) => {
+        console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't list the host's other containers; runners are sized with ${lastOthers ? "the last list read" : "no other limits"}`, error: String((err as Error)?.message ?? err) }));
+        return lastOthers ?? [];
+      },
+    );
     return planMemory(cfg, [...slugs].sort(), others);
   }
+  let lastOthers: HostContainer[] | undefined;
 
   async function create(slug: string, image?: string) {
     // Every bind source must exist first: Docker would make a missing one owned by root, which the runner can't write.
@@ -384,14 +396,17 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       const common = Object.values(sizes)[0];
       if (!cfg.companies && common) plan = { ...plan, memoryBytes: common.memoryBytes, slots: common.slots, why: common.why };
       const runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string }[] = [];
+      const actual: Record<string, number> = {};
       for (const r of await this.list()) {
         const c = await docker.inspect(containerName(r.slug, cfg.stack)).catch(() => null);
         if (!c) continue;
         const slots = Number((c.Config.Env ?? []).find((e) => e.startsWith("BOSSMAN_CHECK_SLOTS="))?.split("=")[1] ?? 1) || 1;
         const s = sizes[r.slug];
+        actual[r.slug] = c.HostConfig?.Memory ?? 0;
         runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why } : {}) });
       }
-      return { ...plan, runners, budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
+      // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
+      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */

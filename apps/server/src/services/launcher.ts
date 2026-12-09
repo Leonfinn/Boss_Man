@@ -51,6 +51,10 @@ export type LauncherBudget = {
   hostBytes: number;
   reserveBytes: number;
   otherLimitedBytes: number;
+  /** This launcher's own network guards (absent from a launcher before the infra review's fix). */
+  guardBytes?: number;
+  /** What the running runners were really made with, together. */
+  actualRunnersBytes?: number;
   others: { name: string; memoryBytes: number }[];
   unlimited: string[];
   budgetBytes: number;

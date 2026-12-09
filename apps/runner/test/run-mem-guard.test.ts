@@ -63,6 +63,15 @@ describe("agentCeilingBytes", () => {
     expect(agentCeilingBytes("", 9 * GIB)).toBe(5 * GIB);
     expect(agentCeilingBytes("lots", 9 * GIB)).toBe(5 * GIB);
   });
+  it("takes Docker's units as an owner writes them in .env for a compose runner (infra review)", () => {
+    expect(agentCeilingBytes("6g", 9 * GIB)).toBe(6 * GIB);
+    expect(agentCeilingBytes("6G", 9 * GIB)).toBe(6 * GIB);
+    expect(agentCeilingBytes("512m", 9 * GIB)).toBe(512 * 1024 ** 2);
+    expect(agentCeilingBytes("1.5g", 9 * GIB)).toBe(1.5 * GIB);
+    expect(agentCeilingBytes(" 6gb ", 9 * GIB)).toBe(6 * GIB);
+    expect(agentCeilingBytes("-1g", 9 * GIB)).toBe(5 * GIB);
+    expect(agentCeilingBytes("6t", 9 * GIB)).toBe(5 * GIB);
+  });
   it("reads the runner's limit from the cgroup, none for 'max'", () => {
     expect(runnerLimitBytes((f) => (f === "/sys/fs/cgroup/memory.max" ? "9663676416\n" : null))).toBe(9 * GIB);
     expect(runnerLimitBytes((f) => (f === "/sys/fs/cgroup/memory.max" ? "max\n" : null))).toBeNull();

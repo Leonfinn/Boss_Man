@@ -70,6 +70,15 @@ export function readProcMem(groups: Set<number>, readFile: Read = read, list: ()
   return out;
 }
 
+/** "6442450944", "6g", "512m", "1024k" (Docker's 1024-based units, any case, b optional) to bytes; null when empty or not a size. */
+export function parseMemoryValue(env: string | undefined): number | null {
+  const m = /^(\d+(?:\.\d+)?)\s*([kmg]?)b?$/i.exec((env ?? "").trim());
+  if (!m) return null;
+  const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2]!.toLowerCase() as "" | "k" | "m" | "g"];
+  const v = Math.floor(Number(m[1]) * mult);
+  return Number.isFinite(v) && v >= 0 ? v : null;
+}
+
 /** The runner's own memory limit (cgroup v2 memory.max, or v1), or null when there is none. */
 export function runnerLimitBytes(readFile: Read = read): number | null {
   for (const f of ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]) {
@@ -82,14 +91,14 @@ export function runnerLimitBytes(readFile: Read = read): number | null {
 }
 
 /**
- * The ceiling: BOSSMAN_AGENT_MEMORY in bytes when set (0 = measure only), else half the runner's limit within 5 to 12 GB.
+ * The ceiling: BOSSMAN_AGENT_MEMORY when set (0 = measure only), else half the runner's limit within 5 to 12 GB.
  * With no runner limit, the 12 GB top. Never more than the runner's limit, where a stop would come after the runner's own OOM.
+ * The value is bytes (what the launcher sends) or, as the owner writes it in .env for a compose runner, a number with k, m or g
+ * (Docker's units, 1024-based), e.g. 6g. Anything else falls back to the default and is logged by the caller.
  */
 export function agentCeilingBytes(env: string | undefined, runnerLimit: number | null): number {
-  if (env !== undefined && env.trim() !== "") {
-    const v = Number(env.trim());
-    if (Number.isFinite(v) && v >= 0) return Math.floor(v);
-  }
+  const v = parseMemoryValue(env);
+  if (v !== null) return v;
   if (runnerLimit === null) return AGENT_MAX_BYTES;
   return Math.min(runnerLimit, Math.max(AGENT_MIN_BYTES, Math.min(AGENT_MAX_BYTES, Math.floor(runnerLimit * AGENT_SHARE))));
 }

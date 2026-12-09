@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CheckQueueSetting } from "../src/pages/Settings";
+import { stubFetchByUrl } from "./stub-fetch";
 
 // Settings → Server and runner → Checks (BOS-798): the server-owned check queue's slots and switches. BOS-1503 retired the
 // "legacy" mode, so there is no choice of who runs the checks.
@@ -111,6 +112,24 @@ describe("Checks in Settings", () => {
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("check-runner-limit")).textContent).toContain("11 GB memory limit");
     expect(screen.queryByTestId("runner-memory-line")).toBeNull();
+  });
+
+  it("BOS-4032: a launcher that shares the machine: no single runner size, no 'not a share of it' warning, each company's size in the line", async () => {
+    const memoryLine = "All runners together: 27 GB of this 39.1 GB machine; 5.9 GB kept for the server and database. Each company's runner: boss-man-co 15 GB, holidayhours 6 GB, stainbeck-homelab 6 GB.";
+    const runner = { slots: 1, memoryBytes: 25 * 1024 ** 3, reason: null, pending: 0, applying: false, runnerCount: 3, shared: true, memoryLine };
+    stubFetchByUrl({ "/api/settings/check-queue": { ...view, runner } });
+    render(<CheckQueueSetting />);
+    const line = await screen.findByTestId("check-runner-limit");
+    expect(line.textContent).toContain("each company's runner has its own memory limit");
+    expect(line.textContent).not.toContain("25 GB memory limit");
+    expect(line.textContent).not.toContain("Applying");
+    expect(screen.getByTestId("runner-memory-line").textContent).toBe(memoryLine);
+    expect(screen.queryByTestId("check-runner-shared-host")).toBeNull();
+    cleanup();
+    // A launcher from before: the old warning about runners sized from the whole machine stays.
+    stubFetchByUrl({ "/api/settings/check-queue": { ...view, runner: { ...runner, shared: false } } });
+    render(<CheckQueueSetting />);
+    expect((await screen.findByTestId("check-runner-shared-host")).textContent).toContain("not a share of it");
   });
 
   it("BOS-3697: the per-check stop is only for Boss Man's own check script, and points to the memory settings", async () => {
