@@ -6,6 +6,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { dashboardService, runResult } from "../src/services/dashboard.js";
+import { seedTeam } from "./helpers.js";
 import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -80,21 +81,18 @@ describe("dashboard (R74)", () => {
   // so it is not shown as "Paused"; a paused-but-not-retired agent still shows as paused.
   it("leaves retired agents off the list and figures, and keeps a paused agent as paused", async () => {
     const c = (ctx = await setup());
-    const retireMe = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Old Timer" })).json() as { id: string };
-    const pauseMe = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "On Break" })).json() as { id: string };
-    // Paused, but not retired: should still show as Paused.
-    await c.db.update(agents).set({ paused: true }).where(eq(agents.id, pauseMe.id));
-    // Retirement sets both `retiredAt` and `paused` (as the retire route does), so this is the live shape.
-    await c.db.update(agents).set({ retiredAt: new Date(), paused: true }).where(eq(agents.id, retireMe.id));
+    const team = await seedTeam(c.db, c.company.id);
     const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as {
       agents: Array<{ id: string; name: string; paused: boolean }>;
       stats: { agents: number; paused: number };
     };
-    expect(data.agents.map((a) => a.id)).not.toContain(retireMe.id);
-    expect(data.agents.map((a) => a.id)).toContain(pauseMe.id);
-    expect(data.agents.find((a) => a.id === pauseMe.id)).toMatchObject({ paused: true });
-    // CEO + worker + PA + "On Break": the retired agent is not counted anywhere.
-    expect(data.stats.agents).toBe(4);
+    expect(data.agents.map((a) => a.id)).not.toContain(team.retired);
+    expect(data.agents.map((a) => a.id)).toContain(team.active);
+    expect(data.agents.map((a) => a.id)).toContain(team.paused);
+    expect(data.agents.find((a) => a.id === team.paused)).toMatchObject({ paused: true });
+    // CEO + Engineer + PA + seeded active + seeded paused: the retired agent is not counted anywhere.
+    expect(data.stats.agents).toBe(5);
+    // The PA (starts paused) + the seeded paused agent; the retired one is not counted even though it is paused.
     expect(data.stats.paused).toBe(2);
   });
   // BOS-3162: Recent tasks tags a repeating job parked to a date with that date, not "Blocked"; a real block or a past date stays plain.

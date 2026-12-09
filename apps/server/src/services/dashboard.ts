@@ -1,12 +1,13 @@
 // The dashboard (R74): what a company's agents are doing, the headline numbers, the last
 // 14 days of runs and tickets, and what happened recently. One read, for the home screen.
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
 import { pricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
+import { currentAgents } from "./agents.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
@@ -124,8 +125,8 @@ export function dashboardService(
         .from(agents)
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         // BOS-4055: retired agents stay on the Agents page only (R62), so they never appear as "Paused" here. Retirement
-        // sets `paused` too, so filtering on `paused` alone would show them; the retired state is `retiredAt`.
-        .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+        // sets `paused` too, so filtering on `paused` alone would show them; the shared currentAgents() rule is the filter.
+        .where(and(eq(agents.companyId, companyId), currentAgents()));
       // Each agent's latest run: the one going now, or the last one that ended.
       const latest = team.length ? await latestRunPerAgent(team.map((a) => a.id)) : [];
       const byAgent = new Map(latest.map((r) => [r.agentId, r]));

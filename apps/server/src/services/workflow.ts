@@ -6,6 +6,7 @@ import { ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, decisions, features, reviewRequests, runs, ticketDependencies, ticketReviews, ticketTransitions, tickets, watchdogFlags } from "../db/schema.js";
 import { pricedCoverage } from "./cost-check.js";
+import { currentAgents } from "./agents.js";
 
 const DAY = 86_400_000;
 /** Durations for the critical path and the tail flag come from this window, whatever the scorecard's window is. */
@@ -199,7 +200,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const since = new Date(t.getTime() - days * DAY);
       const since90 = new Date(t.getTime() - HISTORY_DAYS * DAY);
       const [company] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
-      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template }).from(agents).where(eq(agents.companyId, companyId));
+      const team = await db.select({ id: agents.id, name: agents.name, title: agents.title, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
       const agentById = new Map(team.map((a) => [a.id, a]));
       const roleOf = (agentId: string | null | undefined) => {
         const a = agentId ? agentById.get(agentId) : undefined;
