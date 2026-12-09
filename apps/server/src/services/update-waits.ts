@@ -48,7 +48,7 @@ export type WaitRule = {
    * under this hold (none when left out). Only for a kind that waits for no quick check, so they never stretch its wait.
    */
   runnerQuick?: number;
-  /** Minutes after `since` when the CEO is woken (rule d). */
+  /** Minutes after `since` when the CEO is woken (rule d). BOS-3714: the stuck-work fault waits for `endMin`, not this. */
   expectedMin: number;
   /** Minutes after `since` when the wait ends by itself (rule b). */
   endMin: number;

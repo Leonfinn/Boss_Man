@@ -76,10 +76,42 @@ export const agentBusyElsewhereFor = (t: Pick<TicketsOrAlias, "id" | "assigneeAg
   where br.agent_id = ${t.assigneeAgentId} and br.ended_at is null and br.ticket_id <> ${t.id}
   and (br.purpose is null or br.purpose <> 'chat') and brt.system_state not in ('backlog', 'ready')
 )`;
-export const cantMoveFor = (t: TicketsOrAlias) => sql`(
+/**
+ * BOS-4008: whether a ticket currently has an open plan approval card (ExitPlanMode permission or submit_plan question).
+ * Matches BOS-4005's watchdog rule: unplanned plan-first tickets and "Keep planning" send-backs have no open plan card,
+ * so they wait on their assignee rather than on plan approval.
+ */
+export const openPlanCardFor = (t: Pick<TicketsOrAlias, "id">) => sql`exists (
+  select 1 from decisions pd
+  where pd.status = 'open'
+    and pd.context->>'plan' = 'true'
+    and pd.context->>'type' in ('permission', 'question')
+    and pd.context->>'ticketId' = ${t.id}::text
+)`;
+export const awaitingPlanApprovalFor = (t: Pick<TicketsOrAlias, "id" | "planFirst" | "planApprovedAt">) =>
+  sql`(${t.planFirst} and ${t.planApprovedAt} is null and ${openPlanCardFor(t)})`;
+export const awaitingPlanApprovalSql = awaitingPlanApprovalFor(tickets);
+
+export async function hasOpenPlanCard(db: Db, ticketId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: decisions.id })
+    .from(decisions)
+    .where(
+      and(
+        eq(decisions.status, "open"),
+        sql`${decisions.context}->>'plan' = 'true'`,
+        sql`${decisions.context}->>'type' in ('permission', 'question')`,
+        sql`${decisions.context}->>'ticketId' = ${ticketId}`,
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+export const cantMoveFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean }) => sql`(
   exists (select 1 from ticket_dependencies d join tickets b on b.id = d.blocker_ticket_id
           where d.blocked_ticket_id = ${t.id} and ${ticketBlockerOpenSql("d", "b")})
-  or (${t.planFirst} and ${t.planApprovedAt} is null and ${t.plan} is not null)
+  or ${opts?.planByCard ? awaitingPlanApprovalFor(t) : sql`(${t.planFirst} and ${t.planApprovedAt} is null and ${t.plan} is not null)`}
   or ${t.mergedAt} is not null
   or ${agentBusyElsewhereFor(t)}
 )`;
@@ -97,7 +129,7 @@ export const heldByCardFor = (t: Pick<TicketsOrAlias, "id">) => sql`exists (
   where hd.blocked_ticket_id = ${t.id} and (hdec.status = 'open' or (heng.id is not null and heng.status <> 'signed_off'))
 )`;
 /** Whether an in-progress or ready ticket is something nobody can work on now: it can't move, or a card or engagement holds it. */
-export const nothingToDoFor = (t: TicketsOrAlias) => sql`(${cantMoveFor(t)} or ${heldByCardFor(t)})`;
+export const nothingToDoFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean }) => sql`(${cantMoveFor(t, opts)} or ${heldByCardFor(t)})`;
 
 /**
  * The ticket's request_check job is queued or running (BOS-1479): it has nothing to do but wait for the check line,
@@ -342,7 +374,7 @@ export async function ticketIsBlocked(db: Db, ticketId: string): Promise<boolean
  */
 export async function canStartNow(db: Db, t: typeof tickets.$inferSelect): Promise<boolean> {
   if (t.systemState !== "ready" || !t.assigneeAgentId) return false;
-  if (t.planFirst && !t.planApprovedAt) return false;
+  if (t.planFirst && !t.planApprovedAt && (await hasOpenPlanCard(db, t.id))) return false;
   if (await agentBusy(db, t.assigneeAgentId, t.id)) return false;
   if ((await agentWipHold(db, t)).hold) return false;
   return !(await ticketIsBlocked(db, t.id));

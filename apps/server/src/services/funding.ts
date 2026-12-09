@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNotNull, isNull, lt, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, sql, type SQL } from "drizzle-orm";
 import {
   billingCycle,
   bossCallerLabel,
@@ -33,6 +33,28 @@ type FundingRow = typeof fundingSources.$inferSelect;
 /** One row of provider_usage_readings. */
 type UsageReadingRow = typeof providerUsageReadings.$inferSelect;
 type PolicyRow = typeof budgetPolicies.$inferSelect;
+
+/**
+ * The one window every "last 7 days" figure on a Funding card reads (BOS-3593): the chart's calendar days in the owner's
+ * zone, oldest first, and the instant the oldest of them starts. The header, the chart, "by company", "Who used it", the
+ * "not recorded" line and the unpriced-runs line all count runs that started in `[start, now)`, so they add up. Before,
+ * the chart and header counted from local midnight 6 days back while "by company" and "Who used it" counted a rolling
+ * 7 x 24 hours, up to a day more, so a company's runs could exceed the card's own total.
+ */
+export function usageWindow(now: Date, timeZone: string, days = 7): { dates: string[]; start: Date } {
+  const [y, m, d] = dateIn(now, timeZone).split("-").map(Number) as [number, number, number];
+  const dates = Array.from({ length: days }, (_, i) => new Date(Date.UTC(y, m - 1, d - (days - 1 - i))).toISOString().slice(0, 10));
+  // The first instant whose local date is the oldest chart day, found by bisection on the date (a 23- or 25-hour DST day
+  // and half-hour zones come out right). `now - (days + 1)` days is always an earlier date; `now` is on or after it.
+  let lo = Math.floor((now.getTime() - (days + 1) * 86_400_000) / 1000) * 1000;
+  let hi = Math.floor(now.getTime() / 1000) * 1000;
+  while (hi - lo > 1000) {
+    const mid = lo + Math.floor((hi - lo) / 2000) * 1000;
+    if (dateIn(new Date(mid), timeZone) < dates[0]!) lo = mid;
+    else hi = mid;
+  }
+  return { dates, start: new Date(hi) };
+}
 
 /**
  * A run's tokens, all four kinds (BOS-3425). A card's token figure must include cache reads and cache writes, or it
@@ -604,12 +626,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
    * whose agent is set to pay from this source: the card says so rather than counting them on the agent's setting.
    * The one place a run query reads the agent's setting, and only to say "these may be yours, nobody recorded it".
    */
-  async function notRecordedRuns(id: string, since: Date) {
+  async function notRecordedRuns(id: string, since: Date, now: Date) {
     const [row] = await db
       .select({ runs: count(), ...runTokensExpr() })
       .from(runs)
       .innerJoin(agents, eq(agents.id, runs.agentId))
-      .where(and(gte(runs.startedAt, since), notRecorded(), eq(agents.fundingSourceId, id)));
+      .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), notRecorded(), eq(agents.fundingSourceId, id)));
     return { runs: Number(row?.runs ?? 0), tokens: tokensFromRow(row) };
   }
 
@@ -735,11 +757,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         /** The zone the day bars are cut in (BOS-3385), so the page can say so. */
         timeZone,
         /** Runs of the last 7 days that no record ties to an account and whose agents are set to this source: shown apart, never in the bars (BOS-3385). */
-        notRecorded: await notRecordedRuns(id, new Date(now.getTime() - 7 * 86_400_000)),
+        notRecorded: await notRecordedRuns(id, usageWindow(now, timeZone).start, now),
         weeks: await this.weeklyHistory(id, now),
-        byCompany: await this.byCompany(id, now),
-        whoUsedIt: await this.whoUsedIt(id, now),
-        unpricedRuns: await this.unpricedRuns(id, now),
+        byCompany: await this.byCompany(id, now, 7, timeZone),
+        whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
+        unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -764,9 +786,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * copy of "which runs are unpriced" that disagrees with the spend page: the source is the account that served the run
      * (`servedBy`), the same rule the daily bars use.
      */
-    async unpricedRuns(id: string, now = new Date(), days = 7) {
-      const since = new Date(now.getTime() - days * 86_400_000);
-      const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lt(runs.startedAt, now), servedBy(id)));
+    async unpricedRuns(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
+      const c = await pricedCoverage(db, and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
       return { runs: c.unpricedRuns, models: c.unpricedModels, tokens: c.unpricedTokens };
     },
 
@@ -776,15 +798,13 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * owner's local days (e.g. BST in a UK summer), since that's how Claude's limits are shown.
      */
     async daily(id: string, now = new Date(), timeZone = "Europe/London", days = 7) {
-      // Calendar dates in that zone; 8 days back covers the oldest one whatever the offset.
-      const [y, m, d] = dateIn(now, timeZone).split("-").map(Number) as [number, number, number];
-      const dates = Array.from({ length: days }, (_, i) => new Date(Date.UTC(y, m - 1, d - (days - 1 - i))).toISOString().slice(0, 10));
-      const since = new Date(now.getTime() - (days + 1) * 86_400_000);
+      // Calendar dates in that zone and the instant the oldest starts: the one window all the card's figures read (BOS-3593).
+      const { dates, start: since } = usageWindow(now, timeZone, days);
       const runsHere = await db
         .select({ startedAt: runs.startedAt, input: runs.inputTokens, output: runs.outputTokens, cacheRead: runs.cachedReadTokens, cacheWrite: runs.cachedWriteTokens })
         .from(runs)
-        .where(and(gte(runs.startedAt, since), servedBy(id)));
-      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)));
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)));
+      const money = await db.select({ occurredAt: costEvents.occurredAt, costMicros: costEvents.costMicros }).from(costEvents).where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)));
       // One pass per row, not one per row per day (BOS-643: a week of runs froze the server).
       // `tokens` is all four kinds (BOS-3425); `inputTokens`/`outputTokens` are kept for older readers.
       const byDay = new Map(dates.map((d) => [d, { day: d, runs: 0, tokens: ZERO_TOKENS(), inputTokens: 0, outputTokens: 0, costMicros: 0 }]));
@@ -808,17 +828,17 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * This source's use over the last 7 days, per company: runs and tokens (a subscription's measure)
      * and money from its cost events. The company is the one whose agent did the work.
      */
-    async byCompany(id: string, now = new Date(), days = 7) {
-      const since = new Date(now.getTime() - days * 86_400_000);
+    async byCompany(id: string, now = new Date(), days = 7, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window, so the companies add up to the header (BOS-3593)
       const used = await db
         .select({ companyId: runs.companyId, runs: count(), ...runTokensExpr() })
         .from(runs)
-        .where(and(gte(runs.startedAt, since), servedBy(id)))
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id)))
         .groupBy(runs.companyId);
       const money = await db
         .select({ companyId: costEvents.companyId, micros: sql<number>`coalesce(sum(${costEvents.costMicros}), 0)` })
         .from(costEvents)
-        .where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since)))
+        .where(and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now)))
         .groupBy(costEvents.companyId);
       const ids = [...new Set([...used.map((u) => u.companyId), ...money.map((m) => m.companyId)])];
       const names = ids.length ? await db.select({ id: companies.id, name: companies.name }).from(companies) : [];
@@ -846,11 +866,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * Man's own calls outside an agent run (BOS-3334) are held apart in `bossCalls`, from their cost rows, by what made
      * the call, and kept out of the agent and project splits so no agent looks like it spent them.
      */
-    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5) {
-      const since = new Date(now.getTime() - days * 86_400_000);
+    async whoUsedIt(id: string, now = new Date(), days = 7, top = 5, timeZone = "Europe/London") {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       const micros = sql<number>`coalesce(sum(${costEvents.costMicros}), 0)::float8`;
-      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lt(costEvents.occurredAt, now));
-      const runWhere = and(gte(runs.startedAt, since), lt(runs.startedAt, now), servedBy(id));
+      const costWhere = and(eq(costEvents.fundingSourceId, id), gte(costEvents.occurredAt, since), lte(costEvents.occurredAt, now));
+      const runWhere = and(gte(runs.startedAt, since), lte(runs.startedAt, now), servedBy(id));
       // Spend as before: every cost row on the source, Boss Man's own calls included (they are part of the total).
       const [spend] = await db.select({ micros }).from(costEvents).where(costWhere);
       const totalMicros = Number(spend?.micros ?? 0);

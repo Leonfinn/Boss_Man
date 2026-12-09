@@ -1,6 +1,7 @@
-// BOS-3643: the owner reads one name for the time a new server is live and its old copy is kept: "trial". The five files
+// BOS-3643: the owner reads one name for the time a new server is live and its old copy is kept: "trial". The files
 // that word the Updates page and the update cards must not say "standby window", "on standby" or "Self-deploy" in a
 // string the owner can read (plain-words sweep BOS-3621, findings D1 to D4, D8 and the decisions.ts line of E5).
+// BOS-3887 added check-queue.ts, whose queued-check reason still said "standby window".
 // Comments are not owner-facing and are left out. Reads repo files by path, so it runs at the gate with the package.
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -14,6 +15,7 @@ const FILES = [
   "apps/server/src/services/deploy-wait-hold.ts",
   "apps/server/src/services/update-waits.ts",
   "apps/server/src/services/decisions.ts",
+  "apps/server/src/services/check-queue.ts",
 ];
 const BANNED: { name: string; re: RegExp }[] = [
   { name: "standby window", re: /standby window/i },

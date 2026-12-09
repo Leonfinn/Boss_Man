@@ -102,6 +102,77 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
 
+## 8 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: cards are compact again. The purple Feature chip on a collapsed card is one line, cut with "…". Hover the chip or use the card's expand arrow to see the full name. The chip still opens the feature.
+- Board: an In progress card with no run going now says why, for example "held back by a server or runner update" or "waiting to be woken after a failed check". The count of agents running now is the same figure as on the Dashboard.
+- Funding cards add up. The header, the per-day chart, "by company" and "Who used it" all cover the same 7 days. Every token figure shows cached read, cached write, input and output separately.
+- Settings: when you pick a Settings page with the keyboard, focus moves to that page's title instead of the top of the page. Each Settings page has its own name in the browser tab, for example "Settings: Secrets · Boss Man Co".
+- Decision cards: the note box is worded for its button. A question button says "Type your question", a paste button says "Paste your output", and a plain note button says "Leave a note".
+- Plainer words on the Ticket, Skills and Runs pages. "Worktree" is now "working copy". A held run says "waiting for a slot: all the agents this server can run at once are busy". The Runs search box shows your company's own ticket prefix. "Slot", "harness", "checkpoint" and "landing turn" are in the glossary.
+- Updates: the Install messages in Settings → Server and runner → Updates say what happened and what to do. The raw detail goes to the log. Update status lines say "the new version", "the old version" and "the trial".
+- The first-run screen no longer shows a bare code such as "already_set_up". It says "This Boss Man already has an owner account. Sign in instead."
+- Every wiki page shows which ticket created it, and which tickets changed it later.
+- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge line is long.
+- Agents can look up a colleague's model setup and which account paid for that colleague's last runs, so they ask you less. No costs or prompts are shown.
+- Screen readers and keyboards: in the setup guide, each "Fix this" button says what it fixes, and the tick and circle marks are read as "Ready" and "Still needed". On the Board, the hidden sideways scroll bar is no longer an unnamed Tab stop. Nothing looks different.
+- Website: a clearer focus ring on light pages. The guide list scrolls inside its own box, so you can reach its last links. On a phone, the menu is in reading order and closes when you Tab out of it.
+
+## 7 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Agents can now run on a Google AI subscription, with Gemini models. In Settings → Funding, add a funding source with the kind **Subscription** and the provider **Google**. Press **Sign in to Google** on its card, sign in on any device with a personal Google Account, and paste the code into **Code from Google**. The card then reads **Signed in on the runner**. Give an agent the agent program **Antigravity (Google)**, a model from the list, and the subscription under **Paid from**. The card shows what is left of the 5-hour and weekly limits. The sign-in stays on the runner, but an agent on a Google model can read it, so use a Google Account you keep only for this, with no Google Cloud projects or billing. The "Agents and models" guide has the full steps.
+- Dashboard: each card in the Agents section shows the model the agent runs on, in a small grey line under its name. It uses the same name as the Agents page. An agent with no model set shows no line. A long name is cut with "…"; hover or long-press to see the full model, its provider and the account that pays for it.
+- Settings → Funding → **Caps per project**: each project now has a divider line above it, and the project's name is the biggest heading. "Pay-as-you-go spend", "On your subscriptions" and the cap are smaller headings under it. No figures changed.
+- Fewer permission cards: a one-line command that only prints a file path, such as asking Playwright where its browser is, no longer comes to you as a card. A command that really runs another program, hides what it does or deletes files still comes to you as before.
+- Spend page: on a narrow screen such as a phone, the wide tables scroll sideways. You can now reach them with the Tab key and scroll them with the arrow keys, and a focus ring shows which table you are on.
+- The Ticket record page opens much faster. Before, it could take 7 to 15 seconds.
+- A ticket held before review because it waits for another ticket now shows that link on the Board straight away, instead of "no blocker recorded".
+- Approved work merges sooner. Merge checks now run before the checks that start when work moves to review. The wait for GitHub's own check before a merge now follows how long GitHub's recent runs took, between 30 and 60 minutes, instead of a fixed 30 minutes, so fewer approved merges are cancelled while GitHub is still running. After a server restart, a merge that is only waiting for GitHub no longer holds back the ones behind it.
+- A check worker now keeps to its share of the machine's processor by itself, with no setting in its compose file.
+- A large skill update, with hundreds of files, can now go through review.
+- If your CEO writes a ticket reply that promises later work ("I'll file…") and no ticket backs it, Boss Man holds the reply until the ticket exists. In chat, where a reply can't be held, a "Boss Man check" line is added under it.
+- Website: every page has a new title and search description that says what the page is for. The home page, for example, is now "Self-hosted AI agent team for Claude Code, on a ticket board".
+
+## 6 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- The Deploy card now offers and recommends **Deploy, then update runners after the trial** when the runners need an update, so one press covers both and you no longer get a separate runner card. When they don't need one, the card says so.
+- Your CEO now reads colleagues' notes (replies, nudges and ticket changes) together in one run every few minutes, instead of one run per note. This cuts what the CEO costs. The window is 5 minutes. Change it in Settings → Limits and checks, under **Gather colleagues' notes for the CEO for**, or set it to 0 to turn this off. Your own messages, urgent tickets, permission requests and plans still reach the CEO at once.
+- When you ask for a report in chat, a **Got it** card appears in your Decisions queue once it is done, so you don't have to watch the chat for it.
+- Money figures on the Spend, Dashboard, Projects, Agents, Workflow and Run pages now say when some runs have no known price, for example "$12.34 counted · 78 runs on kimi-k3.1-pro have no price: not counted". Before, they showed a total that looked complete.
+- Keyboard: on a wiki page, **Edit** now puts the cursor in the title box, and Cancel or Escape takes you back to the Edit button. On a feature, **Edit title and description** puts the cursor in the title box, and opening a feature page no longer jumps to the New task box. The first-visit keyboard shortcuts tip no longer covers the control you just moved to.
+- Screen readers: the Apply buttons and "More about this" folds in Settings → Company and Settings → Notifications say which row they belong to. Password errors in Settings → Account are read out with their field. The Notifications filter buttons, the Watchdog tag and the panels in Settings → Runner also read properly. The **Undo** link on the "added to shortcuts" pop-up is easier to read.
+- Adding a second account in the setup guide now ends with a plain sentence naming the new account. It never changes which account pays for the CEO unless you chose that.
+- Plainer messages: a failed daily backup on an image install says what to do and that it tries again in 15 minutes, and a failed update switch-back says what to do next.
+- Board: the columns scroll sideways again from anywhere on the page, not only when the page is scrolled to the top, and the sideways scrollbar stays within reach.
+- Settings → Server and runner → Runner: the launcher's state is now in plain words: "off", "starting again", "paused until the guard works" or "can't run on this machine".
+- If Claude Code could not be installed on a runner, the Runner page now says so, with the reason. Claude agents can't run on that runner until it is installed; Codex and OpenCode agents are not affected. Press **Reconnect runner** to try the install again. The host needs to reach the internet for it.
+- When a step of the install, update or setup scripts fails, the message now says what to do next. So do the "backup overdue" card and the backup line in Settings → Server and runner → This server → This host.
+- Keyboard and screen readers: the Chat page has a heading and named parts. On a phone, a project's **Month by month** spend table can now be reached with the Tab key.
+
+## 5 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Every page you see after you log in now has a **Skip to main content** link. Press Tab once at the top of a page to see it, so the keyboard no longer has to pass every menu item first.
+- Keyboard: the Search window and the Board's Filter panel keep the Tab key inside them, and Escape puts you back on the Search or Filter button. Screen readers read the Board's Kanban tab and a decision card's "being re-checked" list properly.
+- A ticket page's long title, such as a file path or a link, now wraps inside the heading instead of pushing the page sideways.
+- The Features page shows whole feature titles and whole driver names, over as many lines as they need, instead of cutting them with "…". A Board card no longer cuts its feature name short either.
+- Settings → Server and runner → Updates → Server health: the disk card's figures and their units are no longer cut off on the right.
+- Chat on a phone: the message box sits at the bottom of the chat card again, with no large empty gap below it. The agent's name in the chat header shows in full, and wraps if it is long.
+- Agents page: you can now pick an Ollama model for an agent, including models your own Ollama has downloaded, and changing an agent to one is no longer refused. An Ollama Cloud model is saved as paid from your Ollama account, not OpenRouter.
+- When a funding account is used up, Boss Man holds its agents' work until the account resets, instead of failing it. You get one alert that names the account and the reset time. The work starts again by itself after the reset. To keep work going sooner, move agents to an account with room on the Agents page.
+- Skills page: **Remove** takes a skill out of the library once no agent has it, after asking you first. A skill an agent still has can't be removed, and the message says who has it. A skill whose description is folded over several lines now shows the whole description.
+- Plainer words: the Merge queue says "a place in the merge line" and "background work", and the stuck-merges banner and the Purpose switch say "merge line" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
+- Fewer false alarms: a merge whose check has passed and is only waiting to land no longer raises a "no merge check started" alarm.
+- Website: the home page shows a short silent promo loop near the top, and **Watch the full video** plays the full silent video. New pages: "Boss Man vs Paperclip" and "Run a team of Claude Code agents". The "Checks and check workers" guide now covers what checks do, how to set them up and the machine power they need.
+- Website: the Linux and Proxmox install guides now start with one pasted command. It downloads the newest release's files, makes the keys, starts Boss Man and prints the link to open. It needs a release that includes the install script; with an older release it stops at once, and the guide's "Do it by hand" steps still work.
+
 ## 4 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).

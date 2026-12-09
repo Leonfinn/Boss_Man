@@ -87,6 +87,112 @@ describe("handing in: holdForReview", () => {
     const row = reusedRow({ ticketId: t.id, at: reuse[0]!.at, detail: reuse[0]!.detail as Record<string, unknown> }, 1);
     expect(row).toMatchObject({ kind: "pre_review", scope: "quick", reused: "passed", outcome: "passed", started: null, finished: null, tree: null, repeats: 1 });
   });
+
+  // BOS-3943: a non-assignee (e.g. the CEO) moving a colleague's In progress ticket to review still gets the quick check and Being checked hold.
+  it("queues the quick check and holds as Being checked when a non-assignee moves an In progress ticket (BOS-3943)", async () => {
+    const s = await setup();
+    const t = await s.ticket("in_progress");
+    const r = await s.svc.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: t.id });
+    expect(r).toMatchObject({ held: true });
+    const jobs = await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id));
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: "headcommit1", requestedBy: null, state: "queued" });
+  });
+
+  // BOS-3943 / BOS-3955: when a non-assignee (e.g. CEO) moves a colleague's ticket and its Being checked quick check fails,
+  // the bounce wakes the ticket's assignee, never the mover.
+  it("non-assignee Being checked failure bounces to In progress and wakes the assignee, not the mover (BOS-3943)", async () => {
+    const s = await setup();
+    const t = await s.ticket("in_progress");
+    const r = await s.svc.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: t.id });
+    expect(r).toMatchObject({ held: true });
+    await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, t.id));
+    const [j] = await s.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id));
+    await s.db.update(checkJobs).set({ state: "failed", reason: "tests failed in apps/server" }).where(eq(checkJobs.id, j!.id));
+    await s.hold.onEnded({ ...j!, state: "failed", reason: "tests failed in apps/server" });
+    const [row] = await s.db.select().from(tickets).where(eq(tickets.id, t.id));
+    expect(row).toMatchObject({ systemState: "in_progress", checkHoldAt: null });
+    expect(s.woken).toHaveLength(1);
+    expect(s.woken[0]).toMatchObject({ agentId: s.agent, ticketId: t.id });
+    expect(s.woken[0]!.agentId).not.toBe(s.reviewer);
+    expect(s.woken[0]!.note).toContain("tests failed in apps/server");
+    expect(s.opened).toEqual([]);
+  });
+
+  // BOS-3943 / BOS-3955: check-queue ordering (BOS-3932) and slot reserve (DR-056 / BOS-1602) hold at 1, 3 and 5 slots
+  // when a quick check is queued by a non-assignee holdForReview.
+  for (const slots of [1, 3, 5]) {
+    it(`preserves merge-first ordering and quick-check slot reserve at ${slots} slot(s) for a non-assignee hold (BOS-3943)`, async () => {
+      const s = await setup();
+      const q = checkQueue(s.db);
+      await q.setSlots(slots);
+      // Non-assignee queues a pre-review quick check via holdForReview first.
+      const nonAssigneeTicket = await s.ticket("in_progress");
+      const held = await s.svc.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: nonAssigneeTicket.id });
+      expect(held).toMatchObject({ held: true });
+      // Queue `slots` merge checks after the non-assignee quick check.
+      const merges: string[] = [];
+      for (let i = 0; i < slots; i++) {
+        const mt = await s.ticket("review");
+        const { job } = await q.enqueue({ companyId: s.co, projectId: s.project, ticketId: mt.id, kind: "merge", scope: "full", commit: `m${i}`, tree: `tm${i}`, priority: 1 });
+        await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() + (i + 1) * 1000) }).where(eq(checkJobs.id, job.id));
+        merges.push(mt.id);
+      }
+      // Ordering: all merge checks wait ahead of the earlier-queued non-assignee pre-review check (BOS-3932).
+      const waiting = (await q.list(s.co)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId);
+      expect(waiting).toEqual([...merges, nonAssigneeTicket.id]);
+
+      // Claim up to `slots`: at 1 slot, the merge takes slot 1; at 3 or 5 slots, merges take slots - 1 and the
+      // non-assignee quick check gets the reserved last slot (DR-056 / BOS-1602).
+      const claimed = await q.claimNext(null, new Date(), s.co);
+      expect(claimed).toHaveLength(slots);
+      if (slots === 1) {
+        expect(claimed.map((j) => j.ticketId)).toEqual([merges[0]]);
+        // Once the merge finishes, the non-assignee quick check starts.
+        await s.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, claimed[0]!.id));
+        const next = await q.claimNext(null, new Date(), s.co);
+        expect(next.map((j) => j.ticketId)).toEqual([nonAssigneeTicket.id]);
+      } else {
+        expect(claimed.slice(0, slots - 1).map((j) => j.ticketId)).toEqual(merges.slice(0, slots - 1));
+        expect(claimed[slots - 1]!.ticketId).toBe(nonAssigneeTicket.id);
+      }
+    });
+  }
+
+  // BOS-3943 / BOS-3955: a server restart partway through a Being checked wait started by a non-assignee move
+  // still settles cleanly on pass (opens reviews) and on failure (wakes assignee, not mover).
+  it("survives a server restart partway through a non-assignee Being checked wait (BOS-3943)", async () => {
+    const s = await setup();
+    const passT = await s.ticket("in_progress");
+    const failT = await s.ticket("in_progress");
+    await s.svc.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: passT.id });
+    // Different tree for failT so it doesn't reuse passT's queued job.
+    const svc2 = checkRequestService(s.db, { diff: async () => diff({ head: "headcommit2", tree: "tree2" }) });
+    await svc2.holdForReview({ companyId: s.co, agentId: s.reviewer, ticketId: failT.id });
+    await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, passT.id));
+    await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, failT.id));
+
+    // Fresh checkHoldService after server restart: no in-memory state carried over.
+    const openedAfter: string[] = [];
+    const wokenAfter: Array<{ agentId: string; ticketId: string; note: string }> = [];
+    const restartedHold = checkHoldService(s.db, {
+      openReviews: async (id) => void openedAfter.push(id),
+      wake: async (agentId, w) => void wokenAfter.push({ agentId, ticketId: w.ticketId, note: w.note }),
+    });
+    // Mid-wait: jobs still queued -> sweep leaves both held.
+    expect(await restartedHold.sweep()).toEqual({ released: 0, bounced: 0 });
+    expect(openedAfter).toEqual([]);
+    expect(wokenAfter).toEqual([]);
+
+    // Jobs finish while server was down / before next sweep.
+    await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.ticketId, passT.id));
+    await s.db.update(checkJobs).set({ state: "failed", reason: "lint failed" }).where(eq(checkJobs.ticketId, failT.id));
+    expect(await restartedHold.sweep()).toEqual({ released: 1, bounced: 1 });
+    expect(openedAfter).toEqual([passT.id]);
+    expect(wokenAfter).toHaveLength(1);
+    expect(wokenAfter[0]).toMatchObject({ agentId: s.agent, ticketId: failT.id });
+    expect(wokenAfter[0]!.agentId).not.toBe(s.reviewer);
+  });
 });
 
 describe("when the check ends", () => {

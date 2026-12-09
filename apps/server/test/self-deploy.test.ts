@@ -1743,7 +1743,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       expect(await svcCards(c)).toHaveLength(0);
       const fix = (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("owner-todo-fix:self-deploy:services:proxy:"));
       expect(fix).toHaveLength(1);
-      expect(fix[0]!.question).toContain("R31");
+      expect(fix[0]!.question).toContain("the copy that is not live");
     });
 
     it("waits for a quiet host: nothing is raised while it is busy, and the next pass raises it", async () => {

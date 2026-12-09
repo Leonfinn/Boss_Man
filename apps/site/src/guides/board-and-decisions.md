@@ -41,6 +41,14 @@ A plan card moves its ticket to Blocked by itself. When the plan is answered, th
 
 An agent cannot move a ticket to Blocked unless one of these is true. Blocked tickets never count towards the in-progress limits.
 
+The Blocked column groups its tickets by what they wait on, with one line above each group, for example:
+
+- "7 wait on ACME-12 (in review)"
+- "2 wait on an answer on a card"
+- "4 until 1 Dec"
+
+The column's heading says how many things the tickets wait on, such as "waiting on 3 things". Bigger groups come first. A group that says "have no blocker recorded" always comes top: Boss Man frees those tickets by itself within a few minutes, and if they stay, tell the CEO.
+
 ## What Watching means
 
 A ticket whose change is merged, but which still has checks that can only be made once the change is running, waits in **Watching**. Nothing is blocked: the work is done and Boss Man is waiting to see it live. When the change is live, the ticket goes back to In progress and its agent makes the checks.
