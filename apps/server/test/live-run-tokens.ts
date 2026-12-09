@@ -37,11 +37,12 @@ async function ensureRunRow(db: unknown, scope: { runId: string; companyId: stri
 // default (5) back for a database with no saved row.
 async function batchMinutes(db: unknown) {
   const real = await import("../src/services/ceo-batch.js");
-  if ((globalThis as Hooks).__bossmanCeoBatchDefaultOn) return real.ceoBatchMinutes(db as import("../src/db/client.js").Db);
+  // computeBatchMinutes is the real logic, not the hooked entry point, so this call cannot recurse back into the hook.
+  if ((globalThis as Hooks).__bossmanCeoBatchDefaultOn) return real.computeBatchMinutes(db as import("../src/db/client.js").Db);
   const { settings } = await import("../src/db/schema.js");
   const { eq } = await import("drizzle-orm");
   const [row] = await (db as import("../src/db/client.js").Db).select({ value: settings.value }).from(settings).where(eq(settings.key, real.CEO_BATCH_SETTING));
-  return row ? real.ceoBatchMinutes(db as import("../src/db/client.js").Db) : 0;
+  return row ? real.computeBatchMinutes(db as import("../src/db/client.js").Db) : 0;
 }
 
 function install() {

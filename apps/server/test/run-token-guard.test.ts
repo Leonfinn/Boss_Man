@@ -10,7 +10,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runs } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { ceoBatchMinutes } from "../src/services/ceo-batch.js";
+import { ceoBatchMinutes, DEFAULT_CEO_BATCH_MINUTES } from "../src/services/ceo-batch.js";
 
 let ctx: Awaited<ReturnType<typeof openPglite>> | undefined;
 afterEach(async () => {
@@ -60,4 +60,19 @@ describe("test run tokens never reach a server that refuses them (BOS-4018)", ()
       ctx = undefined;
     }
   });
+
+  // BOS-4018: the hook that wants the real default must not call the hooked entry point back, or it recurses forever (an OOM
+  // that failed ceo-batch.test.ts, the one file that turns the default on). This is the default-on path those files take.
+  it("returns the real default through the hook without recursing into itself", async () => {
+    const { db, close } = (ctx = await openPglite());
+    const g = globalThis as { __bossmanCeoBatchDefaultOn?: boolean };
+    g.__bossmanCeoBatchDefaultOn = true;
+    try {
+      expect(await ceoBatchMinutes(db)).toBe(DEFAULT_CEO_BATCH_MINUTES);
+    } finally {
+      g.__bossmanCeoBatchDefaultOn = false;
+      await close();
+      ctx = undefined;
+    }
+  }, 10_000);
 });
