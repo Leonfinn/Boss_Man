@@ -76,6 +76,27 @@ describe("dashboard (R74)", () => {
     // Every other agent in this fixture has no model: null, never undefined or an empty string.
     expect(data.agents.filter((a) => a.id !== c.worker.id).every((a) => a.model === null)).toBe(true);
   });
+  // BOS-4055: retiring an agent (which also sets `paused`) must drop it from the Dashboard's list and figures,
+  // so it is not shown as "Paused"; a paused-but-not-retired agent still shows as paused.
+  it("leaves retired agents off the list and figures, and keeps a paused agent as paused", async () => {
+    const c = (ctx = await setup());
+    const retireMe = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Old Timer" })).json() as { id: string };
+    const pauseMe = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "On Break" })).json() as { id: string };
+    // Paused, but not retired: should still show as Paused.
+    await c.db.update(agents).set({ paused: true }).where(eq(agents.id, pauseMe.id));
+    // Retirement sets both `retiredAt` and `paused` (as the retire route does), so this is the live shape.
+    await c.db.update(agents).set({ retiredAt: new Date(), paused: true }).where(eq(agents.id, retireMe.id));
+    const data = (await c.req("GET", `/api/companies/${c.company.id}/dashboard`)).json() as {
+      agents: Array<{ id: string; name: string; paused: boolean }>;
+      stats: { agents: number; paused: number };
+    };
+    expect(data.agents.map((a) => a.id)).not.toContain(retireMe.id);
+    expect(data.agents.map((a) => a.id)).toContain(pauseMe.id);
+    expect(data.agents.find((a) => a.id === pauseMe.id)).toMatchObject({ paused: true });
+    // CEO + worker + PA + "On Break": the retired agent is not counted anywhere.
+    expect(data.stats.agents).toBe(4);
+    expect(data.stats.paused).toBe(2);
+  });
   // BOS-3162: Recent tasks tags a repeating job parked to a date with that date, not "Blocked"; a real block or a past date stays plain.
   it("recent tasks carry the parked-until date only for a repeating job parked to a date still ahead", async () => {
     const c = (ctx = await setup());

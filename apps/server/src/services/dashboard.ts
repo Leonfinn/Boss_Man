@@ -123,7 +123,9 @@ export function dashboardService(
         })
         .from(agents)
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-        .where(eq(agents.companyId, companyId));
+        // BOS-4055: retired agents stay on the Agents page only (R62), so they never appear as "Paused" here. Retirement
+        // sets `paused` too, so filtering on `paused` alone would show them; the retired state is `retiredAt`.
+        .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
       // Each agent's latest run: the one going now, or the last one that ended.
       const latest = team.length ? await latestRunPerAgent(team.map((a) => a.id)) : [];
       const byAgent = new Map(latest.map((r) => [r.agentId, r]));
