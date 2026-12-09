@@ -409,6 +409,18 @@ describe("the go-live hook (this company puts its own work live)", () => {
   });
 });
 
+describe("BOS-3632 cause 5: the sweep puts a feature left behind right", () => {
+  it("a pass of the sweep releases a feature whose done, live ticket no event ever re-checked", async () => {
+    const f = await ctx.feature({ status: "in_progress" });
+    // BOS-3513's shape: the ticket was auto-done at merge with no after-merge checks, and its merge went live before
+    // anything re-checked the feature. Nothing moves the ticket now, so only the sweep's own pass can put it right.
+    await ctx.ticket({ featureId: f.id, systemState: "done", mergeCommit: NEW, mergedAt: new Date(), touchesRunner: false, goLiveWait: null, noCode: false });
+    expect((await ctx.feat(f.id)).status).toBe("in_progress");
+    await ctx.built.sweeps.run();
+    expect((await ctx.feat(f.id)).status).toBe("released");
+  });
+});
+
 describe("BOS-3632 cause 2: a done ticket going live still re-checks its feature", () => {
   it("releaseGoLiveWaiters releases the go-live wait of a ticket already done and re-checks its feature", async () => {
     const f = await ctx.feature({ status: "in_progress" });
