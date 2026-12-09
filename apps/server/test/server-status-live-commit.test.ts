@@ -9,13 +9,13 @@ const NEW = "9c9e1c8e" + "0".repeat(32);
 let close: (() => Promise<void>) | undefined;
 afterEach(async () => { await close?.(); close = undefined; });
 
-async function status(deploy: { status: unknown; available: unknown }, hold: unknown = null) {
+async function status(deploy: { status: unknown; available: unknown; watch?: unknown }, hold: unknown = null) {
   const opened = await openPglite();
   close = opened.close;
   const svc = serverStatusService(opened.db, {
     role: () => "leader", isConnected: () => false, hold: async () => hold as never,
     errors: { recent: () => [], count: () => 0, untagged: () => 0 } as never,
-    deploy: async () => ({ enabled: true, pending: false, ...deploy }),
+    deploy: async () => ({ enabled: true, pending: false, ...deploy } as never),
     commit: OLD, startedAt: new Date(0),
   });
   return (await svc.status(randomUUID())).deploy;
@@ -42,6 +42,62 @@ describe("server_status deploy record", () => {
     expect(old.lastMessage).toBe(host.message);
   });
   it("falls back to the server's own commit when the host reports nothing", async () => {
-    expect(await status({ status: null, available: null })).toMatchObject({ liveCommit: "fc704d69", liveSince: null });
+    expect(await status({ status: null, available: null })).toMatchObject({ liveCommit: "fc704d69", liveSince: null, watch: null });
+  });
+  it("exposes deploy.watch and warns plainly when no outside alert channel is configured (BOS-4025)", async () => {
+    const noAlert = await status({
+      status: null,
+      available: null,
+      watch: {
+        version: 1,
+        checkedAt: "2026-06-15T03:05:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "none",
+        heartbeatConfigured: false,
+        downSince: null,
+        lastIncident: null,
+      },
+    });
+    expect(noAlert.watch).toEqual({
+      state: "healthy",
+      checkedAt: "2026-06-15T03:05:00Z",
+      alertChannel: "none",
+      heartbeatConfigured: false,
+      downSince: null,
+      lastIncident: null,
+      warning: "No outside alerts are set up: if Boss Man goes down, nobody is told",
+    });
+
+    const withNtfy = await status({
+      status: null,
+      available: null,
+      watch: {
+        version: 1,
+        checkedAt: "2026-06-15T03:06:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: true,
+        downSince: null,
+        lastIncident: {
+          id: "watch-1",
+          startedAt: "2026-06-15T03:00:00Z",
+          recoveredAt: "2026-06-15T03:03:10Z",
+          cause: "server_exited",
+          action: "start_server",
+          outcome: "recovered",
+          paged: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      },
+    });
+    expect(withNtfy.watch).toMatchObject({
+      state: "healthy",
+      alertChannel: "ntfy_local",
+      heartbeatConfigured: true,
+      warning: null,
+      lastIncident: expect.objectContaining({ id: "watch-1", cause: "server_exited", outcome: "recovered" }),
+    });
   });
 });

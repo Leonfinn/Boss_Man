@@ -4366,4 +4366,67 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(source).not.toContain("in its standby window");
     });
   });
+
+  describe("host watchman (outbox/watch.json, BOS-4025)", () => {
+    it("exposes watch state in overview(), raises one quiet owner flag and one CEO wake per incident id", async () => {
+      const c = (ctx = await setup());
+      await c.available({});
+      const watchPayload = {
+        version: 1,
+        checkedAt: "2026-06-15T03:05:00Z",
+        state: "healthy",
+        consecutiveFails: 0,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: null,
+        lastIncident: {
+          id: "watch-1781492400-42",
+          startedAt: "2026-06-15T03:00:00Z",
+          recoveredAt: "2026-06-15T03:03:20Z",
+          cause: "server_exited",
+          action: "start_server",
+          outcome: "recovered",
+          paged: false,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      };
+      await c.outbox("watch.json", watchPayload);
+
+      const ov = await c.selfDeploy.overview();
+      expect(ov.watch).toEqual(watchPayload);
+
+      await c.selfDeploy.sync();
+      await c.selfDeploy.sync();
+
+      const flags = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man recovered from an outage");
+      expect(flags).toHaveLength(1);
+      expect(flags[0]!.level).toBe("flag");
+      expect(flags[0]!.body).toContain("server_exited");
+      expect(flags[0]!.body).toContain("start_server");
+      expect(flags[0]!.body).toContain("Host diagnostics were saved before recovery");
+
+      const ceoWakes = (await c.db.select().from(wakes)).filter((w) => w.reason === "host warning" && w.note?.includes("watch-1781492400-42"));
+      expect(ceoWakes).toHaveLength(1);
+      expect(ceoWakes[0]!.note).toContain("/srv/bm/deployer/state/watch-evidence.log");
+
+      // A new incident id triggers a second wake and flag.
+      await c.outbox("watch.json", {
+        ...watchPayload,
+        checkedAt: "2026-06-15T04:05:00Z",
+        lastIncident: {
+          ...watchPayload.lastIncident,
+          id: "watch-1781496000-99",
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "recovered_externally",
+          paged: true,
+        },
+      });
+      await c.selfDeploy.sync();
+      const flags2 = (await c.db.select().from(notifications)).filter((n) => n.title === "Boss Man recovered from an outage");
+      expect(flags2).toHaveLength(2);
+      const ceoWakes2 = (await c.db.select().from(wakes)).filter((w) => w.reason === "host warning" && w.note?.includes("watch-1781496000-99"));
+      expect(ceoWakes2).toHaveLength(1);
+    });
+  });
 });

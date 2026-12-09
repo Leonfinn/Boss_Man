@@ -24,6 +24,7 @@ import { companyReleaseWindows } from "./release-window.js";
 import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
+import type { WatchStatus } from "./self-deploy.js";
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -35,7 +36,7 @@ export type ServerStatusDeps = {
   /** When the runner's current connection opened (runnersService.connectedSince). */
   connectedSince?: (runnerId: string) => Date | null;
   /** What the host deployer last reported (selfDeployService.overview). */
-  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown }>;
+  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown; watch?: WatchStatus | null }>;
   /** Both colours' /api/health, the same probe as GET /api/bluegreen (DR-020 E). Absent: treated as a single server. */
   colours?: () => Promise<BlueGreen>;
   /** The runner-update hold, if one is on (maintenance). */
@@ -305,6 +306,18 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const deploy = await deps.deploy().catch(() => null);
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
+      const rawWatch = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? null;
+      const watch = rawWatch
+        ? {
+            state: rawWatch.state,
+            checkedAt: rawWatch.checkedAt,
+            alertChannel: rawWatch.alertChannel,
+            heartbeatConfigured: rawWatch.heartbeatConfigured,
+            downSince: rawWatch.downSince ?? null,
+            lastIncident: rawWatch.lastIncident ?? null,
+            warning: rawWatch.alertChannel === "none" ? "No outside alerts are set up: if Boss Man goes down, nobody is told" : null,
+          }
+        : null;
       const recentErrors = deps.errors.recent(20, companyId);
       const maint = (await deps.hold().catch(() => null)) as { last?: { at: string; ok: boolean; title: string; body: string } | null } | null;
       const lastRunnerSwap = maint?.last ? { at: maint.last.at, ok: maint.last.ok, title: maint.last.title, body: maint.last.body } : null;
@@ -355,6 +368,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
           pending: !!deploy?.pending,
           mainTip: short(available?.tip),
           checkedAt: available?.checkedAt ?? null,
+          watch,
         },
         // The all-companies and per-company run limits and how many work runs each has going (BOS-582).
         // A wake held "at a concurrency limit: all companies" waits for the first; "this company" for the second.

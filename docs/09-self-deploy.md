@@ -511,3 +511,40 @@ The owner's to-do for a hand-applied server update starts with **Quiet the machi
 - **One runner card, only when it can be used (BOS-1010).** Every path that raises the runner card (the trial end, the BOS-947 replacement, the Settings button and a retry) goes through one function. It raises the card only when it can be acted on now: no server deploy approved or waiting for the host, running, in its trial, or in the host's "try again in N minutes" wait; until then it is held and raised by itself on the next pass once those clear. Raising a card withdraws every earlier open runner card in the same step, with the plain audit reason "Replaced by a newer runner update for <version>", and a pass clears any leftover duplicate already open when this shipped. When a server update is approved or starts while a runner card is open, that card is closed at once with a plain reason and a fresh one for the new live version follows after its trial. A press while it can't run (a race) gets the same plain reason and time as the panel, never a silent refusal. The runner card is routine: it is shown in the feed and the browser and is never pushed to the phone. (The owner's own Settings-button card is not folded away by another card.) All of this reads the host's own files, so it works on any Docker host, blue/green or single-colour, with no paths or names.
 - `server_status` `deploy.liveCommit` / `liveSince` come only from a finished **server** deploy (otherwise from the host's deployed commit, then the server's own commit). A refused or failed request never counts as live.
 - This is generic to any Docker host; nothing here depends on paths or names. Host-specific notes belong in the install guide for that host.
+
+## Always-on host watchman (DR-020 Part H)
+
+Every 1-minute tick of `host-deployer.sh` runs `watch_tick` **before** acquiring the deploy lock (`$D/lock`), inside its own root-only mode-600 lock (`$D/watch.lock`). Because it runs outside Docker and outside the deploy lock, a crashed server, a wedged Docker daemon, or a hung deploy cannot silence outage detection or alerting. (Not yet confirmed on a real host beyond automated tests; verify live `outbox/watch.json` after deploy.)
+
+### How it detects, saves evidence, recovers, and alerts
+
+1. **Docker-free probe first.** Every minute, the watch probes `http://<BOSSMAN_BIND-or-127.0.0.1>:<BOSSMAN_HOST_PORT:-3100>/api/ready` with `curl --max-time 5`. Only if the host port is not published/reachable and `docker info` responds does it fall back to `docker compose exec -T proxy wget` (blue/green) or `docker compose exec -T server node` (single-server). It requires `ok == true` and `role == leader` (blue/green) or `role == single|leader` (single-server).
+2. **Stands aside for deploys and soak trials.** While `$D/lock` is held, `outbox/status.json` says `result: "running"`, or `$D/state/soak` exists, the watch never restarts containers. If `status.json` stays `running` longer than `WATCH_DEPLOY_STUCK_SECONDS` (default 2700 s = 45 min), it sends one stuck-deploy alert.
+3. **Pre-recovery evidence (hard ceiling: under 512 KiB).** On the `WATCH_DOWN_TICKS`-th consecutive miss (default 3 minutes), before touching any container, it rotates `$D/state/watch-evidence.log` to `$D/state/watch-evidence.prev.log` (both root-only mode 600, each capped at 256 KiB via `head -c 262144` and redacted for tokens/passwords) and captures `docker info` exit status, `docker compose ps -a`, `docker inspect` state/exit/OOM/restart/health fields (never `.Config.Env`), the last 40 lines of live server logs, `journalctl -u docker` (last 15 minutes), and kernel OOM lines (`journalctl -k` / `dmesg`).
+4. **Bounded recovery.** Takes `$D/lock` non-blocking and re-checks deploy/soak state:
+   - If `timeout 10 docker info` fails: does **not** touch Docker; sends one urgent alert immediately.
+   - If `db` is stopped, missing, or unhealthy: does **not** bounce the server or `db`; sends one urgent alert naming `db`.
+   - Blue/green: starts a stopped `proxy` (`docker compose up -d --no-deps --no-recreate proxy`, never recreating it); if `server-<live>` is running in `standby` (and the other colour is not leading), promotes it with `SIGUSR2`; if `server-<live>` is stopped, starts it (`up -d --no-deps`); if running and unresponsive, restarts it (`restart -t $BG_STOP_SECONDS`). Whenever `green` is started or restarted, waits for standby ready and sends `SIGUSR2`.
+   - Single-server: starts stopped `server` (`up -d --no-deps server`) or restarts unresponsive `server` (`restart -t $BG_STOP_SECONDS server`).
+   - Enforces `WATCH_MAX_ATTEMPTS` (default 2) per outage and `WATCH_MAX_DAILY` (default 3) per rolling 24 hours (`$D/state/watch-restarts`). Verifies `/api/ready` answers as leader within `WATCH_RECOVERY_WAIT_SECONDS` (default 45 s).
+5. **3-tier out-of-band alerting (zero secrets in argv, logs, or outbox).**
+   - On healthy ticks with `WATCH_NTFY=auto` (default) and a single running bundled `ntfy` container (`label=com.docker.compose.service=ntfy`), caches its bridge IP, `bossman-publish` write-only topic, and write-only token in `$D/state/watch-ntfy` (root:root mode 600 inside `$D/state` 700, refreshed only when the container ID changes).
+   - On alert: (1) explicit `NTFY_ALERT_URL` via `curl -K <(...)` if configured; else (2) cached local ntfy bridge IP via `curl -K <(...)` (survives a stuck `dockerd`), falling back to `docker exec -i -e NTFY_TOKEN -e NTFY_TOPIC` with a mode-600 temp client config on `/tmp`; plus (3) `WEBHOOK_URL` if configured.
+   - Sends **one** urgent alert (`priority: 5`) per unrecovered outage (within ~4–6 minutes of outage start) and **one** recovery notice (`priority: 3`) once Boss Man answers again.
+   - Optional `HEARTBEAT_URL` (off by default): pinged via `curl -K <(...)` on healthy ticks only, so an external monitor can page on whole-host failure.
+6. **Outbox status & in-app incident hand-off.** Every tick writes secret-free `$D/outbox/watch.json` (`version: 1`, `checkedAt`, `state`, `consecutiveFails`, `alertChannel`, `heartbeatConfigured`, `downSince`, `lastIncident`). When Boss Man is answering again, `self-deploy.ts` raises one quiet owner flag (`level: "flag"`, no phone push) and one CEO wake per unseen `lastIncident.id`, and `server_status` exposes `deploy.watch` (including a plain warning when `alertChannel` is `none`).
+
+### Watchman settings in `host.conf` (all optional, validated by `--self-check`)
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `WATCH_ENABLED` | `1` | `1` = on, `0` = emergency off-switch (disables watch without reverting the script). |
+| `WATCH_DOWN_TICKS` | `3` | Consecutive 1-minute misses before evidence capture, recovery, or alert (1–30). |
+| `WATCH_RECOVERY_WAIT_SECONDS` | `45` | Seconds to wait for `/api/ready` as leader after recovery (5–300). |
+| `WATCH_MAX_ATTEMPTS` | `2` | Max automatic recovery attempts per outage (0–10; `0` = alert only). |
+| `WATCH_MAX_DAILY` | `3` | Max automatic recovery attempts in any rolling 24-hour window (0–50). |
+| `WATCH_DEPLOY_STUCK_SECONDS` | `2700` | Seconds `status.json` may stay `running` before one stuck-deploy alert (60–86400). |
+| `WATCH_NOTIFY_ON_RECOVERY` | `0` | `1` = also send a priority-3 notice when automatic recovery succeeds without paging. |
+| `WATCH_NTFY` | `auto` | `auto` = cache bundled ntfy publish route; `off` = disable local ntfy caching and remove cached file. |
+| `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, `NTFY_ALERT_TOKEN` | empty | Optional explicit ntfy server/topic/token (overrides local cache; kept only in root-only `host.conf` mode 600). |
+| `HEARTBEAT_URL` | empty | Optional dead-man-switch URL pinged on healthy ticks only. |

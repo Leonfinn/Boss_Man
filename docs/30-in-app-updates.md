@@ -115,6 +115,14 @@ Test the webhook:
 
 `sent` only means the service accepted the request. Check that the alert really arrives.
 
+### Automatic crash recovery and phone alerts (watchman)
+
+The host deployer also checks every minute that Boss Man is answering on `/api/ready` (`WATCH_ENABLED=1` by default). If Boss Man stops answering for 3 consecutive minutes outside an update or trial window, the host saves diagnostic logs first (`$D/state/watch-evidence.log`, capped under 512 KiB across two rotated files), tries up to 2 automatic restarts (at most 3 in 24 hours), and sends one urgent phone alert within 6 minutes if Boss Man cannot recover (or immediately if Docker or the database is down), followed by one "back up" notice when it returns.
+
+- **Bundled ntfy phone alerts:** if you already set up the bundled ntfy add-on, no extra setup is needed — the deployer caches the write-only publish route in root-only `$D/state/watch-ntfy` (mode 600) so alerts still reach your phone even if Docker stops responding. Set `WATCH_NTFY=off` in `$D/host.conf` to turn off local ntfy caching, or set `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, and `NTFY_ALERT_TOKEN` to use another ntfy server. (Not yet confirmed on a real host beyond automated tests.)
+- **Whole-host monitoring (optional):** to be paged if the entire host powers off or freezes, add `HEARTBEAT_URL='https://hc-ping.example.com/your-id'` to `$D/host.conf` (not yet confirmed against a live external heartbeat service). The deployer pings it only on healthy ticks.
+- **Turn the watch off:** add `WATCH_ENABLED=0` to `$D/host.conf`. All watchman options are listed in [docs/09-self-deploy.md](09-self-deploy.md#always-on-host-watchman-dr-020-part-h).
+
 ## 5. Test the script
 
 First with no request. It reads `main` and writes what is waiting:

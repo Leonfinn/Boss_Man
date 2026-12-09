@@ -13,6 +13,7 @@ import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
 import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
@@ -165,6 +166,29 @@ const HostStamp = z.object({ writtenAt: z.string() });
 /** outbox/self-update.json (BOS-2884), written by the host's run wrapper when it puts the old deployer copy back. */
 const SelfUpdate = z.object({ result: z.string(), failedCommit: z.string(), reason: z.string(), restoredAt: z.string() });
 const SELF_UPDATE_SEEN_KEY = "self_update_restore_seen";
+/** outbox/watch.json (DR-020 Part H): always-on host watchman state and last outage incident, secret-free. */
+const WatchIncident = z.object({
+  id: z.string().min(1),
+  startedAt: z.string(),
+  recoveredAt: z.string().nullable().optional(),
+  cause: z.string(),
+  action: z.string(),
+  outcome: z.string(),
+  paged: z.boolean(),
+  evidenceFile: z.string().nullable().optional(),
+});
+const WatchStatus = z.object({
+  version: z.literal(1),
+  checkedAt: z.string(),
+  state: z.enum(["healthy", "degraded", "down"]),
+  consecutiveFails: z.number().int().nonnegative(),
+  alertChannel: z.enum(["ntfy_local", "ntfy_url", "webhook", "none"]),
+  heartbeatConfigured: z.boolean(),
+  downSince: z.string().nullable().optional(),
+  lastIncident: WatchIncident.nullable().optional(),
+});
+export type WatchStatus = z.infer<typeof WatchStatus>;
+const WATCH_INCIDENT_SEEN_KEY = "watch_incident_seen";
 
 /** The services only the owner's own step applies: a server update never restarts them (BOS-458, BOS-487). */
 const OWNER_SERVICES = ["db", "proxy"] as const;
@@ -251,7 +275,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const availableFile = dir && path.join(dir, "outbox", "available.json");
   const statusFile = dir && path.join(dir, "outbox", "status.json");
   const refusedFile = dir && path.join(dir, "outbox", "refused.json");
+  const watchFile = dir && path.join(dir, "outbox", "watch.json");
   const checkedFile = dir && path.join(dir, "inbox", "checked");
+  const watch = () => (watchFile ? readJson(watchFile, WatchStatus) : Promise.resolve(null));
 
   /**
    * BOS-753: the merge commits Boss Man's merge gate checked, newest merges first, one hash per line, for the host. When
@@ -338,7 +364,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   const unchanged = async () => {
     const nowMs = Date.now();
-    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), fingerprint(inboxFile)])).join("|");
+    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), fingerprint(watchFile), fingerprint(inboxFile)])).join("|");
     const skip = seen !== null && seen.print === print && nowMs - seen.at < FORCED_SYNC_MS;
     // On a skip only the print is refreshed: the clock for the forced pass stays on the last real pass.
     seen = skip ? { print, at: seen!.at } : { print, at: nowMs };
@@ -2110,6 +2136,37 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     await putSetting(SELF_UPDATE_SEEN_KEY, { restoredAt: r.restoredAt });
   }
 
+  /**
+   * DR-020 Part H: once Boss Man is answering again after a watch-recorded outage (outbox/watch.json),
+   * raise one quiet owner flag (no phone push) and wake the CEO once with the incident summary and
+   * pre-recovery evidence path. Deduplicated by lastIncident.id.
+   */
+  async function syncWatchIncident() {
+    if (!dir) return;
+    const w = await watch();
+    const inc = w?.lastIncident;
+    if (!inc?.id) return;
+    const seen = await getSetting<{ id: string }>(WATCH_INCIDENT_SEEN_KEY);
+    if (seen?.id === inc.id) return;
+    const when = inc.recoveredAt ? `from ${inc.startedAt} to ${inc.recoveredAt}` : `starting at ${inc.startedAt}`;
+    const what = inc.outcome === "recovered"
+      ? `Boss Man stopped answering (${inc.cause}) and the host restarted it automatically (${inc.action}).`
+      : `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}).`;
+    await deps.notify({
+      companyId: null,
+      // Quiet flag only (no phone push): the host watchman already handles out-of-band phone alerts while down.
+      level: "flag",
+      title: "Boss Man recovered from an outage",
+      body: `${what} Outage window: ${when}.${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`,
+      link: "#/settings",
+    });
+    await tellCeo(
+      `The host watchman recorded a Boss Man outage (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${inc.paged ? "yes" : "no"}.${inc.evidenceFile ? ` Pre-recovery host evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
+      HOST_WARNING_REASON,
+    ).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the watch incident failed: ${err.message}`));
+    await putSetting(WATCH_INCIDENT_SEEN_KEY, { id: inc.id });
+  }
+
   /** One owner card while the host's deployer script is behind or unknown; updated in place, closed when it matches (BOS-990). */
   async function syncDeployerScript() {
     const st = await deployerScriptState();
@@ -2339,6 +2396,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (a) await this.clearDoneOwnerTodos(a, s).catch((err) => deps.log?.(`self-deploy: clearing done to-dos failed: ${(err as Error).message}`));
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
       await syncSelfUpdateRestore().catch((err) => deps.log?.(`self-deploy: the deployer restore check failed: ${(err as Error).message}`));
+      await syncWatchIncident().catch((err) => deps.log?.(`self-deploy: the watch incident check failed: ${(err as Error).message}`));
       // BOS-2336: a hand-apply to-do the card check held when the owner approved is raised again here.
       await reraiseHeldHandApply(db).catch((err) => deps.log?.(`self-deploy: re-raising held hand-apply cards failed: ${(err as Error).message}`));
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
@@ -2609,6 +2667,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // BOS-1648: needed / not needed / can't tell, with the words the panel shows (never "may be needed").
         runnerUpdate: need ? { state: need.state, words: need.words, tickets: need.state === "unknown" ? [] : need.tickets } : null,
         available: a,
+        watch: await watch(),
         staging: await stagingBlock(),
         pending: await pending(),
         deployer: await deployerSeen(a, s),
