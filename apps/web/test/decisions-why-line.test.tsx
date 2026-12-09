@@ -50,7 +50,9 @@ describe("the Decisions page", () => {
     expect(why.textContent).toBe(`Why: ${WHY}`);
     const button = why.previousElementSibling as HTMLElement;
     expect(button.tagName).toBe("BUTTON");
-    expect(button.getAttribute("aria-label")).toBe("Update now, recommended");
+    expect(button.classList.contains("primary")).toBe(true);
+    expect(button.hasAttribute("aria-label")).toBe(false);
+    expect(button.textContent).toBe("Update now Recommended");
     expect(button.getAttribute("aria-describedby")).toBe(why.id);
     // The other button stays a plain button, with no reason under it.
     expect(host.querySelectorAll(".rec-why")).toHaveLength(1);
@@ -70,7 +72,7 @@ describe("the Decisions page", () => {
     expect(host.textContent).not.toContain("Recommended");
     expect(host.querySelector(".rec-why")).toBeNull();
     expect(host.querySelector(".rec-tag")).toBeNull();
-    expect(Array.from(host.querySelectorAll("button")).some((b) => b.getAttribute("aria-label")?.includes("recommended"))).toBe(false);
+    expect(Array.from(host.querySelectorAll("button")).some((b) => b.classList.contains("primary"))).toBe(false);
   });
 
   it("a recommended answer that is not a button tags nothing, and its reason is not shown", () => {
@@ -87,7 +89,11 @@ describe("the Decisions page", () => {
     expect(why.textContent).toBe(`Why: ${WHY}`);
     // It sits in the recommended button's own block, after the button and its effect line, and only once.
     const block = why.parentElement as HTMLElement;
-    expect(block.querySelector("button")!.getAttribute("aria-label")).toBe("Deny, recommended");
+    const recButton = block.querySelector("button")!;
+    expect(recButton.textContent).toBe("Deny");
+    expect(recButton.classList.contains("primary")).toBe(true);
+    expect(recButton.hasAttribute("aria-label")).toBe(false);
+    expect(block.querySelector(".rec-tag")?.textContent).toBe("Recommended");
     expect(host.querySelectorAll(".rec-why")).toHaveLength(1);
   });
 });

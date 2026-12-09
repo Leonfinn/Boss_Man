@@ -13,6 +13,7 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
@@ -1050,6 +1051,22 @@ export class SessionManager {
   }
 
   /**
+   * BOS-4044: makes OpenCode's config folder (`<xdgConfigHome>/opencode`) not writable before OpenCode starts, so it skips
+   * the plugin install it would run inside the agent program (3 to 8+ GB on a new agent's first start, BOS-4037). Fails the
+   * run's start when it can't: starting unprepared is the outage. A runner running as root can't close it (root ignores the
+   * mode), which the log says.
+   */
+  private closeOpencodeConfigHome(xdgConfigHome: string) {
+    let r: ReturnType<typeof prepareOpencodeConfigHome>;
+    try {
+      r = prepareOpencodeConfigHome(xdgConfigHome);
+    } catch (err) {
+      throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
+    }
+    if (!r.closed) this.opts.log?.("OpenCode's config folder could not be made read-only (the runner runs as root): its first start may install its plugin and use 3 GB or more.");
+  }
+
+  /**
    * Sets a fenced run up (BOS-321): the agent's own home (HOME, harness state, caches) under
    * agentsRoot, a temp folder for this run, the project's shared Claude memory linked in, and
    * the command that starts the adapter inside the fence. Changes env in place.
@@ -1071,6 +1088,8 @@ export class SessionManager {
     for (const d of Object.values(dirs)) {
       if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder`);
     }
+    // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed here, before it starts.
+    if (cmd.agentKind === "opencode") this.closeOpencodeConfigHome(dirs.XDG_CONFIG_HOME);
     // No agent is granted the root, but its parts are still made only through real folders, as the home's are.
     mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
     // A leftover with this run's id (a crash mid-start) goes first; rmSync removes a link, never what it points at.
@@ -1331,6 +1350,21 @@ export class SessionManager {
           dropSkills();
           dropAgy();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's fence: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+          return;
+        }
+      }
+    }
+    // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
+    if (cmd.agentKind === "opencode" && !fenced) {
+      const xdg = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : null);
+      // No existsSync: a fresh or rebuilt runner has no .config yet, and OpenCode would make its folder open (prepare makes the parent).
+      if (xdg) {
+        try {
+          this.closeOpencodeConfigHome(xdg);
+        } catch (err) {
+          dropSkills();
+          dropAgy();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err).slice(0, 500) });
           return;
         }
       }

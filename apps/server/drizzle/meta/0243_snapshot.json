@@ -1,5 +1,5 @@
 {
-  "id": "458be3da-3288-4af5-960b-04879eba2e0f",
+  "id": "f5a262ba-7661-4d93-a795-e934070497b8",
   "prevId": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "version": "7",
   "dialect": "postgresql",
@@ -121,6 +121,50 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'run_cost_lost'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_pending": {
+          "name": "activity_remerge_pending",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" in ('remerge_pending', 'remerge_pending_ended')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_yield": {
+          "name": "activity_remerge_yield",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -2936,12 +2980,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "recommended_why": {
-          "name": "recommended_why",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "raised_by_agent_id": {
           "name": "raised_by_agent_id",

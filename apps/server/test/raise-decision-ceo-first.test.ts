@@ -115,15 +115,30 @@ describe("where a raise_decision card goes (BOS-1318)", () => {
     expect((await row(idOf(textOf(await ask(ctx.dev.id))))).tier).toBe("owner");
   });
 
-  it("routeAgentCard: setsUp, an after-merge check, no raiser and no CEO are the owner's; only a plain card from a worker with a CEO goes to the CEO", () => {
+  it("routeAgentCard: setsUp, no raiser and no CEO are the owner's; only a plain card from a worker with a CEO goes to the CEO", () => {
     const base = { raiserRole: "engineer", ceoAvailable: true };
     expect(routeAgentCard(base).tier).toBe("ceo");
     expect(routeAgentCard({ ...base, setsUp: "penpot" }).tier).toBe("owner");
-    expect(routeAgentCard({ ...base, criterionIndexes: [0] }).tier).toBe("owner");
     expect(routeAgentCard({ ...base, raiserRole: null }).tier).toBe("owner");
     expect(routeAgentCard({ ...base, ceoAvailable: false }).tier).toBe("owner");
     expect(routeAgentCard({ ...base, steps: ["do it"] }).tier).toBe("owner");
     for (const k of OWNER_ONLY_KINDS) expect(routeAgentCard({ ...base, ownerOnly: k }).tier).toBe("owner");
+  });
+});
+
+describe("routeAgentCard on a criterion card (BOS-3922)", () => {
+  const base = { raiserRole: "engineer", ceoAvailable: true, criterionIndexes: [0] };
+  it("goes to the CEO first when an agent that isn't the CEO raised it with no steps", () => {
+    expect(routeAgentCard(base)).toMatchObject({ tier: "ceo" });
+  });
+  it("stays with the owner with steps, ownerMustDo, a setup, any ownerOnly kind, the CEO as raiser, no raiser or no CEO", () => {
+    expect(routeAgentCard({ ...base, steps: ["do it"] }).tier).toBe("owner");
+    expect(routeAgentCard({ ...base, ownerMustDo: true }).tier).toBe("owner");
+    expect(routeAgentCard({ ...base, setsUp: "penpot" }).tier).toBe("owner");
+    for (const k of OWNER_ONLY_KINDS) expect(routeAgentCard({ ...base, ownerOnly: k }).tier).toBe("owner");
+    expect(routeAgentCard({ ...base, raiserRole: "ceo" }).tier).toBe("owner");
+    expect(routeAgentCard({ ...base, raiserRole: null }).tier).toBe("owner");
+    expect(routeAgentCard({ ...base, ceoAvailable: false }).tier).toBe("owner");
   });
 });
 

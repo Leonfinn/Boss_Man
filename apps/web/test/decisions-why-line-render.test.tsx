@@ -96,7 +96,7 @@ const read = () => {
   const why = document.querySelector(".rec-why") as HTMLElement | null;
   if (!why) return null;
   const buttons = [...card.querySelectorAll('[role="group"][data-shortcut-open] button')] as HTMLElement[];
-  const recommended = buttons.find((b) => b.getAttribute("aria-label")?.endsWith(", recommended"))!;
+  const recommended = buttons.find((b) => b.classList.contains("primary"))!;
   // The colour behind the text: the first parent with a solid background.
   const channels = (c: string) => (c.match(/[\d.]+/g) ?? []).map(Number);
   const solid = (el: HTMLElement | null): number[] => {
