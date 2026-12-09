@@ -175,20 +175,24 @@ const WatchIncident = z.object({
   action: z.string(),
   outcome: z.string(),
   paged: z.boolean(),
+  alertUndelivered: z.boolean().optional(),
   evidenceFile: z.string().nullable().optional(),
 });
 const WatchStatus = z.object({
   version: z.literal(1),
   checkedAt: z.string(),
-  state: z.enum(["healthy", "degraded", "down"]),
+  state: z.enum(["healthy", "degraded", "down", "paused"]),
   consecutiveFails: z.number().int().nonnegative(),
   alertChannel: z.enum(["ntfy_local", "ntfy_url", "webhook", "none"]),
   heartbeatConfigured: z.boolean(),
   downSince: z.string().nullable().optional(),
+  pausedUntil: z.string().nullable().optional(),
   lastIncident: WatchIncident.nullable().optional(),
 });
 export type WatchStatus = z.infer<typeof WatchStatus>;
 const WATCH_INCIDENT_SEEN_KEY = "watch_incident_seen";
+/** One quiet owner card when the host watchman reports no outside alert channel (closed once ntfy or webhook is active). */
+const WATCH_ALERT_CHANNEL_CARD = "self-deploy:watch-alert-channel";
 
 /** The services only the owner's own step applies: a server update never restarts them (BOS-458, BOS-487). */
 const OWNER_SERVICES = ["db", "proxy"] as const;
@@ -355,6 +359,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   let seen: { print: string; at: number } | null = null;
 
   /**
+   * watch.json is rewritten every minute with a fresh checkedAt; strip checkedAt from the fingerprint
+   * so routine healthy ticks do not force a full self-deploy sync every minute.
+   */
+  const watchFingerprint = async () => {
+    if (!watchFile) return "off";
+    const w = await watch();
+    if (!w) return "missing";
+    const { checkedAt: _checkedAt, ...rest } = w;
+    return JSON.stringify(rest);
+  };
+
+  /**
    * Nothing a pass reads outside its database can change until the host writes a file, or a request
    * is put in its inbox, so when all three have the same mtime and size as last time there is nothing
    * to do (BOS-414). A pass still runs at least once a minute, which covers a missed rename and
@@ -364,7 +380,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   const unchanged = async () => {
     const nowMs = Date.now();
-    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), fingerprint(watchFile), fingerprint(inboxFile)])).join("|");
+    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), watchFingerprint(), fingerprint(inboxFile)])).join("|");
     const skip = seen !== null && seen.print === print && nowMs - seen.at < FORCED_SYNC_MS;
     // On a skip only the print is refreshed: the clock for the forced pass stays on the last real pass.
     seen = skip ? { print, at: seen!.at } : { print, at: nowMs };
@@ -2139,32 +2155,75 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   /**
    * DR-020 Part H: once Boss Man is answering again after a watch-recorded outage (outbox/watch.json),
    * raise one quiet owner flag (no phone push) and wake the CEO once with the incident summary and
-   * pre-recovery evidence path. Deduplicated by lastIncident.id.
+   * pre-recovery evidence path. Deduplicated by lastIncident.id (persisted in settings across restarts).
    */
   async function syncWatchIncident() {
     if (!dir) return;
     const w = await watch();
     const inc = w?.lastIncident;
-    if (!inc?.id) return;
+    if (!inc?.id || inc.outcome === "ongoing") return;
     const seen = await getSetting<{ id: string }>(WATCH_INCIDENT_SEEN_KEY);
     if (seen?.id === inc.id) return;
     const when = inc.recoveredAt ? `from ${inc.startedAt} to ${inc.recoveredAt}` : `starting at ${inc.startedAt}`;
-    const what = inc.outcome === "recovered"
-      ? `Boss Man stopped answering (${inc.cause}) and the host restarted it automatically (${inc.action}).`
-      : `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}).`;
+    const alertFailed = inc.alertUndelivered === true || inc.outcome === "alert_failed";
+    let title: string;
+    let body: string;
+    if (inc.cause === "deploy_stuck") {
+      title = alertFailed ? "Boss Man deploy stuck on host (alert failed)" : "Boss Man deploy stuck on host";
+      body = `A host deploy has been running longer than expected (${when}).${alertFailed ? " The outside alert could not be delivered." : ""} A report has been sent to the CEO.`;
+    } else if (inc.outcome === "recovered") {
+      title = "Boss Man recovered from an outage";
+      body = `Boss Man stopped answering (${inc.cause}) and the host restarted it automatically (${inc.action}). Outage window: ${when}.${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else if (inc.outcome === "recovered_externally") {
+      title = "Boss Man is back up after an outage";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered while down." : ""}${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else {
+      title = alertFailed ? "Boss Man outage recorded (outside alert failed)" : "Boss Man outage recorded on host";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    }
     await deps.notify({
       companyId: null,
       // Quiet flag only (no phone push): the host watchman already handles out-of-band phone alerts while down.
       level: "flag",
-      title: "Boss Man recovered from an outage",
-      body: `${what} Outage window: ${when}.${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`,
+      title,
+      body,
       link: "#/settings",
     });
+    const pagedText = inc.paged ? "yes" : alertFailed ? "no (alert delivery failed)" : "no";
     await tellCeo(
-      `The host watchman recorded a Boss Man outage (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${inc.paged ? "yes" : "no"}.${inc.evidenceFile ? ` Pre-recovery host evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
+      `The host watchman recorded a Boss Man incident (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${pagedText}.${inc.evidenceFile ? ` Pre-recovery host evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
       HOST_WARNING_REASON,
     ).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the watch incident failed: ${err.message}`));
     await putSetting(WATCH_INCIDENT_SEEN_KEY, { id: inc.id });
+  }
+
+  /**
+   * DR-020 Part H (usability gate): when the host watchman reports no outside alert channel
+   * (alertChannel === "none"), raise one quiet deduped owner card so a fresh host without ntfy
+   * or a webhook cannot fail silently. Automatically closed once an alert channel becomes active.
+   */
+  async function syncWatchAlertChannel() {
+    if (!dir) return;
+    const w = await watch();
+    if (!w) return;
+    if (w.alertChannel !== "none") {
+      await clearOwnerTodo(db, WATCH_ALERT_CHANNEL_CARD, "An outside alert channel is now active for the host watchman. Marked done.");
+      return;
+    }
+    const companyId = await cardCompany();
+    if (!companyId) return;
+    await raiseOwnerTodo(db, {
+      companyId,
+      key: WATCH_ALERT_CHANNEL_CARD,
+      ofDecisionId: "system",
+      question: "Nobody would be told if Boss Man went down: set up the ntfy add-on or a host webhook so the host watchman can reach your phone when Boss Man stops answering.",
+      steps: [
+        "Option A (recommended): Open Settings → Notifications and press Set up ntfy for me. Once the bundled ntfy add-on is running, the host watchman picks it up automatically on the next minute.",
+        "Option B: Add NTFY_ALERT_URL (with NTFY_ALERT_TOPIC and NTFY_ALERT_TOKEN if needed) or WEBHOOK_URL to {{host.paths.deployer}}/host.conf on the host running Boss Man.",
+      ],
+      check: "This card closes by itself on the next minute once the host reports an active outside alert channel (ntfy or webhook).",
+      extraOption: "Skip outside alerts for now",
+    });
   }
 
   /** One owner card while the host's deployer script is behind or unknown; updated in place, closed when it matches (BOS-990). */
@@ -2397,6 +2456,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
       await syncSelfUpdateRestore().catch((err) => deps.log?.(`self-deploy: the deployer restore check failed: ${(err as Error).message}`));
       await syncWatchIncident().catch((err) => deps.log?.(`self-deploy: the watch incident check failed: ${(err as Error).message}`));
+      await syncWatchAlertChannel().catch((err) => deps.log?.(`self-deploy: the watch alert channel check failed: ${(err as Error).message}`));
       // BOS-2336: a hand-apply to-do the card check held when the owner approved is raised again here.
       await reraiseHeldHandApply(db).catch((err) => deps.log?.(`self-deploy: re-raising held hand-apply cards failed: ${(err as Error).message}`));
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).

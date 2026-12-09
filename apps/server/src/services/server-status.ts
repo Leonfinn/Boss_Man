@@ -307,6 +307,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
       const rawWatch = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? null;
+      const watchAlertFailed = rawWatch?.lastIncident?.alertUndelivered === true || rawWatch?.lastIncident?.outcome === "alert_failed";
       const watch = rawWatch
         ? {
             state: rawWatch.state,
@@ -314,8 +315,14 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
             alertChannel: rawWatch.alertChannel,
             heartbeatConfigured: rawWatch.heartbeatConfigured,
             downSince: rawWatch.downSince ?? null,
+            pausedUntil: rawWatch.pausedUntil ?? null,
             lastIncident: rawWatch.lastIncident ?? null,
-            warning: rawWatch.alertChannel === "none" ? "No outside alerts are set up: if Boss Man goes down, nobody is told" : null,
+            warning:
+              rawWatch.alertChannel === "none"
+                ? "No outside alerts are set up: if Boss Man goes down, nobody is told"
+                : watchAlertFailed
+                  ? "The last watchman alert could not be delivered on any configured channel: check ntfy or webhook settings on the host"
+                  : null,
           }
         : null;
       const recentErrors = deps.errors.recent(20, companyId);

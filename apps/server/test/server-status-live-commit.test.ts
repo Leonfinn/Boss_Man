@@ -65,9 +65,37 @@ describe("server_status deploy record", () => {
       alertChannel: "none",
       heartbeatConfigured: false,
       downSince: null,
+      pausedUntil: null,
       lastIncident: null,
       warning: "No outside alerts are set up: if Boss Man goes down, nobody is told",
     });
+
+    const failedAlert = await status({
+      status: null,
+      available: null,
+      watch: {
+        version: 1,
+        checkedAt: "2026-06-15T03:05:30Z",
+        state: "down",
+        consecutiveFails: 4,
+        alertChannel: "ntfy_local",
+        heartbeatConfigured: false,
+        downSince: "2026-06-15T03:00:00Z",
+        pausedUntil: null,
+        lastIncident: {
+          id: "watch-fail-1",
+          startedAt: "2026-06-15T03:00:00Z",
+          recoveredAt: null,
+          cause: "db_unhealthy",
+          action: "none",
+          outcome: "alert_failed",
+          paged: false,
+          alertUndelivered: true,
+          evidenceFile: "/srv/bm/deployer/state/watch-evidence.log",
+        },
+      },
+    });
+    expect(failedAlert.watch?.warning).toBe("The last watchman alert could not be delivered on any configured channel: check ntfy or webhook settings on the host");
 
     const withNtfy = await status({
       status: null,

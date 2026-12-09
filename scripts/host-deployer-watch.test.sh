@@ -14,6 +14,8 @@ on_exit() {
   if ((rc != 0 && rc != 143)) && [[ -z $failed_loud && -n $last_err ]]; then
     echo "FAIL: host-deployer-watch.test.sh stopped (exit $rc) at $last_err"
   fi
+  # test-lines-ok: exit trap cleanup; optional flock holder may already have exited
+  if [[ -n ${lock_pid:-} ]]; then kill "$lock_pid" 2>/dev/null || true; fi
   # test-lines-ok: exit trap cleanup; stub HTTP server may already have exited
   if [[ -n ${srv_pid:-} ]]; then kill "$srv_pid" 2>/dev/null || true; fi
   rm -rf "$T"
@@ -70,6 +72,10 @@ const srv = http.createServer((req, res) => {
       return;
     }
     if (req.url === "/hook") {
+      if (fs.existsSync(path.join(W, "hook.fail"))) {
+        res.writeHead(500); res.end("down");
+        return;
+      }
       append("hook.log", body);
       res.writeHead(200); res.end("ok");
       return;
@@ -80,6 +86,11 @@ const srv = http.createServer((req, res) => {
       return;
     }
     if (req.url && req.url.startsWith("/")) {
+      const reqTok = read("ntfy.require_token", "");
+      if (reqTok && req.headers.authorization !== `Bearer ${reqTok}`) {
+        res.writeHead(403); res.end("forbidden");
+        return;
+      }
       append("ntfy.log", JSON.stringify({
         url: req.url,
         auth: req.headers.authorization || "",
@@ -220,6 +231,7 @@ case "${1:-}" in
         exit 0 ;;
       restart)
         svc="${!#}"
+        if [[ -f $W/restart.hang ]]; then sleep 30; exit 0; fi
         if [[ -f $W/recover.fail ]]; then exit 0; fi
         echo true >"$W/run.$svc"
         if [[ $svc == server-green ]]; then
@@ -284,7 +296,7 @@ reset_state() {
   rm -rf "$D/state" "$D/outbox" "$D/inbox" "$D/deployer.log" "$D/watch.lock" "$D/lock"
   mkdir -p "$D/state" "$D/outbox" "$D/inbox"
   chmod 700 "$D/state"
-  rm -f "$W/docker.stuck" "$W/recover.fail" "$W/hook.log" "$W/ntfy.log" "$W/heartbeat.log" "$W/exec-ntfy.log" "$W/ntfy.cid" "$W/ntfy.ip"
+  rm -f "$W/docker.stuck" "$W/recover.fail" "$W/restart.hang" "$W/hook.fail" "$W/ntfy.require_token" "$W/hook.log" "$W/ntfy.log" "$W/heartbeat.log" "$W/exec-ntfy.log" "$W/ntfy.cid" "$W/ntfy.ip"
   rm -f "$W"/cid.* "$W"/svc.* "$W"/run.* "$W"/health.* "$W"/exit.* "$W"/oom.* "$W"/role.*
   : >"$DL"
   echo 111111111111 >"$W/cid.db"; echo db >"$W/svc.111111111111"; echo true >"$W/run.db"; echo healthy >"$W/health.db"
@@ -411,9 +423,15 @@ set_bluegreen blue
 write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
 WATCH_DEPLOY_STUCK_SECONDS=60"
 echo 502 >"$W/ready.mode"
-# Hold $D/lock in background to simulate a long-running deploy!
-(exec 9>"$D/lock"; flock 9; sleep 10) & lock_pid=$!
-sleep 0.2
+# Hold $D/lock in background to simulate a long-running deploy (or rebuild-live.sh), using event files (no fixed sleep).
+rm -f "$T/lock.ready" "$T/lock.release"
+mkfifo "$T/lock.release"
+(exec 9>"$D/lock"; flock 9; : >"$T/lock.ready"; read -r _ <"$T/lock.release" || true) & lock_pid=$!
+lock_deadline=$((SECONDS + 10))
+while [[ ! -f $T/lock.ready ]]; do
+  ((SECONDS < lock_deadline)) || fail "S4 lock holder did not acquire $D/lock"
+  sleep 0.05
+done
 # Write a fresh running status.json -> watch runs BEFORE $D/lock, writes watch.json, does NOT restart or alert.
 printf '{"id":"dep-1","target":"server","result":"running","started":"%s","to_commit":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf 'b%.0s' $(seq 1 40))" >"$D/outbox/status.json"
 tick; tick; tick
@@ -428,8 +446,11 @@ old_ts="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
 printf '{"id":"dep-stuck-1","target":"server","result":"running","started":"%s","to_commit":"%s"}\n' "$old_ts" "$(printf 'b%.0s' $(seq 1 40))" >"$D/outbox/status.json"
 tick; tick
 [[ $(grep -c '"watch_deploy_stuck"' "$W/hook.log") == 1 ]] || fail "S4 expected exactly 1 stuck-deploy alert, got: $(cat "$W/hook.log")"
-# test-lines-ok: cleanup of background flock holder that may already have exited
-kill "$lock_pid" 2>/dev/null || true; wait "$lock_pid" 2>/dev/null || true
+# Release the background flock holder cleanly via FIFO.
+printf 'go\n' >"$T/lock.release"
+wait "$lock_pid" || true
+lock_pid=""
+rm -f "$T/lock.release" "$T/lock.ready"
 
 # Soak stand-aside
 reset_state
@@ -620,6 +641,8 @@ for bad in \
   "WATCH_MAX_ATTEMPTS=11" \
   "WATCH_MAX_DAILY=51" \
   "WATCH_DEPLOY_STUCK_SECONDS=59" \
+  "WATCH_CMD_TIMEOUT_SECONDS=0" \
+  "WATCH_CMD_TIMEOUT_SECONDS=601" \
   "WATCH_NOTIFY_ON_RECOVERY=yes" \
   "WATCH_NTFY=maybe" \
   "NTFY_ALERT_URL='ftp://example.com/topic'" \
@@ -649,4 +672,157 @@ s2="$(stat -c %s "$D/state/watch-evidence.prev.log")"
 [[ $(stat -c %a "$D/state/watch-evidence.log") == 600 && $(stat -c %a "$D/state/watch-evidence.prev.log") == 600 ]] || fail "S10 evidence mode not 600"
 echo "ok: S10 --self-check validation + evidence rotation & 512 KiB ceiling"
 
-echo "PASS: all 10 host-deployer watchman scenarios passed"
+# ==============================================================================
+# Scenario 11: Hung docker compose restart times out cleanly and alerts immediately
+# ==============================================================================
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_CMD_TIMEOUT_SECONDS=2
+WATCH_MAX_ATTEMPTS=2"
+echo true >"$W/run.server-blue"; echo "" >"$W/role.server-blue"; echo 502 >"$W/ready.mode"
+touch "$W/restart.hang"
+tick; tick
+t_start=$SECONDS
+tick
+t_elapsed=$((SECONDS - t_start))
+((t_elapsed < 15)) || fail "S11 hung restart did not time out promptly (${t_elapsed}s)"
+[[ $(jget "$D/outbox/watch.json" state) == down ]] || fail "S11 state should be down"
+[[ $(jget "$D/outbox/watch.json" lastIncident.cause) == server_unresponsive_timeout ]] || fail "S11 cause: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == alerted ]] || fail "S11 outcome"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S11 paged"
+has "$W/hook.log" "recovery timed out"
+# Next tick must not hang or resend alert
+t_start=$SECONDS
+tick
+((SECONDS - t_start < 10)) || fail "S11 follow-up tick hung"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S11 duplicate alert"
+echo "ok: S11 hung docker compose restart times out and alerts"
+
+# ==============================================================================
+# Scenario 12: Failed alert delivery is NOT marked sent; retries until a channel succeeds once
+# ==============================================================================
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_MAX_ATTEMPTS=1"
+echo 502 >"$W/ready.mode"
+touch "$W/recover.fail" "$W/hook.fail"
+# Ticks 1-2 degraded; Tick 3 recovery fails -> webhook fails -> outcome=alert_failed, paged=false, alertUndelivered=true
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == down ]] || fail "S12 tick3 state"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == alert_failed ]] || fail "S12 tick3 outcome: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == false ]] || fail "S12 tick3 should NOT mark paged=true"
+[[ $(jget "$D/outbox/watch.json" lastIncident.alertUndelivered) == true ]] || fail "S12 tick3 alertUndelivered"
+[[ ! -s $W/hook.log ]] || fail "S12 hook should have failed"
+# Tick 4 with webhook still failing -> retries without restarting again, still alert_failed
+restarts_after_3="$(grep -c 'docker compose restart' "$DL")"
+tick
+[[ $(grep -c 'docker compose restart' "$DL") == "$restarts_after_3" ]] || fail "S12 should not restart while retrying alert"
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == alert_failed ]] || fail "S12 tick4 still alert_failed"
+# Webhook recovers -> Tick 5 delivers alert ONCE and marks paged=true, alertUndelivered=false
+rm -f "$W/hook.fail"
+tick
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == alerted ]] || fail "S12 tick5 outcome"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S12 tick5 paged"
+[[ $(jget "$D/outbox/watch.json" lastIncident.alertUndelivered) == false ]] || fail "S12 tick5 alertUndelivered"
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S12 expected exactly 1 alert after retry"
+# Tick 6 -> stays quiet (no duplicate)
+tick
+[[ $(grep -c '"watch_down"' "$W/hook.log") == 1 ]] || fail "S12 sent duplicate after successful retry"
+
+# Stuck-deploy alert retry when channel fails then recovers
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'
+WATCH_DEPLOY_STUCK_SECONDS=60"
+echo 502 >"$W/ready.mode"
+touch "$W/hook.fail"
+rm -f "$T/lock.ready" "$T/lock.release"
+mkfifo "$T/lock.release"
+(exec 9>"$D/lock"; flock 9; : >"$T/lock.ready"; read -r _ <"$T/lock.release" || true) & lock_pid=$!
+lock_deadline=$((SECONDS + 10))
+while [[ ! -f $T/lock.ready ]]; do ((SECONDS < lock_deadline)) || fail "S12 lock holder"; sleep 0.05; done
+old_ts="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
+printf '{"id":"dep-stuck-retry","target":"server","result":"running","started":"%s","to_commit":"%s"}\n' "$old_ts" "$(printf 'b%.0s' $(seq 1 40))" >"$D/outbox/status.json"
+tick
+[[ $(jget "$D/outbox/watch.json" lastIncident.outcome) == alert_failed ]] || fail "S12 stuck alert_failed"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == false ]] || fail "S12 stuck paged=false"
+rm -f "$W/hook.fail"
+tick; tick
+[[ $(grep -c '"watch_deploy_stuck"' "$W/hook.log") == 1 ]] || fail "S12 expected 1 stuck-deploy alert after retry"
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S12 stuck paged=true after retry"
+printf 'go\n' >"$T/lock.release"; wait "$lock_pid" || true; lock_pid=""; rm -f "$T/lock.release" "$T/lock.ready"
+echo "ok: S12 failed alert delivery retries until a channel succeeds once"
+
+# ==============================================================================
+# Scenario 13: Rotated local ntfy token refreshed automatically on send failure
+# ==============================================================================
+reset_state
+set_bluegreen blue
+old_tok="$(printf '%s_%s%s' 'tk' '1111111111111111' 'aaaaaaaaaaaaa')"
+new_tok="$(printf '%s_%s%s' 'tk' '2222222222222222' 'bbbbbbbbbbbbb')"
+s13_top="bossman_rotate_topic"
+echo "deadbeef11223344" >"$W/ntfy.cid"
+echo "127.0.0.1" >"$W/ntfy.ip"
+echo "$s13_top" >"$W/ntfy.topic"
+echo "$old_tok" >"$W/ntfy.token"
+write_conf "WATCH_MAX_ATTEMPTS=0"
+tick
+has "$D/state/watch-ntfy" "$old_tok"
+# Rotate token in ntfy WITHOUT changing container ID, and require the new token on stub HTTP
+echo "$new_tok" >"$W/ntfy.token"
+echo "$new_tok" >"$W/ntfy.require_token"
+echo 502 >"$W/ready.mode"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" lastIncident.paged) == true ]] || fail "S13 rotated token alert did not succeed"
+has "$W/ntfy.log" "\"auth\":\"Bearer $new_tok\""
+has "$D/state/watch-ntfy" "$new_tok"
+echo "ok: S13 rotated local ntfy token refreshed on send failure"
+
+# ==============================================================================
+# Scenario 14: Maintenance pause (--pause-watch/--resume-watch), deploy.sh marker, stale status.json
+# ==============================================================================
+reset_state
+set_bluegreen blue
+write_conf "WEBHOOK_URL='http://127.0.0.1:$PORT/hook'"
+echo false >"$W/run.server-blue"; echo 502 >"$W/ready.mode"
+tick --pause-watch 30
+[[ -f $D/state/watch-maintenance && $(stat -c %a "$D/state/watch-maintenance") == 600 ]] || fail "S14 pause file missing or wrong mode"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == paused ]] || fail "S14 state should be paused: $(cat "$D/outbox/watch.json")"
+[[ $(jget "$D/outbox/watch.json" pausedUntil) != null ]] || fail "S14 pausedUntil should be set"
+hasnt "$DL" "compose up"
+[[ ! -s $W/hook.log ]] || fail "S14 alerted during maintenance pause"
+tick --resume-watch
+[[ ! -e $D/state/watch-maintenance ]] || fail "S14 resume did not remove pause file"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S14 did not recover after resume"
+
+# By-hand deploy.sh PID-bound marker: live PID pauses, dead PID is cleaned up and watch recovers
+reset_state
+set_single
+write_conf ""
+echo false >"$W/run.server"; echo 502 >"$W/ready.mode"
+(umask 077; printf 'pid=%s\nuntil=%s\nreason=deploy.sh\n' "$$" "$(($(date -u +%s) + 300))" >"$D/state/watch-maintenance.deploy"; chmod 600 "$D/state/watch-maintenance.deploy")
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == paused ]] || fail "S14 deploy.sh live PID did not pause"
+hasnt "$DL" "compose up"
+# Replace with a dead PID -> watch cleans up stale marker and recovers!
+(umask 077; printf 'pid=999999\nuntil=%s\nreason=deploy.sh\n' "$(($(date -u +%s) + 300))" >"$D/state/watch-maintenance.deploy"; chmod 600 "$D/state/watch-maintenance.deploy")
+tick; tick; tick
+[[ ! -e $D/state/watch-maintenance.deploy ]] || fail "S14 stale dead-PID marker was not cleaned up"
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S14 did not recover after dead-PID marker cleared"
+
+# Stale status.json (running, 10m old) with NO $D/lock held (crashed deployer) does NOT silence watchman
+reset_state
+set_bluegreen blue
+write_conf ""
+old_ts="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
+printf '{"id":"crashed-dep","target":"server","result":"running","started":"%s","to_commit":"%s"}\n' "$old_ts" "$(printf 'b%.0s' $(seq 1 40))" >"$D/outbox/status.json"
+echo false >"$W/run.server-blue"; echo 502 >"$W/ready.mode"
+tick; tick; tick
+[[ $(jget "$D/outbox/watch.json" state) == healthy ]] || fail "S14 stale unlocked status.json suppressed watchman"
+echo "ok: S14 maintenance pause, deploy.sh marker, and stale status.json handling"
+
+echo "PASS: all 14 host-deployer watchman scenarios passed"

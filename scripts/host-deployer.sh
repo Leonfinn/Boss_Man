@@ -10,6 +10,8 @@
 #   host-deployer.sh --self-check read the settings and exit 0; writes nothing (BOS-2884: the old copy runs it on a new copy before the swap)
 #   host-deployer.sh --rollback   blue/green only, by hand on the host, as root: go back to the other colour (the
 #                                 previous release), also after the 15-minute window. With --dry-run it only checks.
+#   host-deployer.sh --pause-watch [MINUTES]   pause the host watchman during deliberate maintenance (default 60 min, max 1440)
+#   host-deployer.sh --resume-watch            resume the host watchman immediately after maintenance
 #
 # BOS-2890: the "This host" report (outbox/host.json) is written by scripts/host-report.sh, a small script that
 # runs without root and updates like any app file, so a fix to that report no longer changes what root runs. Each
@@ -56,9 +58,11 @@
 #   WATCH_RECOVERY_WAIT_SECONDS seconds to wait for /api/ready after a recovery action (default 45, 5-300)
 #   WATCH_MAX_ATTEMPTS          max automatic recovery tries per outage before alerting only (default 2, 0-10)
 #   WATCH_MAX_DAILY             max automatic recovery tries in any rolling 24-hour window (default 3, 0-50)
-#   WATCH_DEPLOY_STUCK_SECONDS  seconds a deploy may stay "running" before one stuck-deploy alert (default 2700 = 45 min)
+#   WATCH_DEPLOY_STUCK_SECONDS  seconds a deploy may stay "running" before one stuck-deploy alert (default BG_BUILD_SECONDS+1800 = 4200s)
+#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/kill, BG_STOP_SECONDS+60 for restart
 #   WATCH_NOTIFY_ON_RECOVERY    1 = also send a priority-3 phone/webhook notice when auto-recovery succeeds (default 0)
 #   WATCH_NTFY                  auto (default) = cache local bundled ntfy publish route; off = disable local ntfy caching
+#   WATCH_NTFY_PORT             port on the local bundled ntfy container IP (default 80)
 #   NTFY_ALERT_URL              optional explicit ntfy server or topic URL (host.conf mode 600); empty = use local cache
 #   NTFY_ALERT_TOPIC            optional explicit ntfy topic when NTFY_ALERT_URL is a base server URL
 #   NTFY_ALERT_TOKEN            optional bearer token for NTFY_ALERT_URL
@@ -71,16 +75,22 @@
 # Without that, nothing under the "Blue/green" heading runs.
 set -euo pipefail
 
-DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0
-for arg in "$@"; do
-  case "$arg" in
+DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0 PAUSE_WATCH=0 PAUSE_MINUTES=60 RESUME_WATCH=0
+while (($#)); do
+  case "$1" in
     --dry-run) DRY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --ack-health) ACK=1 ;;
     --facts | --report) FACTS=1 ;;
     --self-check) SELFCHECK=1 ;;
-    *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check" >&2; exit 2 ;;
+    --pause-watch)
+      PAUSE_WATCH=1
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then PAUSE_MINUTES=$2; shift; fi
+      ;;
+    --resume-watch) RESUME_WATCH=1 ;;
+    *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check | --pause-watch [MINUTES] | --resume-watch" >&2; exit 2 ;;
   esac
+  shift
 done
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
@@ -109,7 +119,8 @@ BG_BUILD_SECONDS="${BG_BUILD_SECONDS:-2400}"
 BG_POLL_SECONDS="${BG_POLL_SECONDS:-2}" BG_READY_SECONDS="${BG_READY_SECONDS:-120}" BG_HANDOVER_SECONDS="${BG_HANDOVER_SECONDS:-30}" SOAK_SECONDS="${SOAK_SECONDS:-900}" SOAK_CHECK_SECONDS="${SOAK_CHECK_SECONDS:-60}"
 DEPLOY_MIN_FREE_MB="${DEPLOY_MIN_FREE_MB:-}" DEPLOY_BUILD_MEMORY_MB="${DEPLOY_BUILD_MEMORY_MB:-3072}" DEPLOY_NEW_SERVER_MB="${DEPLOY_NEW_SERVER_MB:-4096}"
 WATCH_ENABLED="${WATCH_ENABLED:-1}" WATCH_DOWN_TICKS="${WATCH_DOWN_TICKS:-3}" WATCH_RECOVERY_WAIT_SECONDS="${WATCH_RECOVERY_WAIT_SECONDS:-45}"
-WATCH_MAX_ATTEMPTS="${WATCH_MAX_ATTEMPTS:-2}" WATCH_MAX_DAILY="${WATCH_MAX_DAILY:-3}" WATCH_DEPLOY_STUCK_SECONDS="${WATCH_DEPLOY_STUCK_SECONDS:-2700}"
+WATCH_MAX_ATTEMPTS="${WATCH_MAX_ATTEMPTS:-2}" WATCH_MAX_DAILY="${WATCH_MAX_DAILY:-3}" WATCH_DEPLOY_STUCK_SECONDS="${WATCH_DEPLOY_STUCK_SECONDS:-}"
+WATCH_CMD_TIMEOUT_SECONDS="${WATCH_CMD_TIMEOUT_SECONDS:-}"
 WATCH_NOTIFY_ON_RECOVERY="${WATCH_NOTIFY_ON_RECOVERY:-0}" WATCH_NTFY="${WATCH_NTFY:-auto}" WATCH_NTFY_PORT="${WATCH_NTFY_PORT:-80}"
 NTFY_ALERT_URL="${NTFY_ALERT_URL:-}" NTFY_ALERT_TOPIC="${NTFY_ALERT_TOPIC:-}" NTFY_ALERT_TOKEN="${NTFY_ALERT_TOKEN:-}" HEARTBEAT_URL="${HEARTBEAT_URL:-}"
 # Where memory is read from (the tests point these at files of their own).
@@ -167,10 +178,18 @@ if ! { [[ $WATCH_MAX_DAILY =~ ^[0-9]{1,2}$ ]] && ((10#$WATCH_MAX_DAILY >= 0 && 1
   echo "ERROR: WATCH_MAX_DAILY in host.conf must be a whole number from 0 to 50." >&2; exit 1
 fi
 WATCH_MAX_DAILY=$((10#$WATCH_MAX_DAILY))
+[[ $BG_BUILD_SECONDS =~ ^[0-9]{1,5}$ ]] || BG_BUILD_SECONDS=2400
+[[ -n $WATCH_DEPLOY_STUCK_SECONDS ]] || WATCH_DEPLOY_STUCK_SECONDS=$((BG_BUILD_SECONDS + 1800))
 if ! { [[ $WATCH_DEPLOY_STUCK_SECONDS =~ ^[0-9]{1,5}$ ]] && ((10#$WATCH_DEPLOY_STUCK_SECONDS >= 60 && 10#$WATCH_DEPLOY_STUCK_SECONDS <= 86400)); }; then
   echo "ERROR: WATCH_DEPLOY_STUCK_SECONDS in host.conf must be a whole number from 60 to 86400." >&2; exit 1
 fi
 WATCH_DEPLOY_STUCK_SECONDS=$((10#$WATCH_DEPLOY_STUCK_SECONDS))
+if [[ -n $WATCH_CMD_TIMEOUT_SECONDS ]]; then
+  if ! { [[ $WATCH_CMD_TIMEOUT_SECONDS =~ ^[0-9]{1,3}$ ]] && ((10#$WATCH_CMD_TIMEOUT_SECONDS >= 1 && 10#$WATCH_CMD_TIMEOUT_SECONDS <= 600)); }; then
+    echo "ERROR: WATCH_CMD_TIMEOUT_SECONDS in host.conf must be a whole number from 1 to 600." >&2; exit 1
+  fi
+  WATCH_CMD_TIMEOUT_SECONDS=$((10#$WATCH_CMD_TIMEOUT_SECONDS))
+fi
 case $WATCH_NOTIFY_ON_RECOVERY in 0 | 1) ;; *) echo "ERROR: WATCH_NOTIFY_ON_RECOVERY in host.conf must be 0 or 1." >&2; exit 1 ;; esac
 case $WATCH_NTFY in auto | off) ;; *) echo "ERROR: WATCH_NTFY in host.conf must be auto or off." >&2; exit 1 ;; esac
 if ! { [[ $WATCH_NTFY_PORT =~ ^[0-9]{1,5}$ ]] && ((10#$WATCH_NTFY_PORT >= 1 && 10#$WATCH_NTFY_PORT <= 65535)); }; then
@@ -272,6 +291,30 @@ jfield() { # field
 
 [[ -d $INBOX && -d $OUTBOX ]] || { echo "ERROR: $INBOX and $OUTBOX must exist (docs/06-install-truenas.md, Install the host deployer)." >&2; exit 1; }
 mkdir -p "$STATE"
+if ((PAUSE_WATCH || RESUME_WATCH)); then
+  if ((PAUSE_WATCH && RESUME_WATCH)); then echo "ERROR: use either --pause-watch or --resume-watch, not both." >&2; exit 2; fi
+  if ((RESUME_WATCH)); then
+    if ((DRY)); then echo "[dry-run] would remove $STATE/watch-maintenance"; exit 0; fi
+    rm -f "$STATE/watch-maintenance"
+    echo "Host watchman resumed."
+    exit 0
+  fi
+  if ! { [[ $PAUSE_MINUTES =~ ^[0-9]{1,4}$ ]] && ((10#$PAUSE_MINUTES >= 1 && 10#$PAUSE_MINUTES <= 1440)); }; then
+    echo "ERROR: --pause-watch minutes must be a whole number from 1 to 1440." >&2; exit 2
+  fi
+  PAUSE_MINUTES=$((10#$PAUSE_MINUTES))
+  pause_until=$(($(date -u +%s) + PAUSE_MINUTES * 60))
+  pause_iso="$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' "$pause_until")"
+  if ((DRY)); then echo "[dry-run] would pause host watchman until $pause_iso"; exit 0; fi
+  (
+    umask 077
+    printf 'until=%s\nreason=manual\n' "$pause_until" >"$STATE/watch-maintenance.tmp"
+    chmod 600 "$STATE/watch-maintenance.tmp"
+    mv -f "$STATE/watch-maintenance.tmp" "$STATE/watch-maintenance"
+  )
+  echo "Host watchman paused for ${PAUSE_MINUTES} minutes (until $pause_iso). Run '$0 --resume-watch' to resume early."
+  exit 0
+fi
 # BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
 # deployer writes it, and it is separate from reporting (host.json), so deployer-run.sh judges a new copy by this file and a
 # failing report never counts against it. MINE is the request file a tick took, removed on the way out as before.
@@ -2873,8 +2916,11 @@ WATCH_NTFY_FILE="$STATE/watch-ntfy"
 WATCH_RESTARTS_FILE="$STATE/watch-restarts"
 WATCH_EVIDENCE_FILE="$STATE/watch-evidence.log"
 WATCH_EVIDENCE_PREV="$STATE/watch-evidence.prev.log"
+WATCH_MAINT_FILE="$STATE/watch-maintenance"
+WATCH_MAINT_DEPLOY_FILE="$STATE/watch-maintenance.deploy"
 
 watch_compose() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout 10 docker compose "$@"); }
+watch_compose_timeout() { local secs=$1; shift; (cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout -k 10 "$secs" docker compose "$@"); }
 
 watch_redact() {
   sed -E 's/(authorization[=: ]+)(bearer|basic)[ ]+[^ ]+/\1[redacted]/Ig; s/(bearer[ ]+)[^ ]+/\1[redacted]/Ig; s/((token|secret|password|passwd|api[_-]?key|authorization|bearer|credential)[A-Za-z0-9_-]*[=: ]+)[^ ]+/\1[redacted]/Ig; s/(tk_[a-z0-9]{29}|ghp_|github_pat_|sk-|xox[bp]-)[A-Za-z0-9_-]*/[redacted]/g; s#(https?://)[^/@ ]+@#\1[redacted]@#g'
@@ -2993,7 +3039,8 @@ watch_ntfy_read_cache() { # populates WN_CID WN_IP WN_TOPIC WN_TOKEN; returns 0 
   [[ $WN_TOPIC =~ ^[A-Za-z0-9_-]{1,64}$ && $WN_TOKEN =~ ^tk_[a-z0-9]{29}$ ]]
 }
 
-watch_ntfy_refresh() { # healthy ticks only: cache local ntfy bridge IP, topic and token when cid changes
+watch_ntfy_refresh() { # [force=0|1]: cache local ntfy bridge IP, topic and token when cid changes (or forced after a failed send)
+  local force=${1:-0}
   if [[ $WATCH_NTFY != auto ]]; then
     ((DRY)) || rm -f "$WATCH_NTFY_FILE" 2>/dev/null || true
     return 0
@@ -3006,7 +3053,7 @@ watch_ntfy_refresh() { # healthy ticks only: cache local ntfy bridge IP, topic a
   [[ $ncids == 1 ]] || return 0
   cid="${cids%%$'\n'*}"
   [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || return 0
-  if watch_ntfy_read_cache && [[ $WN_CID == "$cid" ]]; then return 0; fi
+  if ((!force)) && watch_ntfy_read_cache && [[ $WN_CID == "$cid" ]]; then return 0; fi
   # shellcheck disable=SC2016 # Go template
   ips="$(timeout 10 docker inspect -f '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}' "$cid" 2>/dev/null || true)"
   ip=""
@@ -3073,13 +3120,23 @@ watch_send_alert() { # kind(watch_down|watch_recovered|watch_deploy_stuck) title
     else
       log "Watch alert via NTFY_ALERT_URL failed."
     fi
-  # Tier 2: cached local ntfy bridge IP (survives stuck dockerd), falling back to docker exec.
+  # Tier 2: cached local ntfy bridge IP (survives stuck dockerd), refreshing once on failure (rotated token/IP), then docker exec fallback.
   elif [[ $WATCH_NTFY == auto ]] && watch_ntfy_read_cache; then
-    local ntfy_ok=0
+    local ntfy_ok=0 old_ip=$WN_IP old_topic=$WN_TOPIC old_tok=$WN_TOKEN
     if [[ -n $WN_IP ]]; then
       ip_host="$WN_IP"; [[ $ip_host != *:* ]] || ip_host="[$ip_host]"
       if watch_curl_ntfy "http://${ip_host}:${WATCH_NTFY_PORT}/${WN_TOPIC}" "$WN_TOKEN" "$title" "$priority" "$tags" "$body"; then
         ntfy_ok=1; sent=1
+      fi
+    fi
+    if ((!ntfy_ok)) && have_docker; then
+      watch_ntfy_refresh 1 || true
+      watch_ntfy_read_cache || true
+      if [[ -n $WN_IP ]] && [[ $WN_IP != "$old_ip" || $WN_TOPIC != "$old_topic" || $WN_TOKEN != "$old_tok" ]]; then
+        ip_host="$WN_IP"; [[ $ip_host != *:* ]] || ip_host="[$ip_host]"
+        if watch_curl_ntfy "http://${ip_host}:${WATCH_NTFY_PORT}/${WN_TOPIC}" "$WN_TOKEN" "$title" "$priority" "$tags" "$body"; then
+          ntfy_ok=1; sent=1
+        fi
       fi
     fi
     if ((!ntfy_ok)) && have_docker; then
@@ -3192,8 +3249,39 @@ watch_wait_leader() { # seconds
   done
 }
 
+watch_maintenance_active() { # now_s: returns 0 if a valid root-only maintenance pause or live deploy.sh marker is active
+  local now_s=$1 f k v until_s pid reason
+  WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
+  for f in "$WATCH_MAINT_FILE" "$WATCH_MAINT_DEPLOY_FILE"; do
+    [[ -f $f && ! -L $f ]] || continue
+    [[ $(stat -c %u "$f" 2>/dev/null) == "$(id -u)" && $(stat -c %a "$f" 2>/dev/null) =~ ^[0-7]00$ ]] || continue
+    until_s="" pid="" reason=""
+    while IFS='=' read -r k v; do
+      case $k in
+        until) until_s=$v ;;
+        pid) pid=$v ;;
+        reason) reason=$v ;;
+      esac
+    done <"$f"
+    if [[ ! $until_s =~ ^[0-9]{9,12}$ ]] || ((until_s <= now_s)) || ((until_s > now_s + 86400)); then
+      ((DRY)) || rm -f "$f" 2>/dev/null || true
+      continue
+    fi
+    if [[ -n $pid ]]; then
+      if [[ ! $pid =~ ^[0-9]{1,7}$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+        ((DRY)) || rm -f "$f" 2>/dev/null || true
+        continue
+      fi
+    fi
+    WATCH_PAUSED_UNTIL="$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' "$until_s")"
+    WATCH_PAUSED_REASON="${reason:-manual}"
+    return 0
+  done
+  return 1
+}
+
 watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGUSR2 if other isn't leading
-  local c=$1 secs=$2 other end=$((SECONDS + $2)) role
+  local c=$1 secs=$2 other end=$((SECONDS + $2)) role cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}" cmd_rc=0
   other="$(other_colour "$c")"
   while :; do
     role="$(watch_colour_role "$c")"
@@ -3201,7 +3289,12 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
     if [[ $role == standby ]]; then
       if [[ $(watch_colour_role "$other") != leader ]]; then
         log "Watch: server-$c started in standby; sending SIGUSR2 to promote it."
-        compose kill -s USR2 "server-$c" >>"$LOG" 2>&1 || true
+        cmd_rc=0
+        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$c" >>"$LOG" 2>&1 || cmd_rc=$?
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          log "Watch: SIGUSR2 promotion of server-$c timed out after ${cmd_to}s."
+          return 124
+        fi
       fi
       return 0
     fi
@@ -3210,15 +3303,19 @@ watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGU
   done
 }
 
-watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED
-  W_CAUSE="" W_ACTION="none" W_RECOVERED=0
-  # Never touch containers while soak is active or status.json says running.
+watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT
+  local cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}"
+  local restart_to="${WATCH_CMD_TIMEOUT_SECONDS:-$((BG_STOP_SECONDS + 60))}"
+  local cmd_rc=0 now_s
+  W_CAUSE="" W_ACTION="none" W_RECOVERED=0 W_TIMEOUT=0
+  now_s="$(date -u +%s)"
+  # Never touch containers while soak or maintenance pause is active.
   if [[ -e $STATE/soak || -L $STATE/soak ]]; then
     log "Watch: skipping recovery because a post-deploy soak window is active."
     return 2
   fi
-  if [[ -f $OUTBOX/status.json && ! -L $OUTBOX/status.json ]] && [[ $(jfield result <"$OUTBOX/status.json") == running ]]; then
-    log "Watch: skipping recovery because a deploy is currently running."
+  if watch_maintenance_active "$now_s"; then
+    log "Watch: skipping recovery because maintenance pause is active ($WATCH_PAUSED_REASON until $WATCH_PAUSED_UNTIL)."
     return 2
   fi
   if bluegreen_enabled; then
@@ -3234,7 +3331,13 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
     if [[ $prun != true ]]; then
       log "Watch: proxy is not running; starting proxy without recreating."
       W_CAUSE="proxy_stopped" W_ACTION="start_proxy"
-      compose up -d --no-deps --no-recreate proxy >>"$LOG" 2>&1 || true # watch-recover: start stopped proxy only
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps --no-recreate proxy >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: start stopped proxy only
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting proxy timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
       sleep "$BG_POLL_SECONDS"
       if watch_probe; then W_RECOVERED=1; return 0; fi
     fi
@@ -3243,8 +3346,18 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
     if [[ $lrun != true ]]; then
       W_CAUSE="server_exited" W_ACTION="start_server"
       log "Watch: server-$live is not running; starting server-$live."
-      compose up -d --no-deps "server-$live" >>"$LOG" 2>&1 || true
-      if [[ $live == green ]]; then watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || true; fi
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps "server-$live" >>"$LOG" 2>&1 || cmd_rc=$?
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting server-$live timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
+      if [[ $live == green ]]; then
+        cmd_rc=0
+        watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+        if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+      fi
     else
       lrole="$(watch_colour_role "$live")"
       if [[ $lrole == standby ]]; then
@@ -3256,12 +3369,28 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
         fi
         W_CAUSE="stuck_in_standby" W_ACTION="promote_standby"
         log "Watch: server-$live is running in standby; sending SIGUSR2 to promote it."
-        compose kill -s USR2 "server-$live" >>"$LOG" 2>&1 || true
+        cmd_rc=0
+        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$live" >>"$LOG" 2>&1 || cmd_rc=$?
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          W_TIMEOUT=1
+          log "Watch: promoting server-$live timed out after ${cmd_to}s; treating as failed attempt."
+          return 1
+        fi
       else
         W_CAUSE="server_unresponsive" W_ACTION="restart_server"
         log "Watch: server-$live is running but unresponsive; restarting server-$live."
-        compose restart -t "$BG_STOP_SECONDS" "server-$live" >>"$LOG" 2>&1 || true
-        if [[ $live == green ]]; then watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || true; fi
+        cmd_rc=0
+        watch_compose_timeout "$restart_to" restart -t "$BG_STOP_SECONDS" "server-$live" >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: restart unresponsive server
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          W_TIMEOUT=1
+          log "Watch: restarting server-$live timed out after ${restart_to}s; treating as failed attempt."
+          return 1
+        fi
+        if [[ $live == green ]]; then
+          cmd_rc=0
+          watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+          if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+        fi
       fi
     fi
   else
@@ -3271,11 +3400,23 @@ watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACT
     if [[ $srun != true ]]; then
       W_CAUSE="server_exited" W_ACTION="start_server"
       log "Watch: server is not running; starting server."
-      compose up -d --no-deps server >>"$LOG" 2>&1 || true
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps server >>"$LOG" 2>&1 || cmd_rc=$?
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting server timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
     else
       W_CAUSE="server_unresponsive" W_ACTION="restart_server"
       log "Watch: server is running but unresponsive; restarting server."
-      compose restart -t "$BG_STOP_SECONDS" server >>"$LOG" 2>&1 || true
+      cmd_rc=0
+      watch_compose_timeout "$restart_to" restart -t "$BG_STOP_SECONDS" server >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: restart unresponsive server
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: restarting server timed out after ${restart_to}s; treating as failed attempt."
+        return 1
+      fi
     fi
   fi
   if watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS"; then
@@ -3296,6 +3437,7 @@ watch_write_state() {
       printf 'active_attempts=%s\n' "$WS_ATTEMPTS"
       printf 'active_paged=%s\n' "$WS_PAGED"
       printf 'active_evidence_taken=%s\n' "$WS_EVIDENCE_TAKEN"
+      printf 'active_recovery_done=%s\n' "$WS_RECOVERY_DONE"
       printf 'stuck_alerted_id=%s\n' "$WS_STUCK_ALERTED"
       printf 'last_id=%s\n' "$WS_LAST_ID"
       printf 'last_started_at=%s\n' "$WS_LAST_STARTED"
@@ -3304,6 +3446,7 @@ watch_write_state() {
       printf 'last_action=%s\n' "$WS_LAST_ACTION"
       printf 'last_outcome=%s\n' "$WS_LAST_OUTCOME"
       printf 'last_paged=%s\n' "$WS_LAST_PAGED"
+      printf 'last_alert_failed=%s\n' "$WS_LAST_ALERT_FAILED"
       printf 'last_evidence_file=%s\n' "$WS_LAST_EVIDENCE"
     } >"$WATCH_STATE_FILE.tmp"
     chmod 600 "$WATCH_STATE_FILE.tmp"
@@ -3311,29 +3454,48 @@ watch_write_state() {
   ) 2>/dev/null || true
 }
 
-watch_write_outbox() { # state(healthy|degraded|down)
+watch_write_outbox() { # state(healthy|degraded|down|paused)
   ((!DRY)) || return 0
-  local st=$1 chan hb=false ds_json=null inc_json=null rec_json=null ev_json=null p_bool=false
+  local st=$1 chan hb=false ds_json=null pu_json=null inc_json=null rec_json=null ev_json=null p_bool=false af_bool=false
   chan="$(watch_alert_channel)"
   [[ -z $HEARTBEAT_URL ]] || hb=true
   [[ -z $WS_DOWN_SINCE ]] || ds_json="$(jstr "$WS_DOWN_SINCE")"
+  [[ -z ${WATCH_PAUSED_UNTIL:-} ]] || pu_json="$(jstr "$WATCH_PAUSED_UNTIL")"
   if [[ -n $WS_LAST_ID ]]; then
     [[ -z $WS_LAST_RECOVERED ]] || rec_json="$(jstr "$WS_LAST_RECOVERED")"
     [[ -z $WS_LAST_EVIDENCE ]] || ev_json="$(jstr "$WS_LAST_EVIDENCE")"
     [[ $WS_LAST_PAGED != 1 ]] || p_bool=true
-    inc_json="$(printf '{"id": %s, "startedAt": %s, "recoveredAt": %s, "cause": %s, "action": %s, "outcome": %s, "paged": %s, "evidenceFile": %s}' \
+    [[ $WS_LAST_ALERT_FAILED != 1 ]] || af_bool=true
+    inc_json="$(printf '{"id": %s, "startedAt": %s, "recoveredAt": %s, "cause": %s, "action": %s, "outcome": %s, "paged": %s, "alertUndelivered": %s, "evidenceFile": %s}' \
       "$(jstr "$WS_LAST_ID")" "$(jstr "$WS_LAST_STARTED")" "$rec_json" "$(jstr "$WS_LAST_CAUSE")" \
-      "$(jstr "$WS_LAST_ACTION")" "$(jstr "$WS_LAST_OUTCOME")" "$p_bool" "$ev_json")"
+      "$(jstr "$WS_LAST_ACTION")" "$(jstr "$WS_LAST_OUTCOME")" "$p_bool" "$af_bool" "$ev_json")"
   fi
-  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "lastIncident": %s}\n' \
-    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$inc_json" >"$OUTBOX/watch.json.tmp"
+  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s}\n' \
+    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" >"$OUTBOX/watch.json.tmp"
   chmod 644 "$OUTBOX/watch.json.tmp"
   mv -f "$OUTBOX/watch.json.tmp" "$OUTBOX/watch.json"
 }
 
+watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when delivery succeeds; retries next tick on failure
+  local title=$1 body=$2
+  if watch_send_alert "watch_down" "$title" "5" "rotating_light" "$body"; then
+    WS_PAGED=1
+    WS_LAST_PAGED=1
+    WS_LAST_OUTCOME="alerted"
+    WS_LAST_ALERT_FAILED=0
+  else
+    WS_PAGED=0
+    WS_LAST_PAGED=0
+    WS_LAST_OUTCOME="alert_failed"
+    WS_LAST_ALERT_FAILED=1
+    log "Watch: alert delivery failed across all configured channels (channel=$(watch_alert_channel)); will retry on next tick."
+  fi
+}
+
 watch_tick_inner() {
-  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_STUCK_ALERTED=""
-  local WS_LAST_ID="" WS_LAST_STARTED="" WS_LAST_RECOVERED="" WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_PAGED=0 WS_LAST_EVIDENCE=""
+  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED=""
+  local WS_LAST_ID="" WS_LAST_STARTED="" WS_LAST_RECOVERED="" WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_EVIDENCE=""
+  local WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
   if [[ -f $WATCH_STATE_FILE && ! -L $WATCH_STATE_FILE ]]; then
     local k v
     while IFS='=' read -r k v; do
@@ -3344,6 +3506,7 @@ watch_tick_inner() {
         active_attempts) [[ $v =~ ^[0-9]+$ ]] && WS_ATTEMPTS=$((10#$v)) ;;
         active_paged) [[ $v == 1 ]] && WS_PAGED=1 ;;
         active_evidence_taken) [[ $v == 1 ]] && WS_EVIDENCE_TAKEN=1 ;;
+        active_recovery_done) [[ $v == 1 ]] && WS_RECOVERY_DONE=1 ;;
         stuck_alerted_id) WS_STUCK_ALERTED=$v ;;
         last_id) WS_LAST_ID=$v ;;
         last_started_at) WS_LAST_STARTED=$v ;;
@@ -3352,22 +3515,31 @@ watch_tick_inner() {
         last_action) WS_LAST_ACTION=$v ;;
         last_outcome) WS_LAST_OUTCOME=$v ;;
         last_paged) [[ $v == 1 ]] && WS_LAST_PAGED=1 ;;
+        last_alert_failed) [[ $v == 1 ]] && WS_LAST_ALERT_FAILED=1 ;;
         last_evidence_file) WS_LAST_EVIDENCE=$v ;;
       esac
     done <"$WATCH_STATE_FILE"
   fi
 
-  local now_iso now_s deploy_active=0 st_res="" st_started="" st_id="" st_target="" st_commit=""
+  local now_iso now_s lock_held=0 deploy_active=0 st_res="" st_started="" st_id="" st_target="" st_commit=""
   now_iso="$(now)"
   now_s="$(date -u +%s)"
 
-  # Check if a deploy is currently active (either $D/lock is held or status.json says running).
+  # Check deliberate maintenance pause (--pause-watch or by-hand deploy.sh marker) first.
+  if watch_maintenance_active "$now_s"; then
+    WS_FAILS=0 WS_DOWN_SINCE=""
+    watch_write_state
+    watch_write_outbox "paused"
+    return 0
+  fi
+
+  # Check if a deploy is currently active ($D/lock held, e.g. host-deployer or rebuild-live.sh, or fresh status.json running).
+  if watch_deploy_lock_held; then lock_held=1; deploy_active=1; fi
   if [[ -f $OUTBOX/status.json && ! -L $OUTBOX/status.json ]]; then
     local st_body
     st_body="$(cat "$OUTBOX/status.json" 2>/dev/null || true)"
     st_res="$(jfield result <<<"$st_body")"
     if [[ $st_res == running ]]; then
-      deploy_active=1
       st_started="$(jfield started <<<"$st_body")"
       st_id="$(jfield id <<<"$st_body")"
       st_target="$(jfield target <<<"$st_body")"
@@ -3376,19 +3548,32 @@ watch_tick_inner() {
       if [[ -n $st_started ]]; then started_s="$(date -u -d "$st_started" +%s 2>/dev/null || echo 0)"; fi
       if [[ ! $started_s =~ ^[0-9]+$ ]] || ((started_s == 0)); then started_s="$(stat -c %Y "$OUTBOX/status.json" 2>/dev/null || echo "$now_s")"; fi
       age=$((now_s - started_s))
-      if ((age >= WATCH_DEPLOY_STUCK_SECONDS)) && [[ $WS_STUCK_ALERTED != "$stuck_key" ]]; then
+      if ((lock_held == 1 || age < 120)); then
+        deploy_active=1
+      else
+        log "Watch: outbox/status.json says running (${age}s old) without $D/lock held; not suppressing outage watch."
+      fi
+      if ((lock_held == 1 && age >= WATCH_DEPLOY_STUCK_SECONDS)) && [[ $WS_STUCK_ALERTED != "$stuck_key" ]]; then
         log "Watch: deploy $stuck_key has been running for $((age / 60)) minutes; sending stuck-deploy alert."
-        watch_send_alert "watch_deploy_stuck" "Boss Man deploy stuck" "5" "warning" \
-          "A ${st_target:-server} deploy (${st_commit:0:8}) has been running for $((age / 60)) minutes (started ${st_started:-unknown}). Check $LOG and docker compose ps on the host." || true
-        WS_STUCK_ALERTED="$stuck_key"
-        WS_LAST_ID="watch-stuck-$now_s"
+        local safe_stuck="${stuck_key//[^A-Za-z0-9._-]/_}"
+        WS_LAST_ID="watch-stuck-${safe_stuck:-$now_s}"
         WS_LAST_STARTED="${st_started:-$now_iso}"
         WS_LAST_RECOVERED=""
         WS_LAST_CAUSE="deploy_stuck"
         WS_LAST_ACTION="none"
-        WS_LAST_OUTCOME="alerted"
-        WS_LAST_PAGED=1
         WS_LAST_EVIDENCE=""
+        if watch_send_alert "watch_deploy_stuck" "Boss Man deploy stuck" "5" "warning" \
+          "A ${st_target:-server} deploy (${st_commit:0:8}) has been running for $((age / 60)) minutes (started ${st_started:-unknown}). Check $LOG and docker compose ps on the host."; then
+          WS_STUCK_ALERTED="$stuck_key"
+          WS_LAST_OUTCOME="alerted"
+          WS_LAST_PAGED=1
+          WS_LAST_ALERT_FAILED=0
+        else
+          WS_LAST_OUTCOME="alert_failed"
+          WS_LAST_PAGED=0
+          WS_LAST_ALERT_FAILED=1
+          log "Watch: stuck-deploy alert could not be delivered (channel=$(watch_alert_channel)); will retry on next tick."
+        fi
       fi
     else
       WS_STUCK_ALERTED=""
@@ -3396,22 +3581,21 @@ watch_tick_inner() {
   else
     WS_STUCK_ALERTED=""
   fi
-  if watch_deploy_lock_held; then deploy_active=1; fi
 
   # 1. Probe /api/ready (Docker-free first).
   if watch_probe; then
-    watch_ntfy_refresh || true
+    watch_ntfy_refresh 0 || true
     if ((WS_PAGED == 1)); then
       log "Watch: Boss Man is answering again (was down since ${WS_DOWN_SINCE:-unknown}); sending recovery notice."
       watch_send_alert "watch_recovered" "Boss Man is back up" "3" "white_check_mark" \
-        "Boss Man is answering again at $now_iso (was down since ${WS_DOWN_SINCE:-unknown})." || true
+        "Boss Man is answering again at $now_iso (was down since ${WS_DOWN_SINCE:-unknown})." || log "Watch: back-up notice could not be delivered."
       WS_LAST_RECOVERED="$now_iso"
       [[ $WS_LAST_OUTCOME == recovered ]] || WS_LAST_OUTCOME="recovered_externally"
     elif [[ -n $WS_ACTIVE_ID && -z $WS_LAST_RECOVERED ]]; then
       WS_LAST_RECOVERED="$now_iso"
       [[ $WS_LAST_OUTCOME == recovered ]] || WS_LAST_OUTCOME="recovered_externally"
     fi
-    WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0
+    WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
     watch_write_state
     watch_write_outbox "healthy"
     if ((!DRY)) && [[ -n $HEARTBEAT_URL ]]; then
@@ -3444,7 +3628,10 @@ watch_tick_inner() {
   fi
 
   # Threshold reached (WS_FAILS >= WATCH_DOWN_TICKS).
-  [[ -n $WS_ACTIVE_ID ]] || WS_ACTIVE_ID="watch-${now_s}-$$"
+  if [[ -z $WS_ACTIVE_ID ]]; then
+    WS_ACTIVE_ID="watch-${now_s}-$$"
+    WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_EVIDENCE=""
+  fi
   WS_LAST_ID="$WS_ACTIVE_ID"
   WS_LAST_STARTED="$WS_DOWN_SINCE"
   WS_LAST_RECOVERED=""
@@ -3465,10 +3652,10 @@ watch_tick_inner() {
 
   # Check Docker daemon health before touching any container.
   if ! have_docker || ! timeout 10 docker info >/dev/null 2>&1; then
-    WS_LAST_CAUSE="docker_unresponsive" WS_LAST_ACTION="none" WS_LAST_OUTCOME="alerted" WS_PAGED=1 WS_LAST_PAGED=1
+    WS_LAST_CAUSE="docker_unresponsive" WS_LAST_ACTION="none"
     log "Watch: Docker daemon is not answering (down since $WS_DOWN_SINCE); alerting without restarting Docker."
-    watch_send_alert "watch_down" "Boss Man is down (Docker not answering)" "5" "rotating_light" \
-      "Boss Man has not answered since $WS_DOWN_SINCE ($WATCH_PROBE_WHY), and Docker is not answering on the host. No container restart was attempted. Check: journalctl -u docker -n 50 and $WATCH_EVIDENCE_FILE." || true
+    watch_deliver_down_alert "Boss Man is down (Docker not answering)" \
+      "Boss Man has not answered since $WS_DOWN_SINCE ($WATCH_PROBE_WHY), and Docker is not answering on the host. No container restart was attempted. Check: journalctl -u docker -n 50 and $WATCH_EVIDENCE_FILE."
     watch_write_state
     watch_write_outbox "down"
     return 0
@@ -3476,24 +3663,24 @@ watch_tick_inner() {
 
   # Check database health before bouncing the server.
   if ! watch_db_healthy; then
-    WS_LAST_CAUSE="db_unhealthy" WS_LAST_ACTION="none" WS_LAST_OUTCOME="alerted" WS_PAGED=1 WS_LAST_PAGED=1
+    WS_LAST_CAUSE="db_unhealthy" WS_LAST_ACTION="none"
     log "Watch: database container (db) is down or unhealthy (down since $WS_DOWN_SINCE); alerting without restarting server or db."
-    watch_send_alert "watch_down" "Boss Man is down (database unhealthy)" "5" "rotating_light" \
-      "Boss Man has not answered since $WS_DOWN_SINCE and the database container (db) is stopped or unhealthy. No server or database restart was attempted. Check: docker compose ps and docker compose logs --tail 50 db (evidence: $WATCH_EVIDENCE_FILE)." || true
+    watch_deliver_down_alert "Boss Man is down (database unhealthy)" \
+      "Boss Man has not answered since $WS_DOWN_SINCE and the database container (db) is stopped or unhealthy. No server or database restart was attempted. Check: docker compose ps and docker compose logs --tail 50 db (evidence: $WATCH_EVIDENCE_FILE)."
     watch_write_state
     watch_write_outbox "down"
     return 0
   fi
 
-  # Bounded recovery check.
+  # Bounded recovery check (skipped if recovery already finished/failed/timed out for this outage and we are retrying an undelivered alert).
   local daily
   daily="$(watch_daily_restarts "$now_s")"
-  if ((WS_ATTEMPTS < WATCH_MAX_ATTEMPTS && daily < WATCH_MAX_DAILY)); then
+  if ((WS_RECOVERY_DONE == 0 && WS_ATTEMPTS < WATCH_MAX_ATTEMPTS && daily < WATCH_MAX_DAILY)); then
     if ((DRY)); then
       log "[dry-run] watch would attempt recovery ($((WS_ATTEMPTS + 1))/$WATCH_MAX_ATTEMPTS, daily $((daily + 1))/$WATCH_MAX_DAILY)"
       return 0
     fi
-    local rec_rc=0
+    local rec_rc=0 W_TIMEOUT=0
     W_CAUSE="" W_ACTION="none" W_RECOVERED=0
     # Acquire $D/lock non-blocking only for the recovery action so we never race a deploy.
     (
@@ -3504,15 +3691,15 @@ watch_tick_inner() {
       flock -n 9 || exit 75
       rc=0
       watch_do_recovery || rc=$?
-      (umask 077; printf '%s\t%s\t%s\n' "$W_CAUSE" "$W_ACTION" "$W_RECOVERED" >"$STATE/watch-rec.$$")
+      (umask 077; printf '%s\t%s\t%s\t%s\n' "$W_CAUSE" "$W_ACTION" "$W_RECOVERED" "$W_TIMEOUT" >"$STATE/watch-rec.$$")
       exit "$rc"
     ) || rec_rc=$?
     if [[ -f $STATE/watch-rec.$$ ]]; then
-      IFS=$'\t' read -r W_CAUSE W_ACTION W_RECOVERED <"$STATE/watch-rec.$$" || true
+      IFS=$'\t' read -r W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT <"$STATE/watch-rec.$$" || true
       rm -f "$STATE/watch-rec.$$"
     fi
     if ((rec_rc == 75 || rec_rc == 2)); then
-      # Deploy lock or soak became active just before recovery; stand aside.
+      # Deploy lock, maintenance pause, or soak became active just before recovery; stand aside.
       watch_write_state
       watch_write_outbox "degraded"
       return 0
@@ -3528,22 +3715,29 @@ watch_tick_inner() {
       local rec_at
       rec_at="$(now)"
       log "Watch: recovered Boss Man ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS)."
-      WS_LAST_OUTCOME="recovered" WS_LAST_RECOVERED="$rec_at" WS_LAST_PAGED=0
+      WS_LAST_OUTCOME="recovered" WS_LAST_RECOVERED="$rec_at" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0
       if [[ $WATCH_NOTIFY_ON_RECOVERY == 1 ]]; then
         watch_send_alert "watch_recovered" "Boss Man recovered automatically" "3" "white_check_mark" \
-          "Boss Man stopped answering at $WS_DOWN_SINCE ($WS_LAST_CAUSE) and recovered automatically via $WS_LAST_ACTION at $rec_at. Evidence saved to $WATCH_EVIDENCE_FILE." || true
+          "Boss Man stopped answering at $WS_DOWN_SINCE ($WS_LAST_CAUSE) and recovered automatically via $WS_LAST_ACTION at $rec_at. Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: auto-recovery notice could not be delivered."
       fi
-      WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0
+      WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
       watch_write_state
       watch_write_outbox "healthy"
       return 0
     fi
-    # Recovery did not succeed yet: if no more attempts remain (or action was refused), alert now.
-    if [[ $W_ACTION == none ]] || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
-      WS_LAST_OUTCOME="alerted" WS_PAGED=1 WS_LAST_PAGED=1
-      log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); sending alert."
-      watch_send_alert "watch_down" "Boss Man is down (recovery failed)" "5" "rotating_light" \
-        "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS attempts). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE." || true
+    # Recovery did not succeed yet: if it timed out, was refused, or no attempts remain, stop recovering and alert now.
+    if ((W_TIMEOUT == 1)) || [[ $W_ACTION == none ]] || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
+      WS_RECOVERY_DONE=1
+      if ((W_TIMEOUT == 1)); then
+        WS_LAST_CAUSE="${WS_LAST_CAUSE}_timeout"
+        log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); sending alert."
+        watch_deliver_down_alert "Boss Man is down (recovery timed out)" \
+          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, timed out). Check on the host: docker compose ps, journalctl -u docker -n 50, and $WATCH_EVIDENCE_FILE."
+      else
+        log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); sending alert."
+        watch_deliver_down_alert "Boss Man is down (recovery failed)" \
+          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS attempts). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
+      fi
     else
       WS_LAST_OUTCOME="ongoing"
       log "Watch: recovery attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS did not restore leader yet; will retry next minute."
@@ -3553,11 +3747,18 @@ watch_tick_inner() {
     return 0
   fi
 
-  # Recovery budget exhausted (daily cap or WATCH_MAX_ATTEMPTS=0): alert once without restarting.
-  WS_LAST_CAUSE="${WS_LAST_CAUSE:-server_down}" WS_LAST_ACTION="none" WS_LAST_OUTCOME="alerted" WS_PAGED=1 WS_LAST_PAGED=1
-  log "Watch: recovery cap reached ($WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS outage, $daily/$WATCH_MAX_DAILY daily); alerting without restarting."
-  watch_send_alert "watch_down" "Boss Man is down (restart cap reached)" "5" "rotating_light" \
-    "Boss Man has been down since $WS_DOWN_SINCE ($WATCH_PROBE_WHY) and automatic restarts hit the safety limit ($WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS this outage, $daily/$WATCH_MAX_DAILY in 24h). Check on the host: docker compose ps and $WATCH_EVIDENCE_FILE." || true
+  # Recovery budget exhausted (daily cap, WATCH_MAX_ATTEMPTS=0, or retrying a previously undelivered outage alert).
+  WS_RECOVERY_DONE=1
+  WS_LAST_CAUSE="${WS_LAST_CAUSE:-server_down}"
+  [[ -n $WS_LAST_ACTION ]] || WS_LAST_ACTION="none"
+  local alert_title="Boss Man is down (restart cap reached)"
+  case $WS_LAST_CAUSE in
+    *_timeout) alert_title="Boss Man is down (recovery timed out)" ;;
+    wrong_colour_leading | proxy_include_missing) alert_title="Boss Man is down (recovery failed)" ;;
+  esac
+  log "Watch: alerting without restarting (cause: $WS_LAST_CAUSE, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS outage, $daily/$WATCH_MAX_DAILY daily)."
+  watch_deliver_down_alert "$alert_title" \
+    "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; $WATCH_PROBE_WHY; automatic restarts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS this outage, $daily/$WATCH_MAX_DAILY in 24h). Check on the host: docker compose ps and $WATCH_EVIDENCE_FILE."
   watch_write_state
   watch_write_outbox "down"
   return 0
