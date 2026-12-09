@@ -22,6 +22,9 @@ base="${BASE:-origin/main}"
 BOSSMAN_CHECK_THREADS="${BOSSMAN_CHECK_THREADS:-$(node scripts/check-threads.mjs 2>/dev/null || true)}"
 [[ "$BOSSMAN_CHECK_THREADS" =~ ^[1-9][0-9]{0,3}$ ]] || BOSSMAN_CHECK_THREADS=2
 export BOSSMAN_CHECK_THREADS GOMAXPROCS="${GOMAXPROCS:-$BOSSMAN_CHECK_THREADS}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$BOSSMAN_CHECK_THREADS}" TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-$BOSSMAN_CHECK_THREADS}"
+# BOS-3923: server test files that apps/server/test/process-sharing.ts calls safe share a process in a check, which cuts the per-file
+# start-up CPU. BOSSMAN_TEST_SHARE_PROCESS=0 in the caller's environment gives every file its own process again, as before.
+export BOSSMAN_TEST_SHARE_PROCESS="${BOSSMAN_TEST_SHARE_PROCESS:-1}"
 
 # A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592, set by the runner): keep the whole output of this run there too,
 # so a failed step can be read back after the runner restarted. Best effort, and for the outer run only: the heavy
@@ -802,9 +805,10 @@ squeeze_files() { # prints the added or changed test files to squeeze (added fir
     done
   done
 }
-if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
-  # BOS-3913: at the merge gate the ticket is already approved, so a SQUEEZE line can't be acted on before merge and the step
-  # never fails the check; it took a median 237 s of a check slot. Pre-review and hand runs still squeeze.
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+  # BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK without BOSSMAN_PRE_REVIEW_CHECK; BOS-2977) the ticket is already approved,
+  # so a SQUEEZE line can't be acted on before merge and the step never fails the check; it took a median 237 s of a check slot.
+  # Queued pre-review checks set both BOSSMAN_MERGE_CHECK and BOSSMAN_PRE_REVIEW_CHECK, so they (and hand runs) still squeeze.
   echo "SKIP  squeeze (report only): not run at the merge gate, the ticket is already approved; pre-review checks run it"
 elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
   sq_all="$(squeeze_files | { grep . || true; })"
