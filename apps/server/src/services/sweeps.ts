@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, ticketRef } from "@boss-man/shared";
+import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, longWatchIndexes, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, readVerdicts, ticketRef } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
@@ -227,6 +227,22 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     return db.select().from(decisions).where(and(eq(decisions.kind, kind), eq(decisions.status, "open")));
   }
 
+  /**
+   * BOS-4056: what holds the waiting ticket live once its blocker ticket has merged and is only watching: the link is "until
+   * done" (an "until merged" one was released at the merge), the blocker has not finished, and the watch is on the blocker's
+   * own after-merge criteria (BOS-3480) or on a check ticket it created. That is the blocker working, not a stall; without
+   * it the blocker would be watched on its last activity alone. An after-merge check (blocked.checksTicketId) is watched by
+   * BOS-3862's rule instead.
+   */
+  const watchHolds = (b: { id: string; systemState: string | null; mergeCommit: string | null; acceptanceCriteria: unknown; stateNote: string | null; checksTicketId: string | null }, blocked: { checksTicketId: string | null }, until: string) => {
+    if (until !== "done" || !b.mergeCommit || b.systemState === "done" || blocked.checksTicketId === b.id) return false;
+    // A check ticket this blocker made is its watch (BOS-3480 counts it the same way).
+    if (b.checksTicketId && b.checksTicketId !== b.id) return true;
+    const criteria = readCriteria(b.acceptanceCriteria);
+    const verdicts = readVerdicts(criteria, b.stateNote);
+    return longWatchIndexes(criteria).some((i) => !verdicts[i]?.verdict);
+  };
+
   async function staleBlockers(t: Date) {
     // Only live dependencies: the blocked ticket isn't done and no decision stands in for the blocker.
     const deps = await db
@@ -234,7 +250,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .from(ticketDependencies)
       .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockedTicketId))
       .where(and(ne(tickets.systemState, "done"), isNull(ticketDependencies.blockerDecisionId)));
-    const stale = new Map<string, { question: string; options: string[]; recommended: string; companyId: string; ctx: DecisionContext }>();
+    const stale = new Map<string, { question: string; options: string[]; recommended: string; companyId: string; ctx: Extract<DecisionContext, { type: "stale_blocker" }>; dependencyIds: string[] }>();
+    // BOS-4056: an "until done" link to a merged, only-watching blocker is released as "until merged" (what "Drop dependency" on
+    // its card did), rather than one stale card per waiting ticket.
+    const release: string[] = [];
 
     const ticketIds = [...new Set(deps.flatMap(({ dep }) => (dep.blockerTicketId ? [dep.blockerTicketId] : [])))];
     const engagementIds = [...new Set(deps.flatMap(({ dep }) => (!dep.blockerTicketId && dep.blockerEngagementId ? [dep.blockerEngagementId] : [])))];
@@ -261,47 +280,87 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (!b || b.t.systemState === "done") continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
+        // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
+        if (watchHolds(b.t, blocked, dep.until)) {
+          release.push(dep.id);
+          continue;
+        }
         const idle = t.getTime() - later(b.t.lastActivityAt, runActivity.get(b.t.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
+        // BOS-4056: one card for a blocker holding several tickets, not one card per ticket.
+        const one = stale.get(`ticket:${b.t.id}`);
+        if (one) {
+          one.ctx.blockedTicketIds!.push(blocked.id);
+          one.dependencyIds.push(dep.id);
+          continue;
+        }
         const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to you" : "unassigned";
-        stale.set(dep.id, {
+        stale.set(`ticket:${b.t.id}`, {
           question: `"${b.t.title}" (${who}) has blocked "${blocked.title}" with no activity for ${ago(idle)}.`,
           options: [CHASE, REASSIGN, LET_CEO_DECIDE, DROP],
           // Nobody to chase means it needs an owner.
           recommended: b.t.assigneeAgentId || b.t.assignedToOwner ? CHASE : REASSIGN,
           companyId: blocked.companyId,
-          ctx,
+          ctx: { ...ctx, blockedTicketIds: [blocked.id] },
+          dependencyIds: [dep.id],
         });
       } else if (dep.blockerEngagementId) {
         const e = blockerEngagements.get(dep.blockerEngagementId);
         if (!e || e.status === "signed_off") continue;
         const idle = t.getTime() - later(e.createdAt, msgActivity.get(e.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
-        stale.set(dep.id, {
+        const one = stale.get(`engagement:${e.id}`);
+        if (one) {
+          one.ctx.blockedTicketIds!.push(blocked.id);
+          one.dependencyIds.push(dep.id);
+          continue;
+        }
+        stale.set(`engagement:${e.id}`, {
           question: `The engagement "${e.title}" (${e.status.replace("_", " ")}) has blocked "${blocked.title}" with no activity for ${ago(idle)}.`,
           options: [CHASE, LET_CEO_DECIDE, DROP],
           recommended: e.status === "rejected" ? DROP : CHASE,
           companyId: blocked.companyId,
-          ctx,
+          ctx: { ...ctx, blockedTicketIds: [blocked.id] },
+          dependencyIds: [dep.id],
         });
       }
     }
 
-    // Withdraw rows that no longer apply, then raise new ones (one open row per dependency).
+    // BOS-4056: release the "until done" links of merged, only-watching blockers as "until merged", which also wakes their
+    // assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
+    if (release.length) {
+      await db
+        .update(ticketDependencies)
+        .set({ until: "merged", doneConfirmWokenAt: null })
+        .where(inArray(ticketDependencies.id, release));
+    }
+
+    // Withdraw rows that no longer apply, then raise one new row per blocker (BOS-4056; older rows held one dependency each).
+    // An old card for a blocker that is still stale is kept as it is rather than raising a second card for that blocker.
     const open = await openOfKind("stale_blocker");
-    await withdraw(open.filter((d) => !stale.has((d.context as { dependencyId: string }).dependencyId)).map((d) => d.id));
-    const have = new Set(open.map((d) => (d.context as { dependencyId: string }).dependencyId));
+    const liveKeys = new Set<string>();
     let raised = 0;
-    for (const [depId, s] of stale) {
-      if (have.has(depId)) continue;
+    for (const d of open) {
+      const c = d.context as { dependencyId: string; blockerTicketId?: string | null; blockerEngagementId?: string | null };
+      const key = c.blockerTicketId ? `ticket:${c.blockerTicketId}` : c.blockerEngagementId ? `engagement:${c.blockerEngagementId}` : `dep:${c.dependencyId}`;
+      if (stale.has(key) && !liveKeys.has(key)) {
+        liveKeys.add(key);
+        stale.delete(key);
+      } else {
+        await withdraw([d.id]);
+      }
+    }
+    for (const [key, s] of stale) {
+      if (liveKeys.has(key)) continue;
       const rows = await db
         .insert(decisions)
-        .values({ companyId: s.companyId, kind: "stale_blocker", question: s.question, options: s.options, recommendedOption: s.recommended, dedupeKey: `stale:${depId}`, tier: "ceo", context: s.ctx })
+        .values({ companyId: s.companyId, kind: "stale_blocker", question: s.question, options: s.options, recommendedOption: s.recommended, dedupeKey: key, tier: "ceo", context: s.ctx })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
+      if (rows.length) liveKeys.add(key);
       raised += rows.length;
     }
-    return { open: stale.size, raised };
+    return { open: liveKeys.size, raised };
   }
 
   /** A run waiting on a permission decision is waiting on the owner, not stalled or lost. */

@@ -556,6 +556,61 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
+  it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links (BOS-4056)", async () => {
+    ctx = await setup();
+    // A blocker merged yesterday and now watching a 3-day after-merge check, its own long-watch criterion still open.
+    const domain = await ctx.ticket({
+      title: "Buy domain",
+      assigneeAgentId: ctx.ceo.id,
+      acceptanceCriteria: [{ text: "Over 3 days live, the site answers on the real host", after: "merge" }],
+    });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    const waiting = [
+      await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Renew cert", state: "blocked", assigneeAgentId: ctx.worker.id }),
+    ];
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: domain.id, until: "done" });
+    ctx.advance(25 * HOUR);
+
+    // The watch is the blocker working, not a stall: no card, and each link is released as "until merged".
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, domain.id));
+    expect(links.map((l) => l.until)).toEqual(["merged", "merged", "merged"]);
+    // The waiting tickets are freed by the existing "release unblocked" sweep, each with one "unblocked" wake to its assignee.
+    await ctx.sweep();
+    const states = await ctx.db.select({ id: tickets.id, systemState: tickets.systemState }).from(tickets).where(inArray(tickets.id, waiting.map((w) => w.id)));
+    expect(states.map((s) => s.systemState)).toEqual(["ready", "ready", "ready"]);
+    const woken = await ctx.db.select().from(wakes).where(eq(wakes.reason, "unblocked"));
+    expect(new Set(woken.map((w) => w.ticketId))).toEqual(new Set(waiting.map((w) => w.id)));
+  });
+
+  it("raises exactly one card naming every ticket held by one genuinely stale blocker (BOS-4056)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const waiting = [
+      await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Renew cert", state: "blocked", assigneeAgentId: ctx.worker.id }),
+    ];
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: blocker.id });
+    ctx.advance(25 * HOUR);
+
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const rows = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(rows).toHaveLength(1);
+    const ctxCard = rows[0]!.context as { blockedTicketIds?: string[]; blockedTicketId: string };
+    // The card names the blocker's one ticket on the card line, and every ticket it holds for a grouped answer.
+    expect(rows[0]!.question).toContain('"Buy domain"');
+    expect(new Set([ctxCard.blockedTicketId, ...(ctxCard.blockedTicketIds ?? [])])).toEqual(new Set(waiting.map((w) => w.id)));
+
+    // Dropping the dependency on the one card frees every ticket the blocker held.
+    await ctx.req("POST", `/api/decisions/${rows[0]!.id}/answer`, { answer: "Drop dependency" });
+    const states = await ctx.db.select({ systemState: tickets.systemState }).from(tickets).where(inArray(tickets.id, waiting.map((w) => w.id)));
+    expect(states.map((s) => s.systemState)).toEqual(["ready", "ready", "ready"]);
+    expect(await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, blocker.id))).toEqual([]);
+  });
+
   it("recommends reassigning an unowned blocker and needs someone to hand it to", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(null);
