@@ -448,6 +448,23 @@ describe("the runner launcher (R55)", () => {
       for (const bad of [{ agents: 3 }, { slots: 1, agents: "3" }, { slots: 1, agents: -1 }, { slots: 1, agents: 2.5 }, { slots: 1, agents: 1, extra: 1 }]) expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
     });
+
+    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+      const s = await serve();
+      const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
+      expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);
+      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ companies });
+      for (const bad of [
+        { slots: 1, agents: 8, companies: [] },
+        { slots: 1, agents: 8, companies: { "Bad Slug": { agents: 1, checks: true } } },
+        { slots: 1, agents: 8, companies: { a: { agents: 1 } } },
+        { slots: 1, agents: 8, companies: { a: { agents: 99, checks: true } } },
+        { slots: 1, agents: 8, companies: { a: { agents: 1, checks: true, more: 1 } } },
+      ])
+        expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
+      // A refused list leaves the last good one in place.
+      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ companies });
+    });
   });
 
   it("BOS-2904: two installs on one host with a same-named company get their own names and never list or touch each other's runner", async () => {
