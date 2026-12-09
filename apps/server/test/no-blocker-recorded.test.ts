@@ -71,7 +71,9 @@ describe("the gate's same-files hold before review is a recorded blocker (BOS-35
     const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
     expect(links.map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     const card = (await ctx.board()).find((c) => c.id === b.id)!;
-    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    // BOS-3636: the label names the lane the blocker is shown in. Approved here but with no review on record, it is
+    // "unreviewed", so the Board puts its card in "Your review" — the label says "waiting for you", not "in review".
+    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (waiting for you)" });
     // Long past the promise, still not counted as "no blocker recorded".
     await ctx.db.update(tickets).set({ stateChangedAt: ago(NO_BLOCKER_ALERT_MIN + 60) }).where(eq(tickets.id, b.id));
     expect((await noBlockerTickets(ctx.db, new Date())).map((t) => t.id)).not.toContain(b.id);
@@ -83,8 +85,11 @@ describe("a hold behind a re-approved blocker is a recorded blocker everywhere (
     const { a, b } = await heldBehindReopened();
     const card = (await ctx.board()).find((c) => c.id === b.id)!;
     expect(card.blockedBy.map((x) => x.ticketId)).toEqual([a.id]);
-    // The Board's group rule: this is "waits on BOS-3415 (in review)", not "no blocker recorded".
-    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    // BOS-3636: no opinionated reviewer, so the blocker's own card is in "Your review" (waitingOnOwner); the label follows it.
+    expect((card.blockedBy[0] as { ticketWaitingOnOwner?: boolean }).ticketWaitingOnOwner).toBe(true);
+    // BOS-3636: the Board's group rule names the blocker's lane. Re-approved but with no review on record it sits in
+    // "Your review", so this is "waits on BOS-3415 (waiting for you)", never "no blocker recorded".
+    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (waiting for you)" });
     const links = await ctx.planning.ticketLinks(b.id);
     expect(links.waitsOn.map((w) => w.open)).toEqual([true]);
     expect(await openSql(b.id)).toBe(true);
