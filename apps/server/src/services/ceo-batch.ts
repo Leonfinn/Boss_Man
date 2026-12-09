@@ -23,6 +23,11 @@ export type BatchItem = { reason: string; ticketId: string | null; ticketRef: st
 
 /** The window in minutes: the owner's saved number, else the default; 0 means off. Never throws on a bad stored value. */
 export async function ceoBatchMinutes(db: Db): Promise<number> {
+  // Test seam (BOS-4018): the test setup turns the batch window off by default. A globalThis hook, not a vi.mock, so it
+  // also holds when the check lane shares a process between test files (vitest's `isolate: false`), where a setup file's
+  // vi.mock is not re-applied to later files.
+  const hook = (globalThis as { __bossmanCeoBatchMinutes?: (db: Db) => Promise<number> }).__bossmanCeoBatchMinutes;
+  if (hook) return hook(db);
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, CEO_BATCH_SETTING));
   const m = (row?.value as { minutes?: unknown } | undefined)?.minutes;
   return typeof m === "number" && Number.isFinite(m) && m >= 0 && m <= MAX_CEO_BATCH_MINUTES ? Math.floor(m) : DEFAULT_CEO_BATCH_MINUTES;
