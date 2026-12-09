@@ -410,7 +410,8 @@ describe("the runner launcher (R55)", () => {
       expect(cfg.kept).toBeUndefined();
       expect(JSON.parse(readFileSync(path.join(cfg.dataRoot, "launcher-checks.json"), "utf8"))).toEqual({ slots: 1, agents: 2 });
       await api.put("app-co", TOKEN);
-      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 7 * GIB }]);
+      // BOS-4032: each runner row also carries its planned size from the shared memory budget.
+      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 7 * GIB, plannedBytes: 7 * GIB, plannedSlots: 1, why: "7 GB: 2 agents at once and 1 check." }]);
     });
 
     it("an upgraded install keeps its runners' memory until a setting is lowered, so nothing is recreated", async () => {
