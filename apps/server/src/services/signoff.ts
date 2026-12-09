@@ -311,14 +311,31 @@ export async function ownerHeldReviewKinds(db: Db, ticketId: string): Promise<st
 }
 
 /**
+ * BOS-4024 (Dougal's round-1 finding): the review kinds an agent still has open on the ticket's newest round. The owner's
+ * approval settles only the reviews they hold; an agent's review is that reviewer's wait, so the merge must not start
+ * (which would bounce or bypass it) until no agent-held review is pending.
+ */
+export async function pendingAgentReviewKinds(db: Db, ticketId: string): Promise<string[]> {
+  return (await latestRows(db, ticketId)).filter((r) => r.status === "pending" && !!r.reviewerAgentId).map((r) => r.kind);
+}
+
+/**
  * BOS-4024: the owner's one approval settles every review kind they hold. Marks each of the newest round's pending
  * owner-held reviews approved, so the reviews pass and the merge goes through on that one press; a reply is then
  * not needed from a card that doesn't exist. Returns the kinds it settled.
  */
-export async function settleOwnerHeldReviews(db: Db, ticketId: string, at: Date = new Date()): Promise<string[]> {
-  const rows = (await latestRows(db, ticketId)).filter((r) => r.status === "pending" && !r.reviewerAgentId);
+export async function settleOwnerHeldReviews(db: Db, ticketId: string, at: Date = new Date(), head?: string | null): Promise<string[]> {
+  const round = await latestRows(db, ticketId);
+  const rows = round.filter((r) => r.status === "pending" && !r.reviewerAgentId);
   if (!rows.length) return [];
-  for (const r of rows) await db.update(reviewRequests).set({ status: "approved", decidedAt: at, notes: r.notes ?? "Approved by the owner on the ticket's card (no agent could take this review)." }).where(eq(reviewRequests.id, r.id));
+  // BOS-4024 (Dougal's round-1 finding): stamp the head the owner's card was raised for, on every row it settles. A repo
+  // ticket whose agent review already stamped its own head would otherwise have mixed stamped/unstamped heads, and
+  // passedHead() would read no single passed head and bounce the ticket back to in_progress as mismatched commits.
+  // When the card carried no head (a no-repo ticket, or a runner that couldn't say), adopt the one head this round's
+  // agent approvals already share, so the settled rows agree with them rather than leaving a mixed round.
+  const approvedHeads = [...new Set(round.filter((r) => r.status === "approved" && r.head).map((r) => r.head!))];
+  const stamp = head ?? (approvedHeads.length === 1 ? approvedHeads[0]! : null);
+  for (const r of rows) await db.update(reviewRequests).set({ status: "approved", decidedAt: at, ...(stamp ? { head: stamp } : {}), notes: r.notes ?? "Approved by the owner on the ticket's card (no agent could take this review)." }).where(eq(reviewRequests.id, r.id));
   // The owner's approval is also the sign-off (DR-013): record it as the ticket's newest review verdict, so a ticket
   // with no commit (no code repo) derives "signed off" and lands on this one press instead of asking again. Only once
   // every review is settled: an agent's review still open is that reviewer's wait, never signed off ahead of it.

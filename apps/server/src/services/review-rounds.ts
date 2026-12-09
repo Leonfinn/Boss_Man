@@ -14,7 +14,7 @@ import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import { derivedSignoff, openSignoffCard, ownerHeldReviewKinds, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
+import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
@@ -662,7 +662,17 @@ export async function withdrawRepeatRounds(this: ReviewSelf, ctx: ReviewCtx, jud
 export async function requireSignoff(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, head: string | null, because?: string) {
   const { db } = ctx;
   const d = await derivedSignoff(db, t, head || null);
-  if (d.state === "not_needed") return;
+  if (d.state === "not_needed") {
+    // BOS-4024 (Dougal's round-1 finding): a risk the policy doesn't ask the owner to sign off can still have reviews no
+    // agent could take. Landing past them would merge code nobody reviewed. This is the owner's wait, not a gate fault:
+    // raise the one card and treat it as a sign-off wait, so no retry card or "merges keep failing" alert is raised.
+    const held = (await latestRows(db, t.id)).filter((r) => r.status === "pending" && !r.reviewerAgentId);
+    if (held.length) {
+      await restoreNoReviewerCard(db, t, new Date(), async () => head || null);
+      throw new SignoffPendingError();
+    }
+    return;
+  }
   if (d.state === "signed_off" && (head === null || head === "" || d.head === null || d.head === head)) {
     // No commit was read (the runner was away or its diff failed): a failed prep, never a different commit.
     // land() asks again like for a runner that went away; the sign-off is not in question (BOS-1396).

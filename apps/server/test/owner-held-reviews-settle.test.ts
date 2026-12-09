@@ -160,4 +160,46 @@ describe("a repo ticket with an owner-held security review and no card", () => {
     expect(await c.reviewRow(t.id, "security")).toMatchObject({ status: "approved" });
     expect(c.merges()).toBe(1);
   });
+
+  // Dougal's round-1 finding 1: an agent already approved the code review (stamped its own head); the owner holds the
+  // security review. The owner's one approval must settle security on the same head, or passedHead() reads a mixed round
+  // and the merge bounces the ticket back to in_progress as "different commits".
+  it("settles the owner-held security on the agent's reviewed head, and merges", async () => {
+    const c = await setup();
+    const held = await c.ownerHeld(["security"]);
+    await c.db.insert(reviewRequests).values({ ticketId: held.id, kind: "code", reviewerAgentId: c.senior.id, round: 1, seq: 5, status: "approved", head: DIFF.head, readHead: DIFF.head, decidedAt: new Date() });
+    const settled = await settleOwnerHeldReviews(c.db, held.id, new Date(), DIFF.head);
+    expect(settled).toEqual(["security"]);
+    expect(await c.reviewRow(held.id, "security")).toMatchObject({ status: "approved", head: DIFF.head });
+    const open = await c.cards(held.id, "open");
+    expect(open).toHaveLength(0);
+    await c.review.land(held.id, "the owner").catch(() => undefined);
+    await vi.waitFor(async () => expect((await c.row(held.id)).systemState).toBe("done"));
+    expect(c.merges()).toBe(1);
+    expect(await c.stuckCards()).toHaveLength(0);
+    expect(await c.failedAttempts(held.id)).toHaveLength(0);
+  });
+});
+
+describe("a repo ticket with an agent review still open while the owner answers", () => {
+  // Dougal's round-1 finding 2: the owner's approval settles only the reviews they hold. An agent review still pending is
+  // that reviewer's wait: the ticket must not bounce (high risk → retry card + alert) nor merge/close past it.
+  it("settles the owner-held review but does not land while an agent's review is pending", async () => {
+    const c = await setup();
+    const t = await c.ownerHeld(["security"]);
+    await c.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: c.senior.id, round: 1, seq: 5, status: "pending" });
+    // The owner's card is raised for the security review they hold, even while the code review is still open.
+    await c.sweeps.run();
+    const open = await c.cards(t.id, "open");
+    expect(open).toHaveLength(1);
+    await c.req("POST", `/api/decisions/${open[0]!.id}/answer`, { answer: "Approve and merge" });
+    await new Promise((r) => setTimeout(r, 20));
+    // Security settled, code still the reviewer's wait, ticket still in review, nothing merged, no retry card or alert.
+    expect(await c.reviewRow(t.id, "security")).toMatchObject({ status: "approved" });
+    expect(await c.reviewRow(t.id, "code")).toMatchObject({ status: "pending" });
+    expect((await c.row(t.id)).systemState).toBe("review");
+    expect(c.merges()).toBe(0);
+    expect(await c.stuckCards()).toHaveLength(0);
+    expect(await c.failedAttempts(t.id)).toHaveLength(0);
+  });
 });
