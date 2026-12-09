@@ -69,12 +69,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   // BOS-3990: the seat order (head first) per project, so each seat knows which seats are ahead of it. Written into the
   // seat-no-check row's ref when the clock starts, so a restart keeps the exemption: the seats' own facts (an open GitHub CI
   // wait, a queued or running check) are re-read from stored rows, never from the train's memory.
-  const seatsInOrder = new Map<string, string[]>();
-  for (const s of seats) {
-    const list = seatsInOrder.get(s.projectId) ?? [];
-    list.push(s.ticketId);
-    seatsInOrder.set(s.projectId, list);
-  }
+  const seatsInOrder: Record<string, string[]> = {};
+  for (const s of seats) (seatsInOrder[s.projectId] ??= []).push(s.ticketId);
   for (const s of seats) {
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
@@ -87,7 +83,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     // own run was still going). The clock applies again once no seat ahead is running or waiting. The list of seats ahead comes
     // from the row started for this seat when the train's order was last seen (it is written below); a row without one reads
     // the order now, so a first pass after a restart still excuses it, and the row this pass writes keeps it for later.
-    const order = seatsInOrder.get(s.projectId) ?? [];
+    const order = seatsInOrder[s.projectId] ?? [];
     const [openRow] = await db.select({ subjectRef: expectations.subjectRef }).from(expectations).where(and(eq(expectations.kind, "seat-no-check"), eq(expectations.subject, s.ticketId), isNull(expectations.metAt))).orderBy(desc(expectations.startedAt)).limit(1);
     const index = order.indexOf(s.ticketId);
     const ahead = storedAhead(openRow?.subjectRef) ?? (index > 0 ? order.slice(0, index) : []);

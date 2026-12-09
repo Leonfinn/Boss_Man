@@ -624,18 +624,21 @@ describe("seat-no-check: a back seat whose own check/CI ended while a seat ahead
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
 
-  it("keeps the exemption across a restart: the seats ahead are on the row, not the train's memory", async () => {
+  it("a row already started is excused after a restart by the seats ahead stored on it, not the train's memory", async () => {
     const head = await ctx.ticket("Head change");
-    await waitStarted(head, 40);
     const back = await ctx.ticket("Back change");
     await waitStarted(back, 40);
-    await waitEnded(back, 5);
-    await ledgerWithSeats([head, back]).pass(); // 14:00: a row is not started (a seat ahead still works)
-    expect(await rows()).toHaveLength(0);
+    await waitEnded(back, 0); // the back seat's own GitHub CI ends now; nothing ahead is working yet
+    const ledger = ledgerWithSeats([head, back]);
+    await ledger.pass(); // 14:00: a row starts for the back seat, with the seat ahead stored on it
+    expect((await rows()).filter((r) => r.subject === back.id)).toHaveLength(1);
+    ctx.advance(1); // 14:01: the seat ahead now waits on its own GitHub CI
+    await lineEvent(ctx.db, { id: head.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, clock);
     await ctx.restart();
-    // After the restart the train's memory is empty; the head seat's own stored wait is the only evidence.
-    ctx.advance(10);
+    // After the restart the train's memory is empty; the row's stored seat ahead and its open wait are the only evidence.
+    ctx.advance(2); // 14:03: the row is due
     await ledgerWithSeats([]).pass();
+    expect((await rows()).filter((r) => r.subject === back.id)[0]!.metAt).not.toBeNull();
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
 
