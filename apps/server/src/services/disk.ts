@@ -141,6 +141,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
               .values({
                 companyId: runner.companyId,
                 kind: "question",
+                tier: "owner",
                 question:
                   `${company.name} has ${overCap.length === 1 ? "an OpenCode history database" : `${overCap.length} OpenCode history databases`} over the ${gb(OPENCODE_DB_MAX_BYTES)} cap: ${listed.join(", ")}` +
                   ` (${gb(totalBytes)} across ${report.opencodeDatabases.length} database${report.opencodeDatabases.length === 1 ? "" : "s"} in all).` +
@@ -164,6 +165,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
               .values({
                 companyId: runner.companyId,
                 kind: "question",
+                tier: "owner",
                 question:
                   `${company.name}'s hourly OpenCode history clean-up has failed on consecutive passes for ${listed.join("; ")}.` +
                   ` This is a warning: runs carry on, but old OpenCode sessions are not being removed on those database(s) until the error clears. Open Settings → Server and runner → Runner to check free disk space and runner status.`,

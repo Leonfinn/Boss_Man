@@ -60,6 +60,10 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
+  disk: "a card dedupe key, not a setting",
+  diskfree: "a card dedupe key, not a setting",
+  "opencode-db-cap": "a card dedupe key, not a setting",
+  "opencode-prune-fail": "a card dedupe key, not a setting",
 };
 
 /**
