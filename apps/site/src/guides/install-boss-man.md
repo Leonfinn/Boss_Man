@@ -19,7 +19,7 @@ Coming from Paperclip? Install Boss Man first, then follow [Moving a company fro
 ## Which machine are you installing on?
 
 - **[TrueNAS SCALE](/guides/install-on-truenas).** You manage your disks in a TrueNAS web page, and it already runs Docker apps. Version 24.10 or newer.
-- **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) is not supported yet; use a full virtual machine.
+- **[Proxmox](/guides/install-on-proxmox).** You log in to a Proxmox VE web page (it opens on port 8006) and make virtual machines there. Boss Man goes in a new virtual machine. A container that shares the Proxmox machine's own system (an LXC container) also works, with two settings turned on (not yet confirmed on a real machine).
 - **[Any other Linux machine with Docker](/guides/install-on-linux).** A server, a mini PC, a cloud server or a virtual machine you made some other way, running Ubuntu, Debian or another 64-bit Linux.
 
 Each page takes about 5 minutes of your own time once Docker is installed.
@@ -50,7 +50,8 @@ Plan on 16 GB of memory for one company with Boss Man's default settings. 8 GB c
 |---|---|
 | Supported | 64-bit Linux (a VM or bare metal) with Docker Engine, kernel 5.19 or newer. Kernel 6.12 or newer gives the full agent fence. |
 | Preview | Docker Desktop 4.60 or newer on macOS and Windows. Not yet proven on a real machine. Docker Desktop's enhanced container isolation must be off, or the Boss Man images allowed. |
-| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, Proxmox LXC containers (use a full virtual machine), and 32-bit ARM (use a 64-bit OS). |
+| Preview | A Proxmox LXC container, with Nesting and keyctl turned on: agents run only if the network guard loads (a virtual machine is the better choice). Not yet proven on a real machine. |
+| Not yet | Podman, rootless Docker, Docker Desktop before 4.60, and 32-bit ARM (use a 64-bit OS). |
 
 Boss Man needs the Linux kernel for two safety features: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. On a platform outside the first row, Boss Man refuses to run agents unless both are proven on that machine, or you choose otherwise in **Settings → Server and runner**. **Settings → Permissions → Agent fence** shows whether each one is working. What each one blocks, platform by platform, is in [What keeps agents fenced in](/guides/what-keeps-agents-fenced-in).
 

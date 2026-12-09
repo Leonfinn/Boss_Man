@@ -37,6 +37,7 @@ export const LINE_KINDS = [
   "landing-turn-late",
   "idle-check-slot",
   "line-holder-sent-back",
+  "restart-cap-held",
 ] as const;
 export type LineKind = (typeof LINE_KINDS)[number];
 
@@ -311,9 +312,13 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     actByMin: 30,
     source: "table",
     async met(db, row) {
-      const [j] = await db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, row.subject));
+      const [j] = await db.select({ state: checkJobs.state, startedAt: checkJobs.startedAt }).from(checkJobs).where(eq(checkJobs.id, row.subject));
       if (!j) return "the check is gone";
-      return j.state === "running" ? null : `the check ended (${j.state})`;
+      if (j.state !== "running") return `the check ended (${j.state})`;
+      // BOS-3996: a server takeover or a lost check worker puts the job back in the line and it starts again with a newer
+      // `startedAt`. This row counted the run that was cut off; the reconcile writes a row for the new start (own clock), so this
+      // one is closed, not raised on the new run's time.
+      return j.startedAt && j.startedAt.getTime() > row.startedAt.getTime() ? "the check was restarted (a newer run of the same job has its own row)" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
@@ -484,6 +489,18 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
     fallback: "The ticket that holds the merge line was sent back.",
+  }),
+  // BOS-4010: after a server start the restart cap (sweeps.ts resumeMergesOnPromotion) held an approved merge for over
+  // RESTART_CAP_MAX_HOLD_MIN. Boss Man has started it anyway by then, so the card reports a cap that did not free its places,
+  // for the infra engineer to look at; it closes when the ticket merges. That is meant: the card's words name the restarted merges
+  // that held the places when it was raised (sweeps.ts raiseCapHeld), and the merge line keeps their rows, so a card that closed
+  // before anyone read it loses nothing, and a self-healed hold does not climb the ladder to the CEO and owner.
+  "restart-cap-held": eventRule({
+    actByMin: 60,
+    fixer: "infra",
+    key: (row) => `restart-cap:${row.subject}`,
+    clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
+    fallback: "A merge waited over an hour to restart after a server update.",
   }),
 };
 

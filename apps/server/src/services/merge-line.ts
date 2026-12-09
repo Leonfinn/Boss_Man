@@ -13,7 +13,7 @@
 //   check_ended    it ended: passed true/false, or null when it never finished (killed, runner gone, stuck)
 //   restacked      merge train (BOS-1366): prepared again on a new base (why: ahead_left | ahead_changed | main_moved)
 //   rerun          merge train: a failed check that stood ran once more on the same tree (passed: true is a flaky pass)
-//   hold_started   the line held it: hold carried | sign_off | card | host | unchecked | waits_on | train (waiting for a seat)
+//   hold_started   the line held it: hold carried | sign_off | card | review_hold | host | unchecked | waits_on | train (waiting for a seat)
 //                  | turn (BOS-1762: waiting to push while another ticket has the landing turn)
 //                  | quick_check (BOS-2303: approved while its own first quick check runs), with carried/note/decisionId
 //   hold_ended     the hold ended (hold, since, heldMs); written by the next event that moves the line (a check,
@@ -59,7 +59,7 @@ export const MERGE_LINE_KIND = "merge_line";
 /** BOS-3542: the `to` of a "left" row written when the CEO or the owner stops a merge attempt that is still in review. */
 export const CANCELLED = "cancelled";
 
-export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
+export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =
@@ -294,15 +294,20 @@ export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: 
  * point where a restarted merge stops being heavy work: its check is done and what is left is the wait for GitHub CI, the push
  * and the landing turn, none of which holds a check slot. A pass from before `since` belongs to the attempt the restart ended,
  * so it does not count. Read from the stored rows, through the partial index on (ticket_id, at).
+ * BOS-4010: a `ci_covered` row counts as a pass too. The ticket landed on the GitHub pass of a ticket behind it in the train, so its
+ * check work is over. On 8 Dec one such merge had its own check restacked (a `check_ended` row with no verdict), landed this way,
+ * and never wrote a passed row, so it kept its restart place until its landing ended.
  */
 export async function checkPassedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
   const [row] = await db
     .select({ detail: activity.detail })
     .from(activity)
-    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), sql`${activity.detail}->>'event' = 'check_ended'`))
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), inArray(sql`${activity.detail}->>'event'`, ["check_ended", "ci_covered"])))
     .orderBy(desc(activity.at))
     .limit(1);
-  return !!row && (row.detail as unknown as MergeLineEvent & { event: "check_ended" }).passed === true;
+  if (!row) return false;
+  const e = row.detail as unknown as MergeLineEvent;
+  return e.event === "ci_covered" || (e.event === "check_ended" && e.passed === true);
 }
 
 /**

@@ -10,7 +10,7 @@ import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { trainFacts, trainProjects } from "./merge-train.js";
 import { checkLimitMs } from "./check-dispatcher.js";
 import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
-import { blocksClass, WAIT_RULES, type ActiveWait } from "./update-waits.js";
+import { blocksClass, trackUpdateHoldFloor, WAIT_RULES, type ActiveWait } from "./update-waits.js";
 import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
 
@@ -159,20 +159,25 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     });
     if (card) raised++;
   }
-  // BOS-3743: quick-check-overdue, a pre-review check waiting past QUICK_CEILING_MIN. Not while an update holds quick checks on
-  // purpose: that wait has its own overdue fault.
+  // BOS-3743 / BOS-3937: quick-check-overdue, a pre-review check waiting past QUICK_CEILING_MIN. Not while an update holds
+  // quick checks on purpose (that wait has its own overdue fault), and when the hold ends, time held under the hold does not
+  // count: a check queued before or during the hold is measured from the hold's end plus QUICK_CEILING_MIN.
   const quickHeld = (await api.waits()).some((w) => blocksClass(w.kind, "quick-check-runner"));
+  const { floor: quickFloor } = await trackUpdateHoldFloor(db, "quick-check-runner", quickHeld, t);
   for (const c of quickHeld ? [] : await db.select({ id: companies.id }).from(companies)) {
     await api.tally(c.id, "quick-check-overdue", { checked: 1 });
+    const cutoff = new Date(t.getTime() - QUICK_CEILING_MIN * 60_000);
+    if (quickFloor && quickFloor.getTime() >= cutoff.getTime()) continue;
     const over = await db
       .select({ id: checkJobs.id, ticketId: checkJobs.ticketId, queuedAt: checkJobs.queuedAt, title: tickets.title })
       .from(checkJobs)
       .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
-      .where(and(eq(checkJobs.companyId, c.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, new Date(t.getTime() - QUICK_CEILING_MIN * 60_000))))
+      .where(and(eq(checkJobs.companyId, c.id), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, cutoff)))
       .orderBy(asc(checkJobs.queuedAt));
     const oldest = over[0];
     if (!oldest) continue;
-    const minutes = Math.floor((t.getTime() - oldest.queuedAt.getTime()) / 60_000);
+    const effectiveStart = quickFloor && quickFloor.getTime() > oldest.queuedAt.getTime() ? quickFloor : oldest.queuedAt;
+    const minutes = Math.floor((t.getTime() - effectiveStart.getTime()) / 60_000);
     const more = over.length > 1 ? `; ${over.length - 1} more wait${over.length === 2 ? "s" : ""} past it` : "";
     const words = `The quick check of ${oldest.title ? `"${oldest.title}"` : "a ticket"} has waited ${minutes} minutes, past the ${QUICK_CEILING_MIN} minutes the check line promises${more}. Look at which machines are running quick checks and what holds their slots (the Merge queue's Quick checks tab) before anything is moved.`;
     const card = await api.found("quick-check-overdue", { companyId: c.id, subject: oldest.id, ticketId: oldest.ticketId, ref: { words, jobId: oldest.id, minutes, over: over.length }, once: true });
