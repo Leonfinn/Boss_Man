@@ -259,61 +259,61 @@ It must show `"role":"leader"`. Ticket and migration counts must equal the numbe
 
 ### Stage 6: retire the old host
 
-Do this after you sign off, and by the date you wrote in stage 5. It makes the old copy unable to start by mistake and keeps every byte of its data. **Nothing is deleted here**: the data folder, the database folder and every backup stay until you choose to delete them, which is a separate, later step.
+Do this after you sign off, and by the date you wrote in stage 5. It makes the old copy unable to start by mistake and keeps every byte of its data. **Nothing is deleted here**: the data folder, the database folder and every backup stay until you choose to delete them, which is a separate, later step. Step 3 proves the final backup before anything is stopped, moved or removed.
 
 Every command picks containers by their Compose labels, so it needs no host name or path, and it never touches other projects on the machine (a check worker, for example, is its own Compose project, `boss-man-check-worker`). The folder is read from the database container, not typed. Run them as root **on the old host**. **Not yet confirmed** on any host: the steps were worked out from the code on 9 Dec 2026 and use only plain Docker features (`docker stop`, and `docker rm` without `-v`).
 
-1. Check you are on the old host. Print the machine's name; it must be the old host's name, not the new one's. If it is the new host, stop here.
+1. Check you are on the old host. Print the machine's name; it must be the old host's name, not the new one's. If it is the new host, stop here. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    hostname
    ```
 
-2. Look only: list the old containers. Their names start `boss-man-`. If the list is empty, stop: your install may use another project name, so find it with `docker ps -a` before going on.
+2. Look only: list the old containers. Their names start `boss-man-`. If the list is empty, stop: your install may use another project name, so find it with `docker ps -a` before going on. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    docker ps -a --filter label=com.docker.compose.project=boss-man
    ```
 
-3. Look only: prove the final backup from stage 3 is still there and reads cleanly. This prints Boss Man's folder, the backup file beside it and `gzip-ok`. If the file is missing or the check fails, stop. (That backup was loaded on the new host in stage 4, so the move itself proved it restores.)
+3. Look only: prove the final backup from stage 3 is still there and reads cleanly. This prints Boss Man's folder, the backup file beside it and `gzip-ok`. If the file is missing or the check fails, stop. (That backup was loaded on the new host in stage 4, so the move itself proved it restores.) (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); echo "$F"; ls -l "$F"/../bossman-final-*.sql.gz && gzip -t "$F"/../bossman-final-*.sql.gz && echo gzip-ok
    ```
 
-4. Stop everything, in this order: the stack first (the launcher makes runners again if it is left running), then ntfy, then the runners.
+4. Stop everything, in this order: the stack first (the launcher makes runners again if it is left running), then ntfy, then the runners. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    docker ps -q --filter label=com.docker.compose.project=boss-man | xargs -r docker stop -t 60; docker ps -q --filter label=com.docker.compose.project=boss-man-ntfy | xargs -r docker stop; docker ps -q --filter label=boss-man.company | xargs -r docker stop
    ```
 
-5. Put `.env` aside under another name. With it gone, anything that runs `docker compose up` in that folder stops at once (`POSTGRES_PASSWORD` has no default). To undo, rename it back.
+5. Put `.env` aside under another name. With it gone, anything that runs `docker compose up` in that folder stops at once (`POSTGRES_PASSWORD` has no default). To undo, rename it back. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); mv -v "$F/.env" "$F/.env.retired"
    ```
 
-6. Put the master key aside the same way. Without it the secret mount fails, so the server cannot start either.
+6. Put the master key aside the same way. Without it the secret mount fails, so the server cannot start either. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); mv -v "$F/secrets/master.key" "$F/secrets/master.key.retired"
    ```
 
-7. Remove the stopped containers. No `-v`: volumes, the data folder, the database folder and every backup stay. Steps 5 and 6 come first because they read the folder from the database container, which this step removes.
+7. Remove the stopped containers. No `-v`: volumes, the data folder, the database folder and every backup stay. Steps 5 and 6 come first because they read the folder from the database container, which this step removes. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm; docker ps -aq --filter label=com.docker.compose.project=boss-man-ntfy | xargs -r docker rm; docker ps -aq --filter label=boss-man.company | xargs -r docker rm
    ```
 
-8. Switch off the deployer's scheduled job on the old host. Turn it off rather than delete it, so a rollback can turn it back on. Where it lives depends on the host's scheduler (**not yet confirmed per host**; on TrueNAS see the host note in section 5). With `.env` put aside, a run of that job fails at once anyway; switching it off stops the failures.
+8. Switch off the deployer's scheduled job on the old host. Turn it off rather than delete it, so a rollback can turn it back on. Where it lives depends on the host's scheduler (**not yet confirmed per host, 9 Dec 2026**; on TrueNAS see the host note in section 5). With `.env` put aside, a run of that job fails at once anyway; switching it off stops the failures.
 
-9. Look only, last: nothing may print above the closing line.
+9. Look only, last: nothing may print above the closing line. (Not yet confirmed, 9 Dec 2026.)
 
    ```sh
    docker ps -a --filter label=com.docker.compose.project=boss-man -q; docker ps -a --filter label=boss-man.company -q; echo 'left over above this line'
    ```
 
-10. On GitHub, remove the old host's read-only deploy key: the repository's **Settings → Deploy keys**, then **Delete** on the old host's key (the new host has its own, from stage 1). **Not yet confirmed**: this is GitHub's page, and no one has followed these steps on it for this guide. Then, in the Tailscale admin console, delete the old host's machine if it shows twice (**not yet confirmed**).
+10. On GitHub, remove the old host's read-only deploy key: the repository's **Settings → Deploy keys**, then **Delete** on the old host's key (the new host has its own, from stage 1). **Not yet confirmed, 9 Dec 2026**: this is GitHub's page, and no one has followed these steps on it for this guide. Then, in the Tailscale admin console, delete the old host's machine if it shows twice (**not yet confirmed, 9 Dec 2026**).
 
 11. Keep the data and the backups until you choose to delete them. Deleting the old host's data is your own later step, not part of this stage.
 
@@ -325,7 +325,7 @@ If you ever need the old copy back, rename `.env.retired` and `master.key.retire
 
 - Paths in `docs/06-install-truenas.md` and `docs/09-self-deploy.md` are a worked TrueNAS example, `/mnt/tank/apps/boss-man`. Your old host's real folder is in its `.env` (`BOSSMAN_DATA`, `BOSSMAN_DEPLOYER`).
 - Keep the old host's datasets until sign-off; a dataset snapshot taken at stage 3 is a cheap extra safety net (**Unconfirmed**: how snapshots are taken is TrueNAS's own UI; see the TrueNAS documentation).
-- The deployer's scheduler on TrueNAS is a cron job in the TrueNAS UI; stop it there at stage 3. In stage 6 (step 8) switch it off for good: in the TrueNAS web page, System > Advanced > Cron Jobs, open the Boss Man deployer job and turn **Enabled** off; do not delete it (**not yet confirmed on TrueNAS SCALE**: the menu path is the one in `docs/09-self-deploy.md`, which is not confirmed either).
+- The deployer's scheduler on TrueNAS is a cron job in the TrueNAS UI; stop it there at stage 3. In stage 6 (step 8) switch it off for good: in the TrueNAS web page, System > Advanced > Cron Jobs, open the Boss Man deployer job and turn **Enabled** off; do not delete it (**not yet confirmed on TrueNAS SCALE, 9 Dec 2026**: the menu path is the one in `docs/09-self-deploy.md`, which is not confirmed either).
 - Retire the old TrueNAS copy with stage 6 by the date you wrote in stage 5. A stopped copy is still startable from a Docker manager such as Arcane (stage 3). Every stage 6 command is **not yet confirmed on TrueNAS SCALE** (worked out from the code on 9 Dec 2026).
 
 ### Proxmox (the new host)
