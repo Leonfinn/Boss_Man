@@ -530,6 +530,48 @@ describe("wake-held-long (criterion 6)", () => {
     expect(cards[0]!.question).not.toContain("this agent is busy");
   });
 
+  // BOS-4048: fixer(), joinKey() and afterRaise() read the live wake's hold, not the one stored when the row started.
+  it("a wake first seen in an update hold that has since ended does not route its fault to infra", async () => {
+    const infra = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Infra", template: "senior-infra" })).json() as { id: string };
+    const [w] = await hold({ statusReason: "wrap-up pending" });
+    await ctx.built.ledger.pass();
+    // The update ends and the wake is now held for an unrelated reason.
+    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+    expect((cards[0]!.context as { fixerAgentId?: string | null }).fixerAgentId ?? null).not.toBe(infra.id);
+    expect(cards[0]!.question).not.toContain("wrap-up pending");
+  });
+
+  it("a wake first seen in an update hold that is now held otherwise does not fold into an open update-wait fault", async () => {
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
+    const [w] = await hold({ statusReason: "wrap-up pending" });
+    await ctx.built.ledger.pass();
+    // The wake moves to an unrelated hold before it is due.
+    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    ctx.advance(16);
+    await ctx.built.ledger.pass();
+    // Raised as its own wake-held-long card, not folded into the update wait's fault.
+    const cards = await ctx.faultCards();
+    expect(cards.some((c) => c.question.includes("budget check failed") && !c.question.includes("found 2 times"))).toBe(true);
+  });
+
+  it("the owner's chat status line names the hold as it stands now, not the one stored when the row started", async () => {
+    const [w] = await hold({ reason: "owner_chat", statusReason: "budget check failed" });
+    await ctx.built.ledger.pass();
+    await ctx.db.update(wakes).set({ statusReason: "at a concurrency limit: all run slots are busy" }).where(eq(wakes.id, w!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const lines = await ctx.db.select().from(ownerChatMessages);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.text).toContain("(at a concurrency limit: all run slots are busy)");
+    expect(lines[0]!.text).not.toContain("budget check failed");
+  });
+
   it("a held wake's second find folds into the open card and is counted as found, not raised", async () => {
     await hold();
     await hold({ reason: "idle slot" });
