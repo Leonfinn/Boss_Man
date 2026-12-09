@@ -17,7 +17,7 @@ import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { softHold } from "./deploy-wait-hold.js";
-import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
+import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
 
 export const LINE_KINDS = [
@@ -171,6 +171,11 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (await openCiWaitSince(db, t.id, now)) return "waiting for GitHub CI";
       // BOS-3674: its own check passed and a merge check ahead of it is still working: it waits its turn to land.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "its check passed and it waits to land behind a running check";
+      // BOS-3990: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own check or
+      // GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row when its
+      // clock started, so a restart keeps them; an old row has none, and then nothing ahead explains it.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
       // seen is not stuck.
       const [moved] = await db

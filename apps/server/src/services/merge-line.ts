@@ -303,6 +303,26 @@ export async function passedCheckWaitingToLand(db: Db, ticketId: string, project
   return !!ahead;
 }
 
+/**
+ * True when any of the seats ahead of this one still has its own work running: an open GitHub CI wait, or a merge check
+ * that is queued or running. A seat behind such a member waits for attribution or its turn to land, so it is not a seat
+ * with no check; once every seat ahead is done the wait has nothing ahead to explain it and the deadline applies again.
+ * The ahead list is stored on the seat-no-check expectation row (the train's seat order when the clock started), so a
+ * restart keeps it; each ticket's facts are read from stored rows only.
+ */
+export async function seatAheadStillWorking(db: Db, aheadTicketIds: string[], now: Date): Promise<boolean> {
+  for (const id of aheadTicketIds) {
+    if (await openCiWaitSince(db, id, now)) return true;
+    const [job] = await db
+      .select({ id: checkJobs.id })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
+      .limit(1);
+    if (job) return true;
+  }
+  return false;
+}
+
 /** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */
 export const LAST_LANDING_LOOKBACK_MS = 24 * 60 * 60_000;
 

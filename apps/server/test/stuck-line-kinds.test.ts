@@ -579,6 +579,89 @@ describe("seat-no-check: a passed check waiting to land behind a running one (BO
   });
 });
 
+// BOS-3990: 8 Dec, BOS-3880 (back seat) failed its own GitHub CI while BOS-3843 (the seat ahead) still waited on its own GitHub
+// CI. `merge-train.ts` `ciFailure()` holds the back seat for attribution; because the wait outran SEAT_NO_CHECK_MIN by 2.6 s, a
+// healthy ticket raised a seat-no-check fault. The reconcile now excuses a seat while a seat ahead still waits on GitHub CI (or
+// still runs/queues its check), and reads the seats ahead from the row, so a restart keeps the exemption.
+describe("seat-no-check: a back seat whose own check/CI ended while a seat ahead still runs or waits (BOS-3990)", () => {
+  const ledgerWithSeats = (seats: Array<{ id: string }>) => stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => seats.map((s) => ({ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: s.id })), now: () => clock });
+  const rows = () => ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"));
+  const waitStarted = (t: typeof tickets.$inferSelect, minutesAgo: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, new Date(clock.getTime() - minutesAgo * MIN));
+  const waitEnded = (t: typeof tickets.$inferSelect, minutesAgo: number, outcome = "failed") => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_ended", commit: "e".repeat(40), outcome, waitedMs: 30 * MIN }, new Date(clock.getTime() - minutesAgo * MIN));
+
+  it("the 8 Dec shape: no card for a back seat whose GitHub CI failed while the seat ahead's own GitHub CI still waits", async () => {
+    // Head seat (BOS-3843): passed its own check, then waited for GitHub's CI, still open.
+    const head = await ctx.ticket("Head change");
+    await waitStarted(head, 40);
+    await ctx.job(head.id, { state: "passed", startedAt: new Date(clock.getTime() - 60 * MIN), endedAt: new Date(clock.getTime() - 30 * MIN) });
+    // Back seat (BOS-3880): passed its check, its GitHub CI then ended failed, and no new check started.
+    const back = await ctx.ticket("Back change");
+    await waitStarted(back, 40);
+    await waitEnded(back, 5);
+    await ctx.job(back.id, { state: "passed", startedAt: new Date(clock.getTime() - 60 * MIN), endedAt: new Date(clock.getTime() - 30 * MIN) });
+    const ledger = ledgerWithSeats([head, back]); // head first, as the train seats them
+    await ledger.pass(); // the ledger first sees the back seat after its CI ended
+    ctx.advance(4);
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
+  it("excuses the back seat even when the seat ahead only runs/queues its own merge check (no GitHub wait on it)", async () => {
+    const head = await ctx.ticket("Head change");
+    await ctx.job(head.id, { state: "running", startedAt: clock });
+    const back = await ctx.ticket("Back change");
+    await waitStarted(back, 40);
+    await waitEnded(back, 5);
+    await ctx.job(back.id, { state: "failed", startedAt: new Date(clock.getTime() - 60 * MIN), endedAt: new Date(clock.getTime() - 30 * MIN) });
+    const ledger = ledgerWithSeats([head, back]);
+    await ledger.pass();
+    ctx.advance(4);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
+  it("keeps the exemption across a restart: the seats ahead are on the row, not the train's memory", async () => {
+    const head = await ctx.ticket("Head change");
+    await waitStarted(head, 40);
+    const back = await ctx.ticket("Back change");
+    await waitStarted(back, 40);
+    await waitEnded(back, 5);
+    await ledgerWithSeats([head, back]).pass(); // 14:00: a row is not started (a seat ahead still works)
+    expect(await rows()).toHaveLength(0);
+    await ctx.restart();
+    // After the restart the train's memory is empty; the head seat's own stored wait is the only evidence.
+    ctx.advance(10);
+    await ledgerWithSeats([]).pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
+  it("still fires within 3 minutes once no seat ahead waits or runs: the wait has nothing ahead to explain it", async () => {
+    const head = await ctx.ticket("Head change");
+    await waitStarted(head, 40);
+    const back = await ctx.ticket("Back change");
+    await waitStarted(back, 40);
+    await waitEnded(back, 5);
+    const ledger = ledgerWithSeats([head, back]);
+    await ledger.pass(); // nothing runs/waits ahead? head's wait is open, so still excused below once it ends
+    expect(await rows()).toHaveLength(0);
+    // The seat ahead's own GitHub wait ends with no new check and no merge: nothing ahead is left to explain the back seat's wait.
+    await waitEnded(head, 0); // now
+    ctx.advance(1);
+    await ledger.pass(); // a row starts now for the back seat (3-minute clock)
+    expect((await rows()).filter((r) => r.subject === back.id)).toHaveLength(1);
+    ctx.advance(2);
+    await ledger.pass();
+    expect((await ctx.faultCards("seat-no-check")).filter((c) => (c.context as { fault: { key: string } }).fault.key === `seat-no-check:${back.id}`)).toHaveLength(0);
+    ctx.advance(1);
+    await ledger.pass();
+    expect((await ctx.faultCards("seat-no-check")).filter((c) => (c.context as { fault: { key: string } }).fault.key === `seat-no-check:${back.id}`)).toHaveLength(1);
+  });
+});
+
 describe("check-over-limit: a check running past its scope's limit plus 10 minutes", () => {
   it("a full or merge check is due at 100 minutes, a quick one at 40; each raises one fault to the infra engineer", async () => {
     const a = await ctx.ticket("Merging change");
