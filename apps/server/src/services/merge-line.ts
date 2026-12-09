@@ -13,7 +13,7 @@
 //   check_ended    it ended: passed true/false, or null when it never finished (killed, runner gone, stuck)
 //   restacked      merge train (BOS-1366): prepared again on a new base (why: ahead_left | ahead_changed | main_moved)
 //   rerun          merge train: a failed check that stood ran once more on the same tree (passed: true is a flaky pass)
-//   hold_started   the line held it: hold carried | sign_off | card | host | unchecked | waits_on | train (waiting for a seat)
+//   hold_started   the line held it: hold carried | sign_off | card | review_hold | host | unchecked | waits_on | train (waiting for a seat)
 //                  | turn (BOS-1762: waiting to push while another ticket has the landing turn)
 //                  | quick_check (BOS-2303: approved while its own first quick check runs), with carried/note/decisionId
 //   hold_ended     the hold ended (hold, since, heldMs); written by the next event that moves the line (a check,
@@ -59,7 +59,7 @@ export const MERGE_LINE_KIND = "merge_line";
 /** BOS-3542: the `to` of a "left" row written when the CEO or the owner stops a merge attempt that is still in review. */
 export const CANCELLED = "cancelled";
 
-export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
+export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =
