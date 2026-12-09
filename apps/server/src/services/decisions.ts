@@ -1126,6 +1126,10 @@ export const CEO_HANDOVER_MINUTES = 5;
 
 /** How long a team question waits with the CEO before it moves to the owner (BOS-1318). Housekeeping isn't urgent, and nobody's run waits on it. */
 export const CEO_QUESTION_HANDOVER_MINUTES = 60;
+/** BOS-3922: said to the CEO on a criterion card an agent raised with no steps: answer with the reading, or pass it on. Your answer records no verdict; the agent reports the criterion from it. */
+export const CRITERION_CEO_HANDOVER = "This card names an after-merge criterion. If a reading settles it (a file, a log, Boss Man's own record), answer with that reading in your note: your answer records no verdict, and the agent is woken to report the criterion from it. If it needs the owner to look at the host or give a sign-off, escalate it with triedFirst. Only the owner's own answer records a verdict.";
+/** BOS-3922: said to the agent that raised a criterion card the CEO settled: the answer is a reading, not a verdict. */
+export const CRITERION_CEO_ANSWERED = "(The CEO's answer records no verdict on the criterion: report it yourself from this reading, with pass or fail and the evidence.)";
 /** (R39) Said at raise time to the agent and to the CEO: a card that landed CEO-first reaches the owner only after the handover, so one that needs their hands is raised with steps or ownerOnly. No refusal by wording (BOS-1318). */
 export const OWNER_HANDS_HINT = `If the owner has to do something themselves (GitHub, the host, a secret, a payment), raise it again with steps or ownerOnly: this card reaches them only after ${CEO_QUESTION_HANDOVER_MINUTES} minutes.`;
 
@@ -2574,6 +2578,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           "An agent asked it, and it needs none of the owner's hands, money, secrets or sign-off, so it came to you before the owner. Settle it yourself: answer with the decisions tool (action answer, one of its options) and a note saying why. The agent is woken with your answer and the owner can read the note.",
           `If it really is the owner's call (product direction, a secret, money, a host step or a sign-off), escalate it at once (decisions tool, action escalate, with triedFirst). If you don't answer within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it goes to the owner, marked as tried by you first.`,
           `If the asker wanted the owner to act (GitHub, the host, a secret, a payment) and left out steps, escalate it with steps rather than waiting. ${OWNER_HANDS_HINT}`,
+          ...(input.criterionIndexes?.length ? [CRITERION_CEO_HANDOVER] : []),
         ].join("\n").slice(0, 4000));
       }
       // Links that weren't stored come back so the tool's reply can say which, and why (BOS-625).
@@ -4270,7 +4275,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // A card that blocked a merged ticket was how the owner checked its live work: their answer is the
       // criterion's pass or fail (DR-024 #5). Only the owner's own answer counts: a CEO settling an agent's
       // question isn't the owner looking at the host, and the assignee still reports that one.
-      if (!extra.settledBy && ctx.type === "question") {
+      // BOS-3922: the CEO's handled route (extra.by) is no owner reading either, so it records no verdict, as settledBy doesn't.
+      if (!extra.settledBy && extra.by !== "ceo" && ctx.type === "question") {
         try {
           await recordOwnerHostChecks(db, { question: d.question, answer, options: d.options as string[] | null, recommended: d.recommendedOption, criterionIndexes: (ctx as { criterionIndexes?: number[] }).criterionIndexes ?? null, optionVerdicts: (ctx as { optionVerdicts?: Record<string, string> }).optionVerdicts ?? null }, [...new Set(freed.map((f) => f.ticketId))], "the owner", now);
         } catch (err) {
@@ -4320,6 +4326,21 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // A rule proposal answered with a button needs nothing more from the CEO.
       if (wake && d.kind === "question" && d.raisedByAgentId && (ctx.type !== "rule_proposal" || ownWords) && !(ctx.type === "lesson_replace" && ownWords)) {
         let onTicket: { id: string } | undefined = [...unblocked, ...kept].find((t) => t.assigneeAgentId === d.raisedByAgentId) ?? unblocked[0] ?? kept[0];
+        // BOS-3922: a CEO's reading on a criterion card records no verdict, so the merged ticket stays held in Blocked on its
+        // unreported check and nothing above names it (unblocked and kept are empty). The raiser still holds it and must
+        // report the criterion from that reading, so it is woken on the ticket the card blocked. The same holds for the
+        // owner's own answer after the card was handed over or escalated: a merged ticket in "watching" is never released
+        // (and one in Blocked stays held on a free-text answer, a "none" option or one of two criteria), so the ladder's
+        // ticket below would be a merged one and drop the wake. The raiser's ticket is preferred; if it was reassigned,
+        // another open one the card blocked is taken, and answerWakeTarget wakes its current assignee.
+        const criterionCard = !!(ctx as { criterionIndexes?: number[] }).criterionIndexes?.length;
+        const ceoReading = criterionCard && (!!extra.settledBy || extra.by === "ceo");
+        if (!onTicket && criterionCard) {
+          const blocked = [...new Set(freed.map((f) => f.ticketId))];
+          const open = blocked.length ? await db.select({ id: tickets.id, assignee: tickets.assigneeAgentId }).from(tickets).where(and(inArray(tickets.id, blocked), ne(tickets.systemState, "done"))) : [];
+          const held = open.find((o) => o.assignee === d.raisedByAgentId) ?? open[0];
+          if (held) onTicket = { id: held.id };
+        }
         // BOS-1120: an alert card blocks no ticket, so its answer would wake the agent with none and open a run with no checkout.
         // Wake it on the ticket the alert is about (the ladder's ticket, else the stalled run's); if that ticket has finished
         // there is nothing to wake the agent for, so the answer is recorded and no run starts.
@@ -4359,7 +4380,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const plan = (ctx as { plan?: boolean; planText?: string | null; ticketId?: string | null });
         const overlap = plan.plan && plan.ticketId && answer === APPROVE_PLAN ? await planApprovalOverlapNote(plan.ticketId, plan.planText ?? "").catch(() => "") : "";
         const reportBack = infoAsk && !extra.settledBy ? `\n\n${reportBackNote({ ownerVoice: "The owner", question: d.question, ticketId: onTicket?.id ?? "", ref: null })}` : "";
-        const answerNote = `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} your question "${d.question}": ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${overlap ? ` ${overlap}` : ""}${reportBack}`;
+        const answerNote = `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} your question "${d.question}": ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${overlap ? ` ${overlap}` : ""}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}`;
         // BOS-2655: a reissue keeps the original raiser, who may have been replaced on the ticket since. The answer is about
         // the ticket's work, so its current assignee hears it; the raiser is woken only while still the assignee. A card with
         // no ticket, the CEO's own card, and a ticket in review or done (the raiser may be its reviewer) wake the raiser as before.
@@ -4375,7 +4396,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           if (ceo) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket?.id ?? null, note: `${answerNote}\n(${raisedBy?.name ?? "The agent that raised card " + id} has left the company, so the answer comes to you.)` });
         } else if (moved && onTicket) {
           // A released or kept ticket's assignee is already woken below ("unblocked" / "Not your card"); wake only when neither applies.
-          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}` });
+          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
           try {
             const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
             if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
