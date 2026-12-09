@@ -5,7 +5,8 @@ import { when } from "../Runs";
 import { isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAINERS_KEY, problemText, stagingFaultLine, stoppedContainerNames, warningAdvice, type HostFactsView } from "../../host-facts-display";
 import { Section, useAction } from "./shared";
 
-type Health = { role: "leader" | "standby" | "single"; version: string; commit: string; colour: "blue" | "green" | null; startedAt: string };
+/** standbyReason: set while this copy refuses to take charge on purpose (BOS-4041: it was moved to another machine). */
+type Health = { role: "leader" | "standby" | "single"; version: string; commit: string; colour: "blue" | "green" | null; startedAt: string; standbyReason?: string | null };
 type Copy = { colour: "blue" | "green"; up: boolean; role: string | null; commit: string | null; startedAt: string | null };
 /** The daily database backup (BOS-2176): GET /api/daily-backup. */
 type DailyBackup = { lastAt: string | null; failed: { at: string; message: string } | null; stale: boolean };
@@ -438,6 +439,24 @@ export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () =
   );
 }
 
+/** The Role row. A copy held back on purpose after a move says so, and how to lift it, instead of "another copy is in charge". */
+export function RoleFact({ role, standbyReason }: { role: Health["role"]; standbyReason?: string | null }) {
+  const held = role === "standby" && !!standbyReason;
+  return (
+    <>
+      <dt>Role</dt>
+      <dd>
+        <strong>{held ? "Held back on purpose: this copy was moved to another machine" : ROLE_LABEL[role]}</strong> <code className="mono">role: {role}</code>
+        {held && (
+          <p className="muted" data-testid="moved-away-note" style={{ margin: "4px 0 0" }}>
+            {standbyReason.charAt(0).toUpperCase() + standbyReason.slice(1)}.
+          </p>
+        )}
+      </dd>
+    </>
+  );
+}
+
 export function ServerPanel() {
   const h = usePoll((signal) => api<Health>("/api/health", { signal }), 10_000, "server-role");
   const bg = usePoll((signal) => api<BlueGreen>("/api/bluegreen", { signal }), 10_000, "bluegreen");
@@ -449,10 +468,7 @@ export function ServerPanel() {
   return (
     <Section id="server-h" title="Server">
       <dl className="facts" data-testid="server-role">
-        <dt>Role</dt>
-        <dd>
-          <strong>{ROLE_LABEL[role]}</strong> <code className="mono">role: {role}</code>
-        </dd>
+        <RoleFact role={role} standbyReason={h.data.standbyReason} />
         <dt>Version</dt>
         <dd>
           {version} · <span className="mono">{commit.slice(0, 7)}</span>

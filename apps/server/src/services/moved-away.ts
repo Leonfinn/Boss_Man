@@ -47,5 +47,6 @@ export async function movedAwayReason(c: Queryable): Promise<string | null> {
   if (!mark) return null;
   if (mark.systemIdentifier !== (await databaseIdentifier(c))) return null; // written in another cluster: this one is the restored copy
   const when = mark.markedAt ? ` on ${mark.markedAt.slice(0, 10)}` : "";
-  return `this copy was moved away${when}; it stays on standby so it cannot lead by mistake. To lead again, delete the "${MOVED_AWAY_KEY}" row from the settings table (docs/21-move-to-new-host.md, rollback)`;
+  // Shown as it stands on Settings → Server and runner (first letter capitalised): plain words, then how to lift it.
+  return `this copy was moved away${when} and stays on standby on purpose, so no agents, merges or runners start from it. Only if you are rolling the move back to this machine: run the "Clearing the mark" command in the move guide (docs/21-move-to-new-host.md) on this machine`;
 }

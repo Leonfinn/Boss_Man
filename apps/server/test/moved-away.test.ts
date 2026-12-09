@@ -46,7 +46,9 @@ describe("the mark the move guide writes", () => {
     expect(mark?.markedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const why = await movedAwayReason(q);
     expect(why).toContain("moved away on ");
-    expect(why).toContain(MOVED_AWAY_KEY);
+    expect(why).toContain("Clearing the mark");
+    expect(guide).toContain("**Clearing the mark (rollback only).**"); // the heading the reason points to is in the guide
+    expect(guide).toContain(`where key = '${MOVED_AWAY_KEY}'`);
     await run(guideSql("delete from settings"));
     expect(await movedAwayReason(q)).toBeNull();
   });
