@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { CpuLanes, allowedCpus, cpuList, defaultThreads, laneCpus, parseCpuList, quotaCpus, withCpuLane } from "../src/cpu-lanes.js";
+import { CpuLanes, allowedCpus, cgroupFreeMemory, cpuList, defaultThreads, laneCpus, memoryThreads, parseCpuList, quotaCpus, reservedCpus, withCpuLane } from "../src/cpu-lanes.js";
 
 const run = promisify(execFile);
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
@@ -104,6 +104,59 @@ describe("CpuLanes.create", () => {
     expect(CpuLanes.create({ slots: 2, env: {}, log: (m) => said.push(m), read, probe: () => false })).toBeNull();
     expect(said[0]).toMatch(/off \(BOSSMAN_CHECK_CPU_LANES=off\)/);
     expect(said[1]).toMatch(/not available \(taskset is missing or refused/);
+  });
+
+  it("on the shared company runner, lanes are opt-in: only BOSSMAN_CHECK_CPU_LANES=on turns them on (BOS-3871)", () => {
+    const said: string[] = [];
+    const make = (env: NodeJS.ProcessEnv) => CpuLanes.create({ slots: 3, env, optIn: true, log: (m) => said.push(m), read, probe: () => true });
+    expect(make({})).toBeNull();
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: "" })).toBeNull();
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: "off" })).toBeNull();
+    expect(said.filter((m) => /opt-in on this runner/.test(m))).toHaveLength(3);
+    expect(make({ BOSSMAN_CHECK_CPU_LANES: " ON " })).not.toBeNull();
+    expect(said.at(-1)).toMatch(/cpu lanes: on\. 3 check\(s\) at once/);
+  });
+});
+
+describe("the company runner's lanes keep CPUs for agents and the server, and the memory cap (BOS-3871, BOS-1027)", () => {
+  const twelve = (p: string) => (p === "/proc/self/status" ? "Cpus_allowed_list:\t0-11\n" : null);
+  const GB = 1024 ** 3;
+
+  it("reserves a quarter of the CPUs, at least 2, and always leaves 1", () => {
+    expect(reservedCpus(12)).toBe(3);
+    expect(reservedCpus(16)).toBe(4);
+    expect(reservedCpus(4)).toBe(2);
+    expect(reservedCpus(2)).toBe(1);
+    expect(reservedCpus(1)).toBe(0);
+  });
+
+  it("on 12 CPUs with 3 checks, the lanes use CPUs 3-11 (3 threads each) and 0-2 stay free of checks", () => {
+    const said: string[] = [];
+    const lanes = CpuLanes.create({ slots: 3, env: { BOSSMAN_CHECK_CPU_LANES: "on" }, optIn: true, log: (m) => said.push(m), read: twelve, probe: () => true })!;
+    expect(said.join("\n")).toMatch(/3 check\(s\) at once, 3 threads each by default, from the top of CPUs 3-11; CPUs 0-2 are kept free of checks/);
+    const got = [lanes.acquire("a"), lanes.acquire("b"), lanes.acquire("c")];
+    expect(got.map((l) => l.cpus)).toEqual(["9-11", "6-8", "3-5"]);
+    expect(got.every((l) => l.threads === 3)).toBe(true);
+  });
+
+  it("a check worker (not opt-in) keeps every CPU in its lanes, as before", () => {
+    const lanes = CpuLanes.create({ slots: 3, env: {}, log: () => {}, read: twelve, probe: () => true })!;
+    expect(lanes.acquire("a").cpus).toBe("8-11");
+  });
+
+  it("free memory caps the lane's width like scripts/check-threads.mjs, and an owner's threads setting does not use it", () => {
+    const mem = (limitGb: number, usedGb: number) => (p: string) =>
+      p === "/proc/self/status" ? "Cpus_allowed_list:\t0-11\n" : p === "/sys/fs/cgroup/memory.max" ? String(limitGb * GB) : p === "/sys/fs/cgroup/memory.current" ? String(usedGb * GB) : null;
+    // 12 GB limit, 6 GB used, 3 slots: 6 / 3 / 1.2 = 1.66 -> 1 thread, not the CPU rule's 3.
+    const tight = CpuLanes.create({ slots: 3, env: {}, log: () => {}, read: mem(12, 6), probe: () => true })!;
+    expect(tight.acquire("a").threads).toBe(1);
+    // Plenty of memory: the CPU rule decides (4).
+    const roomy = CpuLanes.create({ slots: 3, env: {}, log: () => {}, read: mem(64, 4), probe: () => true })!;
+    expect(roomy.acquire("a").threads).toBe(4);
+    // BOSSMAN_CHECK_THREADS set by the owner wins, as in check-threads.mjs.
+    expect(tight.acquire("b", 3).threads).toBe(3);
+    expect(memoryThreads(3, () => null)).toBeUndefined();
+    expect(cgroupFreeMemory(mem(12, 6))).toBe(6 * GB);
   });
 });
 
