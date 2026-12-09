@@ -18,7 +18,11 @@ import { readdirSync, readFileSync } from "node:fs";
 const GIB = 1024 ** 3;
 /** Default ceiling: half the runner's memory, but at least AGENT_MIN and at most AGENT_MAX. */
 export const AGENT_SHARE = 0.5;
-export const AGENT_MIN_BYTES = 4 * GIB;
+/**
+ * 5 GB, not less: a new OpenCode agent's first start installs a plugin in-process and peaks at 3.2-4.1 GB before settling
+ * (BOS-4037, Morph's measurements on OpenCode 1.19.3); working agents stay under 1.8 GB. Runaways climb about 200 MB/s past it.
+ */
+export const AGENT_MIN_BYTES = 5 * GIB;
 export const AGENT_MAX_BYTES = 12 * GIB;
 
 export type ProcMem = { pgrp: number; anonBytes: number };
@@ -78,7 +82,7 @@ export function runnerLimitBytes(readFile: Read = read): number | null {
 }
 
 /**
- * The ceiling: BOSSMAN_AGENT_MEMORY in bytes when set (0 = measure only), else half the runner's limit within 4 to 12 GB.
+ * The ceiling: BOSSMAN_AGENT_MEMORY in bytes when set (0 = measure only), else half the runner's limit within 5 to 12 GB.
  * With no runner limit, the 12 GB top. Never more than the runner's limit, where a stop would come after the runner's own OOM.
  */
 export function agentCeilingBytes(env: string | undefined, runnerLimit: number | null): number {

@@ -270,7 +270,7 @@ services:
       # Empty = no cap: "Checks at once" in Settings sizes the runner's memory (BOS-993). Set a value only to cap it.
       BOSSMAN_RUNNER_MEMORY: ${BOSSMAN_RUNNER_MEMORY:-}
       # BOS-4032: all runners are sized together against the host; this much is kept back for the server, database and Docker.
-      # Empty = the larger of 4g and 15% of the host. The most one agent may use before its runner stops it: empty = half the runner (3g to 12g), 0 = measure only.
+      # Empty = 15% of the host, at least 4g (less on a host under 10g). The most one agent may use before its runner stops it: empty = half the runner (5g to 12g), 0 = measure only.
       BOSSMAN_HOST_RESERVE: ${BOSSMAN_HOST_RESERVE:-}
       BOSSMAN_AGENT_MEMORY: ${BOSSMAN_AGENT_MEMORY:-}
       BOSSMAN_RUNNER_PIDS: ${BOSSMAN_RUNNER_PIDS:-4096}

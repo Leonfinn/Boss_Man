@@ -4,7 +4,7 @@
 //   BOSSMAN_RUNNER_URL     where runners reach the server (default ws://server:3100/api/runner/connect)
 //   BOSSMAN_RUNNER_MEMORY  optional runner memory, e.g. 8g: an upper bound until the server sends Agents at once, then the size itself. Normally unset: "Agents at once" and "Checks at once" in Settings size it (BOS-993, BOS-1498)
 //   BOSSMAN_HOST_RESERVE   memory kept back for the server, database, Docker and the host when all runners are sized together (default: the larger of 4g and 15% of the host; BOS-4032)
-//   BOSSMAN_AGENT_MEMORY   the most one agent's programs may use before its runner stops it, e.g. 6g (default: half the runner, 3g to 12g; 0 = measure only; BOS-4032)
+//   BOSSMAN_AGENT_MEMORY   the most one agent's programs may use before its runner stops it, e.g. 6g (default: half the runner, 5g to 12g; 0 = measure only; BOS-4032)
 //   BOSSMAN_RUNNER_PIDS    process and thread limit per runner (default 4096)
 //   BOSSMAN_RUNNER_CPU_SHARES  CPU weight per runner against 1024 for the server and database (default 512)
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)

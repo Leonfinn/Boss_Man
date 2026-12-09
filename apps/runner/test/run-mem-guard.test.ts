@@ -48,18 +48,20 @@ describe("reading /proc", () => {
 });
 
 describe("agentCeilingBytes", () => {
-  it("is half the runner's memory, within 4 and 12 GB, never above the runner", () => {
-    expect(agentCeilingBytes(undefined, 9 * GIB)).toBe(4.5 * GIB);
+  it("is half the runner's memory, within 5 and 12 GB, never above the runner", () => {
+    // 5 GB at least: a new OpenCode agent's first start peaks at 3.2-4.1 GB and settles (BOS-4037).
+    expect(agentCeilingBytes(undefined, 9 * GIB)).toBe(5 * GIB);
+    expect(agentCeilingBytes(undefined, 16 * GIB)).toBe(8 * GIB);
     expect(agentCeilingBytes(undefined, 40 * GIB)).toBe(12 * GIB);
-    expect(agentCeilingBytes(undefined, 6 * GIB)).toBe(4 * GIB);
+    expect(agentCeilingBytes(undefined, 6 * GIB)).toBe(5 * GIB);
     expect(agentCeilingBytes(undefined, 3 * GIB)).toBe(3 * GIB);
     expect(agentCeilingBytes(undefined, null)).toBe(12 * GIB);
   });
   it("takes the owner's BOSSMAN_AGENT_MEMORY (bytes, from the launcher); 0 measures only", () => {
     expect(agentCeilingBytes(String(6 * GIB), 9 * GIB)).toBe(6 * GIB);
     expect(agentCeilingBytes("0", 9 * GIB)).toBe(0);
-    expect(agentCeilingBytes("", 9 * GIB)).toBe(4.5 * GIB);
-    expect(agentCeilingBytes("lots", 9 * GIB)).toBe(4.5 * GIB);
+    expect(agentCeilingBytes("", 9 * GIB)).toBe(5 * GIB);
+    expect(agentCeilingBytes("lots", 9 * GIB)).toBe(5 * GIB);
   });
   it("reads the runner's limit from the cgroup, none for 'max'", () => {
     expect(runnerLimitBytes((f) => (f === "/sys/fs/cgroup/memory.max" ? "9663676416\n" : null))).toBe(9 * GIB);
