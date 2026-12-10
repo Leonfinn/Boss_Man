@@ -100,7 +100,7 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 19979be94427bb341cc18e4e87394e8aaee6f1f9 -->
+<!-- Docs checked up to cfb27c67207a4c0979d12cbe02b4f60b2555ca71 -->
 
 ## 8 December 2026
 
