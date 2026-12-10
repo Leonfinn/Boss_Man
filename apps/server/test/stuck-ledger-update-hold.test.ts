@@ -7,7 +7,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, detectorTallies, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, detectorTallies, projects, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
+import { stuckLedger } from "../src/services/stuck-ledger.js";
 import { QUICK_CEILING_MIN } from "../src/services/check-queue.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND } from "../src/services/fair-share.js";
@@ -217,5 +218,118 @@ describe("update holds and stuck-work findings (BOS-3937)", () => {
     expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
     expect(await ctx.faultCards("main-red")).toHaveLength(1);
     expect(await ctx.faultCards("check-over-limit")).toHaveLength(1);
+  });
+
+  // BOS-3992: the remaining run- and check-dependent kinds across an update hold.
+  const runnerHold = () =>
+    ctx.db.insert(settings).values({ key: MAINTENANCE_KEY, value: { kind: "update", reason: "runner update", since: clock.toISOString(), deadline: new Date(clock.getTime() + 40 * MIN).toISOString(), minutes: 40 } });
+
+  it("BOS-3992 plan-approved-no-run: a plan approved into a run-hold is not woken into it and raises nothing; it counts from the hold's end", async () => {
+    // A plan approved 5 minutes before the hold begins; its 15-minute deadline falls inside the hold.
+    const t = await ctx.ticket("Approved into a hold", { systemState: "ready", planFirst: true, plan: "Do it", planApprovedAt: new Date(clock.getTime() - 5 * MIN) });
+    await ctx.built.ledger.pass();
+    ctx.advance(5); // the 15-minute deadline
+    await runnerHold();
+    await ctx.built.ledger.pass();
+    ctx.advance(30); // deep in the hold
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("plan-approved-no-run")).toHaveLength(0);
+    expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "missed work")))).toHaveLength(0);
+
+    // The hold lifts. The row now counts from the hold's end: not met, and not due again for 15 minutes.
+    ctx.advance(10);
+    await ctx.db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
+    await ctx.built.ledger.pass(); // the pass that sees the hold end
+    expect(await ctx.faultCards("plan-approved-no-run")).toHaveLength(0);
+    ctx.advance(14);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("plan-approved-no-run")).toHaveLength(0);
+    // 15 minutes after the hold's end, Boss Man starts it (and raises no fault when the run starts).
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    expect(await ctx.db.select().from(wakes).where(and(eq(wakes.ticketId, t.id), eq(wakes.reason, "missed work")))).toHaveLength(1);
+    expect(await ctx.faultCards("plan-approved-no-run")).toHaveLength(0);
+  });
+
+  it("BOS-3992 review-no-verdict: a review asked before the hold is not raised during it, nor for 2 hours after from the hold's end", async () => {
+    const t = await ctx.ticket("Review into a hold", { systemState: "review", checkHoldAt: null });
+    const [reviewer] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Reviewer", role: "worker", agentKind: "claude" }).returning();
+    const req = (await ctx.db.insert(reviewRequests).values({ companyId: ctx.companyId, ticketId: t.id, reviewerAgentId: reviewer.id, round: 1, kind: "code", status: "pending", createdAt: new Date(clock.getTime() - 10 * MIN) }).returning())[0]!;
+    expect(req.id).toBeTruthy();
+    await runnerHold();
+    // 2 hours into the hold: still nothing.
+    for (let i = 0; i < 12; i++) {
+      ctx.advance(10);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards("review-no-verdict")).toHaveLength(0);
+    // The hold lifts; the clock restarts at the hold's end.
+    await ctx.db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
+    await ctx.built.ledger.pass();
+    ctx.advance(119);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("review-no-verdict")).toHaveLength(0);
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("review-no-verdict")).toHaveLength(1);
+  });
+
+  it("BOS-3992 runner hold: seat-no-check, passed-not-landed and no-landing are not raised while a runner update stops checks", async () => {
+    const a = await ctx.ticket("Seated into a hold");
+    const b = await ctx.ticket("Seated into a hold 2");
+    // A queued job keeps the line busy so no-landing has something to count.
+    await ctx.quickJob(b.id);
+    await runnerHold();
+    const ledger = stuckLedger(ctx.db, {
+      alerts: ctx.built.alerts,
+      homeCompany: async () => ctx.companyId,
+      trainSeats: async () => [a, b].map((s) => ({ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: s.id })),
+      now: () => clock,
+    });
+    // 60 minutes into the hold (well past seat-no-check's 3 and no-landing's 45): nothing.
+    for (let i = 0; i < 6; i++) {
+      ctx.advance(10);
+      await ledger.pass();
+    }
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+    expect(await ctx.faultCards("passed-not-landed")).toHaveLength(0);
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    // The hold lifts: within 3 minutes of the hold's end (from the pause floor) seat-no-check raises.
+    await ctx.db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
+    await ledger.pass();
+    ctx.advance(3);
+    await ledger.pass();
+    ctx.advance(1);
+    await ledger.pass();
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(2); // both seats get their own card
+  });
+
+  it("BOS-3992 criterion 1: the other run-dependent kinds raise nothing across an agent-run hold and count from its end", async () => {
+    // run-ended-nothing-next: a run ends In progress with nothing booked.
+    const runEnded = await ctx.ticket("Run ended into a hold", { systemState: "in_progress" });
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: runEnded.id, startedAt: new Date(clock.getTime() - 10 * MIN), endedAt: clock, outcome: "done" });
+    // blocker-done-not-moved: a blocker finished 1 minute ago.
+    const blocker = await ctx.ticket("Blocker", { systemState: "done", mergedAt: new Date(clock.getTime() - 1 * MIN) });
+    const blocked = await ctx.ticket("Blocked", { systemState: "ready" });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: blocked.id, blockerTicketId: blocker.id, until: "merged" });
+    // regular-job-not-started: a regular job Boss Man reopened a minute ago.
+    const job = await ctx.ticket("Regular job", { systemState: "ready", recurring: true, recurSchedule: { kind: "hours", every: 24 } });
+    await ctx.db.insert(activity).values({ companyId: ctx.companyId, ticketId: job.id, kind: "state", summary: "backlog -> ready: Boss Man: regular job due again", at: new Date(clock.getTime() - 1 * MIN) });
+    // blocked-until-passed: a re-check date that passed a minute ago (moved into Blocked before that, so the date is the wait).
+    const dated = await ctx.ticket("Dated", { systemState: "blocked", blockedUntil: new Date(clock.getTime() - 1 * MIN), stateChangedAt: new Date(clock.getTime() - 10 * MIN) });
+    // owner-answer-no-result: an answer 20 minutes ago with a wake, no run.
+    const [card] = await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "A? ", recommendedOption: "x", tier: "owner", status: "answered", answer: "y", answeredAt: new Date(clock.getTime() - 20 * MIN), raisedByAgentId: ctx.dev.id, context: {} }).returning();
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: null, reason: "decision answered", status: "queued", createdAt: new Date(clock.getTime() - 20 * MIN) });
+    void card;
+    // A pass before the hold writes the deadlines, then the hold on and 2 hours pass: nothing raises.
+    await ctx.built.ledger.pass();
+    await runnerHold();
+    for (let i = 0; i < 12; i++) {
+      ctx.advance(10);
+      await ctx.built.ledger.pass();
+    }
+    for (const kind of ["run-ended-nothing-next", "blocker-done-not-moved", "regular-job-not-started", "blocked-until-passed", "owner-answer-no-result"]) {
+      expect(await ctx.faultCards(kind), kind).toHaveLength(0);
+    }
   });
 });

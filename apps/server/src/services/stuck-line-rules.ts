@@ -12,11 +12,12 @@
  */
 import { and, desc, eq, gt, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { activity, checkJobs, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
+import { activity, checkJobs, decisions, projects, reviewHolds, reviewHoldWaits, settings, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { softHold } from "./deploy-wait-hold.js";
+import { MAINTENANCE_KEY, type HoldKind } from "./maintenance.js";
 import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
 
@@ -117,9 +118,22 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
   return t ? `"${t.title}"` : "a ticket";
 }
 
-/** Why new checks are paused on purpose now (a server update's hold, or the project's main red), or null. Read from stored rows only. */
+/**
+ * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks its
+ * runner holds (building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime code from the
+ * ledger; it reads the same `maintenance` row the wrap-up writes. A wrap-up with no update behind it only stops agent runs, not
+ * checks, so it is not one.
+ */
+export async function maintenanceHoldOn(db: Db): Promise<boolean> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_KEY));
+  const hold = row?.value as { kind?: HoldKind; since?: string } | undefined;
+  return !!hold?.since && hold.kind !== "wrapup" && hold.kind !== "building";
+}
+
+/** Why new checks are paused on purpose now (a server or runner update hold, or the project's main red), or null. Read from stored rows only. */
 export async function lineIsPaused(db: Db, projectId: string | null, now: Date): Promise<string | null> {
   if ((await softHold(db, now)).on) return "new checks are paused for a server update";
+  if (await maintenanceHoldOn(db)) return "new checks are paused for a runner update or wrap-up";
   if (projectId) {
     const [p] = await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, projectId));
     if (p?.s === "red") return "main is red, so merges wait for its fix";

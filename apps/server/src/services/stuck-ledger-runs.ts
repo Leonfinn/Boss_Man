@@ -12,7 +12,8 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { actionClaim, isInfiniteModel, WORKING_HOURS_REASON } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, tickets, wakes } from "../db/schema.js";
+import { agents, checkJobs, companies, decisions, expectations, ownerChatMessages, runs, settings, tickets, wakes } from "../db/schema.js";
+import { softHold } from "./deploy-wait-hold.js";
 import { canStartNow } from "./agent-wip.js";
 import { isUsedUpReason } from "./account-used-up.js";
 import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
@@ -87,6 +88,17 @@ function causeOf(w: { statusReason: string; agentId: string }): string {
   return w.statusReason === HELD_AGENT ? `busy-agent:${w.agentId}` : w.statusReason.replace(/\d+/g, "#").slice(0, 120);
 }
 const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+/**
+ * BOS-3992: whether an update hold is stopping new runs or checks right now, read from stored rows only: any live update
+ * wait whose hold blocks `cls` (server update, runner drain, wrap-up), or a waiting server update's soft hold. `waits` is
+ * the ledger's live list; the soft hold is read the same way the scheduler and both merge-check paths read it.
+ */
+async function updateHoldOn(db: Db, waits: (() => Promise<ActiveWait[]>) | undefined, cls: "agent-run" | "merge-check", at: Date): Promise<boolean> {
+  if (waits && (await waits()).some((w) => blocksClass(w.kind, cls))) return true;
+  return (await softHold(db, at)).on;
+}
+/** Why Boss Man's own wake or start of a run did not happen: an update hold is stopping new runs on purpose. */
+const HOLD_REFUSAL = "an update is in progress and starting new runs on purpose";
 /** BOS-3714 / BOS-3937: the `knownCause` label written when an active update hold explains a held wake. */
 const UPDATE_KNOWN_CAUSE = "an update is in progress, inside its own end time";
 /** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
@@ -114,6 +126,9 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       return (await runSince(db, t!.id, row.startedAt)) ? "a run started on the ticket" : null;
     },
     async act(db, row, ctx) {
+      // BOS-3992: starting a run during an update hold would only queue it behind the hold. Refuse at once (no wake, no fault),
+      // and the caller pauses the row and measures it from the hold's end.
+      if (await updateHoldOn(db, ctx.waits, "agent-run", ctx.now)) return { ok: false, refusal: HOLD_REFUSAL };
       // Not "decision answered": that reason is batched for 2 to 5 minutes, which is a hold of its own. The first run's prompt carries
       // the approved-plan line whatever the reason (scheduler.ts), and the note repeats it.
       return wakeAssignee(db, row.subject, ctx, { reason: "missed work", note: `${PLAN_APPROVED_NOTE} Boss Man's check found no run 15 minutes after the approval, so it woke you itself.`, did: "woke the assignee to start the approved plan" });
@@ -163,6 +178,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
     async act(db, row, ctx) {
       const [run] = UUID.test(row.subject) ? await db.select().from(runs).where(eq(runs.id, row.subject)) : [];
       if (!run?.ticketId) return { ok: false, refusal: "the run is gone" };
+      // BOS-3992: as plan-approved-no-run: no wake into an update hold that would only queue it.
+      if (await updateHoldOn(db, ctx.waits, "agent-run", ctx.now)) return { ok: false, refusal: HOLD_REFUSAL };
       return wakeAssignee(db, run.ticketId, ctx, {
         reason: "missed work",
         note: `Your last run on this ticket ended at ${hhmm(row.startedAt)} (${(row.subjectRef as RunRef).outcome ?? "no reason recorded"}) and nothing is booked next: no new run, queued wake, schedule_check, queued check or state move. Carry on with it. If you are waiting on something, call schedule_check with waitFor (the event you wait for; your time is only its deadline), or outside for a service Boss Man cannot see; if it is finished, move it on.`,
@@ -197,6 +214,9 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       return (await canStartNow(db, t!)) ? null : "the ticket can no longer start (it waits, is held or its agent is busy)";
     },
     async act(db, row, ctx) {
+      // BOS-3992: canStartNow only reads WIP and blockers, not an update hold. A row started just before a hold would otherwise
+      // wake into it at 2 minutes. Refuse at once (no wake, no fault); the caller pauses the row and measures it from the hold's end.
+      if (await updateHoldOn(db, ctx.waits, "agent-run", ctx.now)) return { ok: false, refusal: HOLD_REFUSAL };
       return wakeAssignee(db, row.subject, ctx, { reason: "idle slot", note: "A run slot is free and this ticket is assigned to you and ready, so start it now. Boss Man's check found it startable for 2 minutes with no start. If it can't start yet, say why on the ticket and move it back to backlog or blocked.", did: "woke the assignee to start it" });
     },
     fixer: async () => null,
@@ -489,8 +509,11 @@ async function runEndedStarts(db: Db, at: Date): Promise<RunStart[]> {
 }
 
 /** Startable Ready tickets in a company with a free slot, each written once while its row is open: the wait starts when first seen. */
-async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => Promise<number>) | undefined): Promise<RunStart[]> {
+async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => Promise<number>) | undefined, waits: (() => Promise<ActiveWait[]>) | undefined): Promise<RunStart[]> {
   if (!freeSlots) return [];
+  // BOS-3992: while an update hold stops new runs, a Ready ticket beside a "free" slot is not startable: no row is started,
+  // so a ticket that was startable when the hold began gets no 2-minute deadline to wake into it.
+  if (await updateHoldOn(db, waits, "agent-run", at)) return [];
   const rows = await db
     .select({ ticket: tickets })
     .from(tickets)
@@ -520,8 +543,7 @@ async function slotStarts(db: Db, at: Date, freeSlots: ((companyId: string) => P
  * normal grace, so the backlog does not all fire on the first pass after).
  */
 async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>) | undefined): Promise<RunStart[]> {
-  const liveWaits = waits ? await waits() : [];
-  const agentHeld = liveWaits.some((w) => blocksClass(w.kind, "agent-run"));
+  const agentHeld = await updateHoldOn(db, waits, "agent-run", at);
   const { floor: holdFloor, justEnded } = await trackUpdateHoldFloor(db, "agent-run", agentHeld, at);
   if (justEnded) {
     const openRows = await db
@@ -559,5 +581,5 @@ async function heldStarts(db: Db, at: Date, waits: (() => Promise<ActiveWait[]>)
 
 /** Everything the run and wake kinds want started this pass, from stored rows only. */
 export async function startRunKinds(db: Db, at: Date, deps: { freeSlots?: (companyId: string) => Promise<number>; waits?: () => Promise<ActiveWait[]> }): Promise<RunStart[]> {
-  return [...(await planStarts(db, at)), ...(await runEndedStarts(db, at)), ...(await slotStarts(db, at, deps.freeSlots)), ...(await heldStarts(db, at, deps.waits)), ...(await answerStarts(db, at))];
+  return [...(await planStarts(db, at)), ...(await runEndedStarts(db, at)), ...(await slotStarts(db, at, deps.freeSlots, deps.waits)), ...(await heldStarts(db, at, deps.waits)), ...(await answerStarts(db, at))];
 }
