@@ -396,6 +396,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/check-idle.ts": NEVER_DROPPED + " (idle check slot is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/watchdog.ts": CHECKS_OUTCOME + " (a dropped wake is reported, not counted as sent)",
     "services/secret-scan.ts": NEVER_DROPPED + " (secret scan is scheduled; the match's ticket stays assigned, so a missed wake is picked up by the idle sweeps)",
+    "services/run-repeat-watch.ts": CHECKS_OUTCOME + " (run repeating is a waiting reason, sent through tellOnce: a dropped or failed wake leaves the runs unmarked and the next pass tries again)",
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
   };
 
@@ -475,7 +476,7 @@ describe("wake classes: what the CEO gets at once and what waits in its batch (B
       ["after-merge check reported", "check ticket assigned", "check_result", "chased", "ci passed", "engagement", "event arrived", "event check ending", "feedback", "note request", "nudge", "setup steps corrected", "skill decided", "watched check failed"].sort(),
     );
     // The reasons a person, a card or the ladder waits on never wait in the batch.
-    for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
+    for (const r of ["assigned", "unblocked", "owner_chat", "woken by owner", "message", "decision answered", "alert", "ceo reply", "review requested", "failed update", "update alert", "host warning", "fault", "priority watch", "run repeating", "resume", "secret scan", "github security"]) expect(ceoBatchable({ ...facts, reason: r })).toBe(false);
   });
 
   it("never batches a wake of high priority, on an urgent ticket, in the reply lane or resuming a run", () => {

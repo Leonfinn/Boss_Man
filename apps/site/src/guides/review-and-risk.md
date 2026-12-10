@@ -1,6 +1,7 @@
 ---
 title: Review and risk
-description: Who checks an agent's work at each risk level, when you are asked to sign it off, and how to send work back.
+seoTitle: Review AI agent work by risk level: who checks what
+description: Choose reviewers per risk level, from one senior developer to security and adversarial review with your sign-off.
 group: Everyday use
 order: 7
 lead: Every finished task is checked by another agent, or by you, before it counts as done. The task's risk decides who checks it and whether you sign it off.
@@ -25,7 +26,7 @@ Most tasks are low or medium risk. The CEO and your other agents check those, an
 
 The CEO rates a task's risk when you leave **Risk** on "Let the CEO rate it". You can change the rating on the task page. A task with no rating counts as medium.
 
-This table is the starting point. To change who approves and who checks at each level, open **Settings > Reviews**. There you can also add extra checks, such as a security review.
+This table is the starting point. To change who approves and who checks at each level, open **Settings → Reviews**. There you can also add extra checks, such as a security review.
 
 ## What a review checks
 

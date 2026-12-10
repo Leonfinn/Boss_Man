@@ -11,6 +11,10 @@ export class ApiError extends Error {
     message: string,
     /** Which field a save conflict is about (BOS-905): title, body or acceptanceCriteria. */
     readonly field?: string,
+    /** True when the server sent its own sentence (a `message`), not only a code. */
+    readonly sentByServer = false,
+    /** The server's short code, when it sent one. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -23,6 +27,7 @@ const PLAIN_ERROR_CODES: Record<string, string> = {
   unknown_reference: "Something this refers to has been removed. Reload and try again.",
   constraint_violated: "That change clashes with existing data, so it wasn't saved.",
   internal_error: "Something went wrong on the server. Try again; if it keeps happening, tell the CEO.",
+  already_set_up: "This Boss Man already has an owner account. Sign in instead.",
 };
 
 /** What a failed request means in plain words, for when the server sent no message of its own. */
@@ -32,6 +37,10 @@ export function plainStatus(status: number, error?: unknown): string {
   if (status === 401) return "You have been signed out. Sign in again, then repeat that.";
   const plain = typeof error === "string" && Object.hasOwn(PLAIN_ERROR_CODES, error) ? PLAIN_ERROR_CODES[error] : undefined;
   if (plain) return plain;
+  // A code we have no words for: say so in a sentence and keep the code only as a reference at the end.
+  if (typeof error === "string" && /^[a-z][a-z0-9_]*$/.test(error)) {
+    return `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening. Reference: ${error}.`;
+  }
   return typeof error === "string" && error ? error : `Something went wrong (code ${status}). Nothing needs doing from you; try again, and tell the CEO if it keeps happening.`;
 }
 
@@ -107,7 +116,7 @@ async function sendOnce<T>(path: string, init: { method?: string; body?: unknown
   if (!res.ok) {
     // A rejected secret lists what's wrong with it; other errors carry a message.
     const problems = Array.isArray(data.problems) ? (data.problems as string[]).join(" ") : null;
-    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined);
+    const failed = new ApiError(res.status, problems ?? String(data.message ?? plainStatus(res.status, data.error)), typeof data.field === "string" ? data.field : undefined, problems !== null || typeof data.message === "string", typeof data.error === "string" ? data.error : undefined);
     reportFailure(failed);
     throw failed;
   }
@@ -289,6 +298,8 @@ export type Ticket = {
   wipExempt?: "waits" | "plan" | "live" | "busy" | null;
   /** BOS-2879: this In progress ticket's own quick check is queued or running; it counts as "being checked", not "in progress". */
   ownCheck?: boolean;
+  /** BOS-3531: on an In progress ticket with no run going, the server's own reason: held by a server/runner update, or waiting after a failed check. Null otherwise (the card's own fields, or "no reason recorded"). */
+  idleReason?: "update_hold" | "failed_check" | null;
   /** BOS-1908: the ticket this In progress ticket's agent is running instead ("Agent busy on BOS-N"). */
   busyOnTicketId?: string | null;
   busyOnNumber?: number | null;
@@ -298,7 +309,7 @@ export type Ticket = {
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
   queuedBehind?: string[] | null;
-  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
   /** BOS-3106: when a blocked ticket may start again (ISO); sent only when set. */
   blockedUntil?: string | null;
   /** BOS-3106: the event a blocked ticket waits for (a WATCH_TRIGGERS name); sent only when set. */
@@ -667,7 +678,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

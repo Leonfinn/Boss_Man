@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DockerError } from "../src/docker.js";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher, launcherServer } from "../src/launcher.js";
-import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, netguardSpec, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseMemory, parseOpencodeSessionDays, parsePids, parsePnpmStoreDir, parseStack, parseTrusted, serverAddress, stackFromInstall, type LauncherConfig } from "../src/spec.js";
 
 const KEY = "k".repeat(43);
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -214,6 +214,11 @@ describe("the runner launcher (R55)", () => {
     expect([parseOpencodeSessionDays(undefined), parseOpencodeSessionDays(" "), parseOpencodeSessionDays("0"), parseOpencodeSessionDays("30")]).toEqual([undefined, undefined, 0, 30]);
     expect(() => parseOpencodeSessionDays("-1")).toThrow();
     expect(() => parseOpencodeSessionDays("two weeks")).toThrow();
+    // BOS-3871: CPU lanes for queued checks reach the company runner only when switched on; a typo is refused, not read as off.
+    expect(containerSpec(config(), "app-co").Env.join()).not.toContain("BOSSMAN_CHECK_CPU_LANES");
+    expect(containerSpec({ ...config(), cpuLanes: "on" }, "app-co").Env).toContain("BOSSMAN_CHECK_CPU_LANES=on");
+    expect([parseCpuLanes(undefined), parseCpuLanes(" "), parseCpuLanes("off"), parseCpuLanes("ON")]).toEqual([undefined, undefined, undefined, "on"]);
+    expect(() => parseCpuLanes("yes")).toThrow(/on or off/);
     expect(parseCpuShares(undefined)).toBe(512);
     expect(parseCpuShares("1024")).toBe(1024);
     expect(() => parseCpuShares("1")).toThrow();
@@ -247,10 +252,11 @@ describe("the runner launcher (R55)", () => {
     for (const sub of ["workspaces", "runner-data", "claude", "opencode"]) expect(existsSync(path.join(s.cfg.dataRoot, "companies/app-co", sub))).toBe(true);
     // BOS-576: off the network before it starts, on it only after the guard is healthy; then the guard is woken.
     // DR-050: the Claude pack installer (a one-shot) runs first, before the runner is made.
-    expect(s.calls).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id1", "wait id1", "remove id1", "inspect boss-man-runner-app-co", "create boss-man-runner-app-co", "disconnect id2", "start id2", "inspect boss-man-netguard-app-co", "create boss-man-netguard-app-co", "start id3", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id2", "inspect boss-man-netguard-app-co", "signal id3 USR1"]);
+    // BOS-4032: before the runner is made, its own runners are listed so every runner is sized together against the host.
+    expect(s.calls).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id1", "wait id1", "remove id1", "inspect boss-man-runner-app-co", "list boss-man.launcher=1", "create boss-man-runner-app-co", "disconnect id2", "start id2", "inspect boss-man-netguard-app-co", "create boss-man-netguard-app-co", "start id3", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id2", "inspect boss-man-netguard-app-co", "signal id3 USR1"]);
 
     await s.call("PUT", "/runners/app-co", { token: TOKEN });
-    expect(s.calls.slice(17)).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id4", "wait id4", "remove id4", "inspect boss-man-runner-app-co", "remove id2", "create boss-man-runner-app-co", "disconnect id5", "start id5", "inspect boss-man-netguard-app-co", "remove id3", "create boss-man-netguard-app-co", "start id6", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id5", "inspect boss-man-netguard-app-co", "signal id6 USR1"]);
+    expect(s.calls.slice(18)).toEqual(["inspect boss-man-claude-pack-app-co", "create boss-man-claude-pack-app-co", "start id4", "wait id4", "remove id4", "inspect boss-man-runner-app-co", "remove id2", "list boss-man.launcher=1", "create boss-man-runner-app-co", "disconnect id5", "start id5", "inspect boss-man-netguard-app-co", "remove id3", "create boss-man-netguard-app-co", "start id6", "inspect boss-man-netguard-app-co", "inspect boss-man-runner-app-co", "connect id5", "inspect boss-man-netguard-app-co", "signal id6 USR1"]);
     expect(await (await s.call("GET", "/runners")).json()).toEqual([{ slug: "app-co", state: "running", status: "running", image: "boss-man-runner:current", current: true, guard: "on" }]);
 
     // Every call is logged, never the token.
@@ -405,7 +411,8 @@ describe("the runner launcher (R55)", () => {
       expect(cfg.kept).toBeUndefined();
       expect(JSON.parse(readFileSync(path.join(cfg.dataRoot, "launcher-checks.json"), "utf8"))).toEqual({ slots: 1, agents: 2 });
       await api.put("app-co", TOKEN);
-      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 7 * GIB }]);
+      // BOS-4032: each runner row also carries its planned size from the shared memory budget.
+      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 7 * GIB, plannedBytes: 7 * GIB, plannedSlots: 1, why: "7 GB: 2 agents at once and 1 check." }]);
     });
 
     it("an upgraded install keeps its runners' memory until a setting is lowered, so nothing is recreated", async () => {
@@ -442,6 +449,58 @@ describe("the runner launcher (R55)", () => {
       expect(await (await s.call("PUT", "/checks", { slots: 1 })).json()).toMatchObject({ agents: 3 });
       for (const bad of [{ agents: 3 }, { slots: 1, agents: "3" }, { slots: 1, agents: -1 }, { slots: 1, agents: 2.5 }, { slots: 1, agents: 1, extra: 1 }]) expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
+    });
+
+    it("BOS-4032 (reviews): its own guards and Claude pack installers aren't other containers; a failed listing keeps the last list", async () => {
+      const cfg: LauncherConfig = { ...config(), requestedSlots: 1, requestedAgents: 2, hostMemoryBytes: 40 * GIB };
+      const fake = fakeDocker();
+      const summary = (Id: string, name: string, Labels: Record<string, string>) => ({ Id, Names: [`/${name}`], Image: "x", State: "running", Status: "Up", Labels, Created: 0 }) as ContainerSummary;
+      let listFails = false;
+      const docker: Docker = {
+        ...fake.docker,
+        async listRunning() {
+          if (listFails) throw new DockerError(500, "Listing containers failed");
+          return [
+            ...[...fake.containers.entries()].map(([name, c]) => summary(c.id, name, c.labels)),
+            summary("pack-1", "boss-man-claude-pack-app-co", { "boss-man.claude-pack": "1", "boss-man.company": "app-co" }),
+            summary("tool-1", "some-tool", {}),
+          ];
+        },
+        async inspect(name: string) {
+          if (name === "tool-1") return { Id: "tool-1", Name: "/some-tool", Config: { Labels: {} }, HostConfig: { Memory: 6 * GIB }, State: { Status: "running" } } as ContainerInfo;
+          if (name === "pack-1") return { Id: "pack-1", Name: "/boss-man-claude-pack-app-co", Config: { Labels: {} }, HostConfig: { Memory: 2 * GIB }, State: { Status: "running" } } as ContainerInfo;
+          return fake.docker.inspect(name);
+        },
+      };
+      const api = launcher(cfg, docker);
+      await api.put("app-co", TOKEN);
+      expect(fake.containers.has("boss-man-netguard-app-co")).toBe(true);
+      const { budget } = await api.checks();
+      // Only the other app counts; this launcher's guard is counted once per runner (64 MB), the pack installer not at all.
+      expect(budget).toMatchObject({ others: [{ name: "some-tool", memoryBytes: 6 * GIB }], otherLimitedBytes: 6 * GIB, guardBytes: 64 * 1024 ** 2, over: false });
+      // Docker times out (likely when memory is short): the last list stands, so the tool's limit is still counted.
+      listFails = true;
+      expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 6 * GIB });
+    });
+
+    it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
+      const s = await serve();
+      const companies = { "big-co": { agents: 8, checks: true }, "small-co": { agents: 2, checks: false } };
+      expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies })).status).toBe(200);
+      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ companies });
+      for (const bad of [
+        { slots: 1, agents: 8, companies: [] },
+        { slots: 1, agents: 8, companies: { "Bad Slug": { agents: 1, checks: true } } },
+        { slots: 1, agents: 8, companies: { a: { agents: 1 } } },
+        { slots: 1, agents: 8, companies: { a: { agents: 99, checks: true } } },
+      ])
+        expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
+      // A refused list leaves the last good one in place.
+      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ companies });
+      // A field a later server adds is ignored, not refused, so the push still lands (adversarial review).
+      const later = { "big-co": { agents: 8, checks: true, more: 1 }, "small-co": { agents: 2, checks: false } };
+      expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies: later })).status).toBe(200);
+      expect((await (await s.call("GET", "/checks")).json()).companies).toEqual(companies);
     });
   });
 
