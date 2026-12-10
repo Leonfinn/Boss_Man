@@ -127,6 +127,7 @@ const measure = (page: any) =>
     const send = document.querySelector(".activity-compose .compose-actions .btn.primary") as HTMLElement | null;
     return {
       winH: window.innerHeight,
+      scrollY: Math.round(window.scrollY),
       reply: top(document.querySelector(".activity-compose")),
       openCards: top(document.querySelector('[data-testid="ticket-open-cards"]')),
       review: top(document.querySelector(".review-card")),
@@ -144,8 +145,12 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
       const m = await measure(page);
       if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-review-1667x724.png` });
       expect(m.winH).toBe(724);
+      expect(m.scrollY, `the page must stay at the top on load; ${JSON.stringify(m)}`).toBe(0);
+      expect(m.review, `the Review card must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.review, `the Review card must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
+      expect(m.approve, `the approve button must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.approve, `the approve button must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
+      expect(m.reply, `the reply box must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.send, `the Send button must be on screen, not clipped; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
       expect(m.overflow, `no sideways scroll; ${JSON.stringify(m)}`).toBeLessThanOrEqual(1);
@@ -161,6 +166,8 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
     try {
       const m = await measure(page);
       if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-in-progress-1667x724.png` });
+      expect(m.scrollY, `the page must stay at the top on load; ${JSON.stringify(m)}`).toBe(0);
+      expect(m.reply, `the reply box must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.send, `the Send button must be on screen, not clipped; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
       expect(m.overflow, `no sideways scroll; ${JSON.stringify(m)}`).toBeLessThanOrEqual(1);
@@ -178,6 +185,8 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
       const m = await measure(page);
       if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-open-card-1667x724.png` });
       expect(m.openCards, `the decision box must render; ${JSON.stringify(m)}`).not.toBeNull();
+      expect(m.scrollY, `the page must stay at the top on load; ${JSON.stringify(m)}`).toBe(0);
+      expect(m.openCards, `the decision box must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.openCards, `the decision box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.reply, `the decision box comes above the conversation; ${JSON.stringify(m)}`).toBeGreaterThan(m.openCards!);
     } finally {
@@ -191,8 +200,11 @@ describe.skipIf(!browser || !server)("ticket page fits the 724px fold (BOS-3845)
     try {
       const m = await measure(page);
       if (scratch) await page.screenshot({ path: `${scratch}/bos-3845-long-feed-1667x724.png` });
+      expect(m.scrollY, `the page must stay at the top on load; ${JSON.stringify(m)}`).toBe(0);
+      expect(m.reply, `the reply box must start above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.reply, `the reply box must start above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
       expect(m.send, `the Send button must be on screen; ${JSON.stringify(m)}`).toBeLessThanOrEqual(m.winH);
+      expect(m.openCards, `the decision box must stay above the fold, not scrolled off the top; ${JSON.stringify(m)}`).toBeGreaterThanOrEqual(0);
       expect(m.openCards, `the decision box must stay above the fold; ${JSON.stringify(m)}`).toBeLessThan(m.winH);
     } finally {
       await page.close();

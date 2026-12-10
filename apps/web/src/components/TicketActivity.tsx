@@ -454,10 +454,24 @@ export function TicketActivity({ ticketId, companyId, assignee, assigneeId = nul
   ].sort((a, b) => a.at.localeCompare(b.at));
   // Follow the newest item down. Keyed on the last item, not the count, so older messages added
   // above (BOS-2168) don't throw the owner to the bottom.
+  // BOS-3845: it scrolls the feed, never the page on first load. The feed sits below the reply box, so
+  // scrolling the page to it on load would carry the decision box off the top of a short screen. On a
+  // wide screen it scrolls inside the feed box itself; where that box does not scroll (a phone), it
+  // scrolls only after a new item arrives, not on first load, so the page stays at the top.
   // Braces: scrollIntoView returns a Promise in Chromium 150+, and React would call it as the clean-up.
   const lastKey = feed.at(-1)?.key;
+  const firstKey = useRef<string | undefined>(undefined);
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "nearest" });
+    const arriving = firstKey.current !== undefined && firstKey.current !== lastKey;
+    firstKey.current = lastKey;
+    const box = feedBox.current;
+    if (!box || !end.current) return;
+    if (box.scrollHeight > box.clientHeight) {
+      const from = end.current.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      box.scrollTop += from - box.clientHeight;
+    } else if (arriving) {
+      end.current.scrollIntoView({ block: "nearest" });
+    }
   }, [lastKey]);
 
   const send = async (interrupt = false) => {
