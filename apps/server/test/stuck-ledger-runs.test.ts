@@ -757,4 +757,23 @@ describe("wake-held-long (criterion 6)", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain(HELD_CHECK_RESULT);
   });
+
+  // BOS-4111: with no blocking wake queued for the agent at all, a wake held by either priority yield is a genuine stale
+  // hold and must still raise (the fix does not mask it).
+  it("a wake held by a priority yield with no blocking wake queued raises a fault, not a known cause", async () => {
+    const assignedHeld = await hold({ ticketId: null, reason: "nudge", statusReason: HELD_ASSIGNED_TICKET });
+    const resultHeld = await hold({ reason: "idle slot", statusReason: HELD_CHECK_RESULT });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards.length).toBeGreaterThanOrEqual(1);
+    const questions = cards.map((c) => c.question).join("\n");
+    expect(questions).toContain(HELD_ASSIGNED_TICKET);
+    expect(questions).toContain(HELD_CHECK_RESULT);
+    // Neither expectation carries a known cause.
+    const rows = await ctx.db.select().from(expectations).where(eq(expectations.kind, "wake-held-long"));
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) expect((r.subjectRef as { knownCause?: string }).knownCause).toBeUndefined();
+  });
 });
