@@ -123,6 +123,10 @@ describe("signing in with agy's own sign-in", () => {
 
   it("stops a sign-in nobody finished once its time is up", async () => {
     const a = make({ signInTimeoutMs: 300 });
+    // Even if agy takes longer than signInTimeoutMs to print its link (e.g. a slow CI CPU),
+    // the code-wait timeout starts only after the link is printed (BOS-3989).
+    mkdirSync(a.home(), { recursive: true });
+    writeFileSync(path.join(a.home(), "fake-agy-slow-link"), "400");
     await a.startSignIn();
     const deadline = Date.now() + 10_000;
     while (a.signInWaiting() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
