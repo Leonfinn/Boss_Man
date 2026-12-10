@@ -282,6 +282,7 @@ export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: 
     .where(and(eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, new Date(now.getTime() - OPEN_CI_WAIT_MAX_MS)), eq(tickets.systemState, "review"), isNull(tickets.mergedAt), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
     .orderBy(desc(activity.at));
   // Rows are newest first, so a ticket's first row is its newest: keep a start row only when it is that one.
+  // not state: a local of this call, built from the rows just read and dropped when it returns
   const seen = new Set<string>();
   const open: Array<{ ticketId: string; projectId: string; companyId: string; since: Date }> = [];
   for (const r of rows) {
