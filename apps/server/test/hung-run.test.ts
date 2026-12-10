@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { decisions, runnerEvents, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { HOLD_REASON, MAINTENANCE_KEY } from "../src/services/maintenance.js";
 import { runsByCompany } from "../src/services/runner-busy.js";
 
@@ -142,18 +142,95 @@ describe("hung runs (BOS-3363)", () => {
     expect(card!.question).toContain("not started it a third time");
   });
 
-  it("a \"Keep waiting\" answer on the run's stall card holds the stop until the card has asked again and a full limit passed", async () => {
+  it("the owner's \"Keep waiting\" on the run's stall card holds the stop for one hung limit from the answer, no longer (BOS-3528)", async () => {
     const c = (ctx = await setup());
     const kept = await c.startRun(20);
     await c.db.insert(decisions).values({ companyId: c.company.id, kind: "stalled_run", question: "Quiet?", options: ["Keep waiting", "Cancel the run"], recommendedOption: "Keep waiting", status: "answered", answer: "Keep waiting", answeredAt: c.clock(), context: { type: "stalled_run", runId: kept } });
-    // 79 min since its last event but 59 since the answer (30 until the card asks again, plus a 30-min limit): left alone.
-    c.advance(59 * MIN);
+    // 49 min since its last event, 29 since the owner's answer: left alone.
+    c.advance(29 * MIN);
     await c.sweeps.run();
     expect(c.cancels()).toEqual([]);
-    // Past that it is stopped.
+    // One limit (30 min) after the answer it is stopped; before BOS-3528 it waited until 60 min after the answer.
     c.advance(2 * MIN);
     await c.sweeps.run();
     expect(c.cancels()).toEqual([kept]);
+  });
+
+  it("an agent's \"Keep waiting\" (the Scrum Master's or the CEO's) defers nothing: the run is stopped at its own limit (BOS-3528)", async () => {
+    const c = (ctx = await setup());
+    // 4 Dec: the stall card raised 5 min into the silence, answered Keep waiting by the Scrum Master a minute later.
+    const bySm = await c.startRun(6);
+    const byCeo = await c.startRun(6);
+    const stall = { companyId: c.company.id, kind: "stalled_run" as const, question: "Quiet?", options: ["Keep waiting", "Cancel the run"], recommendedOption: "Keep waiting", status: "answered" as const, answer: "Keep waiting", answeredAt: c.clock() };
+    await c.db.insert(decisions).values([
+      { ...stall, context: { type: "stalled_run", runId: bySm, settled: { agentId: c.worker.id, name: "Mr Rusty", note: null, at: c.clock().toISOString() } } },
+      { ...stall, context: { type: "stalled_run", runId: byCeo, advice: { state: "handled", summary: "nudged it", at: c.clock().toISOString() } } },
+    ]);
+    c.advance(23 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([]);
+    // 31 min silent: stopped, though the answers are only 25 min old.
+    c.advance(2 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels().sort()).toEqual([bySm, byCeo].sort());
+  });
+
+  it("while a wrap-up waits, a run silent 10 min with no command going is stopped and queued again; an infinite-mode run keeps its limit (BOS-3528)", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: MAINTENANCE_KEY, value: { reason: "asking agents to wrap up for the runner update", kind: "wrapup", since: c.clock().toISOString(), wrapSince: c.clock().toISOString(), deadline: new Date(c.clock().getTime() + 30 * MIN).toISOString(), minutes: 30, forUpdate: "runner" } });
+    const quiet = await c.startRun(9);
+    const slow = await c.startRun(15, { model: "infinite:some-model" });
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([]);
+    c.advance(2 * MIN);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([quiet]);
+    expect(await c.queuedAgain()).toHaveLength(1);
+    expect((await c.row(slow)).cancelRequestedAt).toBeNull();
+  });
+
+  it("no stall card is raised for a quiet run already told to stop (BOS-3528)", async () => {
+    const c = (ctx = await setup());
+    const stopping = await c.startRun(6);
+    const quiet = await c.startRun(6);
+    await c.db.update(runs).set({ cancelRequestedAt: c.clock() }).where(eq(runs.id, stopping));
+    await c.sweeps.run();
+    const stallFor = async (id: string) => (await c.db.select().from(decisions)).filter((d) => d.kind === "stalled_run" && (d.context as { runId?: string }).runId === id);
+    expect(await stallFor(stopping)).toEqual([]);
+    // The control: the same silence on a run nobody stopped does get its card.
+    expect(await stallFor(quiet)).toHaveLength(1);
+  });
+
+  it("without a drain the same 11-min silence is left alone; a building hold is not a drain (BOS-3528)", async () => {
+    const c = (ctx = await setup());
+    await c.db.insert(settings).values({ key: MAINTENANCE_KEY, value: { reason: "building", kind: "building", since: c.clock().toISOString(), deadline: new Date(c.clock().getTime() + 30 * MIN).toISOString(), minutes: 30 } });
+    const quiet = await c.startRun(11);
+    await c.sweeps.run();
+    expect(c.cancels()).toEqual([]);
+    expect((await c.row(quiet)).cancelRequestedAt).toBeNull();
+  });
+
+  it("while an update drain waits, a run silent 20 min inside a command raises one CEO card naming it; it is not stopped (BOS-3528)", async () => {
+    const c = (ctx = await setup());
+    await c.startHold();
+    const busy = await c.startRun(19);
+    const check = await c.startRun(25);
+    const [rn] = await c.db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, c.company.id));
+    const toolStart = (runId: string, seq: number, command: string) => ({ runnerId: rn!.id, seq, type: "run.update", occurredAt: c.clock(), payload: { runId, update: { kind: "tool_call", status: "in_progress", title: command, rawInput: { command } } } });
+    await c.db.insert(runnerEvents).values([toolStart(busy, 9001, "pnpm build"), toolStart(check, 9002, "scripts/check-quick.sh")]);
+    const drainCards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.startsWith("hung-drain:"));
+    await c.sweeps.run();
+    expect(await drainCards()).toEqual([]);
+    c.advance(2 * MIN);
+    await c.sweeps.run();
+    await c.sweeps.run();
+    const cards = await drainCards();
+    // Only the build: a check script waits in the shared check line and keeps its own limit.
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.dedupeKey).toBe(`hung-drain:${busy}`);
+    expect(cards[0]!.question).toContain("pnpm build");
+    expect(cards[0]!.question).toContain("update waiting to start is held until it ends");
+    expect(c.cancels()).toEqual([]);
   });
 });
 

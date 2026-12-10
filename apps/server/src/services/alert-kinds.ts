@@ -29,6 +29,8 @@ export type ClearWhen =
   | { kind: "featureHasTicket"; featureId: string }
   /** Server-health cards (BOS-640): the rule has stayed under its level for 30 minutes. */
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
+  /** BOS-4032: the runners' and other containers' memory limits fit the machine again (the launcher's last budget). */
+  | { kind: "runnerMemoryFits" }
   /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
   | { kind: "costBackInBand"; companyId: string }
   /** The idle-slots alert (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
@@ -49,7 +51,9 @@ export type ClearWhen =
    */
   | { kind: "secretReplaced"; secretId: string; version: number }
   /** The cost repair's held card (BOS-3206): the owner applied it anyway, so the held marker is gone. */
-  | { kind: "costRepairReleased"; companyId: string };
+  | { kind: "costRepairReleased"; companyId: string }
+  /** The Google sign-in card (BOS-3379): agy on the company's runner says it is signed in again. */
+  | { kind: "googleSignedIn"; fundingSourceId: string; companyId?: string };
 
 /**
  * DR-085 (BOS-3245): "fixer" is the rung below the Scrum Master, held by the agent a stuck-work rule names (the
@@ -135,6 +139,12 @@ export const ALERT_KINDS = {
   hung_run: {
     topRung: "ceo",
   },
+  // sweeps.ts hungRuns (BOS-3528): during an update or wrap-up drain, a run silent inside a long command (not a check script)
+  // holds the update. Boss Man doesn't stop real work early, so the CEO is told once; the run speaking or ending clears it.
+  hung_drain_command: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.runId ? [{ kind: "runActive", runId: c.runId }] : []),
+  },
   // github-watch.ts (BOS-1393): the GitHub watcher can't read the repo (bad token, missing permission, repo not found).
   // The owner's own token and setting, so it starts with them; one card per project, withdrawn by the watcher itself on the next good pass.
   github_watch: {
@@ -175,6 +185,12 @@ export const ALERT_KINDS = {
   // has started (DR-017 E).
   could_not_start: {
     topRung: "ceo",
+  },
+  // scheduler.ts flagNoServingSource(): an agent's model fits none of the company's funding sources, so no run
+  // can be booked to the right account (BOS-3609). Closes once the agent runs OK again on a source that fits.
+  no_serving_source: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.agents?.[0] ? [{ kind: "agentRanOk", agentId: c.agents[0] }] : []),
   },
   // loop-guards.ts failure(): the same failure has come back three times.
   repeated_failure: {
@@ -291,6 +307,13 @@ export const ALERT_KINDS = {
     topRung: "owner",
     clearWhen: () => [{ kind: "serverCalm", rule: "freezes" }],
   },
+  // check-limit.ts runnerBudgetWatch (BOS-4032): the runners' and other containers' memory limits add up to more than the
+  // machine less its reserve. Starts with the CEO; only the owner can change the host's .env, so the CEO may hand it on.
+  // Closes once the launcher's budget fits again (runnerMemoryFits).
+  runner_memory_over: {
+    topRung: "owner",
+    clearWhen: () => [{ kind: "runnerMemoryFits" }],
+  },
   // merge-failures.ts (BOS-1461): three failed merge attempts with the same reason in 30 minutes. Stops at the CEO;
   // closes by itself (mergeFailuresCalm) after 30 minutes without another of that reason.
   merge_failures: {
@@ -318,6 +341,12 @@ export const ALERT_KINDS = {
   // per company, closed by itself (costRepairReleased) once the owner applies it anyway and the held marker is gone.
   cost_repair_held: {
     topRung: "ceo",
+  },
+  // antigravity.ts / app.ts (BOS-3379): Google's agy on the runner says it is signed out, so Google agents wait. Only
+  // the owner can sign in to their Google Account, so it goes to the owner; one card per company, closed by itself
+  // (googleSignedIn) once a reading says signed in again.
+  google_signin: {
+    topRung: "owner",
   },
   // idle-slots-alert.ts (BOS-1881): free run slots outnumbered the startable Ready tickets, with an agent idle, for 30
   // minutes. Stops at the CEO, never the owner; one card per company, closes by itself (idleSlotsGone).

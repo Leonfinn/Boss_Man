@@ -67,7 +67,10 @@ async function setup() {
     return c!;
   };
   const woken: Array<{ agentId: string; reason: string; ticketId: string }> = [];
-  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }), close: (id) => work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+  // One database serves every test in this file, and a sweep reads all of it. A sweep at the real clock reaches the
+  // tickets earlier tests left at 1 Dec (their 7-day end is 8 Dec 12:00, so from 7 Dec 12:00 they are "ending" and
+  // wake their own Dev). Keep only the wakes this company's agents get, so another test's rows can't change this one's result.
+  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void (agentId === dev.id || agentId === co.ceo.id ? woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }) : null), close: (id) => work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
   const card = async (id: string) => {
     const cards = (await work.board(project.id)).columns.flatMap((c) => c.tickets);
     return cards.find((t) => t.id === id)!;
@@ -100,6 +103,8 @@ describe("BOS-2934: old watches get an end date and close by themselves", () => 
     const closed = await c.row(k1.id);
     expect([closed.systemState, closed.outcome]).toEqual(["done", "completed"]);
     expect(closed.stateNote).toBe(`1 pass: ${OLD_WATCH_NOT_OBSERVED}`);
+    // BOS-3646: the words themselves, with no internal ticket number in them.
+    expect(closed.stateNote).toBe("1 pass: not seen before the watch ended; the merged tests cover it");
     const parent = await c.row(b1.id);
     expect(readVerdicts(parent.acceptanceCriteria as never, parent.stateNote).map((r) => r.verdict)).toEqual(["pass", "pass"]);
     expect((await c.row(k2.id)).systemState).toBe("watching");
@@ -161,6 +166,7 @@ describe("BOS-2934: old runner-blind criteria finish instead of watching for eve
     expect([o.systemState, o.outcome]).toEqual(["done", "completed"]);
     expect(o.stateNote).toContain(`2 pass: ${RUNNER_BLIND_CLOSED}`);
     expect((await c.row(oldCheck.id)).stateNote).toBe(`1 pass: ${RUNNER_BLIND_CLOSED}`);
+    expect(RUNNER_BLIND_CLOSED).toBe("can't be seen from the runner; the merged tests cover it");
     expect((await c.row(oldCheckBuild.id)).systemState).toBe("done");
     const f = await c.row(fresh.id);
     expect(f.systemState).toBe("done");

@@ -61,7 +61,16 @@ const api = urlStub({
   // BOS-3461: This server's "Company that looks after this server" section.
   "/api/settings/server-company": { companies: [{ id: "c1", name: "Acme", paused: false }], chosen: null, oldestId: "c1", inUse: "c1", fallback: null },
   "/api/host-facts": () => ({ hostName: "host", reportedAt: now(), ownerFacts: [], facts: {} }),
-  "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false }],
+  "/api/companies/c1/projects": [{ id: "p1", companyId: "c1", name: "Boss Man", starred: false, repoUrl: null }],
+  // The Dashboard and Board, for BOS-3806’s tab-title check.
+  "/api/companies/c1/dashboard": { agents: [], stats: { agents: 1, running: 0, paused: 0, inProgress: 0, inReview: 0, open: 0, blocked: 0, decisionsWaiting: 0, monthCostMicros: 0, monthSubscriptionTokens: { input: 0, output: 0 }, monthSubscriptionRuns: 0, monthSubscriptionUnrecorded: 0 }, runsByDay: [], ticketsByDay: [], recentTickets: [] },
+  "/api/companies/c1/start-block": { items: [], noFunding: [] },
+  "/api/projects/p1/board": { project: { id: "p1", companyId: "c1", name: "Boss Man", repoUrl: null }, workingAgents: 0, withoutTicket: [], columns: [] },
+  "/api/projects/p1/review-policy": { policy: null },
+  "/api/risk-tiers": [],
+  "/api/companies/c1/import-checklist": () => new Response(JSON.stringify({ error: "not imported" }), { status: 404 }),
+  "/api/companies/c1/features": { settings: { demandWeight: 1, ceoTriage: false }, drivers: [], maxDemand: 0, features: [] },
+  "/api/companies/c1/objectives": [],
   "/api/policy-rules": { company: [], global: [], defaults: [], shadowedIds: [] },
   "/api/companies/c1/watchdog": { settings: DEFAULT_WATCHDOG, scrumMaster: null, lastSweepAt: null, trippedAt: null, trippedReason: null, openFlags: 0 },
   "/api/projects/*": () => ({ monthMicros: 0, totalMicros: 0, ticketCostCapMicros: null, monthlyCapMicros: null, monthStart: now(), topTickets: [] }),
@@ -198,7 +207,7 @@ function canScrollFurther(page: any): Promise<boolean> {
 
 /** Each page and the section headings the old → new map puts on it (headings as the app shows them). */
 const MAP: Record<string, string[]> = {
-  funding: ["Funding sources", "Budgets"],
+  funding: ["Funding sources", "Caps per project"],
   tools: ["Tool servers (MCP)", "Deploy targets"],
   reviews: ["Reviews", "Did it move the goal?"],
   team: ["Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references"],
@@ -260,7 +269,7 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
           if (id === "funding") {
             expect(await page.locator(".set-page .source-card").count(), `${vp.name}: a status card per funding source on funding`).toBe(1);
             expect(await page.locator(".set-page table").count(), `${vp.name}: the budget-policy table on funding`).toBeGreaterThan(0);
-            expect(found, `${vp.name}: Spending limits on funding`).toContain("Spending limits");
+            expect(found.some((f: string) => f.startsWith("Caps")), `${vp.name}: Caps on funding`).toBe(true);
           }
           // No page sideways-scrolls (a phone with a wide table would).
           const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -403,4 +412,147 @@ describe.skipIf(!built)("BOS-1020 every old setting is on its new Settings page"
       ["secrets", "settings/c1/secrets"],
     ]);
   }, testMs(60_000));
+
+  // BOS-3806 (from the BOS-3797 accessibility walk): choosing a Settings page by keyboard moves focus to that page's
+  // title, so the next Tab reaches the page's own controls instead of starting again at "Skip to main content"; and
+  // every page names itself in the browser tab (WCAG 2.4.2). Both are checked in the real app at the owner's 1667
+  // and the ticket's 390 px.
+  for (const vp of [
+    { name: "desktop", width: 1667, height: 724, touch: true },
+    { name: "phone", width: 390, height: 844, touch: true },
+  ]) it(`moves focus to the new page's title and names the tab at ${vp.name} (BOS-3806)`, async () => {
+    const browser = await launch();
+    if (!browser) return;
+    try {
+      const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, hasTouch: vp.touch });
+      const shot = async (name: string) => {
+        const dir = process.env.BOSSMAN_SCRATCH;
+        if (dir) await page.screenshot({ path: path.join(dir, `bos3806-${vp.name}-${name}.png`) });
+      };
+      // The ticket's own steps. At 1667 the side menu shows; on a short window its groups fold to one row for the
+      // groups not open (BOS-1655), so the link to the next page is opened through its group fold when it is not on
+      // screen (the keyboard's own way in). At 390 a page shows only the "‹ Settings" back link, so that is the step
+      // there (the phones's menu is the bare Settings screen).
+      const wide = vp.width >= 900;
+      for (const [from, label, id] of wide ? ([
+        ["funding", "Secrets", "secrets"],
+        ["funding", "Email", "email"],
+      ] as const) : []) {
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/settings/c1/${from}`);
+        await page.waitForSelector(".set-page", { timeout: waitMs() });
+        // A short window's fold for the group holding this page, when the menu shows it folded.
+        const groupName = id === "email" ? "Server and runner" : "Money and access";
+        const fold = page.locator(".set-nav .set-group-fold", { hasText: groupName });
+        if (await fold.isVisible().catch(() => false)) {
+          await fold.focus();
+          await page.keyboard.press("Enter");
+        }
+        await page.waitForSelector(`.set-nav a[href$="/${id}"]`, { state: "visible", timeout: waitMs() });
+        // Focus starts on the app's first control (the skip link); Tab until the menu's own link for the page holds it.
+        await page.evaluate(() => (document.querySelector(".skip-link") as HTMLElement | null)?.focus());
+        const onLink = async () => {
+          for (let i = 0; i < 100; i++) {
+            const now = await page.evaluate(() => (document.activeElement?.querySelector(".set-item-label")?.textContent ?? "").trim());
+            if (now === label) return true;
+            await page.keyboard.press("Tab");
+          }
+          return false;
+        };
+        expect(await onLink(), `${vp.name}: Tab could not reach the ${label} link`).toBe(true);
+        await shot(`menu-tabbed-to-${id}`);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction((hash: string) => location.hash === hash, `#/settings/c1/${id}`, { timeout: waitMs() });
+        await page.waitForSelector(".set-page", { timeout: waitMs() });
+        // The page has drawn its title and moved focus to it (the app's own effect, waited for, not slept on).
+        const moved = await page
+          .waitForFunction(
+            () => {
+              const h1 = document.querySelector(".page-head h1");
+              return !!h1 && document.activeElement === h1;
+            },
+            undefined,
+            { timeout: waitMs(), polling: 50 },
+          )
+          .then(() => true)
+          .catch(() => false);
+        const where = await page.evaluate(() => ({
+          tag: document.activeElement?.tagName ?? null,
+          isBody: document.activeElement === document.body,
+          text: (document.activeElement?.textContent ?? "").trim().slice(0, 40),
+          title: document.title,
+        }));
+        await shot(`after-enter-${id}`);
+        expect(where.isBody, `${vp.name}/${id}: focus stayed on the document (${JSON.stringify(where)})`).toBe(false);
+        expect(moved, `${vp.name}/${id}: focus is not on the page's title (${JSON.stringify(where)})`).toBe(true);
+        // The next Tab reaches a control on this page, never the skip link again.
+        await page.keyboard.press("Tab");
+        const next = await page.evaluate(() => ({ isSkip: document.activeElement?.classList.contains("skip-link") ?? false, tag: document.activeElement?.tagName ?? null }));
+        expect(next.isSkip, `${vp.name}/${id}: the next Tab restarts at the skip link`).toBe(false);
+        expect(next.tag, `${vp.name}/${id}: the next Tab reaches nothing`).not.toBe("BODY");
+        // The tab names the page and its company (WCAG 2.4.2).
+        expect(where.title, `${vp.name}/${id}: browser tab`).toBe(`Settings: ${label} · ${company.name}`);
+      }
+      // The "‹ Settings" back link (the phone's way back to the menu) goes to the menu and moves focus to its title.
+      if (!wide) {
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/settings/c1/secrets`);
+        await page.waitForSelector(".set-back", { state: "visible", timeout: waitMs() });
+        await page.focus(".set-back");
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => location.hash === "#/settings", undefined, { timeout: waitMs() });
+        await page.waitForSelector(".set-nav", { timeout: waitMs() });
+        const back = await page.evaluate(() => ({ tag: document.activeElement?.tagName ?? null, isBody: document.activeElement === document.body, text: (document.activeElement?.textContent ?? "").trim().slice(0, 40), title: document.title }));
+        await shot("after-back-link");
+        expect(back.isBody, `${vp.name}: focus stayed on the document after the back link (${JSON.stringify(back)})`).toBe(false);
+        expect(back.text, `${vp.name}: focus after the back link`).toContain("Settings");
+        expect(back.title).toBe(`Settings · ${company.name}`);
+      } else {
+        // On a wide screen the menu is always beside the page: its own link moves focus to the new title too.
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/settings/c1/funding`);
+        await page.waitForSelector(".set-page", { timeout: waitMs() });
+      }
+      // A Settings address opened from the address bar (a fresh page, a reload, a bookmark) is a landing: it must not
+      // steal focus from where the browser put it (BOS-3806 criterion 3), and the tab still names the page.
+      for (const id of ["funding", "secrets", "email"]) {
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/settings/c1/${id}`);
+        await page.waitForSelector(".set-page", { timeout: waitMs() });
+        // Give the page's own effect a frame to run (a mistaken focus move would happen here).
+        await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0)))));
+        const landing = await page.evaluate(() => {
+          const a = document.activeElement;
+          const h1 = document.querySelector(".page-head h1");
+          return { isBody: a === document.body, onTitle: !!h1 && a === h1, title: document.title };
+        });
+        await shot(`landing-${id}`);
+        expect(landing.onTitle, `${vp.name}/${id}: opening the address from the address bar moved focus to the title`).toBe(false);
+        expect(landing.title, `${vp.name}/${id}: landing tab`).toBe(`Settings: ${{ funding: "Funding", secrets: "Secrets", email: "Email" }[id]} · ${company.name}`);
+      }
+      // Settings pages and two other routes name themselves too; the tab names differ page to page and name the page.
+      for (const [route, title] of [
+        ["settings", "Settings · Boss Man Co"],
+        ["settings/c1/funding", "Settings: Funding · Boss Man Co"],
+        ["settings/c1/team", "Settings: Team and CEO · Boss Man Co"],
+        ["dashboard", "Dashboard · Boss Man"],
+        ["board", "Tickets · Boss Man"],
+      ] as const) {
+        await page.goto("about:blank");
+        await page.goto(`${base}/#/${route}`);
+        await page.waitForSelector("main .page-head h1, main h1", { timeout: waitMs() }).catch(() => undefined);
+        const seen = await page
+          .waitForFunction((t: string) => document.title === t, title, { timeout: waitMs() })
+          .then(() => true)
+          .catch(() => false);
+        expect(seen, `${vp.name}/#/${route}: browser tab was ${JSON.stringify(await page.evaluate(() => document.title))}`).toBe(true);
+        if (route === "settings") await shot("title-settings-menu");
+        if (route === "board") await shot("title-board");
+      }
+      expect(api.takeMisses(), `${vp.name}: requests with no stub`).toEqual([]);
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  }, testMs(90_000));
 });

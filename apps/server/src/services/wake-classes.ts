@@ -26,6 +26,8 @@ const WAKE_TABLE = {
   "deploy rejected": "waiting",
   "staging deploy finished": "waiting",
   "ceo reply": "waiting",
+  // BOS-3703: the CEO's one open batch of colleagues' notes (CEO_WAKE_TREATMENT below). Never dropped, like the notes it holds.
+  "ceo batch": "waiting",
   // BOS-2058: the CEO is told an update is late or gave up. Runs in the reply lane and passes the update's own hold.
   "update alert": "waiting",
   // BOS-2609: a server or runner update failed: the diagnosis ticket's assignee and the CEO are woken, and the CEO again if
@@ -35,6 +37,8 @@ const WAKE_TABLE = {
   "priority watch": "waiting",
   // Merge stall (BOS-1515): the CEO is told the merge train has an empty seat or no landing while tickets wait. Never dropped.
   "merge line stalled": "waiting",
+  // BOS-3667: report-only note that a live run repeats itself or spends with nothing to show; once per run. Never dropped.
+  "run repeating": "waiting",
   // A milestone the owner put in the CEO's hands turned At risk or Late (BOS-2581): the CEO plans a remedy. Never dropped.
   "milestone at risk": "waiting",
   // Idle check capacity (R46, BOS-1814): a free check slot has not taken a queued job for 5 minutes. The CEO must hear it. Never dropped.
@@ -73,6 +77,9 @@ const WAKE_TABLE = {
   // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
   // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
   "host warning": "waiting",
+  // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
+  // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
+  "unbacked promise": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -176,6 +183,121 @@ export const passesForTicket = (t: HoldTicketFacts | null | undefined): boolean 
 
 export const duringUpdate = (reason: string, ticket?: HoldTicketFacts | null): "held" | "passes" =>
   (PASSES_UPDATE_HOLD as readonly string[]).includes(reason) || passesForTicket(ticket) ? "passes" : "held";
+
+/**
+ * BOS-3703: what happens to a wake for the CEO that is not the owner's, an urgent ticket's or a card a run waits on.
+ *  - batched:   a colleague's or Boss Man's state-change note. It waits in the CEO's one open "ceo batch" wake (at most one
+ *               window, `settings.ceo_batch`), and one CEO run reads the whole batch, grouped by ticket.
+ *  - if marked: batched only when the caller says the note can wait (`WakeInput.batch`); otherwise immediate. "decision" has
+ *               many callers (permission and plan cards a run waits on, merge cards, the owner's advice request), so only the
+ *               lesson cards are marked.
+ *  - immediate: someone is waiting, the owner wrote, or the CEO must hear it now. Starts a run as before.
+ *  - clock:     Boss Man's own timer or sweep. Not a reply: left as it is (resume and security wakes must never slip).
+ * Typed against the wake table: a new reason fails typecheck until it is placed here, and wake-classes.test.ts checks the
+ * table. Whatever is unsure is "immediate". A wake of priority 3 or more, on an urgent or fixes-live ticket, with a reply
+ * lane, or resuming a run, is never batched, whatever its reason (`ceoBatchable` below).
+ */
+export type CeoTreatment = "batched" | "if marked" | "immediate" | "clock";
+const CEO_TREATMENT = {
+  // Owner and cards: the owner or a run is waiting.
+  decision: "if marked",
+  alert: "immediate",
+  "review requested": "immediate",
+  owner_chat: "immediate",
+  "woken by owner": "immediate",
+  message: "immediate",
+  "rule request": "immediate",
+  "decision answered": "immediate",
+  "decision taken back": "immediate",
+  "deploy approved": "immediate",
+  "deploy rejected": "immediate",
+  "staging deploy finished": "immediate",
+  "ceo reply": "immediate",
+  "ceo batch": "immediate",
+  "update alert": "immediate",
+  "failed update": "immediate",
+  fault: "immediate",
+  "update fault": "immediate",
+  "host warning": "immediate",
+  "unbacked promise": "immediate",
+  // "The CEO must hear it", often against a deadline.
+  "priority watch": "immediate",
+  "merge line stalled": "immediate",
+  // BOS-3667: a live run is repeating or spending with nothing to show; the CEO should hear while it is still running.
+  "run repeating": "immediate",
+  "milestone at risk": "immediate",
+  "idle check slot": "immediate",
+  "line holder sent back": "immediate",
+  "line holder stuck": "immediate",
+  "merge start brake off": "immediate",
+  "nothing startable": "immediate",
+  "ticket moved off plan": "immediate",
+  "parked by date again and again": "immediate",
+  "owner hand-back": "immediate",
+  "a result for the owner": "immediate",
+  "watch trigger": "immediate",
+  // A note from a colleague or a state change: one window's delay is harmless.
+  nudge: "batched",
+  chased: "batched",
+  feedback: "batched",
+  "skill decided": "batched",
+  engagement: "batched",
+  "note request": "batched",
+  "setup steps corrected": "batched",
+  // Starting work the CEO was given (or got back), often by the owner: kept at once until the live split of the CEO's wakes shows these can wait.
+  unblocked: "immediate",
+  assigned: "immediate",
+  "after-merge check reported": "batched",
+  "check ticket assigned": "batched",
+  "watched check failed": "batched",
+  "event arrived": "batched",
+  "event check ending": "batched",
+  check_result: "batched",
+  "ci passed": "batched",
+  // Boss Man's own clocks and sweeps.
+  "ticket watch": "clock",
+  "tree stopped": "clock",
+  "check due": "clock",
+  "missed work": "clock",
+  "urgent idle": "clock",
+  "idle slot": "clock",
+  "idle agents": "clock",
+  "backlog re-check": "clock",
+  "regular job due": "clock",
+  "spare capacity": "clock",
+  "status check": "clock",
+  resume: "clock",
+  watchdog: "clock",
+  "watchdog re-wake": "clock",
+  "watchdog escalation": "clock",
+  retro: "clock",
+  "checking an old card": "clock",
+  "live release": "clock",
+  "review hold ready": "clock",
+  "merge held by a stale card": "clock",
+  "github feedback": "clock",
+  "github security": "clock",
+  "github security alert": "clock",
+  "github secret alert": "clock",
+  "github alerts unreadable": "clock",
+  "runner update: can't tell": "clock",
+  "live commit not placed": "clock",
+  "deploy left the server unchanged": "clock",
+  "secret scan": "clock",
+  "nudge dropped": "clock",
+  "wiki upkeep": "clock",
+} satisfies Record<WakeReason, CeoTreatment>;
+export const CEO_WAKE_TREATMENT: Record<string, CeoTreatment> = CEO_TREATMENT;
+
+/** The wake's facts that decide whether it may wait in the CEO's batch. */
+export type CeoBatchFacts = { reason: string; priority: number; highPriority: number; urgentTicket: boolean; replyLane: boolean; resume: boolean; marked: boolean };
+
+/** BOS-3703: whether a wake for the CEO waits in the open batch. A reason nobody placed is immediate. */
+export function ceoBatchable(f: CeoBatchFacts): boolean {
+  if (f.urgentTicket || f.replyLane || f.resume || f.priority >= f.highPriority) return false;
+  const t = CEO_WAKE_TREATMENT[f.reason];
+  return t === "batched" || (t === "if marked" && f.marked);
+}
 
 /** A reason nobody classified is treated as the agent class, today's rate-limited behaviour. */
 export const wakeClass = (reason: string): WakeClass => WAKE_CLASS[reason] ?? "agent";

@@ -6,9 +6,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { DEFAULT_REVIEW_POLICY, type ReviewPolicy, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { signedInOwner } from "./helpers/owner-session.js";
+import { activity, agents, checkJobs, decisions, reviewRequests, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
-import { handOverReviews } from "../src/services/review-kinds.js";
+import { dropAnsweredReviewWakes, handOverReviews, REVIEW_REASON, trimAnsweredReviewWake } from "../src/services/review-kinds.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -30,8 +31,8 @@ async function setup() {
   const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
   const clients: Client[] = [];
   ctx = { close: async () => (await Promise.all(clients.map((c) => c.close())), await built.app.close(), await close()) };
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
@@ -45,7 +46,8 @@ async function setup() {
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
-    if (c.type === "workspace.diff") ok({ ...DIFF, head: branch.head ?? DIFF.head });
+    if (c.type === "workspace.diff") ok({ ...DIFF, tree: "t".repeat(40), head: branch.head ?? DIFF.head });
+    if (c.type === "workspace.file") ok({ path: c.path, content: "#!/bin/sh\n", truncated: false });
     // BOS-1528: whether main's merges since an older head were clean (signoffCovers).
     if (c.type === "workspace.covers") ok({ covers: branch.covers, reason: "", newCommits: 0, handMerges: 0 });
     if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
@@ -578,5 +580,132 @@ describe("review cells that list several agents", () => {
     await c.policy([c.cy.id], [c.ann.id, c.bo.id]);
     const tiers = (await c.req("GET", `/api/risk-tiers?companyId=${c.company.id}`)).json() as Array<{ tier: string; summary: string }>;
     expect(tiers.find((x) => x.tier === "medium")!.summary).toContain("Ann or Bo");
+  });
+});
+
+// BOS-3943: a move to review wakes the mover when they hold a (stand-in) review, names it in the tool result,
+// drops the wake if answered in the same run, and still queues the quick check when a non-assignee moves an In progress ticket.
+describe("BOS-3943: mover stand-in wake and non-assignee quick check", () => {
+  it("wakes the CEO when they move an author-only-infra ticket to review, names the stand-in review in the tool result, and drops the wake once submitted", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t = await c.ticket({ assigneeAgentId: dougal!.id, state: "in_progress", risk: "medium" });
+    // Quick check already passed on this head so the move opens reviews straight away.
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    const moved = textOf(await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } }));
+    expect(moved).toContain("You hold the infra review as stand-in");
+    expect(moved).toContain("do it now");
+
+    // CEO got a review wake (queued or briefly deferred by reviewBatchMs; previously skipped because CEO was the mover).
+    const ceoWakes = (await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON))));
+    expect(ceoWakes).toHaveLength(1);
+    expect(["queued", "deferred"]).toContain(ceoWakes[0]!.status);
+    expect(ceoWakes[0]!.note).toContain(t.id);
+
+    // Submitting the infra review in the same run drops the queued wake.
+    await ceoMcp.callTool({ name: "review", arguments: { ticketId: t.id, action: "submit", kind: "infra", verdict: "approved" } });
+    const after = await c.db.select().from(wakes).where(eq(wakes.id, ceoWakes[0]!.id));
+    expect(after[0]!.status).toBe("dropped");
+    expect(after[0]!.statusReason).toBe("review already answered");
+  });
+
+  it("queues a quick check and holds as Being checked when the CEO moves a colleague's In progress ticket with an unchecked head", async () => {
+    const c = await setup();
+    const t = await c.ticket({ assigneeAgentId: c.worker.id, state: "in_progress", risk: "medium" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    const moved = textOf(await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } }));
+    expect(moved).toContain('Being checked');
+    expect(moved).toContain("its assignee is woken if it fails");
+    expect(moved).not.toContain("you are woken only if it fails");
+
+    const row = await c.row(t.id);
+    expect(row.systemState).toBe("review");
+    expect(row.checkHoldAt).not.toBeNull();
+    const jobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, t.id));
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({ kind: "pre_review", scope: "quick", commit: DIFF.head, requestedBy: null, state: "queued" });
+    // No review round opened while Being checked.
+    expect(await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id))).toHaveLength(0);
+  });
+
+  // R85 (kept): the assignee is still never woken for a review of their own ticket.
+  it("never wakes the assignee for their own ticket even after dropping mover-skip (R85 / BOS-3943)", async () => {
+    const c = await setup();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "ceo" }));
+    // Ticket assigned to the CEO, who is also the configured infra reviewer: CEO must NOT be woken as reviewer (R85).
+    const t = await c.ticket({ assigneeAgentId: c.ceo.id, state: "in_progress", risk: "medium" });
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+    await c.scheduler.onTicketReview(t.id, c.ceo.id);
+    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON)));
+    expect(ceoWakes).toHaveLength(0);
+  });
+
+  // BOS-3943 / BOS-3955: a queued stand-in review wake persists across a server restart; before answer it stays live,
+  // and after answer trimAnsweredReviewWake drops it instead of launching a redundant run.
+  it("queued stand-in review wake survives a server restart and is dropped once answered (BOS-3943)", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t = await c.ticket({ assigneeAgentId: dougal!.id, state: "in_progress", risk: "medium" });
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: c.project.id, ticketId: t.id, kind: "pre_review", scope: "quick", commit: DIFF.head, tree: "t".repeat(40), command: "scripts/check-quick.sh", state: "passed" });
+    await c.db.delete(wakes);
+
+    const ceoMcp = await c.mcp(c.ceo.id);
+    await ceoMcp.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: "Moved to review" } });
+
+    // Simulate server restart: re-read wake from DB with no in-memory state.
+    const [persisted] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, REVIEW_REASON)));
+    expect(persisted).toBeDefined();
+    expect(["queued", "deferred"]).toContain(persisted!.status);
+    // While still unanswered, the scheduler backstop keeps the wake.
+    expect(await trimAnsweredReviewWake(c.db, persisted!)).toEqual({ dropped: false });
+
+    // Once the review is answered (e.g. directly in DB / prior to launch), trimAnsweredReviewWake drops it.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t.id));
+    expect(await trimAnsweredReviewWake(c.db, persisted!)).toEqual({ dropped: true });
+  });
+
+  // BOS-3943 (optional review note): multi-ticket review wakes trim only the answered ticket's block and keep the rest.
+  it("trims only the answered ticket's block from a multi-ticket review wake in both dropAnsweredReviewWakes and trimAnsweredReviewWake", async () => {
+    const c = await setup();
+    const [dougal] = await c.db.insert(agents).values({ companyId: c.company.id, name: "Dougal", role: "worker", agentKind: "claude", reviewKind: "infra" }).returning();
+    await c.setPolicy((p) => (p.medium.kinds = { infra: "marked" }));
+    const t1 = await c.ticket({ assigneeAgentId: dougal!.id, state: "review", risk: "medium" });
+    const t2 = await c.ticket({ assigneeAgentId: dougal!.id, state: "review", risk: "medium" });
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t1.id, kind: "infra", reviewerAgentId: c.ceo.id, round: 1, seq: 1, status: "pending" },
+      { ticketId: t2.id, kind: "infra", reviewerAgentId: c.ceo.id, round: 1, seq: 1, status: "pending" },
+    ]);
+    await c.db.delete(wakes);
+    const note = `- ${t1.id} First ticket (infra)\n- ${t2.id} Second ticket (infra)\n`;
+    const [w] = await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, ticketId: t2.id, reason: REVIEW_REASON, status: "queued", note }).returning();
+
+    // Answer t1 while t2 stays pending: trimAnsweredReviewWake returns the trimmed note with only t2.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t1.id));
+    const trimmed = await trimAnsweredReviewWake(c.db, { agentId: c.ceo.id, note });
+    expect(trimmed.dropped).toBe(false);
+    expect(trimmed.dropped ? "" : trimmed.note).toContain(t2.id);
+    expect(trimmed.dropped ? "" : trimmed.note).not.toContain(t1.id);
+
+    // dropAnsweredReviewWakes updates the wake row in place, keeping it queued for t2.
+    expect(await dropAnsweredReviewWakes(c.db, c.ceo.id, t1.id)).toBe(1);
+    const [afterOne] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(afterOne!.status).toBe("queued");
+    expect(afterOne!.note).toContain(t2.id);
+    expect(afterOne!.note).not.toContain(t1.id);
+
+    // Answering t2 drops the wake completely.
+    await c.db.update(reviewRequests).set({ status: "approved", decidedAt: new Date() }).where(eq(reviewRequests.ticketId, t2.id));
+    expect(await dropAnsweredReviewWakes(c.db, c.ceo.id, t2.id)).toBe(1);
+    const [afterBoth] = await c.db.select().from(wakes).where(eq(wakes.id, w!.id));
+    expect(afterBoth!.status).toBe("dropped");
+    expect(afterBoth!.statusReason).toBe("review already answered");
   });
 });

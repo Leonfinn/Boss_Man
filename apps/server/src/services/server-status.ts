@@ -5,6 +5,7 @@
 // company, because there is one server.
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { CAP } from "../mcp-common.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { migrationsFolder } from "../db/client.js";
@@ -23,6 +24,7 @@ import { companyReleaseWindows } from "./release-window.js";
 import { ledgerStatus } from "./stuck-ledger.js";
 import type { StallSummary } from "./stall-monitor.js";
 import type { SlowOwnerRoutesSummary } from "./owner-route-timing.js";
+import type { WatchStatus } from "./self-deploy.js";
 
 export type ServerStatusDeps = {
   /** "leader", "standby" or "single" (leader.ts). */
@@ -34,7 +36,7 @@ export type ServerStatusDeps = {
   /** When the runner's current connection opened (runnersService.connectedSince). */
   connectedSince?: (runnerId: string) => Date | null;
   /** What the host deployer last reported (selfDeployService.overview). */
-  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown }>;
+  deploy: () => Promise<{ enabled: boolean; status: unknown; available: unknown; pending: boolean; runnerUpdate?: unknown; watch?: WatchStatus | null }>;
   /** Both colours' /api/health, the same probe as GET /api/bluegreen (DR-020 E). Absent: treated as a single server. */
   colours?: () => Promise<BlueGreen>;
   /** The runner-update hold, if one is on (maintenance). */
@@ -171,11 +173,92 @@ async function latestMigration(db: Db): Promise<{ appliedAt: string | null; name
   }
 }
 
+/** The summary is promised under this size (BOS-3678): the CEO's chat can show it, where the whole object cannot. */
+export const SUMMARY_MAX_CHARS = 8_000;
+
+const chars = (n: number) => `${n.toLocaleString("en-US")} chars`;
+
+export type ServerStatus = Awaited<ReturnType<ReturnType<typeof serverStatusService>["status"]>>;
+export type ServerStatusSection = Exclude<keyof ServerStatus, "stack" | "stackWhy">;
+const NOT_A_SECTION = new Set(["stack", "stackWhy"]);
+
+/**
+ * The one section a caller asked for (BOS-3678): its whole value, in parts by `offset` character, so a 65,000-character
+ * block is read one section at a time and never has to fit in one reply. An empty `part` with `size` 0 means the section is
+ * a top-level stack line (always in the summary) or does not exist; `keys` names the sections there are, so the caller can say so.
+ */
+export function sectionPart(status: ServerStatus, section: string, offset = 0): { keys: ServerStatusSection[]; part: string; nextOffset: number | null; size: number } {
+  const keys = Object.keys(status).filter((k): k is ServerStatusSection => !NOT_A_SECTION.has(k));
+  if (NOT_A_SECTION.has(section) || !Object.hasOwn(status, section)) return { keys, part: "", nextOffset: null, size: 0 };
+  const whole = JSON.stringify((status as unknown as Record<string, unknown>)[section], null, 2) ?? "null";
+  const start = Math.max(0, offset);
+  const end = Math.min(whole.length, start + CAP);
+  return { keys, part: whole.slice(start, end), nextOffset: end < whole.length ? end : null, size: whole.length };
+}
+
+/**
+ * The summary server_status returns with no section (BOS-3678): stack and why, the run's work (run limits with because,
+ * the merge checks, the owner's merge train switch, one line per merge-train seat, the landing turns), the open faults,
+ * and each other section's opening lines and size with how to read it. Never the whole block: the CEO must be able to read it.
+ */
+export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
+  const sections: Record<string, string> = {};
+  for (const [k, v] of Object.entries(s)) {
+    if (k === "stack" || k === "stackWhy") continue;
+    sections[k] = chars(JSON.stringify(v ?? null)?.length ?? 0);
+  }
+  const train = (Array.isArray(s.mergeTrain) ? s.mergeTrain : []) as Array<{
+    project: string;
+    seats: number;
+    seatDetails: Array<{ ticket: string; phase: string; ciSince: string | null }>;
+    waiting: string[];
+    heldAlone: Array<{ ticket: string; clashWith: string[]; holdsLine: boolean }>;
+    emptySeatSince: string | null;
+    noLandingSince: string | null;
+    thrashSince: string | null;
+  }>;
+  const mergeTrain = {
+    on: s.mergeTrainOn,
+    projects: train.map((t) => ({
+      project: t.project,
+      seats: t.seats,
+      seated: t.seatDetails.map((d) => `${d.ticket}: ${d.phase}${d.ciSince ? ` (since ${d.ciSince})` : ""}`),
+      waiting: t.waiting,
+      heldAlone: t.heldAlone.map((h) => `${h.ticket} alone (clashed with ${h.clashWith.join(", ") || "none"}, ${h.holdsLine ? "holds the line" : "does not hold the line"})`),
+      emptySeatSince: t.emptySeatSince,
+      noLandingSince: t.noLandingSince,
+      thrashSince: t.thrashSince,
+    })),
+    more: train.length ? undefined : "no project has a merge train on this server",
+  };
+  const turns = (Array.isArray(s.landingTurns) ? s.landingTurns : []) as Array<{ project?: string; holder?: unknown; line?: Array<{ label?: string | null }> }>;
+  const landingTurns = turns.map((t) => ({
+    project: t.project ?? null,
+    holder: t.holder ?? null,
+    line: (t.line ?? []).map((w) => w.label ?? "a ticket"),
+  }));
+  const faultCount = (s.faults as { open?: unknown[] } | null)?.open?.length ?? 0;
+  return {
+    stack: s.stack,
+    stackWhy: s.stackWhy,
+    runLimits: s.runLimits,
+    mergeChecks: s.mergeChecks,
+    mergeTrainOn: s.mergeTrainOn,
+    mergeTrain,
+    landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
+    faults: { open: faultCount, note: faultCount ? 'read each open fault with server_status section="faults"' : "no open faults" },
+    sections: {
+      note: "Each other section, how big it is, and how to read it. Pass section=<name> (and offset=<chars> if it is cut) to read it whole. With no section you get this summary, never the whole block.",
+      sizes: sections,
+    },
+  };
+}
+
 export function serverStatusService(db: Db, deps: ServerStatusDeps) {
   const now = deps.now ?? (() => new Date());
 
   return {
-    /** The read-only server status, filtered to one company wherever it could name another's work. */
+    /** The whole read-only server status, filtered to one company wherever it could name another's work. */
     async status(companyId: string) {
       const at = now();
       const [runner] = await db.select({ id: runners.id, imageVersion: runners.imageVersion, imageCommit: runners.imageCommit, harnessVersions: runners.harnessVersions, lastSeenAt: runners.lastSeenAt }).from(runners).where(eq(runners.companyId, companyId));
@@ -223,6 +306,25 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
       const deploy = await deps.deploy().catch(() => null);
       const status = (deploy?.status as DeployStatus) ?? null;
       const available = (deploy?.available as Available) ?? null;
+      const rawWatch = (deploy as { watch?: WatchStatus | null } | null)?.watch ?? null;
+      const watchAlertFailed = rawWatch?.lastIncident?.alertUndelivered === true || rawWatch?.lastIncident?.outcome === "alert_failed";
+      const watch = rawWatch
+        ? {
+            state: rawWatch.state,
+            checkedAt: rawWatch.checkedAt,
+            alertChannel: rawWatch.alertChannel,
+            heartbeatConfigured: rawWatch.heartbeatConfigured,
+            downSince: rawWatch.downSince ?? null,
+            pausedUntil: rawWatch.pausedUntil ?? null,
+            lastIncident: rawWatch.lastIncident ?? null,
+            warning:
+              rawWatch.alertChannel === "none"
+                ? "No outside alerts are set up: if Boss Man goes down, nobody is told"
+                : watchAlertFailed
+                  ? "The last watchman alert could not be delivered on any configured channel: check ntfy or webhook settings on the host"
+                  : null,
+          }
+        : null;
       const recentErrors = deps.errors.recent(20, companyId);
       const maint = (await deps.hold().catch(() => null)) as { last?: { at: string; ok: boolean; title: string; body: string } | null } | null;
       const lastRunnerSwap = maint?.last ? { at: maint.last.at, ok: maint.last.ok, title: maint.last.title, body: maint.last.body } : null;
@@ -273,6 +375,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
           pending: !!deploy?.pending,
           mainTip: short(available?.tip),
           checkedAt: available?.checkedAt ?? null,
+          watch,
         },
         // The all-companies and per-company run limits and how many work runs each has going (BOS-582).
         // A wake held "at a concurrency limit: all companies" waits for the first; "this company" for the second.

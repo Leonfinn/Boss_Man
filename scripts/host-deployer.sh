@@ -10,6 +10,8 @@
 #   host-deployer.sh --self-check read the settings and exit 0; writes nothing (BOS-2884: the old copy runs it on a new copy before the swap)
 #   host-deployer.sh --rollback   blue/green only, by hand on the host, as root: go back to the other colour (the
 #                                 previous release), also after the 15-minute window. With --dry-run it only checks.
+#   host-deployer.sh --pause-watch [MINUTES]   pause the host watchman during deliberate maintenance (default 60 min, max 1440)
+#   host-deployer.sh --resume-watch            resume the host watchman immediately after maintenance
 #
 # BOS-2890: the "This host" report (outbox/host.json) is written by scripts/host-report.sh, a small script that
 # runs without root and updates like any app file, so a fix to that report no longer changes what root runs. Each
@@ -51,6 +53,20 @@
 #   STAGING_RATE_LIMIT_SECONDS  min gap between two staging deploys (300)
 #   STAGING_TIMEOUT_SECONDS     longest a staging deploy may run before it is stopped (1800). The lane shares the deployer's one lock, so
 #                               a production request that arrives meanwhile waits for it (at most this long, and an urgent one too).
+#   WATCH_ENABLED               1 = always-on liveness watchman (DR-020 Part H, default 1); 0 = off
+#   WATCH_DOWN_TICKS            consecutive 1-minute misses before evidence capture, recovery or alert (default 3, 1-30)
+#   WATCH_RECOVERY_WAIT_SECONDS seconds to wait for /api/ready after a recovery action (default 45, 5-300)
+#   WATCH_MAX_ATTEMPTS          max automatic recovery tries per outage before alerting only (default 2, 0-10)
+#   WATCH_MAX_DAILY             max automatic recovery tries in any rolling 24-hour window (default 3, 0-50)
+#   WATCH_DEPLOY_STUCK_SECONDS  seconds a deploy may stay "running" before one stuck-deploy alert (default BG_BUILD_SECONDS+1800 = 4200s)
+#   WATCH_CMD_TIMEOUT_SECONDS   optional timeout (seconds, 1-600) for recovery compose commands; empty = 60s for up/kill, BG_STOP_SECONDS+60 for restart
+#   WATCH_NOTIFY_ON_RECOVERY    1 = also send a priority-3 phone/webhook notice when auto-recovery succeeds (default 0)
+#   WATCH_NTFY                  auto (default) = cache local bundled ntfy publish route; off = disable local ntfy caching
+#   WATCH_NTFY_PORT             port on the local bundled ntfy container IP (default 80)
+#   NTFY_ALERT_URL              optional explicit ntfy server or topic URL (host.conf mode 600); empty = use local cache
+#   NTFY_ALERT_TOPIC            optional explicit ntfy topic when NTFY_ALERT_URL is a base server URL
+#   NTFY_ALERT_TOKEN            optional bearer token for NTFY_ALERT_URL
+#   HEARTBEAT_URL               optional dead-man-switch URL pinged on healthy ticks only (DR-020 Part H); empty = off
 # The smoke checks sign in with an optional smoke account: a file $BOSSMAN_DEPLOYER/smoke-credentials (same rules as host.conf:
 # plain file, owned by the user running this, mode 600) holding smoke_username=<name> and smoke_password=<password>. Without it those checks are skipped.
 #
@@ -59,16 +75,22 @@
 # Without that, nothing under the "Blue/green" heading runs.
 set -euo pipefail
 
-DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0
-for arg in "$@"; do
-  case "$arg" in
+DRY=0 ROLLBACK=0 ACK=0 FACTS=0 SELFCHECK=0 PAUSE_WATCH=0 PAUSE_MINUTES=60 RESUME_WATCH=0
+while (($#)); do
+  case "$1" in
     --dry-run) DRY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --ack-health) ACK=1 ;;
     --facts | --report) FACTS=1 ;;
     --self-check) SELFCHECK=1 ;;
-    *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check" >&2; exit 2 ;;
+    --pause-watch)
+      PAUSE_WATCH=1
+      if [[ ${2:-} =~ ^[0-9]+$ ]]; then PAUSE_MINUTES=$2; shift; fi
+      ;;
+    --resume-watch) RESUME_WATCH=1 ;;
+    *) echo "Usage: $0 [--dry-run] | --rollback [--dry-run] | --ack-health | --report | --self-check | --pause-watch [MINUTES] | --resume-watch" >&2; exit 2 ;;
   esac
+  shift
 done
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin # cron's PATH is minimal
@@ -96,6 +118,11 @@ BG_BUILD_SECONDS="${BG_BUILD_SECONDS:-2400}"
 [[ $BG_BUILD_SECONDS =~ ^[0-9]{1,5}$ ]] || BG_BUILD_SECONDS=2400
 BG_POLL_SECONDS="${BG_POLL_SECONDS:-2}" BG_READY_SECONDS="${BG_READY_SECONDS:-120}" BG_HANDOVER_SECONDS="${BG_HANDOVER_SECONDS:-30}" SOAK_SECONDS="${SOAK_SECONDS:-900}" SOAK_CHECK_SECONDS="${SOAK_CHECK_SECONDS:-60}"
 DEPLOY_MIN_FREE_MB="${DEPLOY_MIN_FREE_MB:-}" DEPLOY_BUILD_MEMORY_MB="${DEPLOY_BUILD_MEMORY_MB:-3072}" DEPLOY_NEW_SERVER_MB="${DEPLOY_NEW_SERVER_MB:-4096}"
+WATCH_ENABLED="${WATCH_ENABLED:-1}" WATCH_DOWN_TICKS="${WATCH_DOWN_TICKS:-3}" WATCH_RECOVERY_WAIT_SECONDS="${WATCH_RECOVERY_WAIT_SECONDS:-45}"
+WATCH_MAX_ATTEMPTS="${WATCH_MAX_ATTEMPTS:-2}" WATCH_MAX_DAILY="${WATCH_MAX_DAILY:-3}" WATCH_DEPLOY_STUCK_SECONDS="${WATCH_DEPLOY_STUCK_SECONDS:-}"
+WATCH_CMD_TIMEOUT_SECONDS="${WATCH_CMD_TIMEOUT_SECONDS:-}"
+WATCH_NOTIFY_ON_RECOVERY="${WATCH_NOTIFY_ON_RECOVERY:-0}" WATCH_NTFY="${WATCH_NTFY:-auto}" WATCH_NTFY_PORT="${WATCH_NTFY_PORT:-80}"
+NTFY_ALERT_URL="${NTFY_ALERT_URL:-}" NTFY_ALERT_TOPIC="${NTFY_ALERT_TOPIC:-}" NTFY_ALERT_TOKEN="${NTFY_ALERT_TOKEN:-}" HEARTBEAT_URL="${HEARTBEAT_URL:-}"
 # Where memory is read from (the tests point these at files of their own).
 MEMINFO="${BOSSMAN_MEMINFO:-/proc/meminfo}" CGROUP_DIR="${BOSSMAN_CGROUP_DIR:-/sys/fs/cgroup}"
 CONF="$D/host.conf"
@@ -133,6 +160,57 @@ if [[ $ROOT_SCRIPTS == approve && ${BOSSMAN_RUN_WRAPPER:-0} != 1 ]]; then
   ROOT_SCRIPTS=hand ROOT_REASON="the run wrapper (deployer-run.sh) is not what the schedule runs yet, so a bad new deployer copy would have no way back"
 fi
 [[ $ROOT_SCRIPTS != approve ]] || NOT_INFRA="$NOT_INFRA|$ROOT_RE"
+# Watchman settings validation (checked on every run and by --self-check before a swap).
+case $WATCH_ENABLED in 0 | 1) ;; *) echo "ERROR: WATCH_ENABLED in host.conf must be 0 or 1." >&2; exit 1 ;; esac
+if ! { [[ $WATCH_DOWN_TICKS =~ ^[0-9]{1,2}$ ]] && ((10#$WATCH_DOWN_TICKS >= 1 && 10#$WATCH_DOWN_TICKS <= 30)); }; then
+  echo "ERROR: WATCH_DOWN_TICKS in host.conf must be a whole number from 1 to 30." >&2; exit 1
+fi
+WATCH_DOWN_TICKS=$((10#$WATCH_DOWN_TICKS))
+if ! { [[ $WATCH_RECOVERY_WAIT_SECONDS =~ ^[0-9]{1,3}$ ]] && ((10#$WATCH_RECOVERY_WAIT_SECONDS >= 5 && 10#$WATCH_RECOVERY_WAIT_SECONDS <= 300)); }; then
+  echo "ERROR: WATCH_RECOVERY_WAIT_SECONDS in host.conf must be a whole number from 5 to 300." >&2; exit 1
+fi
+WATCH_RECOVERY_WAIT_SECONDS=$((10#$WATCH_RECOVERY_WAIT_SECONDS))
+if ! { [[ $WATCH_MAX_ATTEMPTS =~ ^[0-9]{1,2}$ ]] && ((10#$WATCH_MAX_ATTEMPTS >= 0 && 10#$WATCH_MAX_ATTEMPTS <= 10)); }; then
+  echo "ERROR: WATCH_MAX_ATTEMPTS in host.conf must be a whole number from 0 to 10." >&2; exit 1
+fi
+WATCH_MAX_ATTEMPTS=$((10#$WATCH_MAX_ATTEMPTS))
+if ! { [[ $WATCH_MAX_DAILY =~ ^[0-9]{1,2}$ ]] && ((10#$WATCH_MAX_DAILY >= 0 && 10#$WATCH_MAX_DAILY <= 50)); }; then
+  echo "ERROR: WATCH_MAX_DAILY in host.conf must be a whole number from 0 to 50." >&2; exit 1
+fi
+WATCH_MAX_DAILY=$((10#$WATCH_MAX_DAILY))
+[[ $BG_BUILD_SECONDS =~ ^[0-9]{1,5}$ ]] || BG_BUILD_SECONDS=2400
+[[ -n $WATCH_DEPLOY_STUCK_SECONDS ]] || WATCH_DEPLOY_STUCK_SECONDS=$((BG_BUILD_SECONDS + 1800))
+if ! { [[ $WATCH_DEPLOY_STUCK_SECONDS =~ ^[0-9]{1,5}$ ]] && ((10#$WATCH_DEPLOY_STUCK_SECONDS >= 60 && 10#$WATCH_DEPLOY_STUCK_SECONDS <= 86400)); }; then
+  echo "ERROR: WATCH_DEPLOY_STUCK_SECONDS in host.conf must be a whole number from 60 to 86400." >&2; exit 1
+fi
+WATCH_DEPLOY_STUCK_SECONDS=$((10#$WATCH_DEPLOY_STUCK_SECONDS))
+if [[ -n $WATCH_CMD_TIMEOUT_SECONDS ]]; then
+  if ! { [[ $WATCH_CMD_TIMEOUT_SECONDS =~ ^[0-9]{1,3}$ ]] && ((10#$WATCH_CMD_TIMEOUT_SECONDS >= 1 && 10#$WATCH_CMD_TIMEOUT_SECONDS <= 600)); }; then
+    echo "ERROR: WATCH_CMD_TIMEOUT_SECONDS in host.conf must be a whole number from 1 to 600." >&2; exit 1
+  fi
+  WATCH_CMD_TIMEOUT_SECONDS=$((10#$WATCH_CMD_TIMEOUT_SECONDS))
+fi
+case $WATCH_NOTIFY_ON_RECOVERY in 0 | 1) ;; *) echo "ERROR: WATCH_NOTIFY_ON_RECOVERY in host.conf must be 0 or 1." >&2; exit 1 ;; esac
+case $WATCH_NTFY in auto | off) ;; *) echo "ERROR: WATCH_NTFY in host.conf must be auto or off." >&2; exit 1 ;; esac
+if ! { [[ $WATCH_NTFY_PORT =~ ^[0-9]{1,5}$ ]] && ((10#$WATCH_NTFY_PORT >= 1 && 10#$WATCH_NTFY_PORT <= 65535)); }; then
+  echo "ERROR: WATCH_NTFY_PORT in host.conf must be a whole number from 1 to 65535." >&2; exit 1
+fi
+WATCH_NTFY_PORT=$((10#$WATCH_NTFY_PORT))
+if [[ -n $NTFY_ALERT_URL ]]; then
+  [[ $NTFY_ALERT_URL =~ ^https?://[^[:space:]\"\'\\]+$ ]] || { echo "ERROR: NTFY_ALERT_URL in host.conf must be an http:// or https:// URL without spaces or quotes." >&2; exit 1; }
+  if [[ -z $NTFY_ALERT_TOPIC && ! $NTFY_ALERT_URL =~ ^https?://[^/[:space:]\"\'\\]+/.+$ ]]; then
+    echo "ERROR: NTFY_ALERT_URL in host.conf must include a topic path or set NTFY_ALERT_TOPIC." >&2; exit 1
+  fi
+fi
+if [[ -n $NTFY_ALERT_TOPIC ]]; then
+  [[ $NTFY_ALERT_TOPIC =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "ERROR: NTFY_ALERT_TOPIC in host.conf may only contain letters, digits, - and _ (1 to 64)." >&2; exit 1; }
+fi
+if [[ -n $NTFY_ALERT_TOKEN ]]; then
+  [[ $NTFY_ALERT_TOKEN != *$'\n'* && $NTFY_ALERT_TOKEN != *$'\r'* && $NTFY_ALERT_TOKEN != *'"'* && $NTFY_ALERT_TOKEN != *\\* ]] || { echo "ERROR: NTFY_ALERT_TOKEN in host.conf contains disallowed characters." >&2; exit 1; }
+fi
+if [[ -n $HEARTBEAT_URL ]]; then
+  [[ $HEARTBEAT_URL =~ ^https?://[^[:space:]\"\'\\]+$ ]] || { echo "ERROR: HEARTBEAT_URL in host.conf must be an http:// or https:// URL without spaces or quotes." >&2; exit 1; }
+fi
 # BOS-2884: --self-check reads the settings above (a bad host.conf or ROOT_SCRIPTS already stopped us) and writes nothing.
 # self_update runs the new copy with it before swapping it in.
 if ((SELFCHECK)); then echo "host-deployer: self-check ok (ROOT_SCRIPTS=$ROOT_SCRIPTS)"; exit 0; fi
@@ -170,7 +248,7 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
   bad="$(unreadable_tracked "$dir")"
   [[ -n $bad ]] || return 0
   n="$(grep -c '' <<<"$bad")"
-  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts (a root shell with umask 077 does this to every file git writes). First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
+  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts. First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
     "$n" "$dir" "$((n < 10 ? n : 10))" "$(head -n 10 <<<"$bad" | sed 's/^/  /')" "$dir"
 }
 # END readable-check
@@ -213,16 +291,30 @@ jfield() { # field
 
 [[ -d $INBOX && -d $OUTBOX ]] || { echo "ERROR: $INBOX and $OUTBOX must exist (docs/06-install-truenas.md, Install the host deployer)." >&2; exit 1; }
 mkdir -p "$STATE"
-# BOS-3064: the lock file is mode 600. flock(2) works on a read-only descriptor, so with the file readable by others any
-# local user could hold the lock (`flock "$D/lock" sleep infinity`) and stop every tick and --rollback. Created under umask
-# 077; the chmod fixes a file an older copy made at 644 (it also runs when we then fail to get the lock, so a host whose
-# lock is held still ends up closed). Nothing but the deployer's own user and the by-hand scripts (root) open it.
-_umask="$(umask)"; umask 077
-exec 9>"$D/lock"
-umask "$_umask"; unset _umask
-chmod 600 "$D/lock" 2>/dev/null || true
-if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
-else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
+if ((PAUSE_WATCH || RESUME_WATCH)); then
+  if ((PAUSE_WATCH && RESUME_WATCH)); then echo "ERROR: use either --pause-watch or --resume-watch, not both." >&2; exit 2; fi
+  if ((RESUME_WATCH)); then
+    if ((DRY)); then echo "[dry-run] would remove $STATE/watch-maintenance"; exit 0; fi
+    rm -f "$STATE/watch-maintenance"
+    echo "Host watchman resumed."
+    exit 0
+  fi
+  if ! { [[ $PAUSE_MINUTES =~ ^[0-9]{1,4}$ ]] && ((10#$PAUSE_MINUTES >= 1 && 10#$PAUSE_MINUTES <= 1440)); }; then
+    echo "ERROR: --pause-watch minutes must be a whole number from 1 to 1440." >&2; exit 2
+  fi
+  PAUSE_MINUTES=$((10#$PAUSE_MINUTES))
+  pause_until=$(($(date -u +%s) + PAUSE_MINUTES * 60))
+  pause_iso="$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' "$pause_until")"
+  if ((DRY)); then echo "[dry-run] would pause host watchman until $pause_iso"; exit 0; fi
+  (
+    umask 077
+    printf 'until=%s\nreason=manual\n' "$pause_until" >"$STATE/watch-maintenance.tmp"
+    chmod 600 "$STATE/watch-maintenance.tmp"
+    mv -f "$STATE/watch-maintenance.tmp" "$STATE/watch-maintenance"
+  )
+  echo "Host watchman paused for ${PAUSE_MINUTES} minutes (until $pause_iso). Run '$0 --resume-watch' to resume early."
+  exit 0
+fi
 # BOS-2884: the heartbeat. A tick that got the lock and ended without an error touches state/tick on its way out. Only the
 # deployer writes it, and it is separate from reporting (host.json), so deployer-run.sh judges a new copy by this file and a
 # failing report never counts against it. MINE is the request file a tick took, removed on the way out as before.
@@ -234,7 +326,6 @@ on_exit() {
   if ((rc == 0 && !DRY)); then : >"$STATE/tick.tmp" && mv -f "$STATE/tick.tmp" "$STATE/tick"; fi
   return 0
 }
-trap on_exit EXIT
 
 # BOS-2989: a tick that was killed (SIGKILL, power loss) in the middle of a host report leaves its report folder behind
 # (BOS-2890: $D/.report-run.XXXXXX, a copy of the reporter plus the docker facts, tens of KB), and nothing else removes
@@ -267,7 +358,6 @@ sweep_stale_report_runs() {
   done < <(find "$D" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -name '.report-run.*' -mmin +10 -print0 2>/dev/null)
   return 0
 }
-sweep_stale_report_runs || true
 
 REQ_ID="" TARGET="" COMMIT="" STARTED="" FROM=""
 REFUSAL=0 # 1 while a rate-limit refusal is recorded: write_status then leaves status.json alone (BOS-1469)
@@ -1845,11 +1935,31 @@ ensure_daily_backup() {
 
 BG_RESULT="" BG_MSG="" BG_BACKUP="" BG_LIVE="" BG_IDLE="" BG_PREV=""
 bg_fail() { BG_RESULT=$1; BG_MSG=$2; return 1; }
+# BOS-3773: the words a status message uses reach Settings → Updates, so they are plain: "the new version" and "the old
+# version", never a colour (blue, green), "standby", "leader" or "migration", and no "smoke test". The container names
+# appear only in the numbered host steps of recovery_hint and health_degraded, where a person types them.
+span_words() { # seconds: "5 minutes", "1 minute" or "40 seconds"
+  local s=$1
+  if ((s >= 60 && s % 60 == 0)); then
+    if ((s == 60)); then echo "1 minute"; else echo "$((s / 60)) minutes"; fi
+  elif ((s == 1)); then echo "1 second"
+  else echo "$s seconds"; fi
+}
+target_words() { case ${TARGET:-} in restart) echo restart ;; runner) echo "runner update" ;; *) echo update ;; esac; }
+# What the status says about the backup taken before a swap: a sentence, not a path (the path is in the status file's backup field).
+backup_words() { [[ -z ${BG_BACKUP:-} ]] || printf ' A backup of your data was saved first.'; }
+# One request the host refused, in words (BOS-3773). The exact check that failed goes to the host log (BOS-2213), never to the page.
+refuse_request() { # check-that-failed
+  log "Request refused: $1."
+  finish rejected "Rejected: the request file was damaged, so the host refused it and changed nothing. Press the update button again."
+}
 # The last 20 lines of a colour's container log, for a message that says it never came up (BOS-562); short lines, one block.
 colour_log_tail() { # colour
   local t
   t="$(compose logs --no-color --tail 20 "server-$1" 2>&1 | cut -c1-200 | head -c 2500 || true)"
-  [[ -z $t ]] || printf " Last 20 lines of the server-%s log:\n%s" "$1" "$t"
+  # BOS-3773: the lines go to the host log, not the status the page shows; the message only says where they are.
+  # (Written to the log file directly: log also prints, and this runs inside $(...), where the print would join the message.)
+  [[ -z $t ]] || { ((DRY)) || printf '%s Last 20 lines of the server-%s log:\n%s\n' "$(now)" "$1" "$t" >>"$LOG"; printf " The last lines of its own log are in the host's update log (%s)." "$LOG"; }
 }
 
 # Reverses a hand-over: demote the new colour, promote the old, point the proxy back, check, stop the new one.
@@ -1877,7 +1987,8 @@ switch_back() {
 
 # What to type on the host when both automatic paths failed (generic: the configured checkout, no fixed paths or names).
 recovery_hint() {
-  printf 'Look at the host now. In %s run: docker compose ps. To start the colour that should be live and make it lead: docker compose up -d --no-deps server-%s, then docker compose kill -s USR2 server-%s. If server-%s is running, docker compose kill -s USR2 server-%s makes it lead instead. Log: %s' \
+  # BOS-3773: plain sentences, then numbered steps; the container names are only in the steps.
+  printf 'Going back to the old version also failed, so Boss Man is down. Open the host and run these steps in order:\n1. In %s run: docker compose ps\n2. Start the old version: docker compose up -d --no-deps server-%s\n3. Tell it to take over: docker compose kill -s USR2 server-%s\n4. If server-%s is already running, skip steps 2 and 3 and run this instead: docker compose kill -s USR2 server-%s\nThe host log is %s.' \
     "$REPO" "$BG_LIVE" "$BG_LIVE" "$BG_IDLE" "$BG_IDLE" "$LOG"
 }
 
@@ -1885,10 +1996,11 @@ recovery_hint() {
 verify_live() { # commit seconds: on failure VERIFY_WHY says which check failed and what it saw
   local body=""
   VERIFY_WHY=""
-  wait_ready proxy leader "$1" "$2" || { VERIFY_WHY="the server did not answer as the leader at ${1:0:8} through the proxy within ${2}s (last answer: $(probe proxy 3100 /api/ready 2>&1 | head -c 300 || true))"; return 1; }
+  # BOS-3773: the raw answer goes to the host log; the message is one plain sentence.
+  wait_ready proxy leader "$1" "$2" || { log "The server's last answer through the proxy: $(probe proxy 3100 /api/ready 2>&1 | head -c 300 || true)"; VERIFY_WHY="the server did not answer at ${1:0:8} through the proxy within $(span_words "$2")"; return 1; }
   local end=$((SECONDS + $2))
   until body="$(probe proxy 3101 /portal.html 2>&1 >/dev/null)"; do
-    if ((SECONDS >= end)); then VERIFY_WHY="the portal page did not load through the proxy within ${2}s (${body:0:300})"; return 1; fi
+    if ((SECONDS >= end)); then log "The portal page's last answer through the proxy: ${body:0:300}"; VERIFY_WHY="the portal page did not load through the proxy within $(span_words "$2")"; return 1; fi
     sleep "$BG_POLL_SECONDS"
   done
 }
@@ -1973,42 +2085,42 @@ hc_record() { # phase commit
 # Runs the checklist. plan = what the other colour should be doing: standby (during the trial) or stopped (after it).
 # Returns 1 if any item fails; VERIFY_WHY then says which and what was seen (the live colour's own message first).
 stack_check() { # commit seconds phase plan
-  local commit=$1 secs=$2 phase=$3 plan=$4 live other st line s why="" bad="" n leaders=0 rolelist="" id started restarts oom running code bid bst bn p bp took note=""
+  local commit=$1 secs=$2 phase=$3 plan=$4 live other st line s sw why="" bad="" n leaders=0 rolelist="" id started restarts oom running code bid bst bn p bp took note=""
   if [[ ! -s $STATE/baseline ]] && ! ((DRY)); then take_baseline; note=" (no baseline from before the deploy; taken now)"; fi
   # 1. The live colour, through the proxy.
   if verify_live "$commit" "$secs"; then
     live="$(live_colour || true)"; st="$(cstate "server-${live:-none}")"
     if [[ $(running_of "$st") == true ]]; then hc_set live pass "server-$live is running and leads at ${commit:0:8} through the proxy"
-    else hc_set live fail "server-${live:-?} answers through the proxy but its container is not running"; fi
+    else hc_set live fail "the server answers through the proxy but its own container is not running"; fi
   else
     why="$VERIFY_WHY"; live="$(live_colour || true)"; hc_set live fail "$VERIFY_WHY"
   fi
   # 2. The other colour in its planned state.
-  if [[ -z $live ]]; then hc_set other fail "no live colour is set in the proxy include"
+  if [[ -z $live ]]; then hc_set other fail "the proxy does not say which copy of the server is live"
   else
     other="$(other_colour "$live")"; st="$(cstate "server-$other")"; running=absent code=""
     oom=false
     if [[ $st != none ]]; then read -r _ _ _ oom running code <<<"$st"; fi
     if [[ $plan == standby ]]; then
-      if [[ $running != true ]]; then hc_set other fail "server-$other should be running as a standby but is $([[ $running == absent ]] && echo missing || echo "stopped (exit code $code)")"
-      elif [[ $(colour_role "$other") != standby ]]; then hc_set other fail "server-$other is running but not as a standby (role '$(colour_role "$other")')"
+      if [[ $running != true ]]; then hc_set other fail "the other copy of the server should be running, ready to take over, but is $([[ $running == absent ]] && echo missing || echo "stopped (exit code $code)")"
+      elif [[ $(colour_role "$other") != standby ]]; then log "server-$other is running with the role '$(colour_role "$other")', not as a standby."; hc_set other fail "the other copy of the server is running but not ready to take over"
       else hc_set other pass "server-$other is running as a standby"; fi
     else
-      if [[ $running == true ]]; then hc_set other fail "server-$other is running but the plan says it should be stopped"
+      if [[ $running == true ]]; then hc_set other fail "the other copy of the server is running but should have been stopped"
       elif [[ $running == absent ]]; then hc_set other pass "server-$other has no container (nothing to run)"
       # The plan first (BOS-794): a planned stop that outlived its grace ends in SIGKILL (137) and is still a planned stop.
       # Both colours are restart: unless-stopped, so a crash or OOM kill alone would have been restarted, not left stopped.
       elif ! grep -qxs "$other" "$STATE/stopped-by-plan"; then
-        if [[ $code != 0 ]]; then hc_set other fail "server-$other stopped with exit code $code, so it crashed or was killed"
-        else hc_set other fail "server-$other is stopped but the deployer did not stop it"; fi
-      elif [[ $oom == true ]]; then hc_set other fail "server-$other was killed for running out of memory (exit code $code)"
+        if [[ $code != 0 ]]; then hc_set other fail "the other copy of the server stopped with exit code $code, so it crashed or was killed"
+        else hc_set other fail "the other copy of the server is stopped, but the host did not stop it"; fi
+      elif [[ $oom == true ]]; then hc_set other fail "the other copy of the server was killed for running out of memory (exit code $code)"
       else
         took="$(cat "$STATE/stop-took.$other" 2>/dev/null || true)"; [[ $took =~ ^[0-9]+$ ]] || took=""
         case $code in
           0) hc_set other pass "server-$other was stopped by plan (exit code 0)" ;;
           143) hc_set other pass "server-$other was stopped by plan (exit code 143, SIGTERM)" ;;
           137) hc_set other pass "server-$other was stopped by plan; it did not shut down in time and needed SIGKILL${took:+ after ${took}s} (exit code 137)" ;;
-          *) hc_set other fail "server-$other was stopped by plan but exited with code $code" ;;
+          *) hc_set other fail "the other copy of the server was stopped on purpose but exited with code $code" ;;
         esac
       fi
     fi
@@ -2018,7 +2130,7 @@ stack_check() { # commit seconds phase plan
     st="$(cstate "server-$s")"
     if [[ $(running_of "$st") == true ]]; then n="$(colour_role "$s")"; rolelist+="$s=${n:-unknown} "; [[ $n != leader ]] || leaders=$((leaders + 1)); else rolelist+="$s=not running "; fi
   done
-  if ((leaders == 1)); then hc_set leader pass "one leader (${rolelist% })"; else hc_set leader fail "$leaders leaders where exactly one is needed (${rolelist% })"; fi
+  if ((leaders == 1)); then hc_set leader pass "one leader (${rolelist% })"; else log "Roles seen: ${rolelist% }."; hc_set leader fail "$leaders copies of the server are in charge where exactly one is needed"; fi
   # 4. The database was neither recreated nor restarted. A planned database step drops state/planned-db to re-baseline once.
   if [[ -f $STATE/planned-db && ! -L $STATE/planned-db ]] && ! ((DRY)); then baseline_set db || true; baseline_set_pg || true; rm -f "$STATE/planned-db"; note=" (a planned database step: baseline renewed)"; fi
   st="$(cstate db)"; line="$(baseline_line db)"; bp="$(awk '$1 == "pg" { print $2; exit }' "$STATE/baseline" 2>/dev/null || true)"
@@ -2037,9 +2149,16 @@ stack_check() { # commit seconds phase plan
     read -r id _ restarts oom _ <<<"$st"; line="$(baseline_line "$s")"
     [[ -n $line ]] || { baseline_set "$s" || true; continue; } # a container that did not exist at the start
     read -r _ bid _ bn <<<"$line"
-    [[ $oom != true ]] || bad+=" $s was killed for running out of memory."
-    [[ $restarts -le $bn ]] || bad+=" $s restarted $((restarts - bn)) time(s)."
-    [[ $id == "$bid" ]] || bad+=" $s was recreated."
+    # BOS-3773: the message says "the live copy of the server" or "the other copy", the container name goes to the host log.
+    case $s in
+      "server-$live") sw="the live copy of the server" ;;
+      server-*) sw="the other copy of the server" ;;
+      db) sw="the database" ;;
+      *) sw="the $s" ;;
+    esac
+    [[ $oom != true ]] || { log "$s was killed for running out of memory."; bad+=" $sw was killed for running out of memory."; }
+    [[ $restarts -le $bn ]] || { log "$s restarted $((restarts - bn)) time(s)."; bad+=" $sw restarted $((restarts - bn)) time(s)."; }
+    [[ $id == "$bid" ]] || { log "$s was recreated."; bad+=" $sw was recreated."; }
   done
   if [[ -z $bad ]]; then hc_set restarts pass "no restarts, recreations or OOM kills of either colour, the database or the proxy"; else hc_set restarts fail "${bad# }"; fi
   hc_record "$phase" "$commit"
@@ -2055,22 +2174,22 @@ health_degraded() { # commit prev
   if [[ -f $STATE/last-health-alert && $(cat "$STATE/last-health-alert") == "$sig" ]]; then log "Still degraded (${HEALTH_FAILS# }); already reported."; return 0; fi
   printf '%s\n' "$sig" >"$STATE/last-health-alert"
   REQ_ID="health-$(date +%s)" TARGET=server STARTED="$(now)" FROM="$2" COMMIT="$1"
-  finish partial "Boss Man is answering, but the check after the update to ${1:0:8} found a problem:$HEALTH_DETAIL Nothing was switched back by itself. Look at the host: in $REPO run docker compose ps, then docker compose logs for the service named above. When you have looked and the current state is acceptable, run $D/host-deployer.sh --ack-health as root: it records the containers as they are now and re-checks. Log: $LOG"
+  finish partial "Boss Man is answering, but the check after the update to ${1:0:8} found a problem:$HEALTH_DETAIL Nothing was switched back by itself. Steps for whoever looks after the host:"$'\n'"1. In $REPO run: docker compose ps (it shows which container is not as it should be), then docker compose logs <that container's name>."$'\n'"2. When you have looked and the current state is acceptable, accept it by running this as root (it records the containers as they are now and checks again): $D/host-deployer.sh --ack-health"$'\n'"The host log is $LOG."
 }
 
 pre_fail() { # message: undo what happened before the hand-over; the live colour was never touched
   stop_colour "$BG_IDLE" || true
   g reset --quiet --hard "$BG_PREV" || true
-  bg_fail failed "$1 The live colour ($BG_LIVE) was not touched. Backup: $BG_BACKUP"
+  bg_fail failed "$1 The version that was running was not touched and nothing was switched.$(backup_words)"
 }
 
 do_deploy_bluegreen() {
   local c why="" problem
   BG_PREV="$FROM"
-  BG_LIVE="$(live_colour)" || { bg_fail failed "No usable $INCLUDE: do the first blue/green bring-up by hand (docs/06-install-truenas.md, 9d)."; return 1; }
+  BG_LIVE="$(live_colour)" || { log "No usable $INCLUDE."; bg_fail failed "This host is not set up yet to switch between two copies of the server, so nothing was changed. Set it up by hand first: see the TrueNAS install guide, section 9d."; return 1; }
   BG_IDLE="$(other_colour "$BG_LIVE")"
   for c in proxy "server-$BG_LIVE"; do
-    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { bg_fail failed "The $c container is not running; nothing was changed."; return 1; }
+    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { log "The $c container is not running."; bg_fail failed "$([[ $c == proxy ]] && echo "The proxy" || echo "The running server") is not running, so nothing was changed."; return 1; }
   done
   # Files the server (user node) cannot read would crash the new colour at start (BOS-562): stop before the backup and build.
   problem="$(readable_problem "$REPO")"
@@ -2083,7 +2202,7 @@ do_deploy_bluegreen() {
   else log "Blue/green: $BG_LIVE is live; building $BG_IDLE at ${COMMIT:0:8}."; fi
   mem_start before-build
   backup_database || { bg_fail failed "The backup failed. Nothing was changed."; return 1; }
-  g merge --ff-only --quiet "$COMMIT" || { bg_fail failed "Could not move the checkout to ${COMMIT:0:8}."; return 1; }
+  g merge --ff-only --quiet "$COMMIT" || { bg_fail failed "The host could not switch its copy of the code to ${COMMIT:0:8}, so nothing was changed."; return 1; }
   local brc=0 bout bneterr="" bpause="${BG_BUILD_RETRY_PAUSE:-20}"
   [[ $bpause =~ ^[0-9]{1,3}$ ]] || bpause=20
   bout="$(mktemp "${TMPDIR:-/tmp}/bg-build.XXXXXX")"
@@ -2098,32 +2217,32 @@ do_deploy_bluegreen() {
     bg_build
   fi
   rm -f "$bout"
-  if ((brc == 124 || brc == 137)); then pre_fail "Building $BG_IDLE did not finish within $((BG_BUILD_SECONDS / 60)) minutes, so it was stopped."; return 1; fi
-  ((brc == 0)) || { pre_fail "Building $BG_IDLE failed.${bneterr:+ The first attempt failed on a registry or network error ($bneterr) and the retry failed too.}"; return 1; }
+  if ((brc == 124 || brc == 137)); then pre_fail "Building the new version did not finish within $(span_words "$BG_BUILD_SECONDS"), so it was stopped."; return 1; fi
+  ((brc == 0)) || { pre_fail "Building the new version failed.${bneterr:+ The first attempt failed on a network error and the second failed too (the error is in the update log on the host).}"; return 1; }
   # BOS-2924: drop build cache older than the keep age (never fails the deploy; skipped if the checkout has no script).
   [[ ! -f $REPO/scripts/prune-build-cache.sh ]] || (cd "$REPO" && timeout 300 bash scripts/prune-build-cache.sh) >>"$LOG" 2>&1 || true
   mem_sample after-build
   # Expand-only migrations: the live colour keeps working on the new schema.
-  BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The migration failed (the database rolled it back)."; return 1; }
-  compose up -d --no-deps --force-recreate "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Starting $BG_IDLE failed."; return 1; }
+  BOSSMAN_MIGRATE_TAG="$BG_IDLE" compose run --rm --no-deps migrate >>"$LOG" 2>&1 || { pre_fail "The database update failed and was undone, so your data is unchanged."; return 1; }
+  compose up -d --no-deps --force-recreate "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "The new version could not be started."; return 1; }
   baseline_set "server-$BG_IDLE" || true # recreated on purpose: its new container is the baseline
   # It is a standby because the live colour holds the leader lock; seeing that also shows the lock works.
-  wait_ready "server-$BG_IDLE" standby "$COMMIT" "$BG_READY_SECONDS" || { pre_fail "$BG_IDLE did not come up as a standby at ${COMMIT:0:8} within ${BG_READY_SECONDS}s.$(colour_log_tail "$BG_IDLE")"; return 1; }
+  wait_ready "server-$BG_IDLE" standby "$COMMIT" "$BG_READY_SECONDS" || { pre_fail "The new version (${COMMIT:0:8}) didn't start within $(span_words "$BG_READY_SECONDS").$(colour_log_tail "$BG_IDLE")"; return 1; }
   # A login-free read straight from the idle colour (not through the proxy).
-  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The smoke test on $BG_IDLE failed (GET /api/setup)."; return 1; }
+  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The new version started, but its first check failed (the setup page didn't answer)."; return 1; }
   mem_sample standby-up
 
-  log "Smoke test passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "Could not signal $BG_LIVE."; return 1; }
+  log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE."
+  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
   # From here the old colour may have let go, so any failure is undone with switch_back.
-  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="$BG_LIVE did not step down."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="Could not signal $BG_IDLE."
-  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$COMMIT" "$BG_HANDOVER_SECONDS" || why="$BG_IDLE did not become the leader."
-  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not accept the switch to $BG_IDLE."
+  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
+  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The new version could not be told to take over."
+  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$COMMIT" "$BG_HANDOVER_SECONDS" || why="The new version did not take over."
+  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the new version."
   [[ -n $why ]] || stack_check "$COMMIT" "$BG_READY_SECONDS" swap standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "$why Switched back to $BG_LIVE automatically. Backup: $BG_BACKUP"
-    else bg_fail failed "$why The switch-back ALSO failed: $(recovery_hint) Backup: $BG_BACKUP"; fi
+    if switch_back; then bg_fail rolled_back "$why Boss Man switched back to the old version automatically and is running normally on it.$(backup_words)"
+    else bg_fail failed "$why $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   mem_sample after-handover
@@ -2138,13 +2257,13 @@ do_deploy_bluegreen() {
     # record, --rollback refuses with its own clear message instead of "going back" to the code that runs now.
     # The hold (a release rejected by a rollback) stays: main has not moved, so it must still not be offered.
     rm -f "$STATE/previous"
-    BG_MSG="Restarted at ${COMMIT:0:8}: a fresh $BG_IDLE is live; $BG_LIVE stays up as a standby for $((SOAK_SECONDS / 60)) minutes, and the deployer switches back by itself if the checks fail. The one-step rollback to the release before this one is no longer available."
+    BG_MSG="Restarted at ${COMMIT:0:8}: a fresh copy of the server is running. The copy that ran before stays ready for $(span_words "$SOAK_SECONDS") (the trial) and Boss Man switches back to it by itself if the checks fail. Going back one step to the release before this one is no longer possible."
     return 0
   fi
   # Kept after the soak ends: the only release a manual --rollback may go back to (colour, commit).
   printf '%s %s\n' "$BG_LIVE" "$BG_PREV" >"$STATE/previous"
   rm -f "$STATE/hold"
-  BG_MSG="Deployed ${BG_PREV:0:8} to ${COMMIT:0:8}: $BG_IDLE is live; $BG_LIVE stays up as a standby for $((SOAK_SECONDS / 60)) minutes, and the deployer switches back by itself if the checks fail."
+  BG_MSG="Updated from ${BG_PREV:0:8} to ${COMMIT:0:8}. The old version stays ready for $(span_words "$SOAK_SECONDS") (the trial) and Boss Man switches back by itself if its checks fail."
 }
 
 soak_end() { # old commit prev soakfile: time is up and the live colour is fine
@@ -2190,10 +2309,10 @@ soak_tick() {
   if [[ $commit == "$prev" ]]; then
     TARGET=restart
     if switch_back; then finish rolled_back "The fresh copy started by the restart was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the copy it ran before (same version, ${commit:0:8}) automatically and is running normally on it."
-    else finish failed "The checks on the restarted $new failed and the automatic switch-back to $old ALSO failed: $(recovery_hint)"; fi
+    else finish failed "The checks on the restarted copy failed: $VERIFY_WHY. $(recovery_hint)"; fi
   fi
   if switch_back; then finish rolled_back "The update to ${commit:0:8} was switched back: right after it went live, $VERIFY_WHY. Boss Man went back to the previous version (${prev:0:8}) automatically and is running normally on it."
-  else finish failed "The checks on $new failed and the automatic switch-back to $old ALSO failed: $(recovery_hint)"; fi
+  else finish failed "The checks on the new version failed: $VERIFY_WHY. $(recovery_hint)"; fi
 }
 
 # By hand, any time (also after the soak window): go back to the other colour, i.e. the previous release.
@@ -2202,15 +2321,15 @@ soak_tick() {
 # the newer schema only while migrations are expand-only (docs/10-migrations.md).
 do_rollback_bluegreen() {
   local c why="" body ocommit
-  BG_LIVE="$(live_colour)" || { bg_fail failed "No usable $INCLUDE."; return 1; }
+  BG_LIVE="$(live_colour)" || { log "No usable $INCLUDE."; bg_fail failed "This host is not set up to switch between two copies of the server, so nothing was changed."; return 1; }
   BG_IDLE="$(other_colour "$BG_LIVE")"
   BG_PREV="$(g rev-parse HEAD)"
   for c in proxy "server-$BG_LIVE"; do
-    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { bg_fail failed "The $c container is not running; nothing was changed."; return 1; }
+    [[ -n $(compose ps -q "$c" 2>/dev/null) ]] || { log "The $c container is not running."; bg_fail failed "$([[ $c == proxy ]] && echo "The proxy" || echo "The running server") is not running, so nothing was changed."; return 1; }
   done
-  docker image inspect "boss-man-server:$BG_IDLE" >/dev/null 2>&1 || { bg_fail failed "There is no image boss-man-server:$BG_IDLE, so there is nothing to go back to. Nothing was changed."; return 1; }
+  docker image inspect "boss-man-server:$BG_IDLE" >/dev/null 2>&1 || { log "There is no image boss-man-server:$BG_IDLE."; bg_fail failed "The earlier version is no longer on this host, so there is nothing to go back to. Nothing was changed."; return 1; }
   if ((DRY)); then
-    [[ $(cut -d" " -f1 "$STATE/previous" 2>/dev/null) == "$BG_IDLE" ]] || { bg_fail failed "No record that $BG_IDLE holds the previous release (state/previous); a rollback would be refused. Nothing was changed."; return 1; }
+    [[ $(cut -d" " -f1 "$STATE/previous" 2>/dev/null) == "$BG_IDLE" ]] || { log "No record that $BG_IDLE holds the previous release (state/previous)."; bg_fail failed "There is no record of an earlier version to go back to, so a rollback would be refused. Nothing was changed."; return 1; }
     log "[dry-run] would back up, start $BG_IDLE as a standby, hand over from $BG_LIVE, flip the proxy, verify, stop $BG_LIVE"; return 0
   fi
   log "Rollback: $BG_LIVE is live; going back to $BG_IDLE."
@@ -2218,26 +2337,26 @@ do_rollback_bluegreen() {
   # Not recreated: the stopped container keeps its old image.
   unplan_stopped "$BG_IDLE"
   take_baseline
-  compose up -d --no-deps "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "Starting $BG_IDLE failed."; return 1; }
-  wait_ready "server-$BG_IDLE" standby "" "$BG_READY_SECONDS" || { pre_fail "$BG_IDLE did not come up as a standby within ${BG_READY_SECONDS}s."; return 1; }
+  compose up -d --no-deps "server-$BG_IDLE" >>"$LOG" 2>&1 || { pre_fail "The earlier version could not be started."; return 1; }
+  wait_ready "server-$BG_IDLE" standby "" "$BG_READY_SECONDS" || { pre_fail "The earlier version didn't start within $(span_words "$BG_READY_SECONDS")."; return 1; }
   body="$(probe "server-$BG_IDLE" 3100 /api/ready 2>/dev/null)" || body=""
   ocommit="$(jfield commit <<<"$body")"
   [[ $ocommit =~ ^[0-9a-f]{40}$ ]] || ocommit=""
   # The stopped colour holds the previous release only if the last swap that went live said so. A deploy that failed
   # after its build leaves a rejected build in that image, and going "back" to it would be going forward to it.
-  [[ -n $ocommit && $(cat "$STATE/previous" 2>/dev/null) == "$BG_IDLE $ocommit" ]] || { pre_fail "$BG_IDLE does not hold the previous release (it reports '${ocommit:0:8}', expected the one recorded at the last successful swap). Nothing was changed."; return 1; }
+  [[ -n $ocommit && $(cat "$STATE/previous" 2>/dev/null) == "$BG_IDLE $ocommit" ]] || { log "server-$BG_IDLE reports '${ocommit:0:8}', which is not the version recorded at the last successful swap."; pre_fail "The copy that should hold the previous version holds something else (it reports '${ocommit:0:8}'). Nothing was changed."; return 1; }
   rm -f "$STATE/soak" # only now: a refusal above keeps the automatic switch-back for the rest of the window
-  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The smoke test on $BG_IDLE failed (GET /api/setup)."; return 1; }
-  log "Smoke test passed. Handing over: demote $BG_LIVE, promote $BG_IDLE (code ${ocommit:0:8})."
-  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "Could not signal $BG_LIVE."; return 1; }
-  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="$BG_LIVE did not step down."
-  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="Could not signal $BG_IDLE."
-  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$ocommit" "$BG_HANDOVER_SECONDS" || why="$BG_IDLE did not become the leader."
-  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not accept the switch to $BG_IDLE."
+  [[ $(probe "server-$BG_IDLE" 3100 /api/setup 2>/dev/null | jfield needsSetup) == False ]] || { pre_fail "The earlier version started, but its first check failed (the setup page didn't answer)."; return 1; }
+  log "The first check passed. Handing over: demote $BG_LIVE, promote $BG_IDLE (code ${ocommit:0:8})."
+  compose kill -s USR1 "server-$BG_LIVE" >>"$LOG" 2>&1 || { pre_fail "The hand-over could not be started."; return 1; }
+  wait_ready "server-$BG_LIVE" standby "" "$BG_HANDOVER_SECONDS" || why="The running version did not step aside."
+  [[ -n $why ]] || compose kill -s USR2 "server-$BG_IDLE" >>"$LOG" 2>&1 || why="The earlier version could not be told to take over."
+  [[ -n $why ]] || wait_ready "server-$BG_IDLE" leader "$ocommit" "$BG_HANDOVER_SECONDS" || why="The earlier version did not take over."
+  [[ -n $why ]] || flip_proxy "$BG_IDLE" || why="The proxy did not switch to the earlier version."
   [[ -n $why ]] || stack_check "$ocommit" "$BG_READY_SECONDS" rollback standby || why="${VERIFY_WHY:-The checks through the proxy failed.}"
   if [[ -n $why ]]; then
-    if switch_back; then bg_fail rolled_back "Rollback failed ($why); $BG_LIVE is live again. Backup: $BG_BACKUP"
-    else bg_fail failed "Rollback failed ($why) and the switch-back ALSO failed: $(recovery_hint) Backup: $BG_BACKUP"; fi
+    if switch_back; then bg_fail rolled_back "Going back failed ($why). The version that was running before is running again.$(backup_words)"
+    else bg_fail failed "Going back failed ($why). $(recovery_hint)$(backup_words)"; fi
     return 1
   fi
   # The bad release stays stopped (not removed); the checkout follows what runs.
@@ -2246,7 +2365,7 @@ do_rollback_bluegreen() {
   rm -f "$STATE/previous"
   if [[ -n $ocommit ]] && g cat-file -e "$ocommit^{commit}" 2>/dev/null; then g reset --quiet --hard "$ocommit" || log "Could not move the checkout to ${ocommit:0:8}."; fi
   BG_RESULT=rolled_back
-  BG_MSG="Rolled back to ${ocommit:0:8}: $BG_IDLE is live; $BG_LIVE is stopped. The database was not changed. Backup: $BG_BACKUP"
+  BG_MSG="Rolled back to ${ocommit:0:8}. The earlier version is running again and the one you went back from is stopped. Your data was not changed.$(backup_words)"
   # The end of the rollback: the bad colour is now planned to be stopped; anything else out of place is said in the result.
   if ! stack_check "${ocommit:-$(g rev-parse HEAD)}" 10 end stopped; then BG_MSG+=" WARNING, the whole-stack check afterwards found:$HEALTH_DETAIL"; fi
 }
@@ -2624,29 +2743,29 @@ main() {
   MINE=$mine
   STARTED="$(now)"; FROM="$(g rev-parse HEAD 2>/dev/null || true)"
 
-  [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || finish rejected "Rejected: the request file is not a plain file under 4 KB."
+  [[ -f $mine && ! -L $mine && $(stat -c %s "$mine") -le 4096 ]] || refuse_request "the request file is not a plain file under 4 KB"
   # The request is untrusted: it must be one flat object whose five fields are plain strings of safe characters.
   # Whitespace is dropped first, so the shape check below is one strict pattern; nothing is evaluated or sourced.
   local k flat id target commit at by
-  # BOS-2213: each refusal below names which check failed (a fixed word, never the request's own text), so a
-  # rejected request in a gate log shows whether the file was empty, damaged or had a bad id or commit. The
-  # message still starts with the old sentence, and no check is looser than before.
-  local fmt="Rejected: the request file does not match the expected format"
-  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || finish rejected "$fmt (it holds a NUL byte)."
+  # BOS-2213: each refusal below names which check failed (a fixed word, never the request's own text), so the host
+  # log shows whether the file was empty, damaged or had a bad id or commit. BOS-3773: the status the page shows says
+  # only that the request was damaged (refuse_request); the check that failed is in the host log. No check is looser than before.
+  local fmt="the request file does not match the expected format"
+  [[ $(LC_ALL=C tr -d '\0' <"$mine" | wc -c) -eq $(stat -c %s "$mine") ]] || refuse_request "$fmt (it holds a NUL byte)"
   flat="$(LC_ALL=C tr -d ' \t\r\n' <"$mine")"
   local pair='"[A-Za-z]{1,32}":"[A-Za-z0-9_.:+-]{0,64}"'
-  [[ -n $flat ]] || finish rejected "$fmt (the file is empty)."
-  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || finish rejected "$fmt (it is not one flat object of short plain strings)."
+  [[ -n $flat ]] || refuse_request "$fmt (the file is empty)"
+  [[ $flat =~ ^\{$pair(,$pair)*\}$ ]] || refuse_request "$fmt (it is not one flat object of short plain strings)"
   for k in id target commit requestedAt approvedBy; do
-    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || finish rejected "$fmt (the field $k is missing or repeated)."
+    [[ $(grep -oE "\"$k\":" <<<"${flat//,/$'\n'}" | wc -l) -eq 1 ]] || refuse_request "$fmt (the field $k is missing or repeated)"
   done
   id="$(jfield id <<<"$flat")" target="$(jfield target <<<"$flat")" commit="$(jfield commit <<<"$flat")"
   at="$(jfield requestedAt <<<"$flat")" by="$(jfield approvedBy <<<"$flat")"
-  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || finish rejected "$fmt (the id is not a 36-character id)."
-  [[ $target =~ ^(server|runner|restart)$ ]] || finish rejected "$fmt (the target is not server, runner or restart)."
-  [[ $commit =~ ^[0-9a-f]{40}$ ]] || finish rejected "$fmt (the commit is not one 40-character hash)."
-  [[ $by =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || finish rejected "$fmt (approvedBy is not a plain name)."
-  [[ $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || finish rejected "$fmt (requestedAt is not a timestamp)."
+  [[ $id =~ ^[0-9a-fA-F-]{36}$ ]] || refuse_request "$fmt (the id is not a 36-character id)"
+  [[ $target =~ ^(server|runner|restart)$ ]] || refuse_request "$fmt (the target is not server, runner or restart)"
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse_request "$fmt (the commit is not one 40-character hash)"
+  [[ $by =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || refuse_request "$fmt (approvedBy is not a plain name)"
+  [[ $at =~ ^[0-9T:.+Z-]{10,40}$ ]] || refuse_request "$fmt (requestedAt is not a timestamp)"
   REQ_ID=$id TARGET=$target COMMIT=$commit
 
   # Accept both spacings: history lines written by older versions may be compact.
@@ -2659,12 +2778,12 @@ main() {
   [[ -n $head ]] || finish failed "The checkout at $REPO is not a git repository."
   if [[ $TARGET == server ]]; then
     tip="$(remote_tip)"
-    [[ -n $tip ]] || finish rejected "Rejected: could not read main from GitHub. Try again in a few minutes."
+    [[ -n $tip ]] || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
     # BOS-753: main moved on after the offer was written (a merge between the card and the press, or before this
     # tick). The approval still stands: it deploys the newest checked commit on main, never one off main.
     if [[ $COMMIT != "$tip" ]]; then
       local approved=$COMMIT
-      g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
+      g fetch --quiet origin main || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
       if ! g cat-file -e "$COMMIT^{commit}" 2>/dev/null || ! g merge-base --is-ancestor "$COMMIT" "$tip"; then
         # Main was rewritten under the offer: drop it, so the next minute writes one for the real tip.
         rm -f "$OUTBOX/available.json"
@@ -2692,7 +2811,7 @@ main() {
         ASKED_SHORT=${COMMIT:0:8}
         COMMIT=$head
       else
-        finish rejected "The runners were not updated. They can only be rebuilt from the version the server runs, which is ${head:0:8}, and the card named ${COMMIT:0:8}, which is not part of it (the server was probably switched back, or its update is still running). Nothing is broken. Open Settings → Server and runner → Updates and press Build and update runners there: it builds from the version the server runs now."
+        finish rejected "The runners were not updated. They can only be rebuilt from the version the server runs, which is ${head:0:8}, and the update you approved (${COMMIT:0:8}) is not part of it (the server was probably switched back, or its update is still running). Nothing is broken. Open Settings → Server and runner → Updates and press Build and update runners there: it builds from the version the server runs now."
       fi
     fi
   fi
@@ -2710,13 +2829,14 @@ main() {
 
   if [[ $TARGET == server ]]; then
     [[ $head != "$COMMIT" ]] || finish nothing_new "Nothing new: ${head:0:8} is already deployed."
-    g fetch --quiet origin main || finish rejected "Rejected: git fetch from GitHub failed."
-    g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: commit ${COMMIT:0:8} is not in the repository after fetching."
-    g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: ${COMMIT:0:8} is not a fast-forward of the deployed ${head:0:8}."
+    g fetch --quiet origin main || finish rejected "Rejected: GitHub could not be reached, so nothing changed. Try again in a few minutes."
+    g cat-file -e "$COMMIT^{commit}" 2>/dev/null || finish rejected "Rejected: the update ${COMMIT:0:8} could not be found on this host after fetching, so nothing changed. Try again in a few minutes."
+    g merge-base --is-ancestor "$head" "$COMMIT" || finish rejected "Rejected: the update ${COMMIT:0:8} doesn't build on the version running now (${head:0:8}), so it was refused and nothing changed. If a newer update is ready, Boss Man asks about it within a few minutes."
     if needs_hand "$head" "$COMMIT"; then
       local infra
       infra="$(head -5 <<<"$HAND_FILES" | paste -sd, - || true)"
-      finish rejected "Rejected: this change touches deployment files ($infra${HAND_REASON:+; $HAND_REASON}). Deploy it by hand on the host: scripts/deploy.sh"
+      log "This update needs the host by hand: files ${infra:-none listed}${HAND_REASON:+; $HAND_REASON}."
+      finish rejected "Rejected: this update changes the files that run Boss Man itself${HAND_REASON:+ ($HAND_REASON)}, so it can't go in by the button. Apply it by hand. Steps for whoever looks after the host:"$'\n'"1. Open a shell in $REPO."$'\n'"2. Run: scripts/deploy.sh"
     fi
     # Whether the runners need rebuilding for what really goes out (BOS-753): the card only knew its own range.
     if ((${#REQ_KV[@]})); then
@@ -2734,7 +2854,11 @@ main() {
 
   printf '%s\n' "$(date +%s)" >"$STATE/last-$slot"
   if [[ -f $LOG && $(stat -c %s "$LOG") -gt 1000000 ]]; then tail -n 2000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
-  write_status running "Running: $TARGET ${COMMIT:0:8}"
+  case $TARGET in
+    server) write_status running "Updating the server to ${COMMIT:0:8}..." ;;
+    restart) write_status running "Restarting the server at ${COMMIT:0:8}..." ;;
+    *) write_status running "Updating the runners to ${COMMIT:0:8}..." ;;
+  esac
   log "Running the $TARGET action for ${COMMIT:0:8} (request $REQ_ID)."
   local rc=0 result msg
   [[ $TARGET != restart ]] || RESTART=1
@@ -2743,7 +2867,8 @@ main() {
     # A good swap keeps measuring through the standby window (soak_tick); anything else ends here.
     # BOS-1588: a good swap also refreshes this deployer's own copy (it takes effect on the next run); a failure only warns.
     if [[ $BG_RESULT == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
-    [[ $BG_RESULT == deployed ]] || { mem_report; BG_MSG="${BG_MSG:-The blue/green ${TARGET/server/swap} stopped with an error (exit $rc).} See $LOG on the host."; }
+    # BOS-3773: a swap that stopped with no message of its own says so in plain words; the exit code goes to the host log.
+    [[ $BG_RESULT == deployed ]] || { mem_report; ((rc == 0)) || log "The $(target_words) stopped with exit code $rc."; BG_MSG="${BG_MSG:-The $(target_words) stopped with an error.} The details are in the host's update log ($LOG)."; }
     finish "${BG_RESULT:-failed}" "$BG_MSG" "$BG_BACKUP"
   fi
   case $TARGET in
@@ -2762,20 +2887,953 @@ main() {
     # BOS-2884: a single-server deploy swaps the deployer's own copy here too (deploy.sh does the same; the second call finds it current).
     if [[ $TARGET == server && $result == deployed && -x $REPO/scripts/install-deployer.sh ]]; then BOSSMAN_DEPLOYER="$D" "$REPO/scripts/install-deployer.sh" --commit "$COMMIT" >>"$LOG" 2>&1 || log "Warning: the deployer copy was not refreshed."; fi
     if [[ $TARGET == restart ]]; then msg="Restarted at ${COMMIT:0:8}: the server was rebuilt from what is checked out and is healthy again."
-    elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the card named ${ASKED_SHORT}, which that includes}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
+    elif [[ $TARGET == server ]]; then msg="Deployed ${head:0:8} to ${COMMIT:0:8}."; else msg="New runner image ready (commit ${COMMIT:0:8}${REQ_KV[0]:+, built from the version the server runs now; the update you approved (${ASKED_SHORT}) is part of it}); Boss Man is waiting for runs to finish, then swaps the runners and reports the result."; fi
   else
     case $result in partial | rolled_back) ;; *) result=failed ;; esac
-    msg="${msg:-The $TARGET action stopped with an error (exit $rc).} See $LOG on the host."
+    log "The $TARGET action stopped with exit code $rc."
+    msg="${msg:-The $(target_words) stopped with an error.} The details are in the host's update log ($LOG)."
     # BOS-3022: a root-run script other than this one runs from the checkout and has no automatic way back (docs/09). When the
     # failed range changed one, name it and the one command that puts the checkout back on the version that was running.
     if [[ $TARGET != runner && $head =~ ^[0-9a-f]{7,64}$ ]]; then
       local rs
       rs="$(g diff --name-only "$head" "$COMMIT" 2>/dev/null | grep -E "$ROOT_RE" | grep -vx 'scripts/host-deployer.sh' | sed 's|^scripts/||' | paste -sd, - | sed 's/,/, /g')" || rs=""
-      [[ -z $rs ]] || msg+=" This version changed ${rs}, which run from the checkout and have no automatic way back. If one of them is the cause, go back by hand: cd $REPO && git reset --hard $head"
+      [[ -z $rs ]] || { log "The failed range changed these host scripts: ${rs}."; msg+=" This update also changed the host's own scripts, which can't go back by themselves. If they are the cause, put them back by running: cd $REPO && git reset --hard $head"; }
     fi
   fi
   finish "$result" "$msg" "$(deploy_status_field backup)"
 }
+
+# ---------------------------------------------------------------------------------------------------
+# Always-on out-of-band watchman (DR-020 Part H): runs every 1-minute tick BEFORE $D/lock inside its
+# own root-only mode-600 $D/watch.lock subshell, so a long or hung deploy never silences outage
+# detection or phone alerting. Probes /api/ready outside Docker first, captures pre-recovery evidence
+# (strictly under 512 KiB across 2 rotated files), performs bounded recovery while respecting deploys,
+# soak trials, database health and Docker health, and alerts via NTFY_ALERT_URL / cached local ntfy
+# bridge IP (surviving a wedged dockerd) / WEBHOOK_URL with zero secrets in argv, logs, or outbox.
+# ---------------------------------------------------------------------------------------------------
+WATCH_STATE_FILE="$STATE/watch-state"
+WATCH_NTFY_FILE="$STATE/watch-ntfy"
+WATCH_RESTARTS_FILE="$STATE/watch-restarts"
+WATCH_EVIDENCE_FILE="$STATE/watch-evidence.log"
+WATCH_EVIDENCE_PREV="$STATE/watch-evidence.prev.log"
+WATCH_MAINT_FILE="$STATE/watch-maintenance"
+WATCH_MAINT_DEPLOY_FILE="$STATE/watch-maintenance.deploy"
+
+watch_compose() { (cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout 10 docker compose "$@"); }
+watch_compose_timeout() { local secs=$1; shift; (cd "$REPO" && BOSSMAN_DEPLOYER="$D" timeout -k 10 "$secs" docker compose "$@"); }
+
+watch_redact() {
+  sed -E 's/(authorization[=: ]+)(bearer|basic)[ ]+[^ ]+/\1[redacted]/Ig; s/(bearer[ ]+)[^ ]+/\1[redacted]/Ig; s/((token|secret|password|passwd|api[_-]?key|authorization|bearer|credential)[A-Za-z0-9_-]*[=: ]+)[^ ]+/\1[redacted]/Ig; s/(tk_[a-z0-9]{29}|ghp_|github_pat_|sk-|xox[bp]-)[A-Za-z0-9_-]*/[redacted]/g; s#(https?://)[^/@ ]+@#\1[redacted]@#g'
+}
+
+watch_ready_url() {
+  local bind port
+  bind="${BOSSMAN_BIND:-$(env_file_value BOSSMAN_BIND)}"
+  bind="${bind//[\"\'[:space:]]/}"
+  case $bind in "" | 0.0.0.0 | "*" | "::" | "[::]") bind=127.0.0.1 ;; esac
+  if [[ $bind == *:* && $bind != \[*\] ]]; then bind="[$bind]"; fi
+  [[ $bind =~ ^[A-Za-z0-9._:\[\]-]{1,255}$ ]] || bind=127.0.0.1
+  port="${BOSSMAN_HOST_PORT:-$(env_file_value BOSSMAN_HOST_PORT)}"
+  port="${port//[\"\'[:space:]]/}"
+  if [[ ! $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then port=3100; else port=$((10#$port)); fi
+  printf 'http://%s:%s/api/ready' "$bind" "$port"
+}
+
+watch_check_ready_body() { # body: sets WATCH_PROBE_WHY; 0 if healthy leader
+  local body=$1 ok role
+  ok="$(jfield ok <<<"$body")"
+  role="$(jfield role <<<"$body")"
+  if bluegreen_enabled; then
+    if [[ $ok == True && $role == leader ]]; then return 0; fi
+    if [[ $ok == True && $role == standby ]]; then WATCH_PROBE_WHY="server answered in standby mode instead of leader"; return 1; fi
+    WATCH_PROBE_WHY="ready endpoint returned ok=${ok:-empty} role=${role:-unknown}"
+    return 1
+  else
+    if [[ $ok == True && ($role == single || $role == leader) ]]; then return 0; fi
+    if [[ $ok == True && $role == standby ]]; then WATCH_PROBE_WHY="server answered in standby mode instead of leader"; return 1; fi
+    WATCH_PROBE_WHY="ready endpoint returned ok=${ok:-empty} role=${role:-unknown}"
+    return 1
+  fi
+}
+
+watch_probe() { # Docker-free host probe first; Docker exec fallback only if host port unreachable and Docker responds
+  WATCH_PROBE_WHY=""
+  local url out code body
+  url="$(watch_ready_url)"
+  out="$(curl -sS --max-time 5 -w '\n%{http_code}' "$url" 2>/dev/null)" || true
+  code="${out##*$'\n'}"
+  if [[ $out == *$'\n'* ]]; then body="${out%$'\n'*}"; else body=""; fi
+  if [[ $code == 200 ]]; then
+    watch_check_ready_body "$body"
+    return $?
+  fi
+  if [[ $code =~ ^[45][0-9][0-9]$ ]]; then
+    WATCH_PROBE_WHY="HTTP $code from /api/ready"
+    return 1
+  fi
+  # Host port not published/reachable (curl code 000): fall back to Docker exec only if Docker answers.
+  if have_docker && timeout 10 docker info >/dev/null 2>&1; then
+    if bluegreen_enabled; then
+      body="$(watch_compose exec -T proxy wget -q -T 5 -O - http://127.0.0.1:3100/api/ready 2>/dev/null || true)"
+    else
+      body="$(watch_compose exec -T server node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
+    fi
+    if [[ -n $body ]]; then
+      watch_check_ready_body "$body"
+      return $?
+    fi
+  fi
+  WATCH_PROBE_WHY="no response from /api/ready"
+  return 1
+}
+
+watch_deploy_lock_held() {
+  (
+    _u="$(umask)"; umask 077
+    exec 9>"$D/lock" 2>/dev/null || exit 1
+    umask "$_u"
+    chmod 600 "$D/lock" 2>/dev/null || true
+    ! flock -n 9
+  )
+}
+
+watch_cstate() { # service: timeout-bounded cstate
+  local id
+  id="$(watch_compose ps -aq "$1" 2>/dev/null | head -n 1 || true)"
+  [[ $id =~ ^[0-9a-zA-Z]{4,64}$ ]] || { echo none; return 0; }
+  timeout 10 docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}} {{.State.ExitCode}}' "$id" 2>/dev/null || echo none
+}
+
+watch_colour_role() { # colour: timeout-bounded probe of a colour container
+  local body
+  body="$(watch_compose exec -T "server-$1" node -e "fetch('http://127.0.0.1:3100/api/ready').then(async r=>{console.log(await r.text());process.exit(r.ok?0:1)}).catch(()=>process.exit(1))" 2>/dev/null || true)"
+  [[ -n $body ]] || return 0
+  jfield role <<<"$body"
+}
+
+watch_db_healthy() {
+  local id st run health
+  id="$(watch_compose ps -aq db 2>/dev/null | head -n 1 || true)"
+  [[ $id =~ ^[0-9a-zA-Z]{4,64}$ ]] || return 1
+  # shellcheck disable=SC2016 # Go template
+  st="$(timeout 10 docker inspect -f '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null || true)"
+  read -r run health <<<"$st"
+  [[ $run == true && $health != unhealthy ]]
+}
+
+watch_ntfy_read_cache() { # populates WN_CID WN_IP WN_TOPIC WN_TOKEN; returns 0 if usable
+  WN_CID="" WN_IP="" WN_TOPIC="" WN_TOKEN=""
+  [[ -f $WATCH_NTFY_FILE && ! -L $WATCH_NTFY_FILE ]] || return 1
+  [[ $(stat -c %u "$WATCH_NTFY_FILE" 2>/dev/null) == "$(id -u)" && $(stat -c %a "$WATCH_NTFY_FILE" 2>/dev/null) =~ ^[0-7]00$ ]] || return 1
+  local k v
+  while IFS='=' read -r k v; do
+    case $k in
+      cid) WN_CID=$v ;;
+      ip) WN_IP=$v ;;
+      topic) WN_TOPIC=$v ;;
+      token) WN_TOKEN=$v ;;
+    esac
+  done <"$WATCH_NTFY_FILE"
+  [[ $WN_CID =~ ^[0-9a-f]{12,64}$ ]] || WN_CID=""
+  if [[ -n $WN_IP && ! $WN_IP =~ ^[0-9a-fA-F.:]{3,45}$ ]]; then WN_IP=""; fi
+  [[ $WN_TOPIC =~ ^[A-Za-z0-9_-]{1,64}$ && $WN_TOKEN =~ ^tk_[a-z0-9]{29}$ ]]
+}
+
+watch_ntfy_refresh() { # [force=0|1]: cache local ntfy bridge IP, topic and token when cid changes (or forced after a failed send)
+  local force=${1:-0}
+  if [[ $WATCH_NTFY != auto ]]; then
+    ((DRY)) || rm -f "$WATCH_NTFY_FILE" 2>/dev/null || true
+    return 0
+  fi
+  ((!DRY)) || return 0
+  have_docker || return 0
+  local cids ncids cid ips ip ulist topic tlist tok in_pub=0 line
+  cids="$(timeout 10 docker ps --filter "label=com.docker.compose.service=ntfy" --format '{{.ID}}' 2>/dev/null || true)"
+  ncids="$(grep -c . <<<"$cids" || true)"
+  [[ $ncids == 1 ]] || return 0
+  cid="${cids%%$'\n'*}"
+  [[ $cid =~ ^[0-9a-f]{12,64}$ ]] || return 0
+  if ((!force)) && watch_ntfy_read_cache && [[ $WN_CID == "$cid" ]]; then return 0; fi
+  # shellcheck disable=SC2016 # Go template
+  ips="$(timeout 10 docker inspect -f '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}' "$cid" 2>/dev/null || true)"
+  ip=""
+  for line in $ips; do
+    if [[ $line =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then ip="$line"; break; fi
+  done
+  if [[ -z $ip ]]; then
+    for line in $ips; do
+      if [[ $line =~ ^[0-9a-fA-F:]+$ ]]; then ip="$line"; break; fi
+    done
+  fi
+  ulist="$(timeout 10 docker exec "$cid" ntfy user list </dev/null 2>/dev/null || true)"
+  topic=""
+  while IFS= read -r line; do
+    if [[ $line =~ ^user\ +([^[:space:]]+) ]]; then
+      if [[ ${BASH_REMATCH[1]} == "$PUBLISH_USER" ]]; then in_pub=1; else in_pub=0; fi
+      continue
+    fi
+    if ((in_pub)) && [[ $line =~ (write-only|read-write)[[:space:]]+access[[:space:]]+to[[:space:]]+topic[[:space:]]+([A-Za-z0-9_-]{1,64}) ]]; then
+      topic="${BASH_REMATCH[2]}"
+      break
+    fi
+  done <<<"$ulist"
+  [[ $topic =~ ^[A-Za-z0-9_-]{1,64}$ ]] || return 0
+  tlist="$(timeout 10 docker exec "$cid" ntfy token list "$PUBLISH_USER" </dev/null 2>/dev/null || true)"
+  tok="$(grep -oE 'tk_[a-z0-9]{29}' <<<"$tlist" | head -n 1 || true)"
+  [[ $tok =~ ^tk_[a-z0-9]{29}$ ]] || return 0
+  (
+    umask 077
+    printf 'cid=%s\nip=%s\ntopic=%s\ntoken=%s\n' "$cid" "$ip" "$topic" "$tok" >"$WATCH_NTFY_FILE.tmp"
+    chmod 600 "$WATCH_NTFY_FILE.tmp"
+    mv -f "$WATCH_NTFY_FILE.tmp" "$WATCH_NTFY_FILE"
+  ) 2>/dev/null || true
+}
+
+watch_alert_channel() {
+  if [[ -n $NTFY_ALERT_URL ]]; then echo "ntfy_url"
+  elif [[ $WATCH_NTFY == auto ]] && watch_ntfy_read_cache; then echo "ntfy_local"
+  elif [[ -n $WEBHOOK_URL ]]; then echo "webhook"
+  else echo "none"; fi
+}
+
+watch_curl_ntfy() { # url token title priority tags body
+  local url=$1 token=$2 title=$3 priority=$4 tags=$5 body=$6
+  printf '%s' "$body" | curl -fsS --max-time 10 -X POST \
+    -H "Title: $title" \
+    -H "Priority: $priority" \
+    -H "Tags: $tags" \
+    --data-binary @- \
+    -K <(
+      printf 'url = "%s"\n' "$url"
+      [[ -z $token ]] || printf 'header = "Authorization: Bearer %s"\n' "$token"
+    ) >/dev/null 2>&1
+}
+
+watch_send_alert() { # kind(watch_down|watch_recovered|watch_deploy_stuck) title priority tags body
+  local kind=$1 title=$2 priority=$3 tags=$4 body=$5 sent=0 target_url ip_host exec_cid cids
+  if ((DRY)); then log "[dry-run] watch would send $kind alert: $title"; return 0; fi
+  # Tier 1: explicit NTFY_ALERT_URL (secret passed via curl -K, never argv or logs).
+  if [[ -n $NTFY_ALERT_URL ]]; then
+    if [[ -n $NTFY_ALERT_TOPIC ]]; then target_url="${NTFY_ALERT_URL%/}/$NTFY_ALERT_TOPIC"; else target_url="$NTFY_ALERT_URL"; fi
+    if watch_curl_ntfy "$target_url" "$NTFY_ALERT_TOKEN" "$title" "$priority" "$tags" "$body"; then
+      sent=1
+    else
+      log "Watch alert via NTFY_ALERT_URL failed."
+    fi
+  # Tier 2: cached local ntfy bridge IP (survives stuck dockerd), refreshing once on failure (rotated token/IP), then docker exec fallback.
+  elif [[ $WATCH_NTFY == auto ]] && watch_ntfy_read_cache; then
+    local ntfy_ok=0 old_ip=$WN_IP old_topic=$WN_TOPIC old_tok=$WN_TOKEN
+    if [[ -n $WN_IP ]]; then
+      ip_host="$WN_IP"; [[ $ip_host != *:* ]] || ip_host="[$ip_host]"
+      if watch_curl_ntfy "http://${ip_host}:${WATCH_NTFY_PORT}/${WN_TOPIC}" "$WN_TOKEN" "$title" "$priority" "$tags" "$body"; then
+        ntfy_ok=1; sent=1
+      fi
+    fi
+    if ((!ntfy_ok)) && have_docker; then
+      watch_ntfy_refresh 1 || true
+      watch_ntfy_read_cache || true
+      if [[ -n $WN_IP ]] && [[ $WN_IP != "$old_ip" || $WN_TOPIC != "$old_topic" || $WN_TOKEN != "$old_tok" ]]; then
+        ip_host="$WN_IP"; [[ $ip_host != *:* ]] || ip_host="[$ip_host]"
+        if watch_curl_ntfy "http://${ip_host}:${WATCH_NTFY_PORT}/${WN_TOPIC}" "$WN_TOKEN" "$title" "$priority" "$tags" "$body"; then
+          ntfy_ok=1; sent=1
+        fi
+      fi
+    fi
+    if ((!ntfy_ok)) && have_docker; then
+      exec_cid="$WN_CID"
+      cids="$(timeout 5 docker ps --filter "label=com.docker.compose.service=ntfy" --format '{{.ID}}' 2>/dev/null || true)"
+      if [[ $(grep -c . <<<"$cids" || true) == 1 && ${cids%%$'\n'*} =~ ^[0-9a-f]{12,64}$ ]]; then exec_cid="${cids%%$'\n'*}"; fi
+      if [[ -n $exec_cid ]]; then
+        # shellcheck disable=SC2016 # inner sh -c expands $NTFY_TOKEN, $NTFY_TOPIC and $cfg inside the container
+        if printf '%s' "$body" | NTFY_TOKEN="$WN_TOKEN" NTFY_TOPIC="$WN_TOPIC" timeout 10 docker exec -i -e NTFY_TOKEN -e NTFY_TOPIC "$exec_cid" \
+          sh -c 'umask 077; cfg=$(mktemp /tmp/watch-ntfy.XXXXXX); trap "rm -f \"$cfg\"" EXIT; printf "default-host: http://127.0.0.1:80\ndefault-token: %s\n" "$NTFY_TOKEN" >"$cfg"; ntfy publish --config="$cfg" --title="$1" --priority="$2" --tags="$3" "$NTFY_TOPIC"' \
+          _ "$title" "$priority" "$tags" >/dev/null 2>&1; then
+          ntfy_ok=1; sent=1
+        fi
+      fi
+    fi
+    ((ntfy_ok)) || log "Watch alert via local ntfy failed."
+  fi
+  # Tier 3: host WEBHOOK_URL (in addition to ntfy if configured).
+  if [[ -n $WEBHOOK_URL ]]; then
+    if json result="$kind" message="$title: $body" from_commit="" to_commit="" at="$(now)" |
+      curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' --data-binary @- -K <(printf 'url = "%s"\n' "$WEBHOOK_URL") >/dev/null 2>&1; then
+      sent=1
+    else
+      log "Watch alert via WEBHOOK_URL failed."
+    fi
+  fi
+  ((sent))
+}
+
+watch_capture_evidence() { # reason
+  local reason=$1 live="" live_svc="server" d_rc=0 svc cid
+  ((!DRY)) || { log "[dry-run] watch would capture evidence to $WATCH_EVIDENCE_FILE"; return 0; }
+  if [[ -f $WATCH_EVIDENCE_FILE && ! -L $WATCH_EVIDENCE_FILE ]]; then
+    mv -f "$WATCH_EVIDENCE_FILE" "$WATCH_EVIDENCE_PREV" 2>/dev/null || true
+    chmod 600 "$WATCH_EVIDENCE_PREV" 2>/dev/null || true
+  fi
+  if bluegreen_enabled; then
+    live="$(live_colour 2>/dev/null || true)"
+    [[ -z $live ]] || live_svc="server-$live"
+  fi
+  (
+    umask 077
+    {
+      printf '=== Boss Man watch evidence at %s ===\n' "$(now)"
+      printf 'probe_reason: %s\n' "$reason"
+      printf 'mode: %s (live_service=%s)\n' "$(bluegreen_enabled && echo bluegreen || echo single)" "$live_svc"
+      if have_docker; then
+        d_rc=0
+        timeout 10 docker info >/dev/null 2>&1 || d_rc=$?
+        printf 'docker_info_exit: %s\n' "$d_rc"
+        if ((d_rc == 0)); then
+          printf '\n--- docker compose ps -a ---\n'
+          watch_compose ps -a 2>&1 || true
+          printf '\n--- container inspect ---\n'
+          for svc in server-blue server-green server db proxy; do
+            cid="$(watch_compose ps -aq "$svc" 2>/dev/null | head -n 1 || true)"
+            [[ $cid =~ ^[0-9a-zA-Z]{4,64}$ ]] || continue
+            # shellcheck disable=SC2016 # Go template; no Config.Env (never captures secrets)
+            timeout 10 docker inspect -f '{{.Name}} status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>&1 || true
+          done
+          printf '\n--- last 40 lines of %s logs ---\n' "$live_svc"
+          watch_compose logs --no-color --tail 40 "$live_svc" 2>&1 | cut -c1-300 || true
+        fi
+      else
+        printf 'docker_info_exit: unavailable\n'
+      fi
+      if command -v journalctl >/dev/null 2>&1; then
+        printf '\n--- journalctl -u docker (last 15m, max 40 lines) ---\n'
+        timeout 5 journalctl -u docker --no-pager --since "15 minutes ago" -n 40 2>/dev/null || true
+        printf '\n--- kernel OOM lines (last 30m) ---\n'
+        timeout 5 journalctl -k --no-pager --since "30 minutes ago" 2>/dev/null | grep -iE 'out of memory|oom-killer|killed process' | tail -n 20 || true
+      elif command -v dmesg >/dev/null 2>&1; then
+        printf '\n--- dmesg OOM lines ---\n'
+        timeout 5 dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-killer|killed process' | tail -n 20 || true
+      fi
+    } | watch_redact | head -c 262144 >"$WATCH_EVIDENCE_FILE.tmp"
+    chmod 600 "$WATCH_EVIDENCE_FILE.tmp"
+    mv -f "$WATCH_EVIDENCE_FILE.tmp" "$WATCH_EVIDENCE_FILE"
+  ) 2>/dev/null || true
+}
+
+watch_daily_restarts() { # prune timestamps > 24h old and print current count
+  local now_s=$1
+  local cutoff=$((now_s - 86400)) ts kept="" count=0
+  if [[ -f $WATCH_RESTARTS_FILE && ! -L $WATCH_RESTARTS_FILE ]]; then
+    while IFS= read -r ts; do
+      if [[ $ts =~ ^[0-9]+$ ]] && ((ts >= cutoff)); then
+        kept+="$ts"$'\n'
+        count=$((count + 1))
+      fi
+    done <"$WATCH_RESTARTS_FILE"
+  fi
+  if ((!DRY)); then
+    (umask 077; printf '%s' "$kept" >"$WATCH_RESTARTS_FILE.tmp" && chmod 600 "$WATCH_RESTARTS_FILE.tmp" && mv -f "$WATCH_RESTARTS_FILE.tmp" "$WATCH_RESTARTS_FILE") 2>/dev/null || true
+  fi
+  printf '%s' "$count"
+}
+
+watch_record_restart() { # epoch
+  ((!DRY)) || return 0
+  (umask 077; printf '%s\n' "$1" >>"$WATCH_RESTARTS_FILE"; chmod 600 "$WATCH_RESTARTS_FILE" 2>/dev/null || true) 2>/dev/null || true
+}
+
+watch_wait_leader() { # seconds
+  local end=$((SECONDS + $1))
+  while :; do
+    if watch_probe; then return 0; fi
+    ((SECONDS < end)) || return 1
+    sleep "$BG_POLL_SECONDS"
+  done
+}
+
+watch_maintenance_active() { # now_s: returns 0 if a valid root-only maintenance pause or live deploy.sh marker is active
+  local now_s=$1 f k v until_s pid reason
+  WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
+  for f in "$WATCH_MAINT_FILE" "$WATCH_MAINT_DEPLOY_FILE"; do
+    [[ -f $f && ! -L $f ]] || continue
+    [[ $(stat -c %u "$f" 2>/dev/null) == "$(id -u)" && $(stat -c %a "$f" 2>/dev/null) =~ ^[0-7]00$ ]] || continue
+    until_s="" pid="" reason=""
+    while IFS='=' read -r k v; do
+      case $k in
+        until) until_s=$v ;;
+        pid) pid=$v ;;
+        reason) reason=$v ;;
+      esac
+    done <"$f"
+    if [[ ! $until_s =~ ^[0-9]{9,12}$ ]] || ((until_s <= now_s)) || ((until_s > now_s + 86400)); then
+      ((DRY)) || rm -f "$f" 2>/dev/null || true
+      continue
+    fi
+    if [[ -n $pid ]]; then
+      if [[ ! $pid =~ ^[0-9]{1,7}$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+        ((DRY)) || rm -f "$f" 2>/dev/null || true
+        continue
+      fi
+    fi
+    WATCH_PAUSED_UNTIL="$(TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T' "$until_s")"
+    WATCH_PAUSED_REASON="${reason:-manual}"
+    return 0
+  done
+  return 1
+}
+
+watch_wait_green_promote() { # colour seconds: wait for standby ready, then SIGUSR2 if other isn't leading
+  local c=$1 secs=$2 other end=$((SECONDS + $2)) role cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}" cmd_rc=0
+  other="$(other_colour "$c")"
+  while :; do
+    role="$(watch_colour_role "$c")"
+    if [[ $role == leader ]]; then return 0; fi
+    if [[ $role == standby ]]; then
+      if [[ $(watch_colour_role "$other") != leader ]]; then
+        log "Watch: server-$c started in standby; sending SIGUSR2 to promote it."
+        cmd_rc=0
+        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$c" >>"$LOG" 2>&1 || cmd_rc=$?
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          log "Watch: SIGUSR2 promotion of server-$c timed out after ${cmd_to}s."
+          return 124
+        fi
+      fi
+      return 0
+    fi
+    ((SECONDS < end)) || return 1
+    sleep "$BG_POLL_SECONDS"
+  done
+}
+
+watch_do_recovery() { # executes inside non-blocking $D/lock; sets W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT
+  local cmd_to="${WATCH_CMD_TIMEOUT_SECONDS:-60}"
+  local restart_to="${WATCH_CMD_TIMEOUT_SECONDS:-$((BG_STOP_SECONDS + 60))}"
+  local cmd_rc=0 now_s
+  W_CAUSE="" W_ACTION="none" W_RECOVERED=0 W_TIMEOUT=0
+  now_s="$(date -u +%s)"
+  # Never touch containers while soak or maintenance pause is active.
+  if [[ -e $STATE/soak || -L $STATE/soak ]]; then
+    log "Watch: skipping recovery because a post-deploy soak window is active."
+    return 2
+  fi
+  if watch_maintenance_active "$now_s"; then
+    log "Watch: skipping recovery because maintenance pause is active ($WATCH_PAUSED_REASON until $WATCH_PAUSED_UNTIL)."
+    return 2
+  fi
+  if bluegreen_enabled; then
+    local live other pst prun lst lrun lrole orole
+    live="$(live_colour 2>/dev/null || true)"
+    if [[ -z $live ]]; then
+      W_CAUSE="proxy_include_missing" W_ACTION="none"
+      return 1
+    fi
+    other="$(other_colour "$live")"
+    pst="$(watch_cstate proxy)"
+    prun="$(running_of "$pst")"
+    if [[ $prun != true ]]; then
+      log "Watch: proxy is not running; starting proxy without recreating."
+      W_CAUSE="proxy_stopped" W_ACTION="start_proxy"
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps --no-recreate proxy >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: start stopped proxy only
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting proxy timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
+      sleep "$BG_POLL_SECONDS"
+      if watch_probe; then W_RECOVERED=1; return 0; fi
+    fi
+    lst="$(watch_cstate "server-$live")"
+    lrun="$(running_of "$lst")"
+    if [[ $lrun != true ]]; then
+      W_CAUSE="server_exited" W_ACTION="start_server"
+      log "Watch: server-$live is not running; starting server-$live."
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps "server-$live" >>"$LOG" 2>&1 || cmd_rc=$?
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting server-$live timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
+      if [[ $live == green ]]; then
+        cmd_rc=0
+        watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+        if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+      fi
+    else
+      lrole="$(watch_colour_role "$live")"
+      if [[ $lrole == standby ]]; then
+        orole="$(watch_colour_role "$other")"
+        if [[ $orole == leader ]]; then
+          W_CAUSE="wrong_colour_leading" W_ACTION="none"
+          log "Watch: server-$live is standby while server-$other is leader; refusing to promote a second leader."
+          return 1
+        fi
+        W_CAUSE="stuck_in_standby" W_ACTION="promote_standby"
+        log "Watch: server-$live is running in standby; sending SIGUSR2 to promote it."
+        cmd_rc=0
+        watch_compose_timeout "$cmd_to" kill -s USR2 "server-$live" >>"$LOG" 2>&1 || cmd_rc=$?
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          W_TIMEOUT=1
+          log "Watch: promoting server-$live timed out after ${cmd_to}s; treating as failed attempt."
+          return 1
+        fi
+      else
+        W_CAUSE="server_unresponsive" W_ACTION="restart_server"
+        log "Watch: server-$live is running but unresponsive; restarting server-$live."
+        cmd_rc=0
+        watch_compose_timeout "$restart_to" restart -t "$BG_STOP_SECONDS" "server-$live" >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: restart unresponsive server
+        if ((cmd_rc == 124 || cmd_rc == 137)); then
+          W_TIMEOUT=1
+          log "Watch: restarting server-$live timed out after ${restart_to}s; treating as failed attempt."
+          return 1
+        fi
+        if [[ $live == green ]]; then
+          cmd_rc=0
+          watch_wait_green_promote green "$WATCH_RECOVERY_WAIT_SECONDS" || cmd_rc=$?
+          if ((cmd_rc == 124)); then W_TIMEOUT=1; return 1; fi
+        fi
+      fi
+    fi
+  else
+    local sst srun
+    sst="$(watch_cstate server)"
+    srun="$(running_of "$sst")"
+    if [[ $srun != true ]]; then
+      W_CAUSE="server_exited" W_ACTION="start_server"
+      log "Watch: server is not running; starting server."
+      cmd_rc=0
+      watch_compose_timeout "$cmd_to" up -d --no-deps server >>"$LOG" 2>&1 || cmd_rc=$?
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: starting server timed out after ${cmd_to}s; treating as failed attempt."
+        return 1
+      fi
+    else
+      W_CAUSE="server_unresponsive" W_ACTION="restart_server"
+      log "Watch: server is running but unresponsive; restarting server."
+      cmd_rc=0
+      watch_compose_timeout "$restart_to" restart -t "$BG_STOP_SECONDS" server >>"$LOG" 2>&1 || cmd_rc=$? # watch-recover: restart unresponsive server
+      if ((cmd_rc == 124 || cmd_rc == 137)); then
+        W_TIMEOUT=1
+        log "Watch: restarting server timed out after ${restart_to}s; treating as failed attempt."
+        return 1
+      fi
+    fi
+  fi
+  if watch_wait_leader "$WATCH_RECOVERY_WAIT_SECONDS"; then
+    W_RECOVERED=1
+    return 0
+  fi
+  return 1
+}
+
+watch_write_state() {
+  ((!DRY)) || return 0
+  (
+    umask 077
+    {
+      printf 'consecutive_fails=%s\n' "$WS_FAILS"
+      printf 'down_since=%s\n' "$WS_DOWN_SINCE"
+      printf 'active_id=%s\n' "$WS_ACTIVE_ID"
+      printf 'active_attempts=%s\n' "$WS_ATTEMPTS"
+      printf 'active_paged=%s\n' "$WS_PAGED"
+      printf 'active_evidence_taken=%s\n' "$WS_EVIDENCE_TAKEN"
+      printf 'active_recovery_done=%s\n' "$WS_RECOVERY_DONE"
+      printf 'stuck_alerted_id=%s\n' "$WS_STUCK_ALERTED"
+      printf 'last_id=%s\n' "$WS_LAST_ID"
+      printf 'last_started_at=%s\n' "$WS_LAST_STARTED"
+      printf 'last_recovered_at=%s\n' "$WS_LAST_RECOVERED"
+      printf 'last_cause=%s\n' "$WS_LAST_CAUSE"
+      printf 'last_action=%s\n' "$WS_LAST_ACTION"
+      printf 'last_outcome=%s\n' "$WS_LAST_OUTCOME"
+      printf 'last_paged=%s\n' "$WS_LAST_PAGED"
+      printf 'last_alert_failed=%s\n' "$WS_LAST_ALERT_FAILED"
+      printf 'last_evidence_file=%s\n' "$WS_LAST_EVIDENCE"
+    } >"$WATCH_STATE_FILE.tmp"
+    chmod 600 "$WATCH_STATE_FILE.tmp"
+    mv -f "$WATCH_STATE_FILE.tmp" "$WATCH_STATE_FILE"
+  ) 2>/dev/null || true
+}
+
+watch_write_outbox() { # state(healthy|degraded|down|paused)
+  ((!DRY)) || return 0
+  local st=$1 chan hb=false ds_json=null pu_json=null inc_json=null rec_json=null ev_json=null p_bool=false af_bool=false
+  chan="$(watch_alert_channel)"
+  [[ -z $HEARTBEAT_URL ]] || hb=true
+  [[ -z $WS_DOWN_SINCE ]] || ds_json="$(jstr "$WS_DOWN_SINCE")"
+  [[ -z ${WATCH_PAUSED_UNTIL:-} ]] || pu_json="$(jstr "$WATCH_PAUSED_UNTIL")"
+  if [[ -n $WS_LAST_ID ]]; then
+    [[ -z $WS_LAST_RECOVERED ]] || rec_json="$(jstr "$WS_LAST_RECOVERED")"
+    [[ -z $WS_LAST_EVIDENCE ]] || ev_json="$(jstr "$WS_LAST_EVIDENCE")"
+    [[ $WS_LAST_PAGED != 1 ]] || p_bool=true
+    [[ $WS_LAST_ALERT_FAILED != 1 ]] || af_bool=true
+    inc_json="$(printf '{"id": %s, "startedAt": %s, "recoveredAt": %s, "cause": %s, "action": %s, "outcome": %s, "paged": %s, "alertUndelivered": %s, "evidenceFile": %s}' \
+      "$(jstr "$WS_LAST_ID")" "$(jstr "$WS_LAST_STARTED")" "$rec_json" "$(jstr "$WS_LAST_CAUSE")" \
+      "$(jstr "$WS_LAST_ACTION")" "$(jstr "$WS_LAST_OUTCOME")" "$p_bool" "$af_bool" "$ev_json")"
+  fi
+  printf '{"version": 1, "checkedAt": %s, "state": %s, "consecutiveFails": %s, "alertChannel": %s, "heartbeatConfigured": %s, "downSince": %s, "pausedUntil": %s, "lastIncident": %s}\n' \
+    "$(jstr "$(now)")" "$(jstr "$st")" "$WS_FAILS" "$(jstr "$chan")" "$hb" "$ds_json" "$pu_json" "$inc_json" >"$OUTBOX/watch.json.tmp"
+  chmod 644 "$OUTBOX/watch.json.tmp"
+  mv -f "$OUTBOX/watch.json.tmp" "$OUTBOX/watch.json"
+}
+
+watch_deliver_down_alert() { # title body: sets WS_PAGED/WS_LAST_PAGED only when delivery succeeds; retries next tick on failure; never double-pages
+  local title=$1 body=$2
+  if ((WS_PAGED == 1)); then
+    WS_LAST_PAGED=1
+    WS_LAST_OUTCOME="alerted"
+    WS_LAST_ALERT_FAILED=0
+    return 0
+  fi
+  if watch_send_alert "watch_down" "$title" "5" "rotating_light" "$body"; then
+    WS_PAGED=1
+    WS_LAST_PAGED=1
+    WS_LAST_OUTCOME="alerted"
+    WS_LAST_ALERT_FAILED=0
+  else
+    WS_PAGED=0
+    WS_LAST_PAGED=0
+    WS_LAST_OUTCOME="alert_failed"
+    WS_LAST_ALERT_FAILED=1
+    log "Watch: alert delivery failed across all configured channels (channel=$(watch_alert_channel)); will retry on next tick."
+  fi
+}
+
+watch_tick_inner() {
+  local WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0 WS_STUCK_ALERTED=""
+  local WS_LAST_ID="" WS_LAST_STARTED="" WS_LAST_RECOVERED="" WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_EVIDENCE=""
+  local WATCH_PAUSED_UNTIL="" WATCH_PAUSED_REASON=""
+  if [[ -f $WATCH_STATE_FILE && ! -L $WATCH_STATE_FILE ]]; then
+    local k v
+    while IFS='=' read -r k v; do
+      case $k in
+        consecutive_fails) [[ $v =~ ^[0-9]+$ ]] && WS_FAILS=$((10#$v)) ;;
+        down_since) WS_DOWN_SINCE=$v ;;
+        active_id) WS_ACTIVE_ID=$v ;;
+        active_attempts) [[ $v =~ ^[0-9]+$ ]] && WS_ATTEMPTS=$((10#$v)) ;;
+        active_paged) [[ $v == 1 ]] && WS_PAGED=1 ;;
+        active_evidence_taken) [[ $v == 1 ]] && WS_EVIDENCE_TAKEN=1 ;;
+        active_recovery_done) [[ $v == 1 ]] && WS_RECOVERY_DONE=1 ;;
+        stuck_alerted_id) WS_STUCK_ALERTED=$v ;;
+        last_id) WS_LAST_ID=$v ;;
+        last_started_at) WS_LAST_STARTED=$v ;;
+        last_recovered_at) WS_LAST_RECOVERED=$v ;;
+        last_cause) WS_LAST_CAUSE=$v ;;
+        last_action) WS_LAST_ACTION=$v ;;
+        last_outcome) WS_LAST_OUTCOME=$v ;;
+        last_paged) [[ $v == 1 ]] && WS_LAST_PAGED=1 ;;
+        last_alert_failed) [[ $v == 1 ]] && WS_LAST_ALERT_FAILED=1 ;;
+        last_evidence_file) WS_LAST_EVIDENCE=$v ;;
+      esac
+    done <"$WATCH_STATE_FILE"
+  fi
+
+  local now_iso now_s lock_held=0 deploy_active=0 st_res="" st_started="" st_id="" st_target="" st_commit=""
+  now_iso="$(now)"
+  now_s="$(date -u +%s)"
+
+  # Check deliberate maintenance pause (--pause-watch or by-hand deploy.sh marker) first.
+  if watch_maintenance_active "$now_s"; then
+    WS_FAILS=0 WS_DOWN_SINCE=""
+    watch_write_state
+    watch_write_outbox "paused"
+    return 0
+  fi
+
+  # Check if a deploy is currently active ($D/lock held, e.g. host-deployer or rebuild-live.sh, or fresh status.json running).
+  if watch_deploy_lock_held; then lock_held=1; deploy_active=1; fi
+  if [[ -f $OUTBOX/status.json && ! -L $OUTBOX/status.json ]]; then
+    local st_body
+    st_body="$(cat "$OUTBOX/status.json" 2>/dev/null || true)"
+    st_res="$(jfield result <<<"$st_body")"
+    if [[ $st_res == running ]]; then
+      st_started="$(jfield started <<<"$st_body")"
+      st_id="$(jfield id <<<"$st_body")"
+      st_target="$(jfield target <<<"$st_body")"
+      st_commit="$(jfield to_commit <<<"$st_body")"
+      local started_s=0 age=0 stuck_key="${st_id:-$st_started}"
+      if [[ -n $st_started ]]; then started_s="$(date -u -d "$st_started" +%s 2>/dev/null || echo 0)"; fi
+      if [[ ! $started_s =~ ^[0-9]+$ ]] || ((started_s == 0)); then started_s="$(stat -c %Y "$OUTBOX/status.json" 2>/dev/null || echo "$now_s")"; fi
+      age=$((now_s - started_s))
+      if ((lock_held == 1 || age < 120)); then
+        deploy_active=1
+      else
+        log "Watch: outbox/status.json says running (${age}s old) without $D/lock held; not suppressing outage watch."
+      fi
+      if ((lock_held == 1 && age >= WATCH_DEPLOY_STUCK_SECONDS)) && [[ $WS_STUCK_ALERTED != "$stuck_key" ]]; then
+        log "Watch: deploy $stuck_key has been running for $((age / 60)) minutes; sending stuck-deploy alert."
+        local safe_stuck="${stuck_key//[^A-Za-z0-9._-]/_}"
+        WS_LAST_ID="watch-stuck-${safe_stuck:-$now_s}"
+        WS_LAST_STARTED="${st_started:-$now_iso}"
+        WS_LAST_RECOVERED=""
+        WS_LAST_CAUSE="deploy_stuck"
+        WS_LAST_ACTION="none"
+        WS_LAST_EVIDENCE=""
+        if watch_send_alert "watch_deploy_stuck" "Boss Man deploy stuck" "5" "warning" \
+          "A ${st_target:-server} deploy (${st_commit:0:8}) has been running for $((age / 60)) minutes (started ${st_started:-unknown}). Check $LOG and docker compose ps on the host."; then
+          WS_STUCK_ALERTED="$stuck_key"
+          WS_LAST_OUTCOME="alerted"
+          WS_LAST_PAGED=1
+          WS_LAST_ALERT_FAILED=0
+        else
+          WS_LAST_OUTCOME="alert_failed"
+          WS_LAST_PAGED=0
+          WS_LAST_ALERT_FAILED=1
+          log "Watch: stuck-deploy alert could not be delivered (channel=$(watch_alert_channel)); will retry on next tick."
+        fi
+      fi
+    else
+      WS_STUCK_ALERTED=""
+    fi
+  else
+    WS_STUCK_ALERTED=""
+  fi
+
+  # 1. Probe /api/ready (Docker-free first).
+  if watch_probe; then
+    watch_ntfy_refresh 0 || true
+    if ((WS_PAGED == 1)); then
+      log "Watch: Boss Man is answering again (was down since ${WS_DOWN_SINCE:-unknown}); sending recovery notice."
+      watch_send_alert "watch_recovered" "Boss Man is back up" "3" "white_check_mark" \
+        "Boss Man is answering again at $now_iso (was down since ${WS_DOWN_SINCE:-unknown})." || log "Watch: back-up notice could not be delivered."
+      WS_LAST_RECOVERED="$now_iso"
+      [[ $WS_LAST_OUTCOME == recovered ]] || WS_LAST_OUTCOME="recovered_externally"
+    elif [[ -n $WS_ACTIVE_ID && -z $WS_LAST_RECOVERED ]]; then
+      WS_LAST_RECOVERED="$now_iso"
+      [[ $WS_LAST_OUTCOME == recovered ]] || WS_LAST_OUTCOME="recovered_externally"
+    fi
+    WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
+    watch_write_state
+    watch_write_outbox "healthy"
+    if ((!DRY)) && [[ -n $HEARTBEAT_URL ]]; then
+      curl -fsS --max-time 5 -K <(printf 'url = "%s"\n' "$HEARTBEAT_URL") >/dev/null 2>&1 || log "Watch heartbeat ping failed."
+    fi
+    return 0
+  fi
+
+  # Probe failed. Stand aside during deploys or active blue/green soak window.
+  if ((deploy_active == 1)); then
+    log "Watch: /api/ready did not answer ($WATCH_PROBE_WHY), standing aside while deploy is running."
+    watch_write_state
+    watch_write_outbox "degraded"
+    return 0
+  fi
+  if [[ -e $STATE/soak || -L $STATE/soak ]]; then
+    log "Watch: /api/ready did not answer ($WATCH_PROBE_WHY), standing aside during post-deploy soak window."
+    watch_write_state
+    watch_write_outbox "degraded"
+    return 0
+  fi
+
+  WS_FAILS=$((WS_FAILS + 1))
+  [[ -n $WS_DOWN_SINCE ]] || WS_DOWN_SINCE="$now_iso"
+  if ((WS_FAILS < WATCH_DOWN_TICKS)); then
+    log "Watch: /api/ready failed ($WS_FAILS/$WATCH_DOWN_TICKS): $WATCH_PROBE_WHY."
+    watch_write_state
+    watch_write_outbox "degraded"
+    return 0
+  fi
+
+  # Threshold reached (WS_FAILS >= WATCH_DOWN_TICKS).
+  if [[ -z $WS_ACTIVE_ID ]]; then
+    WS_ACTIVE_ID="watch-${now_s}-$$"
+    WS_LAST_PAGED=0 WS_LAST_ALERT_FAILED=0 WS_LAST_CAUSE="" WS_LAST_ACTION="" WS_LAST_OUTCOME="" WS_LAST_EVIDENCE=""
+  fi
+  WS_LAST_ID="$WS_ACTIVE_ID"
+  WS_LAST_STARTED="$WS_DOWN_SINCE"
+  WS_LAST_RECOVERED=""
+
+  # Capture pre-recovery evidence once per outage BEFORE touching any container.
+  if ((WS_EVIDENCE_TAKEN == 0)); then
+    watch_capture_evidence "$WATCH_PROBE_WHY"
+    WS_EVIDENCE_TAKEN=1
+    WS_LAST_EVIDENCE="$WATCH_EVIDENCE_FILE"
+  fi
+
+  # Already paged for this outage AND recovery is finished (exhausted/timed out): stay quiet (one alert per outage).
+  # If WS_RECOVERY_DONE == 0 (e.g. Docker, db, or a split-brain guard blocked recovery when we paged), keep checking
+  # each tick so bounded recovery runs once the precondition clears, without ever sending a second down alert.
+  if ((WS_PAGED == 1 && WS_RECOVERY_DONE == 1)); then
+    watch_write_state
+    watch_write_outbox "down"
+    return 0
+  fi
+
+  # Check Docker daemon health before touching any container.
+  if ! have_docker || ! timeout 10 docker info >/dev/null 2>&1; then
+    WS_LAST_CAUSE="docker_unresponsive" WS_LAST_ACTION="none"
+    if ((WS_PAGED == 0)); then
+      log "Watch: Docker daemon is not answering (down since $WS_DOWN_SINCE); alerting without restarting Docker."
+      watch_deliver_down_alert "Boss Man is down (Docker not answering)" \
+        "Boss Man has not answered since $WS_DOWN_SINCE ($WATCH_PROBE_WHY), and Docker is not answering on the host. No container restart was attempted. Check: journalctl -u docker -n 50 and $WATCH_EVIDENCE_FILE."
+    fi
+    watch_write_state
+    watch_write_outbox "down"
+    return 0
+  fi
+
+  # Check database health before bouncing the server.
+  if ! watch_db_healthy; then
+    WS_LAST_CAUSE="db_unhealthy" WS_LAST_ACTION="none"
+    if ((WS_PAGED == 0)); then
+      log "Watch: database container (db) is down or unhealthy (down since $WS_DOWN_SINCE); alerting without restarting server or db."
+      watch_deliver_down_alert "Boss Man is down (database unhealthy)" \
+        "Boss Man has not answered since $WS_DOWN_SINCE and the database container (db) is stopped or unhealthy. No server or database restart was attempted. Check: docker compose ps and docker compose logs --tail 50 db (evidence: $WATCH_EVIDENCE_FILE)."
+    fi
+    watch_write_state
+    watch_write_outbox "down"
+    return 0
+  fi
+
+  # Bounded recovery check (skipped if recovery already finished/failed/timed out for this outage and we are retrying an undelivered alert).
+  local daily
+  daily="$(watch_daily_restarts "$now_s")"
+  if ((WS_RECOVERY_DONE == 0 && WS_ATTEMPTS < WATCH_MAX_ATTEMPTS && daily < WATCH_MAX_DAILY)); then
+    if ((DRY)); then
+      log "[dry-run] watch would attempt recovery ($((WS_ATTEMPTS + 1))/$WATCH_MAX_ATTEMPTS, daily $((daily + 1))/$WATCH_MAX_DAILY)"
+      return 0
+    fi
+    local rec_rc=0 W_TIMEOUT=0
+    W_CAUSE="" W_ACTION="none" W_RECOVERED=0
+    # Acquire $D/lock non-blocking only for the recovery action so we never race a deploy.
+    (
+      _u="$(umask)"; umask 077
+      exec 9>"$D/lock"
+      umask "$_u"
+      chmod 600 "$D/lock" 2>/dev/null || true
+      flock -n 9 || exit 75
+      rc=0
+      watch_do_recovery || rc=$?
+      (umask 077; printf '%s\t%s\t%s\t%s\n' "$W_CAUSE" "$W_ACTION" "$W_RECOVERED" "$W_TIMEOUT" >"$STATE/watch-rec.$$")
+      exit "$rc"
+    ) || rec_rc=$?
+    if [[ -f $STATE/watch-rec.$$ ]]; then
+      IFS=$'\t' read -r W_CAUSE W_ACTION W_RECOVERED W_TIMEOUT <"$STATE/watch-rec.$$" || true
+      rm -f "$STATE/watch-rec.$$"
+    fi
+    if ((rec_rc == 75 || rec_rc == 2)); then
+      # Deploy lock, maintenance pause, or soak became active just before recovery; stand aside.
+      watch_write_state
+      watch_write_outbox "degraded"
+      return 0
+    fi
+    WS_LAST_CAUSE="${W_CAUSE:-server_down}"
+    WS_LAST_ACTION="${W_ACTION:-none}"
+    if [[ $W_ACTION != none ]]; then
+      WS_ATTEMPTS=$((WS_ATTEMPTS + 1))
+      watch_record_restart "$now_s"
+      daily=$((daily + 1))
+    fi
+    if ((W_RECOVERED == 1)); then
+      local rec_at
+      rec_at="$(now)"
+      log "Watch: recovered Boss Man ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS)."
+      WS_LAST_OUTCOME="recovered" WS_LAST_RECOVERED="$rec_at" WS_LAST_ALERT_FAILED=0
+      if ((WS_PAGED == 1)); then
+        WS_LAST_PAGED=1
+        watch_send_alert "watch_recovered" "Boss Man is back up" "3" "white_check_mark" \
+          "Boss Man is answering again at $rec_at (was down since $WS_DOWN_SINCE; recovered automatically via $WS_LAST_ACTION). Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: back-up notice could not be delivered."
+      else
+        WS_LAST_PAGED=0
+        if [[ $WATCH_NOTIFY_ON_RECOVERY == 1 ]]; then
+          watch_send_alert "watch_recovered" "Boss Man recovered automatically" "3" "white_check_mark" \
+            "Boss Man stopped answering at $WS_DOWN_SINCE ($WS_LAST_CAUSE) and recovered automatically via $WS_LAST_ACTION at $rec_at. Evidence saved to $WATCH_EVIDENCE_FILE." || log "Watch: auto-recovery notice could not be delivered."
+        fi
+      fi
+      WS_FAILS=0 WS_DOWN_SINCE="" WS_ACTIVE_ID="" WS_ATTEMPTS=0 WS_PAGED=0 WS_EVIDENCE_TAKEN=0 WS_RECOVERY_DONE=0
+      watch_write_state
+      watch_write_outbox "healthy"
+      return 0
+    fi
+    # Recovery did not succeed yet:
+    # - Timeout or exhausted recovery budget: stop recovering for this outage and alert once (if not already paged).
+    # - Precondition refusal (W_ACTION=none, e.g. wrong_colour_leading or proxy_include_missing): alert once, but keep
+    #   WS_RECOVERY_DONE=0 so recovery runs automatically if the precondition clears on a later tick.
+    if ((W_TIMEOUT == 1)) || ((WS_ATTEMPTS >= WATCH_MAX_ATTEMPTS || daily >= WATCH_MAX_DAILY)); then
+      WS_RECOVERY_DONE=1
+      if ((W_TIMEOUT == 1)); then
+        WS_LAST_CAUSE="${WS_LAST_CAUSE}_timeout"
+        if ((WS_PAGED == 0)); then
+          log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); sending alert."
+          watch_deliver_down_alert "Boss Man is down (recovery timed out)" \
+            "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, timed out). Check on the host: docker compose ps, journalctl -u docker -n 50, and $WATCH_EVIDENCE_FILE."
+        else
+          WS_LAST_OUTCOME="alerted"
+          log "Watch: recovery command timed out ($WS_LAST_CAUSE via $WS_LAST_ACTION); outage alert already sent."
+        fi
+      else
+        if ((WS_PAGED == 0)); then
+          log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); sending alert."
+          watch_deliver_down_alert "Boss Man is down (recovery failed)" \
+            "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; tried: $WS_LAST_ACTION, $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS attempts). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
+        else
+          WS_LAST_OUTCOME="alerted"
+          log "Watch: recovery failed ($WS_LAST_CAUSE via $WS_LAST_ACTION, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS, daily $daily/$WATCH_MAX_DAILY); outage alert already sent."
+        fi
+      fi
+    elif [[ $W_ACTION == none ]]; then
+      if ((WS_PAGED == 0)); then
+        log "Watch: recovery refused ($WS_LAST_CAUSE, no container touched); sending alert."
+        watch_deliver_down_alert "Boss Man is down (recovery failed)" \
+          "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; no container restart was attempted). Check on the host: docker compose ps, docker compose logs --tail 50, and $WATCH_EVIDENCE_FILE."
+      fi
+    else
+      ((WS_PAGED == 1)) || WS_LAST_OUTCOME="ongoing"
+      log "Watch: recovery attempt $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS did not restore leader yet; will retry next minute."
+    fi
+    watch_write_state
+    watch_write_outbox "down"
+    return 0
+  fi
+
+  # Recovery budget exhausted (daily cap, WATCH_MAX_ATTEMPTS=0, or retrying a previously undelivered outage alert).
+  WS_RECOVERY_DONE=1
+  WS_LAST_CAUSE="${WS_LAST_CAUSE:-server_down}"
+  [[ -n $WS_LAST_ACTION ]] || WS_LAST_ACTION="none"
+  if ((WS_PAGED == 0)); then
+    local alert_title="Boss Man is down (restart cap reached)"
+    case $WS_LAST_CAUSE in
+      *_timeout) alert_title="Boss Man is down (recovery timed out)" ;;
+      wrong_colour_leading | proxy_include_missing) alert_title="Boss Man is down (recovery failed)" ;;
+    esac
+    log "Watch: alerting without restarting (cause: $WS_LAST_CAUSE, attempts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS outage, $daily/$WATCH_MAX_DAILY daily)."
+    watch_deliver_down_alert "$alert_title" \
+      "Boss Man has been down since $WS_DOWN_SINCE (cause: $WS_LAST_CAUSE; $WATCH_PROBE_WHY; automatic restarts $WS_ATTEMPTS/$WATCH_MAX_ATTEMPTS this outage, $daily/$WATCH_MAX_DAILY in 24h). Check on the host: docker compose ps and $WATCH_EVIDENCE_FILE."
+  fi
+  watch_write_state
+  watch_write_outbox "down"
+  return 0
+}
+
+watch_tick() {
+  (
+    if ((!DRY)); then
+      _u="$(umask)"; umask 077
+      exec 8>"$D/watch.lock"
+      umask "$_u"
+      chmod 600 "$D/watch.lock" 2>/dev/null || true
+      flock -n 8 || exit 0
+    fi
+    watch_tick_inner
+  )
+}
+
+# Always-on watchman (DR-020 Part H): runs BEFORE $D/lock so a long or hung deploy never silences it.
+if ((!ROLLBACK && !ACK && !FACTS && WATCH_ENABLED == 1)); then
+  watch_tick || true
+fi
+
+# BOS-3064: the lock file is mode 600. flock(2) works on a read-only descriptor, so with the file readable by others any
+# local user could hold the lock (`flock "$D/lock" sleep infinity`) and stop every tick and --rollback. Created under umask
+# 077; the chmod fixes a file an older copy made at 644 (it also runs when we then fail to get the lock, so a host whose
+# lock is held still ends up closed). Nothing but the deployer's own user and the by-hand scripts (root) open it.
+_umask="$(umask)"; umask 077
+exec 9>"$D/lock"
+umask "$_umask"; unset _umask
+chmod 600 "$D/lock" 2>/dev/null || true
+if ((ROLLBACK)); then flock -w 120 9 || { echo "ERROR: another deployer run holds the lock; try again in a minute." >&2; exit 1; }
+else flock -n 9 || exit 0; fi # a run is already going; the next minute tries again
+trap on_exit EXIT
+sweep_stale_report_runs || true
 
 # BOS-986: a by-hand look at what this host says about itself, on the same terms as a tick, but no request is read
 # and no deploy runs. It holds the lock while it writes (so it never races a tick's own report), and writes

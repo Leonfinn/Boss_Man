@@ -13,6 +13,7 @@ import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerHolds, owners, projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
 import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, TODO_FAILED, UPDATE_RUNNERS, clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
@@ -165,6 +166,38 @@ const HostStamp = z.object({ writtenAt: z.string() });
 /** outbox/self-update.json (BOS-2884), written by the host's run wrapper when it puts the old deployer copy back. */
 const SelfUpdate = z.object({ result: z.string(), failedCommit: z.string(), reason: z.string(), restoredAt: z.string() });
 const SELF_UPDATE_SEEN_KEY = "self_update_restore_seen";
+/** outbox/watch.json (DR-020 Part H): always-on host watchman state and last outage incident, secret-free. */
+const WatchIncident = z.object({
+  id: z.string().min(1),
+  startedAt: z.string(),
+  recoveredAt: z.string().nullable().optional(),
+  cause: z.string(),
+  action: z.string(),
+  outcome: z.string(),
+  paged: z.boolean(),
+  alertUndelivered: z.boolean().optional(),
+  evidenceFile: z.string().nullable().optional(),
+});
+const WatchStatus = z.object({
+  version: z.literal(1),
+  checkedAt: z.string(),
+  state: z.enum(["healthy", "degraded", "down", "paused"]),
+  consecutiveFails: z.number().int().nonnegative(),
+  alertChannel: z.enum(["ntfy_local", "ntfy_url", "webhook", "none"]),
+  heartbeatConfigured: z.boolean(),
+  downSince: z.string().nullable().optional(),
+  pausedUntil: z.string().nullable().optional(),
+  lastIncident: WatchIncident.nullable().optional(),
+});
+export type WatchStatus = z.infer<typeof WatchStatus>;
+const WATCH_INCIDENT_SEEN_KEY = "watch_incident_seen";
+/** One quiet owner card when the host watchman reports no outside alert channel (closed once ntfy or webhook is active). */
+const WATCH_ALERT_CHANNEL_CARD = "self-deploy:watch-alert-channel";
+export const WATCH_ALERT_CHANNEL_SKIP = "Skip outside alerts for now";
+export const WATCH_ALERT_CHANNEL_STEPS = [
+  "Option A (recommended): Open Settings → Notifications and press Set up ntfy for me. Once the bundled ntfy add-on is running, the host watchman picks it up automatically on the next minute.",
+  "Option B: Add NTFY_ALERT_URL (with NTFY_ALERT_TOPIC and NTFY_ALERT_TOKEN if needed) or WEBHOOK_URL to {{host.paths.deployer}}/host.conf on the host running Boss Man.",
+];
 
 /** The services only the owner's own step applies: a server update never restarts them (BOS-458, BOS-487). */
 const OWNER_SERVICES = ["db", "proxy"] as const;
@@ -251,7 +284,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   const availableFile = dir && path.join(dir, "outbox", "available.json");
   const statusFile = dir && path.join(dir, "outbox", "status.json");
   const refusedFile = dir && path.join(dir, "outbox", "refused.json");
+  const watchFile = dir && path.join(dir, "outbox", "watch.json");
   const checkedFile = dir && path.join(dir, "inbox", "checked");
+  const watch = () => (watchFile ? readJson(watchFile, WatchStatus) : Promise.resolve(null));
 
   /**
    * BOS-753: the merge commits Boss Man's merge gate checked, newest merges first, one hash per line, for the host. When
@@ -329,6 +364,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
   let seen: { print: string; at: number } | null = null;
 
   /**
+   * watch.json is rewritten every minute with a fresh checkedAt; strip checkedAt from the fingerprint
+   * so routine healthy ticks do not force a full self-deploy sync every minute.
+   */
+  const watchFingerprint = async () => {
+    if (!watchFile) return "off";
+    const w = await watch();
+    if (!w) return "missing";
+    const { checkedAt: _checkedAt, ...rest } = w;
+    return JSON.stringify(rest);
+  };
+
+  /**
    * Nothing a pass reads outside its database can change until the host writes a file, or a request
    * is put in its inbox, so when all three have the same mtime and size as last time there is nothing
    * to do (BOS-414). A pass still runs at least once a minute, which covers a missed rename and
@@ -338,7 +385,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
    */
   const unchanged = async () => {
     const nowMs = Date.now();
-    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), fingerprint(inboxFile)])).join("|");
+    const print = (await Promise.all([fingerprint(availableFile), fingerprint(statusFile), fingerprint(refusedFile), watchFingerprint(), fingerprint(inboxFile)])).join("|");
     const skip = seen !== null && seen.print === print && nowMs - seen.at < FORCED_SYNC_MS;
     // On a skip only the print is refreshed: the clock for the forced pass stays on the last real pass.
     seen = skip ? { print, at: seen!.at } : { print, at: nowMs };
@@ -872,6 +919,12 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // brings. A runner card rebuilds from the live commit, so none of that range is in its image; it never lists or heads it.
     const range = target === "server" ? a : null;
     const changes = (range?.commits ?? []).flatMap((c) => (c.subject && !c.subject.startsWith("Merge ") ? [c.subject] : [])).slice(0, 10);
+    // BOS-3720: THE one answer to "will the runners need rebuilding for the version this deploy goes to?". The Deploy
+    // card asks runnerUpdateNeed for the commit it would deploy (`until`), the very rule the after-deploy runner card
+    // uses on the live commit, so the two can no longer disagree the way available.json's runnerChanged and the runner
+    // card did. `needed` also covers "can't tell" (we don't offer a plain Deploy when we may be leaving the runners stale).
+    const deployRunnerNeed = target === "server" && !infra ? await runnerUpdateNeed(db, repo, { liveFallback: fromCommit ?? null, until: commit }).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer for the deploy card failed: ${err.message}`), null)) : null;
+    const deployRunnersNeeded = deployRunnerNeed ? deployRunnerNeed.state !== "not_needed" : !!a?.runnerChanged;
     // An infra change can only be applied by hand on the host. The steps, the check and the rollback
     // are kept structured so the approval card and the to-do it leaves behind both show them (BOS-122).
     // The approved commit is pinned in every step (BOS-124): `main` may have moved on by the time the
@@ -982,8 +1035,10 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // BOS-2887: the runner update rebuilds the launcher too (scripts/update-runner.sh, BOS-335), and launcher code is
     // runner code (RUNNER_PATHS), so the combined answer below covers it: the hand step is never the only way.
     if (launcherChanged) risks.push(`It changes the launcher. The hand steps include rebuilding it.${infra && a?.runnerChanged ? ` The runner update rebuilds it too, so with "${APPROVE_HAND_APPLY_AND_RUNNERS}" you can skip that step.` : ""}`);
-    // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt.
-    if (a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial.${infra ? ` Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.` : ""}`);
+    // BOS-835: the merge gate runs in the runner, so it keeps the old code until the runners are rebuilt. BOS-3720: on a
+    // one-click Deploy card the question's own "Choose … after the trial" sentence says this, so it isn't repeated here
+    // (and never "Boss Man asks you about it after this update's trial", which was the misleading line the owner saw).
+    if (infra && a?.runnerChanged) risks.push(`It changes the runner, the containers agents work in and where the merge gate runs. Until you ${RUNNER_STEP}, the merge gate keeps running the old code; Boss Man asks you about it after this update's trial. Or approve with "${APPROVE_HAND_APPLY_AND_RUNNERS}": the runner update then starts by itself once the server runs this update and its trial is over.`);
     const infraCount = a?.infraPaths.length ?? 0;
     // What a hand-apply touches, in plain words (BOS-218): the deployer script, the server itself, or both.
     const handPaths = new Set([...(a?.infraPaths ?? []), ...(hostDeployerChanged ? ["scripts/host-deployer.sh"] : [])]);
@@ -998,7 +1053,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       ...(infra ? { handFiles: a!.infraPaths } : {}),
       ...(handEffect ? { handEffect } : {}),
       ...(infra ? { needsDeployerCopy: hostDeployerChanged } : {}),
-      ...(target === "server" ? { needsRunnerUpdate: !!a?.runnerChanged } : {}),
+      ...(target === "server" ? { needsRunnerUpdate: infra ? !!a?.runnerChanged : deployRunnersNeeded } : {}),
       risks,
     });
     // BOS-1462: a runner card carries the same heading and one page when a live fix only needs the runners rebuilt
@@ -1033,8 +1088,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     const held = hold ? holdCardLead(hold, commit, pickupWords(await pickupOf(db, hold), false)) : null;
     const holdLead = held ? `${held.lead}\n\n` : "";
     const stamp = holdStamp(hold);
-    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...(a?.runnerChanged && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
-    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
+    const ctx: SelfDeployContext = { type: "self_deploy", target, commit, fromCommit, ...(stamp ? { holdStamp: stamp } : {}), ...(pair.afterPhone ? { afterPhone: pair.afterPhone } : {}), ...(infra ? { infra: true, handSteps, ...(check ? { check } : {}), ...(rollback ? { rollback } : {}) } : {}), ...((infra ? a?.runnerChanged : deployRunnersNeeded) && target === "server" ? { runnerChanged: true } : {}), ...(runnerTickets.length ? { tickets: runnerTickets } : {}), ...(requested ? { requested: true } : {}), ...(changes.length ? { changes } : {}), ...(update ? { update } : {}), ...(doAfter.length ? { doAfter } : {}), ...(urgent ? { urgent } : {}) };
+    const areas = `${n} file${n === 1 ? "" : "s"} changed${migrations ? `, ${migrations} database migration${migrations === 1 ? "" : "s"}` : ""}${infra && a?.runnerChanged ? ", runner code changed (separate approval after this)" : ""}`;
     // The heading is the card's first paragraph, so the card, its phone push and the CEO's view all lead with it.
     const lead = urgent ? `${urgent.heading}.\n\n` : "";
     // The tickets this update carries, in the owner's words (BOS-683, DR-036): the new card lists them, so
@@ -1050,11 +1105,11 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         ? `Update the runners to ${short(commit)}?\n\n${alreadyRun}This rebuilds the runner containers from the version Boss Man runs (${short(commit)}); the server itself doesn't change. The new image is built and checked first. Then nothing new starts in any company; runs in progress finish (you are asked after about 30 minutes if some are still going), and each company's runner is swapped as soon as it is idle. Without the launcher the runners restart at once and cut runs off.${runnerTickets.length ? `\n\nIt also carries ${runnerTickets.map((t) => `"${t.title}"`).join("; ")}. Their only setup step is the runner update above, so they have no card of their own.` : ""}`
         : infra
           ? `Apply update ${short(commit)} on the machine that runs Boss Man?\n\nPressing Approve doesn't change anything yet: it puts the commands on your queue as the next card, and you run them on that machine yourself.${pair.afterPhone ? ` This is for after the phone update (${short(pair.afterPhone)}): deploy that card first, from your phone; the changes it lists are not repeated here.` : ""}${carries}`
-          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${a?.runnerChanged ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Boss Man raises that card after the trial.` : ""}`);
+          : `Deploy Boss Man ${short(fromCommit)} -> ${short(commit)}? ${areas}. The database is backed up first, then Boss Man restarts (a minute or two). If more work merges before the host runs it, the newest version that has passed its checks goes out instead.${rootRun.length ? `\n\n${rootRunWords(rootRun, handBack)}` : ""}${deployRunnersNeeded ? `\n\nAfter this, ${RUNNER_STEP}: the merge gate keeps running the old code until you do. Choose "${DEPLOY_AND_RUNNERS}" to have Boss Man start that by itself once this update's trial is over, so you don't have to come back for it.` : "\n\nRunners don't need updating for this one."}`);
     // An infra change can't be one-click: approving it leaves the owner a to-do on their queue with the
     // hand-apply steps, because the deploy only happens when they run it on the host (BOS-122).
     // BOS-2887: a hand card that changes the runner offers the same "then the runners" answer as the one-click card.
-    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : a?.runnerChanged ? [DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW] : [DEPLOY, NOT_NOW];
+    const options = infra ? (a?.runnerChanged ? [APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, NOT_NOW] : [APPROVE_HAND_APPLY, NOT_NOW]) : target === "runner" ? [UPDATE_RUNNERS, NOT_NOW] : deployRunnersNeeded ? [DEPLOY_AND_RUNNERS, DEPLOY, NOT_NOW] : [DEPLOY, NOT_NOW];
     // BOS-2783: a server card raised while the last by-hand update's steps are still to do names them (the remaining
     // card is also in its "do first" list, through doAfter above), so a newer card never drops them. Before the staging
     // line, which stagingTick rewrites at the end of the question.
@@ -2102,6 +2157,77 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     await putSetting(SELF_UPDATE_SEEN_KEY, { restoredAt: r.restoredAt });
   }
 
+  /**
+   * DR-020 Part H: once Boss Man is answering again after a watch-recorded outage (outbox/watch.json),
+   * raise one quiet owner flag (no phone push) and wake the CEO once with the incident summary and
+   * pre-recovery evidence path. Deduplicated by lastIncident.id (persisted in settings across restarts).
+   */
+  async function syncWatchIncident() {
+    if (!dir) return;
+    const w = await watch();
+    const inc = w?.lastIncident;
+    if (!inc?.id || inc.outcome === "ongoing") return;
+    const seen = await getSetting<{ id: string }>(WATCH_INCIDENT_SEEN_KEY);
+    if (seen?.id === inc.id) return;
+    const when = inc.recoveredAt ? `from ${inc.startedAt} to ${inc.recoveredAt}` : `starting at ${inc.startedAt}`;
+    const alertFailed = inc.alertUndelivered === true || inc.outcome === "alert_failed";
+    let title: string;
+    let body: string;
+    if (inc.cause === "deploy_stuck") {
+      title = alertFailed ? "Boss Man deploy stuck on host (alert failed)" : "Boss Man deploy stuck on host";
+      body = `A host deploy has been running longer than expected (${when}).${alertFailed ? " The outside alert could not be delivered." : ""} A report has been sent to the CEO.`;
+    } else if (inc.outcome === "recovered") {
+      title = "Boss Man recovered from an outage";
+      body = `Boss Man stopped answering (${inc.cause}) and the host restarted it automatically (${inc.action}). Outage window: ${when}.${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else if (inc.outcome === "recovered_externally") {
+      title = "Boss Man is back up after an outage";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered while down." : ""}${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    } else {
+      title = alertFailed ? "Boss Man outage recorded (outside alert failed)" : "Boss Man outage recorded on host";
+      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Host diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+    }
+    await deps.notify({
+      companyId: null,
+      // Quiet flag only (no phone push): the host watchman already handles out-of-band phone alerts while down.
+      level: "flag",
+      title,
+      body,
+      link: "#/settings",
+    });
+    const pagedText = inc.paged ? "yes" : alertFailed ? "no (alert delivery failed)" : "no";
+    await tellCeo(
+      `The host watchman recorded a Boss Man incident (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${pagedText}.${inc.evidenceFile ? ` Pre-recovery host evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
+      HOST_WARNING_REASON,
+    ).catch((err: Error) => deps.log?.(`self-deploy: waking the CEO about the watch incident failed: ${err.message}`));
+    await putSetting(WATCH_INCIDENT_SEEN_KEY, { id: inc.id });
+  }
+
+  /**
+   * DR-020 Part H (usability gate): when the host watchman reports no outside alert channel
+   * (alertChannel === "none"), raise one quiet deduped owner card so a fresh host without ntfy
+   * or a webhook cannot fail silently. Automatically closed once an alert channel becomes active.
+   */
+  async function syncWatchAlertChannel() {
+    if (!dir) return;
+    const w = await watch();
+    if (!w) return;
+    if (w.alertChannel !== "none") {
+      await clearOwnerTodo(db, WATCH_ALERT_CHANNEL_CARD, "An outside alert channel is now active for the host watchman. Marked done.");
+      return;
+    }
+    const companyId = await cardCompany();
+    if (!companyId) return;
+    await raiseOwnerTodo(db, {
+      companyId,
+      key: WATCH_ALERT_CHANNEL_CARD,
+      ofDecisionId: "system",
+      question: "Nobody would be told if Boss Man went down: set up the ntfy add-on or a host webhook so the host watchman can reach your phone when Boss Man stops answering.",
+      steps: WATCH_ALERT_CHANNEL_STEPS,
+      check: "This card closes by itself on the next minute once the host reports an active outside alert channel (ntfy or webhook).",
+      extraOption: WATCH_ALERT_CHANNEL_SKIP,
+    });
+  }
+
   /** One owner card while the host's deployer script is behind or unknown; updated in place, closed when it matches (BOS-990). */
   async function syncDeployerScript() {
     const st = await deployerScriptState();
@@ -2331,6 +2457,8 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       if (a) await this.clearDoneOwnerTodos(a, s).catch((err) => deps.log?.(`self-deploy: clearing done to-dos failed: ${(err as Error).message}`));
       await syncDeployerScript().catch((err) => deps.log?.(`self-deploy: deployer script check failed: ${(err as Error).message}`));
       await syncSelfUpdateRestore().catch((err) => deps.log?.(`self-deploy: the deployer restore check failed: ${(err as Error).message}`));
+      await syncWatchIncident().catch((err) => deps.log?.(`self-deploy: the watch incident check failed: ${(err as Error).message}`));
+      await syncWatchAlertChannel().catch((err) => deps.log?.(`self-deploy: the watch alert channel check failed: ${(err as Error).message}`));
       // BOS-2336: a hand-apply to-do the card check held when the owner approved is raised again here.
       await reraiseHeldHandApply(db).catch((err) => deps.log?.(`self-deploy: re-raising held hand-apply cards failed: ${(err as Error).message}`));
       // Close any runner card, and drop any held offer, that the live image already has the change for (BOS-764).
@@ -2576,7 +2704,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
       const shown = s && active && s.result === "rejected" ? { ...s, message: s.message.replace(/\s*Try again in \d+ minute\(s\)\.?/i, "").trim() } : s;
       const companyId = await repoCompany();
       const runnerImage = companyId ? await runnerImageCommit(db, companyId) : null;
-      const need = await runnerNeed(a).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
+      // BOS-3720 (Rod, Dougal): the panel's runner sentence must be the answer for the update the Deploy card is about, not
+      // for what runs now. When a server update is pending (the offered tip differs from what the server runs), the Deploy
+      // card asks runnerUpdateNeed with `until` = a.tip; the panel must ask the same, or it can say "Runners don't need
+      // updating for this one." while the card recommends "Deploy, then update runners after the trial". A server deploy
+      // already under way has its own status and isn't a pending tip, so `until` is used only when there is a real next tip.
+      const live = runningServer(a, s);
+      // A server deploy already waiting for the host, waiting for a quiet machine, held behind a runner update, running or
+      // on its trial has its own status; it is not the tip the next Deploy card would offer, so the panel keeps the answer
+      // for what runs then. Otherwise the offered tip is the version the next Deploy card asks about.
+      const serverBusy = !!(await serverUpdateUnderway().catch(() => null));
+      const pendingTip = a?.tip && live && a.tip.toLowerCase() !== live.toLowerCase() && !serverBusy ? a.tip : null;
+      const need = await (pendingTip && companyId ? runnerUpdateNeed(db, companyId, { liveFallback: live, until: pendingTip }) : runnerNeed(a)).catch((err: Error) => (deps.log?.(`self-deploy: the runner answer failed: ${err.message}`), null));
       // BOS-2616: a released runner hold with no runner update needed says so, instead of leaving the panel to imply a card follows.
       const noRetry = need?.state === "not_needed" ? ` No runner update card follows: ${need.words}` : "";
       // BOS-753: when the host deployer last showed it is alive, so Settings only says "not reported" when it really is overdue.
@@ -2590,6 +2729,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         // BOS-1648: needed / not needed / can't tell, with the words the panel shows (never "may be needed").
         runnerUpdate: need ? { state: need.state, words: need.words, tickets: need.state === "unknown" ? [] : need.tickets } : null,
         available: a,
+        watch: await watch(),
         staging: await stagingBlock(),
         pending: await pending(),
         deployer: await deployerSeen(a, s),
