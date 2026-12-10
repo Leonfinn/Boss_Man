@@ -43,7 +43,7 @@ An agent cannot move a ticket to Blocked unless one of these is true. Blocked ti
 
 The Blocked column groups its tickets by what they wait on, with one line above each group, for example:
 
-- "7 wait on BOS-2890 (in review)"
+- "7 wait on ACME-12 (in review)"
 - "2 wait on an answer on a card"
 - "4 until 1 Dec"
 
@@ -57,7 +57,7 @@ The Watching column shows only when a ticket is in it, and goes away when it is 
 
 ## In-progress limits
 
-An in-progress limit stops agents starting more work than they can finish. Open **Settings > Server and runner > Limits and checks**. Find **Tickets in progress**. There are two limits:
+An in-progress limit stops agents starting more work than they can finish. Open **Settings → Server and runner → Limits and checks**. Find **Tickets in progress**. There are two limits:
 
 - **Tickets in progress per agent**: 2 by default, one being worked and one waiting on its check
 - **Tickets in progress, whole company**: off by default
@@ -172,6 +172,6 @@ Press **?** to see every shortcut. The keyboard button at the bottom of the side
 
 The first time you move around with the keyboard, a small tip says Boss Man has shortcuts. It shows once for your login.
 
-To switch off the single-letter keys, open **Settings > Account** and clear **Use single-letter keys**. Do this if you use voice control or press keys by accident. The setting follows your login to every browser. **Ctrl K** still works.
+To switch off the single-letter keys, open **Settings → Account** and clear **Use single-letter keys**. Do this if you use voice control or press keys by accident. The setting follows your login to every browser. **Ctrl K** still works.
 
 On a touch screen the list says "These need a keyboard." On a phone the keyboard button and the tip are not shown.

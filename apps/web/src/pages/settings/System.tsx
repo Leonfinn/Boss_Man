@@ -214,6 +214,7 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
         breakdown={breakdown}
         format={healthGb}
         change={(value, weekAgo) => `${healthChange(value - weekAgo)} in 7 days`}
+        ceilingText={(value, ceiling) => (ceiling === null ? "No size limit set yet" : value > ceiling ? `Should stay under ${healthGb(ceiling)}: over it by ${healthGb(value - ceiling)}` : `Should stay under ${healthGb(ceiling)}`)}
         totalLabel="Used on the disk"
         remainderNote="Not broken down above: the host's own files, other apps on this disk, Boss Man's update backups and any Boss Man folder Boss Man does not measure yet."
       />
@@ -221,12 +222,35 @@ export function DiskBreakdown({ breakdown }: { breakdown: DiskBreakdownView | nu
   );
 }
 
-/** BOS-3455: the database's biggest tables, so a growing database says what grew. */
+/** BOS-3981: what a database table holds, in the owner's words. Anything else falls to "other records". */
+const TABLE_WORDS: Record<string, string> = {
+  decisions: "decision cards",
+  runs: "runs",
+  check_jobs: "check records",
+  runner_events: "runner messages",
+  notifications: "notifications",
+  tickets: "tickets",
+  companies: "companies",
+  agents: "agents",
+  settings: "settings",
+  skills: "skills",
+  feedback: "feedback",
+  features: "features",
+  wiki_pages: "wiki pages",
+  engagement_messages: "engagement messages",
+  ticket_replies: "ticket replies",
+  ticket_images: "attachments on tickets",
+};
+export function tableWords(name: string): string {
+  return TABLE_WORDS[name] ?? "other records";
+}
+
+/** BOS-3455: the database's biggest tables, so a growing database says what grew. BOS-3981: in the owner's words, not the table names. */
 export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
   if (!tables?.length) return null;
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
-      Biggest tables now: {tables.map((t) => `${t.name} ${healthGb(t.bytes)}`).join(", ")}.
+      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}`).join(", ")}.
     </p>
   );
 }
@@ -239,7 +263,7 @@ export function ServerHealth() {
   return (
     <Section id="server-health-h" title="Server health">
       <p className="muted" style={{ fontSize: 14 }}>
-        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it.
+        Free space on the disk holding the server's data, where the used space goes (the lines add up to it, and "Not itemised" is what is not broken down), how much of it Docker's images, rebuild leftovers, volumes and containers use, the size of the database, and queries that were cut off or are running long. You get one notice a day when free space drops below 10% or 5 GB, the database grows more than 50% in 7 days, or the disk would be full in under 30 days at its 7-day rate (or grew more than 5% of its size in 7 days); that warning names the Docker part (images, rebuild leftovers, volumes or containers) or the ticket workspaces that grew most, and how much of that Docker part in all can be freed, so you know what to clean up. Nothing is stopped by it. Each Boss Man folder in the list shows the ceiling its clean-up is set to keep it under; the CEO is told, not you, when a folder stays over its ceiling for 24 hours or, with no ceiling, grows 7 days in a row.
       </p>
       {view.error && !v ? <LoadError what="server health" message={view.error.message} onRetry={view.reload} /> : !v ? <Loader /> : (
         <>
@@ -1108,7 +1132,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1242,7 +1266,9 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
+            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
+            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
             {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
             {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
@@ -1250,7 +1276,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}
           </p>
         )}
-        {d.runner && (d.runner.runnerCount ?? 0) > 1 && (
+        {d.runner && !d.runner.shared && (d.runner.runnerCount ?? 0) > 1 && (
           <p className="muted" style={{ fontSize: 14 }} data-testid="check-runner-shared-host">
             This machine runs {d.runner.runnerCount} runners (one per company). Each is sized from the machine's whole memory, not a share of it, so together they can be promised more than the machine has. If several companies run checks at once, keep the number low.
           </p>
@@ -1279,7 +1305,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
           <label htmlFor="check-lane-age">Background checks give way for (minutes, 0 to {MAX_LANE_AGE_MINUTES})</label>
           <input id="check-lane-age" type="number" min={0} max={MAX_LANE_AGE_MINUTES} value={v.laneAge} onChange={(e) => setEdit({ ...v, laneAge: e.target.value })} style={{ width: 80 }} />
           <p className="muted" style={{ fontSize: 14 }}>
-            Approved work from background-lane agents lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
+            Approved work from agents that do background work lets newer ordinary work merge first for this long; after that it takes its place by when it joined the line (default {d.defaultLaneAgeMinutes ?? 120}). 0 means it always goes after ordinary work.
           </p>
         </div>
       )}

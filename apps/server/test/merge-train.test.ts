@@ -135,6 +135,18 @@ describe("merge train: failure attribution", () => {
     expect(tr.failure("b")).toBe("stands");
   });
 
+  it("facts name the seats whose failed check waits on the seat ahead, until it stands (BOS-4023)", () => {
+    const tr = train();
+    for (const [id, place] of [["a", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.failed("b");
+    expect(tr.facts().failedWaiting).toEqual(["b"]);
+    tr.passed("a");
+    expect(tr.facts().failedWaiting).toEqual([]); // the failure now stands: B's own, not a wait
+  });
+
   it("drops the failure of the member behind when the one ahead fails too: it restacks, charged nothing", () => {
     const tr = train();
     for (const [id, place] of [["a", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
@@ -610,7 +622,11 @@ describe("merge train: idle check slots lift the unproven cap (BOS-3940)", () =>
     join(tr, ["a", "b", "c"]);
     expect(tr.seated("c")).toBe(false);
     expect(tr.seatedIds()).toEqual(["a", "b"]);
-    spare.v = 2; // slots free up: the held ticket is seated on the next poll
+    // a and b start their checks; then a slot frees up: the held ticket is seated on the next poll. (Before they prepared, an idle
+    // slot was theirs to take: BOS-4013.)
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    spare.v = 1;
     expect(tr.seated("c")).toBe(true);
   });
 
@@ -621,5 +637,97 @@ describe("merge train: idle check slots lift the unproven cap (BOS-3940)", () =>
     tr.seated("a");
     clock.t = 9000;
     expect(tr.facts()).toMatchObject({ seated: ["a", "b"], waiting: ["c"], emptySeatSince: null });
+  });
+});
+
+// BOS-4013 (BOS-3951's reading, 7-8 Dec): spare is capacity - running - queued, so it already leaves out the seated members' own
+// running checks; the old test (unproven < cap + spare) counted them a second time. 4 unproven members with 3 checks running and
+// none queued (5 slots, spare 2) read 4 < 4: seat 5 stayed empty beside 2 idle slots, 8 times over 5 minutes (126 min in all).
+describe("merge train: idle slots are counted once (BOS-4013)", () => {
+  const line = (slots: number, spare: { v: number }) => new MergeTrain({ seats: () => slots, now: () => 0, spare: () => spare.v });
+  let place = 10;
+  const join = (tr: MergeTrain, ids: string[]) => ids.forEach((id) => tr.join(id, { priority: 1, place: place++ }));
+  /** Joins and seats `ids` one at a time and starts each one's check, stacked in order: all unproven, all "checking". */
+  const checking = (tr: MergeTrain, spare: { v: number }, ids: string[]) => {
+    const was = spare.v;
+    spare.v = 99;
+    let base = "main0";
+    for (const id of ids) {
+      join(tr, [id]);
+      expect(tr.seated(id)).toBe(true);
+      prep(tr, id, base, `${id}1`);
+      base = `${id}1`;
+    }
+    spare.v = was;
+  };
+
+  it("1 slot: the one seat is filled whenever it is free, idle slots or not", () => {
+    const spare = { v: 0 };
+    const tr = line(1, spare);
+    checking(tr, spare, ["a"]);
+    join(tr, ["b"]);
+    expect(tr.seated("b")).toBe(false); // the seat is taken; that is not the cap
+    tr.landed("a");
+    expect(tr.seated("b")).toBe(true);
+    expect(tr.facts().emptySeatSince).toBeNull();
+  });
+
+  it("3 slots: past the cap, one admit pass seats no more tickets than there are idle slots", () => {
+    // Nothing seated, 1 idle slot (2 slots busy with other tickets' checks). The cap lets 2 in; both will want a slot, and only
+    // one is idle, so the third waits. The old test (unproven < 2 + 1) seated all 3 in one pass: 2 more checks than slots.
+    const spare = { v: 1 };
+    const tr = line(3, spare);
+    join(tr, ["a", "b", "c"]);
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.seatedIds()).toEqual(["a", "b"]);
+    // a and b queue their checks: the queue's count now holds them (spare 0), then one slot frees up and c takes it.
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    spare.v = 1;
+    expect(tr.seated("c")).toBe(true);
+  });
+
+  it("3 slots: 2 unproven with both checks running and the third slot idle seats the third ticket", () => {
+    const spare = { v: 1 };
+    const tr = line(3, spare);
+    checking(tr, spare, ["a", "b"]);
+    join(tr, ["c"]);
+    expect(tr.seated("c")).toBe(true);
+  });
+
+  it("5 slots: 4 unproven members, 3 checks running, 0 queued (spare 2) seats the fifth ticket", () => {
+    const spare = { v: 5 - 3 - 0 };
+    const tr = line(5, spare);
+    checking(tr, spare, ["a", "b", "c", "d"]); // three of their checks running, the fourth's just finished preparing
+    join(tr, ["e"]);
+    expect(tr.seated("e")).toBe(true);
+    expect(tr.facts().emptySeatSince).toBeNull();
+  });
+
+  it("5 slots: 4 unproven members, 4 checks running, 0 queued (spare 1) seats the fifth ticket", () => {
+    const spare = { v: 5 - 4 - 0 };
+    const tr = line(5, spare);
+    checking(tr, spare, ["a", "b", "c", "d"]);
+    join(tr, ["e"]);
+    expect(tr.seated("e")).toBe(true);
+  });
+
+  it("5 slots: 3 unproven members, 4 checks running, 0 queued (spare 1) seats the fourth ticket, and not a fifth in the same pass", () => {
+    const spare = { v: 5 - 4 - 0 }; // a, b, c and one other ticket's check
+    const tr = line(5, spare);
+    checking(tr, spare, ["a", "b", "c"]);
+    join(tr, ["d", "e"]);
+    expect(tr.seated("d")).toBe(true);
+    expect(tr.seated("e")).toBe(false); // d, still preparing, has claimed the one idle slot
+    expect(tr.seatedIds()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("5 slots: no idle slot (all 5 running) holds the ticket past the cap, as before", () => {
+    const spare = { v: 0 };
+    const tr = line(5, spare);
+    checking(tr, spare, ["a", "b", "c", "d"]);
+    join(tr, ["e"]);
+    expect(tr.seated("e")).toBe(false);
+    expect(tr.facts().emptySeatSince).toBeNull(); // held on purpose: not an empty-seat stall
   });
 });
