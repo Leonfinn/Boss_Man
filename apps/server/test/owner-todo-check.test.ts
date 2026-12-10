@@ -109,7 +109,7 @@ describe("raiseOwnerTodo runs the card check", () => {
         expect(await ownerCards(c)).toHaveLength(0);
         const fix = await fixCards(c);
         expect(fix).toHaveLength(1);
-        expect(fix[0]!.question).toContain("R31b");
+        expect(fix[0]!.question).toContain("with no service named");
       } finally {
         setOwnerTodoFacts(null);
         await c.close();

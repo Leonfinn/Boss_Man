@@ -26,11 +26,11 @@ nav: home
         <img class="promo-still" src="/img/promo-poster.jpg" width="720" height="405" alt="The Boss Man board for the made-up Fernleaf website: tickets being worked on by agents, one column waiting for the owner.">
         <script src="/promo.js" defer></script>
         <video class="promo-loop" src="/img/promo-loop.mp4" width="720" height="405" poster="/img/promo-poster.jpg" autoplay muted loop playsinline preload="metadata" aria-label="Boss Man in use, on a loop: the board moving as agents work, the agents list, the merge queue and the roadmap."></video>
-        <video class="promo-full" src="/img/promo-full.mp4" width="1920" height="1080" poster="/img/promo-poster.jpg" controls playsinline preload="none" hidden aria-label="The full Boss Man promo video, 1 minute 3 seconds long."></video>
+        <video class="promo-full" src="/img/promo-full.mp4" width="1920" height="1080" poster="/img/promo-poster.jpg" controls playsinline preload="none" hidden aria-label="The full Boss Man promo video, {{promoLength}} long."></video>
         <button class="promo-play" type="button" aria-label="Play the silent loop"></button>
       </div>
       <figcaption class="caption promo-caption">
-        Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 3 seconds)</button>
+        Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video ({{promoLength}})</button>
       </figcaption>
     </figure>
     <div class="stage">
@@ -167,7 +167,7 @@ nav: home
       </figure>
       <div>
         <dl class="facts-list">
-          <div><dt>Reviews that match the risk</dt><dd>You choose who reviews work at each risk level. Low-risk work can need only one reviewer, such as a senior developer. High-risk work can also get security, infrastructure and adversarial reviews. By default you approve its plan first, and sign it off before it merges.</dd></div>
+          <div><dt>Reviews that match the risk</dt><dd>You choose who reviews work at each risk level. Low-risk work can need only one reviewer, such as a senior developer. High-risk work can also get security, infrastructure and adversarial reviews, where a reviewer tries to break the change. By default you approve its plan first, and sign it off before it merges.</dd></div>
           <div><dt>Specs that get it right first time</dt><dd>Describe what you want in a few lines. The CEO, or a Product Manager agent, turns it into a spec with checkable "Done when" lines. Agents build against them, and reviewers check each one before it merges.</dd></div>
           <div><dt>Permissions</dt><dd>Agents ask you before they push, publish or delete data. Tools Boss Man does not recognise go to the CEO first, then to you.</dd></div>
           <div><dt>Spending caps</dt><dd>Set a cost cap per task, and monthly spending limits per project, agent or company. Monthly limits count pay-as-you-go spend.</dd></div>
@@ -199,7 +199,7 @@ nav: home
           <li>Your database<span>tickets, history and wiki</span></li>
           <li>Your secrets<span>encrypted with a master key only you hold</span></li>
         </ul>
-        <p class="box-note">Reach it on your home network, or from anywhere on your tailnet with the Tailscale add-on.</p>
+        <p class="box-note">Reach it on your home network, or from anywhere on your Tailscale network (your tailnet: the devices you have signed in to Tailscale) with the Tailscale add-on.</p>
       </div>
       <div class="arrows" aria-hidden="true"><div>code</div><div>prompts</div></div>
       <div class="out">
@@ -216,7 +216,7 @@ nav: home
   <div class="wrap install">
     <div>
       <h2>Install it on a Linux machine with Docker</h2>
-      <p class="intro">Download two files from a release and run three Docker commands: Boss Man comes as ready-made images, so nothing is built on your machine. Two guides take you from there to your first task, with a check after each step: <a href="/guides/install-boss-man">Install Boss Man</a> (pick your machine, then one page) and <a href="/guides/first-company-and-ticket">Your first company and task</a> (steps 7 to 12).</p>
+      <p class="intro">On Linux or Proxmox, paste one command and it does the whole install. On TrueNAS, or if you would rather do it by hand, download two files from a release, make the keys and start Boss Man with one Docker command. Boss Man comes as ready-made packages (Docker images), so nothing is built on your machine. Two guides take you from there to your first task, with a check after each step: <a href="/guides/install-boss-man">Install Boss Man</a> (pick your machine, then one page) and <a href="/guides/first-company-and-ticket">Your first company and task</a> (steps 7 to 12).</p>
       <ul class="need">
         <li>A 64-bit Linux machine (x86-64 or arm64) with Docker Engine and Docker Compose v2. A home server, NAS or Proxmox VM works.</li>
         <li>A Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. <a href="/guides/connect-a-claude-account">Which Claude account to choose</a>.</li>
@@ -248,8 +248,8 @@ nav: home
           <li>Make your owner account</li>
           <li>Name your company</li>
           <li>Say what your team works on: code, documents, homelab or media</li>
-          <li>Wait for the runner</li>
-          <li>Connect your Claude account (and, for code, a git token and checks)</li>
+          <li>Connect your Claude account</li>
+          <li>Wait for the runner (and, for code, add a git token and checks)</li>
           <li>Set what pays for the CEO</li>
           <li class="goal">Give the CEO a first task</li>
         </ol>

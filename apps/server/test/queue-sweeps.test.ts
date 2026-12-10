@@ -556,6 +556,126 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
+  it("raises no card for a blocker merged and only in its after-merge watch, and frees its until-done links (BOS-4056)", async () => {
+    ctx = await setup();
+    // A blocker merged yesterday and now watching a 3-day after-merge check, its own long-watch criterion still open.
+    const domain = await ctx.ticket({
+      title: "Buy domain",
+      assigneeAgentId: ctx.ceo.id,
+      acceptanceCriteria: [{ text: "Over 3 days live, the site answers on the real host", after: "merge" }],
+    });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    const waiting = [
+      await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Renew cert", state: "blocked", assigneeAgentId: ctx.worker.id }),
+    ];
+    // The link is "until done" with a reason, the only way one exists against a long after-merge watch (BOS-3480).
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: domain.id, until: "done", untilReason: "Goes live with the domain." });
+    ctx.advance(25 * HOUR);
+
+    // The watch is the blocker working, not a stall: no card, and each link is released as "until merged".
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, domain.id));
+    expect(links.map((l) => l.until)).toEqual(["merged", "merged", "merged"]);
+    // The waiting tickets are freed by the existing "release unblocked" sweep, each with one "unblocked" wake to its assignee.
+    await ctx.sweep();
+    const states = await ctx.db.select({ id: tickets.id, systemState: tickets.systemState }).from(tickets).where(inArray(tickets.id, waiting.map((w) => w.id)));
+    expect(states.map((s) => s.systemState)).toEqual(["ready", "ready", "ready"]);
+    const woken = await ctx.db.select().from(wakes).where(eq(wakes.reason, "unblocked"));
+    expect(new Set(woken.map((w) => w.ticketId))).toEqual(new Set(waiting.map((w) => w.id)));
+  });
+
+  it("frees an until-done link when the blocker merged and its own check ticket is still open (BOS-4056)", async () => {
+    ctx = await setup();
+    // A blocker merged yesterday whose after-merge check is a separate, still-open check ticket it created (checksTicketId
+    // points at the blocker). That check is the blocker's watch, not a stall.
+    const domain = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    const check = await ctx.ticket({ title: "Check the site answers", assigneeAgentId: ctx.worker.id });
+    await ctx.db.update(tickets).set({ systemState: "watching", checksTicketId: domain.id, checksCriterion: 1 }).where(eq(tickets.id, check.id));
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: domain.id, until: "done", untilReason: "Goes live with the domain." });
+    ctx.advance(25 * HOUR);
+
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+    const [link] = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, domain.id));
+    expect(link!.until).toBe("merged");
+  });
+
+  it("still flags a merged blocker whose own after-merge check has failed, as that is real work (BOS-4056)", async () => {
+    ctx = await setup();
+    const domain = await ctx.ticket({
+      title: "Buy domain",
+      assigneeAgentId: ctx.ceo.id,
+      acceptanceCriteria: [{ text: "Over 3 days live, the site answers on the real host", after: "merge" }],
+    });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40), stateNote: "1 fail: the site was down." }).where(eq(tickets.id, domain.id));
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: domain.id, until: "done", untilReason: "Goes live with the domain." });
+    ctx.advance(25 * HOUR);
+
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [link] = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, domain.id));
+    expect(link!.until).toBe("done"); // a real stall keeps its link
+  });
+
+  it("raises exactly one card naming every ticket held by one genuinely stale blocker (BOS-4056)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const waiting = [
+      await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Renew cert", state: "blocked", assigneeAgentId: ctx.worker.id }),
+    ];
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: blocker.id });
+    ctx.advance(25 * HOUR);
+
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const rows = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(rows).toHaveLength(1);
+    // The owner-visible wording names the blocker and all three waiting tickets.
+    expect(rows[0]!.question).toContain('"Buy domain"');
+    expect(rows[0]!.question).toContain('"Set up TLS"');
+    expect(rows[0]!.question).toContain('"Point DNS"');
+    expect(rows[0]!.question).toContain('"Renew cert"');
+    const [card] = await ctx.db.select().from(decisions).where(eq(decisions.id, rows[0]!.id));
+    const ctxCard = card!.context as { blockedTicketIds?: string[]; blockedTicketId: string };
+    expect(new Set([ctxCard.blockedTicketId, ...(ctxCard.blockedTicketIds ?? [])])).toEqual(new Set(waiting.map((w) => w.id)));
+
+    // Dropping the dependency on the one card frees every ticket the blocker held.
+    await ctx.req("POST", `/api/decisions/${rows[0]!.id}/answer`, { answer: "Drop dependency" });
+    const states = await ctx.db.select({ systemState: tickets.systemState }).from(tickets).where(inArray(tickets.id, waiting.map((w) => w.id)));
+    expect(states.map((s) => s.systemState)).toEqual(["ready", "ready", "ready"]);
+    expect(await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, blocker.id))).toEqual([]);
+  });
+
+  it("refreshes an open card to name a ticket that starts waiting later, and a later dependent still gets a card after an answer (BOS-4056)", async () => {
+    ctx = await setup();
+    const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    const tls = await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${tls.id}/dependencies`, { ticketId: blocker.id });
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+    const [first] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(first!.question).not.toContain('"Point DNS"');
+
+    // A fourth ticket starts waiting on the same still-stale blocker: the one open card now names it too.
+    const dns = await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id });
+    await ctx.req("POST", `/api/tickets/${dns.id}/dependencies`, { ticketId: blocker.id });
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 0 });
+    const [refreshed] = (await ctx.queue()).filter((r) => r.kind === "stale_blocker");
+    expect(refreshed!.id).toBe(first!.id); // same card, not a second one
+    expect(refreshed!.question).toContain('"Set up TLS"');
+    expect(refreshed!.question).toContain('"Point DNS"');
+
+    // Answering it (keeping the blocker as a blocker) frees the key, so a later stall on the same blocker raises a new card.
+    await ctx.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Chase" });
+    expect(await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockerTicketId, blocker.id))).toHaveLength(2);
+    ctx.advance(25 * HOUR);
+    expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
+  });
+
   it("recommends reassigning an unowned blocker and needs someone to hand it to", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(null);

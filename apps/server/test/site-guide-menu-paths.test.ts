@@ -5,7 +5,8 @@ import { menuPathProblems, walkingMenuRoot } from "../src/services/owner-screens
 
 // BOS-3760: every Boss Man menu path a website guide names ("Settings → Server and runner → Updates") is walked with the
 // same screen map owner cards use (owner-screens.ts, DR-065), so a renamed or moved page is caught in the guide before a
-// new owner follows it to a page that isn't there. Both arrows the guides use ("→" and ">") are read.
+// new owner follows it to a page that isn't there. Both arrows ("→" and ">") are read, and a Boss Man path written with
+// ">" is refused (BOS-3977), so the guides keep the app's one style.
 
 const GUIDES = join(import.meta.dirname, "../../site/src/guides");
 
@@ -68,6 +69,34 @@ describe("website guides: Boss Man menu paths", () => {
 
   it("every guide's Boss Man menu path walks to a page the app has", () => {
     const problems = FILES.flatMap((f) => refusals(f, readFileSync(join(GUIDES, f), "utf8")));
+    expect(problems.join("\n")).toBe("");
+  });
+
+  // BOS-3977: the app and the owner cards write a path with "→", so the guides do too. In a guide's prose (code blocks
+  // and `inline code` left out, where ">" is a shell redirect) a " > " is a path step, so it is refused. That covers the
+  // sidebar groups the walker doesn't read ("Activity > Runs", "Team > Agents") as well as Settings. The other products'
+  // paths above keep their own style.
+  const angleBracketPaths = (file: string, text: string): string[] => {
+    let fenced = false;
+    return text.split("\n").flatMap((line, i) => {
+      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+      if (fenced || OTHER_PRODUCTS.some((o) => o.file === file && line.includes(o.has))) return [];
+      if (!/\s>\s/.test(line.replace(/`[^`]*`/g, ""))) return [];
+      return [`${file}:${i + 1}: write the menu path with "→", as the app does, not ">"\n    ${line.trim().slice(0, 200)}`];
+    });
+  };
+
+  it("finds a Boss Man path written with \">\" and passes one written with \"→\" or a shell redirect", () => {
+    expect(angleBracketPaths("x.md", "Open **Settings > Server and runner > Updates**.")).toHaveLength(1);
+    expect(angleBracketPaths("x.md", "Open **Activity > Runs** in the sidebar.")).toHaveLength(1);
+    expect(angleBracketPaths("x.md", "Open **Settings → Server and runner → Updates**.")).toEqual([]);
+    expect(angleBracketPaths("x.md", "`pg_dump bossman > ../before-restore.sql`, then open **Settings → Funding**.")).toEqual([]);
+    expect(angleBracketPaths("x.md", "Run:\n\n```sh\ncat > notes.sql <<'SQL'\n```\n\nThen open **Team > Agents**.")).toHaveLength(1);
+    expect(angleBracketPaths("first-company-and-ticket.md", "- On Gitea, open **Settings > Applications > Generate New Token**.")).toEqual([]);
+  });
+
+  it("every guide writes its Boss Man menu paths with \"→\", as the app does", () => {
+    const problems = FILES.flatMap((f) => angleBracketPaths(f, readFileSync(join(GUIDES, f), "utf8")));
     expect(problems.join("\n")).toBe("");
   });
 });

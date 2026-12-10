@@ -4,7 +4,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { checkWorkers, decisions, projects, settings } from "../src/db/schema.js";
+import { checkWorkers, decisions, projects, runners, settings } from "../src/db/schema.js";
+import { BUNDLE_FEATURE, checkWorkersService } from "../src/services/check-workers.js";
 import { buildBrief } from "../src/services/brief.js";
 import { checkAsk } from "../src/services/decisions.js";
 import { fillOwnerSetupTokens, gitTokenActionsProbe, ownerFactHeld, ownerFactHeldLive, ownerSetupFacts, workersLine, type GitTokenProbe } from "../src/services/owner-record.js";
@@ -65,6 +66,28 @@ describe("R49: one brief row per check worker", () => {
     const b = await brief();
     expect(b).toMatch(/- Worker Harbour: merge checks only · on · offline · owner's last word: card [0-9a-f]{8} \d{4}-\d{2}-\d{2}, asked "Please turn the check worker Harbour off for now", owner: "Done: worker is off"/);
     expect(b).not.toContain("Lighthouse");
+  });
+
+  it("flags an enabled online worker that is not taking checks because its tools differ from the runner (BOS-4073)", async () => {
+    const workers = checkWorkersService(ctx.db);
+    const runnerToolchain = { fingerprint: "a".repeat(64), tools: { node: "22.24.0", pnpm: "10.28.0" } };
+    await ctx.db
+      .insert(runners)
+      .values({ companyId: ctx.companyId, tokenHash: randomUUID(), toolchain: runnerToolchain } as never)
+      .onConflictDoUpdate({ target: runners.companyId, set: { toolchain: runnerToolchain } });
+    const { worker } = await workers.register({ name: "Outdated", companyIds: [ctx.companyId], slots: 2, checkThreads: null, checkMemoryMb: null, enabled: true });
+    await workers.touch(worker.id, {
+      imageVersion: "1",
+      toolchain: { fingerprint: "b".repeat(64), tools: { node: "20.19.0", pnpm: "10.28.0" } },
+      features: ["check-jobs", BUNDLE_FEATURE],
+    });
+    const release = workers.connect(worker.id, () => true, () => {}, ["check-jobs", BUNDLE_FEATURE]);
+    try {
+      const b = await brief();
+      expect(b).toMatch(/- Worker Outdated: all checks · on · online \(not taking checks: Out of date: its tools differ from your runner's \(node 20\.19\.0 here, 22\.24\.0 on your runner\)/);
+    } finally {
+      release();
+    }
   });
 });
 

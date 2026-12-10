@@ -14,7 +14,7 @@ import { expectRestart } from "./runner-restarts.js";
 import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
 import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
-import { updateHoldHistory } from "./update-hold-history.js";
+import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
@@ -397,13 +397,34 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     const since = h.wrapSince;
     if (!since) return;
     try {
-      const view = h.kind === "wrapup" ? tieView(h.tie, since, { liftsAt: new Date(Date.parse(since) + STANDALONE_WRAPUP_MS).toISOString() }) : tieView(h.tie, since, { swapping: true });
-      const runs = (await liveWorkRuns(db, since, wrapAsked(h))).length;
-      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)));
       // BOS-2933: a wrap-up pressed during a runner update joins that hold with no tie of its own; it is tied to the swap.
       await history.event(h.since, h.kind !== "wrapup" && !h.tie ? "Wrap-up tied to: the runner update (swapping)" : wrapTieWords(h.tie));
+      await noteWrapBanner(h);
+    } catch (err) {
+      deps.log?.(`wrap-up record failed: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * BOS-4043: records the banner's exact words again whenever they differ from every line already kept. The words carry
+   * "Waiting for N runs to finish", and the figure used to be written once, when the wrap-up started: on 9 Dec the record
+   * read "Waiting for 3 runs to finish" from 13:27 to 14:00 although the last run had ended at 13:31. Each pass of the
+   * drain calls this, so the record follows the count down and the line that drops the sentence shows when the runs ended.
+   * Never throws.
+   */
+  async function noteWrapBanner(h: Hold) {
+    const since = h.wrapSince;
+    if (!since) return;
+    try {
+      const view = h.kind === "wrapup" ? tieView(h.tie, since, { liftsAt: new Date(Date.parse(since) + STANDALONE_WRAPUP_MS).toISOString(), auto: h.auto && !h.ownerPressedAt ? h.auto : null }) : tieView(h.tie, since, { swapping: true });
+      const runs = (await liveWorkRuns(db, since, wrapAsked(h))).length;
+      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), 0, now().getTime());
       // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
-      await history.event(h.since, `Wrap-up banner said: ${words.banner}`);
+      // The record keeps 300 characters a line and the run count is the banner's last sentence, so a long banner is cut in
+      // the middle, never at the count (a cut there would make every count read the same and none be kept).
+      const line = `Wrap-up banner said: ${words.banner}`;
+      const tail = / Waiting for [^.]* to finish\.$/.exec(line)?.[0] ?? "";
+      await history.event(h.since, line.length > HOLD_EVENT_TEXT_MAX && tail ? `${line.slice(0, HOLD_EVENT_TEXT_MAX - tail.length - 1)}…${tail}` : line);
     } catch (err) {
       deps.log?.(`wrap-up record failed: ${(err as Error).message}`);
     }
@@ -1109,6 +1130,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           }
           h = next;
         }
+        // BOS-4043: the record follows the banner's run count down (a no-op while the words are the same).
+        await noteWrapBanner(h);
         if (h.auto) {
           // BOS-2786: Boss Man's own wrap-up gives up when its runner update is still only queued well after the trial.
           if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN)) return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end` });
@@ -1127,6 +1150,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       h = (await getHold(db)) ?? h;
       if (h.wrapSince) await tell(WRAP_UP_DURING_UPDATE, h, "wrapTold");
       h = (await getHold(db)) ?? h;
+      if (h.wrapSince) await noteWrapBanner(h); // BOS-4043: same as the wrap-up branch above
       // Merge in the run -> told map from this pass, so the hold saved at the end of the pass keeps them.
       h = { ...h, startTold };
 

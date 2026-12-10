@@ -273,7 +273,9 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       // BOS-3542: the gate's own check of this merge passed, and GitHub still has not finished: only this long more, whatever
       // was retried, so a stale "running" run can't hold the seat for the rest of the ceiling.
       if (stop.ownPassedAt !== undefined && Date.now() - stop.ownPassedAt >= ciAfterGatePassMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
-      if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
+      // BOS-4011: a re-run of a cancelled run restarts the count too (BOS-3670: a re-run started 53 minutes in was bounced at
+      // 90 minutes from the first push, with its own jobs 37 minutes in).
+      if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0, rerunAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();
       await sleep(deps.timing.pollMs);

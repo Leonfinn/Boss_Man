@@ -52,7 +52,7 @@ function stub() {
   return { answers };
 }
 
-const gotIt = () => screen.getByRole("button", { name: "Got it, recommended" }) as HTMLButtonElement;
+const gotIt = () => screen.getByRole("button", { name: "Got it Recommended" }) as HTMLButtonElement;
 const ask = () => screen.getByRole("button", { name: "Ask a question" }) as HTMLButtonElement;
 
 describe("a finished-report card (BOS-3865)", () => {
@@ -132,7 +132,7 @@ describe("a needs-note question option (BOS-3865 acceptance)", () => {
     fireEvent.change(screen.getByLabelText(/Type your question/), { target: { value: "Which check was retried?" } });
     expect(askBtn.disabled).toBe(false);
     // Got it needs nothing in the box.
-    const gotItBtn = screen.getByRole("button", { name: "Got it, recommended" }) as HTMLButtonElement;
+    const gotItBtn = screen.getByRole("button", { name: "Got it Recommended" }) as HTMLButtonElement;
     expect(gotItBtn.disabled).toBe(false);
     fireEvent.click(gotItBtn);
     await waitFor(() => expect(s.answers).toHaveLength(1));

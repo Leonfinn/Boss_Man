@@ -147,13 +147,16 @@ export function RightNow({ lines, paused, companyId, loading, onResume }: { line
       <ul className="dash-lines">
         {(lines ?? (["runner", "merges", "usage", "update"] as const).map((key) => ({ key, tone: "unknown" as const, symbol: "…", state: `${RIGHT_NOW_NAME[key]}: checking…`, pill: `${RIGHT_NOW_NAME[key]}…`, text: "", href: "#", linkText: "" }))).map((l) => (
           <li key={l.key} className={`dash-line tone-${l.tone}`}>
-            <a className="dash-line-link" href={l.href} aria-label={l.text ? `${l.state}. ${l.text} ${refreshNote(l.key)} Open ${l.linkText}.` : `${l.state} ${refreshNote(l.key)}`}>
+            {/* BOS-3906 (WCAG 2.5.3): no aria-label, so the spoken name is the words on screen in their order;
+                the hidden "Open X." says where the link goes without replacing them. */}
+            <a className="dash-line-link" href={l.href}>
               <span className="dash-sym" aria-hidden="true">{l.symbol}</span>
               <span className="dash-line-text">
                 <strong className="dash-state">{l.state}</strong>
                 <span className="dash-pill" aria-hidden="true">{l.pill}</span>
                 {l.text && <span className="dash-sentence">{l.text}</span>}
                 <span className="dash-refresh">{("refresh" in l && l.refresh) || refreshNote(l.key)}</span>
+                {l.linkText && <span className="sr-only"> Open {l.linkText}.</span>}
               </span>
             </a>
           </li>
