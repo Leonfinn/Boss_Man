@@ -225,8 +225,11 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   # A test may read through a helper in its test folder, at any depth (screen-inventory.test.ts imports screen-scan.ts): the helper
   # counts too, and so does a helper that only imports a reading helper, until no new one turns up.
   cands="$(find "$d/test" -name node_modules -prune -o -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.mts' -o -name '*.js' -o -name '*.mjs' \) ! -name '*.test.*' -print 2>/dev/null)" || cands=""
+  # BOS-4007: no helper files at all leaves $cands empty, and grep with no file reads stdin: in a terminal (a PTY) that never ends.
+  # So the call is skipped on an empty list, and stdin is /dev/null in case a list turns up empty some other way.
+  helpers=""
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-  helpers=" $({ grep -lE "$whole_repo_read" $cands 2>/dev/null || true; } | { xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true; } | tr '\n' ' ')"
+  [ -z "$cands" ] || helpers=" $({ grep -lE "$whole_repo_read" $cands </dev/null 2>/dev/null || true; } | { xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true; } | tr '\n' ' ')"
   while :; do
     new=""
     for f in $cands; do
@@ -240,13 +243,13 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   done
   # shellcheck disable=SC2086
   want="$({
-    { grep -lE "$whole_repo_read" $all 2>/dev/null || true; } | xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true
+    { grep -lE "$whole_repo_read" $all </dev/null 2>/dev/null || true; } | xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true
     for t in $all; do
       for h in $helpers; do
         if whole_repo_imports "$t" "$h"; then echo "$t"; break; fi
       done
     done
-    [ "$d" != apps/web ] || grep -lE "$whole_repo_browser" $all 2>/dev/null || true
+    [ "$d" != apps/web ] || grep -lE "$whole_repo_browser" $all </dev/null 2>/dev/null || true
   } | sort -u)"
   for t in $want; do
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
@@ -257,7 +260,7 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
       case " ${touched[*]-} " in *" $p "*) out="$out$t"$'\n'; continue 2 ;; esac
     done
     # shellcheck disable=SC2086
-    if [ -n "$wr_outside" ] && grep -qF -f <(printf '%s\n' "$wr_outside") $closure 2>/dev/null; then out="$out$t"$'\n'; fi
+    if [ -n "$wr_outside" ] && [ -n "$closure" ] && grep -qF -f <(printf '%s\n' "$wr_outside") $closure </dev/null 2>/dev/null; then out="$out$t"$'\n'; fi
   done
   printf '%s' "$out" | sed "s#^$d/##"
   return 0
