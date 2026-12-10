@@ -28,9 +28,11 @@ if (role === "leaf") {
   setInterval(() => keep.length && keep[0]++, 60_000);
 } else if (role === "mid") {
   const leaf = spawn(process.execPath, [self, "leaf"], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  // FAKE_MID_EXIT_MS holds mid a while after the leaf is up, as a slow machine may (GitHub's did): until mid is gone the leaf is
+  // still a descendant of the agent, so the tests must wait for it to be orphaned before they mean anything.
   leaf.stdout.once("data", (d) => {
     process.stdout.write(d);
-    process.exit(0);
+    setTimeout(() => process.exit(0), Number(process.env.FAKE_MID_EXIT_MS ?? 0));
   });
 } else {
   const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");

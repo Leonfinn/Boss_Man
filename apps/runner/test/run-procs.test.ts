@@ -81,6 +81,9 @@ async function startRun(m: SessionManager, runId: string, pidsFile: string) {
   // The case under test: the command is in a group of its own and is no child of the agent.
   expect(pgrpOf(leaf)).not.toBe(root);
   expect(parseStatRow(leaf, readFileSync(`/proc/${leaf}/stat`, "utf8"))!.ppid).not.toBe(root);
+  // ...and its parent ("mid") has exited, so the group rule (group plus descendants) no longer reaches it. Until then the leaf
+  // is mid's child and mid the agent's, which made the memory test's two figures equal on GitHub's slower machine.
+  await waitFor(`run ${runId}'s command to be orphaned`, () => !new RunProcs().owners([{ pid: root, mark: null }]).has(leaf));
   return { leaf, root };
 }
 
@@ -176,7 +179,8 @@ describe("stopping a run (BOS-4084)", () => {
 describe("a run's memory and CPU figures (BOS-4084)", () => {
   it("include a command in a session of its own, which the group alone counts nowhere", async () => {
     const file = pidsFile();
-    const { m } = manager({ FAKE_CHILD_PIDS: file, FAKE_CHILD_MB: "200", FAKE_CHILD_CPU_MS: "800" });
+    // FAKE_MID_EXIT_MS: mid lingers after the leaf is up, as on GitHub's machine, so the wait for the orphaning is exercised.
+    const { m } = manager({ FAKE_CHILD_PIDS: file, FAKE_CHILD_MB: "200", FAKE_CHILD_CPU_MS: "800", FAKE_MID_EXIT_MS: "1500" });
     try {
       const { root } = await startRun(m, "run-a", file);
       const sum = (rows: Array<{ pgrp: number; anonBytes: number }>) => rows.filter((r) => r.pgrp === root).reduce((n, r) => n + r.anonBytes, 0);
