@@ -117,7 +117,16 @@ describe("Checks in Settings", () => {
   it("BOS-4032: a launcher that shares the machine: no single runner size, no 'not a share of it' warning, each company's size in the line", async () => {
     const memoryLine = "All runners together: 27 GB of this 39.1 GB machine; 5.9 GB kept for the server and database. Each company's runner: boss-man-co 15 GB, holidayhours 6 GB, stainbeck-homelab 6 GB.";
     const runner = { slots: 1, memoryBytes: 25 * 1024 ** 3, reason: null, pending: 0, applying: false, runnerCount: 3, shared: true, memoryLine };
-    stubFetchByUrl({ "/api/settings/check-queue": { ...view, runner } });
+    // Every request the panel makes, each with its own shape (stubFetchByUrl fails the test on any it can't answer).
+    const others = {
+      "/api/companies": [],
+      "/api/host-facts": { hostName: null, reportedAt: null, ownerFacts: [], facts: {} },
+      "/api/settings/check-workers/stats": [],
+      "/api/settings/check-workers/line": { days: [], kinds: [], busiestHours: [], waitingNow: 0, oldestWaitSeconds: null, timeZone: "UTC" },
+      "/api/settings/wait-for-ci": { on: false },
+      "/api/settings/merge-carry": { on: false, turnMinutes: 30 },
+    };
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner } });
     render(<CheckQueueSetting />);
     const line = await screen.findByTestId("check-runner-limit");
     expect(line.textContent).toContain("each company's runner has its own memory limit");
@@ -127,7 +136,7 @@ describe("Checks in Settings", () => {
     expect(screen.queryByTestId("check-runner-shared-host")).toBeNull();
     cleanup();
     // A launcher from before: the old warning about runners sized from the whole machine stays.
-    stubFetchByUrl({ "/api/settings/check-queue": { ...view, runner: { ...runner, shared: false } } });
+    stubFetchByUrl({ ...others, "/api/settings/check-queue": { ...view, runner: { ...runner, shared: false } } });
     render(<CheckQueueSetting />);
     expect((await screen.findByTestId("check-runner-shared-host")).textContent).toContain("not a share of it");
   });
