@@ -507,19 +507,36 @@ describe("check queue", () => {
     });
 
     // BOS-1938 (the two tests BOS-1923's review noted as missing): complete() saves the step times, pruneLogs clears them after 14 days.
-    it("saves the step times and whether the full check ran, and pruneLogs clears the times after 14 days", async () => {
+    // BOS-4026: complete() also saves per-file squeeze results and pruneLogs clears them after 14 days.
+    it("saves the step times, squeeze results and whether the full check ran, and pruneLogs clears them after 14 days", async () => {
       const s = await setup();
       const j = (await s.req({ tree: "st1", kind: "pre_review", scope: "quick" })).job;
       await s.q.claimNext(null);
-      await s.q.complete(j.id, { commit: j.commit, exitCode: 0, logTail: "", runnerId: null, stages: [{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }], ranFull: true }, T(0));
+      await s.q.complete(
+        j.id,
+        {
+          commit: j.commit,
+          exitCode: 0,
+          logTail: "",
+          runnerId: null,
+          stages: [{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }],
+          squeeze: [{ file: "apps/server/test/a.test.ts", result: "pass" }, { file: "apps/server/test/b.test.ts", result: "failed" }],
+          ranFull: true,
+        },
+        T(0),
+      );
       const [saved] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
       expect(JSON.parse(saved!.stages!)).toEqual([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]);
+      expect(JSON.parse(saved!.squeeze!)).toEqual([{ file: "apps/server/test/a.test.ts", result: "pass" }, { file: "apps/server/test/b.test.ts", result: "failed" }]);
       expect(saved!.ranFull).toBe(true);
       await s.q.pruneLogs(new Date(T(0).getTime() + 13 * 86_400_000));
-      expect((await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.stages).not.toBeNull();
+      const [day13] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
+      expect(day13!.stages).not.toBeNull();
+      expect(day13!.squeeze).not.toBeNull();
       await s.q.pruneLogs(new Date(T(0).getTime() + 15 * 86_400_000));
       const [pruned] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, j.id));
       expect(pruned!.stages).toBeNull();
+      expect(pruned!.squeeze).toBeNull();
       expect(pruned!.ranFull).toBe(true);
       await s.close();
     });

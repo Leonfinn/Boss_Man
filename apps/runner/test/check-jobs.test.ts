@@ -52,6 +52,30 @@ describe("CheckJobs", () => {
     expect(done.tail).toContain("FAIL  step");
   });
 
+  it("forwards per-file squeeze results on check.done and omits squeeze when empty (BOS-4026)", async () => {
+    const f = fake();
+    f.jobs.run({ jobId: J, projectId: P, commit: "abc1234", command: "x" });
+    f.finish({
+      ok: true,
+      exitCode: 0,
+      timedOut: false,
+      output: "all green",
+      ms: 5,
+      stages: [{ name: "squeeze report", seconds: 45 }],
+      ranFull: false,
+      squeeze: [
+        { file: "apps/server/test/ok.test.ts", result: "pass" },
+        { file: "apps/server/test/flaky.test.ts", result: "failed" },
+      ],
+    } as never);
+    await tick();
+    const done = f.sent.find((m) => m.type === "check.done") as Extract<RunnerMessage, { type: "check.done" }>;
+    expect(done.squeeze).toEqual([
+      { file: "apps/server/test/ok.test.ts", result: "pass" },
+      { file: "apps/server/test/flaky.test.ts", result: "failed" },
+    ]);
+  });
+
   it("marks only a pre-review job BOSSMAN_PRE_REVIEW_CHECK, so a merge job or a kind-less one stays strict (BOS-2977)", () => {
     const envs: Array<Record<string, string> | undefined> = [];
     const ws = { runCommitCheck: (_s: unknown, _c: string, _t: number, hooks: { limitsEnv?: Record<string, string> }) => (envs.push(hooks.limitsEnv), new Promise<never>(() => {})) };
