@@ -56,13 +56,20 @@
       start(full);
     }
 
+    // The button always tells the loop's real state: refresh() reads loop.paused rather than guessing "playing" after
+    // asking the loop to start, so a browser that refuses to play (a codec it cannot decode) leaves the button on
+    // "Play" instead of a false "Pause".
+    function refresh() {
+      setPaused(loop.paused || loop.ended);
+    }
+
     function showLoop() {
       if (play) play.hidden = true;
       if (still) still.hidden = true;
       loop.hidden = false;
       pause.hidden = false;
-      setPaused(false);
       start(loop);
+      refresh();
       // The Play button just hid itself: move the keyboard user to the control that now has the job.
       pause.focus();
     }
@@ -71,11 +78,11 @@
       // One control does both jobs: it stops the loop in place and starts it again, so focus never leaves it.
       if (loop.paused || loop.ended) {
         start(loop);
-        setPaused(false);
+        refresh();
         return;
       }
       loop.pause();
-      setPaused(true);
+      refresh();
     }
 
     watch.addEventListener("click", showFull);
@@ -91,7 +98,7 @@
       setPaused(true);
     });
 
-    setPaused(false);
+    refresh();
 
     if (reduced) {
       // No autoplay at all: the still and its play button stand in until the person asks for the loop. The pause
@@ -107,7 +114,7 @@
       pause.hidden = false;
       if (still) still.hidden = true;
       // Some browsers refuse autoplay of a muted loop in some conditions; the button above it starts it then.
-      if (loop.paused) setPaused(true);
+      refresh();
     }
   });
 })();

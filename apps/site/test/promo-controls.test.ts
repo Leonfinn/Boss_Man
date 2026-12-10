@@ -221,20 +221,41 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
           expect(st.pausedMarker).toBeNull();
         }
       };
+      // After a key, the loop's own play/pause event drives the button, so re-read until the two agree (or give up
+      // after ~1s and let expectAgrees report the true mismatch). start() resolves asynchronously when a codec plays.
+      const waitAgrees = async () => {
+        for (let i = 0; i < 20; i++) {
+          const st = await state();
+          const agrees =
+            st.loopPaused
+              ? st.visibleText === "Play" && st.label === "Play the silent loop"
+              : st.visibleText === "Pause" && st.label === "Pause the silent loop";
+          if (agrees) return st;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return state();
+      };
+      s = await waitAgrees();
       expectAgrees(s);
-      // Keyboard: focus the pause control and press Enter. It flips the loop the other way (stops a running loop, or
-      // starts a stopped one), the visible text and accessible name follow the loop, and focus stays on the control.
+      // Keyboard: focus the pause control and press Enter. It asks the loop to move the other way and the visible text
+      // and accessible name follow the loop's real state, with focus kept on the control. Headless Chromium may
+      // refuse the loop's codec, so a paused loop cannot always be started: in that case Enter leaves it paused and
+      // the button truthfully still reads "Play". So don't require a flip; require the button to agree with the loop
+      // and focus to stay. When the codec does play, Enter stops the running loop (the WCAG 2.2.2 case) and the
+      // button becomes "Play"; a stopped loop that can play starts again and the button becomes "Pause".
       await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
       const before = s.loopPaused;
       await page.keyboard.press("Enter");
-      s = await state();
-      expect(s.loopPaused).toBe(!before);
+      s = await waitAgrees();
+      if (!before) {
+        // It was moving: stopping never needs a codec, so the loop must now be paused and the button must say "Play".
+        expect(s.loopPaused).toBe(true);
+      }
       expectAgrees(s);
       expect(s.hasFocus).toBe(true);
-      // Space flips it back and the visible text and name follow again.
+      // Space flips it back the other way when the loop can play; the button always agrees with the loop, focus stays.
       await page.keyboard.press(" ");
-      s = await state();
-      expect(s.loopPaused).toBe(before);
+      s = await waitAgrees();
       expectAgrees(s);
       expect(s.hasFocus).toBe(true);
     } finally {
@@ -262,16 +283,18 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
           activeClass: (document.activeElement as HTMLElement | null)?.className ?? "",
           pauseHidden: save.hidden,
           pauseText: (save.querySelector(".promo-pause-text") as HTMLElement | null)?.textContent?.trim() ?? "",
+          loopPaused: loop.paused,
           loopHidden: loop.hidden,
           loopShown: getComputedStyle(loop).display !== "none",
         };
       });
-      // The loop is drawn (not hidden by CSS), the Pause control shows as "Pause", and focus landed on it (not at the
-      // top of the page).
+      // The loop is drawn (not hidden by CSS), the Pause control shows, and focus landed on it (not at the top of the
+      // page). The control's text follows the loop's real state: headless Chromium may refuse the loop's codec, so a
+      // loop that could not start truthfully reads "Play", never a false "Pause".
       expect(after.loopHidden).toBe(false);
       expect(after.loopShown).toBe(true);
       expect(after.pauseHidden).toBe(false);
-      expect(after.pauseText).toBe("Pause");
+      expect(after.pauseText).toBe(after.loopPaused ? "Play" : "Pause");
       expect(after.activeClass).toContain("promo-pause");
     } finally {
       await context.close();
