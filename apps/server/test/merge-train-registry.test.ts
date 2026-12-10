@@ -126,18 +126,22 @@ describe("frontWaiting: moving a waiting ticket to the front of the line", () =>
     expect(frontWaiting("unknown")).toBe(false);
   });
 
-  it("puts an urgent ticket (already tier 0) that waits behind an older one next in line", () => {
-    const { train } = trainFor(P, 1);
-    train.join("head", { priority: 1, place: 1 });
-    train.join("old", { priority: 1, place: 2 });
-    train.join("urgent", { priority: 0, place: 5 });
-    train.seated("head");
-    // Urgent is already tier 0 but joined later: it waits behind the older ordinary ticket.
-    expect(trainView(P)!.waiting).toEqual(["old", "urgent"]);
+  it("puts an urgent ticket (already tier 0) that waits behind an older tier-0 one next in line", () => {
+    // A full line: the two seats are taken, so the two waiters below are not admitted.
+    const { train } = trainFor(P, 2);
+    train.join("seat1", { priority: 1, place: 1 });
+    train.join("seat2", { priority: 1, place: 2 });
+    // BOS-3859: the urgent ticket waited behind an older ticket that was also tier 0 (a fix, or another urgent one).
+    train.join("fix", { priority: 0, place: 3 });
+    train.join("urgent", { priority: 0, place: 4 });
+    expect(train.seated("seat1")).toBe(true);
+    expect(train.seated("seat2")).toBe(true);
+    // Both waiters are tier 0, so the tier-only raise changes nothing and the urgent one stays behind the older fix.
+    expect(trainView(P)!.waiting).toEqual(["fix", "urgent"]);
     expect(retierWaiting(P, "urgent", 0)).toBe(false);
 
     expect(frontWaiting("urgent")).toBe(true);
-    expect(trainView(P)!.waiting).toEqual(["urgent", "old"]);
+    expect(trainView(P)!.waiting).toEqual(["urgent", "fix"]);
     // A second move leaves it alone: it is already first.
     expect(frontWaiting("urgent")).toBe(false);
   });
