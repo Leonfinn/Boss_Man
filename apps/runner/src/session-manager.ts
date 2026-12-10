@@ -1475,8 +1475,8 @@ export class SessionManager {
             toolCalls.set(id, { rawInput: isEmpty(u.rawInput) ? prev.rawInput : u.rawInput, text: text || prev.text });
             if (toolCalls.size > 200) toolCalls.delete(toolCalls.keys().next().value!);
           }
-          // A failed call whose output says the permission was refused: the server logs it with the run and ticket (BOS-306).
-          const refused = u.status === "failed" && /User refused permission/i.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : ""));
+          // A failed call whose output says the permission was refused (Claude Code, OpenCode 1.19.x, OpenCode 2.5.x): the server logs it with the run and ticket (BOS-306, BOS-4079).
+          const refused = u.status === "failed" && /User refused permission|The user rejected permission to use this specific tool call|The user declined this tool call/i.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : ""));
           // The Thinking trace (BOS-1368): a short input and a short result so the server can record the step.
           // Clipped here, never raw: a tool call can carry a whole file or a command's output. Redacted
           // here too, before it leaves the runner: the server stores every run.update whole in
