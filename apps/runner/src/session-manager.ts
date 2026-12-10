@@ -396,6 +396,8 @@ type RunState = {
   agentKind: string;
   sessionId: string | null;
   cancel: () => void;
+  /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
+  end?: (error: string) => void;
   pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
   /** Owner or CEO messages waiting to be sent as the next prompt (R37). */
   queued: string[];
@@ -590,6 +592,25 @@ export class SessionManager {
     return new Map([...this.runs.entries()].flatMap(([runId, r]) => (r.child.pid ? [[r.child.pid, runId] as [number, string]] : [])));
   }
 
+  /**
+   * BOS-4032: ends a run whose programs went over the per-agent memory ceiling (run-mem-guard.ts). The whole group is killed at
+   * once (no 5 s grace: it may be growing by gigabytes a second), then the run ends with the plain reason. False if it is gone.
+   */
+  stopForMemory(runId: string, error: string): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    if (run.child.pid) {
+      try {
+        process.kill(-run.child.pid, "SIGKILL");
+      } catch {
+        /* the group is already gone */
+      }
+    }
+    if (run.end) run.end(error);
+    else killGroup(run.child, 0);
+    return true;
+  }
+
   /** Ends every run's process group, e.g. when the runner shuts down. */
   shutdown() {
     for (const run of this.runs.values()) killGroup(run.child, 2000);
@@ -608,6 +629,8 @@ export class SessionManager {
 
   private starting = new Set<string>();
   private cancelledEarly = new Set<string>();
+  /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
+  private oomScoreRefused = false;
 
   handle(command: RunnerCommand) {
     switch (command.type) {
@@ -1397,6 +1420,21 @@ export class SessionManager {
     // kills the whole group.
     const noCore = withoutCoreDumps(launch);
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
+    // keeps every other run going; its children inherit the score. Best effort only: the kernel allows it, but Docker's default
+    // AppArmor profile (Debian, Ubuntu, Proxmox, TrueNAS hosts) refuses the write (infra review, 10 Dec 2026: EACCES on a live
+    // runner). The guard that counts on every host is the per-agent memory ceiling (run-mem-guard.ts), set below the runner's limit.
+    if (child.pid) {
+      try {
+        writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
+      } catch (err) {
+        // ENOENT: no /proc (macOS) or the process has already gone. Anything else is the host refusing it: said once per runner.
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" && (err as NodeJS.ErrnoException)?.code !== "ESRCH" && !this.oomScoreRefused) {
+          this.oomScoreRefused = true;
+          this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${(err as NodeJS.ErrnoException)?.code ?? String(err)}); the per-agent memory ceiling still applies`);
+        }
+      }
+    }
     let stderr = "";
     child.stderr?.on("data", (d) => {
       stderr = (stderr + String(d)).slice(-4000);
@@ -1598,6 +1636,7 @@ export class SessionManager {
       dropTmp();
       dropMcp();
     };
+    state.end = (error) => finish(null, error);
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.
