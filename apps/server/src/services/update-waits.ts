@@ -13,6 +13,7 @@
 // update-waits-guard.test.ts fails when a kind is missing, has no end or no words, or waits for what it does not block.
 // Adding a hold or wait means adding a kind here: `WAIT_RULES` is a Record over `WaitKind`, so a kind with no rule does
 // not compile, and scripts/check-guards.sh keeps the hold readers in the few files that know about this table.
+import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
@@ -270,4 +271,30 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   }
   if (opts.landingSince) out.push(describeWait("runner-landing", opts.landingSince, opts.landingNames?.length ? opts.landingNames.join(", ") : undefined));
   return out;
+}
+
+/** Stored floor per work class: whether an update hold blocked it on the last pass, and when it was last held or ended (BOS-3937). */
+export const UPDATE_HOLD_FLOOR_KEY = (cls: WorkClass) => `update_hold_floor:${cls}`;
+
+/**
+ * BOS-3937: records when an update hold blocking `cls` was last on and when it ended, in `settings` (no in-memory state,
+ * so a server restart or takeover keeps the floor). Returns `floor` (when the hold ended, or `at` while held, or null if
+ * no hold has been seen) and `justEnded` on the first pass after a hold lifts.
+ */
+export async function trackUpdateHoldFloor(db: Db, cls: WorkClass, heldNow: boolean, at: Date): Promise<{ floor: Date | null; justEnded: boolean }> {
+  const key = UPDATE_HOLD_FLOOR_KEY(cls);
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
+  const prev = row?.value as { held?: boolean; at?: string } | undefined;
+  if (heldNow) {
+    const value = { held: true, at: at.toISOString() };
+    await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return { floor: at, justEnded: false };
+  }
+  if (prev?.held) {
+    const value = { held: false, at: at.toISOString() };
+    await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return { floor: at, justEnded: true };
+  }
+  const ms = prev?.at ? Date.parse(prev.at) : NaN;
+  return { floor: Number.isFinite(ms) ? new Date(ms) : null, justEnded: false };
 }

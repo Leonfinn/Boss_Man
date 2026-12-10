@@ -1573,8 +1573,15 @@
     {
       "idx": 243,
       "version": "7",
-      "when": 1796734466320,
-      "tag": "0243_watch_outside",
+      "when": 1796731116809,
+      "tag": "0243_remerge_pending_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 244,
+      "version": "7",
+      "when": 1796944068192,
+      "tag": "0244_watch_outside",
       "breakpoints": true
     }
   ]

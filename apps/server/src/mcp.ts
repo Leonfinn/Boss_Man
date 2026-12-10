@@ -102,6 +102,10 @@ export { TREE_REASON, TREE_ROOT_LINE };
 
 export async function issueRunToken(db: Db, scope: Scope, ttlHours = 12): Promise<string> {
   const token = `bm_run_${randomBytes(32).toString("base64url")}`;
+  // Test seam (BOS-4018): the test setup gives a made-up run id a live run row first, so most tests' tokens pass the
+  // BOS-513 run-row check. It is a globalThis hook, not a vi.mock, so it also holds when the check lane shares a process
+  // between test files (vitest's `isolate: false`), where a setup file's vi.mock is not re-applied to later files.
+  await (globalThis as { __bossmanBeforeIssueRunToken?: (db: Db, scope: Scope) => Promise<void> }).__bossmanBeforeIssueRunToken?.(db, scope);
   await db.insert(runTokens).values({ tokenHash: hashToken(token), runId: scope.runId, companyId: scope.companyId, agentId: scope.agentId, expiresAt: new Date(Date.now() + ttlHours * 3_600_000) });
   return token;
 }
@@ -682,7 +686,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const settle = blocksTicketId ? await afterMergeCardNote(db, blocksTicketId, question, options, criterionIndexes) : "";
       const recordNote = recordAnswer?.kind === "stale" ? recordAnswer.message : recordAnswer ? `Raised with stillNeeded, though Boss Man's record answers it: ${recordAnswer.line}. The card carries that line at its head.` : "";
       const extra = `${skipped.length ? `\n\n${skipped.join("\n")}` : ""}${settle ? `\n\n${settle}` : ""}${links ? `\n\n${links}` : ""}${unmarkedGoLive ? `\n\n${unmarkedGoLive}` : ""}${askNotes ? `\n\n${askNotes}` : ""}${recordNote ? `\n\n${recordNote}` : ""}`;
-      if (d.withCeo) return text(`Decision ${d.id} went to the CEO first, because it needs none of the owner's hands, money, secrets or sign-off. If the CEO doesn't settle it within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it reaches the owner. ${OWNER_HANDS_HINT} You'll be woken with the answer; don't wait in this turn.${extra}`);
+      if (d.withCeo) return text(`Decision ${d.id} went to the CEO first, because it needs none of the owner's hands, money, secrets or sign-off. If the CEO doesn't settle it within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it reaches the owner. ${OWNER_HANDS_HINT}${criterionIndexes?.length ? " The CEO's answer is a reading and records no verdict on the criterion: you report it yourself once you are woken. Only the owner's own answer records one." : ""} You'll be woken with the answer; don't wait in this turn.${extra}`);
       return text(`Decision ${d.id} is in the owner's queue. You'll be woken with the answer; don't wait in this turn.${extra}`);
     },
   );
@@ -2029,8 +2033,8 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {
-      void transport.close();
-      void server.close();
+      void transport.close().catch(() => undefined); // BOS-4031: a closing session never ends the process
+      void server.close().catch(() => undefined);
     });
     await server.connect(transport);
     await transport.handleRequest(req.raw, reply.raw, req.body);
