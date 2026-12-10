@@ -3,7 +3,9 @@ import { api, ApiError } from "../api";
 import { art } from "../brand";
 
 /** First run creates the one owner account; after that it's a login. */
-export function Auth({ firstRun, onDone }: { firstRun: boolean; onDone: (username: string) => void }) {
+export function Auth({ firstRun: firstRunProp, onDone }: { firstRun: boolean; onDone: (username: string) => void }) {
+  const [signIn, setSignIn] = useState(false);
+  const firstRun = firstRunProp && !signIn;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
@@ -32,10 +34,12 @@ export function Auth({ firstRun, onDone }: { firstRun: boolean; onDone: (usernam
           ? "Wrong username or password."
           : status === 429
             ? (err as ApiError).message
-            : status === 400
+            : status === 400 && !(err as ApiError).sentByServer
               ? "The password needs at least 12 characters."
               : (err as Error).message,
       );
+      // An owner account exists already: offer the sign-in form instead of a dead end.
+      if (err instanceof ApiError && err.code === "already_set_up") setSignIn(true);
     } finally {
       setBusy(false);
     }

@@ -166,8 +166,10 @@ export type OwnerOnlyKind = (typeof OWNER_ONLY_KINDS)[number];
 
 /**
  * Where an agent's raise_decision card goes (BOS-1318), by structure only. "owner" unless nothing about the
- * card needs the owner: no ownerOnly kind, no steps, not ownerMustDo, not an add-on setup, not an after-merge
- * check, raised by an agent that is not the CEO, and a CEO that can take it.
+ * card needs the owner: no ownerOnly kind, no steps, not ownerMustDo, not an add-on setup, raised by an agent that
+ * is not the CEO, and a CEO that can take it. A card naming an after-merge criterion (BOS-3922) is no exception:
+ * with none of those it goes to the CEO first, who answers with the reading or passes it on; only the owner's own
+ * answer records a verdict on the criterion.
  */
 export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean }): { tier: "owner" | "ceo"; why: string } {
   if (c.ownerOnly) return { tier: "owner", why: `owner-only: ${c.ownerOnly}` };
@@ -177,7 +179,9 @@ export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boo
   if (c.recordSays && !c.criterionIndexes?.length && c.raiserRole !== null && c.raiserRole !== "ceo" && c.ceoAvailable) return { tier: "ceo", why: "Boss Man's record already has a value for what it asks" };
   if (c.ownerMustDo || c.steps?.length) return { tier: "owner", why: "the owner has steps to do" };
   if (c.setsUp) return { tier: "owner", why: "an add-on setup card" };
-  if (c.criterionIndexes?.length) return { tier: "owner", why: "the owner's after-merge check" };
+  // BOS-3922: a criterion card with no steps and no ownerOnly kind asks for a reading, not for the owner's hands, so it
+  // takes the last rule like any team question (the CEO first, the owner after the handover). Nothing here records a
+  // verdict: only the owner's own answer does (answer() skips recordOwnerHostChecks for a settledBy answer).
   if (c.raiserRole === null || c.raiserRole === "ceo") return { tier: "owner", why: "the CEO can't answer its own card, or no agent raised it" };
   if (!c.ceoAvailable) return { tier: "owner", why: "the CEO can't take it now" };
   return { tier: "ceo", why: "a team question goes to the CEO first" };
@@ -272,6 +276,8 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "rule_proposal",
   "goal_check",
   "feature_portal_hold",
+  // BOS-3690: a report the owner asked for is done; only they read it, and the CEO must not clear it from their queue.
+  "report_ready",
 ]);
 
 /** Files for a card, cut at whole names with a count of the rest, so a long list never looks complete. */

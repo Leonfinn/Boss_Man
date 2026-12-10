@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DEFAULT_REASON, PLAIN_REASONS, LiveState, atTime, historyTag, historyWhat, historyWaitingOn, wrapUpBannerText, plainReason, runnerProgress, updateStatus, updateWaitExtras, waitingFor, type HistoryRow, type LiveRow, type DeployWaitView, type MaintenanceView, type SelfDeployView } from "../src/pages/settings/updates";
+import { DEFAULT_REASON, PLAIN_REASONS, isReplaced, LiveState, atTime, historyTag, historyWhat, historyWaitingOn, wrapUpBannerText, plainReason, runnerProgress, updateStatus, updateWaitExtras, waitingFor, type HistoryRow, type LiveRow, type DeployWaitView, type MaintenanceView, type SelfDeployView } from "../src/pages/settings/updates";
 import { when } from "../src/pages/Runs";
 
 // The Updates panel's status box (BOS-1238, design BOS-1214): rows checked in the page's table order, first match wins.
@@ -344,6 +344,18 @@ describe("plain failure reasons", () => {
     expect(plainReason("Rolled back to abc12345: it went wrong")).toContain("switched back");
     expect(plainReason("something nobody has seen before")).toBe(DEFAULT_REASON);
     expect(plainReason(null)).toBe(DEFAULT_REASON);
+    // BOS-3773: every phrase the page matches, as the host words it now and as older history rows have it.
+    const first = "the update failed its first check (the setup page didn't answer)";
+    expect(plainReason("The new version started, but its first check failed (the setup page didn't answer). The version that was running was not touched and nothing was switched.")).toBe(first);
+    expect(plainReason("The smoke test on green failed (GET /api/setup). The live colour (blue) was not touched.")).toBe(first);
+    expect(plainReason("The new version (ab12cd34) didn't start within 5 minutes. The version that was running was not touched and nothing was switched.")).toBe("the update didn't start in time");
+    expect(plainReason("green did not come up as a standby at ab12cd34 within 300s.")).toBe("the update didn't start in time");
+    const db = "the database update failed and was undone; your data is unchanged";
+    expect(plainReason("The database update failed and was undone, so your data is unchanged. The version that was running was not touched and nothing was switched.")).toBe(db);
+    expect(plainReason("The migration failed (the database rolled it back). The live colour (blue) was not touched.")).toBe(db);
+    expect(plainReason("Rejected: the request file was damaged, so the host refused it and changed nothing. Press the update button again.")).toContain("damaged");
+    expect(plainReason("Rolled back to ab12cd34. The earlier version is running again and the one you went back from is stopped.")).toContain("switched back");
+    expect(isReplaced("Rejected: ab12cd34 is not on main any more (main is at ef56ab78), so it can't be deployed.")).toBe(true);
     expect(DEFAULT_REASON).toBe("the update stopped with an error");
   });
 
@@ -356,7 +368,7 @@ describe("plain failure reasons", () => {
       const s = updateStatus(base({ status: refusal, previousRun: real, active: { phase: "waiting", what: "Build and update runners", since: iso(-1) } }), null, null, NOW);
       expect(s.tag).toBe("Updating");
       expect(s.say).toBe(`Build and update runners, pressed ${when(iso(-1))}: waiting for the host, it checks every minute.`);
-      expect(s.more).toBe(`Previous attempt: deployed, runner aaaaaaa1, ${when(real.ended)}. Image built.`);
+      expect(s.more).toBe(`Previous attempt: went live, runner update aaaaaaa1, ${when(real.ended)}. Image built.`);
       expect(s.more).not.toMatch(/Try again/);
       expect(s.primary).toBeNull();
     });

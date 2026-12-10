@@ -13,6 +13,7 @@
 // update-waits-guard.test.ts fails when a kind is missing, has no end or no words, or waits for what it does not block.
 // Adding a hold or wait means adding a kind here: `WAIT_RULES` is a Record over `WaitKind`, so a kind with no rule does
 // not compile, and scripts/check-guards.sh keeps the hold readers in the few files that know about this table.
+import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
@@ -43,7 +44,12 @@ export type WaitRule = {
   waitsFor: WorkClass[];
   /** What the wait's hold stops from starting. Always a superset of `waitsFor` (rule a). */
   blocks: WorkClass[];
-  /** Minutes after `since` when the CEO is woken (rule d). */
+  /**
+   * BOS-3654: with "quick-check-runner" in `blocks`, how many quick checks may still run at once on the company runner
+   * under this hold (none when left out). Only for a kind that waits for no quick check, so they never stretch its wait.
+   */
+  runnerQuick?: number;
+  /** Minutes after `since` when the CEO is woken (rule d). BOS-3714: the stuck-work fault waits for `endMin`, not this. */
   expectedMin: number;
   /** Minutes after `since` when the wait ends by itself (rule b). */
   endMin: number;
@@ -61,7 +67,11 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "server-behind-runner": { forUpdate: "server", waitsFor: ["agent-run", ...ALL_CHECKS, "merge-landing"], blocks: ["agent-run", ...ALL_CHECKS, "quick-check-worker", "merge-landing"], expectedMin: 30, endMin: 70, atEnd: "go-ahead", words: "the runner update that goes first" },
   "server-host-memory": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 30, endMin: 60, atEnd: "give-up", words: "the host to have enough free memory" },
   "server-build": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the host to build and switch to the new server" },
-  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the standby window of the new server to end" },
+  // BOS-3654: the update is live, so its wait no longer counts checks and the window ends at its own time. One quick check at
+  // a time may run on the company runner: on 4 Dec the window held 3 idle slots 17:28-17:43 with 18 quick checks queued.
+  // Not in "server-quiet" (a quick check there, 1 to 18 min on 4 Dec, delays the update and the whole hold with it) nor
+  // "server-build" (the build needs the memory, BOS-420). Merges and full checks stay parked (they outlast the window).
+  "server-window": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], runnerQuick: 1, expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the new server's trial to end" },
   "server-handover": { forUpdate: "server", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 30, atEnd: "go-ahead", words: "the runner update to start" },
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
@@ -146,6 +156,7 @@ export function ruleProblems(kind: WaitKind, rule: WaitRule = WAIT_RULES[kind]):
   if (!Number.isFinite(rule.endMin) || rule.endMin <= 0) out.push(`${kind} has no end of its own`);
   if (!(rule.expectedMin < rule.endMin)) out.push(`${kind} wakes the CEO at ${rule.expectedMin} min, which is not before its end at ${rule.endMin} min`);
   if (!rule.words.trim()) out.push(`${kind} has no words for the screen`);
+  if (rule.runnerQuick && rule.waitsFor.includes("quick-check-runner")) out.push(`${kind} lets quick checks start on the company runner but waits for them to finish`);
   return out;
 }
 
@@ -260,4 +271,30 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   }
   if (opts.landingSince) out.push(describeWait("runner-landing", opts.landingSince, opts.landingNames?.length ? opts.landingNames.join(", ") : undefined));
   return out;
+}
+
+/** Stored floor per work class: whether an update hold blocked it on the last pass, and when it was last held or ended (BOS-3937). */
+export const UPDATE_HOLD_FLOOR_KEY = (cls: WorkClass) => `update_hold_floor:${cls}`;
+
+/**
+ * BOS-3937: records when an update hold blocking `cls` was last on and when it ended, in `settings` (no in-memory state,
+ * so a server restart or takeover keeps the floor). Returns `floor` (when the hold ended, or `at` while held, or null if
+ * no hold has been seen) and `justEnded` on the first pass after a hold lifts.
+ */
+export async function trackUpdateHoldFloor(db: Db, cls: WorkClass, heldNow: boolean, at: Date): Promise<{ floor: Date | null; justEnded: boolean }> {
+  const key = UPDATE_HOLD_FLOOR_KEY(cls);
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key));
+  const prev = row?.value as { held?: boolean; at?: string } | undefined;
+  if (heldNow) {
+    const value = { held: true, at: at.toISOString() };
+    await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return { floor: at, justEnded: false };
+  }
+  if (prev?.held) {
+    const value = { held: false, at: at.toISOString() };
+    await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    return { floor: at, justEnded: true };
+  }
+  const ms = prev?.at ? Date.parse(prev.at) : NaN;
+  return { floor: Number.isFinite(ms) ? new Date(ms) : null, justEnded: false };
 }

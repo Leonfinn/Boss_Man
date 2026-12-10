@@ -5,6 +5,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { CHECK_REUSED_KIND, checkRequestService, CheckRequestError } from "../src/services/check-request.js";
+import { reusedRow } from "../src/mcp-merge-line.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -98,6 +99,25 @@ describe("request_check", () => {
       { reused: "passed", scope: "quick", outcome: "passed" },
     ]);
     expect(rows.every((r) => r.agentId === null && r.companyId === s.co)).toBe(true);
+  });
+  // BOS-3710: a request on the very tree an earlier job passed is answered from that pass, even under another commit, and it never runs.
+  it("reuses an earlier pass on an identical tree rather than queueing it (BOS-3710)", async () => {
+    const s = await setup(diff({ head: "headcommit1", tree: "same-tree" }));
+    const a = (await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).includes("queued");
+    expect(a).toBe(true);
+    const [first] = await s.db.select().from(checkJobs);
+    await s.db.update(checkJobs).set({ state: "passed" }).where(eq(checkJobs.id, first!.id));
+    // Same tree, a different commit (a rebase or an empty commit): still the same code.
+    const rebased = checkRequestService(s.db, { diff: async () => diff({ head: "headcommit2", tree: "same-tree" }) });
+    expect(await rebased.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).toMatch(/Already answered/);
+    const rows = await s.db.select().from(checkJobs);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.state).toBe("passed");
+    // The reuse is recorded for the check-line export, with repeats (the pass it came after).
+    const reuse = await s.db.select().from(activity).where(and(eq(activity.ticketId, s.ticket), eq(activity.kind, CHECK_REUSED_KIND)));
+    expect(reuse.map((r) => r.detail)).toEqual([{ reused: "passed", scope: "quick", outcome: "passed" }]);
+    const repeat = reusedRow({ ticketId: s.ticket, at: reuse[0]!.at, detail: reuse[0]!.detail as Record<string, unknown> }, 1);
+    expect(repeat).toMatchObject({ outcome: "passed", reused: "passed", repeats: 1 });
   });
   it("an urgent ticket's check gets the urgent priority (0), ahead of a normal one", async () => {
     const s = await setup();
@@ -201,18 +221,31 @@ describe("hand-in while the agent's own quick check is queued or running", () =>
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     const other = "00000000-0000-4000-8000-000000000000";
+    // Blocked so the move can't be held as "Being checked" (BOS-3943 holds an In progress ticket for any mover).
+    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, other)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result wakes the agent that asked for it, not you: nothing will wake you, so call schedule_check with waitFor { event: \"check_result\" } to be woken when it is recorded.");
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/not you: nothing will wake you, so call schedule_check/);
     // A hold's job has no requester: its result books no wake for anyone.
     await s.db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.ticketId, s.ticket));
-    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result goes to the ticket's review hold, not you: nothing will wake you, so call schedule_check with waitFor { event: \"check_result\" } to be woken when it is recorded.");
   });
-  it("still refused when the move can't be held: another mover, or a ticket not In progress", async () => {
+  it("still refused when the move can't be held: no mover, or a ticket not In progress", async () => {
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
-    expect(await s.svc.reviewRefusal(s.co, s.ticket, "00000000-0000-4000-8000-000000000000")).toMatch(/hasn't passed yet \(queued\)/);
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, null)).toMatch(/hasn't passed yet \(queued\)/);
     await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toMatch(/hasn't passed yet \(queued\)/);
+  });
+  // BOS-3943: a non-assignee (e.g. CEO) moving an In progress ticket to review is held as Being checked too, reusing a live check.
+  it("a non-assignee mover on an In progress ticket is not refused while a check is queued, and holdForReview adopts it (BOS-3943)", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    const other = "00000000-0000-4000-8000-000000000000";
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, other)).toBeNull();
+    const hold = await s.svc.holdForReview({ companyId: s.co, agentId: other, ticketId: s.ticket });
+    expect(hold.held).toBe(true);
+    const jobs = await s.db.select().from(checkJobs);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.requestedBy).toBeNull();
   });
 });

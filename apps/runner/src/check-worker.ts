@@ -11,6 +11,7 @@ import { WORKER_FEATURES, type RunnerCommand, type WorkerRepos } from "@boss-man
 import { bundleFetcher } from "./check-bundle-fetch.js";
 import { downloadCheckBundle } from "./check-bundle-http.js";
 import { CheckJobs } from "./check-jobs.js";
+import { CpuLanes } from "./cpu-lanes.js";
 import { RunnerConnection } from "./connection.js";
 import { readToolchain } from "./toolchain.js";
 import { applyCheckSlots, pnpmStoreDir, pruneStores, sandboxSelfTest } from "./fence.js";
@@ -66,6 +67,8 @@ export async function startCheckWorker(env: NodeJS.ProcessEnv = process.env) {
   Object.assign(env, storeEnv(storeDir));
   const workspaces = new Workspaces(workspacesRoot, env, coordDir, gateStore, { level: sandbox.level, pnpmStore: storeDir });
   workspaces.fenceCloneGit = sandbox.level !== "unavailable";
+  // BOS-3867: each check runs in its own lane of T CPUs, so N checks of T threads keep to N x T CPUs for normal tools, on any Docker host and with any compose file (only `cpus:` is a hard cap).
+  workspaces.cpuLanes = CpuLanes.create({ slots: checkSlots || 1, env, log });
   log(`agent fence: ${sandbox.level}; check slots: ${checkSlots}`);
   // BOS-2217: told to the server in hello, so the Checks panel can warn when the owner's settings need more than this.
   const memoryMb = machineMemoryMb();

@@ -79,7 +79,7 @@ Give each finding with the skills tool (action review_verdict): the file and the
 
 ## Edge cases
 - Big skills (hundreds of asset files): read every script and every instruction file in full, no exceptions. Type-check and count the assets and say which sample you opened. Files too big to be shown in the task are read with the skills tool (action proposal_file).
-- Updates: a new version is a full review of the new files; say what changed from the version last added.
+- Updates: a new version is a full review of every added and changed file; say what changed from the version last added. The task lists the files that are the same as the installed copy by hash (same path, same sha256, matched by Boss Man, not claimed by the proposer): they are not repeated, but they are part of the bundle and the skills tool (action proposal_file) reads any of them. Read an unchanged file when a changed file points to it (a changed SKILL.md that now tells the agent to run a script that was already there is a finding on the changed file). A file longer than one page is read in pages with offset; say in the verdict which files you read in full and which you sampled.
 - Unreadable code: a finding with confidence "likely"; advise against if it runs by default and touches the network or secrets, because nobody can say what it does.
 - Something you cannot settle by reading: say so in the finding, with what would settle it. Do not run it to find out.
 - You are not the author. If you wrote or proposed the skill yourself, you do not review it: the owner decides with the checklist.

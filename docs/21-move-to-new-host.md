@@ -60,7 +60,7 @@ Downtime is only steps 3 to 5, about 30 to 60 minutes, mainly the final data cop
 3. **Final backup and stop** (downtime starts). Pause agents and wait for runs to finish. Stop the deployer's scheduled job. Stop the server and Tailscale (the database stays up), then take the final backup and copy the data, then stop the database. Nothing writes during the backup and copy. The old host stays installed and stoppable.
 4. **Restore and check** on the new host. Load the backup, copy the data, secrets and Tailscale/ntfy folders, start the stack, compare counts and the commit.
 5. **Switch over.** Start Tailscale with the moved state, update the address you use (bookmarks, phone app, ntfy subscription, `BOSSMAN_PORTAL_URL`, any webhook that points at the old address). Boss Man then checks: server status, live commit, runner health, a test run, login over `ts.net`, an ntfy test push.
-6. **Retire the old host** only after you sign off, after a trial period you choose.
+6. **Retire the old host** after you sign off. Write the date in stage 5 and finish stage 6 by then. Until it is retired, the old host is a full copy on old data that a single click can start.
 
 **Rollback until step 6:** first, on the new host, stop everything, before you start anything on the old host. In this order: Tailscale (`docker compose stop tailscale`), ntfy with its own flags (the same command as below, ending `stop`; skip if you do not run it), then everything else (`docker compose stop`). Only when all of that is stopped, on the old host mirror stage 4: run `docker compose start db`; under blue/green run `docker compose start proxy server-<live colour> launcher` (plus any other service you ran, but **not** the other colour and not a plain `docker compose start`, which would start the standby colour and let an older image take the leader lock), send the leader signal if the live colour is green (same command as stage 4), and check `/api/ready`; under a single server a plain `docker compose start` is fine. Start ntfy again with its own flags (`docker compose -p boss-man-ntfy --env-file .env -f deploy/ntfy.yml --profile ntfy start`; under blue/green add `-f deploy/ntfy-bluegreen.yml` after the first `-f`, so the servers can reach it). Last, `docker compose start tailscale` (the new host's was stopped above, or the two fight for the name). If the new host has already used the Tailscale state (it may have rotated the keys), the old host's copy can be rejected and need a fresh login: follow `docs/20-https-tailscale.md` to sign in again, and remove any duplicate machine in the Tailscale admin console. Then turn the old host's deployer scheduled job back on (and the new host's off). The old host's data is exactly as it was at step 3. Anything written on the new host after the switch is lost unless you take a backup there first and load it back on the old host; the switch-over stage says so when it asks you.
 
@@ -203,6 +203,8 @@ sha256sum secrets/master.key ../<the file name printed above>
 docker compose stop
 ```
 
+**A stopped copy can still be started.** The containers stay on the old host until stage 6, so a start button in a Docker manager (for example Arcane), or a `docker compose up` in the old folder, starts Boss Man again on the data from this stage. That copy has its own database, so the lock that keeps one server in charge cannot see the new host. Under blue/green the standby colour is what keeps a stray start quiet: `server-green` starts as a standby (`BOSSMAN_ROLE: standby` in `deploy/truenas-bluegreen.yml`) and only shows the old board, read-only. `server-blue` starts with `BOSSMAN_ROLE: auto` and leads at once: it can wake agents and try merges on old data. So do not start anything on the old host except for a rollback (section 3), and retire it in stage 6 by the date you write in stage 5.
+
 ### Stage 4: restore and check (on the NEW host)
 
 Move the checkout to the final commit (`git -C "$BOSSMAN_HOME/src" reset --hard <commit>`). If it differs from the commit you built in stage 1, build again (the layer cache makes this quick); if it is the same, skip the build:
@@ -253,9 +255,69 @@ It must show `"role":"leader"`. Ticket and migration counts must equal the numbe
 
 **The old host's Tailscale must already be stopped (stage 3, step 2) before the new one starts**: two machines with the same Tailscale identity fight for the name and break the address. Confirm with `docker compose ps` on the old host that Tailscale is not running. With Tailscale state copied, `docker compose up -d tailscale` brings the same machine name up (`docs/20-https-tailscale.md`, "Backing up and moving to a new host"). Do not name the plain `server` service: under blue/green it is parked behind a profile, and naming it would start a second server on the same database. If you run ntfy, start it on the new host with its own flags (`docker compose -p boss-man-ntfy --env-file .env -f deploy/ntfy.yml --profile ntfy up -d`; under blue/green add `-f deploy/ntfy-bluegreen.yml` after the first `-f`, so the servers can reach it); it was stopped on the old host in stage 3. Update the addresses you use. Turn on the deployer's scheduled job on the new host (the scheduler you chose in stage 1; **Unconfirmed per host**). Then the checks listed in item 5 of the order in section 3 run from Boss Man. Also check that agents can still reach LAN add-ons such as Penpot: ask an agent that holds the Penpot secrets to run `penpot.sh check`. If it fails with "No route to host" at once, the network guard is refusing the address. For Penpot, open Settings → Tools and deploys → Penpot: the address there must be the one the runners reach now, and the card must say the network guard opens it (Settings → Server and runner → This server → Network guard lists it too); fix the address there and save. For any other LAN address, put its host:port in `BOSSMAN_NETGUARD_ALLOW` (check with `grep -n NETGUARD_ALLOW .env` in the folder you run compose from; it must print one line only, because a later line replaces an earlier one), recreate the launcher (`docker compose --profile launcher up -d --force-recreate launcher`; its output must say Recreated, and `docker compose ps launcher` must show it created just now: "Running" means compose saw no change and the launcher still has the old list), then recreate the runners (Settings → Server and runner → Updates → Build and update runners).
 
+**Write the retire date now.** Pick the day by which you will have signed off and finished stage 6, and write it where you will see it (your calendar, or a note on the move ticket). Keep the trial short: until stage 6 is done, the old host is a startable copy (stage 3, "A stopped copy can still be started").
+
 ### Stage 6: retire the old host
 
-After your sign-off: remove the old deploy key from GitHub, delete the old host's machine from the Tailscale admin console if it shows twice, and decommission the old host with the host's own tools (**Unconfirmed per host**).
+Do this after you sign off, and by the date you wrote in stage 5. It makes the old copy unable to start by mistake and keeps every byte of its data. **Nothing is deleted here**: the data folder, the database folder and every backup stay until you choose to delete them, which is a separate, later step. Step 3 proves the final backup before anything is stopped, moved or removed.
+
+Every command picks containers by their Compose labels, so it needs no host name or path, and it never touches other projects on the machine (a check worker, for example, is its own Compose project, `boss-man-check-worker`). The folder is read from the database container, not typed. Run them as root **on the old host**. **Not yet confirmed** on any host: the steps were worked out from the code on 9 Dec 2026 and use only plain Docker features (`docker stop`, and `docker rm` without `-v`).
+
+1. Check you are on the old host. Print the machine's name; it must be the old host's name, not the new one's. If it is the new host, stop here. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   hostname
+   ```
+
+2. Look only: list the old containers. Their names start `boss-man-`. If the list is empty, stop: your install may use another project name, so find it with `docker ps -a` before going on. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   docker ps -a --filter label=com.docker.compose.project=boss-man
+   ```
+
+3. Look only: prove the final backup from stage 3 is still there and reads cleanly. This prints Boss Man's folder, the backup file beside it and `gzip-ok`. If the file is missing or the check fails, stop. (That backup was loaded on the new host in stage 4, so the move itself proved it restores.) (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); echo "$F"; ls -l "$F"/../bossman-final-*.sql.gz && gzip -t "$F"/../bossman-final-*.sql.gz && echo gzip-ok
+   ```
+
+4. Stop everything, in this order: the stack first (the launcher makes runners again if it is left running), then ntfy, then the runners. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   docker ps -q --filter label=com.docker.compose.project=boss-man | xargs -r docker stop -t 60; docker ps -q --filter label=com.docker.compose.project=boss-man-ntfy | xargs -r docker stop; docker ps -q --filter label=boss-man.company | xargs -r docker stop
+   ```
+
+5. Put `.env` aside under another name. With it gone, anything that runs `docker compose up` in that folder stops at once (`POSTGRES_PASSWORD` has no default). To undo, rename it back. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); mv -v "$F/.env" "$F/.env.retired"
+   ```
+
+6. Put the master key aside the same way. Without it the secret mount fails, so the server cannot start either. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   F=$(docker inspect $(docker ps -aq --filter label=com.docker.compose.project=boss-man --filter label=com.docker.compose.service=db) | grep -m1 working_dir | cut -d'"' -f4); mv -v "$F/secrets/master.key" "$F/secrets/master.key.retired"
+   ```
+
+7. Remove the stopped containers. No `-v`: volumes, the data folder, the database folder and every backup stay. Steps 5 and 6 come first because they read the folder from the database container, which this step removes. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm; docker ps -aq --filter label=com.docker.compose.project=boss-man-ntfy | xargs -r docker rm; docker ps -aq --filter label=boss-man.company | xargs -r docker rm
+   ```
+
+8. Switch off the deployer's scheduled job on the old host. Turn it off rather than delete it, so a rollback can turn it back on. Where it lives depends on the host's scheduler (**not yet confirmed per host, 9 Dec 2026**; on TrueNAS see the host note in section 5). With `.env` put aside, a run of that job fails at once anyway; switching it off stops the failures.
+
+9. Look only, last: nothing may print above the closing line. (Not yet confirmed, 9 Dec 2026.)
+
+   ```sh
+   docker ps -a --filter label=com.docker.compose.project=boss-man -q; docker ps -a --filter label=boss-man.company -q; echo 'left over above this line'
+   ```
+
+10. On GitHub, remove the old host's read-only deploy key: the repository's **Settings → Deploy keys**, then **Delete** on the old host's key (the new host has its own, from stage 1). **Not yet confirmed, 9 Dec 2026**: this is GitHub's page, and no one has followed these steps on it for this guide. Then, in the Tailscale admin console, delete the old host's machine if it shows twice (**not yet confirmed, 9 Dec 2026**).
+
+11. Keep the data and the backups until you choose to delete them. Deleting the old host's data is your own later step, not part of this stage.
+
+If you ever need the old copy back, rename `.env.retired` and `master.key.retired` back and follow the rollback in section 3.
 
 ## 5. Host notes
 
@@ -263,7 +325,8 @@ After your sign-off: remove the old deploy key from GitHub, delete the old host'
 
 - Paths in `docs/06-install-truenas.md` and `docs/09-self-deploy.md` are a worked TrueNAS example, `/mnt/tank/apps/boss-man`. Your old host's real folder is in its `.env` (`BOSSMAN_DATA`, `BOSSMAN_DEPLOYER`).
 - Keep the old host's datasets until sign-off; a dataset snapshot taken at stage 3 is a cheap extra safety net (**Unconfirmed**: how snapshots are taken is TrueNAS's own UI; see the TrueNAS documentation).
-- The deployer's scheduler on TrueNAS is a cron job in the TrueNAS UI; stop it there at stage 3.
+- The deployer's scheduler on TrueNAS is a cron job in the TrueNAS UI; stop it there at stage 3. In stage 6 (step 8) switch it off for good: in the TrueNAS web page, System > Advanced > Cron Jobs, open the Boss Man deployer job and turn **Enabled** off; do not delete it (**not yet confirmed on TrueNAS SCALE, 9 Dec 2026**: the menu path is the one in `docs/09-self-deploy.md`, which is not confirmed either).
+- Retire the old TrueNAS copy with stage 6 by the date you wrote in stage 5. A stopped copy is still startable from a Docker manager such as Arcane (stage 3). Every stage 6 command is **not yet confirmed on TrueNAS SCALE** (worked out from the code on 9 Dec 2026).
 
 ### Proxmox (the new host)
 

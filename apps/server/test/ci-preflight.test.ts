@@ -1,13 +1,13 @@
 // BOS-1664: GitHub's own CI jobs before review for a branch that changes CI or image files. Made-up refs, a fake host.
 import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
-import { ciPreflightService, readsWorkflows } from "../src/services/ci-preflight.js";
+import { SUPERSEDED_DETAIL, ciPreflightService, readsWorkflows } from "../src/services/ci-preflight.js";
 import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publish.js";
 
 const shared = openPglite();
@@ -471,6 +471,112 @@ describe("BOS-2880: hand-in with real GitHub CI state", () => {
     const preflight = ciPreflightService(s.db, { hosts: {} as never, timing: FAST, context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({}) as never, publish: s.publish, unpublish: s.unpublish }) });
     const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
     expect(await preflight.needsHold(t!, s.d)).toBe(false);
+  });
+});
+
+// BOS-3873, seen 6 Dec 18:43-19:12: a server takeover. The new server's recover() pushed a fresh copy of the same head, GitHub
+// cancelled the old server's run, and the old server (still polling) kept a "superseded" failure newer than the new run's start.
+// The "Being checked" hold read that row as the answer and sent the ticket back on every move to review, with no new GitHub run.
+describe("BOS-3873: a run replaced by a newer push on the same branch never moves the ticket", () => {
+  const runs = [
+    { id: 11, attempt: 1, name: "CI", event: "push", status: "completed", conclusion: "cancelled", headSha: "mergeA", headMessage: "x", createdAt: "2026-01-01T00:00:00Z" },
+    { id: 12, attempt: 1, name: "CI", event: "push", status: "in_progress", conclusion: null, headSha: "mergeB", headMessage: "x", createdAt: "2026-01-01T00:01:00Z" },
+  ];
+  // One fake GitHub for both servers: mergeA's run is pending until `cancelA`, mergeB's until `passB`.
+  const github = () => {
+    const g = { cancelA: false, passB: false };
+    const hosts = {
+      ciStatus: async (_c: unknown, _t: string, sha: string) => {
+        if (sha === "mainhead1") return { state: "none", waiting: [], failed: [] };
+        if (sha === "mergeA") return g.cancelA ? { state: "cancelled", waiting: [], failed: [], cancelled: [{ id: 11, name: "images", url: "" }] } : { state: "pending", waiting: ["images"], failed: [] };
+        return g.passB ? { state: "passed", waiting: [], failed: [] } : { state: "pending", waiting: ["images"], failed: [] };
+      },
+      workflowRuns: async () => runs,
+      failures: async () => [],
+      rerunRun: async () => true,
+    };
+    return { g, hosts };
+  };
+  const server = (s: Awaited<ReturnType<typeof setup>>, hosts: unknown, commit: string, extra: { settleHold?: (id: string) => "released" | "bounced" | "waiting" | "none"; logs?: string[] } = {}) => {
+    const publish = vi.fn(async (): Promise<MergeResult> => ({ status: "published", branch: `bossman-ci/${s.ticket}`, commit, hasWorkflows: true }));
+    const unpublish = vi.fn(async () => ({ status: "unpublished" }));
+    const svc = ciPreflightService(s.db, {
+      hosts: hosts as never,
+      timing: FAST,
+      wake: (_a, w) => void s.wakes.push(w),
+      log: (l) => void extra.logs?.push(l),
+      ...(extra.settleHold ? { settleHold: extra.settleHold } : {}),
+      context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit, tree: "mergetree1", targetSha: "mainhead1" }), publish, unpublish }),
+    });
+    return { svc, publish, unpublish };
+  };
+  // recover() reads every ticket's rows: earlier tests' runs would be relaunched too, so these start from no rows at all.
+  const alone = async () => {
+    const s = await setup({ files: [wf] });
+    await s.db.delete(checkResults);
+    return s;
+  };
+
+  it("the old server's superseded run keeps no result, wakes no one and leaves the branch; the hold waits, then the newer run's pass releases it", async () => {
+    const s = await alone();
+    const { g, hosts } = github();
+    const settles: string[] = [];
+    const logs: string[] = [];
+    const settleHold = () => (settles.push("settle"), "waiting" as const);
+    const old = server(s, hosts, "mergeA", { settleHold, logs });
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+    await old.svc.start(t!, s.agent, s.d);
+    await vi.waitFor(() => expect(old.publish).toHaveBeenCalled(), { timeout: 5000 });
+    // The takeover: the new server finds a started run with no result and pushes its own copy of the same head.
+    const neu = server(s, hosts, "mergeB", { settleHold });
+    expect(await neu.svc.recover()).toMatchObject({ launched: 1 });
+    await vi.waitFor(() => expect(neu.publish).toHaveBeenCalled(), { timeout: 5000 });
+    g.cancelA = true;
+    await vi.waitFor(() => expect(logs.some((l) => /replaced by a newer push \(mergeB\)/.test(l))).toBe(true), { timeout: 5000 });
+    const rows = await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, "ci_preflight")));
+    expect(rows).toEqual([]);
+    expect(old.unpublish).not.toHaveBeenCalled();
+    expect(s.wakes).toEqual([]);
+    expect(settles).toEqual([]);
+    // Either server reads the head as still waiting (the old code read "failed" here and bounced the ticket).
+    expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "waiting" });
+    expect(await old.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "waiting" });
+    g.passB = true;
+    await vi.waitFor(async () => expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" }), { timeout: 5000 });
+    await vi.waitFor(() => expect(neu.unpublish).toHaveBeenCalled(), { timeout: 5000 });
+    expect(settles).toEqual(["settle"]);
+  });
+
+  it("a move to review on the same head while its run is going reuses that run: nothing new is pushed, and the hold waits", async () => {
+    const s = await setup({ files: [wf] });
+    const { g, hosts } = github();
+    const one = server(s, hosts, "mergeB");
+    const svc = checkRequestService(s.db, { diff: async () => s.d, preflight: one.svc });
+    expect(await svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).toMatchObject({ held: true });
+    await vi.waitFor(() => expect(one.publish).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    // Sent back for some other reason and handed in again on the same head, then asked again by request_check.
+    await s.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, s.ticket));
+    expect(await svc.holdForReview({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).toMatchObject({ held: true });
+    expect(await svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket })).toMatch(/already running/);
+    expect(await one.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "waiting" });
+    expect(one.publish).toHaveBeenCalledTimes(1);
+    g.passB = true;
+    await vi.waitFor(async () => expect(await one.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" }), { timeout: 5000 });
+    expect(one.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("a superseded row kept before this fix is skipped: the hold waits and recovery runs the head again", async () => {
+    const s = await alone();
+    const { g, hosts } = github();
+    g.passB = true;
+    await s.db.insert(checkResults).values({ companyId: s.co, ticketId: s.ticket, sha: "headcommit1", kind: "ci_preflight_started", passed: false, detail: s.agent });
+    await s.db.insert(checkResults).values({ companyId: s.co, ticketId: s.ticket, sha: "headcommit1", kind: "ci_preflight", passed: false, detail: `${SUPERSEDED_DETAIL} on the same branch (8923e6fb), so no test failed. Ask again with request_check.` });
+    const neu = server(s, hosts, "mergeB");
+    expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "waiting" });
+    expect(await neu.svc.recover()).toMatchObject({ launched: 1 });
+    await settled(s);
+    expect(s.wakes[0]!.note).toMatch(/passed/);
+    expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" });
   });
 });
 

@@ -54,14 +54,15 @@ export type CheckRequestDeps = {
  * BOS-1922: the move to review waits for the quick check on the ticket's current head. Refused while the newest
  * pre-review check of that commit failed (a pass of any width on it lifts the hold). A head with no check at all, a
  * no-code ticket, or a runner that can't say what the head is: no hold.
- * BOS-2714: a queued or running check is refused only when the move can't be held as "Being checked" (BOS-1906): the
- * mover is not the assignee, or the ticket is not In progress. Otherwise the move goes ahead and holdForReview holds it on
- * that same job, which already keeps the reviews closed until it passes. Refusing it left finished work In progress.
+ * BOS-2714 / BOS-3943 (reversing BOS-2714 & BOS-1906's assignee-only condition): a queued or running check is refused only when
+ * the move can't be held as "Being checked" (BOS-1906): there is no agent mover, or the ticket is not In progress. Any agent mover
+ * (assignee or CEO/manager) on an In progress ticket is held on that same job, which already keeps the reviews closed until it passes.
+ * Refusing it left finished work In progress.
  */
 export async function quickCheckRefusal(db: Db, ticketId: string, diff: (t: typeof tickets.$inferSelect) => Promise<Pick<WorkspaceDiff, "head">>, mover?: string | null): Promise<string | null> {
   const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
   if (!t || t.noCode) return null;
-  const holdable = !!mover && t.assigneeAgentId === mover && t.systemState === "in_progress";
+  const holdable = !!mover && t.systemState === "in_progress";
   let head: string;
   try {
     head = (await diff(t)).head;
@@ -157,7 +158,8 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
       try {
         if (!input.agentId) return no;
         const [t] = await db.select().from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
-        if (!t || t.assigneeAgentId !== input.agentId || t.noCode || t.systemState !== "in_progress") return no;
+        // BOS-3943 (reversing BOS-1906's assignee-only condition): any agent mover (including the CEO moving a colleague's In progress ticket) gets the quick check and Being checked hold.
+        if (!t || t.noCode || t.systemState !== "in_progress") return no;
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, input.companyId));
         if (!runner) return no;
         const d = await deps.diff(runner.id, t.projectId, t.id);
@@ -180,8 +182,22 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         // BOS-2880: a branch that changes CI or image files is held for GitHub's CI before review too, also when its quick check
         // already passed. The run starts now (or when the live quick check passes) and the hold waits for it.
         const ci = deps.preflight ? await deps.preflight.needsHold(t, d).catch(() => false) : false;
-        if (reused === "passed" && !ci) return no;
-        if (ci) await deps.preflight!.start(t, input.agentId, d).catch(() => null);
+        if (reused === "passed") {
+          // BOS-3857: a reuse on the move to review makes no check_jobs row either, so record it for the check-line export
+          // just as request does. Only when it fully answers the hand-in (no GitHub CI hold); then no job runs and no hold opens.
+          if (!ci) {
+            await record(db, {
+              companyId: input.companyId,
+              ticketId: t.id,
+              kind: CHECK_REUSED_KIND,
+              summary: `Move to review answered by an earlier pass (${job.scope})`,
+              detail: { reused, scope: job.scope, outcome: job.state },
+            }).catch(() => {});
+            return no;
+          }
+        }
+        // BOS-3943 (extending BOS-2880 / BOS-1664): attribute CI preflight to the ticket's assignee when present so failures wake the assignee rather than a non-assignee mover.
+        if (ci) await deps.preflight!.start(t, t.assigneeAgentId ?? input.agentId, d).catch(() => null);
         // BOS-2714: the live job the agent asked for (request_check) now answers the hand-in. Its result belongs to the hold:
         // a pass opens the reviews with no agent run, and a failure wakes the agent once, from the hold's bounce.
         if (reused === "live" && job.requestedBy) await db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.id, job.id));
@@ -202,10 +218,10 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
       };
       const quick = await quickCheckRefusal(db, ticketId, diff, mover);
       if (quick) return quick;
-      // BOS-2880: the assignee's own move from In progress is held as "Being checked" (holdForReview starts GitHub's run and the
+      // BOS-2880 / BOS-3943 (reversing BOS-2880's assignee-only condition): any agent's move from In progress is held as "Being checked" (holdForReview starts GitHub's run and the
       // hold waits for it), so it is not refused for GitHub's CI. Any other move can't be held and is refused as before.
       const [t] = await db.select({ assignee: tickets.assigneeAgentId, state: tickets.systemState, noCode: tickets.noCode }).from(tickets).where(eq(tickets.id, ticketId));
-      if (t && !t.noCode && !!mover && t.assignee === mover && t.state === "in_progress") return null;
+      if (t && !t.noCode && !!mover && t.state === "in_progress") return null;
       return deps.preflight ? deps.preflight.reviewRefusal(ticketId, diff) : null;
     },
   };

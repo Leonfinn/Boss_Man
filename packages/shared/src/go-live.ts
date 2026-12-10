@@ -169,7 +169,7 @@ export function durationWatchEndsAt(t: { watchUntil?: Date | string | null; live
   return new Date(ends);
 }
 /** DR-080: the result Boss Man writes on a duration watch that ended with nothing reported. Not a fail. No . ; or , (one verdict). */
-export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests (DR-080)";
+export const DURATION_WATCH_NOT_OBSERVED = "nothing reported by the end of the watch and covered by the merged tests";
 /**
  * BOS-3119: the Merged lane's two counts, from the lane's own cards and the Board's rule (watchGroup), so a reported count
  * matches the lane the owner reads. One watch is one entry: a check ticket whose build is itself in the lane counts with the
@@ -216,4 +216,26 @@ export function watchEndsAt(t: { watchUntil?: Date | string | null; liveAt?: Dat
   if (t.watchUntil) return new Date(t.watchUntil);
   const from = t.liveAt ?? t.mergedAt;
   return from ? new Date(new Date(from).getTime() + WATCH_DEFAULT_DAYS * 24 * 60 * 60 * 1000) : null;
+}
+
+/** Fields needed to compute the Board's watch end for a ticket or its merged build (BOS-3949). */
+export type WatchEndTicket = {
+  mergeCommit?: string | null;
+  watchUntil?: Date | string | null;
+  liveAt?: Date | string | null;
+  mergedAt?: Date | string | null;
+};
+
+/**
+ * BOS-3949 / BOS-4030: the watch end the Board's Watching column uses (BOS-3119), shared by the Board payload (work.ts)
+ * and the tickets tool (mcp.ts) so the two can't disagree. A merged ticket uses its own watchEndsAt; a split-out
+ * check ticket whose build has merged uses its own watchUntil if set (matching eventCheckEndSweep), else its merged
+ * build's watchEndsAt; anything else has no watch end (endsAt: null). `explicit` is true when the date came from a
+ * recorded watchUntil, false when it fell back to the 14-day default or is null.
+ */
+export function boardWatchEnd(t: WatchEndTicket, parent?: WatchEndTicket | null): { endsAt: Date | null; explicit: boolean } {
+  if (t.mergeCommit) return { endsAt: watchEndsAt(t), explicit: !!t.watchUntil };
+  if (!parent?.mergeCommit) return { endsAt: null, explicit: false };
+  if (t.watchUntil) return { endsAt: new Date(t.watchUntil), explicit: true };
+  return { endsAt: watchEndsAt(parent), explicit: !!parent.watchUntil };
 }

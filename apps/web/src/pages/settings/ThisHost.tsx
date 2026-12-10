@@ -6,7 +6,7 @@ import { isFailingCheck, NORMALLY_EMPTY_FACTS, OWNER_FACT_LABELS, STOPPED_CONTAI
 import { Section, useAction } from "./shared";
 
 type Health = { role: "leader" | "standby" | "single"; version: string; commit: string; colour: "blue" | "green" | null; startedAt: string };
-type Colour = { colour: "blue" | "green"; up: boolean; role: string | null; commit: string | null; startedAt: string | null };
+type Copy = { colour: "blue" | "green"; up: boolean; role: string | null; commit: string | null; startedAt: string | null };
 /** The daily database backup (BOS-2176): GET /api/daily-backup. */
 type DailyBackup = { lastAt: string | null; failed: { at: string; message: string } | null; stale: boolean };
 /** The "Last automatic backup" line: the time of the newest one, or plainly that there is none yet. */
@@ -15,7 +15,7 @@ export function dailyBackupLine(d: DailyBackup | null | undefined): { text: stri
   const text = d.lastAt ? `Last automatic backup: ${when(d.lastAt)}` : "No automatic backup yet";
   return { text, warn: !!d.stale };
 }
-type BlueGreen = { enabled: false } | { enabled: true; self: "blue" | "green"; colours: Colour[] };
+type BlueGreen = { enabled: false } | { enabled: true; self: "blue" | "green"; colours: Copy[] };
 /** The server's role in plain words (BOS-1494); the technical name follows in small boxed text. */
 const ROLE_LABEL = { leader: "In charge", standby: "Standing by: another copy is in charge, so changes here are refused", single: "The only server" };
 
@@ -467,20 +467,20 @@ export function ServerPanel() {
         </dd>
         {b?.enabled && (
           <>
-            <dt>Blue/green</dt>
+            <dt>Server copies</dt>
             <dd>
-              On. This page comes from <span className={`tag ${b.self}`}>{b.self}</span>
+              Two server copies: on. This page comes from the live copy <span className={`tag ${b.self}`}>{b.self}</span>
             </dd>
             {b.colours.map((c) => (
-              <ColourRow key={c.colour} c={c} />
+              <CopyRow key={c.colour} c={c} />
             ))}
             {b.colours.some((c) => !c.up) && (
               <>
                 <dt>Note</dt>
-                <dd data-testid="colour-down-note">
+                <dd data-testid="copy-down-note">
                   {b.colours.find((c) => c.colour === b.self)?.role === "leader"
-                    ? "One colour is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
-                    : "This copy is not leading and the other colour is not running, so nothing is in charge. Start the live colour on the host and send it SIGUSR2; the update's alert lists the exact commands. If both colours are stopped this page cannot load at all, so use that alert."}
+                    ? "One of the two server copies is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
+                    : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
                 </dd>
               </>
             )}
@@ -491,12 +491,14 @@ export function ServerPanel() {
   );
 }
 
-function ColourRow({ c }: { c: Colour }) {
-  const state = !c.up ? "Not running" : c.role === "leader" ? "Live" : c.role === "standby" ? "Standby" : (c.role ?? "Up");
+/** BOS-3981: a copy's row leads with plain words; the colour stays as a small tag after them, since the host commands use it. */
+function CopyRow({ c }: { c: Copy }) {
+  const who = c.role === "leader" ? "Live copy" : c.role === "standby" ? "Spare copy" : "Other copy";
+  const state = !c.up ? "not running" : c.role === "leader" ? "in use" : c.role === "standby" ? "ready for an update" : (c.role ?? "running");
   return (
     <>
       <dt>
-        <span className={`tag ${c.colour}`}>{c.colour}</span>
+        {who} <span className={`tag ${c.colour}`}>{c.colour}</span>
       </dt>
       <dd>
         <span className={c.up ? undefined : "muted"}>{state}</span>

@@ -14,6 +14,7 @@ const waiter = (over: Partial<WaitingTicket> = {}): WaitingTicket => ({
   number: 12,
   title: "Do the thing",
   agent: "Ivy",
+  agentId: "agent-1",
   why: "no wake queued and nothing booked: not started",
   ...over,
 });

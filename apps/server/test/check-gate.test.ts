@@ -5,6 +5,7 @@ import {
   checkPriority,
   DEFAULT_BACKGROUND_LANE_AGE_MINUTES,
   DEFAULT_MERGE_CHECK_LIMIT,
+  laneWords,
   MAX_BACKGROUND_LANE_AGE_MINUTES,
   readLaneAgeMinutes,
 } from "../src/services/check-gate.js";
@@ -131,6 +132,21 @@ describe("check gate", () => {
     release.y!();
     await Promise.all(more);
     await close();
+  });
+});
+
+describe("background work wording (BOS-3642)", () => {
+  it("a waiting background check's line starts \"background work\" and never says \"lane\", in each of its three wordings", () => {
+    const never = laneWords(2, 0, 0); // the wait is switched off: newer ordinary work always goes first
+    const counting = laneWords(2, 80 * 60_000, 120 * 60_000); // 40 minutes of the 2 hours are left
+    const aged = laneWords(2, 130 * 60_000, 120 * 60_000); // waited past the limit
+    expect(never).toBe("background work: newer ordinary work goes first");
+    expect(counting).toBe("background work: newer ordinary work goes first for up to 40 min more");
+    expect(aged).toBe("background work, waited over 2 h, so now in line by when it joined");
+    for (const line of [never, counting, aged]) {
+      expect(line).toMatch(/^background work/);
+      expect(line).not.toMatch(/lane/i);
+    }
   });
 });
 

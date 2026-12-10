@@ -7,6 +7,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
 import { teamCostLine } from "../src/services/agents.js";
+import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -145,6 +146,16 @@ describe("the Agents tab (R62)", () => {
     const e = list.find((a) => a.name === "Engineer")!;
     expect(e).toMatchObject({ status: "working", current: { ticketId: t.id }, openTickets: 1, month: { runs: 1, tokens: 1500, costMicros: 0 } });
     expect(list.find((a) => a.name === "Wiki Maintainer")).toMatchObject({ status: "paused" });
+    // BOS-3381 review: the month coverage counts the same runs as costMicros, so a subscription run on an unpriced model
+    // (not money, as the month total leaves it out) is not named, while an unpriced money run is.
+    const [api] = await c.db.insert(fundingSources).values({ name: "API", kind: "api_credit", provider: "anthropic" }).returning();
+    const [sub] = await c.db.insert(fundingSources).values({ name: "Synth", kind: "subscription", provider: "synthetic" }).returning();
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: api!.id, model: "brand-new-model", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: eng.id, fundingSourceId: sub!.id, model: "synthetic-x", costCheck: NO_LIST_PRICE_CHECK, startedAt: new Date() });
+    const withCov = (await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ name: string; month: { costCoverage: { unpricedRuns: number; unpricedModels: string[] } } }>;
+    const eng2 = withCov.find((a) => a.name === "Engineer")!;
+    expect(eng2.month.costCoverage.unpricedRuns).toBe(1);
+    expect(eng2.month.costCoverage.unpricedModels).toEqual(["brand-new-model"]);
   });
 
   it("keeps every change with its diff, and undoes one unless it has changed again", async () => {
@@ -220,6 +231,24 @@ describe("the Agents tab (R62)", () => {
     const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
     expect(r.statusCode).toBe(200);
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id });
+  });
+
+  it("refuses saving a non-Claude model on a Claude subscription, and leaves the stored setup untouched (BOS-3609)", async () => {
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [max] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    await c.db.insert(fundingSources).values({ name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    // Valid to start: a Claude model on the Claude plan.
+    await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: max!.id }).where(eq(agents.id, eng.id));
+    // Naming the Claude plan with a kimi model on OpenCode is refused, not stored (a Claude plan serves Claude only).
+    const asClaude = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: max!.id });
+    expect(asClaude.statusCode).toBe(422);
+    expect(asClaude.json().message).toMatch(/Ollama|Claude models only/);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "claude-opus-4-5", fundingSourceId: max!.id });
+    // The same kimi model saved against the Ollama account is accepted.
+    const ollama = (await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!;
+    expect((await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "opencode", model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id })).statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id });
   });
 
   it("undoing a model change leaves the stored funding source alone (BOS-3335)", async () => {

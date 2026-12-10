@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { BUILT_IN_RULES, type RunnerCommand } from "@boss-man/shared";
+import { BUILT_IN_RULES, HOW_TO_WAIT, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
@@ -70,7 +70,7 @@ describe("scheduler", () => {
     expect(cmd).toMatchObject({ agentId: ctx.ceo.id, agentKind: "claude", cwd: `/ws/${t1.id}` });
     expect(cmd.prompt).toContain("Checkout error states");
     expect(cmd.prompt).toContain("set_ticket_state");
-    expect(cmd.prompt).toContain("call schedule_check rather than ending without a plan");
+    expect(cmd.prompt).toContain(HOW_TO_WAIT); // BOS-3713: how to wait is said once, in the starter rules every prompt carries
     expect(cmd.prompt).toMatch(/version 2\)[^\n]*Checkout error states/); // started by the launch, so the version it quotes is current (R81)
     expect(cmd.prompt).toContain("expected_version");
     expect(cmd.prompt).toContain("Every ticket_reply starts with 1 to 3 plain sentences");
@@ -1565,6 +1565,47 @@ describe("scheduler", () => {
       const res = await ctx.req("POST", "/api/funding-sources", { name: "Plain", kind: "api_credit", provider: "anthropic", fallbackRank: 1 });
       expect(res.statusCode).toBe(400);
     });
+  });
+});
+
+// BOS-3609: a non-Claude model is never booked to, or switched onto, a Claude subscription. An agent stored
+// with a model its own source can't serve (kimi on Claude Max, from before the save path refused it) pays from
+// the source that actually serves it, so the run leaves the Claude card and counts on the right one.
+describe("a non-Claude model is never booked to a Claude subscription (BOS-3609)", () => {
+  it("books a kimi run to the Ollama account, not the agent's Claude Max or another Claude account", async () => {
+    ctx = await setup();
+    // Two ordered Claude Max accounts (so the account switch would otherwise move the run between them) and Ollama.
+    const max1 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+    const max2 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 })).json() as { id: string };
+    const ollama = (await ctx.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" })).json() as { id: string };
+    // Stored directly (bypassing the save path), as the rows from before the fix could be: kimi paid from Claude Max 1.
+    await ctx.db.update(agents).set({ model: "ollama-cloud/kimi-k3.1-pro", agentKind: "opencode", fundingSourceId: max1.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Kimi work", assigneeAgentId: ctx.ceo.id });
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    expect(ctx.commands[0]).toMatchObject({ model: "ollama-cloud/kimi-k3.1-pro", fundingSourceId: ollama.id });
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.agentId, ctx.ceo.id));
+    expect(run!.fundingSourceId).toBe(ollama.id);
+    expect(run!.fundingSourceId).not.toBe(max1.id);
+    expect(run!.fundingSourceId).not.toBe(max2.id);
+  });
+
+  it("still switches an agent on a Claude model between the ordered Claude accounts", async () => {
+    ctx = await setup();
+    const max1 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 1", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json() as { id: string };
+    const max2 = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic", fallbackRank: 2 })).json() as { id: string };
+    await ctx.req("POST", "/api/funding-sources", { name: "Ollama Cloud", kind: "subscription", provider: "ollama" });
+    await ctx.db.update(agents).set({ model: "claude-sonnet-4-5", agentKind: "claude", fundingSourceId: max1.id }).where(eq(agents.id, ctx.ceo.id));
+    await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "Claude work", assigneeAgentId: ctx.ceo.id });
+    await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+
+    expect(await ctx.tick()).toMatchObject({ launched: 1 });
+    const [run] = await ctx.db.select().from(runs).where(eq(runs.agentId, ctx.ceo.id));
+    expect([max1.id, max2.id]).toContain(run!.fundingSourceId);
+    expect(run!.fundingSourceId).not.toBe(
+      (await ctx.db.select().from(fundingSources).where(eq(fundingSources.provider, "ollama")))[0]!.id,
+    );
   });
 });
 

@@ -101,7 +101,7 @@ export function serverAdminRoutes(
   owner.get("/api/runner-report", async () => runnerReport.updatePanel());
   owner.post("/api/maintenance/start", async (req, reply) => {
     const { minutes } = z.object({ minutes: z.number().int().min(1).max(1440).optional() }).parse(req.body ?? {});
-    if (!launch.enabled) return reply.code(409).send({ error: "no_launcher", message: "Draining needs the launcher (BOSSMAN_LAUNCHER=1); without it runners are restarted by scripts/update-runner.sh --now." });
+    if (!launch.enabled) return reply.code(409).send({ error: "no_launcher", message: "This install restarts runners straight away, so there is nothing to wrap up first." });
     await maintenance.start({ minutes }); // leader-only
     return maintenance.status();
   });

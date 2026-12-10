@@ -1,0 +1,348 @@
+// BOS-3379: a Google AI subscription, run through Google's own agy on the runner. The server keeps one Google source,
+// relays the owner's one-time sign-in code to the runner without keeping it, stores what agy says is left per model
+// group, holds Google work while agy is signed out (one owner card, closed by itself), and holds an agent only by its
+// own model group's windows.
+import { randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, decisions, fundingSources, quotaSamples, runners, wakes } from "../src/db/schema.js";
+
+const CODE = "4/0-made-up-one-time-code";
+let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+afterEach(async () => {
+  await ctx?.app.close();
+  await ctx?.close();
+  ctx = undefined;
+});
+
+async function setup(features: string[] = ["antigravity"]) {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, workspaceRoot: "/ws" });
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
+  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+  const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+  const sent: RunnerCommand[] = [];
+  built.runners.connect(
+    reg.runnerId,
+    (c) => {
+      sent.push(c);
+      // Stands in for agy on the runner: a link for a start, signed in for the right code.
+      if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=x", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
+      if (c.type === "antigravity.signin.code") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: c.code === CODE } }));
+      if (c.type === "antigravity.signout") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: false } }));
+      return true;
+    },
+    features,
+  );
+  let seq = 0;
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
+  const reading = (signedIn: boolean | "unknown", left: Partial<Record<"gemini.five_hour" | "gemini.weekly" | "partner.five_hour" | "partner.weekly", number>> = {}) =>
+    emit({
+      type: "runner.antigravity",
+      version: "1.5.23",
+      signedIn,
+      windows: Object.entries(left).map(([k, v]) => ({ group: k.split(".")[0] as "gemini", window: k.split(".")[1] as "weekly", remainingFraction: v, resetsAt: new Date(Date.now() + 3 * 3_600_000).toISOString() })),
+      readAt: new Date().toISOString(),
+    });
+  const google = async () => (await req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).json() as { id: string };
+  /** A Gemini (or other) agent on the Google source, with one queued wake. */
+  const agentOn = async (sourceId: string, model: string) => {
+    const a = (await req("POST", `/api/companies/${company.id}/agents`, { name: `Agent ${model}` })).json() as { id: string };
+    await db.update(agents).set({ agentKind: "antigravity", fundingSourceId: sourceId, model }).where(eq(agents.id, a.id));
+    await db.delete(wakes);
+    const [w] = await db.insert(wakes).values({ companyId: company.id, agentId: a.id, reason: "assigned", note: "work" }).returning();
+    return w!.id;
+  };
+  const wake = async (id: string) => (await db.select().from(wakes).where(eq(wakes.id, id)))[0]!;
+  /** A second company with its own connected runner (its own agy sign-in), and a reading from that runner. */
+  const secondCompany = async () => {
+    const { company: b } = (await req("POST", "/api/companies", { name: "Shop Co" })).json() as { company: { id: string } };
+    const regB = (await req("POST", `/api/companies/${b.id}/runner`)).json() as { runnerId: string };
+    const [rowB] = await db.select().from(runners).where(eq(runners.id, regB.runnerId));
+    const sentB: RunnerCommand[] = [];
+    built.runners.connect(
+      regB.runnerId,
+      (c) => {
+        sentB.push(c);
+        if (c.type === "antigravity.signin.start") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { url: "https://accounts.google.com/o/oauth2/v2/auth?state=b", expiresAt: new Date(Date.now() + 900_000).toISOString() } }));
+        if (c.type === "antigravity.signout") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { signedIn: false } }));
+        return true;
+      },
+      features,
+    );
+    let seqB = 0;
+    const readingB = (signedIn: boolean | "unknown") =>
+      built.runners.ingest(rowB!, { seq: ++seqB, at: new Date().toISOString(), event: { type: "runner.antigravity", version: "1.5.23", signedIn, windows: [], readAt: new Date().toISOString() } });
+    const agentOnB = async (sourceId: string, model: string) => {
+      const a = (await req("POST", `/api/companies/${b.id}/agents`, { name: `B ${model}` })).json() as { id: string };
+      await db.update(agents).set({ agentKind: "antigravity", fundingSourceId: sourceId, model }).where(eq(agents.id, a.id));
+      const [w] = await db.insert(wakes).values({ companyId: b.id, agentId: a.id, reason: "assigned", note: "work" }).returning();
+      return w!.id;
+    };
+    return { id: b.id, sentB, readingB, agentOnB };
+  };
+  return { ...built, db, close, req, company, sent, emit, reading, google, agentOn, wake, secondCompany };
+}
+
+describe("the Google funding source", () => {
+  it("is a subscription only, and there is one", async () => {
+    const c = (ctx = await setup());
+    expect((await c.req("POST", "/api/funding-sources", { name: "G key", kind: "api_payg", provider: "google" })).statusCode).toBe(400);
+    expect((await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" })).statusCode).toBe(201);
+    const again = await c.req("POST", "/api/funding-sources", { name: "Google AI Ultra", kind: "subscription", provider: "google" });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().message).toMatch(/one person's subscription/);
+    // Turning another source into a second Google one is refused the same way.
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/funding-sources/${other.id}`, { provider: "google" })).statusCode).toBe(409);
+  });
+
+  it("stays one when two saves race (Freddy's B2)", async () => {
+    const c = (ctx = await setup());
+    const both = await Promise.all([
+      c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" }),
+      c.req("POST", "/api/funding-sources", { name: "Google AI Ultra", kind: "subscription", provider: "google" }),
+    ]);
+    expect(both.map((r) => r.statusCode).sort()).toEqual([201, 409]);
+    expect(await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "google"))).toHaveLength(1);
+    // A create racing an edit that turns another source into Google also leaves one (both take the same lock).
+    await c.db.delete(fundingSources).where(eq(fundingSources.provider, "google"));
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    const mixed = await Promise.all([
+      c.req("PATCH", `/api/funding-sources/${claude.id}`, { provider: "google" }),
+      c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google" }),
+    ]);
+    // One of the two saves wins (the edit's 200 or the create's 201); the other is refused.
+    expect(mixed.filter((r) => r.statusCode === 409)).toHaveLength(1);
+    expect(mixed.filter((r) => r.statusCode === 200 || r.statusCode === 201)).toHaveLength(1);
+    expect(await c.db.select().from(fundingSources).where(eq(fundingSources.provider, "google"))).toHaveLength(1);
+  });
+
+  it("never runs past the allowance on Google's paid AI credits, whatever is asked", async () => {
+    const c = (ctx = await setup());
+    const extra = await c.req("POST", "/api/funding-sources", { name: "Google AI Pro", kind: "subscription", provider: "google", quotaOverage: "all" });
+    expect(extra.statusCode).toBe(400);
+    expect(extra.json().message).toMatch(/never runs Google agents on Google's paid AI credits/);
+    const g = await c.google();
+    expect((await c.req("PATCH", `/api/funding-sources/${g.id}`, { quotaOverage: "urgent" })).statusCode).toBe(400);
+    expect((await c.req("PATCH", `/api/funding-sources/${g.id}`, { quotaHoldAt: 0.9, quotaOverage: "pause" })).statusCode).toBe(200);
+    // A source switched to Google is put on "hold at the limit", whatever it had.
+    await c.req("DELETE", `/api/funding-sources/${g.id}`);
+    const was = (await c.req("POST", "/api/funding-sources", { name: "Old plan", kind: "subscription", provider: "anthropic", quotaOverage: "all" })).json() as { id: string };
+    expect((await c.req("PATCH", `/api/funding-sources/${was.id}`, { provider: "google" })).statusCode).toBe(200);
+    const [row] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, was.id));
+    expect(row!.quotaOverage).toBe("pause");
+  });
+
+  it("relays the one-time code to the runner and keeps it nowhere", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const start = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(start.statusCode).toBe(200);
+    expect(start.json()).toMatchObject({ url: expect.stringMatching(/^https:\/\/accounts\.google\.com\//), companyId: c.company.id });
+    const done = await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: CODE });
+    expect(done.json()).toMatchObject({ signedIn: true });
+    expect(c.sent.find((s) => s.type === "antigravity.signin.code")).toMatchObject({ code: CODE });
+    // Not in any table: walk every one.
+    const tables = (await c.db.execute(sql`select table_name from information_schema.tables where table_schema = 'public'`)) as unknown as { rows: Array<{ table_name: string }> };
+    for (const { table_name } of tables.rows) {
+      const rows = (await c.db.execute(sql.raw(`select * from "${table_name}"`))) as unknown as { rows: unknown[] };
+      expect(JSON.stringify(rows.rows), table_name).not.toContain(CODE);
+    }
+    // A refused code says so, and an empty one is refused without echoing anything.
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: "wrong" })).json()).toMatchObject({ signedIn: false });
+    const empty = await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: " " });
+    expect(empty.statusCode).toBe(400);
+  });
+
+  it("tells the owner to update a runner that can't run agy", async () => {
+    const c = (ctx = await setup([]));
+    const g = await c.google();
+    const r = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(r.statusCode).toBe(409);
+    expect(r.json().message).toMatch(/Build and update runners/);
+    expect(c.sent.some((s) => s.type.startsWith("antigravity."))).toBe(false);
+  });
+
+  // Freddy's round 3 note: deleting the source took its Sign out button with it and left the sign-in on the runner.
+  it("deleting the Google source signs agy out on the runner, and deleting another source sends nothing", async () => {
+    const c = (ctx = await setup());
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("DELETE", `/api/funding-sources/${other.id}`)).statusCode).toBe(200);
+    expect(c.sent.filter((s) => s.type === "antigravity.signout")).toHaveLength(0);
+    const g = await c.google();
+    const del = await c.req("DELETE", `/api/funding-sources/${g.id}`);
+    expect(del.statusCode).toBe(200);
+    expect(c.sent.filter((s) => s.type === "antigravity.signout")).toHaveLength(1);
+    expect(del.json().googleSignOut).toEqual({ signedOut: 1, notSignedOut: 0 });
+  });
+
+  it("refuses sign-in on any other source", async () => {
+    const c = (ctx = await setup());
+    const other = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.req("POST", `/api/funding-sources/${other.id}/google/signin`, {})).statusCode).toBe(400);
+  });
+});
+
+describe("agy's readings", () => {
+  it("store what is left per model group as used, and the sign-in state", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.989, "partner.weekly": 1 });
+    const rows = await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, g.id));
+    expect(rows.map((r) => [r.window, Math.round(r.utilization * 1000) / 1000]).sort()).toEqual([
+      ["gemini.weekly", 0.011],
+      ["partner.weekly", 0],
+    ]);
+    const [src] = await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id));
+    expect(src!.signinState).toBe("signed_in");
+    // An unreadable report stores no figure, only the state.
+    await c.reading("unknown");
+    expect(await c.db.select().from(quotaSamples).where(eq(quotaSamples.fundingSourceId, g.id))).toHaveLength(2);
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("unknown");
+  });
+
+  it("do nothing at all with no Google source (off by default)", async () => {
+    const c = (ctx = await setup());
+    await c.reading(false);
+    expect(await c.db.select().from(quotaSamples)).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+  });
+
+  it("no card on the first sign-in: its readings say not signed in before the code is pasted (round 3 blocker)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    // Sign in starts the runner's timer at once; its readings say "not signed in" (or can't be read) until the code is in.
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {})).statusCode).toBe(200);
+    await c.reading(false);
+    await c.reading("unknown");
+    await c.reading(false);
+    expect((await c.req("POST", `/api/funding-sources/${g.id}/google/code`, { code: CODE })).json()).toMatchObject({ signedIn: true });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    // A lapse card is written as its reading is stored (app.ts awaits it), so none here means none was raised.
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+  });
+
+  it("no card after the owner's own Sign out", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    // The runner marks the readings after the owner's Sign out (Antigravity.signOut) until agy is signed in again.
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ownerSignedOut: true });
+    await c.emit({ type: "runner.antigravity", version: "1.5.23", signedIn: false, windows: [], readAt: new Date().toISOString(), ownerSignedOut: true });
+    // After a runner restart the mark is gone, but the server's record already says signed out, so still no card.
+    await c.reading(false);
+    expect(await c.db.select().from(decisions).where(sql`${decisions.dedupeKey} like 'google-signin:%'`)).toHaveLength(0);
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("signed_out");
+  });
+
+  it("a lapse through a failed reading (signed in, unknown, signed out) still raises the card", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await c.reading("unknown");
+    await c.reading(false);
+    expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `google-signin:${c.company.id}:${g.id}`))).toHaveLength(1);
+  });
+
+  it("signed out after signed in: one owner card, closed by itself once signed in again", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await c.reading(false);
+    await c.reading(false);
+    const key = `google-signin:${c.company.id}:${g.id}`;
+    const deadline = Date.now() + 10_000;
+    const cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toMatch(/Settings → Funding → Funding sources, press Sign in to Google on the Google AI Pro card/);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    let open = cards[0]!.status;
+    while (open === "open" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      open = (await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status;
+    }
+    expect(open).not.toBe("open");
+  });
+});
+
+describe("holding Google work", () => {
+  it("waits while agy is signed out, and starts once signed in", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    const w = await c.agentOn(g.id, "gemini-3-pro");
+    await c.reading(false);
+    await c.scheduler.tickOnce();
+    expect(await c.wake(w)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/^Google sign-in needed/) });
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    await c.scheduler.tickOnce();
+    expect((await c.wake(w)).status).toBe("launched");
+  });
+
+  it("each company waits on its own runner's sign-in, not another company's (Freddy's B1)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    const b = await c.secondCompany();
+    const wB = await b.agentOnB(g.id, "gemini-3-pro");
+    // Company A's runner is signed in; company B's runner never was, so B's Google work waits instead of failing on it.
+    await c.scheduler.tickOnce();
+    expect(await c.wake(wB)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/not signed in on this company's runner yet/) });
+    // Sign in with no company named goes to the runner that still needs it: B's.
+    const start = await c.req("POST", `/api/funding-sources/${g.id}/google/signin`, {});
+    expect(start.json()).toMatchObject({ companyId: b.id, url: expect.stringContaining("state=b") });
+    expect(b.sentB.some((s) => s.type === "antigravity.signin.start")).toBe(true);
+    // B's runner signs in, then lapses: B gets the card, A's runner staying signed in neither hides it nor closes it.
+    await b.readingB(true);
+    await b.readingB(false);
+    const key = `google-signin:${b.id}:${g.id}`;
+    const deadline = Date.now() + 10_000;
+    let cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    while (!cards.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      cards = await c.db.select().from(decisions).where(eq(decisions.dedupeKey, key));
+    }
+    expect(cards).toHaveLength(1);
+    expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `google-signin:${c.company.id}:${g.id}`))).toHaveLength(0);
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect((await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status).toBe("open");
+    // The owner-wide card still reads signed in, since A's runner is.
+    expect((await c.db.select().from(fundingSources).where(eq(fundingSources.id, g.id)))[0]!.signinState).toBe("signed_in");
+    // B signs in: its card closes and its work starts.
+    await b.readingB(true);
+    let open = "open";
+    while (open === "open" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      open = (await c.db.select().from(decisions).where(eq(decisions.id, cards[0]!.id)))[0]!.status;
+    }
+    expect(open).not.toBe("open");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(wB)).status).toBe("launched");
+  });
+
+  it("a used-up Claude/GPT group never holds a Gemini agent; a used-up Gemini group does", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.reading(true, { "gemini.five_hour": 0.5, "partner.five_hour": 0 });
+    const gemini = await c.agentOn(g.id, "gemini-3-pro");
+    await c.scheduler.tickOnce();
+    expect((await c.wake(gemini)).status).toBe("launched");
+
+    await c.db.update(agents).set({ fundingSourceId: null }).where(eq(agents.fundingSourceId, g.id));
+    const partner = await c.agentOn(g.id, "claude-sonnet-4-5");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(partner)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/partner\.five_hour/) });
+
+    await c.db.update(agents).set({ fundingSourceId: null }).where(and(eq(agents.fundingSourceId, g.id)));
+    await c.reading(true, { "gemini.five_hour": 0, "partner.five_hour": 1 });
+    const geminiFull = await c.agentOn(g.id, "gemini-3-flash");
+    await c.scheduler.tickOnce();
+    expect(await c.wake(geminiFull)).toMatchObject({ status: "deferred", statusReason: expect.stringMatching(/gemini\.five_hour/) });
+  });
+});

@@ -192,27 +192,27 @@ describe("status line (BOS-1517)", () => {
       mode: "server",
       waitingCount: 1,
       running: [{ ...data.running[0]!, statusLine: { step: "slot 1: running the check", since, next: "It merges by itself if the check passes.", blocker: null } }],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a train seat", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a train seat", since, next: "It takes a seat as soon as one frees; its check then starts by itself.", blocker: "Every merge-train seat is taken." } }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge line", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every place in the merge line is taken." } }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
     render(<MergeQueue companies={[company]} companyId="c1" />);
-    expect(await screen.findByText("Waiting for a train seat")).toBeTruthy();
+    expect(await screen.findByText("Waiting for a place in the merge line")).toBeTruthy();
     const lines = document.querySelectorAll("[data-status-line]");
     expect(lines).toHaveLength(2);
     expect(lines[0]!.textContent).toMatch(/^Slot 1: running the check · since .*\(12m\)\. Next: It merges by itself if the check passes\.$/);
-    expect(lines[1]!.textContent).toMatch(/Next: It takes a seat as soon as one frees; its check then starts by itself\. In the way: Every merge-train seat is taken\.$/);
+    expect(lines[1]!.textContent).toMatch(/Next: It gets a place as soon as one frees; its check then starts by itself\. In the way: Every place in the merge line is taken\.$/);
     // The page header's slot figures (BOS-1942) are not a "waiting for a check slot" line.
     expect(screen.queryByText(/waiting for a check slot/i)).toBeNull();
   });
 
-  it("shows Move to front on a row waiting for a train seat (BOS-1516, BOS-1510), a button with a real label for touch", async () => {
+  it("shows Move to front on a row waiting for a place in the merge line (BOS-1516, BOS-1510), a button with a real label for touch", async () => {
     const server = {
       ...data,
       mode: "server",
       waitingCount: 1,
       running: [],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a train seat", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: true, failedCheck: false, place: 1 }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: true, failedCheck: false, place: 1 }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
@@ -314,6 +314,21 @@ describe("merge queue attention layout (BOS-1239)", () => {
     expect(container.textContent).not.toMatch(/held|Main is red|failing its check/i);
   });
 
+  it("a merge check held for a place in the merge line says its place as 'next in line' or 'N ahead in line' (BOS-3642)", async () => {
+    const held = "waiting for a place in the merge line";
+    const rows = [
+      checkRow({ id: "s1", ticketId: "s1", ref: "APP-31", position: null, heldBy: held, seatPlace: 1 }),
+      checkRow({ id: "s2", ticketId: "s2", ref: "APP-32", position: null, heldBy: held, seatPlace: 3 }),
+    ];
+    serve(calm, { mode: "server", slots: 2, running: 0, rows });
+    goTo("#/merge-queue/c1/checks");
+    const { container } = render(<MergeQueue companies={[company]} companyId="c1" />);
+    await screen.findByText("APP-32");
+    const why = [...container.querySelectorAll("[data-check-wait-why]")].map((n) => n.textContent?.trim());
+    expect(why).toEqual(["Waiting for a place in the merge line (next in line).", "Waiting for a place in the merge line (2 ahead in line)."]);
+    expect(container.textContent).not.toMatch(/seat|train|lane/i);
+  });
+
   it("2 running + 3 waiting (one Background lane) are numbered 3, 4, 5, and the header says the real order (BOS-2507)", async () => {
     // The server's position also counts a waiting merge check (1), which this tab leaves out: the quick ones arrive as 2, 3, 4.
     const rows = [
@@ -322,7 +337,7 @@ describe("merge queue attention layout (BOS-1239)", () => {
       checkRow({ id: "m1", ticketId: "m1", ref: "APP-90", kind: "merge", position: 1 }),
       checkRow({ id: "w1", ticketId: "w1", ref: "APP-21", position: 2 }),
       checkRow({ id: "w2", ticketId: "w2", ref: "APP-22", position: 3 }),
-      checkRow({ id: "w3", ticketId: "w3", ref: "APP-23", position: 4, lane: "background lane: newer ordinary work goes first" }),
+      checkRow({ id: "w3", ticketId: "w3", ref: "APP-23", position: 4, lane: "background work: newer ordinary work goes first" }),
     ];
     serve(calm, { mode: "server", slots: 2, running: 2, rows });
     goTo("#/merge-queue/c1/checks");
@@ -330,7 +345,7 @@ describe("merge queue attention layout (BOS-1239)", () => {
     await screen.findByText("APP-23");
     const items = [...container.querySelectorAll("[data-checks-list] article")];
     expect(items.map((a) => a.querySelector(".mq-pos")?.textContent ?? null)).toEqual([null, null, "3", "4", "5"]);
-    expect(container.textContent).toContain("running first, then in line order (Background lane after ordinary work)");
+    expect(container.textContent).toContain("running first, then in line order (background work goes after ordinary work)");
   });
 
   it("main red: only the checks main holds are counted as held (BOS-1262)", async () => {

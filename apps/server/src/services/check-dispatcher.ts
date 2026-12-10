@@ -12,7 +12,7 @@ import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPER
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
-import type { Eligible } from "./check-workers.js";
+import type { Eligible, IneligibleWorker } from "./check-workers.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { blocksClass, type WaitKind } from "./update-waits.js";
 import { tellOnce } from "./tell-once.js";
@@ -42,6 +42,8 @@ export type CheckDispatcherDeps = {
   /** BOS-1435: check workers. Absent (as in older tests) means none. */
   workers?: {
     eligible: (companyId: string) => Promise<Eligible[]>;
+    /** BOS-4073: enabled, connected workers set up for this company that cannot take jobs right now (e.g. out-of-date tools). */
+    ineligible?: (companyId: string) => Promise<IneligibleWorker[]>;
     send: (workerId: string, command: WorkerCommand) => boolean;
     isConnected: (workerId: string) => boolean;
   };
@@ -246,7 +248,10 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         for (const [k, d] of declined) {
           if (!d.why) continue;
           const before = prior.get(k);
-          idle.set(k, { companyId, machineKey: k, machine: d.machine, ...d.why, since: before && before.jobId === d.why.jobId && before.code === d.why.code ? before.since : t });
+          // BOS-4073: a not_ready worker refuses every queued job for the same machine reason, so keep its idle clock
+          // across passes even if the oldest queued job shifts to the next one in line.
+          const same = before && before.code === d.why.code && (before.jobId === d.why.jobId || d.why.code === "not_ready");
+          idle.set(k, { companyId, machineKey: k, machine: d.machine, ...d.why, since: same ? before.since : t });
         }
       };
       const prior = new Map([...idle].filter(([, v]) => v.companyId === companyId));
@@ -256,7 +261,22 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // BOS-1436: a worker gets the code only through the company runner, so with no runner able to pack it, no worker is used.
       const packer = runner && deps.bundles && deps.isConnected(runner.id) && deps.bundles.canPack(runner.id) ? runner.id : null;
       const workers = packer ? ((await deps.workers?.eligible(companyId)) ?? []) : [];
+      const notReady = packer ? ((await deps.workers?.ineligible?.(companyId)) ?? []) : [];
+      const noteNotReady = async () => {
+        if (!notReady.length) return;
+        const now = new Date();
+        for (const w of notReady) {
+          const waiting = await queue.nextForWorker(companyId, now, workerQuickOnly, w.takes);
+          if (!waiting) continue;
+          const text = w.reason.replace(/^Out of date:/, "it is out of date:").replace(/^(It|Its|The) /, (m) => m.toLowerCase());
+          declined.set(`worker:${w.id}`, {
+            machine: `check worker "${w.name}"`,
+            why: { jobId: waiting.id, ticketId: waiting.ticketId, kind: waiting.kind, scope: waiting.scope, code: "not_ready", text, expected: false },
+          });
+        }
+      };
       if (!runnerUp && !workers.length) {
+        await noteNotReady();
         settle();
         continue;
       }
@@ -305,6 +325,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       }
       // A job another machine took in this same pass is no longer waiting: only a job still queued counts as declined.
       for (const [k, d] of declined) if (d.why && !(await stillQueued(d.why.jobId))) declined.set(k, { ...d, why: null });
+      await noteNotReady();
       settle();
     }
   }

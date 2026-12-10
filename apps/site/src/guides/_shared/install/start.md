@@ -2,7 +2,9 @@
 docker compose --env-file images.env -f docker-compose.images.yml up -d
 ```
 
-Compose starts the database (`db`), a small `proxy` and the `updater`. The updater then downloads the server, launcher, runner and network-guard images and makes the server and the launcher itself. On the first start this takes a few minutes, which is normal.
+Compose starts the database (`db`), a small web front door (`proxy`) and the `updater`, the part that downloads and starts the rest. The updater then downloads the server, launcher, runner and network-guard images and makes the server and the launcher itself. On the first start this takes a few minutes, which is normal.
+
+Boss Man keeps two copies of its server so it can update without a gap, called blue and green. You will see blue first; green appears after an update.
 
 :::worked
 These commands show it running. The first lists the install's containers:

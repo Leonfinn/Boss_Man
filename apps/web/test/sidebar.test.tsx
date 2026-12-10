@@ -72,7 +72,7 @@ describe("settings pages", () => {
 describe("the main menu groups (BOS-1506)", () => {
   it("keeps every page reachable at its old address, with Settings pinned and Log out beside it", () => {
     show([]);
-    const pages: Record<string, string> = { Dashboard: "dashboard", Decisions: "decisions", Notifications: "notifications", Chat: "chat", Projects: "projects", Roadmap: "roadmap", Features: "features", Feedback: "feedback", Plan: "plan", "Merge queue": "merge-queue", Wiki: "wiki", Agents: "agents", Skills: "skills", Engagements: "engagements", Runs: "runs", "Scrum Master log": "scrum-master", "Workflow report": "workflow", Settings: "settings" };
+    const pages: Record<string, string> = { Dashboard: "dashboard", Decisions: "decisions", Notifications: "notifications", Chat: "chat", Projects: "projects", Roadmap: "roadmap", Features: "features", Feedback: "feedback", Dependencies: "plan", "Merge queue": "merge-queue", Wiki: "wiki", Agents: "agents", Skills: "skills", Engagements: "engagements", Runs: "runs", "Scrum Master log": "scrum-master", "Workflow report": "workflow", Settings: "settings" };
     for (const [name, id] of Object.entries(pages)) expect(screen.getByRole("link", { name }).getAttribute("href"), name).toBe(`#/${id}`);
     const pinned = document.querySelector(".side-pinned")!;
     expect(within(pinned as HTMLElement).getByRole("link", { name: "Settings" })).toBeTruthy();
@@ -96,5 +96,18 @@ describe("the main menu groups (BOS-1506)", () => {
     expect(screen.getByRole("link", { name: "Feedback" }).getAttribute("aria-current")).toBe("page");
     expect(JSON.parse(localStorage.getItem("bm-side-groups")!)).toEqual(["product"]);
     localStorage.removeItem("bm-side-groups");
+  });
+});
+
+describe("the phone Menu button's name (BOS-3842)", () => {
+  it("adds the current page when it is in the menu", () => {
+    show([], undefined, [], "wiki");
+    expect(screen.getByRole("button", { name: "Menu, Wiki" })).toBeTruthy();
+  });
+
+  it("is just \"Menu\" on a page that is not in the menu, never \"Menu, Menu\"", () => {
+    show([], undefined, [], "spend");
+    expect(screen.getByRole("button", { name: "Menu" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Menu, Menu" })).toBeNull();
   });
 });

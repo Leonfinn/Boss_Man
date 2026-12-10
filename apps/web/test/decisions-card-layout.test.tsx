@@ -36,7 +36,7 @@ describe("the line under each button", () => {
     show(decision());
     expect(screen.getByText("Moss starts building now. Nothing merges until the reviewers pass it and you sign it off.")).toBeTruthy();
     expect(screen.getByText("Moss keeps planning and rewrites the plan, using your note. Nothing is built.")).toBeTruthy();
-    const approve = screen.getByRole("button", { name: "Approve plan, recommended" });
+    const approve = screen.getByRole("button", { name: "Approve plan" });
     expect(document.getElementById(approve.getAttribute("aria-describedby")!)?.textContent).toContain("Moss starts building now.");
     expect(screen.getAllByText("Recommended")).toHaveLength(1);
     expect(screen.getByText("Your answer")).toBeTruthy();
@@ -78,7 +78,7 @@ describe("the line under each button", () => {
     expect(effectOf(d, "Ship it now")).toBeNull();
     const { container } = show(d);
     expect(container.querySelector(".actions.wide")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Wait for the review, recommended" }).className).toContain("primary");
+    expect(screen.getByRole("button", { name: "Wait for the review Recommended" }).className).toContain("primary");
     expect(container.querySelector(".effect")).toBeNull();
   });
 });

@@ -43,12 +43,12 @@ describe("machinesToCsvRows", () => {
   it("leaves a figure with no value empty, not 0", () => {
     expect(
       machinesToCsvRows([
-        { name: "Company runner", connected: true, stats: stats("runner") },
+        { name: "Runner", connected: true, stats: stats("runner") },
         { name: "Spare, big", connected: false, stats: stats("w1", { total: 0, passed: 0, failed: 0, stuck: 0, medianSeconds: null, longestSeconds: null }) },
         { name: "New one", connected: true, stats: undefined },
       ]),
     ).toEqual([
-      ["Company runner", "yes", 10, 8, 1, 1, 840, 3000],
+      ["Runner", "yes", 10, 8, 1, 1, 840, 3000],
       ["Spare, big", "no", 0, 0, 0, 0, "", ""],
       ["New one", "yes", 0, 0, 0, 0, "", ""],
     ]);
@@ -116,7 +116,7 @@ describe("Download CSV buttons", () => {
     expect(cap.names[0]).toMatch(/^check-workers-7-days-\d{4}-\d{2}-\d{2}\.csv$/);
     expect((await cap.blobs[0]!.text()).split("\r\n")).toEqual([
       "machine,connected,checks,passed,failed,stuck,median_seconds,longest_seconds",
-      "Company runner,yes,10,8,1,1,840,3000",
+      "Runner,yes,10,8,1,1,840,3000",
       "Spare machine,no,0,0,0,0,,",
       "",
     ]);

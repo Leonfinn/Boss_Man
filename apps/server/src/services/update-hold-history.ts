@@ -9,7 +9,7 @@ import { updateHolds } from "../db/schema.js";
 export const EVENTS_CAP = 200;
 export const KEEP_ROWS = 200;
 export const KEEP_DAYS = 90;
-const TEXT_MAX = 300;
+export const TEXT_MAX = 300;
 export const LOST_TITLE = "Ended without a record of how (the server restarted, or the hold was removed another way)";
 
 type HoldLike = {

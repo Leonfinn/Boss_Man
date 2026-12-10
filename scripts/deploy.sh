@@ -62,7 +62,7 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
   bad="$(unreadable_tracked "$dir")"
   [[ -n $bad ]] || return 0
   n="$(grep -c '' <<<"$bad")"
-  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts (a root shell with umask 077 does this to every file git writes). First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
+  printf "%s file(s) or folder(s) in %s can't be read by the server, which runs as user node and gets the permissions the files have on disk, so it would crash when it starts. First %s:\n%s\nFix, then run this again:\n  cd %q && git ls-files -z | xargs -0 chmod go+r && git ls-files | awk '{ while (sub(\"/[^/]*\$\", \"\")) print }' | sort -u | xargs -d '\\\\n' chmod go+rx && chmod go+rx ." \
     "$n" "$dir" "$((n < 10 ? n : 10))" "$(head -n 10 <<<"$bad" | sed 's/^/  /')" "$dir"
 }
 # END readable-check
@@ -83,6 +83,30 @@ needs_runner() { # old new
 
 DRY=0 FORCE=0 RUNNER=auto YES=0 ROLLBACK=0 RECREATE=0 COMMIT=
 RESULT=running FROM="" TO="" BACKUP="" STARTED="" MESSAGE=""
+WATCH_MAINT_DEPLOY=""
+
+# Tell the host watchman (DR-020 Part H) to stand aside while a by-hand deploy.sh runs on a single-server host.
+# PID-bound and auto-expiring (1 hour), so a killed deploy never leaves the watchman paused.
+watch_maint_start() {
+  ((!DRY)) || return 0
+  local d="${BOSSMAN_DEPLOYER:-$BACKUP_DIR/deployer}"
+  local st_dir="$d/state"
+  [[ -d $st_dir && ! -L $st_dir && -w $st_dir ]] || return 0
+  local f="$st_dir/watch-maintenance.deploy" until_s
+  until_s=$(($(date -u +%s) + 3600))
+  if (
+    umask 077
+    printf 'pid=%s\nuntil=%s\nreason=deploy.sh\n' "$$" "$until_s" >"$f.tmp"
+    chmod 600 "$f.tmp"
+    mv -f "$f.tmp" "$f"
+  ) 2>/dev/null; then
+    WATCH_MAINT_DEPLOY="$f"
+  fi
+}
+watch_maint_clear() {
+  [[ -n $WATCH_MAINT_DEPLOY && -f $WATCH_MAINT_DEPLOY && ! -L $WATCH_MAINT_DEPLOY ]] || return 0
+  if grep -qx "pid=$$" "$WATCH_MAINT_DEPLOY" 2>/dev/null; then rm -f "$WATCH_MAINT_DEPLOY" 2>/dev/null || true; fi
+}
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 write_status() { # tmp + mv so a reader never sees half a file
@@ -94,6 +118,7 @@ write_status() { # tmp + mv so a reader never sees half a file
   mv "$tmp" "$STATUS_FILE"
 }
 on_exit() {
+  watch_maint_clear || true
   if [[ $RESULT == running ]]; then RESULT=failed; MESSAGE="${MESSAGE:-stopped by an error, see the output above}"; write_status || true; fi
 }
 
@@ -227,9 +252,10 @@ main() {
   # With blue/green the server is two colours behind a proxy; this script knows only the single server. Swaps are the host deployer's job.
   local cf="${COMPOSE_FILE:-$(grep -s '^COMPOSE_FILE=' .env | tail -1 | cut -d= -f2- || true)}"
   if [[ $cf == *truenas-bluegreen.yml* ]] && ((! DRY)); then
-    die "This install uses blue/green (truenas-bluegreen.yml in COMPOSE_FILE): server swaps are done by the host deployer. For a change to deploy/ or docker-compose.yml, see docs/06-install-truenas.md, 9d. To go back to a single server, see the same section."
+    die "This install updates the server through the host deployer, so this script cannot do it. To apply a change to the files that run Boss Man itself, or to go back to a single server, see section 9d of the guide \"Installing Boss Man on TrueNAS SCALE\"."
   fi
   STARTED="$(now)"; trap on_exit EXIT
+  watch_maint_start
   ((DRY)) && say "DRY RUN: nothing below is actually changed."
   ((ROLLBACK)) && { do_rollback; exit 0; }
 

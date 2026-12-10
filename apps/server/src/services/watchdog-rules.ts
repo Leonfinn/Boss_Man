@@ -25,6 +25,8 @@ export type SnapTicket = {
   queuedBehind?: string[];
   /** BOS-3143: refs of the tickets whose merge holds this one before review (the same-file overlap hold, BOS-2968) while that merge is still ahead: it is held, not stalled. */
   heldBehind?: string[];
+  /** BOS-4003: held in Ready by an active non-agent start hold (merge/check/owner queue, company WIP limit, or Next up behind the assignee's live run): it cannot start yet, so `unstarted` skips it. Agent-limit holds stay on `queuedBehind` (BOS-2875). */
+  startHeld?: boolean;
   /** Send-backs so far. */
   bounces: number;
   /**
@@ -33,6 +35,12 @@ export type SnapTicket = {
    * idle clock restarts when the last one ends. Absent in the backtest, which has no check history.
    */
   checks?: Array<{ from: Date; to: Date | null; /** Place in the check line while queued (1 = next). Absent once running or ended. */ position?: number }>;
+  /**
+   * BOS-3740: a ticket in review that Boss Man holds as "Being checked" (`check_hold_at` set): no review is open and none can be
+   * until its quick check (and any GitHub CI before review) ends. Read from the same mark the board shows, so a check job the
+   * `checks` list misses (a newer cancelled row, a pass waiting on GitHub's CI) cannot turn the wait into a "no movement in review" flag.
+   */
+  beingChecked?: boolean;
 };
 
 export type SnapRun = { id: string; ticketId: string; agentId: string | null; startedAt: Date; endedAt: Date | null; outcome: string | null };
@@ -187,7 +195,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // started. The short grace lets the scheduler start it first; a ticket made ready with no blocker was
       // never waiting to be started, so it is left to the missed-work sweep.
       // BOS-3143: held before review behind another ticket's merge (same files): it waits for that merge, so "no run started" is false news.
-      if (x.heldBehind?.length) continue;
+      // BOS-4003: held by a non-agent start hold (merge/check/owner queue, company WIP limit, or Next up): it cannot start yet, so waking the assignee only burns a refused run.
+      if (x.heldBehind?.length || x.startHeld) continue;
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
         // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,
@@ -210,6 +219,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
         }
         continue;
       }
+      // BOS-3740: held as "Being checked" with no live job in the list: the reviews open when the check settles, so nobody can act.
+      if (x.beingChecked) continue;
       const idle = t - since - covered(runs.map((r) => [r.startedAt.getTime(), (r.endedAt ?? now).getTime()]), since, t);
       if (idle >= s.reviewHours * H) add("stale_review", { idleMs: idle, limitMs: s.reviewHours * H });
     } else if (x.state === "blocked") {

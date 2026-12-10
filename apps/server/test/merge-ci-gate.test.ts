@@ -25,9 +25,11 @@ import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { holdView } from "../src/services/review-holds.js";
+import { OVERLAP_HOLD_KIND } from "../src/services/overlap-hold.js";
 import { conversationLines } from "../src/services/ticket-chat.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue } from "./helpers/queue-runner.js";
+import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -89,6 +91,8 @@ function fakeGitHub() {
     cancelStatus: 202,
     /** BOS-3542: commits whose Actions runs GitHub answers "Not Found" for (a lost or never-seen merge copy). */
     notFound: new Set<string>(),
+    /** BOS-3952: the CI workflow's recent runs on main (`/actions/workflows/ci.yml/runs?branch=main`), as minutes each took. Empty: GitHub answers 404. */
+    mainRunMinutes: null as number[] | null,
   };
   const last = new Map<number, WorkflowRun>();
   const json = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -123,6 +127,10 @@ function fakeGitHub() {
     if (/\/actions\/runs\/\d+\/rerun$/.test(url)) {
       state.reruns.push(url);
       return state.rerunStatus === 201 ? json(201, {}) : json(state.rerunStatus, { message: "Resource not accessible by personal access token" });
+    }
+    if (/\/actions\/workflows\/ci\.yml\/runs\?branch=main/.test(url) && state.mainRunMinutes) {
+      const began = Date.now() - 3 * 3_600_000;
+      return json(200, { workflow_runs: state.mainRunMinutes.map((m, i) => ({ id: 5000 + i, run_attempt: 1, name: "CI", event: "push", status: "completed", conclusion: "success", head_sha: fakeSha(`main-${i}`), created_at: new Date(began).toISOString(), updated_at: new Date(began + m * 60_000).toISOString() })) });
     }
     if (/\/actions\/runs\?branch=/.test(url)) return json(200, { total_count: state.branchRuns.length, workflow_runs: state.branchRuns });
     if (runs) {
@@ -159,8 +167,8 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const lead = { on: true };
   const leader = { ...createLeader(), isLeader: () => lead.on };
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader, ciTiming: { pollMs: 10, graceMs: 60, ceilingMs: 3_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
-  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
-  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  // BOS-3762: the owner rows without POST /api/setup's password hash (about 80 ms of CPU a test); no test here signs in.
+  const cookie = await signedInOwner(db);
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
@@ -249,6 +257,26 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     const open = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
     expect(open).toEqual([{ dedupeKey: expect.stringContaining("owner-todo:ci-identity:") }]);
+  });
+
+  // BOS-3952: on 7 Dec GitHub's own run took 30 to 49 minutes, so the fixed 30-minute wait cancelled half of the healthy merges.
+  // The wait is read from the CI workflow's recent runs on main (the live shape: main's runs 14 to 48 minutes) and said in the note.
+  it("BOS-3952: the wait for GitHub follows its recent runs on main, and the push note says so", async () => {
+    const c = (ctx = await setup({ queue: true }));
+    c.gh.state.mainRunMinutes = [14, 30, 32, 33, 35, 37, 44, 47, 48, 33];
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    const note = (await c.events()).find((e) => /Pushed the merge commit/.test(e));
+    // Slowest 5% (48) plus the 10-minute margin.
+    expect(note).toContain("GitHub gets 58 minutes");
+    expect(note).toContain("last 10 completed CI runs on the main branch (median 33 minutes, slowest 48 minutes)");
+  });
+
+  it("BOS-3952: with no recent runs to read the wait stays at the old 30 minutes, and the note says why", async () => {
+    const c = (ctx = await setup({ queue: true }));
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    const note = (await c.events()).find((e) => /Pushed the merge commit/.test(e));
+    expect(note).toContain("GitHub gets 30 minutes");
+    expect(note).toContain("could not be read");
   });
 
   it("publishes the merge commit, merges once CI passes on it, records the pass and deletes the CI branch", async () => {
@@ -380,6 +408,52 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
 
   it("a red CI after a waits-on link was added mid-CI holds the ticket instead of sending it back (BOS-1643)", async () => {
     await markedMidCi((c, fix) => c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: fix }));
+  });
+
+  // BOS-3747 (5 Dec, BOS-3678): an urgent ticket changing the same files moved to review while this merge's CI ran, and the
+  // overlap hold gave this one a "yield" waits-on link. That link only orders two merges; this branch's own tests failed, so
+  // it goes back to its author with the failure instead of sitting in "Passed, held" to rejoin the line and fail again.
+  // Fails on the code before: the yield link held it (outcome "held", still in review, no wake).
+  it("a red CI after a same-file yield link was added mid-CI sends the ticket back; the link isn't a fix (BOS-3747)", async () => {
+    const c = (ctx = await setup());
+    const urgent = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Urgent work on the same file", state: "in_progress" })).json() as { id: string };
+    let linked = false;
+    c.gh.state.ci = (sha) => (sha === MERGE ? (linked ? red([job("check", "failure", 3, "Run tests")]) : running()) : green());
+    const approved = approveAndWait(c.req, c.ticket.id);
+    for (let i = 0; i < 300 && !(c.gh.reads.get(MERGE) ?? 0); i++) await new Promise((r) => setTimeout(r, 10));
+    // What overlapHold writes for a yield: the link and its overlap_hold row naming the urgent ticket.
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: urgent.id, until: "merged" });
+    await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent work to land first", detail: { blockerIds: [urgent.id], files: ["src/a.ts"], yieldTo: true } });
+    linked = true;
+    const res = (await approved).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    expect(res.message).toMatch(/GitHub CI failed/);
+    expect(await c.state()).toMatchObject({ systemState: "in_progress", mergeCommit: null });
+    expect(await holdView(c.db, c.ticket.id)).toBeNull();
+    const [wake] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id));
+    expect(wake!.note).toContain("GitHub CI failed on the merge of your branch");
+  });
+
+  it("the same yield link beside a marked merge-check fix still holds: the fix may explain the red (BOS-3747, BOS-1643)", async () => {
+    await markedMidCi(async (c, fix) => {
+      await c.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, fix));
+      await c.db.insert(ticketDependencies).values({ blockedTicketId: c.ticket.id, blockerTicketId: fix, until: "merged" });
+      await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: OVERLAP_HOLD_KIND, summary: "Waits for urgent work to land first", detail: { blockerIds: [fix], files: ["src/a.ts"], yieldTo: true } });
+    });
+  });
+
+  // BOS-3747: GitHub CI failed while the gate's own check still ran, and the ticket went back. Before, the job ran on to its
+  // end (it is left running for a pass to reuse), holding a check slot for a ticket no longer in the line: on 5 Dec, 5 minutes.
+  it("a red CI that sends the ticket back stops its merge check job at once (BOS-3747)", async () => {
+    const c = (ctx = await setup({ holdVerify: true, queue: true }));
+    c.gh.state.failedRerunStatus = 403;
+    c.gh.state.ci = (sha) => (sha === MERGE ? red([job("check", "failure", 3, "Run tests")]) : green());
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "verify_failed" });
+    expect((await c.state()).systemState).toBe("in_progress");
+    const jobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id));
+    expect(jobs.map((j) => j.state)).toEqual(["cancelled"]);
+    expect(jobs[0]!.reason).toMatch(/left the merge line/);
   });
 
   // R40 (BOS-1685): once a GitHub-only red holds only what touches it, a released ticket's GitHub run still fails in
