@@ -90,7 +90,7 @@ describe("the opening of a card with steps (BOS-1660 B)", () => {
 
   it("refuses a step that names no place, saying which one", () => {
     const r = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, steps: ["Open Settings → Server and runner → This host.", "Undo it afterwards."] });
-    expect(r.error).toMatch(/^Step 2 doesn't say where it happens\. Say where this step happens/);
+    expect(r.error).toMatch(/Step 2: doesn't say where it happens\. Say where this step happens/);
     expect(stepPlace("Undo it afterwards.", SERVER)).toBeNull();
   });
 
@@ -99,6 +99,63 @@ describe("the opening of a card with steps (BOS-1660 B)", () => {
     expect(stepPlace("Open Wiki → Runs → tick the thing.", SERVER)).toBeNull();
     expect(stepPlace("Open Gadgets → Fizz.", SERVER)).toBeNull();
     expect(stepPlace("Open Settings → Server and runner → This host.", SERVER)).toBe("Boss Man, in Settings");
+  });
+
+  it("BOS-4093: recognises Boss Man screens named without arrows (including Board), while rejecting broken paths and field mentions", () => {
+    expect(stepPlace("On your live Board, open the Blocked lane and find a held ticket.", SERVER)).toBe("Boss Man, on the Board");
+    expect(stepPlace("Open the Development Board and check the Blocked lane.", SERVER)).toBe("Boss Man, on the Board");
+    expect(stepPlace("In the Board's Blocked lane, compare the group heading with the column.", SERVER)).toBe("Boss Man, on the Board");
+    expect(stepPlace("Open Board → Blocked lane and check the group heading.", SERVER)).toBe("Boss Man, on the Board");
+    expect(stepPlace("Open Board → Secrets.", SERVER)).toBeNull();
+    expect(stepPlace("On the Skills page, pick claude-seo and press Remove.", SERVER)).toBe("Boss Man, in Skills");
+    expect(stepPlace("Open Settings and look at Secrets.", SERVER)).toBe("Boss Man, in Settings");
+    expect(stepPlace("On the Secrets page, press Rotate.", SERVER)).toBe("Boss Man, in Settings");
+    expect(stepPlace("Under Config, check Before merging.", SERVER)).toBe("Boss Man, on the Board");
+    // A field name ("Email field") is not a screen location.
+    expect(stepPlace("Type your address in the Email field.", SERVER)).toBeNull();
+  });
+
+  it("BOS-4093: accepts Board-location steps directly, and lets CEO lintOverride cover R21 while refusing unmatched overrides", () => {
+    const boardSteps = [
+      "Open your live Board and scroll to the Blocked lane.",
+      "On the Development Board, find a ticket that is approved and held behind another merge.",
+      "In the Board's Blocked lane, check whether the heading says approved, waiting to merge.",
+    ];
+    const direct = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: boardSteps, serverHost: SERVER });
+    expect(direct.error).toBeNull();
+    expect(direct.opening?.where).toEqual(["Steps 1–3: Boss Man, on the Board"]);
+
+    // When a step genuinely lacks a recognised location, R21 refuses it, names R21 for the CEO, and lintOverride matches it.
+    const missing = ["Open your live Board and scroll to the Blocked lane.", "Undo it afterwards."];
+    const refused = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, serverHost: SERVER });
+    expect(refused.error).toMatch(/Step 2: doesn't say where it happens/);
+    expect(refused.error).toMatch(/R21/);
+
+    // Non-CEO still cannot override R21.
+    const nonCeo = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, lintOverride: [{ steps: [2], rules: ["R21"], reason: "Step 2 stays on the Board from step 1." }], serverHost: SERVER });
+    expect(nonCeo.error).toMatch(/Only the CEO/);
+
+    // Matching CEO override (with or without explicit rule name) goes through and records the R21 finding.
+    const overridden = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, lintOverride: [{ steps: [2], rules: ["R21"], reason: "Step 2 stays on the Board from step 1." }], serverHost: SERVER });
+    expect(overridden.error).toBeNull();
+    expect(overridden.lint?.override?.findings).toEqual([expect.objectContaining({ step: 2, rule: "R21" })]);
+
+    const overriddenByStepOnly = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, lintOverride: [{ steps: [2], reason: "Step 2 stays on the Board from step 1." }], serverHost: SERVER });
+    expect(overriddenByStepOnly.error).toBeNull();
+    expect(overriddenByStepOnly.lint?.override?.findings).toEqual([expect.objectContaining({ step: 2, rule: "R21" })]);
+
+    // Unmatched overrides are themselves refused, never silently ignored.
+    const wrongStep = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, lintOverride: [{ steps: [1], reason: "Step 1 does not need an override." }], serverHost: SERVER });
+    expect(wrongStep.error).toMatch(/step 2 \(R21\) isn't covered/);
+
+    const extraStep = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, lintOverride: [{ steps: [1, 2], reason: "Only step 2 was refused." }], serverHost: SERVER });
+    expect(extraStep.error).toMatch(/override for step 1 matches nothing/);
+
+    const wrongRule = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: missing, byCeo: true, lintOverride: [{ steps: [2], rules: ["R17"], reason: "Wrong rule name on step 2." }], serverHost: SERVER });
+    expect(wrongRule.error).toMatch(/step 2 \(R21\) isn't covered/);
+
+    const nothingRefused = checkAsk({ triedFirst: TRIED, why: WHY, minutes: 3, ownerMustDo: true, steps: boardSteps, byCeo: true, lintOverride: [{ steps: [1], reason: "Nothing was refused on step 1." }], serverHost: SERVER });
+    expect(nothingRefused.error).toMatch(/nothing was refused/);
   });
 
   it("keeps the lint's own refusal first, before the opening", () => {

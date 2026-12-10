@@ -4,7 +4,7 @@
 import { settledFactRefusal, splitOwnerSteps, type StepSource } from "@boss-man/shared";
 import { type LintOverrideInput, cleanOverride, overrideTooShort, resolveOverride } from "./lint-override.js";
 import { composeFactsFrom } from "./compose-steps.js";
-import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, placeMissingText, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
+import { type CardLint, type HostFacts, type SelfDeployFacts, NOT_OVERRIDABLE, fillHostTokens, fillHostTokensIn, fillServerHost, lintLines, placeFindings, unfilledTokens, lintOwnerSteps, parseProof } from "./steps.js";
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { type OwnerRecordFacts, fillOwnerSetupTokens, usesOwnerSetupToken } from "./owner-record.js";
 import type { Addon, AddonFacts } from "./addons.js";
@@ -133,23 +133,24 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   steps = fillServerHost(steps, a.serverHost);
   const compose = composeFactsFrom(a.hostValues);
   const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}) }, proof);
-  const refuse = [...company.findings, ...lint0.refuse];
+  // BOS-4093: run the step-location check (R21) inside the same refuse/soft pipeline as the other rules, so a refusal
+  // is recorded against those steps and a CEO lintOverride matches it instead of reporting "nothing was refused".
+  const place = placeFindings(steps, a.serverHost);
+  const refuse = [...company.findings, ...lint0.refuse, ...place.findings];
   const warn = lint0.warn;
   const hard = refuse.filter((f) => NOT_OVERRIDABLE.has(f.rule));
   const soft = refuse.filter((f) => !NOT_OVERRIDABLE.has(f.rule));
   const tail = "Fix the steps and raise it again. The owner pastes each command exactly as written and has no other document open.";
   if (hard.length) return { error: `These steps can't go to the owner as written:\n${lintLines(refuse)}\n${tail}${override ? " lintOverride can't let through a command that isn't copy-safe, a value Boss Man doesn't have, or a command that waits for typed input, opens a pager or never returns." : ""}` };
-  if (soft.length && !override) return { error: `These steps can't go to the owner as written:\n${lintLines(soft)}\n${tail}${a.byCeo ? " If a finding is wrong, pass lintOverride naming the step and the reason; the owner sees it on the card." : ""}` };
+  if (soft.length && !override) return { error: `These steps can't go to the owner as written:\n${lintLines(soft)}\n${tail}${a.byCeo ? ` If a finding is wrong, pass lintOverride naming the step (and optionally the rule: ${[...new Set(soft.map((f) => f.rule))].join(", ")}) and the reason; the owner sees it on the card.` : ""}` };
   // R35: the override must name each refused step; one it doesn't name stays refused.
   const resolved = resolveOverride(soft, override, { strict: true });
   if (resolved.error !== null) return { error: `These steps can't go to the owner as written:\n${resolved.uncovered?.length ? lintLines(resolved.uncovered) : resolved.error}\n${resolved.uncovered?.length ? `${resolved.error}\n` : ""}${tail}` };
   const covered = resolved.covered;
   // BOS-1660: after the lint, so a step that can't work as written is told so first. "Where" is worked out from the steps,
-  // never typed; a step that names no place is refused, and the card opens with why and minutes.
+  // never typed, and the card opens with why and minutes.
   const openingProblem = cardOpeningProblem(a.why, a.minutes);
   if (openingProblem) return { error: openingProblem };
-  const place = placeFindings(steps, a.serverHost);
-  if (place.findings.length) return { error: placeMissingText(place.findings.map((f) => f.step)) };
   const lint: CardLint = { warn, ...(covered.length ? { override: { reason: covered.map((c) => c.reason).join(" "), findings: covered.flatMap((c) => c.findings), entries: covered } } : {}), ...(proof ? { proof } : {}) };
   // BOS-1665: the checker read the tags above; the owner's steps leave here without them, and the source of each step
   // is kept beside them for the muted "Written from…" line. No screen or push has to remember to strip a tag.

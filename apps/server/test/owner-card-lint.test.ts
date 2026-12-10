@@ -515,7 +515,7 @@ describe("checkAsk with the lint", () => {
   });
 
   describe("R35: an override names the steps and rules it covers", () => {
-    const two = ["Follow docs/06 for the folder.", "Open Settings → Funding → Add funding source.", "Follow docs/07 for the other folder."];
+    const two = ["In Settings → Funding, follow docs/06 for the folder.", "Open Settings → Funding → Add funding source.", "In Settings → Funding, follow docs/07 for the other folder."];
     const why = "The docs are right for these steps.";
     it("a plain reason can't cover refusals on two steps (it used to clear both; this fails on the old code)", () => {
       const r = checkAsk({ triedFirst: TRIED, steps: two, lintOverride: why, byCeo: true });
@@ -536,9 +536,7 @@ describe("checkAsk with the lint", () => {
     });
 
     it("naming every refused step lets them through, and the card keeps one entry per reason", () => {
-      // BOS-1660: every step also names where it happens, so only R1 is left to override.
-      const placed = ["In Settings → Funding, follow docs/06 for the folder.", two[1]!, "In Settings → Funding, follow docs/07 for the other folder."];
-      const r = checkAsk({ triedFirst: TRIED, ...OPEN, steps: placed, lintOverride: [{ steps: [1], rules: ["R1"], reason: why },{ steps: [3], reason: "The seventh doc is right as well." }], byCeo: true });
+      const r = checkAsk({ triedFirst: TRIED, ...OPEN, steps: two, lintOverride: [{ steps: [1], rules: ["R1"], reason: why },{ steps: [3], reason: "The seventh doc is right as well." }], byCeo: true });
       expect(r.error).toBeNull();
       expect(r.lint?.override?.entries).toEqual([
         { reason: why, findings: [expect.objectContaining({ step: 1, rule: "R1" })] },
@@ -653,5 +651,48 @@ describe("raise_decision checks the owner's steps", () => {
     // A root block on the same folder is fine, and reaches the owner.
     const rootRead = await m.callTool({ name: "raise_decision", arguments: card([step("Look at the backups:", sh("ls -l /mnt/backups", { host: "nas01", as: "root" }))], { question: "Check the backups folder?" }) });
     expect(isError(rootRead)).toBe(false);
+  });
+
+  it("BOS-4093: raise_decision accepts Board steps, lets CEO override an R21 refusal, and refuses an unmatched override", async () => {
+    const c = (ctx = await setup());
+    const ceo = await c.mcp(c.ceo.id);
+    const boardCard = card(
+      [
+        "On your live Board, open the Blocked lane.",
+        "On the Development Board, find a held approved ticket.",
+        "In the Board's Blocked lane, check whether the heading matches its column.",
+      ],
+      { question: "Does the Blocked lane match the column?" },
+    );
+    const accepted = await ceo.callTool({ name: "raise_decision", arguments: boardCard });
+    expect(isError(accepted)).toBe(false);
+
+    // An unmatched override on a card with no refusals is refused (not silently ignored).
+    const unneeded = await ceo.callTool({
+      name: "raise_decision",
+      arguments: { ...boardCard, question: "Second Board check?", lintOverride: [{ steps: [1], reason: "Nothing was refused here." }] },
+    });
+    expect(isError(unneeded)).toBe(true);
+    expect(textOf(unneeded)).toMatch(/nothing was refused/);
+
+    // A step that genuinely lacks a location is refused as R21, and a matching CEO lintOverride lets it through.
+    const missingCard = card(["On your live Board, open the Blocked lane.", "Compare the heading with the column."], { question: "Check Blocked lane heading?" });
+    const refused = await ceo.callTool({ name: "raise_decision", arguments: missingCard });
+    expect(isError(refused)).toBe(true);
+    expect(textOf(refused)).toMatch(/Step 2: doesn't say where it happens/);
+    expect(textOf(refused)).toMatch(/R21/);
+
+    const wrongOverride = await ceo.callTool({
+      name: "raise_decision",
+      arguments: { ...missingCard, lintOverride: [{ steps: [1], reason: "Wrong step targeted." }] },
+    });
+    expect(isError(wrongOverride)).toBe(true);
+    expect(textOf(wrongOverride)).toMatch(/step 2 \(R21\) isn't covered/);
+
+    const matched = await ceo.callTool({
+      name: "raise_decision",
+      arguments: { ...missingCard, lintOverride: [{ steps: [2], rules: ["R21"], reason: "Step 2 continues on the Board opened in step 1." }] },
+    });
+    expect(isError(matched)).toBe(false);
   });
 });
