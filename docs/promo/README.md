@@ -23,14 +23,16 @@ All commands from the repo root. Use a short `TMPDIR` or Chromium will not start
 5. Assemble: `FFMPEG=<ffmpeg with libx264> OUT=<same folder> node docs/promo/build.mjs`
    Writes `boss-man-promo.mp4` (1920x1080, 30 fps, H.264, under GitHub's 10 MB limit) in `OUT`.
 
-6. Poster (`poster.jpg`, shown in the main README): one frame from the board scene, e.g.
-   `ffmpeg -ss 9 -i boss-man-promo.mp4 -frames:v 1 docs/promo/poster.jpg`.
+6. Poster (`poster.jpg`, 720 px wide, shown in the main README and as the home page's still): one frame from the
+   board scene, scaled to 720 wide, e.g.
+   `ffmpeg -v error -y -ss 9 -i boss-man-promo.mp4 -frames:v 1 -vf scale=720:-1 -q:v 4 docs/promo/poster.jpg`.
    The MP4 itself is uploaded by the owner through GitHub's README editor (see the research page BOS-1432).
 
-7. Autoplay loop (`boss-man-promo-loop.gif`, top of the main README, 10 s, 720 px wide, 15 fps, about 0.5 MB):
-   GitHub never autoplays an MP4 but plays a GIF on its own. Cut four 2.5 s pieces of the MP4 (board at 8 s,
-   agents at 16 s, merge queue at 32 s, roadmap at 52 s) with ffmpeg `trim` + `concat`, then `fps=15,scale=720:-1`
-   and a two-pass `palettegen` / `paletteuse` (160 colours) with `-loop 0`.
+7. Autoplay loop (`boss-man-promo-loop.gif`, top of the main README, 10 s, 720 px wide, 15 fps): GitHub never
+   autoplays an MP4 but plays a GIF on its own. Cut four 2.5 s pieces of the MP4 (board at 8 s, agents at 16 s,
+   merge queue at 32 s, roadmap at 50 s) with ffmpeg `-ss`/`-t` + `concat`, then `fps=15,scale=720:-2` and a
+   two-pass `palettegen` / `paletteuse` with `-loop 0`. The home page also serves the same loop as
+   `apps/site/public/img/promo-loop.mp4` (H.264, 720 wide, under 200 KB), which the site test checks.
 
 ## Files
 

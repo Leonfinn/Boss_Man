@@ -39,8 +39,8 @@ describe("docs/promo/facts.json", () => {
   });
 
   it("reads the full video's length for owner-facing text, rounded to the nearest second", () => {
-    // 63.136 s reads as 1 minute 3 seconds; the button and the video's label quote this, not a typed number.
-    expect(videoLength(facts.full.seconds)).toBe("1 minute 3 seconds");
+    // 64.003 s reads as 1 minute 4 seconds; the button and the video's label quote this, not a typed number.
+    expect(videoLength(facts.full.seconds)).toBe("1 minute 4 seconds");
     expect(videoLength(60)).toBe("1 minute");
     expect(videoLength(9.6)).toBe("10 seconds");
     expect(videoLength(125)).toBe("2 minutes 5 seconds");
