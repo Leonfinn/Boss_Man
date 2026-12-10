@@ -1397,6 +1397,25 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     expect(all.endedAt).not.toBeNull();
   });
 
+  // BOS-4043: on 9 Dec the hold's record kept "Waiting for 3 runs to finish" from 13:27 to 14:00, though the last run ended at
+  // 13:31: the banner's words were written once, when the wrap-up started, and never again.
+  it("BOS-4043: the hold's record follows the banner's run count down to the run's end", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds).where(eq(updateHolds.kind, "wrapup")))[0]!.events.map((e) => e.text).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toContain("Waiting for 1 run to finish.");
+    await c.maintenance.step();
+    expect(await banners()).toHaveLength(1); // nothing changed: nothing new is written
+    await c.finish(a);
+    await c.maintenance.step();
+    const after = await banners();
+    expect(after).toHaveLength(2);
+    expect(after.at(-1)).not.toContain("Waiting for");
+  });
+
   it("BOS-2933: a wrap-up pressed during a runner drain records the runner update as its tie", async () => {
     const c = (ctx = await setup());
     await c.req("POST", "/api/maintenance/start", {});
