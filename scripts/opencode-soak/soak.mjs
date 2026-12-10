@@ -79,11 +79,13 @@ const loadId = opt("load");
 // and stops itself, when the container's memory limit minus the memory its programs hold falls under this [2500].
 // Added 9 Dec 2026 after soaks sized for a 25 GiB runner filled one that had come back with a 9 GiB limit.
 const minFreeMb = num("min-free-mb", 2500);
+// SOAK_CGROUP_DIR names another folder in place of /sys/fs/cgroup: the test of the guard (BOS-4078) feeds it made-up figures.
+const cgroupDir = process.env.SOAK_CGROUP_DIR ?? "/sys/fs/cgroup";
 function containerFreeMb() {
   try {
-    const max = readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+    const max = readFileSync(path.join(cgroupDir, "memory.max"), "utf8").trim();
     if (max === "max") return Infinity;
-    const anon = Number(/^anon (\d+)/m.exec(readFileSync("/sys/fs/cgroup/memory.stat", "utf8"))?.[1] ?? 0);
+    const anon = Number(/^anon (\d+)/m.exec(readFileSync(path.join(cgroupDir, "memory.stat"), "utf8"))?.[1] ?? 0);
     return (Number(max) - anon) / 1048576;
   } catch {
     return Infinity; // no cgroup v2 files here: nothing to guard against
@@ -268,8 +270,10 @@ function tree(pid, seen = []) {
   } catch { /* the process went away between the two reads */ }
   return seen;
 }
-// OpenCode 2.x hands the work to a background service that leaves the child's process tree. Every process of this
-// run carries the run's own data folder in its environment, so the sampler also counts any process that names it.
+// OpenCode 2.x hands the work to a background service (`opencode serve --stdio`). It is still a child in the started
+// program's process tree (the BOS-4046 runs show this), but it runs in its own process group and session, so a signal
+// sent to the program's group does not reach it. Every process of this run carries the run's own data folder in its
+// environment, so the sampler also counts any process that names it, whatever its place in the tree.
 const mark = Buffer.from(`XDG_DATA_HOME=${dataDir}\0`);
 function family() {
   const pids = new Set(tree(child.pid));
@@ -312,19 +316,26 @@ function sample() {
   const row = { t: (Date.now() - started) / 1000, turn, requests, ...m };
   samples.push(row);
   appendFileSync(csv, `${row.t.toFixed(1)},${turn},${requests},${m.rssMb.toFixed(1)},${m.anonMb.toFixed(1)},${m.treeMb.toFixed(1)},${lastRequestBytes}\n`);
-  if (m.treeMb > ceilingMb && !stopWhy) {
-    stopWhy = `memory passed the ${ceilingMb} MB ceiling`;
-    killFamily();
-  }
-  if (containerFreeMb() < minFreeMb && !stopWhy) {
-    stopWhy = `the container had under ${minFreeMb} MB free (other work needs it)`;
-    killFamily();
-  }
-  if (Date.now() - started > minutes * 60_000 && !stopWhy) {
-    stopWhy = `the ${minutes}-minute limit`;
-    killFamily();
-  }
+  if (m.treeMb > ceilingMb) stopRun(`memory passed the ${ceilingMb} MB ceiling`);
+  if (containerFreeMb() < minFreeMb) stopRun(`the container had under ${minFreeMb} MB free (other work needs it)`);
+  if (Date.now() - started > minutes * 60_000) stopRun(`the ${minutes}-minute limit`);
 }
+// BOS-4078: one place for every stop of the script's own (ceiling, free memory, time limit). It records the first
+// reason, stops the program's processes and, at once, ends everything the script is waiting on: the open requests and
+// the idle and settle waits. Before, a stop during the idle wait left the script sending a prompt to a program that
+// had already closed, waiting for an answer that never came.
+let halt;
+const halted = new Promise((resolve) => (halt = resolve));
+function stopRun(why) {
+  if (stopWhy) return;
+  stopWhy = why;
+  killFamily();
+  for (const p of pending.values()) p.reject(new Error(`stopped: ${why}`));
+  pending.clear();
+  halt();
+}
+// Waits this long, or until a stop (or the program closing) ends the run.
+const pause = (ms) => Promise.race([new Promise((r) => setTimeout(r, ms)), halted]);
 const sampler = setInterval(sample, 2000);
 
 // ACP over stdio: one JSON message per line.
@@ -335,6 +346,9 @@ let updateBytes = 0;
 const sendMsg = (m) => child.stdin.write(JSON.stringify(m) + "\n");
 const request = (method, params) =>
   new Promise((resolve, reject) => {
+    // A program that has already closed never answers: say so now, do not wait for ever (BOS-4078).
+    if (stopWhy) return reject(new Error(`stopped: ${stopWhy}`));
+    if (exited) return reject(new Error(`opencode exited: ${stderrTail.slice(-400)}`));
     const id = nextId++;
     pending.set(id, { resolve, reject });
     sendMsg({ jsonrpc: "2.0", id, method, params });
@@ -368,6 +382,7 @@ child.stdout.on("data", (d) => {
 child.on("close", () => {
   for (const p of pending.values()) p.reject(new Error(`opencode exited: ${stopWhy ?? stderrTail.slice(-400)}`));
   pending.clear();
+  halt();
 });
 
 let sessionId = null;
@@ -384,7 +399,7 @@ try {
   }
   sample();
   afterOpenMb = memory().rssMb;
-  if (idle > 0) await new Promise((r) => setTimeout(r, idle * 1000));
+  for (const until = Date.now() + idle * 1000; Date.now() < until && !stopWhy && !exited; ) await pause(Math.min(1000, until - Date.now()));
   const prompt = `SOAK steps=${steps} tool=${tool} bytes=${bytes} text=${text} (a soak test: do as the stand-in model says)`;
   for (turn = 1; turn <= turns; turn++) {
     await request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
@@ -398,7 +413,7 @@ const endOfWork = memory();
 // --settle <seconds>: sit idle after the last prompt, still sampling, to see whether the memory is handed back.
 const settle = num("settle", 0);
 // A second at a time, so a run that was stopped at its ceiling ends at once and does not sit out the rest.
-for (const until = Date.now() + settle * 1000; Date.now() < until && !exited && !stopWhy; ) await new Promise((r) => setTimeout(r, 1000));
+for (const until = Date.now() + settle * 1000; Date.now() < until && !exited && !stopWhy; ) await pause(1000);
 clearInterval(sampler);
 sample();
 const end = memory();
@@ -422,4 +437,8 @@ console.log(JSON.stringify(summary));
 killFamily();
 if (!unprepared) chmodSync(configFolder, 0o755); // open again once the program is gone, so the run's folder can be deleted
 server.close();
-process.exit(0);
+// BOS-4078: a stop of the script's own, or an error, is a failed run: say it on stderr and exit non-zero, so a check
+// that runs the script sees the failure. 4 = stopped by the script's guard, 1 = any other error, 0 = the run finished.
+if (stopWhy) console.error(`soak: STOPPED: ${stopWhy} (summary: ${path.join(out, `${label}.summary.json`)})`);
+else if (error) console.error(`soak: FAILED: ${error}`);
+process.exit(stopWhy ? 4 : error ? 1 : 0);
