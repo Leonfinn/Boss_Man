@@ -126,6 +126,8 @@ export type ClearWhen =
   | { kind: "mainGreen"; projectId: string }
   /** the check queue is no longer growing (queue-growing). */
   | { kind: "queueGrowthOver"; companyId: string }
+  /** BOS-4085: no queued pre-review check for the company has waited past QUICK_CEILING_MIN (quick-check-overdue). */
+  | { kind: "quickChecksWithinCeiling"; companyId: string }
   /** DR-085 (BOS-3392): a Claude account's booked use and its own quota reading agree again on the last complete day (funding-figure-mismatch's fault). */
   | { kind: "fundingFiguresAgree"; sourceId: string }
   /** BOS-3548: a Boss Man folder is back under its ceiling, or has stopped growing, or is no longer measured (folder-over-ceiling's fault). */
@@ -266,6 +268,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "queueGrowthOver":
         if (typeof c.companyId === "string") out.push({ kind: "queueGrowthOver", companyId: c.companyId });
+        break;
+      case "quickChecksWithinCeiling":
+        if (typeof c.companyId === "string") out.push({ kind: "quickChecksWithinCeiling", companyId: c.companyId });
         break;
       case "fundingFiguresAgree":
         if (typeof c.sourceId === "string") out.push({ kind: "fundingFiguresAgree", sourceId: c.sourceId });
@@ -495,6 +500,7 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "checkJobTaken":
       case "mainGreen":
       case "queueGrowthOver":
+      case "quickChecksWithinCeiling":
         return lineClearReason(db, c, now(), deps);
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;

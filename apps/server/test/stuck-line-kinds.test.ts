@@ -19,6 +19,7 @@ import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
 import { record } from "../src/services/activity.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
+import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
 
@@ -715,20 +716,61 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
   });
 });
 
-describe("quick-check-overdue: a quick check waits past the line's promised ceiling (BOS-3743)", () => {
-  it("names the oldest check and its minutes once past 90, adds nothing on later passes, and closes when that check starts", async () => {
+describe("quick-check-overdue: a quick check waits past the line's promised ceiling (BOS-3743, BOS-4085)", () => {
+  it("stays open with its plan while a draining backlog still has overdue quick checks, and closes once none wait past 90", async () => {
     const old = await ctx.ticket("Old quick change");
-    const j = await ctx.job(old.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
-    await ctx.job((await ctx.ticket("Second quick change")).id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 91 * MIN) });
+    const j1 = await ctx.job(old.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+    const j2 = await ctx.job((await ctx.ticket("Second quick change")).id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 91 * MIN) });
+    await ctx.job((await ctx.ticket("Fresh quick change")).id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 30 * MIN) });
+    await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 120 * MIN) });
+
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards("quick-check-overdue");
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id, status: "open" });
     expect(cards[0]!.question).toContain(`"Old quick change" has waited 95 minutes, past the 90 minutes the check line promises; 1 more waits past it`);
+
+    // Record a fault plan on the open card: starting the first overdue job must not close the card or discard the plan.
+    const planBy = new Date(clock.getTime() + 60 * MIN);
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, decisionId: cards[0]!.id, agentId: ctx.infra.id, plan: "Draining single-slot backlog", by: planBy, now: clock })).toBeNull();
+
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j1.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(0);
+
+    // Next pass sees j2 still overdue, keeps the single open card and its recorded plan without re-raising.
     ctx.advance(1);
     await ctx.built.ledger.pass();
-    expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(1);
-    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j.id));
+    const stillOpen = await ctx.faultCards("quick-check-overdue");
+    expect(stillOpen).toHaveLength(1);
+    expect(stillOpen[0]!.id).toBe(cards[0]!.id);
+    expect(stillOpen[0]!.status).toBe("open");
+    const openCtx = stillOpen[0]!.context as { ladder?: { planBy?: string }; items?: Array<{ question: string }> };
+    expect(openCtx.ladder?.planBy).toBe(planBy.toISOString());
+    expect(openCtx.items?.some((i) => i.question.includes("Draining single-slot backlog"))).toBe(true);
+
+    // Once the last overdue quick check starts, the fresh quick check (31m) and old merge check (121m) do not hold the card open.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j2.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
+  });
+
+  it("clears when an update hold is active or the update-hold floor is within 90 minutes", async () => {
+    const t = await ctx.ticket("Held-floor quick change");
+    await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 120 * MIN) });
+    await ctx.built.ledger.pass();
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(1);
+
+    // Stored update-hold floor ended 30 minutes ago -> effective wait is 30m <= 90m, so the condition clears.
+    await ctx.db.insert(settings).values({ key: UPDATE_HOLD_FLOOR_KEY("quick-check-runner"), value: { held: false, at: new Date(clock.getTime() - 30 * MIN).toISOString() } });
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
+
+    // Clear the floor, raise again, then put a server update hold in place -> clears while quick checks are held.
+    await ctx.db.delete(settings).where(eq(settings.key, UPDATE_HOLD_FLOOR_KEY("quick-check-runner")));
+    await ctx.built.ledger.pass();
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(1);
+
+    await ctx.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: clock.toISOString() } });
     expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
     expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
   });
@@ -984,9 +1026,11 @@ describe("each fault of the line closes by itself when its cause is gone (the ne
       { kind: "checkJobTaken", jobId: "j" },
       { kind: "mainGreen", projectId: "p" },
       { kind: "queueGrowthOver", companyId: "c" },
+      { kind: "quickChecksWithinCeiling", companyId: "c" },
       { kind: "checkJobTaken" },
+      { kind: "quickChecksWithinCeiling" },
     ];
-    expect(clearWhenOf({ clearWhen: c })).toEqual(c.slice(0, 5));
+    expect(clearWhenOf({ clearWhen: c })).toEqual(c.slice(0, 6));
   });
 });
 
