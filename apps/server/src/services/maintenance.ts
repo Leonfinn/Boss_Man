@@ -422,8 +422,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // rule as status(): a wrap-up tied to a runner update, or a swap in progress, never one that forces or ignores checks).
       // On 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 while only a merge check ran.
       const waitsForChecks = (h.kind === "wrapup" ? !!h.tie?.runner : h.kind !== "building") && !h.force && !h.ignoreChecks;
-      const checks = waitsForChecks ? (await runnerBusy(db, true, now())).checksTotal : 0;
-      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checks, now().getTime());
+      const checkList = waitsForChecks ? await runnerChecks(db, now()) : [];
+      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checkList.length, now().getTime(), checkList.map((c) => c.ticket));
       // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
       // The record keeps 300 characters a line and the run count is the banner's last sentence, so a long banner is cut in
       // the middle, never at the count (a cut there would make every count read the same and none be kept).

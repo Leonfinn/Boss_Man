@@ -183,9 +183,9 @@ export function WrapBanner({ words }: { words: WrapWordsView }) {
  * worded from the chain it is tied to by the same function as the status box, so the two can't disagree. BOS-3139: the
  * standalone wrap-up names the Updates page and links to it, where the Cancel wrap-up button is.
  */
-export function wrapUpBannerText(m: { runs: number; checks?: number; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): ReactNode {
+export function wrapUpBannerText(m: { runs: number; checks?: number; checksList?: { ticket: string | null }[]; wrapSince?: string; since?: string; wrapForUpdate?: "server" | "runner" | "none"; wrapTie?: WrapTieView }, now: number = Date.now()): ReactNode {
   // BOS-2786: `checks` are the runner's checks the runner update waits for (sent only for a wrap-up tied to one).
-  if (m.wrapTie) return <WrapBanner words={wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now)} />;
+  if (m.wrapTie) return <WrapBanner words={wrapUpWords(m.wrapTie, m.runs, atTime, m.checks ?? 0, now, (m.checksList ?? []).map((c) => c.ticket))} />;
   const { forUpdate, at } = wrapUpFor({ ...m, kind: "wrapup" });
   const runs = m.runs > 0 ? ` Waiting for ${plural(m.runs, "run", "runs")} to finish.` : "";
   if (forUpdate === "server") return `Wrapping up for the server update${at ? ` (asked at ${atTime(at)})` : ""}. Nothing new starts until it goes in; this lifts by itself then.${runs}`;
@@ -462,7 +462,7 @@ export function updateStatus(view: SelfDeployView | null, maint: MaintenanceView
     const offerLine = offered && !tied && !auto ? " The update is ready: it can go in whenever you like, and this wrap-up still lifts by itself if you don't." : "";
     // BOS-2672: the box's words are the banner's, from the one tie record.
     if (wrap.wrapTie) {
-      const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now);
+      const words = wrapUpWords(wrap.wrapTie, n, atTime, maint.checks ?? 0, now, (maint.checksList ?? []).map((c) => c.ticket));
       const normal = offered && !tied && !auto ? offer.normal : [];
       return { tone: "amber", tag: "Wrapping up", say: words.say, more: words.more + offerLine, next: null, ...offer, normal };
     }

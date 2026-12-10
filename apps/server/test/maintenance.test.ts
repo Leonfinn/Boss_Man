@@ -1452,11 +1452,11 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     await c.req("POST", "/api/maintenance/start", {});
     await c.req("POST", "/api/maintenance/wrapup", {});
     const banners = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text)).filter((t) => t.startsWith("Wrap-up banner said: "));
-    expect((await banners()).at(-1)).toContain("Waiting for 1 run and 1 check to finish.");
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 run and 1 check \(\w+-1\) to finish\./);
     await c.finish(a);
     await c.maintenance.step();
     // Only the check is left: the last line says so, and never "1 run".
-    expect((await banners()).at(-1)).toContain("Waiting for 1 check to finish.");
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 check \(\w+-1\) to finish\./);
     expect((await banners()).at(-1)).not.toContain("1 run");
     await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
     await c.maintenance.step();
