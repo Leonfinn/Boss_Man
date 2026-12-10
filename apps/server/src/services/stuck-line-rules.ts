@@ -119,15 +119,14 @@ async function ticketTitle(db: Db, id: string): Promise<string> {
 }
 
 /**
- * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks its
- * runner holds (building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime code from the
- * ledger; it reads the same `maintenance` row the wrap-up writes. A wrap-up with no update behind it only stops agent runs, not
- * checks, so it is not one.
+ * BOS-3992: whether a runner update or wrap-up hold is stopping new merge/quick/full checks right now. `WAIT_RULES` marks every
+ * maintenance hold kind (runner building, drain, owner-force, wrap-up) as blocking "merge-check", but this file imports no runtime
+ * code from the ledger; it reads the same `maintenance` row the update writes. Any live hold stops checks, so any `since` counts.
  */
 export async function maintenanceHoldOn(db: Db): Promise<boolean> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, MAINTENANCE_KEY));
   const hold = row?.value as { kind?: HoldKind; since?: string } | undefined;
-  return !!hold?.since && hold.kind !== "wrapup" && hold.kind !== "building";
+  return !!hold?.since;
 }
 
 /** Why new checks are paused on purpose now (a server or runner update hold, or the project's main red), or null. Read from stored rows only. */
