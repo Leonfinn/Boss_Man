@@ -65,9 +65,11 @@ Release step: adding to this file is part of every release (Release Manager, on 
    Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
    what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
-   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
-   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
-   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
+   as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
+   matters is that the labels reach main before the weekly run. Record only a commit whose GitHub CI passed and whose
+   images are published (the release ships that commit's images; a commit with none yet stops at the publish step). A
+   pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
@@ -89,12 +91,13 @@ Release step: adding to this file is part of every release (Release Manager, on 
    fallback as well, and again on the evening before the release:
    scripts/changelog-label-release.sh label-release 0.1.0-beta.N "<the previous release's commit>"
    "\$(git rev-parse origin/main)". It labels only the entries that release will list, leaves every older label alone, and
-   writes nothing when all of them are already labelled, so a second run is a no-op. Commit it as the docs check, so its
-   images are built in time; a label merged after the run picked a commit is not in that release, and a refused run names
-   the lines to label (label them, wait for that commit's images, and run the release again). The weekly release refuses,
-   and says so, if an entry still has no label (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
-   the label is in the released commit, so the website, which is built from this file on main after the install test, and
-   the release notes show it. You still do nothing by hand after the release: this is the one place the label is remembered.
+   writes nothing when all of them are already labelled, so a second run is a no-op. Since BOS-4112 the image label gate
+   reads the labels from main, so it is enough that the labels reach main before the run: a code merge after the run picked
+   a commit no longer makes it say "not in an image yet". The weekly release refuses, and says so, if an entry still has
+   no label on main (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
+   the website, which is built from this file on main after the install test, and the release notes show the label from
+   main, which is where the label gate reads it (since BOS-4112). You still do nothing by hand after the release: this is
+   the one place the label is remembered.
 
 Check before committing: pnpm --filter @boss-man/site build (it stops on a heading that is not a date, or one out of order).
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
