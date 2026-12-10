@@ -1,6 +1,7 @@
 // BOS-4032: all runners are sized together against the whole host. Before this each runner was capped at "host minus 2 GB" on
 // its own, so on 8 Dec 2026 three 25 GB runners were promised 75 GB of a 39 GB machine and the server and database swapped.
 import { describe, expect, it } from "vitest";
+import { parseCompanies } from "../src/launcher.js";
 import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, planCompany, planMemory, shareOut, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
 
 const GIB = 1024 ** 3;
@@ -221,5 +222,14 @@ describe("a company slugged \"constructor\" (BOS-4089)", () => {
     const planned = planMemory({ ...cfg, companies: { ...companies, constructor: { agents: 30, checks: true } } }, ["big", "constructor"], others);
     expect(withActual(planned.budget!, planned.sizes, {}).over).toBe(planned.budget!.over);
     expect(withActual(planned.budget!, { ...planned.sizes, constructor: { memoryBytes: 60 * GIB, slots: 1, why: "" } }, {}).over).toBe(true);
+  });
+
+  it("\"__proto__\" can't be a company, and a read of it falls back like any missing slug", () => {
+    // SLUG allows no underscore, so the server's companies list is refused before `out[slug]` could set a prototype.
+    expect(() => parseCompanies(JSON.parse('{"__proto__": {"agents": 1, "checks": false}}'))).toThrow(/companies\.__proto__ must be/);
+    // Even an own "__proto__" key (as JSON.parse makes one) is never read as a company's entry by name.
+    const cfg = { ...pushed, companies: JSON.parse('{"__proto__": {"agents": 1, "checks": false}, "other": {"agents": 1, "checks": false}}'), hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "toString")).toEqual(planCompany(cfg, "missing"));
+    expect(planCompany(cfg, "hasOwnProperty").agents).toBe(17);
   });
 });
