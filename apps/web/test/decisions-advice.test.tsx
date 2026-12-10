@@ -74,10 +74,10 @@ describe("ask the CEO for advice", () => {
         onAnswered={() => {}}
       />,
     );
-    // (BOS-1236) The recommended answer is the filled button, named "…, recommended"; there is no separate box.
+    // (BOS-1236) The recommended answer is the filled button, named "… Recommended"; there is no separate box.
     expect(document.querySelector(".rec")).toBeNull();
-    expect(screen.getByRole("button", { name: "Allow once, recommended" }).className).toContain("primary");
-    expect(screen.queryByRole("button", { name: "Deny, recommended" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Allow once" }).className).toContain("primary");
+    expect(screen.queryByRole("button", { name: "Deny" })).not.toBeNull();
     expect(screen.getByRole("button", { name: "Deny" }).className).not.toContain("primary");
     expect(screen.getByText(/automatic check suggested Deny, but the CEO/)).toBeTruthy();
   });

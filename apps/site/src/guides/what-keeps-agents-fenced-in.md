@@ -44,7 +44,7 @@ When the fence refuses something, the agent sees "Permission denied", and Boss M
 
 ### Where to see it
 
-Open **Settings > Permissions** and find **Agent fence**. A line says how well this machine fences agents:
+Open **Settings → Permissions** and find **Agent fence**. A line says how well this machine fences agents:
 
 - "This host fences agents fully": every protection is on.
 - "This host fences agents partly", with what is not covered.
@@ -73,8 +73,8 @@ Two gaps are known. A port that your machine publishes on its own public address
 
 ### Where to see it
 
-- **Settings > Permissions > Agent fence** has a line that should say "Network guard: on. The runner tried to reach its own gateway and was refused at once."
-- **Settings > Server and runner > This server > Network guard** lists every address Boss Man opens for your agents, under **Allowed automatically**, and the extra lines you added, under **Extra lines from your .env**.
+- **Settings → Permissions → Agent fence** has a line that should say "Network guard: on. The runner tried to reach its own gateway and was refused at once."
+- **Settings → Server and runner → This server → Network guard** lists every address Boss Man opens for your agents, under **Allowed automatically**, and the extra lines you added, under **Extra lines from your .env**.
 
 ### Letting agents reach something on your network
 
@@ -102,10 +102,10 @@ Both locks need Linux. The agent fence needs a Linux kernel that has a feature c
 | TrueNAS SCALE, or a Proxmox virtual machine | if its kernel has it (see above) | yes |
 | Docker Desktop on a Mac with Apple silicon (preview) | yes | not proven yet |
 | Docker Desktop on Windows (preview) | not tested yet | not proven yet |
-| Proxmox LXC container | not supported yet | usually no |
+| Proxmox LXC container | if its kernel has it | only if it loads; the one-command install sets agents to wait for it |
 | 32-bit ARM, Podman, rootless Docker | not supported yet | not supported yet |
 
-To check your own machine, look at **Settings > Permissions > Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).
+To check your own machine, look at **Settings → Permissions → Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).
 
 ## What the locks don't cover
 

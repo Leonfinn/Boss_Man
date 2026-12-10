@@ -49,7 +49,7 @@ You don't need a Security Reviewer to add skills. Every skill is still your deci
 
 No. Every task is reviewed before it counts as done, but if you have hired no reviewer, the CEO reviews it. For medium-risk and higher work, Boss Man asks a Senior Developer if you have one. For high and critical work, you sign off as well. See [Risk levels](/guides/reviews-and-merge-queue#risk-levels).
 
-A reviewer you hire reviews only once you name them in **Settings > Reviews**.
+A reviewer you hire reviews only once you name them in **Settings → Reviews**.
 
 ## The CEO's team plan card
 
