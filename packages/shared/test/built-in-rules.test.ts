@@ -37,7 +37,9 @@ describe("built-in rules", () => {
     expect(text).toMatch(/throwaway probe and test scripts in `\$BOSSMAN_SCRATCH`, not in the project folder or a review copy/);
     expect(text).toMatch(/leave them there/);
     expect(text).toMatch(/a delete mixed with running something is a card the owner has to answer/);
-    expect(text).toMatch(/If you must delete, do it as one command on its own/);
+    expect(text).toMatch(/If you must delete, do it as one command on its own, never in the same command as a script, an archive or a read/);
+    // Freddy's round-1 note: "leave them there" must not read as a ban on deleting scratch clones.
+    expect(text).toMatch(/probe files only: clean up a scratch clone as you are told elsewhere/);
   });
 
   it("stays short and generic: no company, host or path names", () => {
