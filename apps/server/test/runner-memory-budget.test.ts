@@ -1,0 +1,115 @@
+// BOS-4032: each company's runner is sized for that company, and one card says when the runners and other containers are
+// promised more memory than the machine has, closing itself once they fit.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openPglite } from "../src/db/client.js";
+import { agents, companies, projects, settings } from "../src/db/schema.js";
+import { clearWhenOf } from "../src/services/alert-clearing.js";
+import { kindCeiling } from "../src/services/alert-kinds.js";
+import { readCompanyNeeds, RUNNER_MEMORY_ALERT_KEY, runnerBudgetWatch, runnerMemoryFitsReason, runnerMemoryOverText } from "../src/services/check-limit.js";
+import { RUNNER_SLUG_KEY, type LauncherBudget } from "../src/services/launcher.js";
+
+let db: Awaited<ReturnType<typeof openPglite>>["db"];
+let close: () => Promise<void>;
+beforeEach(async () => {
+  ({ db, close } = await openPglite());
+});
+afterEach(async () => {
+  await close();
+});
+
+const GB = 1024 ** 3;
+const T0 = new Date("2026-12-09T15:00:00Z");
+const limits = { instance: 8, company: 6, background: 2 };
+
+async function company(name: string, slug: string, agentCount: number, opts: { repo?: boolean; paused?: number } = {}) {
+  const [c] = await db.insert(companies).values({ name }).returning({ id: companies.id });
+  await db.insert(settings).values({ key: `${RUNNER_SLUG_KEY}${c!.id}`, value: slug });
+  for (let i = 0; i < agentCount + (opts.paused ?? 0); i++) await db.insert(agents).values({ companyId: c!.id, name: `${name} ${i}`, role: "worker", agentKind: "claude", paused: i >= agentCount });
+  if (opts.repo) await db.insert(projects).values({ companyId: c!.id, name: "Code", repoUrl: "https://example.com/repo.git" });
+  return c!.id;
+}
+
+describe("readCompanyNeeds", () => {
+  it("sizes each company from its own unpaused agents (never over the run limit plus background slots), and checks only where code is", async () => {
+    await company("Big Co", "big-co", 12, { repo: true });
+    await company("Small Co", "small-co", 3, { paused: 5 });
+    const id = await company("Worker Co", "worker-co", 2, { repo: true });
+    await company("Empty Co", "empty-co", 0);
+    const workers = [{ enabled: true, takes: "both", companies: [{ id }] }];
+    expect(await readCompanyNeeds(db, limits, workers)).toEqual({
+      "big-co": { agents: 6 + 2, checks: true }, // the run limit (6) plus 2 background slots caps its 12 agents
+      // Infra review: each agent has one run at a time, so 3 unpaused agents are 3, not 3 + the background slots.
+      "small-co": { agents: 3, checks: false }, // paused agents don't count; no code project, no checks
+      "worker-co": { agents: 2, checks: false }, // a check worker takes all its checks
+      "empty-co": { agents: 0, checks: false },
+    });
+  });
+  it("skips a slug setting the launcher would refuse, so one bad row doesn't block every company's list (infra review)", async () => {
+    await company("Good Co", "good-co", 1);
+    await company("Odd Co", "Not A Slug!", 1);
+    expect(Object.keys(await readCompanyNeeds(db, limits, []))).toEqual(["good-co"]);
+  });
+  it("uses the owner's saved run limits over the defaults", async () => {
+    await company("Big Co", "big-co", 12);
+    await db.insert(settings).values({ key: "run_limits", value: { instance: 10, company: 9, background: 0 } });
+    expect((await readCompanyNeeds(db, limits, []))["big-co"]).toEqual({ agents: 9, checks: false });
+  });
+});
+
+describe("runner memory over the machine", () => {
+  const over: LauncherBudget = {
+    hostBytes: 40 * GB,
+    reserveBytes: 6 * GB,
+    otherLimitedBytes: 14 * GB,
+    others: [{ name: "staging-runner-a", memoryBytes: 4 * GB }],
+    unlimited: ["boss-man-db-1", "some-app"],
+    budgetBytes: 20 * GB,
+    needBytes: 27 * GB,
+    runnersBytes: 27 * GB,
+    scaled: false,
+    over: true,
+  };
+
+  it("raises one card for the CEO naming the totals, other limits and unlimited containers, and closes when the limits fit", async () => {
+    const raised: Array<Record<string, unknown>> = [];
+    let now = T0;
+    const watch = runnerBudgetWatch(db, { now: () => now, homeCompany: async () => "co-1", raise: async (i) => raised.push(i as unknown as Record<string, unknown>), isOpen: async () => raised.length > 0 });
+    expect(await watch(over)).toBe("raised");
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).toMatchObject({ kind: "runner_memory_over", from: "ceo", dedupeKey: RUNNER_MEMORY_ALERT_KEY, clearWhen: [{ kind: "runnerMemoryFits" }] });
+    const q = String(raised[0]!.question);
+    expect(q).toContain("Boss Man's runners 27 GB plus other containers 14 GB, against 34 GB once 6 GB is kept");
+    expect(q).toContain("staging-runner-a 4 GB");
+    expect(q).toContain("boss-man-db-1, some-app");
+    expect(await watch(over)).toBe("open"); // no second card while it is open
+    expect(await runnerMemoryFitsReason(db, now)).toBeNull();
+
+    now = new Date(T0.getTime() + 60_000);
+    expect(await watch({ ...over, over: false, runnersBytes: 20 * GB })).toBe("fits");
+    expect(await runnerMemoryFitsReason(db, now)).toMatch(/^the runners' memory limits fit the machine again \(20 GB for runners/);
+    // A reading older than 10 minutes (the launcher stopped answering) doesn't close it.
+    expect(await runnerMemoryFitsReason(db, new Date(now.getTime() + 11 * 60_000))).toBeNull();
+  });
+
+  it("keeps nothing and raises nothing for an older launcher (no budget)", async () => {
+    const raised: unknown[] = [];
+    const watch = runnerBudgetWatch(db, { now: () => T0, homeCompany: async () => "co-1", raise: async (i) => raised.push(i), isOpen: async () => false });
+    expect(await watch(undefined)).toBe("none");
+    expect(await watch(null)).toBe("none");
+    expect(raised).toEqual([]);
+    expect(await runnerMemoryFitsReason(db, T0)).toBeNull();
+  });
+
+  it("is an allowed alert kind that may reach the owner, with its own closer", () => {
+    expect(kindCeiling("runner_memory_over", undefined)).toBe("owner");
+    expect(clearWhenOf({ clearWhen: [{ kind: "runnerMemoryFits" }] })).toEqual([{ kind: "runnerMemoryFits" }]);
+    expect(runnerMemoryOverText(over)).toMatch(/This card closes itself once the limits fit\.$/);
+    // Infra review: generic for every owner, no date from one install's outage.
+    expect(runnerMemoryOverText(over)).not.toMatch(/December|8 Dec/);
+  });
+
+  it("counts runners still on their old, larger limits, and this launcher's guards with the other containers (infra review)", () => {
+    const q = runnerMemoryOverText({ ...over, runnersBytes: 20 * GB, actualRunnersBytes: 75 * GB, guardBytes: 0.25 * GB });
+    expect(q).toContain("Boss Man's runners 75 GB (some runners still have the larger limits they were made with; they get their share at their next restart) plus other containers 14.3 GB");
+  });
+});

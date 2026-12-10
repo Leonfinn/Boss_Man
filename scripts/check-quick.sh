@@ -805,9 +805,10 @@ squeeze_files() { # prints the added or changed test files to squeeze (added fir
     done
   done
 }
-if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
-  # BOS-3913: at the merge gate the ticket is already approved, so a SQUEEZE line can't be acted on before merge and the step
-  # never fails the check; it took a median 237 s of a check slot. Pre-review and hand runs still squeeze.
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+  # BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK without BOSSMAN_PRE_REVIEW_CHECK; BOS-2977) the ticket is already approved,
+  # so a SQUEEZE line can't be acted on before merge and the step never fails the check; it took a median 237 s of a check slot.
+  # Queued pre-review checks set both BOSSMAN_MERGE_CHECK and BOSSMAN_PRE_REVIEW_CHECK, so they (and hand runs) still squeeze.
   echo "SKIP  squeeze (report only): not run at the merge gate, the ticket is already approved; pre-review checks run it"
 elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
   sq_all="$(squeeze_files | { grep . || true; })"
