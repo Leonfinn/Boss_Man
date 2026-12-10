@@ -1012,7 +1012,7 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         </p>
       ) : null}
       <p className="muted" style={{ fontSize: 14 }}>
-        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus 3 GB for each check; a change reaches each runner the next time it restarts.
+        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus 5 GB for each check; a change reaches each runner the next time it restarts.
       </p>
       <div>
         <SaveButton
@@ -1132,7 +1132,7 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
   );
 }
 
-type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
+type CheckQueueView = { slots: number; effectiveSlots?: number; runnerSlotsReported?: number | null; maxSlots: number; defaultSlots: number; runnersTooOld: string[]; train?: boolean; runnersTooOldForTrain?: string[]; applying?: boolean; runner?: { slots: number; memoryBytes: number; perCheckBytes?: number; reason: string | null; pending: number; applying: boolean; runnerCount?: number; shared?: boolean; memoryLine?: string | null } | null; workers?: CheckWorkerView[]; runnerPolicy?: SlotPolicy; laneAgeMinutes?: number; defaultLaneAgeMinutes?: number };
 /** BOS-1803: the server's MAX_BACKGROUND_LANE_AGE_MINUTES (a day); the server refuses anything above it. */
 const MAX_LANE_AGE_MINUTES = 1440;
 
@@ -1266,7 +1266,9 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         )}
         {d.runner && (
           <p style={{ fontSize: 14 }} data-testid="check-runner-limit">
-            Limit in force on the runners: <strong>{d.runner.slots} at once</strong> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).
+            Limit in force on the runners: <strong>{d.runner.slots} at once</strong>
+            {/* BOS-4032: a launcher that shares the machine gives each company its own size, listed in the memory line below. */}
+            {d.runner.shared ? <> (each company's runner has its own memory limit, shared by its agents and every check).</> : <> ({Math.round((d.runner.memoryBytes / 1024 ** 3) * 10) / 10} GB memory limit for the whole runner, shared by its agents and every check).</>}
             {/* BOS-1498: what the runner is given and why, from Agents at once and Checks at once. */}
             {d.runner.memoryLine ? <> Runner memory: <span data-testid="runner-memory-line">{d.runner.memoryLine}</span></> : null} That runner limit is a cap, not memory set aside: a runner only uses what its agents and checks need, and the machine's own free memory is never reserved.
             {d.runner.perCheckBytes ? <> Separately, Boss Man's own check script stops a single check with a clear message if it uses more than {Math.round((d.runner.perCheckBytes / 1024 ** 3) * 10) / 10} GB, so one runaway check cannot starve the others. A check command you choose for your own project is not stopped at that figure: it can use memory until the runner's whole limit is reached. Keep <strong>Checks at once</strong> low enough for the checks your project runs; on a check worker, <strong>Memory limit per check</strong> sets the most memory one check may use on that machine.</> : null}
@@ -1274,7 +1276,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
             {d.runner.applying || d.runner.pending > 0 ? <> <span className="tag">Applying</span> {d.runner.pending} runner{d.runner.pending === 1 ? "" : "s"} still on the old limit. Each is restarted when its company has no run going, and agents are woken afterwards.</> : null}
           </p>
         )}
-        {d.runner && (d.runner.runnerCount ?? 0) > 1 && (
+        {d.runner && !d.runner.shared && (d.runner.runnerCount ?? 0) > 1 && (
           <p className="muted" style={{ fontSize: 14 }} data-testid="check-runner-shared-host">
             This machine runs {d.runner.runnerCount} runners (one per company). Each is sized from the machine's whole memory, not a share of it, so together they can be promised more than the machine has. If several companies run checks at once, keep the number low.
           </p>

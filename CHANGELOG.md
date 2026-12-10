@@ -65,9 +65,11 @@ Release step: adding to this file is part of every release (Release Manager, on 
    Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
    what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
-   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
-   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
-   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
+   as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
+   matters is that the labels reach main before the weekly run. Record only a commit whose GitHub CI passed and whose
+   images are published (the release ships that commit's images; a commit with none yet stops at the publish step). A
+   pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
@@ -89,22 +91,23 @@ Release step: adding to this file is part of every release (Release Manager, on 
    fallback as well, and again on the evening before the release:
    scripts/changelog-label-release.sh label-release 0.1.0-beta.N "<the previous release's commit>"
    "\$(git rev-parse origin/main)". It labels only the entries that release will list, leaves every older label alone, and
-   writes nothing when all of them are already labelled, so a second run is a no-op. Commit it as the docs check, so its
-   images are built in time; a label merged after the run picked a commit is not in that release, and a refused run names
-   the lines to label (label them, wait for that commit's images, and run the release again). The weekly release refuses,
-   and says so, if an entry still has no label (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
-   the label is in the released commit, so the website, which is built from this file on main after the install test, and
-   the release notes show it. You still do nothing by hand after the release: this is the one place the label is remembered.
+   writes nothing when all of them are already labelled, so a second run is a no-op. Since BOS-4112 the image label gate
+   reads the labels from main, so it is enough that the labels reach main before the run: a code merge after the run picked
+   a commit no longer makes it say "not in an image yet". The weekly release refuses, and says so, if an entry still has
+   no label on main (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
+   the website, which is built from this file on main after the install test, and the release notes show the label from
+   main, which is where the label gate reads it (since BOS-4112). You still do nothing by hand after the release: this is
+   the one place the label is remembered.
 
 Check before committing: pnpm --filter @boss-man/site build (it stops on a heading that is not a date, or one out of order).
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
+<!-- Docs checked up to 7ca006ecc2eb6c49d3df0923bdc3c04cdf2e5447 -->
 
 ## 8 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Board: cards are compact again. The purple Feature chip on a collapsed card is one line, cut with "…". Hover the chip or use the card's expand arrow to see the full name. The chip still opens the feature.
 - Board: an In progress card with no run going now says why, for example "held back by a server or runner update" or "waiting to be woken after a failed check". The count of agents running now is the same figure as on the Dashboard.
@@ -122,7 +125,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 7 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Agents can now run on a Google AI subscription, with Gemini models. In Settings → Funding, add a funding source with the kind **Subscription** and the provider **Google**. Press **Sign in to Google** on its card, sign in on any device with a personal Google Account, and paste the code into **Code from Google**. The card then reads **Signed in on the runner**. Give an agent the agent program **Antigravity (Google)**, a model from the list, and the subscription under **Paid from**. The card shows what is left of the 5-hour and weekly limits. The sign-in stays on the runner, but an agent on a Google model can read it, so use a Google Account you keep only for this, with no Google Cloud projects or billing. The "Agents and models" guide has the full steps.
 - Dashboard: each card in the Agents section shows the model the agent runs on, in a small grey line under its name. It uses the same name as the Agents page. An agent with no model set shows no line. A long name is cut with "…"; hover or long-press to see the full model, its provider and the account that pays for it.
@@ -139,7 +142,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 6 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - The Deploy card now offers and recommends **Deploy, then update runners after the trial** when the runners need an update, so one press covers both and you no longer get a separate runner card. When they don't need one, the card says so.
 - Your CEO now reads colleagues' notes (replies, nudges and ticket changes) together in one run every few minutes, instead of one run per note. This cuts what the CEO costs. The window is 5 minutes. Change it in Settings → Limits and checks, under **Gather colleagues' notes for the CEO for**, or set it to 0 to turn this off. Your own messages, urgent tickets, permission requests and plans still reach the CEO at once.
@@ -157,7 +160,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 5 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Every page you see after you log in now has a **Skip to main content** link. Press Tab once at the top of a page to see it, so the keyboard no longer has to pass every menu item first.
 - Keyboard: the Search window and the Board's Filter panel keep the Tab key inside them, and Escape puts you back on the Search or Filter button. Screen readers read the Board's Kanban tab and a decision card's "being re-checked" list properly.
@@ -175,13 +178,13 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 4 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Settings → Funding: a card's token figures now count every kind of token a run uses: input, output, cached read and cached write. Before, they counted only input and output, so a plan's weekly total read about 100 times too low. Each card now shows its 7-day total with the split, for example "437M cached read · 12M cached write · 3.2M output · 0.1M input". The daily chart, **Who used it, last 7 days** and **Last 8 weeks** count the same way, so you can set the total against the plan's usage % and list price. "Cached read" is prompt text a run reads back from the model's cache instead of sending it again. "Cached write" is text a run saves to the cache the first time. On a long run they are most of the tokens.
 
 ## 3 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Settings → Funding: an OpenRouter key's card now also shows OpenRouter's own figure under Boss Man's total, for example "OpenRouter says: $2.75 used (this API key, all time; as of 3 min ago)". It says whether the figure is for the key or your whole account, and the limit on the key if it has one. It is all-time usage, so it does not match the period of Boss Man's own figure above it. Boss Man reads it at most every 5 minutes, with the key you saved in Settings → Secrets. Other providers show no such line, because they have no usage figure that a plain API key can read.
 - Settings → Funding: Ollama Cloud runs now have a cost, worked out from their tokens and Ollama's published prices. An Ollama plan's card shows the dollar figure "spent through Boss Man on Ollama Cloud", and the agents that used it under **Who used it, last 7 days**. It is an estimate, not a bill: off-peak rates and use outside Boss Man are not included.
@@ -193,7 +196,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 2 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Each company now has a purpose: Code on git, Documents and wiki, Homelab and operations, or Media (preview). A new company picks it in the setup guide's second step. Choosing one fills in a list of toggles, such as whether the setup guide shows the git and checks steps and which roles the Hire form lists first. You can change each toggle on its own in Settings → Company → Purpose and toggles. Changing the purpose there first lists the toggles it would change, and nothing changes until you confirm. An existing company reads "Purpose: not set" and works exactly as before until you pick one.
 - Right after you pick a purpose, the setup guide offers a starter team on one card: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer that is already running, plus the roles your purpose adds. Untick anyone you don't want, then choose **Hire the starter team**. The second reviewer reads medium-risk work, so it no longer waits for the CEO.

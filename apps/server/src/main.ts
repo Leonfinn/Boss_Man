@@ -9,12 +9,15 @@ import { parseClientHeader, parseTrustedProxies } from "./portal-ip.js";
 import { closeOpenOnStart, pruneConnections } from "./services/runner-connections.js";
 import { failureSignaturesDays, pruneExpiredPolicyRules, pruneFailureSignatures, prunePermissionDecisions, permissionLogDays, pruneRunnerEvents, runnerEventsDays } from "./services/housekeeping.js";
 import { providerLiveValidator } from "./services/secrets.js";
-import { checkLimitReconciler, readRunnerAgents } from "./services/check-limit.js";
+import { checkLimitReconciler, readCompanyNeeds, readRunnerAgents, runnerBudgetWatch } from "./services/check-limit.js";
+import { serverCompany } from "./services/server-company.js";
+import { checkWorkersService } from "./services/check-workers.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 
@@ -79,6 +82,18 @@ const checkQueueSvc = checkQueue(db);
 const checkLimit = checkLimitReconciler({
   slots: () => checkQueueSvc.slots(),
   agents: () => readRunnerAgents(db, scheduler.limits),
+  // BOS-4032: each company's own agents and checks, so runners are sized together against the host. Only the saved workers'
+  // settings are read (enabled, takes, companies), so this second handle on the table needs no live sockets.
+  companies: async () => readCompanyNeeds(db, scheduler.limits, await checkWorkersService(db).list()),
+  // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
+  onBudget: runnerBudgetWatch(db, {
+    homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
+    raise: async (input) => {
+      const r = await alerts.raise(input);
+      if (r) await notes.syncDecisions();
+      return r;
+    },
+  }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
   startDrain: () => maintenance.start({ kind: "settings" }),
@@ -211,6 +226,11 @@ leader.onPromote(async () => {
   // Cloud's table), so an owner's past runs stop reading as free. Guarded by a setting so it runs once; a failure leaves
   // the guard unset for the next start. Runs after startBackground() so it never delays the loops.
   void repriceUnpricedRunsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpriced reprice failed"));
+  // BOS-3609: once after this ships, move the runs booked to a source that can't serve their model (a kimi run on a
+  // Claude Max card) to the source that did, so they leave the wrong card and count on the right one. Guarded by a
+  // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
+  // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
+  void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

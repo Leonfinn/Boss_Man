@@ -21,16 +21,18 @@ export type LineApi = {
   waits: () => Promise<ActiveWait[]>;
 };
 /** The merge train's seated tickets, read on the leader (the train lives in memory there); nothing else here reads it. */
-export type LineDeps = { trainSeats?: () => Promise<Array<{ companyId: string; projectId: string; ticketId: string }>> };
+export type TrainSeat = { companyId: string; projectId: string; ticketId: string; /** BOS-4023: its check failed and the train waits for the seats ahead before charging it. */ failedWaiting?: boolean };
+export type LineDeps = { trainSeats?: () => Promise<TrainSeat[]> };
 
 /** app.ts passes this as `trainSeats`: the seated tickets of every project that has a merge train on this server. */
-export async function trainSeatList(db: Db): Promise<Array<{ companyId: string; projectId: string; ticketId: string }>> {
-  const out: Array<{ companyId: string; projectId: string; ticketId: string }> = [];
+export async function trainSeatList(db: Db): Promise<TrainSeat[]> {
+  const out: TrainSeat[] = [];
   for (const projectId of trainProjects()) {
-    const seated = trainFacts(projectId)?.seated ?? [];
+    const facts = trainFacts(projectId);
+    const seated = facts?.seated ?? [];
     if (!seated.length) continue;
     const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, projectId));
-    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId });
+    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId, ...(facts?.failedWaiting?.includes(ticketId) ? { failedWaiting: true } : {}) });
   }
   return out;
 }
@@ -60,6 +62,9 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
   // idle-check-slot kind covers queued work beside a free slot). One open row per ticket, so a seat that sits a long time gives
   // one fault and not one row every few minutes.
   for (const s of (await deps.trainSeats?.()) ?? []) {
+    // BOS-4023: a back seat whose check failed waits for the seats ahead before the failure is attributed to it (merge-train.ts
+    // `failure`): the train's own design, with the seat ahead's check as the thing in progress. Not a seat with no check.
+    if (s.failedWaiting) continue;
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.

@@ -19,7 +19,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
-import { endedMergeAt, runningCheckJobs, turnWaitWords, type TurnWait } from "./merge-queue.js";
+import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
 
 /** BOS-2479: when the landing's push call began (merge-rounds.ts whilePushing); undefined when it isn't pushing. */
 function pushStartMs(ctx: Pick<ReviewCtx, "landings" | "pushing">, id: string): number | undefined {
@@ -77,8 +77,8 @@ export async function landing(this: ReviewSelf, ctx: ReviewCtx, ticketId: string
 }
 
 /** BOS-2605: the one wording of the GitHub CI wait: the Merges tab's tag line, mergeState, server_status's holder and seats. */
-export function ciPhaseWords(sinceMs: number, checkPassedMs?: number): string {
-  const passed = checkPassedMs === undefined ? "" : ` (its check passed at ${new Date(checkPassedMs).toISOString().slice(11, 16)})`;
+export function ciPhaseWords(sinceMs: number, checkEnd?: MergeCheckEnd): string {
+  const passed = checkEnd === undefined ? "" : ` (${checkEndWords(checkEnd)})`;
   return `waiting for GitHub CI since ${new Date(sinceMs).toISOString().slice(11, 16)} UTC${passed}`;
 }
 
@@ -262,9 +262,9 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  * building the merge copy or pushing ("merging" covers both: one phase marks the start of a landing and its push), waiting
  * for another ticket's turn, or "no merge running" when it has none on this server (it will start again, DR-026).
  */
-export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkPassedMs?: number): string {
+export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
   const ci = ctx.ciWaits.get(ticketId);
-  if (ci) return ciPhaseWords(ci.since, checkPassedMs);
+  if (ci) return ciPhaseWords(ci.since, checkEnd);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
   if (ctx.landings.get(ticketId)?.state !== "running") return "no merge running";
   const phase = ctx.phases.get(ticketId) ?? "checking";

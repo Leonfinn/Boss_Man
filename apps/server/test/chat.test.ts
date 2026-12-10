@@ -11,6 +11,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { seedTeam } from "./helpers.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -54,6 +55,18 @@ async function setup() {
 }
 
 describe("owner chat", () => {
+  // BOS-4055: the owner's chat list is an agent list, so a retired agent (which retire leaves paused) must not
+  // appear in it; a paused-but-not-retired agent still does.
+  it("leaves retired agents out of the chat thread list, and keeps a paused one", async () => {
+    const c = await setup();
+    const team = await seedTeam(c.db, c.company.id);
+    const rows = (await c.req("GET", `/api/companies/${c.company.id}/chat/threads`)).json() as Array<{ id: string }>;
+    const ids = rows.map((r) => r.id);
+    expect(ids).not.toContain(team.retired);
+    expect(ids).toContain(team.active);
+    expect(ids).toContain(team.paused);
+  });
+
   it("says why a message is held, such as the agent being paused", async () => {
     const c = await setup();
     await c.req("PATCH", `/api/agents/${c.ceo.id}`, { paused: true });
