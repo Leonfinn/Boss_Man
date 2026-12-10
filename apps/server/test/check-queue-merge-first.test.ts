@@ -6,7 +6,7 @@ import { checkQueue } from "../src/services/check-queue.js";
 import { GATE_RERUN_MARK } from "../src/services/ci-flake.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MAIN_RERUN_MARK } from "../src/services/main-rerun.js";
-import { resetTrains } from "../src/services/merge-train.js";
+import { resetTrains, trainFor } from "../src/services/merge-train.js";
 
 // BOS-3932 (7 Dec): five pre-review checks held every slot while two merge checks waited behind seven more of them, so nothing
 // landed for 80+ minutes. A queued merge check now starts before any queued pre-review check, as soon as a slot frees.
@@ -40,7 +40,7 @@ async function setup(slots: number) {
   const finish = async (ticketId: string) => {
     await db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.ticketId, ticketId));
   };
-  const waiting = async () => (await q.list(co!.id)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId);
+  const waiting = async () => (await q.list(co!.id)).rows.filter((r) => r.state === "waiting" && r.position !== null).map((r) => r.ticketId);
   const state = async (ticketId: string) => (await db.select({ s: checkJobs.state }).from(checkJobs).where(eq(checkJobs.ticketId, ticketId)))[0]?.s;
   return { db, q, co: co!, projectId: p!.id, ticket, job, running, finish, waiting, state };
 }
@@ -191,9 +191,8 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
   });
 
   // BOS-4083 (10 Dec): explicit Move to front (frontAt via moveToFront / prioritise_merge) must outrank >= QUICK_STARVE_MS
-  // starved pre-review checks on both 1-slot and multi-slot machines, while staying below fixesMain, isMainRerun, landing turn
-  // and isGateRerun.
-  for (const slots of [1, 3]) {
+  // starved pre-review checks on 1, 3 and 5 slots, while staying below fixesMain, isMainRerun, landing turn and isGateRerun.
+  for (const slots of [1, 3, 5]) {
     it(`ranks a moved-to-front merge or quick check ahead of starved pre-review checks on a ${slots}-slot machine (BOS-4083)`, async () => {
       const s = await setup(slots);
       const starved1 = await s.ticket();
@@ -221,30 +220,220 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
       const claimed = await s.q.claimNext(null, new Date(t1.getTime() + 2_000), s.co.id);
       expect(claimed[0]!.ticketId).toBe(freshQuick);
     });
+
+    it(`keeps fixesMain, isMainRerun, landing turn and isGateRerun ahead of a moved-to-front check, and the moved check ahead of starved pre-review checks on a ${slots}-slot machine (BOS-4083)`, async () => {
+      const s = await setup(slots);
+      const starved = await s.ticket();
+      await s.job(starved, { kind: "pre_review", minutesAgo: 95 });
+      const moved = await s.ticket();
+      await s.job(moved, { kind: "merge", minutesAgo: 5 });
+      await s.q.moveToFront(s.co.id, moved, "CEO", "urgent");
+      const gateRerun = await s.ticket();
+      await s.job(gateRerun, { kind: "merge", minutesAgo: 1, command: `${GATE_RERUN_MARK}\npnpm test` });
+      const turnHolder = await s.ticket();
+      await s.job(turnHolder, { kind: "merge", minutesAgo: 1 });
+      const mainRerun = await s.ticket();
+      await s.job(mainRerun, { kind: "pre_review", minutesAgo: 1, command: `${MAIN_RERUN_MARK}\npnpm test` });
+      const fix = await s.ticket();
+      await s.job(fix, { kind: "merge", minutesAgo: 1, fixesMain: true });
+
+      try {
+        landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
+        landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
+        expect(await s.waiting()).toEqual([fix, mainRerun, turnHolder, gateRerun, moved, starved]);
+      } finally {
+        landingTurns.done(s.projectId, turnHolder);
+      }
+    });
   }
 
-  it("keeps fixesMain, isMainRerun, landing turn and isGateRerun ahead of a moved-to-front check, and the moved check ahead of starved pre-review checks (BOS-4083)", async () => {
+  // BOS-4083 / BOS-3955: server restart partway through 1-slot alternation preserves turn order from the database
+  // (no in-memory alternation counter is lost) and keeps explicit Move to front ahead of starved pre-review checks.
+  it("survives a server restart (fresh checkQueue instance) partway through 1-slot alternation (BOS-4083 / BOS-3955)", async () => {
     const s = await setup(1);
-    const starved = await s.ticket();
-    await s.job(starved, { kind: "pre_review", minutesAgo: 95 });
-    const moved = await s.ticket();
-    await s.job(moved, { kind: "merge", minutesAgo: 5 });
-    await s.q.moveToFront(s.co.id, moved, "CEO", "urgent");
-    const gateRerun = await s.ticket();
-    await s.job(gateRerun, { kind: "merge", minutesAgo: 1, command: `${GATE_RERUN_MARK}\npnpm test` });
-    const turnHolder = await s.ticket();
-    await s.job(turnHolder, { kind: "merge", minutesAgo: 1 });
-    const mainRerun = await s.ticket();
-    await s.job(mainRerun, { kind: "pre_review", minutesAgo: 1, command: `${MAIN_RERUN_MARK}\npnpm test` });
-    const fix = await s.ticket();
-    await s.job(fix, { kind: "merge", minutesAgo: 1, fixesMain: true });
+    const baseMs = Date.now();
+    const at = (deltaMin: number) => new Date(baseMs + deltaMin * 60_000);
 
-    try {
-      landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
-      landingTurns.rebuilt(s.projectId, turnHolder, 25 * 60_000);
-      expect(await s.waiting()).toEqual([fix, mainRerun, turnHolder, gateRerun, moved, starved]);
-    } finally {
-      landingTurns.done(s.projectId, turnHolder);
+    const doneQuick = await s.ticket();
+    const doneQuickId = await s.job(doneQuick, { kind: "pre_review", minutesAgo: 120 });
+    await s.db.update(checkJobs).set({ state: "passed", startedAt: at(-10), endedAt: at(-2) }).where(eq(checkJobs.id, doneQuickId));
+
+    const m1 = await s.ticket();
+    await s.job(m1, { kind: "merge", minutesAgo: 90 });
+    const m2 = await s.ticket();
+    await s.job(m2, { kind: "merge", minutesAgo: 60 });
+    const q1 = await s.ticket();
+    await s.job(q1, { kind: "pre_review", minutesAgo: 100 });
+    const q2 = await s.ticket();
+    await s.job(q2, { kind: "pre_review", minutesAgo: 80 });
+
+    // Server restarts right after the pre-review check finished: fresh checkQueue(db) must still give the turn to m1.
+    resetTrains();
+    const afterRestart1 = checkQueue(s.db);
+    const [claim1] = await afterRestart1.claimNext(null, at(1), s.co.id);
+    expect(claim1!.ticketId).toBe(m1);
+    await afterRestart1.complete(claim1!.id, { runnerId: null, commit: claim1!.commit, exitCode: 0, logTail: "ok" }, at(9));
+
+    // Server restarts again right after m1 finished: fresh checkQueue(db) must hand the turn back to starved q1.
+    resetTrains();
+    const afterRestart2 = checkQueue(s.db);
+    const [claim2] = await afterRestart2.claimNext(null, at(11), s.co.id);
+    expect(claim2!.ticketId).toBe(q1);
+    await afterRestart2.complete(claim2!.id, { runnerId: null, commit: claim2!.commit, exitCode: 0, logTail: "ok" }, at(19));
+
+    // Server restarts a third time after q1 finished: fresh checkQueue(db) alternates back to m2.
+    resetTrains();
+    const afterRestart3 = checkQueue(s.db);
+    const [claim3] = await afterRestart3.claimNext(null, at(21), s.co.id);
+    expect(claim3!.ticketId).toBe(m2);
+    await afterRestart3.complete(claim3!.id, { runnerId: null, commit: claim3!.commit, exitCode: 0, logTail: "ok" }, at(29));
+
+    // Explicit Move to front on a fresh merge also survives a restart ahead of starved q2.
+    const movedMerge = await s.ticket();
+    await afterRestart3.enqueue({ companyId: s.co.id, projectId: s.projectId, ticketId: movedMerge, kind: "merge", scope: "full", commit: "c-moved", tree: "t-moved", priority: 1 });
+    await afterRestart3.moveToFront(s.co.id, movedMerge, "CEO", "Fixes live", at(30));
+
+    resetTrains();
+    const afterRestart4 = checkQueue(s.db);
+    const [claim4] = await afterRestart4.claimNext(null, at(31), s.co.id);
+    expect(claim4!.ticketId).toBe(movedMerge);
+  });
+
+  // BOS-3955: explicit named regression tests for each earlier check-queue rule touched by BOS-4083 across 1, 3 and 5 slots.
+  describe("earlier check-queue rules preserved across 1, 3 and 5 slots (BOS-3955)", () => {
+    for (const slots of [1, 3, 5]) {
+      it(`BOS-3743 (${slots} slots): a pre-review check aged >= 60 min ranks above a young merge, while a 59-min pre-review stays below`, async () => {
+        const s = await setup(slots);
+        const starved = await s.ticket();
+        await s.job(starved, { kind: "pre_review", minutesAgo: 61 });
+        const merge = await s.ticket();
+        await s.job(merge, { kind: "merge", minutesAgo: 15 });
+        const young = await s.ticket();
+        await s.job(young, { kind: "pre_review", minutesAgo: 59 });
+        expect(await s.waiting()).toEqual([starved, merge, young]);
+      });
+
+      it(`BOS-3932 (${slots} slots): a queued merge starts ahead of older and urgent non-starved pre-review checks`, async () => {
+        const s = await setup(slots);
+        const oldQuick = await s.ticket();
+        await s.job(oldQuick, { kind: "pre_review", minutesAgo: 45 });
+        const urgentQuick = await s.ticket({ urgent: true });
+        await s.job(urgentQuick, { kind: "pre_review", minutesAgo: 30 });
+        const merge = await s.ticket();
+        await s.job(merge, { kind: "merge", minutesAgo: 5 });
+        expect(await s.waiting()).toEqual([merge, urgentQuick, oldQuick]);
+      });
+
+      it(`BOS-3940 (${slots} slots): >= 30 min merge lifts ahead of >= 60 min starved pre-review checks on multi-slot machines (and alternates on 1 slot)`, async () => {
+        const s = await setup(slots);
+        const starved = await s.ticket();
+        await s.job(starved, { kind: "pre_review", minutesAgo: 80 });
+        const lateMerge = await s.ticket();
+        await s.job(lateMerge, { kind: "merge", minutesAgo: 35 });
+        const youngMerge = await s.ticket();
+        await s.job(youngMerge, { kind: "merge", minutesAgo: 5 });
+
+        if (slots >= 2) {
+          // Multi-slot: late merge lifts all merges ahead of starved pre-review checks; slots-1 reserve keeps a slot for quick checks.
+          expect(await s.waiting()).toEqual([lateMerge, youngMerge, starved]);
+        } else {
+          // 1-slot: before a pre-review check runs, starved quick check takes its turn first; once a pre-review check starts, late merge goes next.
+          expect(await s.waiting()).toEqual([starved, lateMerge, youngMerge]);
+          const [c1] = await s.q.claimNext(null, new Date(), s.co.id);
+          expect(c1!.ticketId).toBe(starved);
+          await s.q.complete(c1!.id, { runnerId: null, commit: c1!.commit, exitCode: 0, logTail: "ok" });
+          const starved2 = await s.ticket();
+          await s.job(starved2, { kind: "pre_review", minutesAgo: 75 });
+          expect(await s.waiting()).toEqual([lateMerge, youngMerge, starved2]);
+        }
+      });
+
+      it(`BOS-2453 (${slots} slots): a background-lane gate flake re-run outranks frontAt, starved pre-review and merges, and still pauses on a red main`, async () => {
+        const s = await setup(slots);
+        const starved = await s.ticket();
+        await s.job(starved, { kind: "pre_review", minutesAgo: 90 });
+        const moved = await s.ticket();
+        await s.job(moved, { kind: "merge", minutesAgo: 5 });
+        await s.q.moveToFront(s.co.id, moved, "CEO", "urgent");
+        const gateRerun = await s.ticket();
+        await s.q.enqueue({ companyId: s.co.id, projectId: s.projectId, ticketId: gateRerun, kind: "merge", scope: "quick", commit: "c-gr", tree: "t-gr", command: `${GATE_RERUN_MARK}\npnpm test`, priority: 2 });
+
+        expect(await s.waiting()).toEqual([gateRerun, moved, starved]);
+
+        // Red main still holds the gate flake re-run (like any non-fixesMain merge).
+        await s.q.setMainState(s.projectId, "red", "bad-commit");
+        expect(await s.waiting()).toEqual([starved]);
+        const redRows = (await s.q.list(s.co.id)).rows;
+        expect(redRows.find((r) => r.ticketId === gateRerun)?.heldByMain).toBe(true);
+        expect(redRows.find((r) => r.ticketId === moved)?.heldByMain).toBe(true);
+      });
+
+      it(`BOS-3567 (${slots} slots): a main-tip suspect re-run ranks below only fixesMain and still runs while main is red`, async () => {
+        const s = await setup(slots);
+        const starved = await s.ticket();
+        await s.job(starved, { kind: "pre_review", minutesAgo: 90 });
+        const moved = await s.ticket();
+        await s.job(moved, { kind: "merge", minutesAgo: 5 });
+        await s.q.moveToFront(s.co.id, moved, "CEO", "urgent");
+        const gateRerun = await s.ticket();
+        await s.job(gateRerun, { kind: "merge", minutesAgo: 1, command: `${GATE_RERUN_MARK}\npnpm test` });
+        const mainRerun = await s.ticket();
+        await s.job(mainRerun, { kind: "pre_review", minutesAgo: 1, command: `${MAIN_RERUN_MARK}\npnpm test` });
+        const fix = await s.ticket();
+        await s.job(fix, { kind: "merge", minutesAgo: 1, fixesMain: true });
+
+        expect(await s.waiting()).toEqual([fix, mainRerun, gateRerun, moved, starved]);
+
+        // Even while main is red, mainRerun stays servable right behind fixesMain.
+        await s.q.setMainState(s.projectId, "red", "bad-commit");
+        expect(await s.waiting()).toEqual([fix, mainRerun, starved]);
+        const redRows = (await s.q.list(s.co.id)).rows;
+        expect(redRows.find((r) => r.ticketId === gateRerun)?.heldByMain).toBe(true);
+        expect(redRows.find((r) => r.ticketId === moved)?.heldByMain).toBe(true);
+      });
+
+      it(`BOS-1504 / BOS-1511 train-seat rule (${slots} slots): unseated merges are withheld, seated members stay in seat order, and frontAt lifts the seated block above starved quick checks`, async () => {
+        const s = await setup(slots);
+        await s.q.setTrain(true);
+
+        // Second project with no merge train, so we can observe trainFirst (lift = 1) vs !trainFirst (lift = 0).
+        const [otherProj] = await s.db.insert(projects).values({ companyId: s.co.id, name: "Other" }).returning();
+        const [otherTicket] = await s.db.insert(tickets).values({ companyId: s.co.id, projectId: otherProj!.id, title: "OtherM", number: 999 }).returning();
+        const { job: otherJob } = await s.q.enqueue({ companyId: s.co.id, projectId: otherProj!.id, ticketId: otherTicket!.id, kind: "merge", scope: "full", commit: "c-other", tree: "t-other", priority: 1 });
+        await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(checkJobs.id, otherJob.id));
+
+        const m1 = await s.ticket();
+        await s.job(m1, { kind: "merge", minutesAgo: 2 });
+        const m2 = await s.ticket();
+        await s.job(m2, { kind: "merge", minutesAgo: 1 });
+        const withheld = await s.ticket();
+        await s.job(withheld, { kind: "merge", minutesAgo: 25 });
+
+        const tr = trainFor(s.projectId, 2).train;
+        tr.join(m1, { priority: 1, place: 1 });
+        tr.join(m2, { priority: 1, place: 2 });
+        tr.join(withheld, { priority: 1, place: 3 });
+        expect(tr.seated(m1)).toBe(true);
+        expect(tr.seated(m2)).toBe(true);
+        expect(tr.seated(withheld)).toBe(false);
+
+        const starved = await s.ticket();
+        await s.job(starved, { kind: "pre_review", minutesAgo: 70 });
+
+        // Unseated merge is always withheld; starved quick check ranks above seated members when no merge is late.
+        expect((await s.q.list(s.co.id)).rows.find((r) => r.ticketId === withheld)?.heldBySeat).toBe(true);
+        if (slots >= 2) {
+          // Multi-slot (trainFirst = true): seated members (lift = 1) outrank the older unseated project's merge (lift = 0).
+          expect(await s.waiting()).toEqual([starved, m1, m2, otherTicket!.id]);
+        } else {
+          // 1-slot (trainFirst = false): seated members do not get lift = 1, so the older other-project merge stays ahead of them.
+          expect(await s.waiting()).toEqual([starved, otherTicket!.id, m1, m2]);
+        }
+
+        // Moving seat 2 to front lifts the whole seated block in seat order [m1, m2] ahead of the starved quick check.
+        await s.q.moveToFront(s.co.id, m2, "CEO", "urgent train");
+        expect(await s.waiting()).toEqual([m1, m2, starved, otherTicket!.id]);
+      });
     }
   });
 
