@@ -1,5 +1,5 @@
 {
-  "id": "e8347a8d-1388-4005-ab09-59299edf5754",
+  "id": "f5a262ba-7661-4d93-a795-e934070497b8",
   "prevId": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "version": "7",
   "dialect": "postgresql",
@@ -121,6 +121,50 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'run_cost_lost'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_pending": {
+          "name": "activity_remerge_pending",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" in ('remerge_pending', 'remerge_pending_ended')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_yield": {
+          "name": "activity_remerge_yield",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -5351,93 +5395,6 @@
         "funding_quota_holds_funding_source_id_funding_sources_id_fk": {
           "name": "funding_quota_holds_funding_source_id_funding_sources_id_fk",
           "tableFrom": "funding_quota_holds",
-          "tableTo": "funding_sources",
-          "columnsFrom": [
-            "funding_source_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.funding_readbacks": {
-      "name": "funding_readbacks",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "funding_source_id": {
-          "name": "funding_source_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "day": {
-          "name": "day",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "verdict": {
-          "name": "verdict",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "words": {
-          "name": "words",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "funding_readbacks_source_day": {
-          "name": "funding_readbacks_source_day",
-          "columns": [
-            {
-              "expression": "funding_source_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "day",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "funding_readbacks_funding_source_id_funding_sources_id_fk": {
-          "name": "funding_readbacks_funding_source_id_funding_sources_id_fk",
-          "tableFrom": "funding_readbacks",
           "tableTo": "funding_sources",
           "columnsFrom": [
             "funding_source_id"

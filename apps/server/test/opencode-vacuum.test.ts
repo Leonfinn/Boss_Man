@@ -41,9 +41,12 @@ describe("a killed OpenCode VACUUM (BOS-622)", () => {
     const [card, ...rest] = await c.cards();
     expect(rest).toEqual([]);
     expect(card).toMatchObject({ status: "open", tier: "ceo", dedupeKey: `opencode-vacuum:${c.runnerId}:2026-11-07` });
-    expect(card!.question).toMatch(/stopped the one-off compaction \(VACUUM\) of the runner's OpenCode database \(20\.0 GB\) after 30 min/);
-    expect(card!.question).toMatch(/OpenCode runs are going again/);
-    expect(card!.question).toMatch(/BOSSMAN_OPENCODE_SESSION_DAYS=0/);
+    // BOS-3772 (R17): plain words. It says nothing is lost, what to look at, and keeps the setting name only for turning it off.
+    expect(card!.question).toMatch(/clean-up of old OpenCode history ran too long and was stopped\. It was shrinking the runner's OpenCode database \(20\.0 GB\) and had held every new OpenCode run for 30 min/);
+    expect(card!.question).toMatch(/Nothing is lost: OpenCode runs are going again/);
+    expect(card!.question).toMatch(/look at Settings → Server and runner → Runner/);
+    expect(card!.question).toMatch(/To turn the clean-up off instead, set BOSSMAN_OPENCODE_SESSION_DAYS=0\./);
+    expect(card!.question).not.toMatch(/VACUUM|compaction|SQLite|infra engineer|runner log/);
 
     // Another cut the same day (an agent's database this time) doesn't make a second card.
     await c.cut(1801, true);

@@ -8,24 +8,33 @@
 //    so it queues behind gate runs; it first says why and how to run now. BOSSMAN_VITEST_NO_SLOT=1 skips every limit.
 // The merge gate (BOSSMAN_MERGE_CHECK), check-all.sh / check-quick.sh's own runs (BOSSMAN_CHECK_CHILD), CHECK_ALL_FORCE=1 and humans are unaffected.
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { freemem } from "node:os";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { freemem, totalmem } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cgroupFreeMemory } from "./check-threads.mjs";
 
-// The quick lane (BOS-1608). Before it, a reviewer's one-file run waited behind every merge check (30 to 50 min each) and
-// agents gave up, so reviews were approved without the tests running. What the check line protects is the runner's memory:
-// a full check peaks at about 4.5 GB; one server test file at one worker peaks at about 1.6 GB (measured 15 Nov,
-// hot-path-budget.test.ts). So a small run may skip the line when the runner has room for it AND for a full check still
-// growing to its peak (LIGHT_NEED_BYTES), and at most LIGHT_PLACES such runs go at once (flock places beside the check
-// lock, so a crashed run frees its place). One worker (BOSSMAN_TEST_WORKERS / BOSSMAN_CHECK_THREADS) and the same memory
-// guard check-all uses, at LIGHT_CEILING_MB, keep one run inside what was measured. Names must be existing test files: a
-// bare word is a filter that can match hundreds of files.
+// The quick lane (BOS-1608, BOS-4045). Before it, a reviewer's one-file run waited behind every merge check (30 to 50 min
+// each) and agents gave up, so reviews were approved without the tests running. What the check line protects is the runner's
+// memory: measured 9 Dec on a 9 GiB runner with 1 worker (check-mem-guard.mjs), hot-path-budget.test.ts peaked at 1424 MB
+// (1.4 GiB) and health.test.ts (4 fresh PGlite DBs) at 1830 MB (1.8 GiB); apps/server/vitest.config.ts measures ~1.5 GB at
+// 1 worker. A full check on a large runner peaks at about 4.5 GB. So a small run may skip the line when free memory covers
+// LIGHT_LIMIT_SHARE (20%) of the runner's memory limit, floored at LIGHT_MIN_NEED_BYTES (1.5 GB peak + 0.5 GB margin = 2.0 GB,
+// never pushing any runner OOM) and capped at LIGHT_MAX_NEED_BYTES (6.5 GB: one run + one full check's peak), with at most
+// LIGHT_PLACES such runs at once (flock places beside the check lock, so a crashed run frees its place). One worker
+// (BOSSMAN_TEST_WORKERS / BOSSMAN_CHECK_THREADS) and the same memory guard check-all uses, at LIGHT_CEILING_MB, keep one run
+// inside what was measured. Names must be existing test files: a bare word is a filter that can match hundreds of files.
+const GB = 1024 ** 3;
 export const LIGHT_MAX_FILES = 3;
 export const LIGHT_PLACES = 2;
 export const LIGHT_CEILING_MB = 3072;
-export const LIGHT_NEED_BYTES = 6.5 * 1024 ** 3; // 2 GB for this run + 4.5 GB, one full check's peak
+export const LIGHT_RUN_PEAK_BYTES = 1.5 * GB;
+export const LIGHT_MARGIN_BYTES = 0.5 * GB;
+export const LIGHT_MIN_NEED_BYTES = LIGHT_RUN_PEAK_BYTES + LIGHT_MARGIN_BYTES; // 2.0 GiB floor
+export const LIGHT_CHECK_PEAK_BYTES = 4.5 * GB;
+export const LIGHT_MAX_NEED_BYTES = LIGHT_MIN_NEED_BYTES + LIGHT_CHECK_PEAK_BYTES; // 6.5 GiB ceiling
+export const LIGHT_LIMIT_SHARE = 0.2;
+export const LIGHT_NEED_BYTES = LIGHT_MAX_NEED_BYTES; // upper bound / fallback when runner limit is unknown
 const LIGHT_WAIT_SECONDS = 300; // both places busy: wait this long (quick runs take a minute or two), then join the line
 const LIGHT_BUSY = 211; // the place script's "taken" exit; 212 = no flock here
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
@@ -97,6 +106,39 @@ export function lightBlocker(args, cwd = process.cwd(), isFile = (p) => existsSy
   return "";
 }
 
+function read(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+// Bytes the cgroup memory limit allows (cgroup v2 memory.max, or v1 memory.limit_in_bytes); undefined when unlimited or unknown.
+export function cgroupMemoryLimit(readFile = read) {
+  const num = (s) => (s !== undefined && /^\s*\d+\s*$/.test(s) ? Number(s) : undefined);
+  const limit = num(readFile("/sys/fs/cgroup/memory.max")) ?? num(readFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+  // Unlimited shows as "max" (v2) or a huge number (v1).
+  return limit !== undefined && limit > 0 && limit < 2 ** 60 ? limit : undefined;
+}
+
+// Runner memory limit for sizing the quick lane: the cgroup's limit, else the machine's RAM.
+// BOSSMAN_CHECK_MEMORY_LIMIT (bytes) pins it for tests, like BOSSMAN_CHECK_FREE_MEMORY.
+export function memoryLimitBytes(env = process.env, readFile = read, hostMem = totalmem) {
+  if (/^\s*\d{1,15}\s*$/.test(env.BOSSMAN_CHECK_MEMORY_LIMIT ?? "")) {
+    const pinned = Number(env.BOSSMAN_CHECK_MEMORY_LIMIT);
+    if (pinned > 0) return pinned;
+  }
+  return cgroupMemoryLimit(readFile) ?? hostMem();
+}
+
+// Free memory required to open the quick lane for a runner with `limitBytes`: 20% of the runner's limit, clamped between
+// one run's measured peak + margin (LIGHT_MIN_NEED_BYTES) and one run + a full check's peak (LIGHT_MAX_NEED_BYTES).
+export function lightNeedBytes(limitBytes) {
+  if (typeof limitBytes !== "number" || !Number.isFinite(limitBytes) || limitBytes <= 0) return LIGHT_MAX_NEED_BYTES;
+  return Math.min(LIGHT_MAX_NEED_BYTES, Math.max(LIGHT_MIN_NEED_BYTES, Math.round(limitBytes * LIGHT_LIMIT_SHARE)));
+}
+
 // Free memory for the quick lane: the cgroup's (what the runner's limit still allows), else the machine's.
 // BOSSMAN_CHECK_FREE_MEMORY (bytes) pins it, as for check-threads.mjs.
 export function freeBytes(env = process.env) {
@@ -104,7 +146,7 @@ export function freeBytes(env = process.env) {
   return cgroupFreeMemory() ?? freemem();
 }
 
-const gb = (b) => (b / 1024 ** 3).toFixed(1);
+const gb = (b) => (b / GB).toFixed(1);
 
 // Runs "$@" holding place $1 (flock -n on fd 9, inherited by vitest's workers so the place is held until they all end), under
 // the memory guard $2. Exits LIGHT_BUSY when the place is taken, 212 when there is no flock, else the command's status.
@@ -120,7 +162,15 @@ const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0
 // The quick lane: returns the run's exit status, or a reason it could not run there.
 function runLight(argv, args, env, say) {
   const free = freeBytes(env);
-  if (free < LIGHT_NEED_BYTES) return { why: `the runner has ${gb(free)} GB free and a quick run needs ${gb(LIGHT_NEED_BYTES)} GB (its own 2 GB plus room for a merge check's peak)` };
+  const limit = memoryLimitBytes(env);
+  const need = lightNeedBytes(limit);
+  if (free < need) {
+    const detail =
+      need <= LIGHT_MIN_NEED_BYTES
+        ? `one run's ${gb(LIGHT_RUN_PEAK_BYTES)} GB peak plus ${gb(LIGHT_MARGIN_BYTES)} GB margin`
+        : `${Math.round(LIGHT_LIMIT_SHARE * 100)}% of the runner's ${gb(limit)} GB limit, capped at ${gb(LIGHT_MAX_NEED_BYTES)} GB`;
+    return { why: `the runner has ${gb(free)} GB free and a quick run needs ${gb(need)} GB (${detail})` };
+  }
   const lock = env.CHECK_ALL_LOCK || "/tmp/bossman-check-all";
   const guard = join(dirname(fileURLToPath(import.meta.url)), "check-mem-guard.mjs");
   const childEnv = { ...env, BOSSMAN_VITEST_LIGHT: "1", BOSSMAN_TEST_WORKERS: "1", BOSSMAN_CHECK_THREADS: "1" };
