@@ -46,8 +46,8 @@ Runner add-ons are tools built into the runner image, such as a browser agents c
 
 Build-from-source install only. An image install downloads a ready-made runner image with no add-ons in it, and it cannot build its own, so **Build and update runners** does not apply there.
 
-1. Open **Settings > Server and runner > Runner > Add-ons**, tick the add-ons you want and press **Save add-ons**. Boss Man keeps your choice, so every later runner update builds the same set.
-2. Press **Build and update runners** (Settings > Server and runner > Updates).
+1. Open **Settings → Server and runner → Runner → Add-ons**, tick the add-ons you want and press **Save add-ons**. Boss Man keeps your choice, so every later runner update builds the same set.
+2. Press **Build and update runners** (Settings → Server and runner → Updates).
 3. Check the same panel again. Each add-on says Working, Not working or Not installed.
 
 An install that listed add-ons in `.env` before this panel existed needs nothing: those add-ons start ticked, and the first save keeps them. If the runner is offline and nothing has been built or saved yet, the boxes are locked and say **Can't tell which add-ons are on yet**: wait for the runner to connect, and they unlock. Without the host deployer (the helper that lets Boss Man update itself; see [Updating and backups](/guides/updates-and-backups#update-from-the-web-page-optional)), the panel can't save, and `RUNNER_ADDONS` in `.env` still works with `scripts/update-runner.sh`.
@@ -56,7 +56,7 @@ Skills that need an add-on are left out of agents' runs until it works. Details:
 
 ## Tool servers: extra tools from servers you run
 
-A tool server (also called an MCP server, MCP being the standard way an AI agent talks to a program that offers it tools) gives agents extra tools, such as reading web pages. Add one under **Settings > Tools and deploys**.
+A tool server (also called an MCP server, MCP being the standard way an AI agent talks to a program that offers it tools) gives agents extra tools, such as reading web pages. Add one under **Settings → Tools and deploys**.
 
 ## A public feedback portal
 
@@ -64,7 +64,7 @@ Build-from-source install only, because the tunnel is started from a file in the
 
 ## Check workers: more machines for checks
 
-A check worker is a small program on another machine that has Docker, which runs checks when the check line is long. It runs no agents. Add one under **Settings > Server and runner > Limits and checks**, with **Add a check worker**. The steps are in [`docs/34-check-workers.md`](@repo/blob/main/docs/34-check-workers.md).
+A check worker is a small program on another machine that has Docker, which runs checks when the check line is long. It runs no agents. Add one under **Settings → Server and runner → Limits and checks**, with **Add a check worker**. The steps are in [`docs/34-check-workers.md`](@repo/blob/main/docs/34-check-workers.md).
 
 ## Outgoing email
 
