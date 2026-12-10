@@ -245,6 +245,15 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    * every poll: once it names a reason the round ends and the caller prepares again. Queueing the new tree then replaces a
    * queued job and keeps its place (BOS-1328); a running one is cancelled as a leftover, which frees its slot.
    */
+  /**
+   * BOS-3983: main is red and this ticket is marked as its fix (fixesMergeCheck), both read now. The train reads it on every poll
+   * while the ticket waits for a seat or for the members ahead, so a red or a mark that comes after it joined still puts it
+   * first; runRound reads it for each merge job it queues, so that job is one the red main doesn't hold back.
+   */
+  const fixesRedMain = async (): Promise<boolean> => {
+    const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
+    return !!r?.fix && r.s === "red";
+  };
   const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
     for (const command of queuedChecks) {
@@ -252,8 +261,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         let prep = ref.prep;
         // BOS-3247: while the project's main is red, the ticket marked as fixing the merge check is the one merge job the queue still
         // serves (check-queue serving(): a red main holds every other merge job). Without this mark the red the writer now sets
-        // would hold the very fix for it.
-        const fixesMain = t.fixesMergeCheck && (await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, t.projectId)))[0]?.s === "red";
+        // would hold the very fix for it. BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set
+        // after it joined lets claimFix seat it alone, and a job queued without the mark would then be held by the red for good.
+        const fixesMain = await fixesRedMain().catch(() => false);
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
         // the tree is the same; a job for another tree (main moved) is left over and would hold a slot beside this one.
@@ -314,15 +324,17 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // again after main moved, used to start under a hold (18 Nov: BOS-1774, BOS-1669, BOS-1670). A running check is left
           // alone: stopping it wastes work. Its hold is read again just before the push (heldBeforePush, BOS-3888): until then a
           // link added while a check ran was only read on a failure, so a passing check pushed past it.
-          if (cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
+          // BOS-3983: the train's own per-poll work (a red main's fix claims the train while its check waits or runs). Read before
+          // the hold below, so a member the fix moves back while its check is queued has it cancelled with FIX_FIRST_TEXT (its
+          // place kept), not as held (Dougal's round-2 note).
+          await o.poll?.();
+          const why = cur.state === "queued" || cur.state === "running" ? o.stale?.() : null;
+          if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
             await refuseIfHeld(ticketId);
           }
-          // BOS-3983: the train's own per-poll work (a red main's fix claims the train while its check waits or runs).
-          await o.poll?.();
           // Merge train: the base this tree was built on no longer holds. Leave the job to the next round (it replaces it).
-          const why = cur.state === "queued" || cur.state === "running" ? o.stale?.() : null;
           if (why) {
             // BOS-3983: moved back to wait for a red main's fix. Its tree was built on the broken main and won't land, so the
             // slot goes to the fix now; the next seat prepares and queues a new check. FIX_FIRST_TEXT, like SUPERSEDED_TEXT,
@@ -713,14 +725,6 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       };
     };
     /**
-     * BOS-3983: main is red and this ticket is marked as its fix (fixesMergeCheck). Read on every poll while it waits for a
-     * seat or for the members ahead, so a red or a mark that comes after it joined still puts it first.
-     */
-    const fixesRedMain = async (): Promise<boolean> => {
-      const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
-      return !!r?.fix && r.s === "red";
-    };
-    /**
      * BOS-3983: take the train alone as the head (merge-train.ts fixFirst); the members it displaces wait, keeping their places.
      * A fix already at the head keeps the members behind it (they are built on its commit, so on the fix, not on the broken
      * main), but nobody new is seated until it lands.
@@ -736,6 +740,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const displaced = head ? [] : train.seatedIds().filter((id) => id !== ticketId);
       if (!train.fixFirst(ticketId)) return;
       if (head) {
+        // Its merge check may still be queued from before the red or the mark, without fixesMain: the red main would hold it back
+        // for good while nothing else is seated (Dougal's round-2 point 1). Lift it, so it is the one merge job the queue serves.
+        // Not when it was further back: that job is on a stacked tree it drops now, and the one it queues on main carries the mark.
+        await db.update(checkJobs).set({ fixesMain: true }).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "queued")));
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: "Main is broken and this ticket fixes it. It is already first in the merge train, so nothing new joins the train until it lands. Nothing to do." }).catch(() => undefined);
         return;
       }
