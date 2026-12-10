@@ -1,13 +1,13 @@
 // BOS-3819: the CEO asks for skills to be removed from the library with one owner card; nothing goes without the owner's press.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, decisions, runners, skills, ticketMessages } from "../src/db/schema.js";
+import { activity, agents, decisions, runners, skills, ticketMessages, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -97,21 +97,47 @@ describe("BOS-3819: the CEO asks to remove skills", () => {
     expect(messages.some((t) => t.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
     const log = await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"));
     expect(log.map((r) => (r.detail as { name: string }).name).sort()).toEqual(["seo-audit", "seo-links", "seo-plan"]);
+    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "skill decided")));
+    expect(ceoWakes.some((w) => w.note?.includes("Removed from the skill library: seo-audit, seo-links, seo-plan."))).toBe(true);
   });
 
-  it("Keep them removes nothing, and the same skills can be asked about again", async () => {
+  it("Keep them removes nothing, tells the CEO, and the same skills can be asked about again", async () => {
     const c = (ctx = await setup());
     await c.write("seo-audit");
     const asCeo = await c.mcp(c.ceo.id);
     await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Unused." } });
     const [card] = await cards(c);
-    expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Keep them" })).statusCode).toBe(200);
+    expect((await c.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Keep them", note: "Wait until next week." })).statusCode).toBe(200);
     expect((await cards(c))[0]!.status).not.toBe("open");
     expect(await names(c)).toContain("seo-audit");
     expect(await c.db.select().from(activity).where(eq(activity.kind, "skill.removed_by_owner"))).toEqual([]);
+    const ceoWakes = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.ceo.id), eq(wakes.reason, "skill decided")));
+    expect(ceoWakes.some((w) => w.note?.includes('The owner pressed "Keep them"') && w.note?.includes("Wait until next week."))).toBe(true);
     expect(textOf(await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit"], why: "Still unused." } }))).toContain("Asked the owner");
     expect(await cards(c)).toHaveLength(2);
     await asCeo.close();
+  });
+
+  it("refuses ask-advice and reissue so the CEO cannot rewrite the card to hide which skills go", async () => {
+    const c = (ctx = await setup());
+    await c.write("seo-audit");
+    await c.write("seo-links");
+    const asCeo = await c.mcp(c.ceo.id);
+    await asCeo.callTool({ name: "skills", arguments: { action: "remove", skillNames: ["seo-audit", "seo-links"], why: "Unused." } });
+    await asCeo.close();
+    const [card] = await cards(c);
+    const ask = await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, { note: "Which ones?" });
+    expect(ask.statusCode).toBe(422);
+    expect(ask.body).toContain("The CEO asked to remove these skills, so it can't rewrite this card.");
+    // Even if advice.state were somehow "asking", advise(reissue) refuses to rewrite the card in place.
+    await c.db
+      .update(decisions)
+      .set({ context: sql`jsonb_set(${decisions.context}, '{advice}', '{"state":"asking","askedAt":"2026-12-10T00:00:00.000Z"}'::jsonb)` })
+      .where(eq(decisions.id, card!.id));
+    await expect(
+      c.decisions.advise({ id: card!.id, companyId: c.company.id, agentId: c.ceo.id, outcome: "reissue", question: "Remove one skill: seo-audit.", options: ["Remove them", "Keep them"], recommended: "Remove them", triedFirst: "Checked." }),
+    ).rejects.toThrow("The CEO asked to remove these skills, so it can't rewrite this card.");
+    expect((await cards(c))[0]!.question).toBe(card!.question);
   });
 
   it("refuses, and asks the owner nothing, while an agent holds a skill, for a built-in and for an unknown name, naming each", async () => {

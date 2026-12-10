@@ -3473,6 +3473,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       if (adviceOf(d.context)?.state === "asking") return { id, advice: adviceOf(d.context)! };
       // The CEO proposed the skill on this card, so it must not get to reword the card the owner decides on (BOS-168).
       if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
+      // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+      if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, ask the CEO about it in chat.");
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo || !wake) throw new AnswerError("This company has no CEO to ask.");
       const advice: Advice = { state: "asking", askedAt: now().toISOString(), ...(note ? { note } : {}), ...(adviceOf(d.context)?.originalQuestion ? { originalQuestion: adviceOf(d.context)!.originalQuestion } : {}) };
@@ -3574,6 +3576,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (d.kind === "permission") throw new AnswerError("A permission request has its command and options already. Use outcome advice to tell the owner what it does and whether to allow it.");
         // The CEO proposed this skill, so it must not get to reword the card the owner decides on (BOS-168).
         if (d.kind === "skill") throw new AnswerError("The CEO proposed this skill, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
+        // BOS-3819: the CEO asked to remove these skills, so it must not get to reword the card (and hide which skills go).
+        if ((d.context as DecisionContext).type === "skill_removal") throw new AnswerError("The CEO asked to remove these skills, so it can't rewrite this card. If something is unclear, the owner can ask the CEO about it in chat.");
         const ctx = d.context as DecisionContext;
         const asking = sql`${decisions.context}->'advice'->>'state' = 'asking'`;
         // The CEO's urgent mark (BOS-1097, BOS-1110): the same stored field escalate sets, so the card pushes once it is on the owner's tier.
@@ -4220,20 +4224,34 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
       } else if (ctx.type === "skill_removal") {
         // BOS-3819: only the owner's press on SKILL_REMOVE removes anything (the CEO can't answer this card: OWNER_ONLY_ANSWER_TYPES).
+        let ceoNote: string;
         if (answer === SKILL_REMOVE) {
           try {
             const done = (await onSkillRemoval?.(ctx, d.companyId)) ?? { removed: [], left: ctx.skills.map((s) => ({ name: s.name, why: "removal is not set up on this server" })) };
             const removed = done.removed.map((s) => s.name);
             await db.update(decisions).set({ context: mergeContext({ result: { at: now().toISOString(), removed, left: done.left } }) }).where(eq(decisions.id, id));
             for (const s of done.removed) await record(db, { companyId: d.companyId, ticketId: ctx.ticketId, kind: "skill.removed_by_owner", summary: `The owner removed the skill ${s.name} from the library on the CEO's request. No agent had it.`, detail: { skillId: s.id, name: s.name, source: s.source, pack: s.pack } });
+            const lines = [removed.length ? `Removed from the skill library: ${removed.join(", ")}.` : "Nothing was removed.", ...(done.left.length ? [`Left in the library: ${done.left.map((l) => `${l.name} (${l.why})`).join("; ")}`] : [])];
             if (ctx.ticketId) {
-              const lines = [removed.length ? `Removed from the skill library: ${removed.join(", ")}.` : "Nothing was removed.", ...(done.left.length ? [`Left in the library: ${done.left.map((l) => `${l.name} (${l.why})`).join("; ")}`] : [])];
               await db.insert(ticketMessages).values({ companyId: d.companyId, ticketId: ctx.ticketId, author: "system", agentId: null, runId: null, delivery: null, text: lines.join("\n") });
             }
+            ceoNote = `The owner pressed "${SKILL_REMOVE}". ${lines.join(" ")}`;
           } catch (err) {
             // Not an expected refusal: keep the card open so the owner can press again.
             await db.update(decisions).set({ status: "open", answer: null, answeredAt: null, context: d.context as object }).where(eq(decisions.id, id));
             throw err;
+          }
+        } else {
+          const keptNames = ctx.skills.map((s) => s.name).sort().join(", ");
+          ceoNote = `The owner pressed "${SKILL_KEEP}" on your request to remove ${keptNames}. Every skill stays in the library.`;
+        }
+        if (wake && ctx.byAgentId) {
+          try {
+            const [raiser] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, ctx.byAgentId), isNull(agents.retiredAt)));
+            const ownerNote = extra.note?.trim();
+            if (raiser) await wake({ agentId: raiser.id, ticketId: ctx.ticketId ?? null, reason: "skill decided", priority: 2, note: `${ceoNote}${ownerNote ? ` Their note: ${ownerNote}` : ""}` });
+          } catch (err) {
+            log(`waking the CEO after skill_removal decision ${id} failed: ${(err as Error).message}`);
           }
         }
       } else if (ctx.type === "skill") {
