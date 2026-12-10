@@ -1416,6 +1416,26 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     expect(after.at(-1)).not.toContain("Waiting for");
   });
 
+  // BOS-4043 (Rod's review): the drain's own pass (a runner update under way with a wrap-up pressed during it) writes the
+  // banner's words too, not only the wrap-up branch.
+  it("BOS-4043: a wrap-up pressed during a runner drain records the run count falling too", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const b = await c.company("Other Co", "other-co");
+    await c.wake(a);
+    await c.wake(b);
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/start", {});
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text)).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toContain("Waiting for 2 runs to finish.");
+    await c.finish(a);
+    await c.maintenance.step();
+    const after = await banners();
+    expect(after.at(-1)).toContain("Waiting for 1 run to finish.");
+    expect(after.length).toBeGreaterThanOrEqual(2);
+  });
+
   it("BOS-2933: a wrap-up pressed during a runner drain records the runner update as its tie", async () => {
     const c = (ctx = await setup());
     await c.req("POST", "/api/maintenance/start", {});
