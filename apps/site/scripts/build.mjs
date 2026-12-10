@@ -13,6 +13,28 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export { escapeHtml };
 
+/**
+ * How the promo's length reads in owner-facing text, from the measured facts in docs/promo/facts.json (BOS-3694), never
+ * typed by hand. Round to the nearest second (so 63.14 s is "1 minute 3 seconds"); only whole minutes drop the seconds.
+ */
+export function videoLength(seconds) {
+  const total = Math.max(1, Math.round(Number(seconds)));
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  const plural = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  if (!minutes) return plural(secs, "second");
+  return secs ? `${plural(minutes, "minute")} ${plural(secs, "second")}` : plural(minutes, "minute");
+}
+
+/**
+ * No ticket number reaches a guide or page: the site is for users, in plain words, as on the What's new page. The check
+ * runs on the text outside HTML comments (which GitHub readers keep, like the note in about.html) and never on the CSS file.
+ */
+export function refuseTicketNumbers(text, name) {
+  const ticket = /\bBOS-\d+\b/i.exec(text.replace(/<!--[\s\S]*?-->/g, ""));
+  if (ticket) throw new Error(`${name}: "${ticket[0]}" looks like a ticket number; describe the change in plain words instead`);
+}
+
 /** Splits a page into its `---` front matter (key: value lines) and its body. */
 export function parsePage(text, name, required = ["title", "description", "path"]) {
   const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
@@ -27,6 +49,7 @@ export function parsePage(text, name, required = ["title", "description", "path"
   for (const key of required) {
     if (!meta[key]) throw new Error(`${name}: front matter needs "${key}"`);
   }
+  refuseTicketNumbers(m[1] + "\n" + m[2], name);
   return { meta, body: m[2] };
 }
 
@@ -243,6 +266,7 @@ export function expandIncludes(text, guidesDir, name) {
     if (!existsSync(file)) throw new Error(`${name}: unknown include {{> ${ref}}}: no file _shared/${ref}.md`);
     const block = readFileSync(file, "utf8").replace(/\s+$/, "");
     if (/\{\{>/.test(block)) throw new Error(`${name}: _shared/${ref}.md includes another block; blocks may not nest`);
+    refuseTicketNumbers(block, `_shared/${ref}.md`);
     used.push(file);
     return block;
   });
@@ -529,13 +553,15 @@ export function installTestText(file) {
   };
 }
 
-export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID } = {}) {
+export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), factsFile = path.join(root, "..", "..", "docs", "promo", "facts.json"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID } = {}) {
   const umami = checkUmami(umamiScriptUrl, umamiWebsiteId);
   siteUrl = siteUrl.replace(/\/+$/, "");
   if (siteUrl && !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(siteUrl)) {
     throw new Error(`SITE_URL must be an https origin such as https://example.com (no path, query or spaces), got "${siteUrl}"`);
   }
   const config = JSON.parse(readFileSync(path.join(srcDir, "site.json"), "utf8"));
+  const facts = JSON.parse(readFileSync(factsFile, "utf8"));
+  if (!(Number(facts?.full?.seconds) > 0)) throw new Error(`${factsFile}: full.seconds is missing, so the promo video's length cannot be shown`);
   const portal = checkPortalUrl(portalUrl ?? process.env.PORTAL_URL ?? config.portalUrl);
   const vars = {
     repo: config.repo,
@@ -543,6 +569,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     licence: config.repo + config.licencePath,
     issues: config.repo + config.issuesPath,
     portal,
+    promoLength: videoLength(facts.full.seconds),
   };
 
   rmSync(outDir, { recursive: true, force: true });
