@@ -144,3 +144,67 @@ describe.skipIf(!browser)("server health 'where the used space goes' stays reada
     });
   }
 });
+
+// BOS-3603: the same card when the server says OpenCode's history sits inside the runner's working data. The row is listed under
+// its holder, labelled "of which", and not added; the lines that are not "of which" add up to the used total with the leftover line.
+const nestedBreakdown = sharedBreakdown(
+  260 * GB,
+  parts.map((p) => (p.key === "opencode" ? { ...p, insideKey: "runnerData", note: "OpenCode's session database; already counted in Runner working data" } : p)),
+);
+
+describe.skipIf(!browser)("rows inside another row are labelled 'of which' and nothing is clipped (BOS-3603)", () => {
+  it("the shared sum leaves the nested row out and still reconciles", () => {
+    expect(nestedBreakdown.sum).toBeCloseTo(breakdown.sum - 75.3 * GB, 0);
+    expect(nestedBreakdown.sum + nestedBreakdown.remainder).toBe(260 * GB);
+    expect(nestedBreakdown.overlap).toBe(0);
+  });
+  for (const d of devices) {
+    it(`${d.name}: 'of which' sits under its holder, figures stay whole, and the visible lines add up`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch });
+      try {
+        await page.setContent(html(nestedBreakdown), { waitUntil: "load" });
+        if ("zoom" in d) await page.evaluate((z) => { document.documentElement.style.zoom = String(z); }, d.zoom);
+        const got = await page.evaluate(read);
+        expect(got.figures.length).toBe(parts.length + 2);
+        for (const f of got.figures) {
+          expect(f.text, `${f.testid} figure text`).toMatch(/^\d+(\.\d)? (MB|GB)$/);
+          expect(f.clipped, `${f.testid} clipped its figure`).toBe(false);
+          expect(f.textRight, `${f.testid} figure runs past the card's right edge`).toBeLessThanOrEqual(got.cardRight + 0.5);
+        }
+        expect(got.scrollOverflow).toBeLessThanOrEqual(1);
+        const label = await page.evaluate(() => {
+          const cell = document.querySelector('[data-testid="health-part-opencode"] [role="cell"]') as HTMLElement;
+          const holder = document.querySelector('[data-testid="health-part-runnerData"] [role="cell"]') as HTMLElement;
+          const range = document.createRange();
+          range.selectNodeContents(cell);
+          const rows = Array.from(document.querySelectorAll('[data-testid^="health-part-"], [data-testid="health-remainder"], [data-testid="health-overlap"], [data-testid="health-total"]'));
+          return {
+            order: rows.map((r) => r.getAttribute("data-testid")),
+            insideTestids: rows.filter((r) => r.getAttribute("data-inside") === "true").map((r) => r.getAttribute("data-testid")),
+            marker: document.querySelector('[data-testid="health-of-which-opencode"]')?.textContent?.trim(),
+            text: cell.textContent ?? "",
+            clipped: cell.scrollWidth > cell.clientWidth + 1,
+            textRight: range.getBoundingClientRect().right,
+            cardRight: (document.querySelector('[data-testid="card"]') as HTMLElement).getBoundingClientRect().right,
+            // Where the "of which" words start, against where the holder's own label starts: indented under it.
+            indent: (document.querySelector('[data-testid="health-of-which-opencode"]') as HTMLElement).getBoundingClientRect().left - holder.getBoundingClientRect().left,
+          };
+        });
+        expect(label.insideTestids).toEqual(["health-part-opencode"]);
+        expect(label.order.indexOf("health-part-opencode")).toBe(label.order.indexOf("health-part-runnerData") + 1);
+        expect(label.marker).toBe("of which");
+        expect(label.text).toContain("OpenCode run history");
+        expect(label.clipped).toBe(false);
+        expect(label.textRight).toBeLessThanOrEqual(label.cardRight + 0.5);
+        expect(label.indent).toBeGreaterThan(10);
+        // The lines that are not "of which" plus the leftover are the total (each figure is shown to one decimal, 11 lines, so within 0.6 GB).
+        const gb = (t: string | null) => (t!.endsWith("MB") ? parseFloat(t!) / 1024 : parseFloat(t!));
+        const shown = got.figures.filter((f) => !label.insideTestids.includes(f.testid) && f.testid !== "health-total").reduce((a, f) => a + gb(f.text), 0);
+        expect(Math.abs(shown - gb(got.figures.find((f) => f.testid === "health-total")!.text))).toBeLessThan(0.6);
+        if (scratch) await page.screenshot({ path: join(scratch, `disk-breakdown-of-which-${d.name}.png`), fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});

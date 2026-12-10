@@ -10,7 +10,7 @@ export type BlockWaitInput = {
   blockedUntil?: string | null;
   /** The event (WATCH_TRIGGERS) the ticket waits for, when it names one. Sent by the board only when set. */
   watchTrigger?: string | null;
-  blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy?: Array<{ ticketId: string | null; ticketNumber?: number | null; ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names its lane ("approved, waiting to merge"), not its stored state ("in review"). */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
 };
 
 /** "parked": a recurring job waiting for its date (Parked until). "waiting": really blocked. Merged work is in the Watching state, never here (DR-080). */
@@ -35,8 +35,48 @@ const EVENT_WORDS: Record<string, string> = {
 };
 export type BlockGroupKey = { kind: BlockGroupKind; key: string; /** What the group's tickets wait on: "BOS-2890 (in review)", "1 Dec", "nothing named". */ what: string };
 
+// BOS-3636: the words for the lane a ticket is in, taken from the same function that picks its Board lane, so a
+// blocker's label ("waits on BOS-3246 (approved, waiting to merge)") can never contradict the column its card shows.
+export type BoardLaneKey = "your_review" | "checking" | "merging" | "held" | "in_review" | "watching" | "blocked" | "backlog" | "ready" | "in_progress" | "done";
+export type BoardLane = { key: BoardLaneKey; words: string };
+export type BoardLaneInput = {
+  systemState: string;
+  /** The Board's review sub-lane: "checking", "merging", "held", "held_before_review" or "awaiting_review" (BOS-1906, BOS-667, BOS-808, BOS-3884). */
+  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
+  /** Every ticket whose next step is the owner's sits in "Your review", whatever its column. */
+  waitingOnOwner?: boolean | null;
+};
+
+/** The lane a card is shown in and its words. One rule for the Board's own lanes and every label that names a ticket's lane. */
+export function boardLane(t: BoardLaneInput): BoardLane {
+  if (t.waitingOnOwner) return { key: "your_review", words: "waiting for you" };
+  switch (t.systemState) {
+    case "review":
+      // BOS-3636: approved and only waiting to merge reads the same whether it is merging now or held on purpose behind
+      // another ticket's merge ("Passed, held"): to the owner both are approved and waiting to merge.
+      if (t.reviewStage === "checking") return { key: "checking", words: "being checked" };
+      if (t.reviewStage === "held_before_review") return { key: "in_review", words: "held before review" };
+      if (t.reviewStage === "merging" || t.reviewStage === "held") return { key: t.reviewStage, words: "approved, waiting to merge" };
+      return { key: "in_review", words: "in review" };
+    case "watching":
+      return { key: "watching", words: "merged, watching" };
+    case "blocked":
+      return { key: "blocked", words: "blocked" };
+    case "in_progress":
+      return { key: "in_progress", words: "in progress" };
+    case "ready":
+      return { key: "ready", words: "ready" };
+    case "done":
+      return { key: "done", words: "done" };
+    case "backlog":
+      return { key: "backlog", words: "not started" };
+    default:
+      // An unrecognised stored state has no lane words, so the label leaves it out than guess ("BOS-7", not "BOS-7 (parked)").
+      return { key: "backlog", words: "" };
+  }
+}
+
 // BOS-3161: a Watching blocker is merged (live, check running), so say so instead of leaving the state out.
-const STATE_WORDS: Record<string, string> = { backlog: "not started", ready: "ready", in_progress: "in progress", review: "in review", blocked: "blocked", watching: "merged, watching", done: "done" };
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /** "1 Dec" in UTC, so every viewer reads the same day. */
@@ -51,7 +91,8 @@ export function blockGroupKey(t: BlockWaitInput, now: number, ref: (n: number | 
   const tk = [...by.filter((b) => b.ticketId)].sort((a, b) => (a.ticketNumber ?? 0) - (b.ticketNumber ?? 0))[0];
   if (tk) {
     const name = ref(tk.ticketNumber) ?? "another task";
-    const st = tk.ticketState ? STATE_WORDS[tk.ticketState] : null;
+    // BOS-3636: the lane the blocker is shown in, never its stored state ("in review" for approved work waiting to merge).
+    const st = tk.ticketState ? (boardLane({ systemState: tk.ticketState, reviewStage: tk.ticketReviewStage ?? null, waitingOnOwner: tk.ticketWaitingOnOwner ?? null }).words || null) : null;
     return { kind: "ticket", key: `ticket:${tk.ticketId}`, what: st ? `${name} (${st})` : name };
   }
   if (by.some((b) => b.decisionId)) return { kind: "decision", key: "decision", what: "an answer on a card" };

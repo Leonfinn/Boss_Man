@@ -20,7 +20,7 @@ export type WaitLineTicket = {
 };
 
 /** What the ticket still waits on, from the page's links request (only the open ones count, as on the Board). */
-export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; open: boolean; until?: "merged" | "done"; link: string };
+export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; /** BOS-3636: a blocking ticket's Board lane, so the line names it ("approved, waiting to merge"), not its stored state. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string };
 
 /**
  * BOS-3162: the words for a ticket in Blocked with a date. A repeating job whose date is still ahead is "Parked until 5 Dec"
@@ -73,7 +73,7 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     // BOS-3163: a task or an event, in the Board group line's words (blockGroupKey: same order, same "BOS-10 (in review)").
     // A card is shown by its own box at the top (TicketOpenCards), and a date by the line below, so those fall through.
     const open = waitsOn.filter((w) => w.open);
-    const blockedBy = open.map((w) => ({ ticketId: w.kind === "ticket" ? w.id : null, ticketNumber: w.kind === "ticket" ? (w.number ?? null) : null, ticketState: w.kind === "ticket" ? w.state : null, engagementId: w.kind === "engagement" ? w.id : null, decisionId: w.kind === "decision" ? w.id : null }));
+    const blockedBy = open.map((w) => ({ ticketId: w.kind === "ticket" ? w.id : null, ticketNumber: w.kind === "ticket" ? (w.number ?? null) : null, ticketState: w.kind === "ticket" ? w.state : null, ticketReviewStage: w.kind === "ticket" ? (w.reviewStage ?? null) : null, ticketWaitingOnOwner: w.kind === "ticket" ? (w.waitingOnOwner ?? null) : null, engagementId: w.kind === "engagement" ? w.id : null, decisionId: w.kind === "decision" ? w.id : null }));
     const g = blockGroupKey({ ...t, blockedBy }, now, (n) => (n ? (open.find((w) => w.kind === "ticket" && w.number === n)?.ref ?? null) : null));
     if (g.kind === "ticket") {
       const b = open.find((w) => `ticket:${w.id}` === g.key)!;

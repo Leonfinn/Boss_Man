@@ -205,7 +205,8 @@ describe("dependencies (R25)", () => {
     const board = (await req("GET", `/api/projects/${p.id}/board`)).json();
     const ship = board.columns.flatMap((x: { tickets: Array<{ title: string }> }) => x.tickets).find((x: { title: string }) => x.title === "Ship");
     // BOS-3480: a link made with no "until" is "until merged" for every tool, the owner's route included.
-    expect(ship.blockedBy).toEqual([{ ticketId: t2.id, until: "merged", ticketTitle: "Domain", ticketNumber: t2.number ?? null, ticketState: "backlog", engagementId: null, decisionId: null }]);
+    // BOS-3636: each blocker carries its own Board lane (reviewStage / waitingOnOwner), null for a backlog ticket.
+    expect(ship.blockedBy).toEqual([{ ticketId: t2.id, until: "merged", ticketTitle: "Domain", ticketNumber: t2.number ?? null, ticketState: "backlog", ticketReviewStage: null, ticketWaitingOnOwner: false, engagementId: null, decisionId: null }]);
     expect(ship.working).toEqual([]);
 
     // A blocker that's done no longer shows; an agent running on the ticket does, but not a chat run.

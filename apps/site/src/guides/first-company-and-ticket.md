@@ -8,7 +8,7 @@ lead: This guide uses the setup wizard to create a company, connect your Claude 
 ---
 
 :::note Before you start
-You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and a Claude account: a Claude plan or an API key (see [Connect a Claude account](/guides/connect-a-claude-account)). You do not need a GitHub or Gitea account unless your agents will work on code. You can skip any step and come back with **Settings > Run the setup wizard**.
+You need Boss Man installed (see [Install Boss Man](/guides/install-boss-man)) and a Claude account: a Claude plan or an API key (see [Connect a Claude account](/guides/connect-a-claude-account)). You do not need a GitHub or Gitea account unless your agents will work on code. You can skip any step and come back with **Settings → Run the setup wizard**.
 :::
 
 ![Your first half hour: create the company and its project, connect the runner and your accounts, add a first task, hire your first agent, then add more tasks.](/img/first-half-hour.svg =1160x420 narrow=/img/first-half-hour-narrow.svg:360x1040 "The first half hour, from the setup wizard to your first agent and tasks.")
@@ -119,7 +119,7 @@ Tick **Give it to** your CEO **now (it starts straight away)**. The box shows yo
 The last step, **Before you go**, lists what is ready and what still stops agents starting, with **Fix this** beside each gap. Choose **Leave setup for now** to close the wizard.
 
 :::worked
-A run shows under **Activity > Runs** in the sidebar, and the task moves on the board. If no run shows, see "If nothing starts" below.
+A run shows under **Activity → Runs** in the sidebar, and the task moves on the board. If no run shows, see "If nothing starts" below.
 :::
 
 When the task reaches Done, the **Finish setting up** list on **Decisions** ticks it off: "First task finished" for a documents company, or "First ticket merged" for a code company.
@@ -128,7 +128,7 @@ When the task reaches Done, the **Finish setting up** list on **Decisions** tick
 
 The CEO needs someone to hand work to.
 
-1. Open **Team > Agents** in the sidebar and choose **Hire**.
+1. Open **Team → Agents** in the sidebar and choose **Hire**.
 2. Under **Start from**, pick a role. For documents, Researcher or Writer. For code, Engineer.
 3. Give it a **Name**. Under **Agent**, choose Claude Code, Codex or OpenCode.
 4. Leave **Model** on Default, or pick one. Under **Paid from**, pick your funding source.
@@ -180,4 +180,4 @@ Add a task directly when you already know what you want and can write the Done w
 
 ## If nothing starts
 
-Check that the agent is not paused, and that **Settings > Server and runner > Runner** says **Connected**.
+Check that the agent is not paused, and that **Settings → Server and runner → Runner** says **Connected**.
