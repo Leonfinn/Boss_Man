@@ -562,6 +562,21 @@ describe("seat-no-check: a passed check waiting to land behind a running one (BO
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(2);
   });
 
+  // BOS-4023: 8 Dec, BOS-4010's check failed at 21:42 and, as a back seat, it waited on the seat ahead (the train's design).
+  it("raises nothing for a back seat whose check failed and that waits on the seat ahead", async () => {
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", startedAt: clock });
+    const back = await ctx.ticket("Back change");
+    await checkEnded(back, false);
+    ctx.advance(1);
+    const ledger = stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => [{ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: back.id, failedWaiting: true }], now: () => clock });
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
   it("a row opened while nothing ran is met once a check ahead is running and the seat's check has passed", async () => {
     const a = await ctx.ticket("Seated change");
     await checkEnded(a, true);
