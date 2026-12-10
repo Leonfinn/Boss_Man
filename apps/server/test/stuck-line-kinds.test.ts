@@ -243,6 +243,23 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
       expect(cards[0]!.question).toContain("Waiting on GitHub CI for");
     });
 
+    // The pause floor (a server update's hold or a red main) applies to a CI wait's limit as it does to the 45-minute clock: the
+    // hold is ours, not GitHub's delay. Without it this wait (open since minute 0) would be raised at minute 71, 41 minutes after
+    // the hold lifted, for a delay that was ours.
+    it("a server update hold during a GitHub CI wait is not counted against its limit", async () => {
+      await seatOnCi("Seat A", 0);
+      await passUntil(10);
+      await ctx.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: clock.toISOString() } });
+      await passUntil(29); // 19 minutes of hold: the last pass that saw it on is at minute 29
+      await ctx.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      await passUntil(CI_WAIT_OVER_MIN + 5);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(29 + CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Waiting on GitHub CI for");
+    });
+
     it("a line with no seat on GitHub CI and nothing landing still raises the plain alert at 45 minutes", async () => {
       const last = await ctx.ticket("Landed change");
       await ctx.landed(last);
