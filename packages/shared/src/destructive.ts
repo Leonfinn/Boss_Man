@@ -505,6 +505,15 @@ const SCRIPT_OPTION: Record<string, (args: Word[]) => Word[]> = {
 };
 // ssh's options that take a value; the words after the host are a command for the remote shell.
 const SSH_VALUED = "-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w".split(" ");
+// docker's global options that take a value, and nerdctl's (which add its own); the word after one isn't the subcommand.
+const DOCKER_VALUED = ["-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"];
+const NERDCTL_VALUED = [...DOCKER_VALUED, "-n", "--namespace", "-a", "--address", "--data-root", "--cgroup-manager", "--cni-path", "--cni-netconfpath", "--snapshotter", "--storage-driver", "--hosts-dir", "--host-gateway-ip", "--bridge-ip"];
+// Container tools that run a command with `exec` (lxc/incus: `lxc exec c -- cmd`) and their global options with a value.
+const EXEC_TOOLS: Record<string, string[]> = {
+  lxc: ["--project"],
+  incus: ["--project"],
+  crictl: ["-r", "--runtime-endpoint", "-i", "--image-endpoint", "-t", "--timeout", "-c", "--config"],
+};
 // Global options that take a value, so the word after them isn't the subcommand.
 const KUBE_VALUED = ["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "-s", "--server", "--user", "--token", "-l", "--selector", "-o", "--output", "-c", "--container", "-f", "--filename"];
 const AWS_VALUED = ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout"];
@@ -805,7 +814,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           containerWords += words.length;
           if (depth >= MAX_DEPTH || containerWords > 2000) return destroys("too many commands inside containers to read");
           words.forEach((x, i) => {
-            if (x.dynamic && (i === 0 || words[i - 1]!.text.startsWith("-"))) return;
+            // After `--` no word is an option's value: `kubectl exec p -- $X` runs $X (BOS-4034).
+            if (x.dynamic && (i === 0 || (words[i - 1]!.text.startsWith("-") && words[i - 1]!.text !== "--"))) return;
             judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
           });
         };
@@ -834,7 +844,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           // the program can't be told: judge every position as elsewhere, like docker exec (BOS-571).
           const rest = afterOptions(args);
           rest.forEach((x, i) => {
-            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-"))) return;
+            // After `--` no word is an option's value: `bwrap --ro-bind / / -- $X` runs $X (BOS-4034).
+            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-") && rest[i - 1]!.text !== "--")) return;
             judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
           });
           return;
@@ -1197,8 +1208,9 @@ export function commandRisks(command: string | string[]): Risk[] {
           }
           return;
         }
-        if (prog === "docker" || prog === "podman") {
-          const rest = afterOptions(args, ["-H", "--host", "--context", "-c", "--config", "-l", "--log-level"]);
+        // nerdctl and finch take docker's commands: same checks, plus nerdctl's own global options with a value (BOS-4034).
+        if (prog === "docker" || prog === "podman" || prog === "nerdctl" || prog === "finch") {
+          const rest = afterOptions(args, prog === "nerdctl" || prog === "finch" ? NERDCTL_VALUED : DOCKER_VALUED);
           const [a, b] = [rest[0]?.text, afterOptions(rest.slice(1))[0]?.text];
           const group = /^(system|volume|container|image|network|builder)$/.test(a ?? "");
           if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) return destroys(`runs a ${prog} command only known when it runs`);
@@ -1211,17 +1223,38 @@ export function commandRisks(command: string | string[]): Risk[] {
           return;
         }
         if (prog === "docker-compose" || prog === "podman-compose") return compose(args, prog);
-        if (prog === "kubectl") {
+        // oc is OpenShift's kubectl: the same verbs, plus `oc rsh pod cmd` (BOS-4034).
+        if (prog === "kubectl" || prog === "oc") {
           const cmdWords = afterOptions(args, KUBE_VALUED);
-          if (cmdWords[0]?.dynamic) return destroys("runs a kubectl command only known when it runs");
-          const at = args.findIndex((a) => a.text === "exec" || a.text === "delete");
-          if (args[at]?.text === "delete") return destroys("deletes cluster resources (kubectl delete)");
+          if (cmdWords[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          const at = args.findIndex((a) => a.text === "exec" || a.text === "delete" || (prog === "oc" && a.text === "rsh"));
+          if (args[at]?.text === "delete") return destroys(`deletes cluster resources (${prog} delete)`);
           // BOS-571: --prune deletes what the manifests no longer list; replace --force deletes and recreates an object.
           const verb = cmdWords[0]?.text;
           if (verb === "apply" && args.some((a) => longOf(a.text, ["prune"]) || a.text.startsWith("--prune-"))) return destroys("deletes resources missing from the manifests (kubectl apply --prune)");
           if (verb === "replace" && args.some((a) => longOf(a.text, ["force"]))) return destroys("deletes and recreates a resource (kubectl replace --force)");
-          // kubectl exec runs a command in a pod: see `inside` above.
+          // kubectl exec runs a command in a pod: see `inside` above. So do the other verbs that take a command after
+          // `--` (debug, run, create job): the words from the first `--` on are judged the same way (BOS-4034).
           if (at >= 0) inside(args.slice(at + 1));
+          else {
+            const dash = args.findIndex((a) => a.text === "--");
+            if (dash >= 0) inside(args.slice(dash));
+          }
+          return;
+        }
+        // lxc/incus/crictl `exec`, and lxc-attach/lxc-execute (`lxc-attach -n c -- cmd`): the command runs in the
+        // container, judged with `inside` like docker exec (BOS-4034).
+        if (Object.hasOwn(EXEC_TOOLS, prog)) {
+          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          const at = args.findIndex((a) => a.text === "exec");
+          if (at >= 0) inside(args.slice(at + 1));
+          return;
+        }
+        if (prog === "lxc-attach" || prog === "lxc-execute") {
+          // `--` is optional when the command has no options of its own (`lxc-attach -n c $X`), so without it the
+          // whole argument list is judged the same way (-n's value is passed over like any option's value).
+          const dash = args.findIndex((a) => a.text === "--");
+          inside(dash >= 0 ? args.slice(dash) : args);
           return;
         }
         // Other tools that sync a folder to cloud storage and delete what the source lacks (BOS-1064).

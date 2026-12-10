@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { currentWindowReadings, forecastQuota, FORECAST_WINDOW_MS } from "../src/forecast.js";
+import { applyWeeklyFirst, applyWeeklyUsedUp, currentWindowReadings, forecastQuota, FORECAST_WINDOW_MS, weeklyUsedUntil, windowCap } from "../src/forecast.js";
 
 const at = (h: number, m = 0) => new Date(Date.UTC(2026, 9, 17, h, m));
 const reset = at(15);
@@ -144,6 +144,109 @@ describe("quota forecast over the whole window (BOS-1012)", () => {
 
   it("uses a day of readings on a window that has been running longer", () => {
     expect(FORECAST_WINDOW_MS).toBe(24 * 3_600_000);
+  });
+});
+
+// BOS-3633: the owner's Funding page said Fable runs out Sat 5 Dec 01:21 at 9.1% an hour while Claude Max was at 100%.
+describe("sub-limit caps and a used-up week (BOS-3633)", () => {
+  const weekReset = new Date(Date.UTC(2026, 11, 5, 14));
+  const now = new Date(Date.UTC(2026, 11, 4, 18, 20));
+  const ago = (h: number) => new Date(now.getTime() - h * 3_600_000);
+
+  it("a limit with a 50% cap runs out at 50%, not 100%", () => {
+    // 34% now, rising 2% an hour: 8 hours to the 50% cap, 33 hours to 100%.
+    const readings = [
+      { utilization: 0.1, resetsAt: weekReset, observedAt: ago(12) },
+      { utilization: 0.34, resetsAt: weekReset, observedAt: now },
+    ];
+    const capped = forecastQuota(readings, now, windowCap("seven_day_overage_included"))!;
+    expect(capped.runsOutAt).toEqual(new Date(now.getTime() + 8 * 3_600_000));
+    expect(capped.beforeReset).toBe(true);
+    const whole = forecastQuota(readings, now)!;
+    expect(whole.runsOutAt!.getTime()).toBeGreaterThan(capped.runsOutAt!.getTime());
+  });
+
+  it("windowCap is 50% for the Fable limit and 100% for every other", () => {
+    expect(windowCap("seven_day_overage_included")).toBe(0.5);
+    expect(windowCap("fable_weekly")).toBe(0.5);
+    expect(windowCap("seven_day")).toBe(1);
+    expect(windowCap("five_hour")).toBe(1);
+  });
+
+  it("a limit already at its cap is out now", () => {
+    const f = forecastQuota(
+      [
+        { utilization: 0.4, resetsAt: weekReset, observedAt: ago(3) },
+        { utilization: 0.5, resetsAt: weekReset, observedAt: now },
+      ],
+      now,
+      0.5,
+    )!;
+    expect(f.runsOutAt).toEqual(now);
+  });
+
+  it("a limit that reports only now and then is averaged over its day, not over its last two readings", () => {
+    // 33% 30 hours ago, 33.5% 9 minutes ago, 34% now: the 24 h pace is about 0.04%/h, not the 3.3%/h of the last 9 minutes.
+    const f = forecastQuota(
+      [
+        { utilization: 0.33, resetsAt: weekReset, observedAt: ago(30) },
+        { utilization: 0.335, resetsAt: weekReset, observedAt: new Date(now.getTime() - 9 * 60_000) },
+        { utilization: 0.34, resetsAt: weekReset, observedAt: now },
+      ],
+      now,
+      0.5,
+    )!;
+    expect(f.perHour!).toBeLessThan(0.002);
+    // It stops at the reset, never later.
+    expect(f.runsOutAt!.getTime()).toBeLessThanOrEqual(weekReset.getTime());
+  });
+
+  const quota = (utilization: number, resetsAt: Date | null = weekReset) => [
+    { window: "seven_day", utilization, resetsAt },
+    { window: "seven_day_overage_included", utilization: 0.34, resetsAt: new Date(weekReset.getTime() + 86_400_000) },
+  ];
+
+  it("the week is used up at 100%, or at the hold level with its hold on, while its reset is ahead", () => {
+    expect(weeklyUsedUntil(quota(1), 0.99, [], now)).toEqual(weekReset);
+    expect(weeklyUsedUntil(quota(0.99), 0.99, [], now)).toEqual(weekReset);
+    expect(weeklyUsedUntil(quota(0.98), 0.99, [], now)).toBeNull();
+    // Hold switched off for the week: only a full 100% counts as used up.
+    expect(weeklyUsedUntil(quota(0.99), 0.99, ["seven_day"], now)).toBeNull();
+    expect(weeklyUsedUntil(quota(1), 0.99, ["seven_day"], now)).toEqual(weekReset);
+    // Its reset has passed, or it has no reset time, or no weekly reading: not used up.
+    expect(weeklyUsedUntil(quota(1, new Date(now.getTime() - 1)), 0.99, [], now)).toBeNull();
+    expect(weeklyUsedUntil(quota(1, null), 0.99, [], now)).toBeNull();
+    expect(weeklyUsedUntil(quota(1).slice(1), 0.99, [], now)).toBeNull();
+  });
+
+  it("a used-up week takes the run-out time off every limit and records when the account is back", () => {
+    const f = forecastQuota(
+      [
+        { utilization: 0.1, resetsAt: weekReset, observedAt: ago(12) },
+        { utilization: 0.34, resetsAt: weekReset, observedAt: now },
+      ],
+      now,
+      0.5,
+    );
+    expect(f!.runsOutAt).not.toBeNull();
+    expect(applyWeeklyUsedUp(f, weekReset)).toMatchObject({ runsOutAt: null, runsOutPerHour: null, beforeReset: false, usedUpUntil: weekReset });
+    expect(applyWeeklyUsedUp(f, null)).toBe(f);
+    expect(applyWeeklyUsedUp(null, weekReset)).toBeNull();
+  });
+
+  it("no limit runs out later than the weekly limit does", () => {
+    const mk = (hoursOut: number, window: string) => ({ utilization: 0.5, resetsAt: weekReset, perHour: 0.01, runsOutPerHour: 0.01, runsOutAt: new Date(now.getTime() + hoursOut * 3_600_000), beforeReset: true, window });
+    const week = mk(5, "seven_day");
+    const later = mk(9, "fable");
+    const earlier = mk(2, "five_hour");
+    const out = applyWeeklyFirst({ seven_day: week, fable: later, five_hour: earlier, none: null });
+    expect(out.seven_day).toBe(week);
+    expect(out.five_hour).toBe(earlier);
+    expect(out.none).toBeNull();
+    expect(out.fable).toMatchObject({ runsOutAt: null, beforeReset: false, weekRunsOutAt: week.runsOutAt });
+    // A week that doesn't run out before its reset changes nothing.
+    const calm = { seven_day: { ...week, beforeReset: false }, fable: later };
+    expect(applyWeeklyFirst(calm)).toBe(calm);
   });
 });
 

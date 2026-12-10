@@ -26,6 +26,7 @@ export const NOT_A_TOTALS_CARD: Record<string, string> = {
   "apps/web/src/pages/Workflow.tsx": "averages per role and per week (cost per done task, mean cost) and their CSV; averages are not parts of a total",
   "apps/web/src/pages/Run.tsx": "one run's own cost, and each earlier run's cost in its row; no total of the rows is shown",
   "apps/web/src/pages/ProjectBudgetBlock.tsx": "this month and all time side by side, a forecast and caps; the token lines are tokens.ts tokenBreakdown, whose total is the four kinds added, so it can't leave a gap",
+  "apps/web/src/pages/settings/Projects.tsx": "each project's monthly spend beside its cap, and the one-time cost correction's recorded/token-priced/corrected figures per month side by side; no total of them is shown",
 };
 
 /** Code only: line comments and block-comment lines are dropped, so a word in a comment never counts. */

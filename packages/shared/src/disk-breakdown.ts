@@ -8,8 +8,9 @@ import { breakdown, type Breakdown, type BreakdownPart } from "./breakdown.js";
 import { ceilingFor, type FolderCeilingKey } from "./folder-ceilings.js";
 
 export type FolderKey = FolderCeilingKey;
-export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
-export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+// BOS-3603: `insideKey` is the folder whose figure already holds this one (the runner judges it by path), so the card can say "of which".
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey }[] };
+export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey };
 /** The Docker figures the card adds (the server's DockerCategory carries more, such as reclaimableBytes; only these are read). */
 export type DiskDockerPart = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes?: number; weekAgoBytes: number | null };
 
@@ -32,7 +33,7 @@ const SAME_DISK_TOLERANCE = 0.02;
  */
 export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number } {
   // not state: a local of this one call, built from the reports passed in and dropped when it returns.
-  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean }>();
+  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; insideKey?: FolderKey | null }>();
   let elsewhereBytes = 0;
   for (const r of runnerReports) {
     const same = r.totalBytes !== null && dataDiskTotal > 0 && Math.abs(r.totalBytes - dataDiskTotal) / dataDiskTotal <= SAME_DISK_TOLERANCE;
@@ -44,10 +45,19 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
     for (const f of r.folders) {
       const cur = sum.get(f.key);
       // A key is a Docker volume only when every runner's copy is: one host folder among them is outside Docker's figures.
-      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume });
+      // BOS-3603: likewise inside another folder only when every runner's copy is inside the same one; a runner that says nothing
+      // (an older one, or one where it is a folder of its own) keeps the whole figure as a line of its own, so the lines never undercount.
+      const inside = cur ? (cur.insideKey === (f.insideKey ?? null) ? cur.insideKey : null) : (f.insideKey ?? null);
+      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume, insideKey: inside });
     }
   }
-  return { here: FOLDER_ORDER.flatMap((key) => (sum.has(key) ? [{ key, ...sum.get(key)! }] : [])), elsewhereBytes };
+  return {
+    here: FOLDER_ORDER.flatMap((key) => {
+      const s = sum.get(key);
+      return s ? [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(s.insideKey ? { insideKey: s.insideKey } : {}) }] : [];
+    }),
+    elsewhereBytes,
+  };
 }
 
 export type DiskBreakdown = Breakdown;
@@ -79,11 +89,22 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
       note: c.key === "buildCache" ? "pieces Docker keeps to speed up building a server update; safe to clear" : null,
     });
   }
+  // BOS-3603: a folder that sits inside another host folder the card adds is marked, so the card shows it as "of which" and does not add it twice.
+  const addedFolders = new Set(input.folders.filter((f) => !f.inDockerVolume).map((f) => f.key));
   for (const f of input.folders) {
     const meta = FOLDER_LABEL[f.key];
+    const holder = !f.inDockerVolume && f.insideKey && f.insideKey !== f.key && addedFolders.has(f.insideKey) ? f.insideKey : null;
     // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
     // BOS-3548: each folder carries the ceiling its clean-up ships with (null: none set), shown beside its size and watched by the server.
-    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, ceiling: ceilingFor(f.key), note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+    (f.inDockerVolume ? apart : parts).push({
+      key: f.key,
+      label: meta.label,
+      value: f.bytes,
+      weekAgo: input.weekAgoParts?.[f.key] ?? null,
+      ceiling: ceilingFor(f.key),
+      ...(holder ? { insideKey: holder } : {}),
+      note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : holder ? `${meta.note}; already counted in ${folderLabel(holder)}` : meta.note,
+    });
   }
   if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });
