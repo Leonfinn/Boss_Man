@@ -21,8 +21,17 @@ echo "docker $*" >>"$FAKE_LOG"
 # With FAKE_READS_STDIN set, `run` and `up` read their standard input to the end, as `docker compose run` does when it passes it on.
 case "$*" in *" run "*|*" up "*) [ -z "${FAKE_READS_STDIN:-}" ] || cat >/dev/null ;; esac
 case "$*" in
-  *"run --rm setup"*)
-    [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; }
+  # BOS-3691: what Docker prints inside an LXC container without Nesting (a runtime refusal), and what it prints when a download fails.
+  # The LXC probe (a throwaway container before anything is made): FAKE_PROBE_FAIL is a runtime refusal, FAKE_PULL_FAIL a failed download.
+  "run --rm hello-world")
+    if [ -n "${FAKE_PROBE_FAIL:-}" ]; then echo "docker: Error response from daemon: failed to create task for container: OCI runtime create failed: open sysctl net.ipv4.ip_unprivileged_port_start file: permission denied: unknown." >&2; exit 125; fi
+    if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Unable to find image 'hello-world:latest' locally; docker: Error response from daemon: pull access denied for hello-world, repository does not exist" >&2; exit 1; fi ;;
+  *"run --rm setup"*|*" up -d"*)
+    case "$*" in *" up -d"*) [ -z "${FAKE_UP_RUNTIME_FAIL:-}" ] || FAKE_RUNTIME_FAIL=1 ;; esac
+    if [ -n "${FAKE_RUNTIME_FAIL:-}" ]; then echo "docker: Error response from daemon: failed to create task for container: OCI runtime create failed: open sysctl net.ipv4.ip_unprivileged_port_start file: permission denied: unknown." >&2; exit 125; fi
+    if [ -n "${FAKE_PULL_FAIL:-}" ]; then echo "Error response from daemon: pull access denied for registry.invalid/me/boss-man-server, repository does not exist or may require 'docker login'" >&2; exit 1; fi
+    case "$*" in *"run --rm setup"*) [ -z "${FAKE_SETUP_FAIL:-}" ] || { echo "Error response from daemon: pull access denied"; exit 1; } ;; esac
+    case "$*" in *" up -d"*) exit 0 ;; esac
     if [ -e "$FAKE_DIR/key-made" ]; then echo "Kept master.key (already there; not changed)"; echo "Kept db_password (already there; not changed)"
     else touch "$FAKE_DIR/key-made"; echo "Created master.key"; echo "Created db_password"; fi
     echo "Setup is done. Two small keys were made, and you need a copy of both:"
@@ -59,6 +68,8 @@ chmod +x "$T/bin/docker" "$T/bin/curl" "$T/bin/cosign"
 # The script must not need openssl, git or sudo: the PATH here is the fakes plus the bare system tools the script itself uses.
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/log" FAKE_DIR="$T" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_WAIT=30 HOME="$T/home"
 export BOSSMAN_INSTALL_REPO=example/boss-man
+# The machine this test runs on may itself be a container: the script must be told what kind of host it is pretending to be.
+export BOSSMAN_INSTALL_HOST=plain
 # A cosign the host may have must not change the result: the script looks for this name, which no host has, until section 3 sets it.
 export BOSSMAN_INSTALL_COSIGN=cosign-not-installed
 S="$here/install-images.sh"
@@ -229,7 +240,23 @@ for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
   [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
 done
-grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/install-on-truenas.md" && fail "the TrueNAS guide must stay as it is"
+# BOS-3691: the one command has never run on a real TrueNAS machine, so the TrueNAS guide leads with the by-hand steps, says why, and shows
+# the command after them as a preview with the folder on a pool (the script has no default folder there). When a real run shows it
+# working, swap the order and change this check (BOS-3735).
+tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
+# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
+grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail "the TrueNAS guide does not show the one command with --dir on a pool"
+[ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
+grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
+grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
+grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# The guides name the same two Proxmox settings the script's sentence names.
+grep -qF 'Options → Features, tick Nesting and keyctl' "$S" || fail "the script's LXC sentence changed: update the guides"
+for g in docs/35-install-from-images.md docs/32-proxmox.md; do grep -q 'Nesting' "$repo_root/$g" || fail "$g does not name the Nesting setting"; done
+grep -q 'Nesting' "$repo_root/apps/site/src/guides/install-on-proxmox.md" || fail "the Proxmox guide does not name the Nesting setting"
+# Changing BOSSMAN_NETGUARD in images.env does not reach the running launcher (compose owns only the updater), so each place that says
+# how to switch it to auto also says to remove the launcher first.
+for g in docs/35-install-from-images.md docs/32-proxmox.md apps/site/src/guides/install-on-proxmox.md; do grep -qF 'docker rm -f boss-man-launcher' "$repo_root/$g" || fail "$g does not say to remove the launcher after changing BOSSMAN_NETGUARD"; done
 # 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
 # has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
 # The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
@@ -258,6 +285,113 @@ cat "$S" | FAKE_READS_STDIN=1 bash -s -- --dir "$D" --host 192.168.2.2 >"$T/out"
 said "Boss Man is running" || fail "the piped script did not reach its last message: a program read the rest of the script from the pipe"
 logged "run --rm setup" || fail "the piped script did not make the keys"
 logged " up -d" || fail "the piped script did not start the stack"
+# 11. A Proxmox LXC container (BOS-3691). A runtime refusal while the keys are made or the stack starts is explained with the Proxmox
+# setting; a failed download is not (it is the internet, not the container); a plain host never gets the LXC words; a new install
+# sets BOSSMAN_NETGUARD=enforce and says so; a rerun keeps images.env as it is.
+rm -rf "$D" "$T/key-made"
+# First, the early probe: a refusal to start a throwaway container stops the command before anything is made, asked or downloaded.
+if BOSSMAN_INSTALL_HOST=lxc FAKE_PROBE_FAIL=1 run --host 127.0.0.1; then fail "the LXC probe passed although Docker could not start a container"; fi
+said "Options → Features" || fail "the LXC probe's refusal did not name the Proxmox setting"
+said "tick Nesting and keyctl" || fail "the LXC probe's sentence does not name Nesting and keyctl"
+[ ! -e "$D" ] || fail "the LXC probe's refusal left a folder behind"
+grep -qE 'curl|compose --env-file' "$FAKE_LOG" && fail "something was downloaded or run before the LXC probe's refusal: $(cat "$FAKE_LOG")"
+# A failed download of the test image is not the container's fault: the install goes on to its own steps.
+if BOSSMAN_INSTALL_HOST=lxc FAKE_PULL_FAIL=1 run --host 127.0.0.1; then fail "passed with a failed download"; fi
+logged "run --rm hello-world" || fail "the LXC probe did not run"
+said "Options → Features" && fail "a failed download of the probe image was blamed on the LXC container"
+rm -rf "$D" "$T/key-made"
+if BOSSMAN_INSTALL_HOST=lxc FAKE_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when Docker could not start a container in an LXC container"; fi
+said "Options → Features" || fail "no Proxmox setting named for an LXC container that cannot start a container"
+said "Nesting and keyctl" || fail "the sentence does not name Nesting and keyctl"
+said "making the keys failed" && fail "the generic keys message was shown instead of the LXC sentence"
+logged " up -d" && fail "started although the keys step failed"
+rm -rf "$D" "$T/key-made"
+if BOSSMAN_INSTALL_HOST=lxc FAKE_PULL_FAIL=1 run --host 127.0.0.1; then fail "passed with a failed download"; fi
+said "Options → Features" && fail "a failed download was blamed on the LXC container"
+said "making the keys failed" || fail "a failed download did not get the generic message"
+rm -rf "$D" "$T/key-made"
+if FAKE_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when Docker could not start a container"; fi
+said "Options → Features" && fail "a plain host got the LXC words"
+# The start command fails after the keys were made: the same sentence (a plain host gets the generic one).
+rm -rf "$D" "$T/key-made"
+if BOSSMAN_INSTALL_HOST=lxc FAKE_UP_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when the start command could not start a container in an LXC container"; fi
+said "Options → Features" || fail "the start command's runtime refusal got no Proxmox setting"
+rm -rf "$D" "$T/key-made"
+if FAKE_UP_RUNTIME_FAIL=1 run --host 127.0.0.1; then fail "passed when the start command failed"; fi
+said "the start command failed" || fail "a plain host's start failure lost its generic message"
+# A new LXC install sets the guard to enforce and says so; a plain host gets neither; a rerun leaves images.env alone.
+rm -rf "$D" "$T/key-made"
+BOSSMAN_INSTALL_HOST=lxc run --host 127.0.0.1 || fail "an LXC first run failed"
+grep -qxF "BOSSMAN_NETGUARD=enforce" "$D/images.env" || fail "an LXC install did not set BOSSMAN_NETGUARD=enforce"
+said "images.env says BOSSMAN_NETGUARD=enforce" || fail "an LXC install did not say the guard is on enforce"
+said "Settings → Server and runner → Runner" || fail "the LXC note does not say where to see the guard"
+cp "$D/images.env" "$T/env.before"
+BOSSMAN_INSTALL_HOST=lxc run || fail "an LXC rerun failed"
+cmp -s "$T/env.before" "$D/images.env" || fail "an LXC rerun changed images.env"
+rm -rf "$D" "$T/key-made"
+run --host 127.0.0.1 || fail "a plain run failed"
+grep -q 'NETGUARD' "$D/images.env" && fail "a plain host got a BOSSMAN_NETGUARD line"
+said "LXC" && fail "a plain host got the LXC note"
+# Docker that does not answer, in an LXC container: names Nesting and keyctl.
+rm -rf "$D" "$T/key-made"
+if BOSSMAN_INSTALL_HOST=lxc NO_DAEMON=1 run --yes; then fail "passed with no Docker daemon in an LXC container"; fi
+said "tick Nesting and keyctl" || fail "no LXC words for a Docker that does not answer"
+# The host is found by itself, not only by the hook: PID 1's environment (no systemd-detect-virt here) is read by the real detection,
+# so the hook is left out and a fake systemd-detect-virt answers instead.
+# shellcheck disable=SC2016 # the fake's text holds a literal $1
+printf '#!/usr/bin/env bash\n[ "$1" = --container ] && echo "${FAKE_VIRT:-none}"\n' >"$T/bin/systemd-detect-virt"; chmod +x "$T/bin/systemd-detect-virt"
+rm -rf "$D" "$T/key-made"
+( unset BOSSMAN_INSTALL_HOST; FAKE_VIRT=lxc run --host 127.0.0.1 ) || fail "a run on a host that reports lxc failed"
+grep -qxF "BOSSMAN_NETGUARD=enforce" "$D/images.env" || fail "systemd-detect-virt saying lxc was not noticed"
+rm -rf "$D" "$T/key-made"
+( unset BOSSMAN_INSTALL_HOST; FAKE_VIRT=docker run --host 127.0.0.1 ) || fail "a run on a host that reports docker failed"
+grep -q 'NETGUARD' "$D/images.env" && fail "a Docker container was taken for an LXC container"
+rm -f "$T/bin/systemd-detect-virt"
+# 12. TrueNAS (BOS-3691): no default folder (the home folder is on the boot disk), asked for like the address; the answer must be on a
+# pool; Docker not answering names the Apps pool setting; with no terminal and no --dir nothing is made. The pools folder is a test
+# folder (BOSSMAN_INSTALL_POOLS), so nothing is made in the real /mnt.
+POOLS="$T/mnt"; mkdir -p "$POOLS/tank"
+trun() { : >"$FAKE_LOG"; rm -f "$T/health-calls"; BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/no-such-terminal" "$S" "$@" >"$T/out" 2>&1 </dev/null; }
+rm -rf "$D" "$T/key-made"
+if trun --host 127.0.0.1; then fail "TrueNAS: a run with no folder and no terminal went on"; fi
+said "no terminal to ask for the folder on" || fail "TrueNAS: no sentence for a missing folder"
+said "--dir /mnt/<your pool>/boss-man" || fail "TrueNAS: the refusal does not show how to give the folder"
+[ ! -e "$T/home/boss-man" ] || fail "TrueNAS: the home folder was used"
+grep -qE 'docker compose (--env-file|run|up)' "$FAKE_LOG" && fail "TrueNAS: something ran before the refusal"
+# Also refused: a folder made straight in /mnt (the 'cd <your pool>' was skipped), a pool that does not exist (a typo), a pool's top,
+# a hidden folder and a double slash. Each would otherwise be made on the boot disk, so none may be made.
+for bad in /root/boss-man "$T/home/boss-man" "$POOLS/.ix-apps/app_configs/boss-man" "$POOLS/.ix-apps" "$POOLS" "$POOLS/tank/../../x" boss-man \
+  "$POOLS/boss-man" "$POOLS/tnak/boss-man" "$POOLS/tank" "$POOLS/.hidden/boss-man" "$POOLS//tank/boss-man"; do
+  if trun --host 127.0.0.1 --dir "$bad"; then fail "TrueNAS: accepted the folder $bad"; fi
+  said "Nothing was made" || fail "TrueNAS: no refusal sentence for $bad"
+  grep -qE 'docker compose (--env-file|run|up)' "$FAKE_LOG" && fail "TrueNAS: something ran for $bad"
+done
+for made in boss-man tnak .hidden; do [ ! -e "$POOLS/$made" ] || fail "TrueNAS: a refused folder was made in the pools folder: $made"; done
+# --yes never asks, and the folder has no default: with no --dir it refuses (even with a terminal to ask on).
+echo "$POOLS/tank/boss-man" >"$T/answer"
+if BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/answer" "$S" --yes >"$T/out" 2>&1 </dev/null; then fail "TrueNAS: --yes with no folder went on"; fi
+said "--yes never asks a question" || fail "TrueNAS: no sentence for --yes with no folder"
+[ ! -e "$POOLS/tank/boss-man" ] || fail "TrueNAS: --yes made the folder"
+# A folder on a pool: made, and the install goes through; nothing lands in the home folder.
+trun --host 127.0.0.1 --dir "$POOLS/tank/apps/boss-man" || fail "TrueNAS: a folder on a pool failed: $(cat "$T/out")"
+[ -s "$POOLS/tank/apps/boss-man/images.env" ] || fail "TrueNAS: images.env is not in the folder asked for"
+grep -q 'NETGUARD' "$POOLS/tank/apps/boss-man/images.env" && fail "TrueNAS got a BOSSMAN_NETGUARD line"
+# Asked for on a terminal (the pools are listed): the answer is used; an answer off the pools is refused.
+rm -rf "$POOLS/tank/apps"
+echo "$POOLS/tank/boss-man" >"$T/answer"
+: >"$FAKE_LOG"; BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/answer" "$S" --host 127.0.0.1 >"$T/out" 2>&1 </dev/null || fail "TrueNAS: the folder given on the terminal failed: $(cat "$T/out")"
+said "Which folder should Boss Man live in" || fail "TrueNAS: the folder question was not shown"
+said "tank" || fail "TrueNAS: the pools were not listed in the question"
+[ -s "$POOLS/tank/boss-man/images.env" ] || fail "TrueNAS: the folder typed on the terminal was not used"
+echo "/tmp/elsewhere" >"$T/answer"
+if BOSSMAN_INSTALL_HOST=truenas BOSSMAN_INSTALL_POOLS="$POOLS" BOSSMAN_INSTALL_TTY="$T/answer" "$S" --host 127.0.0.1 >"$T/out" 2>&1 </dev/null; then fail "TrueNAS: a folder off the pools was accepted from the question"; fi
+said "is not on a storage pool" || fail "TrueNAS: an answer off the pools was not refused"
+# Docker not answering, or not installed, on TrueNAS names the setting.
+if NO_DAEMON=1 trun --host 127.0.0.1 --dir "$POOLS/tank/x"; then fail "TrueNAS: passed with no Docker daemon"; fi
+said "Apps → Configuration → Choose Pool" || fail "TrueNAS: no hint for Docker that does not answer"
+[ ! -e "$POOLS/tank/x" ] || fail "TrueNAS: a folder was made before Docker was checked"
+# --help names the TrueNAS folder rule.
+"$S" --help | grep -q 'TrueNAS' || fail "--help does not mention TrueNAS"
 # --help works with nothing installed and prints the options.
 "$S" --help | grep -q -- '--host' || fail "--help does not list --host"
 echo "install-images-script.test.sh: ok"
