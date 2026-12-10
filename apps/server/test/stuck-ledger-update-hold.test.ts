@@ -253,8 +253,8 @@ describe("update holds and stuck-work findings (BOS-3937)", () => {
 
   it("BOS-3992 review-no-verdict: a review asked before the hold is not raised during it, nor for 2 hours after from the hold's end", async () => {
     const t = await ctx.ticket("Review into a hold", { systemState: "review", checkHoldAt: null });
-    const [reviewer] = await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Reviewer", role: "worker", agentKind: "claude" }).returning();
-    const req = (await ctx.db.insert(reviewRequests).values({ companyId: ctx.companyId, ticketId: t.id, reviewerAgentId: reviewer.id, round: 1, kind: "code", status: "pending", createdAt: new Date(clock.getTime() - 10 * MIN) }).returning())[0]!;
+    const reviewer = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Reviewer", role: "worker", agentKind: "claude" }).returning())[0]!;
+    const req = (await ctx.db.insert(reviewRequests).values({ ticketId: t.id, reviewerAgentId: reviewer.id, round: 1, kind: "code", status: "pending", createdAt: new Date(clock.getTime() - 10 * MIN) }).returning())[0]!;
     expect(req.id).toBeTruthy();
     await runnerHold();
     // 2 hours into the hold: still nothing.
