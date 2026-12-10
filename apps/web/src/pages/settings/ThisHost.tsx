@@ -467,9 +467,9 @@ export function ServerPanel() {
         </dd>
         {b?.enabled && (
           <>
-            <dt>Blue/green</dt>
+            <dt>Server copies</dt>
             <dd>
-              On. This page comes from <span className={`tag ${b.self}`}>{b.self}</span>
+              Two server copies: on. This page comes from the live copy <span className={`tag ${b.self}`}>{b.self}</span>
             </dd>
             {b.colours.map((c) => (
               <CopyRow key={c.colour} c={c} />
@@ -491,12 +491,14 @@ export function ServerPanel() {
   );
 }
 
+/** BOS-3981: a copy's row leads with plain words; the colour stays as a small tag after them, since the host commands use it. */
 function CopyRow({ c }: { c: Copy }) {
-  const state = !c.up ? "Not running" : c.role === "leader" ? "Live" : c.role === "standby" ? "Standby" : (c.role ?? "Up");
+  const who = c.role === "leader" ? "Live copy" : c.role === "standby" ? "Spare copy" : "Other copy";
+  const state = !c.up ? "not running" : c.role === "leader" ? "in use" : c.role === "standby" ? "ready for an update" : (c.role ?? "running");
   return (
     <>
       <dt>
-        <span className={`tag ${c.colour}`}>{c.colour}</span>
+        {who} <span className={`tag ${c.colour}`}>{c.colour}</span>
       </dt>
       <dd>
         <span className={c.up ? undefined : "muted"}>{state}</span>

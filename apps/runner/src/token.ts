@@ -14,7 +14,18 @@ export function runnerToken(env: NodeJS.ProcessEnv): { token: string | undefined
   // plain copy is still in /proc, so the caller must still refuse (BOS-394).
   const plain = env.BOSSMAN_RUNNER_TOKEN?.trim();
   delete env.BOSSMAN_RUNNER_TOKEN;
-  if (env.BOSSMAN_RUNNER_TOKEN_FILE) return { token: readFileSync(env.BOSSMAN_RUNNER_TOKEN_FILE, "utf8").trim(), fromEnv: plain !== undefined };
+  const file = env.BOSSMAN_RUNNER_TOKEN_FILE;
+  if (file) {
+    let token: string;
+    try {
+      token = readFileSync(file, "utf8").trim();
+    } catch (err) {
+      // A wrong path or a file the runner's user (uid 1000) can't read used to end the process with a bare EACCES stack.
+      const code = (err as NodeJS.ErrnoException).code;
+      throw new Error(`The runner token file ${file} can't be read. ${code === "EACCES" ? "The file must be readable by user id 1000." : "Check the path in BOSSMAN_RUNNER_TOKEN_FILE."}`);
+    }
+    return { token, fromEnv: plain !== undefined };
+  }
   return { token: plain, fromEnv: plain !== undefined };
 }
 
@@ -50,6 +61,6 @@ export function safeWorkerToken(env: NodeJS.ProcessEnv): string {
 export function safeRunnerToken(env: NodeJS.ProcessEnv): string {
   const { token, fromEnv } = runnerToken(env);
   if (fromEnv) throw new Error("BOSSMAN_RUNNER_TOKEN was found in the environment, where a session can read it from /proc. Remove it and set only BOSSMAN_RUNNER_TOKEN_FILE to a file.");
-  if (!token) throw new Error("Set BOSSMAN_RUNNER_TOKEN_FILE to the token from POST /api/companies/:id/runner.");
+  if (!token) throw new Error("Set BOSSMAN_RUNNER_TOKEN_FILE to a file holding the runner token from Settings → Server and runner. The file must be readable by user id 1000.");
   return token;
 }

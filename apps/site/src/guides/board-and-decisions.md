@@ -41,6 +41,14 @@ A plan card moves its ticket to Blocked by itself. When the plan is answered, th
 
 An agent cannot move a ticket to Blocked unless one of these is true. Blocked tickets never count towards the in-progress limits.
 
+The Blocked column groups its tickets by what they wait on, with one line above each group, for example:
+
+- "7 wait on ACME-12 (in review)"
+- "2 wait on an answer on a card"
+- "4 until 1 Dec"
+
+The column's heading says how many things the tickets wait on, such as "waiting on 3 things". Bigger groups come first. A group that says "have no blocker recorded" always comes top: Boss Man frees those tickets by itself within a few minutes, and if they stay, tell the CEO.
+
 ## What Watching means
 
 A ticket whose change is merged, but which still has checks that can only be made once the change is running, waits in **Watching**. Nothing is blocked: the work is done and Boss Man is waiting to see it live. When the change is live, the ticket goes back to In progress and its agent makes the checks.
@@ -49,7 +57,7 @@ The Watching column shows only when a ticket is in it, and goes away when it is 
 
 ## In-progress limits
 
-An in-progress limit stops agents starting more work than they can finish. Open **Settings > Server and runner > Limits and checks**. Find **Tickets in progress**. There are two limits:
+An in-progress limit stops agents starting more work than they can finish. Open **Settings → Server and runner → Limits and checks**. Find **Tickets in progress**. There are two limits:
 
 - **Tickets in progress per agent**: 2 by default, one being worked and one waiting on its check
 - **Tickets in progress, whole company**: off by default
@@ -164,6 +172,6 @@ Press **?** to see every shortcut. The keyboard button at the bottom of the side
 
 The first time you move around with the keyboard, a small tip says Boss Man has shortcuts. It shows once for your login.
 
-To switch off the single-letter keys, open **Settings > Account** and clear **Use single-letter keys**. Do this if you use voice control or press keys by accident. The setting follows your login to every browser. **Ctrl K** still works.
+To switch off the single-letter keys, open **Settings → Account** and clear **Use single-letter keys**. Do this if you use voice control or press keys by accident. The setting follows your login to every browser. **Ctrl K** still works.
 
 On a touch screen the list says "These need a keyboard." On a phone the keyboard button and the tip are not shown.

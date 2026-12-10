@@ -70,6 +70,7 @@ describe.skipIf(!claude)("plan-first runs (R40)", () => {
     const ended = new Promise<void>((r) => (done = r));
     const manager: SessionManager = new SessionManager({
       mcpUrl: `${url}/mcp`,
+      adapterBins: { claude: claude! },
       baseEnv: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), NO_PROXY: "127.0.0.1,localhost" },
       resolveEnv: async () => ({ ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: "sk-ant-test-not-real", NO_PROXY: "127.0.0.1,localhost" }),
       emit: (e) => {

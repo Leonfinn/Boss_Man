@@ -133,7 +133,7 @@ export class CheckJobs {
           lastSent = now;
           // BOS-805: waiting in the runner's own check line (the output prints its place every 30 s, which is also the heartbeat).
           const waiting = tail.lastIndexOf(CHECK_QUEUED_MARKER) > tail.lastIndexOf(CHECK_STARTED_MARKER);
-          this.send({ type: "check.progress", jobId: cmd.jobId, tail: waiting ? `waiting for a runner check slot\n${tail}`.slice(-8192) : tail });
+          this.send({ type: "check.progress", jobId: cmd.jobId, tail: waiting ? `waiting for a free place to run checks on this runner\n${tail}`.slice(-8192) : tail });
         },
       })
       .then(
