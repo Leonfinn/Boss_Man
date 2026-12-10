@@ -1,7 +1,8 @@
 // BOS-2288: a ticket in "Merged, watching" may name the event that wakes it (set_ticket_state watching_for +
 // watch_trigger). When the event happens, the watchers of that trigger are woken once each, on their own ticket.
 // BOS-2082 sat watching while 20 GitHub runs failed and nothing woke its owner; this closes that gap.
-import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
+import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
+import { WATCH_TRIGGERS, type WatchTrigger } from "@boss-man/shared";
 import { tickets, updateHolds } from "../db/schema.js";
 import type { Db } from "../db/client.js";
 import { DAILY_WATCH_NOTE } from "./check-wording.js";
