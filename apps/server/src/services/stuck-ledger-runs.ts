@@ -115,14 +115,15 @@ async function hasWaitingTicket(db: Db, agentId: string): Promise<boolean> {
 }
 /**
  * BOS-4111: whether the agent still has an unstarted check-result wake for one of its own in-progress tickets (the same
- * test the scheduler makes for its BOS-1555 yield). False means a wake held by that yield is a real stall.
+ * test the scheduler makes for its BOS-1555 yield: only a still-queued result counts, not a deferred one held by a cap).
+ * False means a wake held by that yield is a real stall.
  */
 async function hasWaitingCheckResult(db: Db, agentId: string): Promise<boolean> {
   const [row] = await db
     .select({ id: wakes.id })
     .from(wakes)
     .innerJoin(tickets, eq(tickets.id, wakes.ticketId))
-    .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, CHECK_RESULT_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), eq(tickets.systemState, "in_progress")))
+    .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, CHECK_RESULT_REASON), eq(wakes.status, "queued"), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), eq(tickets.systemState, "in_progress")))
     .limit(1);
   return !!row;
 }

@@ -776,4 +776,17 @@ describe("wake-held-long (criterion 6)", () => {
     expect(rows.length).toBeGreaterThan(0);
     for (const r of rows) expect((r.subjectRef as { knownCause?: string }).knownCause).toBeUndefined();
   });
+
+  // BOS-4111: the scheduler's BOS-1555 yield only counts a still-queued result wake, never one deferred by a cap. A held
+  // wake whose only "blocking" result is deferred is therefore not explained by the yield and must still raise.
+  it("a wake held by the check-result yield raises when the agent's only result wake is deferred, not queued", async () => {
+    const inProgress = await ctx.ticket("In progress work", "in_progress");
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, reason: "check_result", ticketId: inProgress.id, status: "deferred", statusReason: "at a concurrency limit", createdAt: clock });
+    await hold({ reason: "idle slot", statusReason: HELD_CHECK_RESULT });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards.some((c) => c.question.includes(HELD_CHECK_RESULT))).toBe(true);
+  });
 });
