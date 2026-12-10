@@ -196,7 +196,8 @@ export async function checksRunHere(db: Db, workers: { companies: { id: string }
 /** BOS-4032: where the leader keeps the launcher's last memory budget, for the alert's closer and server status. */
 export const RUNNER_BUDGET_KEY = "runner_memory_budget";
 export const RUNNER_MEMORY_ALERT_KEY = "alert:runner-memory-over";
-type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string };
+/** BOS-4106: `peerIdleBytes` and `fixedBytes` (other containers that aren't runners) are kept from a launcher whose limits are ceilings. */
+type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string; peerIdleBytes?: number; fixedBytes?: number };
 
 /** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
 export function runnerMemoryOverText(b: LauncherBudget): string {
@@ -204,9 +205,12 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
     // BOS-4106: limits are ceilings now, so "over" means one runner can't fit beside the others idle, or is under its least.
     const { bytes, names, biggest } = fixedOthers(b);
     const short = b.short?.length ? ` ${b.short.join(", ")} ${b.short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have, so its agents may be stopped for lack of memory.` : "";
+    // Infra review: a runner not yet remade still has its older, larger limit; the plan alone may fit.
+    const stale = (b.actualRunnersBytes ?? 0) > b.runnersBytes ? ` Some runners still have the larger limits they were made with; they get their new limit at their next restart.` : "";
+    const unlimited = b.unlimited.length ? ` Running with no memory limit (covered only by the ${gb(b.reserveBytes)} kept back): ${b.unlimited.join(", ")}.` : "";
     return (
       `A Boss Man runner on this ${gb(b.hostBytes)} machine has a memory limit that doesn't fit beside everything else: ${gb(b.reserveBytes)} is kept for the server, database and Docker` +
-      `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}\n\n` +
+      `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}${stale}${unlimited}\n\n` +
       `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then sizes the runners itself), lower Settings → Server and runner → Limits and checks → Agents at once` +
       `${biggest ? `, give ${biggest} a smaller memory limit` : ""}, or add memory. This card closes itself once the limits fit.`
     );
@@ -234,7 +238,15 @@ export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany:
   const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
   return async (b: LauncherBudget | null | undefined): Promise<"none" | "fits" | "open" | "raised"> => {
     if (!b) return "none";
-    const value: SavedBudget = { over: b.over, runnersBytes: b.runnersBytes, otherLimitedBytes: b.otherLimitedBytes, hostBytes: b.hostBytes, reserveBytes: b.reserveBytes, at: now().toISOString() };
+    const value: SavedBudget = {
+      over: b.over,
+      runnersBytes: b.runnersBytes,
+      otherLimitedBytes: b.otherLimitedBytes,
+      hostBytes: b.hostBytes,
+      reserveBytes: b.reserveBytes,
+      at: now().toISOString(),
+      ...(b.peerIdleBytes !== undefined ? { peerIdleBytes: b.peerIdleBytes, fixedBytes: fixedOthers(b).bytes } : {}),
+    };
     await db.insert(settings).values({ key: RUNNER_BUDGET_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
     if (!b.over) return "fits";
     if (await isOpen(RUNNER_MEMORY_ALERT_KEY)) return "open";
@@ -259,6 +271,9 @@ export async function runnerMemoryFitsReason(db: Db, now: Date): Promise<string 
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUNNER_BUDGET_KEY));
   const v = row?.value as Partial<SavedBudget> | undefined;
   if (!v || v.over !== false || typeof v.at !== "string" || now.getTime() - Date.parse(v.at) > 10 * 60_000) return null;
+  // BOS-4106 (infra review): with ceilings the runners' limits are not meant to add up under the host, so don't print their sum.
+  if (typeof v.peerIdleBytes === "number")
+    return `the runners' memory limits fit the machine again (on ${gb(v.hostBytes ?? 0)} with ${gb(v.reserveBytes ?? 0)} kept back and ${gb(v.fixedBytes ?? 0)} for other containers, each runner can reach its limit while the other runners are idle at ${gb(v.peerIdleBytes)} each)`;
   return `the runners' memory limits fit the machine again (${gb(v.runnersBytes ?? 0)} for runners, ${gb(v.otherLimitedBytes ?? 0)} for other containers, on ${gb(v.hostBytes ?? 0)} with ${gb(v.reserveBytes ?? 0)} kept back)`;
 }
 

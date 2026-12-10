@@ -426,7 +426,7 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
   const kept = sized && cfg.kept && want >= cfg.kept.slots && agents >= cfg.kept.agents ? cfg.kept.bytes : 0;
   const target = Math.max(need, kept);
   const memoryBytes = envWins ? cfg.envMemoryCap! : Math.min(target, ceiling);
-  const what = sized ? `${n(agents, "agent", "agents")} at once ${slotBytes ? `and ${n(slots, "check", "checks")}` : "(no checks on this runner)"}` : `the earlier fixed size for ${n(slots, "check", "checks")} at once (13 GB plus 3 GB a check)`;
+  const what = sized ? `${n(agents, "agent", "agents")} at once ${slotBytes ? `and ${n(slots, "check", "checks")}` : "(no checks on this runner)"}` : `the earlier fixed size for ${n(slots, "check", "checks")} at once (${gb(RUNNER_BASE_BYTES)} plus ${gb(RUNNER_PER_SLOT_BYTES)} a check)`;
   const machine = cfg.hostMemoryBytes ? `this ${gb(cfg.hostMemoryBytes)} machine` : "this machine";
   let why: string;
   if (envWins) why = `${gb(memoryBytes)}: set by BOSSMAN_RUNNER_MEMORY in the host's .env (${what} would need ${gb(target)}).`;
@@ -502,12 +502,17 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const guardBytes = cfg.guardMode === "off" ? 0 : slugs.length * NETGUARD_MEMORY_BYTES;
   const room = host - reserveBytes - guardBytes - fixedBytes - peerBytes;
   const budgetBytes = Math.max(0, room);
-  const needBytes = [...plans.values()].reduce((t, p) => t + p.memoryBytes, 0);
+  // BOS-4106 (infra review): each company's real need, before planChecks caps it at host − reserve. With the capped figure a
+  // one-company 8 GB host never counted as short (its need, already cut to the cap, "fitted"), and a 16 GB host reported 12 GB
+  // as what 12 agents and a check need. Where the need fits under host − reserve the two plans are the same.
+  const needs = new Map(slugs.map((s) => [s, planCompany({ ...cfg, hostMemoryBytes: undefined }, s)] as const));
+  const needBytes = [...needs.values()].reduce((t, p) => t + p.memoryBytes, 0);
   const caps = new Map<string, number>();
   const short: string[] = [];
-  for (const [s, p] of plans) {
+  for (const s of slugs) {
     const cap = capOf(room, [...plans].filter(([t]) => t !== s).map(([, q]) => q.memoryBytes));
     caps.set(s, cap);
+    const p = needs.get(s)!;
     if (cfg.envMemoryCap !== undefined || p.memoryBytes <= cap) continue;
     const c = cfg.companies?.[s];
     const agents = c?.agents ?? cfg.requestedAgents;
@@ -526,7 +531,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
     sizes[s] = { memoryBytes, slots, why, neededBytes: p.memoryBytes };
   }
   const runnersBytes = Object.values(sizes).reduce((t, z) => t + z.memoryBytes, 0);
-  const scaled = [...plans].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
+  const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
   return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };

@@ -169,6 +169,22 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(sizes.big!.why).toMatch(/under the 6 GB a runner should have so a new agent has room to start/);
   });
 
+  it("reports a company's real need, not the host's cap, on a machine too small for it (infra review)", () => {
+    // 16 GB host, one company: 12 agents and a check need 19 GB; host − reserve is 12 GB. The plan said "needs 12 GB" before.
+    const solo = { ...pushed, requestedAgents: 12, companies: { solo: { agents: 12, checks: true } } };
+    const mid = planMemory({ ...solo, hostMemoryBytes: 16 * GIB }, ["solo"], []);
+    expect(mid.sizes.solo).toMatchObject({ memoryBytes: 12 * GIB, neededBytes: 19 * GIB });
+    expect(mid.sizes.solo!.why).toMatch(/^12 GB: less than the 19 GB this company's 12 agents at once and 1 check need/);
+    expect(mid.budget).toMatchObject({ needBytes: 19 * GIB, scaled: true, over: false, short: [] });
+    // 8 GB host, one company of 6 agents and a check (13 GB): host − reserve is 4.8 GB, under the 6 GB floor. Before, the plan
+    // had already capped the need at 4.8 GB, so it "fitted" and Settings said nothing.
+    const small = planMemory({ ...solo, companies: { solo: { agents: 6, checks: true } }, hostMemoryBytes: 8 * GIB }, ["solo"], []);
+    expect(small.sizes.solo!.neededBytes).toBe(13 * GIB);
+    expect(small.sizes.solo!.memoryBytes).toBeLessThan(6 * GIB);
+    expect(small.budget).toMatchObject({ short: ["solo"], over: true, scaled: true, needBytes: 13 * GIB });
+    expect(small.sizes.solo!.why).toMatch(/under the 6 GB a runner should have/);
+  });
+
   it("keeps each runner's own plan when the host's size or the settings aren't known yet", () => {
     expect(planMemory({ ...pushed, companies }, ["big"], others).budget).toBeNull();
     expect(planMemory({ ...base, hostMemoryBytes: 40 * GIB }, ["big"], others).budget).toBeNull();
