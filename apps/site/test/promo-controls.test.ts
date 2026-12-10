@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { build } from "../scripts/build.mjs";
 
 // BOS-3783: the home page's promo video fixes found by the BOS-3780 accessibility walk.
@@ -221,21 +221,24 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
           expect(st.pausedMarker).toBeNull();
         }
       };
-      // After a key, the loop's own play/pause event drives the button, so re-read until the two agree (or give up
-      // after ~1s and let expectAgrees report the true mismatch). start() resolves asynchronously when a codec plays.
-      const waitAgrees = async () => {
-        for (let i = 0; i < 20; i++) {
-          const st = await state();
-          const agrees =
-            st.loopPaused
-              ? st.visibleText === "Play" && st.label === "Play the silent loop"
-              : st.visibleText === "Pause" && st.label === "Pause the silent loop";
-          if (agrees) return st;
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        return state();
+      // After a key, the loop's own play/pause event drives the button, so re-read until the two agree (or let
+      // vi.waitFor give up and report the true mismatch). start() resolves asynchronously when a codec plays.
+      const waitUntilAgrees = async () => {
+        let last = await state();
+        await vi.waitFor(
+          async () => {
+            last = await state();
+            const agrees =
+              last.loopPaused
+                ? last.visibleText === "Play" && last.label === "Play the silent loop"
+                : last.visibleText === "Pause" && last.label === "Pause the silent loop";
+            if (!agrees) throw new Error(`the button and the loop disagree: ${JSON.stringify(last)}`);
+          },
+          { timeout: 1000, interval: 50 },
+        );
+        return last;
       };
-      s = await waitAgrees();
+      s = await waitUntilAgrees();
       expectAgrees(s);
       // Keyboard: focus the pause control and press Enter. It asks the loop to move the other way and the visible text
       // and accessible name follow the loop's real state, with focus kept on the control. Headless Chromium may
@@ -246,7 +249,7 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
       await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
       const before = s.loopPaused;
       await page.keyboard.press("Enter");
-      s = await waitAgrees();
+      s = await waitUntilAgrees();
       if (!before) {
         // It was moving: stopping never needs a codec, so the loop must now be paused and the button must say "Play".
         expect(s.loopPaused).toBe(true);
@@ -255,7 +258,7 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
       expect(s.hasFocus).toBe(true);
       // Space flips it back the other way when the loop can play; the button always agrees with the loop, focus stays.
       await page.keyboard.press(" ");
-      s = await waitAgrees();
+      s = await waitUntilAgrees();
       expectAgrees(s);
       expect(s.hasFocus).toBe(true);
     } finally {
