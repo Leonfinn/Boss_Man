@@ -195,6 +195,40 @@ describe("tickets find paging and assignee (BOS-2262)", () => {
     await client.close();
   });
 
+  it("check ticket with its own watchUntil shows its own date (not the parent's) on Board, tickets find, and tickets read (BOS-4030)", async () => {
+    const c = (ctx = await setup());
+    const sha = "b".repeat(40);
+    const live = new Date("2026-12-01T12:00:00.000Z");
+    const parentEnd = new Date("2026-12-27T00:00:00.000Z");
+    const checkEnd = new Date("2026-12-10T12:00:00.000Z");
+
+    const [parent] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6201, title: "ParentBuild", systemState: "done", mergeCommit: sha, liveAt: live, watchUntil: parentEnd }).returning();
+    const [checkWithOwn] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6202, title: "CheckOwnDate", systemState: "watching", checksTicketId: parent!.id, watchUntil: checkEnd }).returning();
+    const [checkInherited] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6203, title: "CheckInheritedDate", systemState: "watching", checksTicketId: parent!.id, watchUntil: null }).returning();
+
+    const boardCards = new Map((await c.work.board(c.project.id)).columns.flatMap((col) => col.tickets).map((t) => [t.id, t]));
+    expect(boardCards.get(checkWithOwn!.id)?.watchEndsAt).toBe(checkEnd.toISOString());
+    expect(boardCards.get(checkInherited!.id)?.watchEndsAt).toBe(parentEnd.toISOString());
+
+    const client = await c.mcp();
+    const find = async (args: Record<string, unknown>) => split(textOf(await client.callTool({ name: "tickets", arguments: { action: "find", ...args } })));
+    const read = async (id: string) => textOf(await client.callTool({ name: "tickets", arguments: { action: "read", ticketId: id } }));
+
+    const watching = await find({ state: "watching" });
+    const byId = new Map((watching.rows as unknown as Array<Record<string, unknown> & { id: string }>).map((r) => [r.id, r]));
+    expect(byId.get(checkWithOwn!.id)?.watchEndsAt).toBe(checkEnd.toISOString());
+    expect(byId.get(checkWithOwn!.id)).not.toHaveProperty("watchEndDefault");
+    expect(byId.get(checkInherited!.id)?.watchEndsAt).toBe(parentEnd.toISOString());
+    expect(byId.get(checkInherited!.id)).not.toHaveProperty("watchEndDefault");
+    expect(watching.note).toContain("Watching end dates: 0 of 2 matching watches have no end date.");
+
+    expect(await read(checkWithOwn!.id)).toContain("Watch ends: 2026-12-10 12:00 UTC.");
+    expect(await read(checkWithOwn!.id)).not.toContain("14-day default");
+    expect(await read(checkInherited!.id)).toContain("Watch ends: 2026-12-27 00:00 UTC.");
+
+    await client.close();
+  });
+
   it("the board says when it shows only the oldest 300 open tickets", async () => {
     const c = (ctx = await setup());
     await c.db.insert(tickets).values(Array.from({ length: 302 }, (_, i) => ({ companyId: c.company.id, projectId: c.project.id, number: 1000 + i, title: `Bulk ${i}` })));
