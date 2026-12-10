@@ -210,8 +210,8 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     const urgent = await s.merge({ minutesAgo: 2 });
     await s.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, urgent));
     const tr = trainFor(s.projectId, 2, undefined, 20).train;
-    tr.join(seat1, { priority: 1, place: 1 });
-    tr.join(seat2, { priority: 1, place: 2 });
+    tr.join(seat1, { priority: 0, place: 1 });
+    tr.join(seat2, { priority: 0, place: 2 });
     // The older waiter is a fix (tier 0); urgent joined later at tier 0, so it waits behind it by join order.
     tr.join(older, { priority: 0, place: 3 });
     tr.join(urgent, { priority: 0, place: 4 });

@@ -130,8 +130,8 @@ describe("frontWaiting: moving a waiting ticket to the front of the line", () =>
     // A full line: the two seats are taken, so the two waiters below are not admitted (the unproven cap is lifted as in the
     // check-queue tests, so both seats can be filled).
     const { train } = trainFor(P, 2, undefined, 20);
-    train.join("seat1", { priority: 1, place: 1 });
-    train.join("seat2", { priority: 1, place: 2 });
+    train.join("seat1", { priority: 0, place: 1 });
+    train.join("seat2", { priority: 0, place: 2 });
     // BOS-3859: the urgent ticket waited behind an older ticket that was also tier 0 (a fix, or another urgent one).
     train.join("fix", { priority: 0, place: 3 });
     train.join("urgent", { priority: 0, place: 4 });
