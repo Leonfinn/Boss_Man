@@ -449,11 +449,22 @@ export function schedulerService(
 
   async function sourceSamplesFor<T extends { window: string }>(source: { id: string; provider: string | null }, samples: T[], model?: string | null): Promise<T[]> {
     if (source.provider !== "google") return samples;
-    const groups =
-      model !== undefined
-        ? new Set([antigravityModelGroup(model)])
-        : new Set((await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)))).map((a) => antigravityModelGroup(a.model)));
-    return samples.filter((s) => groups.has(s.window.split(".")[0] as "gemini"));
+    const sampleGroup = (w: string) => {
+      const g = w.split(".")[0] ?? "";
+      return g === "claude_gpt" ? "partner" : g;
+    };
+    if (model !== undefined) {
+      const group = antigravityModelGroup(model);
+      // Fail safe (BOS-4098): a model with no known group is held by every group's limits, never left unheld.
+      if (group === null) return samples;
+      return samples.filter((s) => sampleGroup(s.window) === group);
+    }
+    const live = await db.select({ model: agents.model }).from(agents).where(and(eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+    if (live.length === 0) return [];
+    const mapped = live.map((a) => antigravityModelGroup(a.model));
+    if (mapped.some((g) => g === null)) return samples;
+    const groups = new Set(mapped);
+    return samples.filter((s) => groups.has(sampleGroup(s.window) as "gemini" | "partner"));
   }
 
   /** Windows that count towards the hold: the owner can switch any adapter-reported name off (BOS-227). A reading taken before its reset is empty, so it never holds (BOS-1409). */

@@ -457,6 +457,8 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
+  /** For a Google subscription, the last 7 days' tokens and runs split by allowance model group (BOS-4098). */
+  byGroup?: Array<{ group: string; label: string; runs: number; tokens: TokenBreakdown }>;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;
   /** Runs of the last 7 days with no record of the account that served them, whose agents are set to this source; kept out of the bars and totals. */

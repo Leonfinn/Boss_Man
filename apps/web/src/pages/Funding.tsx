@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
+import { agyRealResetDate, compareAgyWindowKeys, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, windowHasReset, windowLabel } from "@boss-man/shared";
 import { ageLabel } from "../age";
 import { buildCsv, download } from "../csv";
 import { Loader } from "../components/Loader";
@@ -371,7 +371,8 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
   const tokens = usePoll((signal) => (claude ? api<Array<{ id: string; name: string; kind: string }>>("/api/secrets", { signal }) : Promise.resolve([])), 60_000, "secrets-for-funding");
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const windows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const rawWindows = s.windowsSeen ?? s.quota.map((q) => q.window);
+  const windows = google ? [...rawWindows].sort(compareAgyWindowKeys) : rawWindows;
   const save = async () => {
     setError(null);
     if (!holdAtOk || !rankOk) return;
@@ -435,13 +436,14 @@ function QuotaSettings({ s }: { s: FundingStatus }) {
           </legend>
           {windows.map((w) => {
             const latest = s.quota.find((q) => q.window === w);
+            const reset = latest ? (google ? agyRealResetDate(latest.resetsAt) : latest.resetsAt ? new Date(latest.resetsAt) : null) : null;
             return (
               <label key={w} className="window-hold">
                 <input type="checkbox" checked={!off.includes(w)} onChange={(e) => toggle(w, e.target.checked)} />
                 <span>
                   Can trigger the hold: {windowLabel(w).name} <span className="mono">({w})</span>
                 </span>
-                {latest && <span className="mono muted pct">{pct(windowHasReset(latest.resetsAt ? new Date(latest.resetsAt) : null, new Date()) ? 0 : latest.utilization)}</span>}
+                {latest && <span className="mono muted pct">{pct(windowHasReset(reset, new Date()) ? 0 : latest.utilization)}</span>}
               </label>
             );
           })}
@@ -670,12 +672,17 @@ function CardTokens({ s }: { s: FundingStatus }) {
   return (
     <div className="card-tokens" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
       <span style={{ fontSize: 15 }}>
-        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days
+        <strong>{tokensFull(total.total)}</strong> tokens in the last 7 days{s.source.provider === "google" ? " across all models" : ""}
         {runs > 0 ? <span className="muted"> · {runs.toLocaleString()} run{runs === 1 ? "" : "s"}</span> : null}
       </span>
       {total.total > 0 && (
         <span className="muted" style={{ fontSize: 12 }}>
           {tokenBreakdown(total)} (cache reads and writes are most of a run's tokens and most of what the plan is charged for)
+        </span>
+      )}
+      {s.source.provider === "google" && s.byGroup && s.byGroup.length > 0 && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          By model group: {s.byGroup.map((g) => `${g.label}: ${shortTokens(g.tokens.total)} tokens (${g.runs.toLocaleString()} run${g.runs === 1 ? "" : "s"})`).join(" · ")}
         </span>
       )}
       {lost && <NotRecorded lost={lost} sub={s.source.kind === "subscription"} />}
@@ -739,14 +746,19 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       ) : s.providerQuota ? (
         <ProviderQuotaBlock q={s.providerQuota} />
       ) : s.quota.length ? (
-        s.quota.map((q, _i, all) => {
+        (s.source.provider === "google" ? [...s.quota].sort((a, b) => compareAgyWindowKeys(a.window, b.window)) : s.quota).map((q, _i, all) => {
+          const isGoogle = s.source.provider === "google";
           const asReading = (x: { observedAt: string; resetsAt?: string | null }) => ({ observedAt: new Date(x.observedAt), resetsAt: x.resetsAt ? new Date(x.resetsAt) : null });
           const newestReport = all.reduce((m, x) => (!isMadeUpReading(asReading(x)) && x.observedAt > m ? x.observedAt : m), "");
           const label = windowLabel(q.window);
           // A reading whose window has already reset says nothing about the window now (BOS-1409):
           // every limit reads as empty, the same rule the hold uses, so Fable and This week never show last week's figure.
-          const beforeReset = windowHasReset(q.resetsAt ? new Date(q.resetsAt) : null, new Date());
+          // BOS-4098: Google reports 1970-01-01 (normalized to null) when a model group has no window started yet;
+          // treat that as "Not used yet", never as a 1970 date or a reset window.
+          const resetDate = isGoogle ? agyRealResetDate(q.resetsAt) : q.resetsAt ? new Date(q.resetsAt) : null;
+          const beforeReset = windowHasReset(resetDate, new Date());
           const utilization = beforeReset ? 0 : q.utilization;
+          const notUsedYet = isGoogle && !resetDate && utilization === 0;
           return (
           <div key={q.window} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
@@ -763,18 +775,22 @@ export function SourceCard({ s }: { s: FundingStatus }) {
                 {label.note}
               </span>
             )}
-            {q.resetsAt && (
+            {notUsedYet ? (
               <span className="muted" style={{ fontSize: 12 }}>
-                {beforeReset ? "No reading since its reset; updates on the next run" : `Resets ${when(q.resetsAt)}`}
+                Not used yet
+              </span>
+            ) : resetDate ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                {beforeReset ? "No reading since its reset; updates on the next run" : `Resets ${when(resetDate.toISOString())}`}
                 {q.overageInUse ? " · using usage credits" : ""}
               </span>
-            )}
+            ) : null}
             {q.observedAt < newestReport && !isMadeUpReading(asReading(q)) && (
               <span className="muted" style={{ fontSize: 12 }}>
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            <Forecast f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
+            {!notUsedYet && <Forecast f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />}
           </div>
           );
         })

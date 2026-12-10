@@ -100,7 +100,9 @@ describe("signing in with agy's own sign-in", () => {
     const last = readings.at(-1)!;
     expect(last).toMatchObject({ type: "runner.antigravity", signedIn: true });
     expect(last.windows.find((w) => w.group === "gemini" && w.window === "weekly")).toEqual({ group: "gemini", window: "weekly", remainingFraction: 0.989, resetsAt: "2026-12-10T10:33:50.000Z" });
-    expect(last.windows.find((w) => w.group === "partner")?.resetsAt).toBeNull();
+    expect(last.windows.find((w) => w.group === "gemini" && w.window === "five_hour")).toEqual({ group: "gemini", window: "five_hour", remainingFraction: 0.988, resetsAt: "2026-12-03T15:33:50.000Z" });
+    expect(last.windows.find((w) => w.group === "partner" && w.window === "weekly")).toEqual({ group: "partner", window: "weekly", remainingFraction: 1, resetsAt: null });
+    expect(last.windows.find((w) => w.group === "partner" && w.window === "five_hour")).toEqual({ group: "partner", window: "five_hour", remainingFraction: 1, resetsAt: null });
     // The code is never kept: not in a reading, a log line or anything the runner wrote.
     expect(JSON.stringify(readings) + logs.join("\n")).not.toContain(CODE);
     // The sign-in folder is agy's own, private to the runner user.
