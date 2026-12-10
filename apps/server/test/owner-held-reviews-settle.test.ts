@@ -193,9 +193,8 @@ describe("a repo ticket with an agent review still open while the owner answers"
     const open = await c.cards(t.id, "open");
     expect(open).toHaveLength(1);
     await c.req("POST", `/api/decisions/${open[0]!.id}/answer`, { answer: "Approve and merge" });
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(async () => expect(await c.reviewRow(t.id, "security")).toMatchObject({ status: "approved" }));
     // Security settled, code still the reviewer's wait, ticket still in review, nothing merged, no retry card or alert.
-    expect(await c.reviewRow(t.id, "security")).toMatchObject({ status: "approved" });
     expect(await c.reviewRow(t.id, "code")).toMatchObject({ status: "pending" });
     expect((await c.row(t.id)).systemState).toBe("review");
     expect(c.merges()).toBe(0);
