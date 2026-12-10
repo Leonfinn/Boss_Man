@@ -63,6 +63,26 @@ in 4 starts, still climbing at 5.0, 5.0 and 8.0 GB in 3 more).
   home, removed after) and the hourly session prune (`<runner-data>/opencode-prune/config`). A new place that starts OpenCode
   must do the same (`prepareOpencodeConfigHome`).
 
+## The unprepared starts, on a machine with room (BOS-4047)
+
+The starts this how-to tells you not to repeat on a runner can be made on a GitHub machine (16 GB), where a runaway
+stops only the job: **Actions > "OpenCode first-start soak (by hand)" > Run workflow**
+(`.github/workflows/opencode-soak.yml`; by hand only). It runs `job.mjs`:
+
+- `fresh`: unprepared starts with no prompt, up to 20, until one passes the stop (14,000 MB, lowered to what the machine has);
+- `overlap`: two starts on one brand-new home, the second 4 minutes after the first (what the 8 Dec kills looked like), each stopped at half the stop;
+- `left-out`: a start in a repo that holds a `.opencode` folder, starts on a half-installed config folder, five starts on 1.19.6;
+- `long`: one session of small turns for 250 minutes on a home an earlier start set up.
+
+Each run is held in a memory limit of its own (`systemd-run --scope`), and the job first proves the limit kills a
+program without taking the job with it. With snapshots on, OpenCode writes a memory snapshot while it holds over 2 GB
+(`OPENCODE_AUTO_HEAP_SNAPSHOT`); `heap-summary.mjs` reads it on the machine and prints the classes holding the most and
+what points at them, never a string's text, and the snapshot is deleted. The repo is public: nothing is uploaded, and
+the result is the job's summary page and the notices on the run's page.
+
+`node scripts/opencode-soak/heap-summary.mjs <file.heapsnapshot>` also reads a snapshot made anywhere else (Node or
+Bun), a piece at a time, so a file of many gigabytes does not have to fit in memory.
+
 ## Project `.opencode` folders
 
 OpenCode runs the same install for a `.opencode` folder in a project's checkout. The runner does not set
