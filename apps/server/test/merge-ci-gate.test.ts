@@ -91,6 +91,8 @@ function fakeGitHub() {
     cancelStatus: 202,
     /** BOS-3542: commits whose Actions runs GitHub answers "Not Found" for (a lost or never-seen merge copy). */
     notFound: new Set<string>(),
+    /** BOS-3952: the CI workflow's recent runs on main (`/actions/workflows/ci.yml/runs?branch=main`), as minutes each took. Empty: GitHub answers 404. */
+    mainRunMinutes: null as number[] | null,
   };
   const last = new Map<number, WorkflowRun>();
   const json = (status: number, body?: unknown) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -125,6 +127,10 @@ function fakeGitHub() {
     if (/\/actions\/runs\/\d+\/rerun$/.test(url)) {
       state.reruns.push(url);
       return state.rerunStatus === 201 ? json(201, {}) : json(state.rerunStatus, { message: "Resource not accessible by personal access token" });
+    }
+    if (/\/actions\/workflows\/ci\.yml\/runs\?branch=main/.test(url) && state.mainRunMinutes) {
+      const began = Date.now() - 3 * 3_600_000;
+      return json(200, { workflow_runs: state.mainRunMinutes.map((m, i) => ({ id: 5000 + i, run_attempt: 1, name: "CI", event: "push", status: "completed", conclusion: "success", head_sha: fakeSha(`main-${i}`), created_at: new Date(began).toISOString(), updated_at: new Date(began + m * 60_000).toISOString() })) });
     }
     if (/\/actions\/runs\?branch=/.test(url)) return json(200, { total_count: state.branchRuns.length, workflow_runs: state.branchRuns });
     if (runs) {
@@ -251,6 +257,26 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     const open = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
     expect(open).toEqual([{ dedupeKey: expect.stringContaining("owner-todo:ci-identity:") }]);
+  });
+
+  // BOS-3952: on 7 Dec GitHub's own run took 30 to 49 minutes, so the fixed 30-minute wait cancelled half of the healthy merges.
+  // The wait is read from the CI workflow's recent runs on main (the live shape: main's runs 14 to 48 minutes) and said in the note.
+  it("BOS-3952: the wait for GitHub follows its recent runs on main, and the push note says so", async () => {
+    const c = (ctx = await setup({ queue: true }));
+    c.gh.state.mainRunMinutes = [14, 30, 32, 33, 35, 37, 44, 47, 48, 33];
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    const note = (await c.events()).find((e) => /Pushed the merge commit/.test(e));
+    // Slowest 5% (48) plus the 10-minute margin.
+    expect(note).toContain("GitHub gets 58 minutes");
+    expect(note).toContain("last 10 completed CI runs on the main branch (median 33 minutes, slowest 48 minutes)");
+  });
+
+  it("BOS-3952: with no recent runs to read the wait stays at the old 30 minutes, and the note says why", async () => {
+    const c = (ctx = await setup({ queue: true }));
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    const note = (await c.events()).find((e) => /Pushed the merge commit/.test(e));
+    expect(note).toContain("GitHub gets 30 minutes");
+    expect(note).toContain("could not be read");
   });
 
   it("publishes the merge commit, merges once CI passes on it, records the pass and deletes the CI branch", async () => {

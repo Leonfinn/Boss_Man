@@ -323,7 +323,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       expect(checks.map((x) => x.checksCriterion).sort()).toEqual([2, 3]);
       const check = checks.find((x) => x.checksCriterion === 2)!;
       expect(check.acceptanceCriteria).toEqual([WATCH.text]);
-      expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "blocked", true]);
+      expect([check.assigneeAgentId, check.systemState, check.noCode]).toEqual([ctx.dev.id, "backlog", true]); // BOS-3886: waits in Backlog with its link
       // One way only: the check waits on the follow-up's merge, and the follow-up waits on nothing, so it can start.
       const deps = await ctx.db.select().from(ticketDependencies);
       expect(deps.filter((d) => d.blockedTicketId === check.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
@@ -344,7 +344,7 @@ describe("set_ticket_state done with hand-off wording", () => {
       const all = await ctx.db.select().from(tickets);
       const made = all.find((x) => x.title === "Show the release note")!;
       const checks = all.filter((x) => x.checksTicketId === made.id);
-      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.systemState])).toEqual([[2, [EVENT.text], "blocked"]]); // both criteria carried (neither reported), the event is 2nd
+      expect(checks.map((x) => [x.checksCriterion, x.acceptanceCriteria, x.systemState])).toEqual([[2, [EVENT.text], "backlog"]]); // both criteria carried (neither reported), the event is 2nd
       const deps = await ctx.db.select().from(ticketDependencies);
       expect(deps.filter((d) => d.blockedTicketId === checks[0]!.id).map((d) => [d.blockerTicketId, d.until])).toEqual([[made.id, "merged"]]);
     });

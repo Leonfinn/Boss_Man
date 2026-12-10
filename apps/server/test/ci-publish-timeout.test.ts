@@ -58,6 +58,17 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
     expect(f.announced).toEqual([[cut]]);
   });
 
+  // BOS-4011: BOS-3670's first run ended at 53 minutes and its re-run was only 37 minutes in when the gate gave up at 90
+  // minutes from the first push, because the re-run of a cancelled run did not restart the count.
+  it("BOS-4011: a re-run of a cancelled run gets the 90-minute ceiling counted from the re-run", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const cancelled: CiStatus = { state: "cancelled", failed: [], waiting: [], billing: false, cancelled: [{ id: 5, name: "check", url: "", runId: 9 }] };
+    // 10 minutes a read: cancelled after 50, then another 50 for the re-run: about 100 in all, passing 90 from the first push.
+    const f = fake([pending, pending, pending, pending, cancelled, pending, pending, pending, pending, pending, passed], 10);
+    expect(await wait(f.deps)).toEqual({ kind: "passed" });
+    expect(f.reruns).toEqual(["run 5"]);
+  });
+
   it("a re-run still going 90 minutes after it started ends as the gate's own time-out", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = fake([pending, timedOut, pending], 10);
@@ -113,6 +124,27 @@ describe("BOS-3114: a GitHub time-out at the merge gate", () => {
     it("a run that finishes inside the cap still passes", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       expect(await afterPass(fake([pending, pending, passed], 10).deps)).toEqual({ kind: "passed" });
+    });
+
+    // BOS-3952: the wait the merge gate passes in is worked out from GitHub's recent runs (ci-wait-budget.ts): 58 minutes when main's
+    // last runs took up to 48. A run of 40 minutes then lands; the fixed 30 gave it up while it was still passing.
+    it("BOS-3952: with a 58-minute wait a run that takes 40 minutes still passes, where the fixed 30 gave it up", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const script = [pending, pending, pending, passed];
+      const own = (d: PublishDeps, afterGatePassMs?: number) => publishAndWait({ ...d, timing: { ...d.timing, ...(afterGatePassMs ? { afterGatePassMs } : {}) } }, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: Date.now() });
+      expect(await own(fake(script, 10).deps)).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      expect(await own(fake(script, 10).deps, 58 * MIN)).toEqual({ kind: "passed" });
+    });
+
+    it("BOS-3952: a run that never finishes is still given up at the wait, which frees the seat", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = fake([pending], 10);
+      const started = Date.now();
+      const o = await publishAndWait({ ...f.deps, timing: { ...f.deps.timing, afterGatePassMs: 58 * MIN } }, { commit: "merge", tree: "tree", targetSha: "target" }, { stopped: false, ownPassedAt: started });
+      expect(o).toEqual({ kind: "timeout", waiting: ["CI"], capped: true });
+      // Given up at the 58-minute wait (the reads are 10 minutes apart), well before the 90-minute ceiling.
+      const ended = Date.now();
+      expect(ended - started).toBe(60 * MIN);
     });
 
     it("the cap is one constant, 30 minutes, unless the caller gives one", () => {

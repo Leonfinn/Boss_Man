@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SandboxReport } from "@boss-man/shared";
+import { addonList, installedAddons } from "./addons.js";
 
 export const FENCE_HELPER = fileURLToPath(new URL("./fence/landlock.pl", import.meta.url));
 /** The runner's install (/home/node/app in the image): the adapters live in its node_modules. */
@@ -71,6 +72,26 @@ export function fenceProfile(spec: FenceSpec): FenceRules {
   if (spec.repo) ro.push(spec.repo.bare);
   const uniq = (list: string[]) => [...new Set(list.filter(Boolean).map((p) => path.resolve(p)))];
   return { ro: uniq(ro), rw: uniq(rw), roFiles: [], rwFiles: DEVICES_RW };
+}
+
+/**
+ * Where Playwright's Linux WebKit keeps the media it is playing: a file named WebKit-Media-XXXXXX straight in /var/tmp. The
+ * path is compiled into the browser, so TMPDIR, TMP and TEMP do not move it, and the fence refuses /var/tmp, so every video
+ * that needs buffering to disk failed with `Could not create temp file "/var/tmp/WebKit-Media-XXXXXX"` (BOS-3846; a short
+ * muted loop with preload="metadata" is the one kind that played).
+ */
+export const WEBKIT_MEDIA_DIR = "/var/tmp";
+
+/**
+ * The grant that lets WebKit play video inside the fence: /var/tmp, read-write, and only on a runner or check worker whose
+ * image holds the webkit add-on (a runner without it never writes there, so it keeps the stricter fence). Nothing else of the
+ * fence's state lives in /var/tmp: the check queue and results sit in the coord folder (checkQueueEnv), and every fenced
+ * session and job is given those paths, so granting this folder opens no stored check result or pair proof.
+ * It does make this one folder shared by all sessions on the runner, so nothing but WebKit's own temp files belongs in it.
+ * `list` and `dir` are for the tests.
+ */
+export function webkitMediaGrant(list: string = addonList(), dir: string = WEBKIT_MEDIA_DIR): string[] {
+  return installedAddons(list).some((a) => a.id === "webkit") && existsSync(dir) ? [dir] : [];
 }
 
 /** The command that runs bin inside the fence. */

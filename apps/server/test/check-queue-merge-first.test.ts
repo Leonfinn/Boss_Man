@@ -99,15 +99,77 @@ describe("a queued merge check starts before any queued pre-review check (BOS-39
     expect(await s.waiting()).toEqual([c, a, b]);
   });
 
-  it("still lets a pre-review check that waited an hour go first", async () => {
+  it("still lets a pre-review check that waited an hour go first, ahead of a merge that has not waited long", async () => {
     const s = await setup(3);
     const starved = await s.ticket();
     await s.job(starved, { kind: "pre_review", minutesAgo: 61 });
     const m1 = await s.ticket();
-    await s.job(m1, { kind: "merge", minutesAgo: 50 });
+    await s.job(m1, { kind: "merge", minutesAgo: 20 });
     const young = await s.ticket();
     await s.job(young, { kind: "pre_review", minutesAgo: 59 });
     expect(await s.waiting()).toEqual([starved, m1, young]);
+  });
+
+  // BOS-3940 (7 Dec 02:12-04:50): a pre-review backlog over an hour deep made every quick check "starved", all of them ranked above
+  // every merge, and two merge checks queued at 02:12 and 02:21 waited 158 and 154 minutes while nothing landed for 3 h 20 min.
+  it("starts a merge that waited half an hour before a backlog of pre-review checks that each waited over an hour", async () => {
+    const s = await setup(5);
+    const busy: string[] = [];
+    for (const minutesAgo of [110, 105, 100, 95, 90]) {
+      const t = await s.ticket();
+      await s.job(t, { kind: "pre_review", minutesAgo });
+      await s.running(t);
+      busy.push(t);
+    }
+    const quicks: string[] = [];
+    for (const minutesAgo of [100, 95, 90, 85, 80, 75, 70, 65]) {
+      const t = await s.ticket();
+      await s.job(t, { kind: "pre_review", minutesAgo });
+      quicks.push(t);
+    }
+    const m1 = await s.ticket();
+    await s.job(m1, { kind: "merge", minutesAgo: 31 });
+    // Once a merge has waited, every merge goes before the starved quick checks, in the usual order (oldest first).
+    const young = await s.ticket();
+    await s.job(young, { kind: "merge", minutesAgo: 10 });
+    expect(await s.waiting()).toEqual([m1, young, ...quicks]);
+    // A slot frees: the starved merge starts, not the oldest quick check.
+    await s.finish(busy[0]!);
+    expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([m1]);
+  });
+
+  it("on a one-slot machine a starved quick check still goes first, so merges and quick checks take turns", async () => {
+    const s = await setup(1);
+    const starved = await s.ticket();
+    await s.job(starved, { kind: "pre_review", minutesAgo: 70 });
+    const m1 = await s.ticket();
+    await s.job(m1, { kind: "merge", minutesAgo: 45 });
+    expect(await s.waiting()).toEqual([starved, m1]);
+  });
+
+  it("a merge that fixes main, or holds the landing turn, still goes before a starved merge", async () => {
+    const s = await setup(3);
+    const starvedMerge = await s.ticket();
+    await s.job(starvedMerge, { kind: "merge", minutesAgo: 45 });
+    const fix = await s.ticket();
+    const fixId = await s.job(fix, { kind: "merge", minutesAgo: 1 });
+    await s.db.update(checkJobs).set({ fixesMain: true }).where(eq(checkJobs.id, fixId));
+    expect(await s.waiting()).toEqual([fix, starvedMerge]);
+  });
+
+  it("counts the idle check slots: capacity less running jobs less the checks a slot could start now", async () => {
+    const s = await setup(5);
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(5);
+    const a = await s.ticket();
+    await s.job(a, { kind: "pre_review", minutesAgo: 5 });
+    await s.running(a);
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(4);
+    const b = await s.ticket();
+    await s.job(b, { kind: "pre_review", minutesAgo: 3 });
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(3);
+    // Never below zero, even when more checks wait than there are free slots.
+    for (let i = 0; i < 6; i++) await s.job(await s.ticket(), { kind: "pre_review", minutesAgo: 1 });
+    expect(await s.q.spareSlots(s.co.id, 5)).toBe(0);
   });
 
   it("keeps the last slot for a quick check: merges take at most slots−1, then a quick check starts", async () => {
