@@ -21,6 +21,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
+import { runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
@@ -77,6 +78,8 @@ export type ClearWhen =
   | { kind: "companyRanOk"; companyId: string }
   /** A server-health card (BOS-640): its rule (memory or freezes) has stayed under its level for 30 minutes. */
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
+  /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
+  | { kind: "runnerMemoryFits" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -197,6 +200,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "backupFresh":
         out.push({ kind: "backupFresh" });
+        break;
+      case "runnerMemoryFits":
+        out.push({ kind: "runnerMemoryFits" });
         break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
@@ -446,6 +452,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return deps.serverCalm?.(c.rule) ?? null;
       case "backupFresh":
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
+      case "runnerMemoryFits":
+        return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":
