@@ -54,7 +54,13 @@ describe("agentCeilingBytes", () => {
     expect(agentCeilingBytes(undefined, 16 * GIB)).toBe(8 * GIB);
     expect(agentCeilingBytes(undefined, 40 * GIB)).toBe(12 * GIB);
     expect(agentCeilingBytes(undefined, 6 * GIB)).toBe(5 * GIB);
-    expect(agentCeilingBytes(undefined, 3 * GIB)).toBe(3 * GIB);
+    // Always under the runner's own limit (infra review): 1 GB below it, or a quarter of a runner under 4 GB, so the guard
+    // stops the run before the container's OOM killer acts with no reason given.
+    expect(agentCeilingBytes(undefined, 5 * GIB)).toBe(4 * GIB);
+    expect(agentCeilingBytes(undefined, 3.75 * GIB)).toBe(3.75 * GIB - 0.25 * 3.75 * GIB);
+    expect(agentCeilingBytes(undefined, 3 * GIB)).toBe(2.25 * GIB);
+    expect(agentCeilingBytes(undefined, GIB)).toBe(0.75 * GIB);
+    for (const limit of [GIB, 2 * GIB, 4 * GIB, 6 * GIB, 7 * GIB, 30 * GIB]) expect(agentCeilingBytes(undefined, limit)).toBeLessThan(limit);
     expect(agentCeilingBytes(undefined, null)).toBe(12 * GIB);
   });
   it("takes the owner's BOSSMAN_AGENT_MEMORY (bytes, from the launcher); 0 measures only", () => {

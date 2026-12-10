@@ -1,7 +1,7 @@
 // BOS-4032: all runners are sized together against the whole host. Before this each runner was capped at "host minus 2 GB" on
 // its own, so on 8 Dec 2026 three 25 GB runners were promised 75 GB of a 39 GB machine and the server and database swapped.
 import { describe, expect, it } from "vitest";
-import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, planCompany, planMemory, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
+import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, planCompany, planMemory, shareOut, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
 
 const GIB = 1024 ** 3;
 const base: LauncherConfig = { dataRoot: "/mnt/data", network: "boss-man_default", serverUrl: "ws://server:3100/api/runner/connect", memoryBytes: 4 * GIB, pidsLimit: 4096 };
@@ -39,8 +39,10 @@ describe("planMemory (BOS-4032)", () => {
     expect(budget!.unlimited).toEqual(["boss-man-db-1", "boss-man-server-1"]);
     expect(sum(sizes)).toBeLessThanOrEqual(40 * GIB - 6 * GIB - 14 * GIB);
     expect(budget!.runnersBytes).toBe(sum(sizes));
-    expect(sizes.big!.memoryBytes).toBeGreaterThan(sizes.small1!.memoryBytes);
-    expect(sizes.big!.why).toMatch(/^12\.5 GB: this company's share of this 40 GB machine \(15 agents at once and 1 check; it would like 20 GB\)\. All runners together would need 32 GB, and 20 GB is left for them after 6 GB kept for the server and database and 14 GB promised to other containers\./);
+    // Floor first (reviews): each small runner keeps the 6 GB it needs, the big one gets 6 GB plus the 2 GB left.
+    expect(sizes.big!.memoryBytes).toBe(8 * GIB);
+    expect(sizes.small1!.memoryBytes).toBe(6 * GIB);
+    expect(sizes.big!.why).toMatch(/^8 GB: this company's share of this 40 GB machine \(15 agents at once and 1 check; it would like 20 GB\)\. All runners together would need 32 GB, and 20 GB is left for them after 6 GB kept for the server and database and 14 GB promised to other containers\./);
   });
 
   it("the old way (one instance-wide agents number, each runner capped alone) promised more than the machine has", () => {
@@ -65,9 +67,39 @@ describe("planMemory (BOS-4032)", () => {
   it("gives no check memory to a company whose checks don't run on its runner", () => {
     const cfg = { ...pushed, companies: { ...companies, small2: { agents: 1, checks: false } }, hostMemoryBytes: 64 * GIB };
     const { sizes } = planMemory(cfg, ["big", "small1", "small2"], []);
-    // 2 GB + 1 GB for its one agent, and no 3 GB check.
-    expect(sizes.small2!.memoryBytes).toBe(3 * GIB);
-    expect(sizes.small2!.why).toMatch(/no checks on this runner/);
+    // 2 GB + 1 GB for its one agent and no 3 GB check would be 3 GB: lifted to the 6 GB a runner with an agent gets.
+    expect(sizes.small2!.memoryBytes).toBe(6 * GIB);
+    expect(sizes.small2!.why).toMatch(/no checks on this runner.*That would be 3 GB; 6 GB is the least a runner with an agent gets/);
+  });
+
+  it("a new company with one agent and no code project gets room for the agent's first start (adversarial and infra reviews)", () => {
+    // Freddy's case: a 1-agent company with no checks was planned at 3 GB, under a new OpenCode agent's 3.2-4.1 GB first start
+    // (BOS-4037), so its agent was stopped on every start. The runner's per-agent ceiling at 6 GB is 5 GB (run-mem-guard.test.ts).
+    const cfg = { ...pushed, companies: { one: { agents: 1, checks: false } }, hostMemoryBytes: 40 * GIB };
+    expect(planMemory(cfg, ["one"], others).sizes.one!.memoryBytes).toBe(6 * GIB);
+    // Shared with the big one on the 40 GB host, it still keeps its 6 GB.
+    const both = planMemory({ ...cfg, companies: { ...cfg.companies, big: companies.big } }, ["big", "one"], others);
+    expect(both.sizes.one!.memoryBytes).toBe(6 * GIB);
+    expect(both.budget!.runnersBytes).toBeLessThanOrEqual(both.budget!.budgetBytes);
+    // A company with every agent paused needs no agent room.
+    expect(planMemory({ ...cfg, companies: { one: { agents: 0, checks: false } } }, ["one"], others).sizes.one!.memoryBytes).toBe(2 * GIB);
+  });
+
+  it("never shares out more than the budget, even when small runners are raised to the floor (infra review)", () => {
+    // Dougal's case: 8 GB for needs of 20, 2 and 2 GB. The old single pass gave 6.5 + 1 + 1 = 8.5 GB.
+    const fill = shareOut([20 * GIB, 2 * GIB, 2 * GIB], 8 * GIB);
+    expect(fill.reduce((t, b) => t + b, 0)).toBeLessThanOrEqual(8 * GIB);
+    for (const b of fill) expect(b).toBeGreaterThanOrEqual(GIB);
+    // Each runner with an agent keeps 6 GB when that fits for all, and the rest goes by need above it.
+    expect(shareOut([20 * GIB, 6 * GIB, 6 * GIB], 20 * GIB)).toEqual([8 * GIB, 6 * GIB, 6 * GIB]);
+    // A spread of needs and budgets: the sum stays within the budget whenever 1 GB each fits, and nobody gets more than it needs.
+    for (const needs of [[20, 2, 2], [22, 22, 22], [3, 6, 40, 9], [2, 2], [64, 1.5, 7]])
+      for (const budget of [3, 5, 8, 12.3, 20, 33, 60]) {
+        const bytes = needs.map((g) => g * GIB);
+        const got = shareOut(bytes, budget * GIB);
+        if (needs.length <= budget) expect(got.reduce((t, b) => t + b, 0), `${needs} in ${budget}`).toBeLessThanOrEqual(budget * GIB);
+        got.forEach((b, k) => expect(b).toBeLessThanOrEqual(bytes[k]!));
+      }
   });
 
   it("counts a BOSSMAN_RUNNER_MEMORY size as it is, and says when it promises more than the machine has", () => {
@@ -85,7 +117,7 @@ describe("planMemory (BOS-4032)", () => {
     const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], [{ name: "big-tool", memoryBytes: 6 * GIB }]);
     for (const s of Object.values(sizes)) expect(s.memoryBytes).toBeGreaterThanOrEqual(GIB);
     expect(budget).toMatchObject({ budgetBytes: 0, scaled: true, over: true });
-    expect(sizes.big!.why).toMatch(/under the 4 GB a runner should have/);
+    expect(sizes.big!.why).toMatch(/under the 6 GB a runner should have so a new agent has room to start/);
   });
 
   it("keeps each runner's own plan when the host's size or the settings aren't known yet", () => {
@@ -123,8 +155,8 @@ describe("planMemory (BOS-4032)", () => {
     expect(planCompany(cfg, "big").memoryBytes).toBe(25 * GIB);
     const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
     // Shared by the formula needs (20 / 6 / 6 of 20 GB), exactly as without the kept size.
-    expect(sizes.big!.memoryBytes).toBe(12.5 * GIB);
-    expect(sizes.small1!.memoryBytes).toBe(3.75 * GIB);
+    expect(sizes.big!.memoryBytes).toBe(8 * GIB);
+    expect(sizes.small1!.memoryBytes).toBe(6 * GIB);
     expect(sizes.big!.why).toMatch(/Its earlier, larger size \(25 GB\) is not kept/);
     expect(budget!.over).toBe(false);
     // With room for everything, the kept size stands.
@@ -149,7 +181,7 @@ describe("planMemory (BOS-4032)", () => {
     const spec = containerSpec(cfg, "big", undefined, null, sizes.big);
     expect(spec.HostConfig.Memory).toBe(sizes.big!.memoryBytes);
     expect(spec.HostConfig.MemorySwap).toBe(sizes.big!.memoryBytes);
-    // 12.5 GB is under the 17 GB its 15 agents need before any check, so it keeps the one check slot every runner has.
+    // 8 GB is under the 17 GB its 15 agents need before any check, so it keeps the one check slot every runner has.
     expect(sizes.big!.slots).toBe(1);
     expect(spec.Env.some((e) => e.startsWith("BOSSMAN_CHECK_SLOTS="))).toBe(false);
     expect(spec.Env).toContain(`BOSSMAN_AGENT_MEMORY=${6 * GIB}`);

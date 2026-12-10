@@ -493,11 +493,14 @@ describe("the runner launcher (R55)", () => {
         { slots: 1, agents: 8, companies: { "Bad Slug": { agents: 1, checks: true } } },
         { slots: 1, agents: 8, companies: { a: { agents: 1 } } },
         { slots: 1, agents: 8, companies: { a: { agents: 99, checks: true } } },
-        { slots: 1, agents: 8, companies: { a: { agents: 1, checks: true, more: 1 } } },
       ])
         expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
       // A refused list leaves the last good one in place.
       expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ companies });
+      // A field a later server adds is ignored, not refused, so the push still lands (adversarial review).
+      const later = { "big-co": { agents: 8, checks: true, more: 1 }, "small-co": { agents: 2, checks: false } };
+      expect((await s.call("PUT", "/checks", { slots: 1, agents: 8, companies: later })).status).toBe(200);
+      expect((await (await s.call("GET", "/checks")).json()).companies).toEqual(companies);
     });
   });
 

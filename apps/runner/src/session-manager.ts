@@ -628,6 +628,8 @@ export class SessionManager {
 
   private starting = new Set<string>();
   private cancelledEarly = new Set<string>();
+  /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
+  private oomScoreRefused = false;
 
   handle(command: RunnerCommand) {
     switch (command.type) {
@@ -1384,13 +1386,19 @@ export class SessionManager {
     // kills the whole group.
     const noCore = withoutCoreDumps(launch);
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
-    // BOS-4032: if the runner's own memory limit is reached anyway, the kernel picks an agent, never the runner process that
-    // keeps every other run going. Raising one's own child's score needs no privilege; its children inherit it.
+    // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
+    // keeps every other run going; its children inherit the score. Best effort only: the kernel allows it, but Docker's default
+    // AppArmor profile (Debian, Ubuntu, Proxmox, TrueNAS hosts) refuses the write (infra review, 10 Dec 2026: EACCES on a live
+    // runner). The guard that counts on every host is the per-agent memory ceiling (run-mem-guard.ts), set below the runner's limit.
     if (child.pid) {
       try {
         writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
-      } catch {
-        /* no /proc (macOS) or the process has already gone */
+      } catch (err) {
+        // ENOENT: no /proc (macOS) or the process has already gone. Anything else is the host refusing it: said once per runner.
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" && (err as NodeJS.ErrnoException)?.code !== "ESRCH" && !this.oomScoreRefused) {
+          this.oomScoreRefused = true;
+          this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${(err as NodeJS.ErrnoException)?.code ?? String(err)}); the per-agent memory ceiling still applies`);
+        }
       }
     }
     let stderr = "";

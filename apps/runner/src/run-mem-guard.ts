@@ -91,16 +91,33 @@ export function runnerLimitBytes(readFile: Read = read): number | null {
 }
 
 /**
- * The ceiling: BOSSMAN_AGENT_MEMORY when set (0 = measure only), else half the runner's limit within 5 to 12 GB.
- * With no runner limit, the 12 GB top. Never more than the runner's limit, where a stop would come after the runner's own OOM.
+ * BOS-4032 (infra review): the default ceiling stays this far below the runner's own limit. The runner process, its init, the
+ * kernel's own memory for the container and the other runs share that limit with no swap, so a ceiling equal to it would let the
+ * container's OOM killer act first and the run would end with no reason. A limit of 6 GB or more keeps the full 5 GB minimum.
+ */
+export const RUNNER_HEADROOM_BYTES = 1 * GIB;
+/** On a tiny runner (under 4 GB) the headroom is at most this share of it, so the ceiling never falls to nothing. */
+export const RUNNER_HEADROOM_SHARE = 0.25;
+
+/**
+ * The ceiling: BOSSMAN_AGENT_MEMORY when set (0 = measure only), else half the runner's limit within 5 to 12 GB, and always
+ * RUNNER_HEADROOM_BYTES (a quarter of a runner under 4 GB) below the runner's limit, so the guard acts before the container's OOM.
+ * With no runner limit, the 12 GB top. An explicit value is used as written: the owner chose it.
  * The value is bytes (what the launcher sends) or, as the owner writes it in .env for a compose runner, a number with k, m or g
- * (Docker's units, 1024-based), e.g. 6g. Anything else falls back to the default and is logged by the caller.
+ * (Docker's units, 1024-based), e.g. 6g. Anything else falls back to the default; agentCeilingFrom says so for the caller to log.
  */
 export function agentCeilingBytes(env: string | undefined, runnerLimit: number | null): number {
+  return agentCeilingFrom(env, runnerLimit).bytes;
+}
+
+/** agentCeilingBytes, plus a line to log when BOSSMAN_AGENT_MEMORY is set but isn't a size (null otherwise). */
+export function agentCeilingFrom(env: string | undefined, runnerLimit: number | null): { bytes: number; invalid: string | null } {
   const v = parseMemoryValue(env);
-  if (v !== null) return v;
-  if (runnerLimit === null) return AGENT_MAX_BYTES;
-  return Math.min(runnerLimit, Math.max(AGENT_MIN_BYTES, Math.min(AGENT_MAX_BYTES, Math.floor(runnerLimit * AGENT_SHARE))));
+  if (v !== null) return { bytes: v, invalid: null };
+  const invalid = (env ?? "").trim() ? `BOSSMAN_AGENT_MEMORY="${(env ?? "").trim().slice(0, 40)}" is not a size (bytes, or a number with k, m or g); using the default.` : null;
+  if (runnerLimit === null) return { bytes: AGENT_MAX_BYTES, invalid };
+  const top = runnerLimit - Math.min(RUNNER_HEADROOM_BYTES, Math.floor(runnerLimit * RUNNER_HEADROOM_SHARE));
+  return { bytes: Math.min(top, Math.max(AGENT_MIN_BYTES, Math.min(AGENT_MAX_BYTES, Math.floor(runnerLimit * AGENT_SHARE)))), invalid };
 }
 
 const gb = (b: number) => `${(b / GIB).toFixed(1)} GB`;

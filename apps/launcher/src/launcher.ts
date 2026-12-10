@@ -17,7 +17,8 @@ const MAX_BODY = 65536;
 /** BOS-4032: the most companies one PUT /checks may list. */
 export const MAX_COMPANIES = 500;
 
-/** BOS-4032: { slug: { agents, checks } } from the server, checked entry by entry; throws a 400 with the first fault. */
+/** BOS-4032: { slug: { agents, checks } } from the server, checked entry by entry; throws a 400 with the first fault.
+ * Other fields in an entry are ignored (adversarial review), so a later server adding one doesn't lose the whole push. */
 export function parseCompanies(v: unknown): Record<string, CompanyNeed> {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new LauncherError(400, "companies must be { slug: { agents, checks } }.");
   const entries = Object.entries(v as Record<string, unknown>);
@@ -25,7 +26,7 @@ export function parseCompanies(v: unknown): Record<string, CompanyNeed> {
   const out: Record<string, CompanyNeed> = {};
   for (const [slug, e] of entries) {
     const c = e as { agents?: unknown; checks?: unknown } | null;
-    if (!SLUG.test(slug) || !c || typeof c !== "object" || !Number.isInteger(c.agents) || (c.agents as number) < 0 || (c.agents as number) > MAX_AGENTS || typeof c.checks !== "boolean" || Object.keys(c).some((k) => k !== "agents" && k !== "checks"))
+    if (!SLUG.test(slug) || !c || typeof c !== "object" || !Number.isInteger(c.agents) || (c.agents as number) < 0 || (c.agents as number) > MAX_AGENTS || typeof c.checks !== "boolean")
       throw new LauncherError(400, `companies.${slug} must be { agents: 0 to ${MAX_AGENTS}, checks: true or false }.`);
     out[slug] = { agents: c.agents as number, checks: c.checks };
   }

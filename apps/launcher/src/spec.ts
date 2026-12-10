@@ -292,6 +292,13 @@ export const HOST_RESERVE_SMALL_SHARE = 0.4;
 /** The least the shared budget gives one runner when the machine is too small for all of them. */
 export const RUNNER_FLOOR_BYTES = 1 * GIB;
 /**
+ * BOS-4032 (reviews): the least a runner with at least one agent is planned at, so an agent can start in it. A new OpenCode
+ * agent's first start peaks at 3.2-4.1 GB (BOS-4037), and the runner's per-agent ceiling (apps/runner/src/run-mem-guard.ts,
+ * 5 GB) must sit below the runner's own limit with room for the runner process, or the container's OOM comes first. 5 GB + 1 GB.
+ * Shared out first when the machine is short; a runner is only given less when even this doesn't fit for every company.
+ */
+export const RUNNER_AGENT_MIN_BYTES = 6 * GIB;
+/**
  * BOS-4032 (infra review): a scaled share is rounded down to this step, so a small container starting or stopping elsewhere on the
  * host (a 64 MB guard, a backup job) leaves every runner's planned size where it was, and the server doesn't recreate runners for it.
  */
@@ -387,7 +394,10 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
   const ceiling = envWins ? cfg.envMemoryCap! : sized ? hostCeiling : Math.max(Math.min(cfg.envMemoryCap ?? Infinity, hostCeiling), RUNNER_MIN_BYTES);
   const fits = Number.isFinite(ceiling) && slotBytes ? Math.max(1, Math.floor((ceiling - base) / slotBytes)) : Infinity;
   const slots = Math.min(want, cfg.envSlotsCap ?? Infinity, fits);
-  const need = base + slotBytes * slots;
+  const formulaNeed = base + slotBytes * slots;
+  // BOS-4032 (reviews): a runner with an agent is never planned under the size an agent can start in.
+  const lifted = sized && agents >= 1 && formulaNeed < RUNNER_AGENT_MIN_BYTES;
+  const need = lifted ? RUNNER_AGENT_MIN_BYTES : formulaNeed;
   const kept = sized && cfg.kept && want >= cfg.kept.slots && agents >= cfg.kept.agents ? cfg.kept.bytes : 0;
   const target = Math.max(need, kept);
   const memoryBytes = envWins ? cfg.envMemoryCap! : Math.min(target, ceiling);
@@ -403,7 +413,10 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
           (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have, so expect slow or failed runs: lower Agents at once or use a bigger machine.` : "");
   else if (kept > need) why = `${gb(memoryBytes)}: kept from before (${what} need ${gb(need)}). Lower Agents at once or Checks at once to use the smaller size.`;
   else if (!sized) why = `${gb(memoryBytes)}: ${what}, until Boss Man sends your Agents at once.`;
-  else why = `${gb(memoryBytes)}: ${what}${cfg.hostMemoryBytes ? `, on a ${gb(cfg.hostMemoryBytes)} machine` : ""}.`;
+  else
+    why =
+      `${gb(memoryBytes)}: ${what}${cfg.hostMemoryBytes ? `, on a ${gb(cfg.hostMemoryBytes)} machine` : ""}.` +
+      (lifted && memoryBytes === need ? ` That would be ${gb(formulaNeed)}; ${gb(RUNNER_AGENT_MIN_BYTES)} is the least a runner with an agent gets, so a new agent has room to start.` : "");
   let reason: string | null = null;
   if (slots < want) {
     if (cfg.envSlotsCap !== undefined && slots === cfg.envSlotsCap) reason = `The host's .env caps it at ${slots} (BOSSMAN_CHECK_SLOTS).`;
@@ -420,13 +433,35 @@ export function planCompany(cfg: LauncherConfig, slug: string): ChecksPlan {
 }
 
 /**
+ * BOS-4032 (reviews): share `budget` between needs that don't all fit, so the sizes never add up to more than it. Each runner
+ * first gets a floor: RUNNER_AGENT_MIN_BYTES (or its whole need if smaller) when that fits for all, else RUNNER_FLOOR_BYTES, and
+ * the rest of the budget is shared in proportion to what each needs above its floor. Each size is rounded down to
+ * SIZE_STEP_BYTES (never below its floor), so a few MB moving elsewhere on the host doesn't change it. Only when even 1 GB each
+ * doesn't fit does the sum pass the budget (planMemory's `over` then says so).
+ */
+export function shareOut(needs: number[], budget: number): number[] {
+  for (const tier of [RUNNER_AGENT_MIN_BYTES, RUNNER_FLOOR_BYTES]) {
+    const floors = needs.map((b) => Math.min(b, tier));
+    const floorSum = floors.reduce((t, b) => t + b, 0);
+    if (floorSum > budget) continue;
+    const extra = needs.reduce((t, b, k) => t + (b - floors[k]!), 0);
+    const share = extra > 0 ? Math.min(1, (budget - floorSum) / extra) : 0;
+    return needs.map((b, k) => {
+      const f = floors[k]!;
+      return Math.max(f, Math.floor((f + (b - f) * share) / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
+    });
+  }
+  return needs.map((b) => Math.min(b, RUNNER_FLOOR_BYTES));
+}
+
+/**
  * BOS-4032: every runner of this launcher sized together against the whole host. Before this each runner was capped at "host
  * minus 2 GB" on its own, so three runners on a 39 GB machine were promised 75 GB between them (the 8 Dec 2026 outage).
  *
  * budget = host memory − reserve (hostReserveBytes) − the limits of every other running container (other stacks' runners, tools).
- * Each runner first gets what its own company needs (planCompany). When they need more together than the budget, each gets the
- * same share of its need (never under RUNNER_FLOOR_BYTES), rounded down to a MiB so the sum stays within the budget, and its check
- * slots shrink to what fits. A size from BOSSMAN_RUNNER_MEMORY is used as it is, but counted, so `over` says when it overcommits.
+ * Each runner first gets what its own company needs (planCompany). When they need more together than the budget, the budget is
+ * shared out floor first (shareOut: 6 GB for a runner with an agent when that fits for all, else 1 GB), so the sum stays within
+ * it, and each runner's check slots shrink to what fits. A size from BOSSMAN_RUNNER_MEMORY is used as it is, but counted, so `over` says when it overcommits.
  * `over`: the runners' and other containers' limits add up to more than host − reserve (the floor can do that on a tiny host).
  * With the host's memory unknown, or before the server has sent Agents at once, each runner keeps its own plan and `budget` is null.
  */
@@ -452,23 +487,24 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
         const c = cfg.companies?.[s];
         const agents = c?.agents ?? cfg.requestedAgents!;
         const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
-        return [s, { agents, base, bytes: Math.min(p.memoryBytes, base + (c?.checks === false ? 0 : RUNNER_PER_SLOT_BYTES * p.slots)) }] as const;
+        const own = base + (c?.checks === false ? 0 : RUNNER_PER_SLOT_BYTES * p.slots);
+        return [s, { agents, base, bytes: Math.min(p.memoryBytes, agents >= 1 ? Math.max(own, RUNNER_AGENT_MIN_BYTES) : own) }] as const;
       }),
     );
-    const formulaBytes = [...formula.values()].reduce((t, f) => t + f.bytes, 0);
-    const share = formulaBytes > 0 ? Math.min(1, budgetBytes / formulaBytes) : 1;
+    const fill = shareOut([...formula.values()].map((f) => f.bytes), budgetBytes);
+    let i = 0;
     for (const [s, p] of plans) {
       const c = cfg.companies?.[s];
       const { agents, base, bytes } = formula.get(s)!;
-      // Rounded down to SIZE_STEP_BYTES: the sum stays within the budget, and a few MB moving elsewhere on the host doesn't change it.
-      const memoryBytes = Math.max(RUNNER_FLOOR_BYTES, Math.floor((bytes * share) / SIZE_STEP_BYTES) * SIZE_STEP_BYTES);
+      const memoryBytes = fill[i++]!;
+      const least = agents >= 1 ? RUNNER_AGENT_MIN_BYTES : RUNNER_MIN_BYTES;
       const slots = c?.checks === false ? p.slots : Math.max(1, Math.min(p.slots, Math.floor((memoryBytes - base) / RUNNER_PER_SLOT_BYTES)));
       const why =
         `${gb(memoryBytes)}: this company's share of this ${gb(host)} machine (${n(agents, "agent", "agents")} at once${c?.checks === false ? "" : ` and ${n(slots, "check", "checks")}`}; it would like ${gb(p.memoryBytes)}). ` +
         `All runners together would need ${gb(needBytes)}, and ${gb(budgetBytes)} is left for them after ${gb(reserveBytes)} kept for the server and database` +
         `${otherLimitedBytes ? ` and ${gb(otherLimitedBytes)} promised to other containers` : ""}.` +
         (p.memoryBytes > bytes ? ` Its earlier, larger size (${gb(p.memoryBytes)}) is not kept, because it doesn't fit beside the others.` : "") +
-        (memoryBytes < RUNNER_MIN_BYTES ? ` That is under the ${gb(RUNNER_MIN_BYTES)} a runner should have: lower Agents at once, move a company to another machine, or add memory.` : "");
+        (memoryBytes < least ? ` That is under the ${gb(least)} a runner should have${agents >= 1 ? " so a new agent has room to start" : ""}: lower Agents at once, move a company to another machine, or add memory.` : "");
       sizes[s] = { memoryBytes, slots, why };
     }
   }
