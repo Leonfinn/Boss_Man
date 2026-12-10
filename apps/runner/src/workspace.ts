@@ -379,7 +379,8 @@ export class Workspaces {
    */
   private async git(args: string[], opts: { cwd?: string; env?: Record<string, string>; repo?: string; reads?: string[]; timeoutMs?: number } = {}) {
     const repo = opts.repo ?? opts.cwd;
-    if (repo && !this.isRepoDir(repo)) throw damagedCopy(`the runner's git only runs in one of its own repos, not ${repo}.`);
+    // A runner fault, not a damaged copy: no agent input reaches here, so nothing tells the owner to delete a folder.
+    if (repo && !this.isRepoDir(repo)) throw new Error(`the runner's git only runs in one of its own repos, not ${repo}.`);
     let place: Record<string, string>;
     if (opts.cwd && opts.repo) {
       const kind = lstatSync(path.join(opts.cwd, ".git"), { throwIfNoEntry: false });
@@ -743,7 +744,7 @@ export class Workspaces {
 
       if (existsSync(path.join(dir, ".git"))) {
         // An old-style worktree copy is refused with its reason (BOS-344), not turned into a clone or reused.
-        if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
+        if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
         await this.refreshCopy(spec.projectId, repo, dir, auth);
         const baseCommit = await this.git(["config", "--get", baseKey], { cwd: repo }).catch(() => "");
         return { path: dir, branch, baseCommit, created: false, restoredPatch: false };
@@ -1070,7 +1071,7 @@ export class Workspaces {
       await this.gitCode(["update-ref", "-d", this.reviewRef(spec.ticketId)], { cwd: repo });
       if (!existsSync(path.join(dir, ".git"))) return { savedPatch: false };
       // An old-style copy is refused and reported (the next disk report names it), never deleted here (BOS-344).
-      if (isOldStyleCopy(dir)) throw new Error(oldStyleCopyMessage(dir));
+      if (isOldStyleCopy(dir)) throw new PlainGitError(oldStyleCopyMessage(dir));
       // The branch is all that's kept of a clone, so it must reach the shared repo before the clone goes.
       await this.syncBranch(repo, dir, spec.ticketId);
       await this.git(["add", "-A"], { cwd: dir, repo });

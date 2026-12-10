@@ -221,7 +221,7 @@ export function secretsLoadError(err: unknown): string {
   return withDetails(
     refused
       ? "This run didn't start because Boss Man's server refused to give the runner the company's keys."
-      : "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket; the next run tries again once the server is back.",
+      : "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket.",
     raw,
   );
 }
@@ -403,7 +403,7 @@ export function defaultBin(agentKind: string, claudeAdapter?: string): string {
   if (agentKind === "claude") {
     if (claudeAdapter) return claudeAdapter;
     throw new Error(
-      "Claude Code isn't installed on this runner yet, so the run didn't start. The runner installs it by itself when it starts, if it can reach the internet. Press Restart in Settings → Server and runner → Runner. Details: no ready Claude pack yet.",
+      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Press Reconnect runner in Settings → Server and runner → Runner to try the install again. It needs this host to reach the internet. Details: no ready Claude pack yet.",
     );
   }
   const pkg = agentKind === "codex" ? "@agentclientprotocol/codex-acp" : null;

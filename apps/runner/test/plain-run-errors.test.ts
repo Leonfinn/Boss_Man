@@ -28,8 +28,10 @@ describe("R2: the company's keys couldn't be loaded", () => {
   it("says the server didn't answer, keeps the raw 502 under Details, and drops the old wording", () => {
     const text = secretsLoadError(new Error("HTTP 502"));
     expect(text).toBe(
-      "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket; the next run tries again once the server is back. Details: Error: HTTP 502",
+      "This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys. Nothing is wrong with the ticket. Details: Error: HTTP 502",
     );
+    // Review round 2: the runner can't promise a retry; the server resumes only the faults it knows to pass by themselves.
+    expect(text).not.toContain("tries again");
     expect(text).not.toContain("Couldn't load the company's secrets");
     expect(plainPart(text)).not.toMatch(JARGON);
   });
@@ -63,11 +65,13 @@ describe("R6: the agent's program couldn't start", () => {
 });
 
 describe("R7: Claude isn't installed / no program for an agent kind", () => {
-  it("Claude missing says it installs itself and which button to press; no pack or npm", () => {
+  it("Claude missing names Reconnect runner (the button that retries the install, as the Runner page says); no pack or npm", () => {
     const text = thrown(() => defaultBin("claude"));
     expect(plainPart(text)).toBe(
-      "Claude Code isn't installed on this runner yet, so the run didn't start. The runner installs it by itself when it starts, if it can reach the internet. Press Restart in Settings → Server and runner → Runner.",
+      "Claude Code isn't installed on this runner yet, so the run didn't start. Codex and OpenCode agents are not affected. Press Reconnect runner in Settings → Server and runner → Runner to try the install again. It needs this host to reach the internet.",
     );
+    // Restart only restarts the container; the install runs when the runner is made again.
+    expect(text).not.toContain("Press Restart");
     expect(text).not.toContain("there's no ready Claude pack yet (the runner installs it on first start");
     expect(plainPart(text)).not.toMatch(JARGON);
   });
@@ -150,6 +154,25 @@ describe("R3, R4, R13: the ticket's working copy and the check's commit", () => 
     expect(err).toBeInstanceOf(PlainGitError);
     expect(plainPart(err!.message)).not.toMatch(JARGON);
     expect(err!.message).not.toContain("which this runner no longer works on (BOS-344)");
+  });
+
+  it("R4: an old-style copy met at run start reads with one Details line, not two", async () => {
+    const { ws, spec, w } = await setup();
+    execFileSync("rm", ["-rf", path.join(w.path, ".git")]);
+    writeFileSync(path.join(w.path, ".git"), "gitdir: /somewhere/worktrees/a\n");
+    const err = await ws.ensure(spec).then(() => null, (e: Error) => e);
+    // A PlainGitError is shown as it is ("This run didn't start. " + message); a plain Error would be wrapped in a second Details.
+    expect(err).toBeInstanceOf(PlainGitError);
+    expect(err!.message.split("Details:")).toHaveLength(2);
+  });
+
+  it("a runner fault (git asked to run outside the runner's repos) doesn't tell the owner to delete the ticket's folder", async () => {
+    const { ws } = await setup();
+    const outside = mkdtempSync(path.join(tmpdir(), "bm-plain-outside-"));
+    const err = await (ws as unknown as { git(a: string[], o: object): Promise<string> }).git(["status"], { cwd: outside }).then(() => null, (e: Error) => e);
+    expect(err).not.toBeNull();
+    expect(err).not.toBeInstanceOf(PlainGitError);
+    expect(err!.message).not.toContain("Delete the ticket's folder");
   });
 
   it("R13: a check of a commit the runner lacks says the code is not at fault, and no longer points to the runner's log", async () => {
