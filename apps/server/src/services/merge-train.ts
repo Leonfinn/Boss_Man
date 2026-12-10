@@ -105,6 +105,11 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
 };
 
 export class MergeTrain {
@@ -248,6 +253,7 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
     };
   }
 
@@ -263,9 +269,16 @@ export class MergeTrain {
   private capHolds(): boolean {
     // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
     // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
-    // reads it again on every poll, and a member just seated counts as unproven at once, so the line can't overshoot it.
+    // reads it again on every poll.
+    // BOS-4013: the spare count already leaves out every running and queued check, members' own included, so it is not added to
+    // the unproven count (which holds those same members: 4 unproven with 3 running was 4 < 2 + 2, a held seat beside an idle
+    // slot, 8 times over 5 minutes on 7-8 Dec). Past the cap, a ticket is seated while an idle slot is left unclaimed: a member
+    // still preparing has no check job yet, so the spare count doesn't know it, but it will take one of those slots. That also
+    // stops one admit pass, which reads spare once, from seating more tickets than there are idle slots.
+    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
     const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
-    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP) + spare) return false;
+    const claimed = this.members.filter((m) => m.status === "preparing").length;
+    if (spare > claimed) return false;
     return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
   }
 
