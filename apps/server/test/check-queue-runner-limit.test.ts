@@ -76,7 +76,9 @@ describe("Checks at once reaches the runners (BOS-993)", () => {
     const c = (ctx = await setup());
     const r = await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 2 });
     expect(r.json()).toMatchObject({ slots: 2, applying: true });
-    expect(c.fake.calls[0]).toBe("PUT /checks 2");
+    // BOS-4032: the save first reads the launcher (GET /checks, to learn whether it shares the machine), then sends the number.
+    expect(c.fake.calls.filter((x) => x.startsWith("PUT /checks"))[0]).toBe("PUT /checks 2");
+    expect(c.fake.calls.some((x) => x.includes("recreate"))).toBe(false);
     // The hold is the settings kind, so the panel says so and agents are woken when it ends.
     // The drain runs on a timer in production; one pass here swaps the idle company's runner.
     await c.maintenance.step();

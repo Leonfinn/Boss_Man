@@ -1793,6 +1793,7 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .related-row a strong { flex: none; }
 .related-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .related-row .tag { flex: none; }
+.related-until { flex: none; white-space: nowrap; font-size: 12px; color: var(--muted); }
 .related-more { align-self: flex-start; background: none; border: 0; padding: 2px 0; font-size: 13px; color: var(--link, inherit); text-decoration: underline; cursor: pointer; min-height: 0; }
 
 /* Decisions: "Write my own answer" ghost suggestion; the link stands in for Tab on touch screens */

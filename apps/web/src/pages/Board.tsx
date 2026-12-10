@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -1066,14 +1066,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-1909: in Ready the "Next up" tickets (an agent's one waiting start) sit on top.
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];
     if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];
+    // BOS-3636: the review sub-lanes come from the shared boardLane function, so a blocker's label ("approved, waiting to
+    // merge") and the lane its own card shows can't disagree. The column's state is authoritative here (we are splitting
+    // the review column), so pass it rather than each card's own state.
+    const lane = (t: (typeof open)[number]) => boardLane({ systemState: col.systemState, reviewStage: t.reviewStage, waitingOnOwner: t.waitingOnOwner }).key;
     // A reviewer's hold (BOS-808): passed, kept from merging on purpose. Its own lane, shown only when something is held.
-    const held = open.filter((t) => t.reviewStage === "held");
+    const held = open.filter((t) => lane(t) === "held");
     // BOS-1906: handed in, its quick check is queued or running, no reviewer is asked yet. Its own lane at the top, shown only when there is one.
-    const checking = open.filter((t) => t.reviewStage === "checking");
+    const checking = open.filter((t) => lane(t) === "checking");
     return [
       ...(checking.length ? [{ col, tickets: checking, mine: false, checking: true }] : []),
-      { col, tickets: open.filter((t) => t.reviewStage !== "merging" && t.reviewStage !== "held" && t.reviewStage !== "checking"), mine: false },
-      { col, tickets: open.filter((t) => t.reviewStage === "merging"), mine: false, merging: true },
+      { col, tickets: open.filter((t) => lane(t) === "in_review"), mine: false },
+      { col, tickets: open.filter((t) => lane(t) === "merging"), mine: false, merging: true },
       ...(held.length ? [{ col, tickets: held, mine: false, held: true }] : []),
       { col, tickets: waiting, mine: true },
     ];
