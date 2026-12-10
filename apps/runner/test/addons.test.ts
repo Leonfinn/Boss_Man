@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { addonById } from "@boss-man/shared";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { addonList, canaryAddons, checkAddons, installedAddons } from "../src/addons.js";
+import { addonList, addonNotWorkingDetail, canaryAddons, checkAddons, installedAddons, UNKNOWN_ADDON_DETAIL } from "../src/addons.js";
 
 describe("runner add-ons (docs/12)", () => {
   it("reads the image's list and reports each add-on's check", async () => {
@@ -14,12 +14,34 @@ describe("runner add-ons (docs/12)", () => {
     expect(ran).toEqual(["agent-browser --version"]);
     expect(ok).toEqual([
       { id: "agent-browser", version: "0.39.0", ok: true },
-      { id: "mystery", version: "", ok: false, detail: "Boss Man doesn't know this add-on." },
+      { id: "mystery", version: "", ok: false, detail: UNKNOWN_ADDON_DETAIL },
     ]);
     const broken = await checkAddons("agent-browser@0.39.0", async () => {
       throw new Error("spawn agent-browser ENOENT");
     });
-    expect(broken).toEqual([{ id: "agent-browser", version: "0.39.0", ok: false, detail: "spawn agent-browser ENOENT" }]);
+    expect(broken).toEqual([{ id: "agent-browser", version: "0.39.0", ok: false, detail: addonNotWorkingDetail("Browser (agent-browser)", "spawn agent-browser ENOENT") }]);
+  });
+
+  // BOS-3772 (R14): the red line under an add-on says what is wrong and what to press first; the tool's raw text only follows "Details:".
+  it("a failed check says it in plain words first, with the next step, and keeps the raw text after 'Details:'", async () => {
+    const [r] = await checkAddons("agent-browser@0.39.0", async () => {
+      throw new Error("Command failed: agent-browser --version\nspawn agent-browser ENOENT");
+    });
+    expect(r!.detail).toMatch(/^Browser \(agent-browser\) isn't answering on this runner\. Press Restart runner in Settings → Server and runner; if it stays red, rebuild the runner \(Settings → Server and runner → Updates → Build and update runners\)\. Details: Command failed: agent-browser --version/);
+    expect(r!.detail!.split("Details:")[0]).not.toMatch(/Command failed|ENOENT|spawn/);
+    expect(r!.detail!.length).toBeLessThanOrEqual(500);
+    // A very long raw error is cut at the schema's 500 characters, keeping the plain sentence whole.
+    const [long] = await checkAddons("agent-browser@0.39.0", async () => {
+      throw new Error("x".repeat(2000));
+    });
+    expect(long!.detail!.length).toBe(500);
+    expect(long!.detail).toContain("Build and update runners)");
+  });
+
+  it("an add-on this runner doesn't recognise says what to do and no longer says 'Boss Man doesn't know'", async () => {
+    const [r] = await checkAddons("mystery", async () => {});
+    expect(r!.detail).toBe("This runner doesn't recognise this add-on, so it can't check it. Please rebuild the runner (Settings → Server and runner → Updates → Build and update runners).");
+    expect(r!.detail).not.toContain("Boss Man doesn't know");
   });
 
   it("reads the list the image wrote unless BOSSMAN_ADDONS overrides it", () => {

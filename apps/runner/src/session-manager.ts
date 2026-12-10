@@ -13,11 +13,12 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { addonList, checkAddons } from "./addons.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { gitAuthorEnv, isClone, RepoLockTimeout, type MergePhase, type Workspaces } from "./workspace.js";
 
 type StartCommand = Extract<RunnerCommand, { type: "run.start" }>;
@@ -395,6 +396,8 @@ type RunState = {
   agentKind: string;
   sessionId: string | null;
   cancel: () => void;
+  /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
+  end?: (error: string) => void;
   pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
   /** Owner or CEO messages waiting to be sent as the next prompt (R37). */
   queued: string[];
@@ -589,6 +592,25 @@ export class SessionManager {
     return new Map([...this.runs.entries()].flatMap(([runId, r]) => (r.child.pid ? [[r.child.pid, runId] as [number, string]] : [])));
   }
 
+  /**
+   * BOS-4032: ends a run whose programs went over the per-agent memory ceiling (run-mem-guard.ts). The whole group is killed at
+   * once (no 5 s grace: it may be growing by gigabytes a second), then the run ends with the plain reason. False if it is gone.
+   */
+  stopForMemory(runId: string, error: string): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    if (run.child.pid) {
+      try {
+        process.kill(-run.child.pid, "SIGKILL");
+      } catch {
+        /* the group is already gone */
+      }
+    }
+    if (run.end) run.end(error);
+    else killGroup(run.child, 0);
+    return true;
+  }
+
   /** Ends every run's process group, e.g. when the runner shuts down. */
   shutdown() {
     for (const run of this.runs.values()) killGroup(run.child, 2000);
@@ -607,6 +629,8 @@ export class SessionManager {
 
   private starting = new Set<string>();
   private cancelledEarly = new Set<string>();
+  /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
+  private oomScoreRefused = false;
 
   handle(command: RunnerCommand) {
     switch (command.type) {
@@ -1050,6 +1074,22 @@ export class SessionManager {
   }
 
   /**
+   * BOS-4044: makes OpenCode's config folder (`<xdgConfigHome>/opencode`) not writable before OpenCode starts, so it skips
+   * the plugin install it would run inside the agent program (3 to 8+ GB on a new agent's first start, BOS-4037). Fails the
+   * run's start when it can't: starting unprepared is the outage. A runner running as root can't close it (root ignores the
+   * mode), which the log says.
+   */
+  private closeOpencodeConfigHome(xdgConfigHome: string) {
+    let r: ReturnType<typeof prepareOpencodeConfigHome>;
+    try {
+      r = prepareOpencodeConfigHome(xdgConfigHome);
+    } catch (err) {
+      throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
+    }
+    if (!r.closed) this.opts.log?.("OpenCode's config folder could not be made read-only (the runner runs as root): its first start may install its plugin and use 3 GB or more.");
+  }
+
+  /**
    * Sets a fenced run up (BOS-321): the agent's own home (HOME, harness state, caches) under
    * agentsRoot, a temp folder for this run, the project's shared Claude memory linked in, and
    * the command that starts the adapter inside the fence. Changes env in place.
@@ -1071,6 +1111,8 @@ export class SessionManager {
     for (const d of Object.values(dirs)) {
       if (!realDirsUnder(home, path.relative(home, d))) throw new Error(`${path.relative(home, d)} in the agent's home isn't a folder`);
     }
+    // BOS-4044: OpenCode's first start on a config folder with no plugin install balloons to 3 to 8+ GB; closed here, before it starts.
+    if (cmd.agentKind === "opencode") this.closeOpencodeConfigHome(dirs.XDG_CONFIG_HOME);
     // No agent is granted the root, but its parts are still made only through real folders, as the home's are.
     mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
     // A leftover with this run's id (a crash mid-start) goes first; rmSync removes a link, never what it points at.
@@ -1091,6 +1133,8 @@ export class SessionManager {
     // The ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592): the agent writes its proofs and logs there, and
     // nothing else on the workspaces root is granted, so it reaches no other ticket's folder.
     if (env.BOSSMAN_SCRATCH) readWrite.push(env.BOSSMAN_SCRATCH);
+    // WebKit's media temp folder (BOS-3846): without it a Safari-engine check can't play a video that buffers to disk.
+    readWrite.push(...webkitMediaGrant());
     const readOnlyExtra: string[] = [];
     if (this.opts.coordDir) {
       const grant = checkQueueGrant(this.opts.coordDir);
@@ -1335,6 +1379,21 @@ export class SessionManager {
         }
       }
     }
+    // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
+    if (cmd.agentKind === "opencode" && !fenced) {
+      const xdg = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : null);
+      // No existsSync: a fresh or rebuilt runner has no .config yet, and OpenCode would make its folder open (prepare makes the parent).
+      if (xdg) {
+        try {
+          this.closeOpencodeConfigHome(xdg);
+        } catch (err) {
+          dropSkills();
+          dropAgy();
+          emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err).slice(0, 500) });
+          return;
+        }
+      }
+    }
     // A proof or log an older run of this ticket left in /tmp moves into its kept scratch, which the restart
     // and the tmp sweep leave alone: /tmp is gone at the next restart, and so is the session's own temp folder.
     if (cmd.workspace) this.rescueTmp(cmd.workspace.ticketId, [tmpdir(), ...(runTmp ? [runTmp] : [])]);
@@ -1363,6 +1422,21 @@ export class SessionManager {
     // kills the whole group.
     const noCore = withoutCoreDumps(launch);
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
+    // keeps every other run going; its children inherit the score. Best effort only: the kernel allows it, but Docker's default
+    // AppArmor profile (Debian, Ubuntu, Proxmox, TrueNAS hosts) refuses the write (infra review, 10 Dec 2026: EACCES on a live
+    // runner). The guard that counts on every host is the per-agent memory ceiling (run-mem-guard.ts), set below the runner's limit.
+    if (child.pid) {
+      try {
+        writeFileSync(`/proc/${child.pid}/oom_score_adj`, "1000");
+      } catch (err) {
+        // ENOENT: no /proc (macOS) or the process has already gone. Anything else is the host refusing it: said once per runner.
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT" && (err as NodeJS.ErrnoException)?.code !== "ESRCH" && !this.oomScoreRefused) {
+          this.oomScoreRefused = true;
+          this.opts.log?.(`agent runs can't be given the first place for the kernel's out-of-memory stop on this host (${(err as NodeJS.ErrnoException)?.code ?? String(err)}); the per-agent memory ceiling still applies`);
+        }
+      }
+    }
     let stderr = "";
     child.stderr?.on("data", (d) => {
       stderr = (stderr + String(d)).slice(-4000);
@@ -1441,8 +1515,8 @@ export class SessionManager {
             toolCalls.set(id, { rawInput: isEmpty(u.rawInput) ? prev.rawInput : u.rawInput, text: text || prev.text });
             if (toolCalls.size > 200) toolCalls.delete(toolCalls.keys().next().value!);
           }
-          // A failed call whose output says the permission was refused: the server logs it with the run and ticket (BOS-306).
-          const refused = u.status === "failed" && /User refused permission/i.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : ""));
+          // A failed call whose output says the permission was refused (Claude Code, OpenCode 1.19.x, OpenCode 2.5.x): the server logs it with the run and ticket (BOS-306, BOS-4079).
+          const refused = u.status === "failed" && /User refused permission|The user rejected permission to use this specific tool call|The user declined this tool call/i.test(textOf(u.content as ToolCallContent[] | undefined) || (id ? (toolCalls.get(id)?.text ?? "") : ""));
           // The Thinking trace (BOS-1368): a short input and a short result so the server can record the step.
           // Clipped here, never raw: a tool call can carry a whole file or a command's output. Redacted
           // here too, before it leaves the runner: the server stores every run.update whole in
@@ -1564,6 +1638,7 @@ export class SessionManager {
       dropTmp();
       dropMcp();
     };
+    state.end = (error) => finish(null, error);
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.

@@ -67,17 +67,39 @@ async function fixPickupWords(db: Db, ticketId: string, assignee: string | null)
   return `being fixed by ${name} (started ${String(run.at.getUTCHours()).padStart(2, "0")}:${String(run.at.getUTCMinutes()).padStart(2, "0")} UTC)`;
 }
 
-/** BOS-2605: when the latest ended merge check of each ticket finished (ms), for "its check passed at HH:MM". Missing: none ended yet, or a read error. */
-export async function endedMergeAt(db: Db, ticketIds: string[]): Promise<Map<string, number>> {
-  const out = new Map<string, number>(); // not state: a per-call local result.
+/** BOS-4023: how a ticket's latest ended merge check finished (ms) and whether it passed. */
+export type MergeCheckEnd = { at: number; passed: boolean };
+
+/**
+ * BOS-4023: the words for how a merge check ended, one place for every screen. A passed check says "passed"; a failed one never
+ * does: a back seat of the merge train whose check failed waits for the seats ahead before the failure is attributed to it
+ * (merge-train.ts `failure`), so it says what it waits for.
+ */
+export function checkEndWords(end: MergeCheckEnd): string {
+  const at = new Date(end.at).toISOString().slice(11, 16);
+  return end.passed ? `its check passed at ${at}` : `its check failed at ${at}; waiting on the merge ahead of it before it is retried or restacked`;
+}
+
+/**
+ * BOS-2605: when the latest ended merge check of each ticket finished (ms), for "its check passed at HH:MM". BOS-4023: with
+ * whether it passed. A check that ended in neither pass nor fail (cancelled, stuck) is left out, so no screen says "passed" for it.
+ * Missing: none ended yet, or a read error.
+ */
+export async function endedMergeAt(db: Db, ticketIds: string[]): Promise<Map<string, MergeCheckEnd>> {
+  const out = new Map<string, MergeCheckEnd>(); // not state: a per-call local result.
   if (!ticketIds.length) return out;
   try {
     const rows = await db
-      .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
+      .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt, state: checkJobs.state })
       .from(checkJobs)
       .where(and(eq(checkJobs.kind, "merge"), inArray(checkJobs.ticketId, ticketIds), isNotNull(checkJobs.startedAt), isNotNull(checkJobs.endedAt)))
       .orderBy(desc(checkJobs.endedAt));
-    for (const r of rows) if (r.endedAt && !out.has(r.ticketId)) out.set(r.ticketId, r.endedAt.getTime());
+    const seen = new Set<string>(); // not state: a per-call local result.
+    for (const r of rows) {
+      if (!r.endedAt || seen.has(r.ticketId)) continue;
+      seen.add(r.ticketId);
+      if (r.state === "passed" || r.state === "failed") out.set(r.ticketId, { at: r.endedAt.getTime(), passed: r.state === "passed" });
+    }
   } catch {
     // A failed read only drops the clause.
   }
@@ -163,6 +185,11 @@ export const RECENT_LIMIT = 10;
 export const RUNNING_LIMIT_MS = 60 * 60_000;
 /** A ticket in review, approved and waiting to merge for longer than this is flagged as stuck. */
 export const WAITING_LIMIT_MS = 60 * 60_000;
+/**
+ * BOS-4010: a merge the restart cap holds is marked stuck only this long after the cap's own limit, so the resume pass (every
+ * 10 s in main.ts) has time to start it first, and the merge-jam alert never flags the owner in that gap.
+ */
+export const RESTART_CAP_STUCK_GRACE_MS = 2 * 60_000;
 
 /** Who is acting on a stuck item, in the owner's words. */
 export type ActorKind = "agent" | "ceo" | "owner" | "system";
@@ -421,8 +448,8 @@ export function carriedNoteText(note: string | null | undefined): string {
  * BOS-1871: the words for a landing that waits only for GitHub CI on its merge copy, e.g. "waiting for GitHub CI (check), 12 min
  * so far". Written where that wait is decided (the landing's own CI marker), so the screen can't fall through to "next in line".
  */
-export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkPassedMs?: number }): string {
-  const passed = ci.checkPassedMs === undefined ? "" : ` (its check passed at ${new Date(ci.checkPassedMs).toISOString().slice(11, 16)})`;
+export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkEnd?: MergeCheckEnd }): string {
+  const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
   return `waiting for GitHub CI on its merge copy${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
 }
 
@@ -539,8 +566,8 @@ export function mergeQueueService(
     runnerConnected?: (companyId: string) => Promise<boolean>;
     /** BOS-1486: a runner update is holding the line (a wrap-up hold is not one). */
     runnerUpdateOn?: () => Promise<boolean>;
-    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart. */
-    restartCapHeld?: (ticketId: string) => boolean;
+    /** BOS-3950: whether the restart cap (resumeRestartsAtOnce) is holding this approved merge back after a server restart; BOS-4010: since when (ms) and the cap's hold limit (sweeps.ts restartCapMaxHoldMs), or null. */
+    restartCapHeld?: (ticketId: string) => { since: number; limitMs: number } | null;
     /** BOS-2786: a wrap-up (the owner's or Boss Man's own) is holding new checks. */
     wrapUpOn?: () => Promise<boolean>;
     /** BOS-1486: whether the launcher is on, so the screen may point at Start runner in Settings. */
@@ -834,8 +861,8 @@ export function mergeQueueService(
         if (ci) {
           const since = new Date(ci.since);
           const [files] = await db.select({ f: tickets.diffFiles }).from(tickets).where(eq(tickets.id, r.id));
-          const passedAt = (await endedMergeAt(db, [r.id])).get(r.id);
-          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, workflowOnly: workflowOnlyChange(files?.f ?? []), ...(passedAt !== undefined ? { checkPassedMs: passedAt } : {}) });
+          const checkEnd = (await endedMergeAt(db, [r.id])).get(r.id);
+          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, workflowOnly: workflowOnlyChange(files?.f ?? []), ...(checkEnd !== undefined ? { checkEnd } : {}) });
           sinceOf.set(r.id, since.toISOString());
           waiting.push({
             ticketId: r.id,
@@ -1003,9 +1030,22 @@ export function mergeQueueService(
         }
         // BOS-3950: after a server restart only a few merges start again at once; this one has not started, and a free slot
         // does not change that. Said from the cap's own list, so it can't fall through to "next in line for a check… a slot is free".
-        if (deps.restartCapHeld?.(r.id)) {
+        // BOS-4010: the cap holds a merge at most its limit (sweeps.ts restartCapMaxHoldMs, an hour), then the resume pass (every
+        // 10 s) starts it. Held past the limit plus RESTART_CAP_STUCK_GRACE_MS, that pass failed to, so the row says stuck: on 8 Dec
+        // this line said "nothing to do" for over 5 hours. The grace keeps the 10 s before the pass from flagging the owner.
+        const cap = deps.restartCapHeld?.(r.id) ?? null;
+        if (cap !== null) {
           blockerOf.set(r.id, "Merges that restarted after the server update go first, a few at a time.");
-          waiting.push({ ...base, state: "waiting_for_slot", label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them has passed its check`, stuck: false, next: "Boss Man starts it by itself; nothing to do.", actor: "system", decisionId: null });
+          const capStuck = t.getTime() - cap.since > cap.limitMs + RESTART_CAP_STUCK_GRACE_MS;
+          waiting.push({
+            ...base,
+            state: "waiting_for_slot",
+            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
+            stuck: capStuck,
+            next: capStuck ? "It has waited past the restart limit's hour and did not start by itself. Retry the merge on the ticket to start it now." : "Boss Man starts it by itself; nothing to do.",
+            actor: "system",
+            decisionId: null,
+          });
           continue;
         }
         // BOS-1517: a merge waiting for a seat in the merge train has no check to wait for yet: its check starts once it is
