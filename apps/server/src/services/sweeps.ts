@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, describeRecurSchedule, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, ticketRef } from "@boss-man/shared";
+import { ageWords, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, unreportedAfterMerge, ticketRef } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { releaseLeftOverlapHolds } from "./overlap-hold.js";
@@ -228,6 +228,23 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     return db.select().from(decisions).where(and(eq(decisions.kind, kind), eq(decisions.status, "open")));
   }
 
+  /**
+   * BOS-4056: what holds the waiting ticket live once its blocker ticket has merged and is only watching: the link is "until
+   * done" (an "until merged" one was released at the merge), the blocker has not finished, and the watch is either the
+   * blocker's own after-merge criteria not yet reported (no failed one: a failed check is real work, so it can really stall)
+   * or a check ticket the blocker created that is still open. That is the blocker working, not a stall; without it the
+   * blocker would be watched on its last activity alone. An after-merge check (blocked.checksTicketId) is watched by
+   * BOS-3862's rule instead, so it is not counted here.
+   *
+   * `ownCheckOpen` is true when the blocker has an open check ticket (a ticket with checksTicketId = the blocker, not done).
+   */
+  const watchHolds = (b: { id: string; systemState: string | null; mergeCommit: string | null; acceptanceCriteria: unknown; stateNote: string | null }, blocked: { checksTicketId: string | null }, until: string, ownCheckOpen: boolean) => {
+    if (until !== "done" || !b.mergeCommit || b.systemState === "done" || blocked.checksTicketId === b.id) return false;
+    if (ownCheckOpen) return true;
+    const criteria = readCriteria(b.acceptanceCriteria);
+    return unreportedAfterMerge(criteria, b.stateNote).length > 0 && !failedAfterMerge(criteria, b.stateNote).length;
+  };
+
   async function staleBlockers(t: Date) {
     // Only live dependencies: the blocked ticket isn't done and no decision stands in for the blocker.
     const deps = await db
@@ -235,7 +252,22 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       .from(ticketDependencies)
       .innerJoin(tickets, eq(tickets.id, ticketDependencies.blockedTicketId))
       .where(and(ne(tickets.systemState, "done"), isNull(ticketDependencies.blockerDecisionId)));
-    const stale = new Map<string, { question: string; options: string[]; recommended: string; companyId: string; ctx: DecisionContext }>();
+    // BOS-4056: one entry per blocker (older code held one per dependency). The question is composed after the loop from
+    // every waiting ticket, so a grouped card names all of them.
+    type Stale = {
+      kind: "ticket" | "engagement";
+      header: string;
+      titles: string[];
+      idle: number;
+      options: string[];
+      recommended: string;
+      companyId: string;
+      ctx: Extract<DecisionContext, { type: "stale_blocker" }>;
+    };
+    const stale = new Map<string, Stale>();
+    // BOS-4056: an "until done" link to a merged, only-watching blocker is released as "until merged" (what "Drop dependency" on
+    // its card did), rather than one stale card per waiting ticket.
+    const release: string[] = [];
 
     const ticketIds = [...new Set(deps.flatMap(({ dep }) => (dep.blockerTicketId ? [dep.blockerTicketId] : [])))];
     const engagementIds = [...new Set(deps.flatMap(({ dep }) => (!dep.blockerTicketId && dep.blockerEngagementId ? [dep.blockerEngagementId] : [])))];
@@ -243,6 +275,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       (ticketIds.length ? await db.select({ t: tickets, assignee: agents.name }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(inArray(tickets.id, ticketIds)) : []).map((r) => [r.t.id, r] as const),
     );
     const blockerEngagements = new Map((engagementIds.length ? await db.select().from(engagements).where(inArray(engagements.id, engagementIds)) : []).map((e) => [e.id, e] as const));
+    // BOS-4056: check tickets one of these blockers created and that are still open are that blocker's watch, not a stall.
+    // checksTicketId on a ticket points at the build it checks, so the check's own checksTicketId is the blocker here.
+    const ownCheckOpen = new Set(
+      ticketIds.length
+        ? (await db.select({ id: tickets.checksTicketId }).from(tickets).where(and(inArray(tickets.checksTicketId, ticketIds), ne(tickets.systemState, "done")))).flatMap((r) => (r.id ? [r.id] : []))
+        : [],
+    );
 
     // A ticket counts as active if it moved recently or an agent is reporting on it.
     const runActivity = new Map(
@@ -262,47 +301,100 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (!b || b.t.systemState === "done") continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
+        // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
+        if (watchHolds(b.t, blocked, dep.until, ownCheckOpen.has(b.t.id))) {
+          release.push(dep.id);
+          continue;
+        }
         const idle = t.getTime() - later(b.t.lastActivityAt, runActivity.get(b.t.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
+        const key = `ticket:${b.t.id}`;
+        const one = stale.get(key);
+        if (one) {
+          one.ctx.blockedTicketIds!.push(blocked.id);
+          one.titles.push(blocked.title);
+          continue;
+        }
         const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to you" : "unassigned";
-        stale.set(dep.id, {
-          question: `"${b.t.title}" (${who}) has blocked "${blocked.title}" with no activity for ${ago(idle)}.`,
+        stale.set(key, {
+          kind: "ticket",
+          header: `"${b.t.title}" (${who}) has blocked`,
+          titles: [blocked.title],
+          idle,
           options: [CHASE, REASSIGN, LET_CEO_DECIDE, DROP],
           // Nobody to chase means it needs an owner.
           recommended: b.t.assigneeAgentId || b.t.assignedToOwner ? CHASE : REASSIGN,
           companyId: blocked.companyId,
-          ctx,
+          ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
       } else if (dep.blockerEngagementId) {
         const e = blockerEngagements.get(dep.blockerEngagementId);
         if (!e || e.status === "signed_off") continue;
         const idle = t.getTime() - later(e.createdAt, msgActivity.get(e.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
-        stale.set(dep.id, {
-          question: `The engagement "${e.title}" (${e.status.replace("_", " ")}) has blocked "${blocked.title}" with no activity for ${ago(idle)}.`,
+        const key = `engagement:${e.id}`;
+        const one = stale.get(key);
+        if (one) {
+          one.ctx.blockedTicketIds!.push(blocked.id);
+          one.titles.push(blocked.title);
+          continue;
+        }
+        stale.set(key, {
+          kind: "engagement",
+          header: `The engagement "${e.title}" (${e.status.replace("_", " ")}) has blocked`,
+          titles: [blocked.title],
+          idle,
           options: [CHASE, LET_CEO_DECIDE, DROP],
           recommended: e.status === "rejected" ? DROP : CHASE,
           companyId: blocked.companyId,
-          ctx,
+          ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
       }
     }
 
-    // Withdraw rows that no longer apply, then raise new ones (one open row per dependency).
+    // BOS-4056: release the "until done" links of merged, only-watching blockers as "until merged", which also wakes their
+    // assignees (a free ticket released by its blocker's merge). The link is kept; a blocker read as stalled above is not freed.
+    if (release.length) {
+      await db
+        .update(ticketDependencies)
+        .set({ until: "merged", untilReason: null, doneConfirmWokenAt: null })
+        .where(inArray(ticketDependencies.id, release));
+    }
+
+    // BOS-4056: the card names every ticket the blocker holds, not just the first. One waiting ticket keeps the old wording.
+    const titleList = (titles: string[]) => (titles.length === 1 ? `"${titles[0]}"` : `these ${titles.length} tickets: ${titles.map((tt) => `"${tt}"`).join(", ")}`);
+    const entries = [...stale.values()].map((s) => ({ ...s, question: `${s.header} ${titleList(s.titles)} with no activity for ${ago(s.idle)}.` }));
+
+    // Withdraw rows that no longer apply, and refresh the open card for a blocker that is still stale to the current set of
+    // tickets (BOS-4056: a later dependent, or a card from before this change, would otherwise keep a stale list).
     const open = await openOfKind("stale_blocker");
-    await withdraw(open.filter((d) => !stale.has((d.context as { dependencyId: string }).dependencyId)).map((d) => d.id));
-    const have = new Set(open.map((d) => (d.context as { dependencyId: string }).dependencyId));
+    const liveKeys = new Set<string>();
+    const fresh = new Map(entries.map((e) => [e.kind === "ticket" ? `ticket:${e.ctx.blockerTicketId}` : `engagement:${e.ctx.blockerEngagementId}`, e] as const));
     let raised = 0;
-    for (const [depId, s] of stale) {
-      if (have.has(depId)) continue;
+    for (const d of open) {
+      const c = d.context as { dependencyId: string; blockerTicketId?: string | null; blockerEngagementId?: string | null };
+      const key = c.blockerTicketId ? `ticket:${c.blockerTicketId}` : c.blockerEngagementId ? `engagement:${c.blockerEngagementId}` : `dep:${c.dependencyId}`;
+      const e = fresh.get(key);
+      if (!e || liveKeys.has(key)) {
+        await withdraw([d.id]);
+        continue;
+      }
+      liveKeys.add(key);
+      fresh.delete(key);
+      if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended) {
+        await db.update(decisions).set({ question: e.question, options: e.options, recommendedOption: e.recommended, context: e.ctx }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      }
+    }
+    for (const [key, e] of fresh) {
       const rows = await db
         .insert(decisions)
-        .values({ companyId: s.companyId, kind: "stale_blocker", question: s.question, options: s.options, recommendedOption: s.recommended, dedupeKey: `stale:${depId}`, tier: "ceo", context: s.ctx })
+        .values({ companyId: e.companyId, kind: "stale_blocker", question: e.question, options: e.options, recommendedOption: e.recommended, dedupeKey: key, tier: "ceo", context: e.ctx })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
+      if (rows.length) liveKeys.add(key);
       raised += rows.length;
     }
-    return { open: stale.size, raised };
+    return { open: liveKeys.size, raised };
   }
 
   /** A run waiting on a permission decision is waiting on the owner, not stalled or lost. */
