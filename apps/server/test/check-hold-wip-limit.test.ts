@@ -8,7 +8,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, companies, projects, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, companies, projects, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { agentWipHold } from "../src/services/agent-wip.js";
 import { checkHoldService } from "../src/services/check-hold.js";
 
@@ -147,6 +147,44 @@ describe("a held bounce keeps waiting for room (BOS-4062)", () => {
     await s.db.insert(activity).values({ companyId: s.co, ticketId: held.id, kind: "state", summary: "ready -> in_progress" } as never);
     expect((await agentWipHold(s.db, await s.row(held.id))).hold).toMatchObject({ scope: "agent", limit: 2 });
     await s.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
+    expect((await agentWipHold(s.db, await s.row(held.id))).hold).toBeNull();
+  });
+
+  // Infra review of BOS-4062: the agent is running one of its 2 tickets. The other is parked behind that run, which the start
+  // count (agentWipCount, BOS-1908) leaves out, so counting through it read 1 and the third ticket joined them in In progress.
+  it("an agent with a live run on one of its 2 in-progress tickets still holds 2: a failed check goes to Ready", async () => {
+    const s = await setup();
+    const running = await s.ticket("in_progress");
+    await s.ticket("in_progress");
+    await s.db.insert(runs).values({ id: randomUUID(), companyId: s.co, agentId: s.agent, ticketId: running.id, model: "m", startedAt: new Date() });
+    const { t, job } = await s.failedHeld();
+    await s.hold.onEnded(job);
+    const after = await s.row(t.id);
+    expect(after).toMatchObject({ systemState: "ready", checkHoldAt: null });
+    expect(after.wipHeldAt).not.toBeNull();
+    expect(s.woken).toEqual([]);
+  });
+
+  it("a live run on a ticket that is not in progress (a chat, or one waiting in Ready) changes nothing either way", async () => {
+    const s = await setup();
+    const waiting = await s.ticket("ready");
+    await s.ticket("in_progress");
+    await s.db.insert(runs).values({ id: randomUUID(), companyId: s.co, agentId: s.agent, ticketId: waiting.id, model: "m", startedAt: new Date() });
+    const { t, job } = await s.failedHeld();
+    await s.hold.onEnded(job);
+    expect((await s.row(t.id)).systemState).toBe("in_progress");
+  });
+
+  it("agentWipHold keeps a held Ready bounce held while the agent runs one of its 2 in-progress tickets", async () => {
+    const s = await setup();
+    const running = await s.ticket("in_progress");
+    await s.ticket("in_progress");
+    await s.db.insert(runs).values({ id: randomUUID(), companyId: s.co, agentId: s.agent, ticketId: running.id, model: "m", startedAt: new Date() });
+    const held = await s.ticket("ready", { wipHeldAt: new Date() });
+    await s.db.insert(activity).values({ companyId: s.co, ticketId: held.id, kind: "state", summary: "ready -> in_progress" } as never);
+    expect((await agentWipHold(s.db, await s.row(held.id))).hold).toMatchObject({ scope: "agent", limit: 2 });
+    // The run ends and one of the two moves to review: now there is room.
+    await s.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, running.id));
     expect((await agentWipHold(s.db, await s.row(held.id))).hold).toBeNull();
   });
 

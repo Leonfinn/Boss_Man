@@ -108,12 +108,13 @@ export async function hasOpenPlanCard(db: Db, ticketId: string): Promise<boolean
   return !!row;
 }
 
-export const cantMoveFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean }) => sql`(
+/** `keepBusy` (BOS-4062): leave out the "agent busy elsewhere" exemption, so a ticket parked behind its agent's live run still counts. */
+export const cantMoveFor = (t: TicketsOrAlias, opts?: { planByCard?: boolean; keepBusy?: boolean }) => sql`(
   exists (select 1 from ticket_dependencies d join tickets b on b.id = d.blocker_ticket_id
           where d.blocked_ticket_id = ${t.id} and ${ticketBlockerOpenSql("d", "b")})
   or ${opts?.planByCard ? awaitingPlanApprovalFor(t) : sql`(${t.planFirst} and ${t.planApprovedAt} is null and ${t.plan} is not null)`}
   or ${t.mergedAt} is not null
-  or ${agentBusyElsewhereFor(t)}
+  ${opts?.keepBusy ? sql`` : sql`or ${agentBusyElsewhereFor(t)}`}
 )`;
 export const cantMoveSql = cantMoveFor(tickets);
 
@@ -156,6 +157,14 @@ export function wipExemptKind(t: { planFirst: boolean; planApprovedAt: Date | nu
 }
 
 export const agentWipCount = (db: Db, agentId: string, exceptId?: string) => countInProgress(db, eq(tickets.assigneeAgentId, agentId), exceptId);
+
+/**
+ * BOS-4062: the agent's in-progress tickets that hold a slot for a failed check's send-back: the same as `agentWipCount`, but a ticket
+ * parked behind the agent's own live run still counts. An agent running one of its 2 tickets holds 2, not 1 (the busy exemption
+ * would count only the one running), and a third ticket must wait in Ready rather than join them.
+ */
+export const agentHeldCount = (db: Db, agentId: string, exceptId?: string) =>
+  countWip(db, and(eq(tickets.systemState, "in_progress"), sql`not ${cantMoveFor(tickets, { keepBusy: true })}`, eq(tickets.assigneeAgentId, agentId)), exceptId);
 
 /**
  * BOS-1906: tickets an agent has in "Being checked" (in review, held for a quick check). They count toward neither WIP limit
@@ -281,7 +290,7 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
 export async function agentLimitHold(db: Db, t: Pick<typeof tickets.$inferSelect, "id" | "assigneeAgentId" | "urgent">): Promise<WipHold | null> {
   if (!t.assigneeAgentId || t.urgent) return null;
   const limit = (await readWipLimits(db)).agent;
-  if (limit == null || (await agentWipCount(db, t.assigneeAgentId, t.id)) < limit) return null;
+  if (limit == null || (await agentHeldCount(db, t.assigneeAgentId, t.id)) < limit) return null;
   const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
   return { limit, scope: "agent", reason: `Waiting: ${a?.name ?? "the agent"} is at the limit of ${limit} in-progress ticket${limit === 1 ? "" : "s"}; starts when one finishes.` };
 }
