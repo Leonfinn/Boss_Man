@@ -24,6 +24,8 @@ describe("which server test files share a process", () => {
       "delete process.env.FOO;",
       "process.chdir('/tmp');",
       "globalThis.thing = 1;",
+      "(globalThis as { __flag?: boolean }).__flag = true;",
+      "globalThis.counter += 1;",
       "execSync('ls');",
     ]) {
       expect(sharesProcess("test/plain-thing.test.ts", text), text).toBe(false);

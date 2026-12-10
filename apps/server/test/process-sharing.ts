@@ -16,7 +16,7 @@ export const ISOLATED_NAME = /merge|review|deploy|gate|check|update|watchdog|mai
 // Text that changes something every later file in the worker would see: mocks, stubs, fake timers, spies, environment variables,
 // the working folder, global values, process listeners, and child processes.
 export const ISOLATED_TEXT =
-  /vi\.(mock|doMock|stubGlobal|stubEnv|useFakeTimers|useRealTimers|spyOn|resetModules)|process\.env\.[A-Za-z_]+ *=[^=]|process\.env\[[^\]]*\] *=[^=]|delete process\.env|process\.chdir|globalThis\.[A-Za-z_]+ *=[^=]|process\.on\(|execSync|spawn/;
+  /vi\.(mock|doMock|stubGlobal|stubEnv|useFakeTimers|useRealTimers|spyOn|resetModules)|process\.env\.[A-Za-z_]+ *=[^=]|process\.env\[[^\]]*\] *=[^=]|delete process\.env|process\.chdir|(?:globalThis|\(globalThis as [^)]*\))(?:\.[A-Za-z_]+ *\+|[^=]*=[^=])|process\.on\(|execSync|spawn/;
 
 export function sharesProcess(file: string, text: string): boolean {
   return !ISOLATED_NAME.test(path.basename(file)) && !ISOLATED_TEXT.test(text);

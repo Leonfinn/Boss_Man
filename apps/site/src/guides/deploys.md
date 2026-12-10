@@ -35,7 +35,7 @@ When a deploy needs you, an **Approval** card comes to Decisions, such as "Sam w
 
 ## Add a deploy target
 
-1. Open **Settings > Tools and deploys** and find **Deploy targets**.
+1. Open **Settings → Tools and deploys** and find **Deploy targets**.
 2. Under **Add a deploy target**, type a **Name**, choose a **Kind** and type the **Address**.
 3. Tick **Production** for your live site, or **Requires approval** for a target you still want to approve.
 4. Choose **Add target**.
