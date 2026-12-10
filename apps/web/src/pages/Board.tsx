@@ -909,24 +909,63 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   );
 }
 
+/** BOS-2828 / BOS-4121: "More columns to the right" hint, isolated from Board state so scrolling to
+ * the right edge never re-renders the whole Kanban board or shifts layout mid-swipe. */
+function BoardMoreHint({ boardEl }: { boardEl: HTMLElement | null }) {
+  const [state, setState] = useState({ overflows: false, more: false });
+  useEffect(() => {
+    if (!boardEl) {
+      setState((cur) => (cur.overflows || cur.more ? { overflows: false, more: false } : cur));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const measure = () => {
+      const over = boardEl.scrollWidth - boardEl.clientWidth;
+      const overflows = over > 8;
+      const more = over - boardEl.scrollLeft > 8;
+      setState((cur) => (cur.overflows === overflows && cur.more === more ? cur : { overflows, more }));
+    };
+    const hasScrollEnd = "onscrollend" in window;
+    const onScroll = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; measure(); }, 150);
+    };
+    const onScrollEnd = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      measure();
+    };
+    measure();
+    if (!hasScrollEnd) boardEl.addEventListener("scroll", onScroll, { passive: true });
+    boardEl.addEventListener("scrollend", onScrollEnd, { passive: true });
+    window.addEventListener("resize", measure);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(boardEl);
+    if (boardEl.firstElementChild) ro?.observe(boardEl.firstElementChild);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      if (!hasScrollEnd) boardEl.removeEventListener("scroll", onScroll);
+      boardEl.removeEventListener("scrollend", onScrollEnd);
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [boardEl]);
+  if (!state.overflows) return null;
+  return (
+    <p className="board-more muted" role={state.more ? "note" : undefined} aria-hidden={!state.more || undefined} style={state.more ? undefined : { visibility: "hidden" }}>
+      More columns to the right: scroll sideways →
+    </p>
+  );
+}
+
 export function Board({ companies, projectId, subpage, go, onCompaniesChanged, decisionsOpen }: { companies: Company[]; projectId: string | undefined; subpage?: string; go: (to: string) => void; onCompaniesChanged: () => void; /** The Decisions badge's figure, so the board can say how many open questions hold no task. */ decisionsOpen?: number | null }) {
   // The wheel over the sideways board must scroll the page even when the hand adds a little sideways movement (BOS-1915).
-  const boardScrollRef = useWheelToPage();
+  const wheelToPageRef = useWheelToPage();
+  const [boardEl, setBoardEl] = useState<HTMLElement | null>(null);
+  const boardScrollRef = useCallback((el: HTMLElement | null) => {
+    setBoardEl(el);
+    wheelToPageRef(el);
+  }, [wheelToPageRef]);
   const hasCode = useHasCode();
-  // BOS-2828: columns that run off the right edge say so, until the owner has scrolled to the last one.
-  const [moreRight, setMoreRight] = useState(false);
-  useEffect(() => {
-    const el = document.querySelector<HTMLElement>(".board-scroll");
-    if (!el) return setMoreRight(false);
-    const measure = () => setMoreRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 8);
-    measure();
-    el.addEventListener("scroll", measure, { passive: true });
-    window.addEventListener("resize", measure);
-    return () => {
-      el.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
-    };
-  });
   const projects = usePoll(
     async (signal) => (await Promise.all(companies.map((c) => api<Project[]>(`/api/companies/${c.id}/projects`, { signal })))).flat(),
     60_000,
@@ -1486,7 +1525,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       )}
       {view === "features" && featureList.length > 0 && !visibleFeatures.length && <p className="muted">No features in the states you have switched on. Switch more states on above.</p>}
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
-      {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
+      {view !== "features" && <BoardMoreHint boardEl={boardEl} />}
       {view !== "features" && (
       <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
