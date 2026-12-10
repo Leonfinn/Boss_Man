@@ -3,7 +3,7 @@
 // "workspaces use" figure, about 1 GB per ticket). These tests use made-up files and folders only.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -176,4 +176,78 @@ describe("releasing a merged ticket's copy keeps its scratch (BOS-3938)", () => 
     const later = await ws.housekeeping(Date.now() + RELEASED_SCRATCH_KEEP_MS + 1000);
     expect(later.removed).toContain(s.ticketId);
   });
+});
+
+describe("two checkouts share installed packages via pnpm's store (BOS-3938)", () => {
+  const tscBin = path.resolve(import.meta.dirname, "../../../node_modules/typescript/bin/tsc");
+
+  it("second checkout adds well under the first one's size, and typecheck and tests pass in both", async () => {
+    const stage = tmp("bm-pnpm-stage-");
+    const pkgSrc = path.join(stage, "pkg-src");
+    mkdirSync(pkgSrc, { recursive: true });
+    writeFileSync(
+      path.join(pkgSrc, "package.json"),
+      JSON.stringify({ name: "shared-pkg", version: "1.0.0", type: "module", main: "index.js", types: "index.d.ts" }),
+    );
+    writeFileSync(path.join(pkgSrc, "index.js"), "export function double(n) { return n * 2; }\n");
+    writeFileSync(path.join(pkgSrc, "index.d.ts"), "export declare function double(n: number): number;\n");
+    // Large incompressible payload so the shared package dwarfs metadata and ZFS compression cannot hide a duplicate copy.
+    const PAYLOAD = 512 * 1024;
+    writeFileSync(path.join(pkgSrc, "payload.bin"), noise(PAYLOAD));
+    execFileSync("pnpm", ["pack", "--pack-destination", stage], { cwd: pkgSrc, encoding: "utf8" });
+    const tarball = path.join(stage, "shared-pkg-1.0.0.tgz");
+
+    // Both checkouts and the shared store live under one workspace root on the same filesystem, as on a real runner.
+    const workRoot = tmp("bm-pnpm-work-");
+    const store = path.join(workRoot, ".pnpm-store");
+    mkdirSync(store, { recursive: true });
+    const pnpmEnv = { ...process.env, npm_config_store_dir: store, XDG_CACHE_HOME: path.join(stage, "cache") };
+
+    const makeCheckout = (name: string) => {
+      const dir = path.join(workRoot, "tickets", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        path.join(dir, "package.json"),
+        JSON.stringify({ name, private: true, type: "module", dependencies: { "shared-pkg": `file:${tarball}` } }),
+      );
+      writeFileSync(
+        path.join(dir, "tsconfig.json"),
+        JSON.stringify({ compilerOptions: { noEmit: true, module: "NodeNext", moduleResolution: "NodeNext", strict: true, skipLibCheck: true }, include: ["check.ts"] }),
+      );
+      writeFileSync(path.join(dir, "check.ts"), 'import { double } from "shared-pkg";\nexport const answer: number = double(21);\n');
+      writeFileSync(
+        path.join(dir, "smoke.test.mjs"),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { double } from "shared-pkg";\ntest("shared package works", () => { assert.equal(double(21), 42); });\n',
+      );
+      return dir;
+    };
+
+    const first = makeCheckout("ticket-a");
+    execFileSync("pnpm", ["install", "--offline", "--prefer-offline", "--ignore-scripts"], { cwd: first, env: pnpmEnv, encoding: "utf8" });
+    const afterFirst = await diskUsage(workRoot);
+    expect(afterFirst).toBeGreaterThanOrEqual(PAYLOAD);
+
+    const second = makeCheckout("ticket-b");
+    execFileSync("pnpm", ["install", "--offline", "--prefer-offline", "--ignore-scripts"], { cwd: second, env: pnpmEnv, encoding: "utf8" });
+    const afterSecond = await diskUsage(workRoot);
+
+    // Hard-linked from the same store file: same device and inode, and at least three links (store + both checkouts).
+    const binA = statSync(path.join(first, "node_modules", "shared-pkg", "payload.bin"));
+    const binB = statSync(path.join(second, "node_modules", "shared-pkg", "payload.bin"));
+    expect(binA.dev).toBe(binB.dev);
+    expect(binA.ino).toBe(binB.ino);
+    expect(binA.nlink).toBeGreaterThanOrEqual(3);
+
+    // The second checkout adds only its own tiny files and pnpm's links, well under the first checkout's installed size.
+    const addedBySecond = afterSecond - afterFirst;
+    expect(addedBySecond).toBeLessThan(PAYLOAD / 2);
+    expect(await diskUsage(first, { freed: true })).toBeLessThan(PAYLOAD / 2);
+    expect(await diskUsage(second, { freed: true })).toBeLessThan(PAYLOAD / 2);
+
+    // Typecheck and a test run both work in both checkouts against the shared package.
+    for (const dir of [first, second]) {
+      execFileSync(process.execPath, [tscBin, "--noEmit", "-p", path.join(dir, "tsconfig.json")], { cwd: dir, encoding: "utf8" });
+      execFileSync(process.execPath, ["--test", path.join(dir, "smoke.test.mjs")], { cwd: dir, encoding: "utf8" });
+    }
+  }, 30_000);
 });
