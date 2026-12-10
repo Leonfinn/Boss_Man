@@ -18,7 +18,7 @@ import { TicketChecks } from "../components/TicketChecks";
 import { TicketStateHistory } from "../components/TicketStateHistory";
 import { ScrumMasterLog } from "../components/ScrumMasterLog";
 import { TicketOutputs, type Artifact } from "../components/TicketOutputs";
-import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, readVerdicts, reviewStageWords, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
+import { criterionText, criteriaText, goLiveWaitWords, isAfterMerge, ownerTerm, readVerdicts, reviewStageWords, unreportedAfterMerge, type Criterion } from "@boss-man/shared";
 import { usePoll } from "../hooks";
 import { clearDraft, readDraft, saveDraft as keepDraftText } from "../drafts";
 import { DraftTextarea } from "../components/DraftTextarea";
@@ -1321,6 +1321,13 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </dt>
             <dd>
               <span className={`tag ${t.systemState === "review" && (t.signoff === "waiting" || t.signoff === "missing") ? "amber" : (STATE_TONE[t.systemState] ?? "")}`}>{t.systemState === "done" && t.outcome === "cancelled" ? "Cancelled" : (STATE_LABEL[t.systemState] ?? t.systemState)}</span>
+              {/* BOS-3742: the Status tag is where the owner first meets the stage word "In review" (and "Watching"), so it carries the owner terms list's plain meaning here. */}
+              {t.systemState === "review" && (
+                <small className="muted" data-testid="ticket-status-in-review-words" style={{ display: "block" }}>{reviewStageWords("review")}</small>
+              )}
+              {t.systemState === "watching" && (
+                <small className="muted" data-testid="ticket-status-watching-words" style={{ display: "block" }}>{ownerTerm("watching")!.meaning}</small>
+              )}
               {t.recurring && <RecurringTag />}
               <StatusMovesMenu t={t} refusal={moveRefusal} onMove={(state) => void moveTo(state)} />
               {blocking && (
