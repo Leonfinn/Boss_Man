@@ -332,6 +332,24 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `BOSSMAN_LOG_MAX_SIZE`, `BOSSMAN_LOG_MAX_FILE` | How much log Docker keeps for each compose service (default 10m and 3 files, so at most 30 MB each). Docker enforces it, so a container cannot pass it. The containers Boss Man makes itself keep the fixed 10m × 3. |
+
+#### Container log limit: when an existing install gets it
+
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed. *Not yet confirmed on a real host: the runner that built this has no Docker daemon.*
+
+- **A new install** has the limit on every container from the first start, and keeps it across restarts and updates.
+- **An install made before it existed** gets it in three parts, because different things recreate different containers:
+  1. **`db`, `backup`, `proxy`, `setup`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once:
+
+     ```
+     docker compose --env-file images.env -f docker-compose.images.yml up -d
+     ```
+
+  2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
+  3. **`launcher` and `updater`:** the updater recreates them, and the first update after this change is still made by the older updater, so they get the limit at the next update after that one. Pressing **Install** as usual does steps 2 and 3; only step 1 needs the command.
+
+  The server's two colours and the runners already had the limit.
 
 ## Claude Code is downloaded from Anthropic on first start
 
