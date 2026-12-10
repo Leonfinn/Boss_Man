@@ -182,6 +182,76 @@ describe("brief upkeep", () => {
     expect((await refreshes())[0]).toMatchObject({ assigneeAgentId: c.ceo.id });
   });
 
+  describe("first brief (BOS-3467)", () => {
+    async function firstSetup(opts: { token?: string; briefAuto?: boolean } = {}) {
+      const c = (ctx = await setup());
+      await c.db.update(projects).set({ repoUrl: "https://github.com/leon/site.git", gitHost: "github", gitApiBase: "https://api.github.com", briefAuto: opts.briefAuto ?? true }).where(eq(projects.id, c.project.id));
+      const logs: string[] = [];
+      const token = { value: "token" in opts ? opts.token : "tok" };
+      const pass = () => refreshBriefs(c.db, { work: c.work, gitHosts: { branchHead: async () => NEW }, gitToken: async () => token.value, log: (m) => logs.push(m) });
+      const firsts = async () => (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title === "Write the project brief");
+      const status = async () => (await c.req("GET", `/api/projects/${c.project.id}/brief`)).json() as { ticketId: string | null; autoNote: string | null };
+      return { c, token, logs, pass, firsts, status };
+    }
+
+    it("opens the owner's first brief ticket for the wiki maintainer, once, even after it is cancelled", async () => {
+      const { c, pass, firsts, status } = await firstSetup();
+      const [keeper] = await c.db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+      await pass();
+      const [t] = await firsts();
+      expect(t).toMatchObject({ assigneeAgentId: keeper!.id, noCode: true });
+      expect(t!.body).toBe(briefTicketBody({ id: c.project.id, name: c.project.name, defaultBranch: "main" }, false));
+      expect((await status()).ticketId).toBe(t!.id);
+      await pass();
+      expect(await firsts()).toHaveLength(1);
+      await c.req("PATCH", `/api/tickets/${t!.id}`, { state: "done" });
+      await pass();
+      expect(await firsts()).toHaveLength(1);
+    });
+
+    it("goes to the CEO without a wiki maintainer", async () => {
+      const { c, pass, firsts } = await firstSetup();
+      await c.db.update(agents).set({ retiredAt: new Date() }).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+      await pass();
+      expect((await firsts())[0]).toMatchObject({ assigneeAgentId: c.ceo.id });
+    });
+
+    it("leaves a project made before the change, one without a repo and one that has a brief alone", async () => {
+      const old = await firstSetup({ briefAuto: false });
+      await old.pass();
+      expect(await old.firsts()).toHaveLength(0);
+      expect((await old.status()).autoNote).toBeNull();
+      await old.c.db.update(projects).set({ briefAuto: true, repoUrl: null, gitHost: null, gitApiBase: null }).where(eq(projects.id, old.c.project.id));
+      await old.pass();
+      expect(await old.firsts()).toHaveLength(0);
+      await old.c.db.update(projects).set({ repoUrl: "https://github.com/leon/site.git", gitHost: "github", gitApiBase: "https://api.github.com" }).where(eq(projects.id, old.c.project.id));
+      await old.c.writeBrief(BODY);
+      await old.pass();
+      expect(await old.firsts()).toHaveLength(0);
+    });
+
+    it("says on the project why nothing started when there is no git token, logs it once, and starts when the token arrives", async () => {
+      const { token, logs, pass, firsts, status } = await firstSetup({ token: undefined });
+      await pass();
+      await pass();
+      expect(await firsts()).toHaveLength(0);
+      expect((await status()).autoNote).toContain("no git token");
+      expect(logs).toHaveLength(1);
+      token.value = "tok";
+      await pass();
+      expect(await firsts()).toHaveLength(1);
+      expect(await status()).toMatchObject({ autoNote: null });
+    });
+
+    it("says there is nobody to write it when the company has no maintainer or CEO", async () => {
+      const { c, pass, firsts, status } = await firstSetup();
+      await c.db.update(agents).set({ retiredAt: new Date() }).where(eq(agents.companyId, c.company.id));
+      await pass();
+      expect(await firsts()).toHaveLength(0);
+      expect((await status()).autoNote).toContain("no wiki maintainer or CEO");
+    });
+  });
+
   it("logs a git host error and carries on", async () => {
     const { host, logs, pass, refreshes } = await upkeepSetup();
     host.head = new Error("HTTP 502");

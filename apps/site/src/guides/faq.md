@@ -30,7 +30,7 @@ Your agents pause, then carry on by themselves when the plan's allowance resets.
 
 A Claude Pro or Max plan comes with a usage allowance that Anthropic sets and resets on its own schedule. Every agent on the plan draws from the same allowance. By default, Boss Man pauses routine work when 95% of it is used, and tells you. Chats with you and reviews keep running. When the allowance resets, the paused work starts again.
 
-To see what is paused, look at your tasks. The board says **Held by the quota hold**, and the task's own page says which agent is paused and until when. To start one task anyway, choose **Run now**, or make it **Priority 1**.
+To see what is paused, look at your tasks. The board says **Held by the quota hold** (the pause that starts when your plan is nearly used up), and the task's own page says which agent is paused and until when. To start one task anyway, choose **Run now**, or make it **Priority 1**.
 
 If the pauses get in your way, you can:
 
@@ -41,7 +41,7 @@ Both are explained in [Agents and models](/guides/agents-and-models#when-a-plan-
 
 ## Why don't a project's tokens match its dollars?
 
-Open the project's **Budget** tab (the same figures are under **Settings > Funding > Budgets**). There are two reasons the numbers look apart:
+Open the project's **Budget** tab (the same figures are under **Settings > Funding > Caps per project**). There are two reasons the numbers look apart:
 
 - **Cached tokens.** The token figures count all four kinds: cached read, cached write, output and input, with the split beside each total.
 - **Subscription runs.** The token figures count every run, subscription runs included. The dollar figures are list-price estimates for API and credit runs only.
@@ -52,9 +52,9 @@ Start with the CEO and one or two agents. All of them share one plan's allowance
 
 ## What do I need to run it?
 
-A 64-bit Linux machine (x86-64 or arm64) with Docker and Docker Compose v2, and an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You pay for that account, and Boss Man itself is free. You need a GitHub or Gitea account only if your agents will work on code. You need to be comfortable copying commands into a shell. Plan on 16 GB of memory for one company with the default settings, or 8 GB if fewer agents run at once: see [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+A 64-bit Linux machine (x86-64 or arm64) with Docker and Docker Compose v2, and an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You pay for that account, and Boss Man itself is free. You need a GitHub or Gitea account only if your agents will work on code. You need to be comfortable copying commands into a terminal. Plan on 16 GB of memory for one company with the default settings, or 8 GB if fewer agents run at once: see [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
-The main install uses ready-made images: you download two files from a release and run three Docker commands, with nothing built on your machine. See [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on): pick yours and follow its page. You can still build from source instead.
+The main install uses ready-made packages (Docker images), so nothing is built on your machine. On Linux or Proxmox, one pasted command does the whole install. On TrueNAS, or if you would rather do it by hand, you download two files from a release, make the keys and start Boss Man with one Docker command. See [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on): pick yours and follow its page. You can still build from source instead.
 
 Why Linux? Two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. Settings shows whether each one is working on your machine.
 

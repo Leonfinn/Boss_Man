@@ -370,6 +370,8 @@ export const projects = pgTable("projects", {
   reviewPolicy: jsonb("review_policy").$type<ReviewPolicy>(),
   /** An archived project is hidden from menus and agents and takes no new tickets; its tickets and history stay. */
   archivedAt: timestamp("archived_at", { withTimezone: true }),
+  /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
+  briefAuto: boolean("brief_auto").notNull().default(true),
   createdAt: createdAt(),
 });
 
@@ -2373,6 +2375,10 @@ export const activity = pgTable(
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
     // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
     index("activity_run_cost_lost").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_cost_lost'`),
+    // BOS-3889: the re-merge pending marks and their ends, read by every sweep pass (endRemergePending) with no time cutoff.
+    index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
+    // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
+    index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
   ],
 );
 
