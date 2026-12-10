@@ -25,7 +25,7 @@ The rest of this section is the same install in the repository's own docs.
 
 You need a Linux host with Docker (a plain Linux box, a Proxmox VM, or TrueNAS SCALE), and a Claude subscription or an Anthropic API key, or any OpenAI compatible API key (tested so far with OpenRouter, Ollama and Synthetic). You can install from ready-made Docker images, published as pre-releases on the [releases page](https://github.com/Leonfinn/Boss_Man/releases), or build the containers from the source on your server. A new image comes out once a week, on Tuesdays; building from source gets each change as soon as it is added. [What's new](CHANGELOG.md) says which image has each change.
 
-> **On Proxmox, use a VM, not an LXC container.** In most LXC containers the network guard cannot load, so agents' runners could reach your home network. See [docs/32-proxmox.md](docs/32-proxmox.md).
+> **On Proxmox, a VM is the better choice.** In most LXC containers the network guard cannot load, so agents' runners could reach your home network. The one-command install from the ready-made images also works in an LXC container (with Nesting and keyctl on, and no agent running unless the guard loads; not yet confirmed on a real host). See [docs/32-proxmox.md](docs/32-proxmox.md).
 
 1. With only Docker on the host, install from the ready-made images: [docs/35-install-from-images.md](docs/35-install-from-images.md). To build from the source instead, follow [docs/00-first-time-install.md](docs/00-first-time-install.md) on any host, TrueNAS SCALE included. It takes you from an empty host to a company with an agent working its first ticket.
 2. On TrueNAS SCALE, [docs/06-install-truenas.md](docs/06-install-truenas.md) adds the dataset, snapshots and the optional extras.
@@ -93,7 +93,7 @@ Without `DATABASE_URL` the server keeps its data in an embedded Postgres (PGlite
 |---|---|
 | [docs/00-first-time-install.md](docs/00-first-time-install.md) | Start here to install: from an empty Linux host (or TrueNAS SCALE) to a company with an agent working its first ticket |
 | [docs/06-install-truenas.md](docs/06-install-truenas.md) | TrueNAS SCALE: the dataset, snapshots, blue/green, and the TrueNAS steps for the host deployer, HTTPS and the feedback portal |
-| [docs/32-proxmox.md](docs/32-proxmox.md) | Running Boss Man on Proxmox: use a VM, not an LXC container, and why |
+| [docs/32-proxmox.md](docs/32-proxmox.md) | Running Boss Man on Proxmox: a VM, or an LXC container with two settings and the guard on "enforce" |
 | [docs/23-updating.md](docs/23-updating.md) | Read before you update: the update steps, backups and how to check one restores, breaking changes that need a hand step, and where release notes are |
 | [docs/29-tune-and-troubleshoot.md](docs/29-tune-and-troubleshoot.md) | Fixes for common problems, where backups are saved, memory limits, reserved threads and Synthetic |
 | [docs/30-in-app-updates.md](docs/30-in-app-updates.md) | Updating from the web page: setting up the host deployer on any Linux host, with TrueNAS notes |
