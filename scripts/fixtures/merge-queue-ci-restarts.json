@@ -33,7 +33,7 @@
         "title": "A landing waiting only on GitHub CI",
         "minutes": 6,
         "state": "waiting_for_ci",
-        "label": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)",
+        "label": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)",
         "stuck": false,
         "next": "It merges by itself once GitHub CI passes.",
         "actor": "system",
@@ -45,10 +45,10 @@
           "minutes": 6,
           "waiting": ["CI"],
           "seatMinutes": 31,
-          "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge train" }]
+          "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge line" }]
         },
         "statusLine": {
-          "step": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its seat)",
+          "step": "waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)",
           "since": "2026-12-08T05:01:00.000Z",
           "next": "It merges by itself once GitHub CI passes.",
           "blocker": null,
@@ -56,7 +56,7 @@
             "minutes": 6,
             "waiting": ["CI"],
             "seatMinutes": 31,
-            "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge train" }]
+            "restarts": [{ "at": "2026-12-08T05:01:00.000Z", "reason": "the ticket ahead left the merge line" }]
           }
         }
       }

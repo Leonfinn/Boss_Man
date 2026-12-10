@@ -39,7 +39,7 @@ describe("ciWaitRestarts (BOS-3945)", () => {
       // Run 1 failed on GitHub with nothing else recorded.
       ["t1", 12, { event: "ci_wait_ended", commit: "a".repeat(40), outcome: "failed", waitedMs: 7 * 60_000 }],
       ["t1", 15, { event: "ci_wait_started", commit: "b".repeat(40) }],
-      // Run 2 ended because the ticket ahead left the train.
+      // Run 2 ended because the ticket ahead left the merge line.
       ["t1", 23, { event: "restacked", why: "ahead_left", restacks: 2 }],
       ["t1", 25, { event: "ci_wait_started", commit: "c".repeat(40) }],
       // The server restarted between run 3 and run 4 (a company takeover row, no ticket).
@@ -49,7 +49,7 @@ describe("ciWaitRestarts (BOS-3945)", () => {
     const got = ciWaitRestarts(rows, "t1", at(35));
     expect(same(got.restarts)).toEqual([
       { at: at(15).toISOString(), reason: "its GitHub run failed" },
-      { at: at(25).toISOString(), reason: "the ticket ahead left the merge train" },
+      { at: at(25).toISOString(), reason: "the ticket ahead left the merge line" },
       { at: at(35).toISOString(), reason: "the server restarted" },
     ]);
   });
@@ -103,7 +103,7 @@ describe("ciWaitRestarts (BOS-3945)", () => {
 
 describe("restart reasons (BOS-3945)", () => {
   it("maps each recorded event to plain words, and says nothing for an event with no cause", () => {
-    expect(restartReasonOf(row("t1", 0, { event: "restacked", why: "main_moved" }))).toBe("main moved outside the merge train");
+    expect(restartReasonOf(row("t1", 0, { event: "restacked", why: "main_moved" }))).toBe("main moved outside the merge line");
     expect(restartReasonOf(row("t1", 0, { event: "attempt_failed", reason: "restart" }))).toBe("the runner restarted or went away under the merge");
     expect(restartReasonOf(row("t1", 0, { event: "attempt_failed", reason: "made_up" }))).toBe("the merge attempt failed (made_up)");
     expect(restartReasonOf(row("t1", 0, { event: "ci_wait_ended", outcome: "timeout" }))).toBe("its GitHub run timed out");

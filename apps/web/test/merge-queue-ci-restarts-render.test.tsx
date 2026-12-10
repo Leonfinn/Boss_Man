@@ -82,8 +82,8 @@ const waitingCi = {
   risk: "low",
   urgent: false,
   failedCheck: false,
-  ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge train" }] },
-  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge train" }] } },
+  ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge line" }] },
+  statusLine: { ...status("waiting for GitHub CI on its merge copy (CI), 6 min so far (31 min since it took its place in the merge line)"), ci: { minutes: 6, waiting: ["CI"], seatMinutes: 31, restarts: [{ at: at(12, 26), reason: "the ticket ahead left the merge line" }] } },
 };
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
@@ -166,7 +166,7 @@ describe.skipIf(!browser)("merge queue GitHub CI restarts in a real browser (BOS
         // A landing waiting only on CI shows the same figures through its status line.
         expect(waiting.restarts).toBe("1");
         expect(waiting.attempt).toBe("Attempt 2 (1 restart).");
-        expect(waiting.latest).toContain("the ticket ahead left the merge train");
+        expect(waiting.latest).toContain("the ticket ahead left the merge line");
 
         for (const row of got) {
           expect(row.inside).toBe(true);

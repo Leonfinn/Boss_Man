@@ -71,15 +71,15 @@ export function restartReasonOf(row: MergeLineRow): string | null {
   if (event === "restacked") {
     switch (d.why) {
       case "ahead_left":
-        return "the ticket ahead left the merge train";
+        return "the ticket ahead left the merge line";
       case "ahead_changed":
         return "the ticket ahead changed";
       case "main_moved":
-        return "main moved outside the merge train";
+        return "main moved outside the merge line";
       case "cap":
-        return "it left the merge train after too many restacks";
+        return "it left the merge line after too many restacks";
       default:
-        return "the merge train rebuilt it";
+        return "the merge line rebuilt it";
     }
   }
   if (event === "rebuilt") return "main moved and the merge copy was rebuilt";
