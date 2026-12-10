@@ -3,10 +3,10 @@
 // runners in turn, pass after pass, as the server's once-a-minute push makes them. Each pass recreates every runner at the
 // size its launcher plans, so the next pass sees the other install's new limits. The sizes must settle at the same values and
 // never ratchet down, and the two installs together must stay within host − reserve. Made-up names and sizes only.
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
 import { hostReserveBytes, type LauncherConfig } from "../src/spec.js";
@@ -63,8 +63,19 @@ function host() {
   return { docker, boxes, addFixed };
 }
 
-const config = (stack: string | undefined, hostGib: number, companies: LauncherConfig["companies"]): LauncherConfig => ({
-  dataRoot: mkdtempSync(path.join(tmpdir(), "bm-two-installs-")),
+// Every data folder a config below makes, removed after each test.
+const dataRoots: string[] = [];
+afterEach(() => {
+  for (const d of dataRoots.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const config = (stack: string | undefined, hostGib: number, companies: LauncherConfig["companies"], envMemoryCap?: number): LauncherConfig => ({
+  dataRoot: (() => {
+    const d = mkdtempSync(path.join(tmpdir(), "bm-two-installs-"));
+    dataRoots.push(d);
+    return d;
+  })(),
+  ...(envMemoryCap !== undefined ? { envMemoryCap } : {}),
   network: "boss-man_default",
   serverUrl: "ws://server:3100/api/runner/connect",
   memoryBytes: 4 * GIB,
@@ -147,4 +158,33 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
       for (const [name, bytes] of Object.entries(last)) expect(bytes, name).toBeGreaterThanOrEqual(GIB);
     });
   }
+
+  it("a staging that takes the host over: all of staging's containers are in production's host total, and it says over (criterion 3)", async () => {
+    // A 16 GB host. Staging is set up as docs/22-staging.md step 4 says (BOSSMAN_RUNNER_MEMORY=2g, so each staging runner is 2 GB
+    // whatever else is on the machine), has five companies, and has its server and database at their 3 GB and 1 GB defaults.
+    // Staging alone is then 5 x 2 + 3 + 1 = 14 GB of a machine that keeps part of its memory back, before production's runner.
+    const h = host();
+    h.addFixed("boss-man-server-1", 0);
+    h.addFixed("boss-man-db-1", 0);
+    h.addFixed("boss-man-staging-server-1", 3 * GIB);
+    h.addFixed("boss-man-staging-db-1", 1 * GIB);
+    const stagingCompanies = Object.fromEntries(["s1", "s2", "s3", "s4", "s5"].map((s) => [s, { agents: 2, checks: false }]));
+    const prod = launcher(config(undefined, 16, { a: { agents: 4, checks: true } }), h.docker);
+    const staging = launcher(config("staging", 16, stagingCompanies, 2 * GIB), h.docker);
+    for (const slug of Object.keys(stagingCompanies)) await staging.put(slug, TOKEN);
+    await prod.put("a", TOKEN);
+    const budget = (await prod.checks()).budget!;
+    const names = budget.others.map((o) => o.name).sort();
+    // Staging's server, database and every staging runner are counted, by container name, so the server's over-the-machine card
+    // (runnerMemoryOverText lists every entry of `others`) names them.
+    expect(names).toEqual(["boss-man-staging-db-1", "boss-man-staging-runner-s1", "boss-man-staging-runner-s2", "boss-man-staging-runner-s3", "boss-man-staging-runner-s4", "boss-man-staging-runner-s5", "boss-man-staging-server-1"]);
+    expect(budget.otherLimitedBytes).toBe((5 * 2 + 3 + 1) * GIB);
+    expect(budget.others.filter((o) => o.name.startsWith("boss-man-staging-runner-")).every((o) => o.memoryBytes === 2 * GIB)).toBe(true);
+    // Production's unlimited server and database are listed as running with no limit, not counted.
+    expect(budget.unlimited).toEqual(["boss-man-db-1", "boss-man-server-1"]);
+    expect(budget.over).toBe(true);
+    // Production's own runner is squeezed to the floor, not to nothing.
+    expect(budget.runnersBytes).toBeGreaterThanOrEqual(GIB);
+    expect(budget.runnersBytes + budget.otherLimitedBytes).toBeGreaterThan(budget.hostBytes - budget.reserveBytes);
+  });
 });

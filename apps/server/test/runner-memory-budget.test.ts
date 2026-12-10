@@ -108,6 +108,32 @@ describe("runner memory over the machine", () => {
     expect(runnerMemoryOverText(over)).not.toMatch(/December|8 Dec/);
   });
 
+  it("names the staging stack's server, database and runners when staging takes the host over (BOS-4038)", () => {
+    // The launcher lists each container by name with its limit (apps/launcher/test/two-installs-settle.test.ts builds this same
+    // list from a real two-install host); the card text must show every one so the owner sees who holds the memory.
+    const staging: LauncherBudget = {
+      hostBytes: 16 * GB,
+      reserveBytes: 2 * GB,
+      otherLimitedBytes: 14 * GB,
+      others: [
+        { name: "boss-man-staging-server-1", memoryBytes: 3 * GB },
+        { name: "boss-man-staging-db-1", memoryBytes: 1 * GB },
+        ...["s1", "s2", "s3", "s4", "s5"].map((s) => ({ name: `boss-man-staging-runner-${s}`, memoryBytes: 2 * GB })),
+      ],
+      unlimited: [],
+      budgetBytes: 0,
+      needBytes: 8 * GB,
+      runnersBytes: 1 * GB,
+      scaled: true,
+      over: true,
+    };
+    const q = runnerMemoryOverText(staging);
+    expect(q).toContain("boss-man-staging-server-1 3 GB");
+    expect(q).toContain("boss-man-staging-db-1 1 GB");
+    for (const s of ["s1", "s2", "s3", "s4", "s5"]) expect(q).toContain(`boss-man-staging-runner-${s} 2 GB`);
+    expect(q).toContain("plus other containers 14 GB, against 14 GB once 2 GB is kept");
+  });
+
   it("counts runners still on their old, larger limits, and this launcher's guards with the other containers (infra review)", () => {
     const q = runnerMemoryOverText({ ...over, runnersBytes: 20 * GB, actualRunnersBytes: 75 * GB, guardBytes: 0.25 * GB });
     expect(q).toContain("Boss Man's runners 75 GB (some runners still have the larger limits they were made with; they get their share at their next restart) plus other containers 14.3 GB");

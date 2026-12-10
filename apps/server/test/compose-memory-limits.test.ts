@@ -9,7 +9,7 @@ const parse = (text: string) => parseYaml(text, { merge: true, logLevel: "error"
 
 // BOS-395: a container with no memory limit can take the whole host (BOS-392). Keep the limits in compose.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-type Service = { cpu_shares?: number; mem_limit?: string | number; oom_score_adj?: number; profiles?: string[]; command?: string[] };
+type Service = { cpu_shares?: number; mem_limit?: string | number; memswap_limit?: string | number; oom_score_adj?: number; profiles?: string[]; command?: string[] };
 const services = (file: string): Record<string, Service> => parse(readFileSync(path.join(root, file), "utf8")).services;
 // Build-only or parked services that never run a process of their own.
 const NOT_RUN = new Set(["netguard"]);
@@ -112,6 +112,9 @@ describe("compose memory limits", () => {
     const runner = parse(readFileSync(path.join(root, "docker-compose.yml"), "utf8"))["x-runner"];
     expect(String(stg.server!.mem_limit)).toBe("${BOSSMAN_SERVER_MEMORY:-3g}");
     expect(String(stg.db!.mem_limit)).toBe("${BOSSMAN_DB_MEMORY:-1g}");
+    // No swap on top of the limit (the docs promise a restart, not a slowdown): memswap_limit follows mem_limit, as the runners' does.
+    expect(String(stg.server!.memswap_limit)).toBe("${BOSSMAN_SERVER_MEMORY:-3g}");
+    expect(String(stg.db!.memswap_limit)).toBe("${BOSSMAN_DB_MEMORY:-1g}");
     for (const [n, s] of [["server", stg.server], ["db", stg.db]] as const) {
       expect(s!.oom_score_adj, n).toBeGreaterThan(0);
       // Killed after the runners (the launcher remakes those) but long before production's protected server and database.
