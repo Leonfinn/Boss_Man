@@ -227,13 +227,15 @@ export type WatchEndTicket = {
 };
 
 /**
- * BOS-3949: the watch end the Board's Watching column uses (BOS-3119), shared by the Board payload (work.ts)
+ * BOS-3949 / BOS-4030: the watch end the Board's Watching column uses (BOS-3119), shared by the Board payload (work.ts)
  * and the tickets tool (mcp.ts) so the two can't disagree. A merged ticket uses its own watchEndsAt; a split-out
- * check ticket uses its merged build's watchEndsAt; anything else has no watch end (endsAt: null). `explicit` is
- * true when the date came from a recorded watchUntil, false when it fell back to the 14-day default or is null.
+ * check ticket whose build has merged uses its own watchUntil if set (matching eventCheckEndSweep), else its merged
+ * build's watchEndsAt; anything else has no watch end (endsAt: null). `explicit` is true when the date came from a
+ * recorded watchUntil, false when it fell back to the 14-day default or is null.
  */
 export function boardWatchEnd(t: WatchEndTicket, parent?: WatchEndTicket | null): { endsAt: Date | null; explicit: boolean } {
-  const src = t.mergeCommit ? t : parent?.mergeCommit ? parent : null;
-  if (!src) return { endsAt: null, explicit: false };
-  return { endsAt: watchEndsAt(src), explicit: !!src.watchUntil };
+  if (t.mergeCommit) return { endsAt: watchEndsAt(t), explicit: !!t.watchUntil };
+  if (!parent?.mergeCommit) return { endsAt: null, explicit: false };
+  if (t.watchUntil) return { endsAt: new Date(t.watchUntil), explicit: true };
+  return { endsAt: watchEndsAt(parent), explicit: !!parent.watchUntil };
 }
