@@ -1573,8 +1573,15 @@
     {
       "idx": 243,
       "version": "7",
-      "when": 1796734084995,
-      "tag": "0243_cost_events_keep_deleted_company",
+      "when": 1796731116809,
+      "tag": "0243_remerge_pending_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 244,
+      "version": "7",
+      "when": 1796941553175,
+      "tag": "0244_cost_events_keep_deleted_company",
       "breakpoints": true
     }
   ]

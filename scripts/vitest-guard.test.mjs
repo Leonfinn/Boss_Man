@@ -4,7 +4,25 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { LIGHT_MAX_FILES, LIGHT_NEED_BYTES, REFUSAL, decide, lightBlocker, parseArgs, slotCommand } from "./vitest-guard.mjs";
+import {
+  LIGHT_LIMIT_SHARE,
+  LIGHT_MARGIN_BYTES,
+  LIGHT_MAX_FILES,
+  LIGHT_MAX_NEED_BYTES,
+  LIGHT_MIN_NEED_BYTES,
+  LIGHT_NEED_BYTES,
+  LIGHT_RUN_PEAK_BYTES,
+  REFUSAL,
+  cgroupMemoryLimit,
+  decide,
+  lightBlocker,
+  lightNeedBytes,
+  memoryLimitBytes,
+  parseArgs,
+  slotCommand,
+} from "./vitest-guard.mjs";
+
+const GB = 1024 ** 3;
 
 const agent = { CLAUDECODE: "1" };
 
@@ -103,8 +121,44 @@ test("lightBlocker: only a one-off run of 1 to 3 existing test files takes the q
   assert.match(lb(["run", "--maxWorkers=4", "test/a.test.ts"]), /worker count/);
 });
 
+test("cgroupMemoryLimit and memoryLimitBytes read cgroup v2/v1 limits and fall back to host RAM", () => {
+  const fs = (files = {}) => (p) => files[p];
+  assert.equal(cgroupMemoryLimit(fs()), undefined);
+  assert.equal(cgroupMemoryLimit(fs({ "/sys/fs/cgroup/memory.max": "max\n" })), undefined);
+  assert.equal(cgroupMemoryLimit(fs({ "/sys/fs/cgroup/memory.max": "0\n" })), undefined);
+  assert.equal(cgroupMemoryLimit(fs({ "/sys/fs/cgroup/memory.max": `${9 * GB}\n` })), 9 * GB);
+  assert.equal(cgroupMemoryLimit(fs({ "/sys/fs/cgroup/memory/memory.limit_in_bytes": `${12 * GB}\n` })), 12 * GB);
+  assert.equal(cgroupMemoryLimit(fs({ "/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n" })), undefined);
+
+  assert.equal(memoryLimitBytes({ BOSSMAN_CHECK_MEMORY_LIMIT: String(9 * GB) }, fs(), () => 40 * GB), 9 * GB);
+  assert.equal(memoryLimitBytes({ BOSSMAN_CHECK_MEMORY_LIMIT: "0" }, fs({ "/sys/fs/cgroup/memory.max": `${9 * GB}\n` }), () => 40 * GB), 9 * GB);
+  assert.equal(memoryLimitBytes({}, fs({ "/sys/fs/cgroup/memory.max": `${9 * GB}\n` }), () => 40 * GB), 9 * GB);
+  assert.equal(memoryLimitBytes({}, fs({ "/sys/fs/cgroup/memory.max": "max\n" }), () => 16 * GB), 16 * GB);
+});
+
+test("lightNeedBytes sizes from the runner's limit, floored at peak + margin and capped at 6.5 GB", () => {
+  assert.equal(LIGHT_MIN_NEED_BYTES, LIGHT_RUN_PEAK_BYTES + LIGHT_MARGIN_BYTES);
+  assert.equal(LIGHT_MIN_NEED_BYTES, 2 * GB);
+  assert.equal(LIGHT_MAX_NEED_BYTES, 6.5 * GB);
+  assert.equal(LIGHT_NEED_BYTES, LIGHT_MAX_NEED_BYTES);
+
+  // Small runners (4 GiB, 9 GiB): never drop below one run's peak + margin, and 9 GiB opens at 2 GiB free.
+  assert.equal(lightNeedBytes(4 * GB), LIGHT_MIN_NEED_BYTES);
+  assert.equal(lightNeedBytes(9 * GB), LIGHT_MIN_NEED_BYTES);
+  assert.ok(2 * GB >= lightNeedBytes(9 * GB), "9 GiB runner with 2 GiB free must open the quick lane");
+
+  // Medium runners scale with LIGHT_LIMIT_SHARE of the runner's limit.
+  assert.equal(lightNeedBytes(16 * GB), Math.round(16 * GB * LIGHT_LIMIT_SHARE));
+  assert.equal(lightNeedBytes(25 * GB), Math.round(25 * GB * LIGHT_LIMIT_SHARE));
+
+  // Large or unknown runners cap at LIGHT_MAX_NEED_BYTES (one run + a full check's peak).
+  assert.equal(lightNeedBytes(40 * GB), LIGHT_MAX_NEED_BYTES);
+  assert.equal(lightNeedBytes(undefined), LIGHT_MAX_NEED_BYTES);
+  assert.equal(lightNeedBytes(0), LIGHT_MAX_NEED_BYTES);
+});
+
 // The quick lane end to end: a stub "vitest" in a package folder with a real test file. Places and the check line use private locks.
-test("guardVitest: a one-file run goes at once with one worker; low memory or busy places send it to the line, saying why", async () => {
+test("guardVitest: a one-file run sizes its memory threshold from the runner's limit; low memory or busy places send it to the line, saying why", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vg-"));
   const holders = [];
   try {
@@ -119,7 +173,7 @@ test("guardVitest: a one-file run goes at once with one worker; low memory or bu
     );
     const lock = join(dir, "lock");
     const base = { ...agent, CHECK_ALL_LOCK: lock, CHECK_ALL_PAIR_PROOF: join(dir, "proof"), BOSSMAN_CHECK_STORE: "off" };
-    const plenty = String(LIGHT_NEED_BYTES + 1024 ** 3);
+    const plenty = String(LIGHT_NEED_BYTES + GB);
     const run = (env) =>
       new Promise((done) => {
         const c = spawn(process.execPath, [stub, "run", "test/a.test.ts"], { cwd: pkg, env: { PATH: process.env.PATH, ...env } });
@@ -130,17 +184,69 @@ test("guardVitest: a one-file run goes at once with one worker; low memory or bu
         c.on("close", (status) => done({ status, stdout, stderr }));
       });
 
-    // Room on the runner: runs straight away in a quick place, one worker, not through check-all.
-    const quick = await run({ ...base, BOSSMAN_CHECK_FREE_MEMORY: plenty });
-    assert.equal(quick.status, 0, quick.stdout + quick.stderr);
-    assert.match(quick.stdout, /RAN run test\/a\.test\.ts workers=1 light=1 child=-/);
-    assert.ok(!quick.stderr.includes("check line"), quick.stderr);
+    // 9 GiB runner with 2 GiB free: runs straight away in a quick place, one worker, not through check-all (BOS-4045).
+    const smallOk = await run({ ...base, BOSSMAN_CHECK_MEMORY_LIMIT: String(9 * GB), BOSSMAN_CHECK_FREE_MEMORY: String(2 * GB) });
+    assert.equal(smallOk.status, 0, smallOk.stdout + smallOk.stderr);
+    assert.match(smallOk.stdout, /RAN run test\/a\.test\.ts workers=1 light=1 child=-/);
+    assert.ok(!smallOk.stderr.includes("check line"), smallOk.stderr);
 
-    // Too little free memory: the line, with the reason first.
-    const low = await run({ ...base, BOSSMAN_CHECK_FREE_MEMORY: String(1024 ** 3) });
-    assert.equal(low.status, 0, low.stdout + low.stderr);
-    assert.match(low.stdout, /RAN run test\/a\.test\.ts workers=- light=- child=1/);
-    assert.match(low.stderr, /because the runner has 1\.0 GB free and a quick run needs 6\.5 GB/);
+    // 9 GiB runner below one run's measured peak + margin (1.9 GiB free): still waits in the check line so it never OOMs.
+    const smallTight = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(9 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(Math.round(1.9 * GB)),
+    });
+    assert.equal(smallTight.status, 0, smallTight.stdout + smallTight.stderr);
+    assert.match(smallTight.stdout, /RAN run test\/a\.test\.ts workers=- light=- child=1/);
+    assert.match(smallTight.stderr, /because the runner has 1\.9 GB free and a quick run needs 2\.0 GB \(one run's 1\.5 GB peak plus 0\.5 GB margin\)/);
+
+    // Very small (4 GiB) runner with 1.5 GiB free: floor still holds, so it waits rather than pushing the runner OOM.
+    const tinyTight = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(4 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(Math.round(1.5 * GB)),
+    });
+    assert.equal(tinyTight.status, 0, tinyTight.stdout + tinyTight.stderr);
+    assert.match(tinyTight.stdout, /RAN run test\/a\.test\.ts workers=- light=- child=1/);
+    assert.match(tinyTight.stderr, /because the runner has 1\.5 GB free and a quick run needs 2\.0 GB/);
+
+    // 25 GiB runner: needs 5.0 GB (20% of limit); 4.5 GB waits, 5.0 GB runs at once.
+    const medLow = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(25 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(Math.round(4.5 * GB)),
+    });
+    assert.equal(medLow.status, 0, medLow.stdout + medLow.stderr);
+    assert.match(medLow.stdout, /RAN run test\/a\.test\.ts workers=- light=- child=1/);
+    assert.match(medLow.stderr, /because the runner has 4\.5 GB free and a quick run needs 5\.0 GB \(20% of the runner's 25\.0 GB limit/);
+
+    const medOk = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(25 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(5 * GB),
+    });
+    assert.equal(medOk.status, 0, medOk.stdout + medOk.stderr);
+    assert.match(medOk.stdout, /RAN run test\/a\.test\.ts workers=1 light=1 child=-/);
+    assert.ok(!medOk.stderr.includes("check line"), medOk.stderr);
+
+    // 40 GiB runner: capped at 6.5 GB; 4.0 GB waits, 7.5 GB runs at once.
+    const bigLow = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(40 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(4 * GB),
+    });
+    assert.equal(bigLow.status, 0, bigLow.stdout + bigLow.stderr);
+    assert.match(bigLow.stdout, /RAN run test\/a\.test\.ts workers=- light=- child=1/);
+    assert.match(bigLow.stderr, /because the runner has 4\.0 GB free and a quick run needs 6\.5 GB/);
+
+    const bigOk = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(40 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: plenty,
+    });
+    assert.equal(bigOk.status, 0, bigOk.stdout + bigOk.stderr);
+    assert.match(bigOk.stdout, /RAN run test\/a\.test\.ts workers=1 light=1 child=-/);
+    assert.ok(!bigOk.stderr.includes("check line"), bigOk.stderr);
 
     // Both places held by other runs: it says it is waiting, then goes to the line after the (shortened) wait.
     for (const k of [1, 2]) {
@@ -155,7 +261,12 @@ test("guardVitest: a one-file run goes at once with one worker; low memory or bu
       assert.ok(Date.now() < deadline, "the holders never took both places");
       await new Promise((r) => setTimeout(r, 50));
     }
-    const busy = await run({ ...base, BOSSMAN_CHECK_FREE_MEMORY: plenty, BOSSMAN_VITEST_LIGHT_WAIT: "0" });
+    const busy = await run({
+      ...base,
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(40 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: plenty,
+      BOSSMAN_VITEST_LIGHT_WAIT: "0",
+    });
     assert.equal(busy.status, 0, busy.stdout + busy.stderr);
     assert.match(busy.stdout, /child=1/);
     assert.match(busy.stderr, /because both quick-run places stayed busy/);

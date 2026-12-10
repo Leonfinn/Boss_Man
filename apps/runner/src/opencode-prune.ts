@@ -29,6 +29,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { BASE_ENV_KEYS } from "./session-manager.js";
 
 export interface OpencodePruneOptions {
@@ -270,10 +271,12 @@ function databaseFile(dataHome: string, agentsRoot: string | null | undefined): 
 }
 
 /** OpenCode gets only the base environment (no runner token or other settings), pointed at one database. */
-function opencodeEnvFor(base: NodeJS.ProcessEnv, dataHome: string): NodeJS.ProcessEnv {
+function opencodeEnvFor(base: NodeJS.ProcessEnv, dataHome: string, configHome: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const k of BASE_ENV_KEYS) if (base[k] !== undefined) env[k] = base[k];
-  return { ...env, XDG_DATA_HOME: dataHome, OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" };
+  // BOS-4044: the runner's own ~/.config/opencode is fresh after every rebuild, and any OpenCode command that loads its config
+  // there would run the 3 to 8+ GB plugin install. A closed folder of the runner's own state is used instead.
+  return { ...env, XDG_DATA_HOME: dataHome, XDG_CONFIG_HOME: configHome, OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" };
 }
 
 interface BackupMarker {
@@ -382,6 +385,17 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { recursive: true, mode: 0o700 });
   expireBackups(backupDir, opts.backupKeepDays ?? DEFAULT_BACKUP_KEEP_DAYS, now, log);
+  // Closed once per pass (it is safe to repeat). Starting OpenCode unprepared is the outage, so a failure ends the pass.
+  const configHome = path.join(opts.stateDir, "config");
+  try {
+    mkdirSync(configHome, { recursive: true, mode: 0o700 });
+    const closed = prepareOpencodeConfigHome(configHome);
+    if (!closed.closed) log("OpenCode session prune: OpenCode's config folder could not be made read-only (the runner runs as root): its start may install its plugin and use 3 GB or more.");
+  } catch (err) {
+    log(`OpenCode session prune: nothing is deleted this pass: OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err).slice(0, 300)}`);
+    result.failed++;
+    return result;
+  }
 
   for (const dataHome of opts.dataHomes) {
     const db = databaseFile(dataHome, opts.agentsRoot);
@@ -392,7 +406,7 @@ export async function pruneOpencodeSessions(opts: OpencodePruneOptions): Promise
       result.failed++;
       continue;
     }
-    const env = opencodeEnvFor(opts.env ?? process.env, dataHome);
+    const env = opencodeEnvFor(opts.env ?? process.env, dataHome, configHome);
     const active = new Set(opts.activeSessionIds?.() ?? []);
     // The cutoff is a number we built, so the query has nothing from outside in it.
     const query = `select id from session where time_updated < ${cutoff} order by time_updated limit ${batch + active.size}`;

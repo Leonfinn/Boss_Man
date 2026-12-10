@@ -145,7 +145,8 @@ export const OWNER_CONTROLS = {
   Config: ["Re-detect", "Refresh brief", "Write brief", "Archive", "Unarchive"],
   // Each project is a collapsed row; "Edit settings" opens its form and "Hide settings" folds it away (BOS-1876).
   // "Download CSV" saves the active projects' figures in the chosen sort (BOS-2502).
-  Projects: ["Open …", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV"],
+  // "Refresh" reloads the one-time cost correction's read-only figures (BOS-3415).
+  Projects: ["Open …", "Unarchive", "Saving", "Re-detect", "Check now", "Edit settings", "Hide settings", "Download CSV", "Refresh"],
   // "Copy link" in the header says "Copied" for a moment after a copy (BOS-2233).
   Run: ["Send after this turn", "Interrupt and send", "Stop run", "Copy link", "Copied", "Download", "Preparing", "Previous", "Next"],
   // The Runs page's emergency stop: every run going now, in every company (BOS-837).
@@ -157,7 +158,8 @@ export const OWNER_CONTROLS = {
   // The Merge queue page's two views (BOS-1174).
   // Below three recently finished checks, "Show N more" opens the rest (BOS-1239).
   // BOS-2473: Merge history's CSV of the rows shown.
-  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV"],
+  // BOS-3944: the one search box at the top, and its "Clear it" when nothing matches.
+  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV", "Clear it"],
   Roadmap: [
     "Save", "Delete", "Add a milestone", "Add", "Cancel", "Mark done", "Remove", "Reopen", "Add objective", "Milestones", "Change", "Download CSV",
     // BOS-2581: the "CEO manages at risk" switch on a milestone, and for all of a company's milestones.
