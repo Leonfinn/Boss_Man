@@ -13,6 +13,7 @@ import type { Db } from "../db/client.js";
 import { companies, meaningEmbeddings, ownerChatMessages, ticketMessages, tickets } from "../db/schema.js";
 import type { Embedder, SemanticHit } from "./wiki-semantic.js";
 import { stripCodeNotes } from "./reply-notes.js";
+import { safeLoop } from "../background.js";
 
 /** How long a meaning search waits for the provider before callers use word search alone. */
 export const TICKET_MEANING_TIMEOUT_MS = 3000;
@@ -82,9 +83,11 @@ export async function embedMissingMeaning(db: Db, companyId: string, e: Embedder
   return rows.length;
 }
 
-/** Keeps the embeddings current for every company with the box ticked: each pass embeds what is new or changed, a batch at a time. */
+/**
+ * Keeps the embeddings current for every company with the box ticked: each pass embeds what is new or changed, a batch at a time.
+ * An error reading the company list (the database timing out) is logged and backed off by safeLoop, never left to end the process (BOS-4031).
+ */
 export function ticketMeaningEmbedLoop(db: Db, deps: { companies: () => Promise<string[]>; embedder: (companyId: string) => Promise<Embedder | null>; intervalMs?: number; log?: (m: string) => void }) {
-  let busy: Promise<void> | null = null;
   const pass = async () => {
     for (const companyId of await deps.companies()) {
       const e = await deps.embedder(companyId).catch(() => null);
@@ -96,11 +99,8 @@ export function ticketMeaningEmbedLoop(db: Db, deps: { companies: () => Promise<
       }
     }
   };
-  const run = () => (busy ??= pass().finally(() => (busy = null)));
   // shortcut: an in-process timer; a restart just starts it again and the next pass catches up.
-  const timer = setInterval(() => void run(), deps.intervalMs ?? 120_000);
-  timer.unref();
-  return { run, stop: () => clearInterval(timer), drain: async () => void (await busy) };
+  return safeLoop({ name: "ticket meaning embeddings", everyMs: deps.intervalMs ?? 120_000, run: pass, onError: (err, name, wait) => deps.log?.(`${name}: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`) });
 }
 
 export type MeaningTicket = { id: string; ref: string | null; title: string; state: string; merged: boolean; live: boolean; score: number };

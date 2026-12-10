@@ -88,4 +88,18 @@ describe("the owner's sign-off card in a project with no code repo (BOS-4017)", 
     expect((await c.req("POST", `/api/tickets/${t.id}/approve-merge`)).statusCode).toBe(200);
     expect((await c.rowOf(t.id)).systemState).toBe("done");
   });
+
+  it("a default sign-off card (a reviewer's approval under the owner-signoff policy) also says Approve, not merge", async () => {
+    const c = await setup();
+    // A no-repo ticket with no wording given: raiseSignoffCard reads the project and picks the words itself.
+    const t = await c.ticketNoReviewer(c.noRepo.id);
+    const { raiseSignoffCard } = await import("../src/services/signoff.js");
+    const row = await c.rowOf(t.id);
+    expect(await raiseSignoffCard(c.db, row, { reviewer: "Parsley", reviewerAgentId: null, head: null })).toBeTruthy();
+    const card = await c.openCard(t.id);
+    expect(card.options).toEqual([APPROVE_WORK, "Send it back"]);
+    expect(card.recommendedOption).toBe(APPROVE_WORK);
+    expect(card.question).toMatch(/^Approve this work\? /);
+    expect(card.question).not.toContain("Merge");
+  });
 });

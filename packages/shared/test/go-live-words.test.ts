@@ -93,6 +93,22 @@ describe("boardWatchEnd (BOS-3949)", () => {
     expect(boardWatchEnd({ mergeCommit: null }, { mergeCommit: null, watchUntil: "2026-12-22T00:00:00.000Z" })).toEqual({ endsAt: null, explicit: false });
     expect(boardWatchEnd({ mergeCommit: sha, watchUntil: null, liveAt: null, mergedAt: null })).toEqual({ endsAt: null, explicit: false });
   });
+
+  it("prefers a split-out check ticket's own watchUntil over its merged parent's date (BOS-4030)", () => {
+    const parent = { mergeCommit: sha, watchUntil: "2026-12-27T00:00:00.000Z", liveAt: "2026-12-01T00:00:00.000Z" };
+    const own = boardWatchEnd({ mergeCommit: null, watchUntil: "2026-12-10T12:00:00.000Z" }, parent);
+    expect(own.endsAt?.toISOString()).toBe("2026-12-10T12:00:00.000Z");
+    expect(own.explicit).toBe(true);
+
+    // Also when the merged parent only has a default end date.
+    const parentDefault = { mergeCommit: sha, watchUntil: null, liveAt: "2026-12-01T00:00:00.000Z" };
+    const ownOverDefault = boardWatchEnd({ mergeCommit: null, watchUntil: "2026-12-10T12:00:00.000Z" }, parentDefault);
+    expect(ownOverDefault.endsAt?.toISOString()).toBe("2026-12-10T12:00:00.000Z");
+    expect(ownOverDefault.explicit).toBe(true);
+
+    // Unmerged parent still yields no watch end even if the check has a watchUntil.
+    expect(boardWatchEnd({ mergeCommit: null, watchUntil: "2026-12-10T12:00:00.000Z" }, { mergeCommit: null, watchUntil: "2026-12-27T00:00:00.000Z" })).toEqual({ endsAt: null, explicit: false });
+  });
 });
 
 describe("touchesRunnerCode (BOS-1693)", () => {
