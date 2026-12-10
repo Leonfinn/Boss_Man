@@ -105,6 +105,11 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
 };
 
 export class MergeTrain {
@@ -248,6 +253,7 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
     };
   }
 
