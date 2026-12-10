@@ -232,6 +232,14 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bapproved,? merging\b/i,
   },
   {
+    // BOS-3711: the Board lane word for approved work that is merging now OR held behind another merge — a blocker's
+    // label names this ("waits on BOS-10 (approved, waiting to merge)"), so it is explained like the other review words.
+    id: "approved-waiting-to-merge",
+    term: "Approved, waiting to merge",
+    meaning: "The reviewers passed the work and it is on its way into the code, or held until something it waits on goes in first. Either way it merges by itself and needs nothing from you.",
+    pattern: /\bapproved,? waiting to merge\b/i,
+  },
+  {
     // BOS-3711: an approved change held from merging until what it waits on goes in.
     id: "passed-held",
     term: "Passed, held",
