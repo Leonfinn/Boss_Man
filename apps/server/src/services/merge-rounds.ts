@@ -500,7 +500,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     )));
   }
   /**
-   * Merge train (BOS-1366, DR-059): seated in line order with up to one member per check slot, prepared on main plus the
+   * Merge train (BOS-1366, DR-059): seated in line order with up to one member still needing a check per check slot (BOS-4015:
+   * a member whose check passed and only waits on GitHub CI or the member ahead frees its seat), prepared on main plus the
    * members ahead, checked, and landed only as the head, with finish's expectBase = the base it was prepared on. The runner
    * refuses any other push, so a wrong train costs checks, never main. Notes on the rules:
    * - a stacked prepare that isn't clean (a clash with a member ahead that may never land) is not sent back: the ticket
