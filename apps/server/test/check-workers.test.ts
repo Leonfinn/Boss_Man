@@ -48,11 +48,18 @@ async function setup(opts: { runnerSlots?: number; graceMs?: number } = {}) {
     // BOS-1436: the runner "packs" at once; the code itself is covered in check-bundles.test.ts.
     bundles: { store: { remove: (id) => void removed.push(id), sweep: () => [] }, canPack: () => true, pack: async () => ({ sha256: "f".repeat(64), bytes: 1, mainRef: "refs/remotes/origin/main", mainCommit: COMMIT, empty: false }) },
   });
-  // A worker's job starts once its code is packed, after pump returns: every call here waits for that too.
+  // A worker's job starts once its code is packed, after pump returns: every async call here waits for that too.
+  // Synchronous readers (like idleSlots) return their value directly so runtime behavior matches `typeof dispatcher`.
   const d = new Proxy(dispatcher, {
     get: (t, k) => {
       const v = (t as Record<string | symbol, unknown>)[k];
-      return typeof v === "function" && k !== "settled" ? async (...a: unknown[]) => { const r = await (v as (...x: unknown[]) => unknown)(...a); await t.settled(); return r; } : v;
+      if (typeof v !== "function" || k === "settled") return v;
+      return (...a: unknown[]) => {
+        const r = (v as (...x: unknown[]) => unknown)(...a);
+        return r && typeof (r as PromiseLike<unknown>).then === "function"
+          ? Promise.resolve(r).then(async (out) => (await t.settled(), out))
+          : r;
+      };
     },
   }) as typeof dispatcher;
   const q = checkQueue(db);
