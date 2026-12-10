@@ -45,13 +45,13 @@ Nothing is lost by answering late. When a card is no longer needed, it leaves yo
 
 A permission card asks whether an agent may run a command. It says in plain words what the command does and why the agent wants it. The buttons include **Allow once** and **Deny**.
 
-If you will be away, you can stop the same card coming back: choose **Always allow this exact command**, where it is offered, or add a rule under **Settings > Permissions**. See [Permissions](/guides/permissions).
+If you will be away, you can stop the same card coming back: choose **Always allow this exact command**, where it is offered, or add a rule under **Settings → Permissions**. See [Permissions](/guides/permissions).
 
 ## Cards on your phone
 
 Boss Man can send cards to your phone through ntfy, a free notification app. You need Tailscale and ntfy set up first: see [Phone notifications](/guides/phone-notifications).
 
-Then open **Settings > Notifications** and find **Send to my phone**:
+Then open **Settings → Notifications** and find **Send to my phone**:
 
 - **Urgent only (default)** sends only urgent cards. Permission cards, plans and hires stay on the Decisions page.
 - **All decisions** sends every card that needs you, including permission cards. Choose this if you want to answer permission cards while you are away.

@@ -186,6 +186,12 @@ export const ALERT_KINDS = {
   could_not_start: {
     topRung: "ceo",
   },
+  // scheduler.ts flagNoServingSource(): an agent's model fits none of the company's funding sources, so no run
+  // can be booked to the right account (BOS-3609). Closes once the agent runs OK again on a source that fits.
+  no_serving_source: {
+    topRung: "ceo",
+    clearWhen: (c) => (c.agents?.[0] ? [{ kind: "agentRanOk", agentId: c.agents[0] }] : []),
+  },
   // loop-guards.ts failure(): the same failure has come back three times.
   repeated_failure: {
     topRung: "ceo",

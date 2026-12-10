@@ -28,7 +28,7 @@ You tell the CEO what you want. It works out the tasks, gives them to the right 
 - **High and critical work.** You approve the plan before the work starts, and you sign the work off before it counts as done.
 - **Spending past your limits.** When a spending limit you set is reached, a card on Decisions asks you whether to raise it. See [What agents cost](/guides/what-agents-cost).
 
-By default, the CEO can change an agent's instructions without asking. You get a note each time, and you can undo it in **Agents**, then the agent, then **History**. To have those wait for you too, open **Settings > Team and CEO**, find **What the CEO can do without asking**, and choose **Hires, model and instruction changes wait**.
+By default, the CEO can change an agent's instructions without asking. You get a note each time, and you can undo it in **Agents**, then the agent, then **History**. To have those wait for you too, open **Settings → Team and CEO**, find **What the CEO can do without asking**, and choose **Hires, model and instruction changes wait**.
 
 ## How to talk to it
 
@@ -40,10 +40,10 @@ By default, the CEO can change an agent's instructions without asking. You get a
 
 The CEO needs other agents to hand work to. There are two ways to get them:
 
-1. **Hire one yourself.** Open **Team > Agents** and choose **Hire**. Pick a ready-made role, such as Researcher or Writer, and give it a name. The steps are in [Your first company and task](/guides/first-company-and-ticket#hire-your-first-agent).
+1. **Hire one yourself.** Open **Team → Agents** and choose **Hire**. Pick a ready-made role, such as Researcher or Writer, and give it a name. The steps are in [Your first company and task](/guides/first-company-and-ticket#hire-your-first-agent).
 2. **Let the CEO propose it.** When work keeps waiting for someone with the right skills, the CEO proposes a hire. A card on Decisions shows the name, the role, the model, what pays for it and why. Choose **Hire** or **Don't hire**. The CEO can also propose a whole team on one card, and you tick the hires you want.
 
-To change a hire later, open **Team > Agents**, then the agent's **⋯** menu, and choose **Edit**.
+To change a hire later, open **Team → Agents**, then the agent's **⋯** menu, and choose **Edit**.
 
 ## Related
 

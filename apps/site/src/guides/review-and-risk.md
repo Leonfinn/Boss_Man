@@ -26,7 +26,7 @@ Most tasks are low or medium risk. The CEO and your other agents check those, an
 
 The CEO rates a task's risk when you leave **Risk** on "Let the CEO rate it". You can change the rating on the task page. A task with no rating counts as medium.
 
-This table is the starting point. To change who approves and who checks at each level, open **Settings > Reviews**. There you can also add extra checks, such as a security review.
+This table is the starting point. To change who approves and who checks at each level, open **Settings → Reviews**. There you can also add extra checks, such as a security review.
 
 ## What a review checks
 
