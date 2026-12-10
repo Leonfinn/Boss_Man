@@ -9,7 +9,7 @@ order: 15
 lead: You may have read the stories about AI agents that ran up a $47,000 bill, deleted a production database or claimed to have written tests that did not exist. This page takes the stories people have published and says, for each one, what Boss Man does about it, and where it does nothing yet.
 ---
 
-Each answer was checked against Boss Man's code on 21 November 2026. Boss Man is in beta and changes often, so if something here looks out of date, [tell us on GitHub](@repo/issues).
+Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is in beta and changes often, so if something here looks out of date, [tell us on GitHub](@repo/issues).
 
 ## At a glance
 
@@ -34,8 +34,8 @@ Each answer was checked against Boss Man's code on 21 November 2026. Boss Man is
 **What Boss Man does.**
 
 - **A cost cap per task.** Set it in the project's settings; a ticket can also have its own. When a ticket reaches its cap, Boss Man starts no new runs for it and sends you a card: raise the cap by half, or stop work on it. There is no cap until you set one.
-- **A monthly spend cap** per project. It counts pay-as-you-go spend. At the cap, no new runs start for that project until you raise it.
-- **Review loops stop.** If the same review finding comes back three times, or a ticket goes through more than three review rounds, Boss Man stops the ticket and asks what to do. The same failure three times in two hours is flagged too. See [when reviews go round in circles](/guides/reviews-and-merge-queue#when-reviews-go-round-in-circles).
+- **A monthly spend cap** per project. It counts pay-as-you-go spend. At the cap, no new runs start for that project, and a card offers to raise the cap by half or keep the project paused.
+- **Review loops stop.** If the same review finding comes back three times, or a ticket goes through more than three review rounds, Boss Man holds the ticket and the CEO decides: send it back anyway, or stop work on it. The same failure three times in two hours goes to the CEO too, and the agent is told to try another way. See [when reviews go round in circles](/guides/reviews-and-merge-queue#when-reviews-go-round-in-circles).
 - **You can see the loop.** Every run has a transcript you can read on its ticket, and the [watchdog](/guides/board-and-decisions#looks-stuck) marks a ticket **Looks stuck** when it stops moving.
 
 **Limits.** A cap stops new runs. A run already going finishes first.
@@ -100,9 +100,9 @@ Each answer was checked against Boss Man's code on 21 November 2026. Boss Man is
 
 **What Boss Man does.**
 
-- A run that goes quiet for 5 minutes is flagged (15 minutes while it is running a command). A **Stalled run** card goes to the Scrum Master or the CEO first, then to you, with **Keep waiting** or **Cancel run**.
-- An agent that has not posted on its ticket for 30 minutes is asked for a progress report.
-- The **Run time limit** in **Settings > Permissions** stops any run after the number of minutes you choose. It is off by default.
+- A run that goes quiet for 5 minutes is flagged (15 minutes while it is running a command). A **Stalled run** card goes to the Scrum Master, then the CEO, with **Keep waiting** or **Cancel run**. It does not come to you. After **Keep waiting**, it is asked again 30 minutes later if the run is still quiet.
+- A ticket that is ready or in progress, with no activity for 30 minutes and no run going, wakes its agent to carry on.
+- The **Run time limit** in **Settings > Team and CEO** stops any run after the number of minutes you choose. It is off by default. When it stops a run, a card lets you raise the limit.
 
 ## A stopped agent left processes behind
 
@@ -118,7 +118,7 @@ Each answer was checked against Boss Man's code on 21 November 2026. Boss Man is
 
 - Each ticket has its own copy of the code and its own branch.
 - Every merge is tried in a throwaway copy before it lands, and the project's checks run first. See [the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
-- The sign-off card warns you when an approved branch is likely to clash with another.
+- The sign-off card warns you when a branch clashes with one ahead of it in the merge line, so a sign-off now would likely be needed again.
 - Tickets can wait on other tickets, and **Hold new starts while this many merges are waiting** keeps new work back while merges pile up. It is off by default. See [in-progress limits](/guides/board-and-decisions#in-progress-limits).
 
 **Not covered yet.** Nothing checks, before work starts, whether several tickets should run in parallel at all. That is down to the CEO's planning and to you.
@@ -139,4 +139,4 @@ Each answer was checked against Boss Man's code on 21 November 2026. Boss Man is
 - It does not ask before ordinary commands, or before an agent reaches the public internet. The [network guard](/guides/permissions#who-is-asked) keeps agents off your home network.
 - Its reviewers are AI agents. Your sign-off is the human check, and by default it is only required for high and critical work.
 
-Ready to try it? Start with [Install Boss Man](/guides/install-boss-man), and read [Permissions and the CEO-first rule](/guides/permissions) before you give agents anything that matters.
+Ready to try it? Start with [Install Boss Man](/guides/install-boss-man), and read [Permissions: who is asked first](/guides/permissions#who-is-asked) before you give agents anything that matters.

@@ -14,8 +14,8 @@ export interface OwnerTerm {
   meaning: string;
   /** Matches the word in a screen's text. The render test uses it to find the word on a screen. */
   pattern: RegExp;
-  /** The glossary entry's link: the guide number and its section, when the glossary carries this term. */
-  glossary?: { guide: number; path: string };
+  /** The glossary entry's link: the guide's title (the link text; BOS-3791, never "Guide N") and its section, when the glossary carries this term. */
+  glossary?: { guide: string; path: string };
 }
 
 export const OWNER_TERM_MIN_CHARS = 20;
@@ -26,21 +26,21 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Points",
     meaning: "How big a ticket is: a number it is given when it is planned. A bigger number means more work. The Roadmap adds up the points still to do to forecast when a milestone finishes.",
     pattern: /\bpoints?\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "no-size",
     term: "No size",
     meaning: "A ticket nobody has given points yet. It adds nothing to the points left, so a forecast with unsized tickets is only as good as the sized ones.",
     pattern: /\bno size\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     id: "pace",
     term: "Pace",
     meaning: "How many points of a milestone were finished each week over the last 4 weeks. Boss Man uses it to guess when the rest will be finished.",
     pattern: /\bpace\b/i,
-    glossary: { guide: 1, path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
+    glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
     // BOS-2934: the Board's "Merged" lane, its card tag and the Dashboard strip count these apart from "watching".
@@ -168,6 +168,19 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Cached write",
     meaning: "Prompt text a run saves into the model's cache the first time, so later turns can read it back. It counts as tokens a run spends, beside input and output.",
     pattern: /\bcached write\b/i,
+  },
+  {
+    // BOS-3719: the read-only panel on the Projects page that shows the one-time correction of past cost figures.
+    id: "cost-correction",
+    term: "Cost correction",
+    meaning: "A one-time read-only page that shows how Boss Man fixed earlier cost figures that were worked out before it knew a model's real price. It changes nothing; it only shows the figures it saw and did.",
+    pattern: /\bcost correction\b/i,
+  },
+  {
+    id: "token-priced",
+    term: "Token-priced",
+    meaning: "A cost worked out from the tokens a run actually used at the model's price, rather than a rough estimate. Boss Man shows it beside the recorded figure so the two can be compared.",
+    pattern: /\btoken-priced\b/i,
   },
   {
     // BOS-3649: one place an agent can run at a time, on the Runs page and the Merge queue.
@@ -345,7 +358,7 @@ const knownWord = (w: string, branch: readonly BranchOwnerTerm[]): boolean => {
 export const ownerTermsIn = (text: string): OwnerTerm[] => OWNER_TERMS.filter((t) => t.pattern.test(text));
 
 /** The glossary line for a term, as it stands in apps/site/src/guides/glossary.md. */
-export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([Guide ${t.glossary.guide}](${t.glossary.path}))` : null);
+export const glossaryLine = (t: OwnerTerm): string | null => (t.glossary ? `- **${t.term}**: ${t.meaning} ([${t.glossary.guide}](${t.glossary.path}))` : null);
 
 // --- The "New words:" line on an approval of work that touches an owner screen ---
 

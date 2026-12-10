@@ -83,6 +83,30 @@ needs_runner() { # old new
 
 DRY=0 FORCE=0 RUNNER=auto YES=0 ROLLBACK=0 RECREATE=0 COMMIT=
 RESULT=running FROM="" TO="" BACKUP="" STARTED="" MESSAGE=""
+WATCH_MAINT_DEPLOY=""
+
+# Tell the host watchman (DR-020 Part H) to stand aside while a by-hand deploy.sh runs on a single-server host.
+# PID-bound and auto-expiring (1 hour), so a killed deploy never leaves the watchman paused.
+watch_maint_start() {
+  ((!DRY)) || return 0
+  local d="${BOSSMAN_DEPLOYER:-$BACKUP_DIR/deployer}"
+  local st_dir="$d/state"
+  [[ -d $st_dir && ! -L $st_dir && -w $st_dir ]] || return 0
+  local f="$st_dir/watch-maintenance.deploy" until_s
+  until_s=$(($(date -u +%s) + 3600))
+  if (
+    umask 077
+    printf 'pid=%s\nuntil=%s\nreason=deploy.sh\n' "$$" "$until_s" >"$f.tmp"
+    chmod 600 "$f.tmp"
+    mv -f "$f.tmp" "$f"
+  ) 2>/dev/null; then
+    WATCH_MAINT_DEPLOY="$f"
+  fi
+}
+watch_maint_clear() {
+  [[ -n $WATCH_MAINT_DEPLOY && -f $WATCH_MAINT_DEPLOY && ! -L $WATCH_MAINT_DEPLOY ]] || return 0
+  if grep -qx "pid=$$" "$WATCH_MAINT_DEPLOY" 2>/dev/null; then rm -f "$WATCH_MAINT_DEPLOY" 2>/dev/null || true; fi
+}
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 write_status() { # tmp + mv so a reader never sees half a file
@@ -94,6 +118,7 @@ write_status() { # tmp + mv so a reader never sees half a file
   mv "$tmp" "$STATUS_FILE"
 }
 on_exit() {
+  watch_maint_clear || true
   if [[ $RESULT == running ]]; then RESULT=failed; MESSAGE="${MESSAGE:-stopped by an error, see the output above}"; write_status || true; fi
 }
 
@@ -230,6 +255,7 @@ main() {
     die "This install updates the server through the host deployer, so this script cannot do it. To apply a change to the files that run Boss Man itself, or to go back to a single server, see section 9d of the guide \"Installing Boss Man on TrueNAS SCALE\"."
   fi
   STARTED="$(now)"; trap on_exit EXIT
+  watch_maint_start
   ((DRY)) && say "DRY RUN: nothing below is actually changed."
   ((ROLLBACK)) && { do_rollback; exit 0; }
 
