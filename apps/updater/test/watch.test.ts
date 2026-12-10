@@ -492,9 +492,11 @@ describe("updater watchman (BOS-4040)", () => {
       installLayout: 1,
     };
     t.fake.onStart = (name) => {
-      if (name === "updater-next") {
-        queueMicrotask(() => void gate.expecting?.run());
-      }
+      if (name !== "updater-next") return;
+      void (async () => {
+        for (let i = 0; i < 1000 && !gate.expecting; i++) await new Promise((r) => setImmediate(r));
+        await gate.expecting?.run().catch(() => undefined);
+      })();
     };
     const out = await selfUpdate({ cfg: t.cfg, docker: t.docker, state: t.state, gate }, release, null);
     expect(out).toBe("handed-over");
