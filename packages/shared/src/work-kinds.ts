@@ -79,6 +79,8 @@ export const WORK_KIND_ORDER = Object.keys(WORK_KINDS) as WorkKind[];
 export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   owner_chat: "chat",
   "woken by owner": "chat",
+  // BOS-3565: the CEO woken because its closed chat reply promised work no ticket backs; a follow-on of chat.
+  "unbacked promise": "chat",
   message: "colleagues",
   nudge: "colleagues",
   "ceo reply": "colleagues",
@@ -109,6 +111,8 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   chased: "stuck_watch",
   "parked by date again and again": "stuck_watch",
   "priority watch": "stuck_watch",
+  // The CEO told that a run keeps repeating the same call (run-repeat-watch.ts): a stuck-work alert.
+  "run repeating": "stuck_watch",
   "ticket moved off plan": "stuck_watch",
   "check due": "booked_checks",
   "ticket watch": "booked_checks",

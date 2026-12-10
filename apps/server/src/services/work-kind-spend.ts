@@ -19,13 +19,18 @@ type Row = { part: "count" | "cost" | "total_count" | "total_cost" | "all_cost" 
 
 export async function workKindSpendFor(db: Db, companyId: string, from: Date, to: Date): Promise<WorkKindSpend> {
   const result = (await db.execute(sql`
-    with r as materialized (
-      select runs.id,
-             coalesce(runs.origin, (select w.reason from wakes w where w.run_id = runs.id limit 1)) as reason,
-             runs.ticket_id is not null as on_ticket,
-             runs.funding_source_id as fs
+    with r0 as materialized (
+      select runs.id, runs.origin, runs.ticket_id is not null as on_ticket, runs.funding_source_id as fs
         from runs
        where runs.company_id = ${companyId} and runs.ended_at is not null and runs.started_at >= ${from} and runs.started_at < ${to}
+    ),
+    -- wakeReasonOf's fallback (the reason on a wake that started the run) as one join, not a sub-select per run: per run it
+    -- was 10,000 lookups on the hot-path budget's seed (112 ms of 137).
+    wr as (
+      select distinct on (w.run_id) w.run_id, w.reason from wakes w join r0 on r0.id = w.run_id where r0.origin is null order by w.run_id
+    ),
+    r as materialized (
+      select r0.id, coalesce(r0.origin, wr.reason) as reason, r0.on_ticket, r0.fs from r0 left join wr on wr.run_id = r0.id
     ),
     c as materialized (
       select ce.run_id, ce.funding_source_id, sum(ce.cost_micros) as micros, min(ce.occurred_at) as first_at
