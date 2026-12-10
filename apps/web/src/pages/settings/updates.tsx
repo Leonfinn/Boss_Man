@@ -274,9 +274,10 @@ export function ago(iso: string, now: number): string {
 
 /** The host's failure messages in plain words (BOS-1214). The raw text always stays under "What the host said". */
 export const PLAIN_REASONS: { match: RegExp; reason: string }[] = [
-  { match: /smoke test .*failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
-  { match: /did not come up as a standby/i, reason: "the update didn't start in time" },
-  { match: /migration (?:failed|stopped)|The migration failed/i, reason: "the database update failed and was undone; your data is unchanged" },
+  // BOS-3773: the host now words these three without "smoke test", "standby" or "migration"; the old words stay so history rows written before still map.
+  { match: /smoke test .*failed|its first check failed/i, reason: "the update failed its first check (the setup page didn't answer)" },
+  { match: /did not come up as a standby|didn't start within/i, reason: "the update didn't start in time" },
+  { match: /migration (?:failed|stopped)|The migration failed|database update failed and was undone/i, reason: "the database update failed and was undone; your data is unchanged" },
   { match: /^Rejected: the request file/i, reason: "the request was damaged and refused; nothing changed" },
   { match: /^Rolled back to /i, reason: "a check failed during the trial, so Boss Man switched back" },
 ];

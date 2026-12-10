@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
-import { runLabel, type RunOrigin } from "@boss-man/shared";
+import { runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
 import { api, NO_LIST_PRICE_CHECK, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
@@ -157,7 +157,7 @@ export function runsToCsv(rows: RunRow[], companies: Company[]): string {
 
 function RunTable({ rows, companies, finished }: { rows: RunRow[]; companies: Company[]; finished: boolean }) {
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={finished ? "Finished runs" : "Runs in progress"}>
       <table>
         <thead>
           <tr>
@@ -265,7 +265,7 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
     }
   };
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Waiting run starts">
       <table>
         <thead>
           <tr>
@@ -299,7 +299,7 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
                 {waitingFor(w.createdAt)}
                 {w.status === "deferred" && (
                   <div className="muted" style={{ fontSize: 13 }}>
-                    Held{w.statusReason ? `: ${w.statusReason}` : ""}
+                    Held{w.statusReason ? `: ${runHeldWords(w.statusReason)}` : ""}
                     {w.notBefore ? ` until ${when(w.notBefore)}` : ""}
                   </div>
                 )}
@@ -383,7 +383,7 @@ export function ReasonSummary({ rows, onPick }: { rows: ReasonRow[]; onPick: (re
     <details>
       <summary>Why runs started, last 7 days</summary>
       {rows.length ? (
-        <div className="table-wrap">
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Why runs started, last 7 days">
           <table>
             <thead>
               <tr>
@@ -617,7 +617,7 @@ export function Runs({ companies }: { companies: Company[] }) {
           </label>
           <label className="label" style={{ display: "flex", alignItems: "center", gap: 8 }}>
             Search by ticket
-            <input type="search" value={typed} maxLength={100} placeholder="BOS-2250 or words in the title" onChange={(e) => setTyped(e.target.value)} />
+            <input type="search" value={typed} maxLength={100} placeholder={`${(company ?? companies[0])?.ticketPrefix || "BOS"}-12 or words in the title`} onChange={(e) => setTyped(e.target.value)} />
           </label>
         </div>
         {shown?.length ? (

@@ -115,6 +115,15 @@ Test the webhook:
 
 `sent` only means the service accepted the request. Check that the alert really arrives.
 
+### Automatic crash recovery and phone alerts (watchman)
+
+The host deployer also checks every minute that Boss Man is answering on `/api/ready` (`WATCH_ENABLED=1` by default). If Boss Man stops answering for 3 consecutive minutes outside an update or trial window, the host saves diagnostic logs first (`$D/state/watch-evidence.log`, capped under 512 KiB across two rotated files), tries up to 2 automatic restarts (at most 3 in 24 hours), and sends one urgent phone alert within 6 minutes if Boss Man cannot recover (or immediately if Docker or the database is down), followed by one "back up" notice when it returns.
+
+- **Bundled ntfy phone alerts:** if you already set up the bundled ntfy add-on, no extra setup is needed — the deployer caches the write-only publish route in root-only `$D/state/watch-ntfy` (mode 600) so alerts still reach your phone even if Docker stops responding. Set `WATCH_NTFY=off` in `$D/host.conf` to turn off local ntfy caching, or set `NTFY_ALERT_URL`, `NTFY_ALERT_TOPIC`, and `NTFY_ALERT_TOKEN` to use another ntfy server. Without ntfy or a host webhook, nobody is paged while Boss Man is down (Boss Man raises a quiet card to set one up once it is running). (Not yet confirmed on a real host beyond automated tests.)
+- **Deliberate maintenance:** by-hand updates (`scripts/rebuild-live.sh` and `scripts/deploy.sh`) pause the watch automatically. Before stopping Boss Man by hand with `docker compose stop`, run `host-deployer.sh --pause-watch 60` (auto-expires after the given minutes; run `host-deployer.sh --resume-watch` when done).
+- **Whole-host monitoring (optional):** to be paged if the entire host powers off or freezes, add `HEARTBEAT_URL='https://hc-ping.example.com/your-id'` to `$D/host.conf` (not yet confirmed against a live external heartbeat service). The deployer pings it only on healthy ticks.
+- **Turn the watch off:** add `WATCH_ENABLED=0` to `$D/host.conf`. All watchman options are listed in [docs/09-self-deploy.md](09-self-deploy.md#always-on-host-watchman-dr-020-part-h).
+
 ## 5. Test the script
 
 First with no request. It reads `main` and writes what is waiting:
@@ -206,7 +215,7 @@ A server deploy updates the server only. When an update changes the runners' cod
 
 ## What you may see instead of a deploy
 
-- **"Rejected: this change touches deployment files"**: run `scripts/deploy.sh` yourself in `$B/src`. The deployer refuses changes to the deploy scripts, `.env*`, the Caddyfile, and Compose changes that alter this host's db, proxy or volumes, give the server access to the host, or can't be compared (the message says which; docs/09, step 6). Dockerfiles and Compose files this host does not load no longer count.
+- **"Rejected: this update changes the files that run Boss Man itself"**: run `scripts/deploy.sh` yourself in `$B/src` (the message gives the two steps). The deployer refuses changes to the deploy scripts, `.env*`, the Caddyfile, and Compose changes that alter this host's db, proxy or volumes, give the server access to the host, or can't be compared (the message says which; the file names are in the deployer log; docs/09, step 6). Dockerfiles and Compose files this host does not load no longer count.
 - **"Rejected: only one server deploy every 10 minutes"**: wait, then press **Try again** on Updates.
 - **`main` moved after you approved:** nothing to do. The approval deploys the newest checked commit on `main`. Only if `main` was rewritten so the approved commit is gone do you see "is not on main any more"; a new question for `main` follows within a few minutes.
 - **A to-do about deployment files you have already applied by hand**: it was written before you did. Answer **Done, it's applied**. It also closes by itself once the host reports the new commit running.

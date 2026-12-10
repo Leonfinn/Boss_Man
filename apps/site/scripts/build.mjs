@@ -13,6 +13,15 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export { escapeHtml };
 
+/**
+ * No ticket number reaches a guide or page: the site is for users, in plain words, as on the What's new page. The check
+ * runs on the text outside HTML comments (which GitHub readers keep, like the note in about.html) and never on the CSS file.
+ */
+export function refuseTicketNumbers(text, name) {
+  const ticket = /\bBOS-\d+\b/i.exec(text.replace(/<!--[\s\S]*?-->/g, ""));
+  if (ticket) throw new Error(`${name}: "${ticket[0]}" looks like a ticket number; describe the change in plain words instead`);
+}
+
 /** Splits a page into its `---` front matter (key: value lines) and its body. */
 export function parsePage(text, name, required = ["title", "description", "path"]) {
   const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
@@ -27,6 +36,7 @@ export function parsePage(text, name, required = ["title", "description", "path"
   for (const key of required) {
     if (!meta[key]) throw new Error(`${name}: front matter needs "${key}"`);
   }
+  refuseTicketNumbers(m[1] + "\n" + m[2], name);
   return { meta, body: m[2] };
 }
 
@@ -131,14 +141,16 @@ function header(config, vars, current) {
       return ext;
     })
     .join("\n      ");
+  // The Menu button comes first in the markup so that on a phone Enter on it lands on the first link below; on a wide
+  // screen a source order keeps it at the right, after the links, as it looks (BOS-3781).
   return `<header class="top">
   <div class="wrap">
     <a class="brand" href="/"><img src="/img/boss-mark-64.png" srcset="/img/boss-mark-64.png 1x, /img/boss-mark-256.png 4x" width="40" height="40" alt=""><span>Boss Man</span><span class="sr"> home</span></a>
+    <button class="menu" type="button" aria-expanded="false" aria-controls="main-menu">Menu</button>
     <nav aria-label="Main" id="main-menu">
       ${links}
       <a class="btn small" href="${escapeHtml(config.installHref)}"${current === "install" ? ' aria-current="page"' : ""}>Install</a>
     </nav>
-    <button class="menu" type="button" aria-expanded="false" aria-controls="main-menu">Menu</button>
   </div>
 </header>`;
 }
@@ -241,6 +253,7 @@ export function expandIncludes(text, guidesDir, name) {
     if (!existsSync(file)) throw new Error(`${name}: unknown include {{> ${ref}}}: no file _shared/${ref}.md`);
     const block = readFileSync(file, "utf8").replace(/\s+$/, "");
     if (/\{\{>/.test(block)) throw new Error(`${name}: _shared/${ref}.md includes another block; blocks may not nest`);
+    refuseTicketNumbers(block, `_shared/${ref}.md`);
     used.push(file);
     return block;
   });
@@ -276,7 +289,9 @@ function guideNav(guides, currentPath) {
   return `<nav class="g-nav" aria-label="Guides">
 <details class="g-toggle" open>
 <summary>All guides</summary>
+<div class="g-scroll" tabindex="0" role="region" aria-label="Guides, scrolls when the window is shorter than the list">
 ${groups}
+</div>
 </details>
 </nav>`;
 }
@@ -575,16 +590,17 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     g.meta.nav = "guides";
   }
   if (guides.length) {
-    const indexMeta = { title: "Guides: Boss Man", description: "Guides for installing and running Boss Man: install it, set up your first company, and use the board, Decisions, reviews, notifications and add-ons.", path: "/guides/", nav: "guides", body: "guide-page" };
+    const indexMeta = { title: "Boss Man guides: install, run and manage AI agents", description: "Install Boss Man, set up your first AI agent team, and learn the board, reviews, permissions and costs. Free and open source.", path: "/guides/", nav: "guides", body: "guide-page" };
     write(indexMeta, guidesIndex(guides, { vars }), "guides/index.html", guides.map((g) => path.join(srcDir, "guides", g.file)));
     for (const g of guides) {
-      const meta = { title: `${g.meta.title}: Boss Man guides`, description: g.meta.description ?? g.meta.lead, path: g.meta.path, nav: g.meta.path === "/faq" ? "faq" : /^\/guides\/install-(boss-man|on-[a-z]+)$/.test(g.meta.path) ? "install" : "guides", body: "guide-page" };
+      // seoTitle (optional) is the exact <title> for search results; without it the H1 title gets the site suffix.
+      const meta = { title: g.meta.seoTitle ?? `${g.meta.title}: Boss Man guides`, description: g.meta.description ?? g.meta.lead, path: g.meta.path, nav: g.meta.path === "/faq" ? "faq" : /^\/guides\/install-(boss-man|on-[a-z]+)$/.test(g.meta.path) ? "install" : "guides", body: "guide-page" };
       write(meta, guidePage(g, guides, { vars }), `${g.meta.path.slice(1)}.html`, [path.join(srcDir, "guides", g.file), ...g.includes]);
     }
   }
 
   const changelog = readChangelog(changelogFile);
-  const newsMeta = { title: "What's new: Boss Man", description: `The changes you will notice in Boss Man, newest first, in plain words. Latest entry: ${changelog.dates[0]}.`, path: "/whats-new", nav: "whats-new", body: "guide-page" };
+  const newsMeta = { title: "What's new in Boss Man: release notes", description: "Release notes for Boss Man, newest first: new features, fixes and changes to how it installs and updates.", path: "/whats-new", nav: "whats-new", body: "guide-page" };
   write(newsMeta, whatsNewPage(changelog, { vars, feed: Boolean(siteUrl) }), "whats-new.html", [changelogFile]);
   if (siteUrl) writeFileSync(path.join(outDir, "whats-new.xml"), whatsNewFeedXml(changelog, siteUrl, config.repo));
 

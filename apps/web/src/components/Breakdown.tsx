@@ -15,6 +15,7 @@ export function Breakdown({
   change,
   remainderNote,
   totalLabel,
+  ceilingText,
 }: {
   id: string;
   breakdown: BreakdownData;
@@ -24,6 +25,8 @@ export function Breakdown({
   /** One plain line under the leftover, on what it holds. */
   remainderNote?: string;
   totalLabel: string;
+  /** BOS-3548: the line under a part that is watched against a ceiling (its `ceiling` is a number or null, not absent): says the ceiling, or that none is set. */
+  ceilingText?: (value: number, ceiling: number | null) => string;
 }) {
   const b = breakdown;
   // BOS-3544: rows are a CSS grid, not a table. A table takes its minimum width from the widest column, so at the owner's
@@ -49,6 +52,11 @@ export function Breakdown({
             <div role="cell" style={label}>
               {p.label}
               {note(p.note)}
+              {ceilingText && p.ceiling !== undefined ? (
+                <div className="muted" style={{ fontSize: 13, maxWidth: 420 }} data-testid={`${id}-ceiling-${p.key}`}>
+                  {ceilingText(p.value, p.ceiling)}
+                </div>
+              ) : null}
             </div>
             <div role="cell" style={figure} data-testid={`${id}-value-${p.key}`}>
               <span data-testid={`${id}-figure-${p.key}`}>{format(p.value)}</span>
@@ -68,7 +76,7 @@ export function Breakdown({
       )}
       {b.apart.length > 0 && (
         <div className="muted" style={{ fontSize: 13, marginTop: 4 }} data-testid={`${id}-apart`}>
-          Shown for information, not added above: {b.apart.map((r) => `${r.label} ${format(r.value)}${r.note ? ` (${r.note})` : ""}`).join("; ")}.
+          Shown for information, not added above: {b.apart.map((r) => `${r.label} ${format(r.value)}${r.note ? ` (${r.note})` : ""}${ceilingText && r.ceiling !== undefined ? ` (${ceilingText(r.value, r.ceiling)})` : ""}`).join("; ")}.
         </div>
       )}
     </div>

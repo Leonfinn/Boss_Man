@@ -1,6 +1,7 @@
 ---
 title: Using checks and check workers (code companies)
-description: For companies whose agents write code. What checks do, when you do not need them, how to set them up, how much memory and processor they use, how to add a check worker on another machine, and what to do when a check is slow or stuck.
+seoTitle: Run checks on AI agent code before it merges
+description: For code companies: what checks do, how to set them up, what they use, adding a check worker elsewhere, and when one is slow or stuck.
 group: Set it up your way
 order: 7
 lead: A check is an automatic test run of your project's code. Boss Man runs one before work goes to review and again before it merges, so broken work never lands. You only need checks if your agents write code.
@@ -93,7 +94,7 @@ The **processor** (CPU) does the actual work. A machine has a number of **cores*
 
 ### Time
 
-Real figures from Boss Man's own project, from about 1,750 checks over 8 days (28 November to 5 December 2026, about 220 checks a day, up to 5 at once across two machines):
+As of 5 December 2026, these are real figures from Boss Man's own project, from about 1,750 checks over 8 days (28 November to 5 December 2026, about 220 checks a day, up to 5 at once across two machines):
 
 | Check | Median time on the main machine | Slowest 1 in 10 took over |
 |---|---|---|
@@ -127,7 +128,7 @@ Pick whichever suits you. Each one works on its own:
 
 ## Check workers: another machine for checks
 
-A check worker is a second machine that runs checks for you, so they do not wait in line or take memory from your agents. It runs checks only: no agents, and it holds none of your keys. It has no Docker access and cannot gain extra permissions. Your code only ever joins the project from your main Boss Man machine.
+A check worker is a second machine that runs checks for you, so they do not wait in line or take memory from your agents. It runs checks only: no agents, and it holds none of your keys. It cannot control Docker on its machine or give itself more rights. Your code only ever joins the project from your main Boss Man machine.
 
 **When it helps:**
 
@@ -140,7 +141,7 @@ A check worker is a second machine that runs checks for you, so they do not wait
 - **Docker** (the program that runs containers) with its **Compose plugin**, version 2.23.1 or newer. Run `docker compose version` on that machine to see it.
 - **Memory:** about 5 GB for each check at once, plus 2 GB for the machine itself: 8 GB for 1 check, 12 GB for 2.
 - **Processor:** about 4 cores for each check at once.
-- **Network:** it connects out to Boss Man, so you do not open any ports. While building, it must reach github.com. While a check runs, it reaches the npm registry and your Boss Man server.
+- **Network:** it connects out to Boss Man, so you do not open any ports. While building, it must reach github.com. While a check runs, it reaches the site your project's tools are downloaded from (the npm registry) and your Boss Man server.
 - **Trust:** it runs your project's tests, so use a machine you trust with your code.
 
 Any Docker host works: plain Linux, a Proxmox virtual machine or LXC container, or TrueNAS. Confirmed on TrueNAS (as a custom app), 5 December 2026: a worker there ran about 500 checks between 28 November and 5 December. Plain Linux and Proxmox: not yet confirmed.
@@ -175,7 +176,7 @@ If a worker goes offline, its checks go back in line and run on your main machin
 | What you see | What it means | What to do |
 |---|---|---|
 | A task stays **Being checked** for a long time | Its quick check is waiting for a free slot | Open **Merge queue → Quick checks** to see its place. If checks often wait, see [Your choices](#your-choices). |
-| **Idle check capacity.** on the Quick checks tab | A slot is free but a waiting check is not taking it; the tab says why | Usually nothing. After 5 minutes Boss Man raises it as stuck work with your infrastructure engineer, and with the CEO if it is not dealt with, so someone finds out why. You are not paged for it. |
+| **Idle check capacity.** on the Quick checks tab | A slot is free but a waiting check is not taking it; the tab says why | Usually nothing. After 5 minutes Boss Man alerts your infrastructure engineer, then the CEO if nobody deals with it, so someone finds out why. You are not paged for it. |
 | Checks are slow: the **How long** column keeps growing | The machine's processor is shared with busy agents and other checks | Lower **Checks at once** or **Agents at once**, use a lighter check command, or add a check worker. |
 | "The check ran past its time limit and was stopped." | The check took more than 30 minutes (quick) or 90 (merge) | If it happens once on a busy machine, the agent simply tries again. If it keeps happening, the check command is too slow for the machine: split it as in [Choosing a good check command](#choosing-a-good-check-command). |
 | A check result says it was killed, or "stopped before it reported" | Usually the machine ran out of memory | Lower **Checks at once**, or give the machine more memory. On a check worker, also see the red **Memory** warning on its card. |

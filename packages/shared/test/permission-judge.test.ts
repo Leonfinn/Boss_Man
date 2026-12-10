@@ -2058,11 +2058,12 @@ describe("rules judge: linear file-tool scan, shred targets, xargs input (BOS-72
   it.each(["shred -u /tmp/a", "rm -rf /tmp/a /tmp/b"])("still allows: %s", (cmd) => expect(judge(cmd).verdict).toBe("allow"));
   // Measured against a plain line of the same length, timed in turn on the same machine, not in wall-clock ms: a 150 ms
   // limit failed on GitHub's shared runners (271 ms) and still passed the quadratic scan's 236 ms case on a fast machine.
-  // Each line has its own limit, measured on a quiet machine (GitHub's runners read up to ~3x higher):
-  //   cp, shred: ~2x now, linear; 40-52x before this fix.  rm: ~15x now; 91-99x before this fix. The rm line is still
-  //   not linear (quadrupling it costs ~12x, against ~4x for the others), so it gets a looser limit until that's fixed.
+  // Measured on a quiet machine (GitHub's runners read up to ~3x higher):
+  //   rm, cp, shred: ~1.5-2x now, linear; 40-99x before BOS-729 / BOS-4060 (BOS-4060 replaced the remaining quadratic
+  //   `rm ... pnpm-store` regexes with a linear per-segment scan, including when `pnpm-store` appears in another segment).
   it.each([
-    ["rm ".repeat(3333), 60],
+    ["rm ".repeat(3333), 20],
+    ["rm ".repeat(3320) + "; echo .pnpm-store", 20],
     ["cp a ".repeat(2000), 20],
     ["shred ".repeat(1666), 20],
   ] as const)("stays fast on a 10,000-char line (%#)", (cmd, limit) => {
@@ -2079,6 +2080,23 @@ describe("rules judge: linear file-tool scan, shred targets, xargs input (BOS-72
       base = Math.min(base, time(plain));
     }
     expect(tool / base).toBeLessThan(limit);
+  });
+  // BOS-4060: linear per-segment `.pnpm-store` check keeps exact verdict semantics.
+  it.each([
+    "rm -rf .pnpm-store",
+    "echo ok && rm -rf .pnpm-store",
+    "rm -rf /home/node/workspaces/.pnpm-store",
+  ])("denies relative or shared .pnpm-store delete as others: %s", (cmd) => {
+    expect(judge(cmd)).toMatchObject({ verdict: "deny", row: "others" });
+    expect(judgePermission("It runs a command.", cmd)).toMatchObject({ verdict: "deny", row: "others" });
+  });
+  it("denies relative pnpm-store delete when own folder is unknown, allows when known or in another segment", () => {
+    expect(judgePermission("It runs a command.", "rm -rf pnpm-store")).toMatchObject({ verdict: "deny", row: "others" });
+    expect(judge("rm -rf pnpm-store").verdict).toBe("allow");
+    expect(judge(`rm -rf /home/node/workspaces/tickets/${own}/.pnpm-store`).verdict).toBe("allow");
+    expect(judge("echo .pnpm-store && rm -rf dist").verdict).toBe("allow");
+    expect(judge("rm -rf dist && echo .pnpm-store").verdict).toBe("allow");
+    expect(judgePermission("It runs a command.", "rm -rf dist && echo .pnpm-store").verdict).toBe("allow");
   });
 });
 

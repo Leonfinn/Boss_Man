@@ -8,9 +8,9 @@ curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env
 
 The first line prints the version it found, such as `v0.1.0-beta.3`. The same list is on the [releases page](@repo/releases).
 
-`images.env` holds the registry and the exact digest of every image. Do not edit the digests.
+`images.env` holds the download address and a fingerprint (called a digest) of every part. Do not edit the fingerprints.
 
-Optional: check the signatures with [cosign](https://docs.sigstore.dev/cosign/installation/). Download the two signature files of the same release into the same folder:
+Optional: check that Boss Man's release signed these files, with a free tool called [cosign](https://docs.sigstore.dev/cosign/installation/). Download the two signature files of the same release into the same folder:
 
 ```sh Run in the boss-man folder
 curl -fsSLO https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env.sigstore.json

@@ -10,14 +10,17 @@ const base: LauncherConfig = { dataRoot: "/mnt/data", network: "boss-man_default
 describe("planChecks from Agents at once (BOS-1498)", () => {
   it("is 2 GB plus 1 GB an agent plus 3 GB a check, and says so with the machine's size", () => {
     // The defaults: 4 in a company + 2 background = 6 agents, 1 check.
-    expect(planChecks({ ...base, requestedSlots: 1, requestedAgents: 6, hostMemoryBytes: 32 * GIB })).toEqual({ requested: 1, slots: 1, memoryBytes: 11 * GIB, reason: null, agents: 6, why: "11 GB: 6 agents at once and 1 check, on a 32 GB machine.", ceilingBytes: 30 * GIB });
+    // BOS-4032: a 32 GB machine keeps 15% (4.8 GB) for the server, database and Docker.
+    expect(planChecks({ ...base, requestedSlots: 1, requestedAgents: 6, hostMemoryBytes: 32 * GIB })).toEqual({ requested: 1, slots: 1, memoryBytes: 11 * GIB, reason: null, agents: 6, why: "11 GB: 6 agents at once and 1 check, on a 32 GB machine.", ceilingBytes: 32 * GIB - Math.round(32 * GIB * 0.15) });
     expect(planChecks({ ...base, requestedSlots: 2, requestedAgents: 1 })).toMatchObject({ memoryBytes: 9 * GIB, why: "9 GB: 1 agent at once and 2 checks." });
   });
-  it("is cut to the machine's memory less 2 GB, and says what it would have needed", () => {
+  it("is cut to the machine's memory less its reserve, and says what it would have needed", () => {
+    // BOS-4032: a machine under 10 GB keeps 40% of it (here 3.2 GB) rather than the 4 GB minimum.
+    const ceiling = 8 * GIB - Math.round(8 * GIB * 0.4);
     const p = planChecks({ ...base, requestedSlots: 1, requestedAgents: 6, hostMemoryBytes: 8 * GIB });
-    expect(p).toMatchObject({ slots: 1, memoryBytes: 6 * GIB, reason: null });
-    expect(p.why).toBe("6 GB: 6 agents at once and 1 check would need 11 GB; this 8 GB machine keeps 2 GB for the server and database.");
-    expect(p.ceilingBytes).toBe(6 * GIB); // BOS-2802: the server turns this into "this machine can run 4 agents"
+    expect(p).toMatchObject({ slots: 1, memoryBytes: ceiling, reason: null });
+    expect(p.why).toBe("4.8 GB: 6 agents at once and 1 check would need 11 GB; this 8 GB machine keeps 3.2 GB for the server and database.");
+    expect(p.ceilingBytes).toBe(ceiling); // BOS-2802: the server turns this into "this machine can run 2 agents"
   });
   it("on a small machine the machine's limit wins over the 4 GB floor, and the line says so", () => {
     const p = planChecks({ ...base, requestedSlots: 1, requestedAgents: 2, hostMemoryBytes: 5 * GIB });
@@ -26,7 +29,7 @@ describe("planChecks from Agents at once (BOS-1498)", () => {
       "3 GB: 2 agents at once and 1 check would need 7 GB; this 5 GB machine keeps 2 GB for the server and database. That is under the 4 GB a runner should have, so expect slow or failed runs: lower Agents at once or use a bigger machine.",
     );
     // A host under 3 GB still gets a usable number, never zero or less.
-    expect(planChecks({ ...base, requestedSlots: 1, requestedAgents: 0, hostMemoryBytes: 2 * GIB }).memoryBytes).toBe(GIB);
+    expect(planChecks({ ...base, requestedSlots: 1, requestedAgents: 0, hostMemoryBytes: 2 * GIB }).memoryBytes).toBeGreaterThanOrEqual(GIB);
   });
   it("uses a size the owner set in .env as it is, above or below the formula", () => {
     const low = planChecks({ ...base, requestedSlots: 1, requestedAgents: 6, envMemoryCap: 8 * GIB, hostMemoryBytes: 64 * GIB });
@@ -48,9 +51,9 @@ describe("planChecks from Agents at once (BOS-1498)", () => {
     for (const [s, a] of [[1, 6], [1, 7], [2, 6], [3, 12], [4, 20]] as const) expect(ours(s, a), `${s} checks, ${a} agents`).toBeGreaterThanOrEqual(before);
   });
   it("fits slots around the agents' share, not the old 13 GB", () => {
-    // 24 GB host: 22 GB for the runner, 2 + 4 = 6 GB for the agents, so 5 checks fit (6 + 15 = 21).
+    // 24 GB host: 20 GB for the runner (4 GB kept), 2 + 4 = 6 GB for the agents, so 4 checks fit (6 + 12 = 18).
     const p = planChecks({ ...base, requestedSlots: 8, requestedAgents: 4, hostMemoryBytes: 24 * GIB });
-    expect(p).toMatchObject({ slots: 5, memoryBytes: 21 * GIB });
+    expect(p).toMatchObject({ slots: 4, memoryBytes: 18 * GIB });
     expect(p.reason).toMatch(/Not enough free memory for 8/);
   });
   it("keeps the memory runners had at the upgrade while neither setting is lower, and only adds when one is raised", () => {
@@ -97,12 +100,12 @@ describe("planChecks", () => {
   });
   it("limits the slots to what the host's memory fits", () => {
     const p = planChecks({ ...base, requestedSlots: 4, hostMemoryBytes: 24 * GIB });
-    expect(p.slots).toBe(3); // 24 GB - 2 GB kept for the server = 22 GB = 13 + 3 x 3
-    expect(p.memoryBytes).toBe(22 * GIB);
+    expect(p.slots).toBe(2); // 24 GB - 4 GB kept for the server = 20 GB, which fits 13 + 3 x 2
+    expect(p.memoryBytes).toBe(19 * GIB);
     expect(p.reason).toMatch(/Not enough free memory for 4/);
   });
   it("never goes below one slot, and gives a small host what it has", () => {
-    expect(planChecks({ ...base, requestedSlots: 2, hostMemoryBytes: 8 * GIB })).toMatchObject({ slots: 1, memoryBytes: 6 * GIB });
+    expect(planChecks({ ...base, requestedSlots: 2, hostMemoryBytes: 8 * GIB })).toMatchObject({ slots: 1, memoryBytes: 8 * GIB - Math.round(8 * GIB * 0.4) });
     expect(planChecks({ ...base, requestedSlots: 2, hostMemoryBytes: 4 * GIB })).toMatchObject({ slots: 1, memoryBytes: 4 * GIB });
   });
   it("puts the plan into the runner's container", () => {

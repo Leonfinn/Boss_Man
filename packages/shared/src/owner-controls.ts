@@ -80,6 +80,8 @@ export const OWNER_CONTROLS = {
     "All projects", "Company-wide",
     "Reassign to the one I picked", "Let the CEO decide", "Back to the options", "Write my own answer", "Use suggestion",
     "Send my answer", "Ask the CEO for advice",
+    // BOS-3865: the info-only card's "Ask a question" reveals a box; this sends the question.
+    "Send my question",
     // An update card's ticket list (BOS-809): "+N more" opens it, "Show fewer" folds it back.
     "Show fewer",
     // The Answered list's export button (BOS-2312).
@@ -155,7 +157,8 @@ export const OWNER_CONTROLS = {
   // The Merge queue page's two views (BOS-1174).
   // Below three recently finished checks, "Show N more" opens the rest (BOS-1239).
   // BOS-2473: Merge history's CSV of the rows shown.
-  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV"],
+  // BOS-3944: the one search box at the top, and its "Clear it" when nothing matches.
+  "Merge queue": ["Merges", "Quick checks", "Show …", "Move to front", "Stop this merge", "Download CSV", "Clear it"],
   Roadmap: [
     "Save", "Delete", "Add a milestone", "Add", "Cancel", "Mark done", "Remove", "Reopen", "Add objective", "Milestones", "Change", "Download CSV",
     // BOS-2581: the "CEO manages at risk" switch on a milestone, and for all of a company's milestones.
@@ -319,6 +322,9 @@ export const OWNER_FIELDS = {
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
+    // BOS-3865: a question option ("I have a question (in my note)") gets a question box, not a paste prompt; a plain
+    // note gets a note box; the info-only card's "Ask a question" opens a "Your question" box.
+    "Type your question (only if you press", "Leave a note (only if you press", "Your question",
     "Why (shown on the Changes table, required)", "Wiki page that explains it (optional)",
     "Your answer, in your own words. It goes to …", "What's unclear (optional, one line)",
     "Every agent in this company",

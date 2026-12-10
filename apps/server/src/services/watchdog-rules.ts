@@ -25,6 +25,8 @@ export type SnapTicket = {
   queuedBehind?: string[];
   /** BOS-3143: refs of the tickets whose merge holds this one before review (the same-file overlap hold, BOS-2968) while that merge is still ahead: it is held, not stalled. */
   heldBehind?: string[];
+  /** BOS-4003: held in Ready by an active non-agent start hold (merge/check/owner queue, company WIP limit, or Next up behind the assignee's live run): it cannot start yet, so `unstarted` skips it. Agent-limit holds stay on `queuedBehind` (BOS-2875). */
+  startHeld?: boolean;
   /** Send-backs so far. */
   bounces: number;
   /**
@@ -193,7 +195,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
       // started. The short grace lets the scheduler start it first; a ticket made ready with no blocker was
       // never waiting to be started, so it is left to the missed-work sweep.
       // BOS-3143: held before review behind another ticket's merge (same files): it waits for that merge, so "no run started" is false news.
-      if (x.heldBehind?.length) continue;
+      // BOS-4003: held by a non-agent start hold (merge/check/owner queue, company WIP limit, or Next up): it cannot start yet, so waking the assignee only burns a refused run.
+      if (x.heldBehind?.length || x.startHeld) continue;
       if (!runs.length && x.unblockedAt) {
         const idle = t - Math.max(since, x.unblockedAt.getTime());
         // BOS-2875: an assignee at their in-progress limit cannot start it: it is queued behind the tickets that fill their limit,

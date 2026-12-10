@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on a Linux machine
-description: Take a 64-bit Linux machine to the Boss Man web page, from ready-made images: Docker, two files, the keys, start, and your owner account.
+seoTitle: Install Boss Man on Linux with Docker Compose
+description: Step-by-step install of Boss Man on a 64-bit Linux machine with Docker, with a check after each step.
 group: Start here
 order: 2
 lead: This page takes you from a 64-bit Linux machine to the Boss Man web page in your browser, from ready-made images. Nothing is built on your machine.
@@ -11,7 +12,7 @@ lead: This page takes you from a 64-bit Linux machine to the Boss Man web page i
 ## Install from ready-made images
 
 {{> install/what-you-need}}
-- a 64-bit Linux machine (x86-64 or arm64) with at least 4 GB of memory, kernel 5.19 or newer. Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+- a 64-bit Linux machine (x86-64 or arm64) with at least 8 GB of memory (16 GB for the default settings), kernel 5.19 or newer. Size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
 ### 1. Open a terminal on the machine
 

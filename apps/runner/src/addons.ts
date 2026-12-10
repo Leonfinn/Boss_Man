@@ -28,16 +28,23 @@ export function addonList(env: NodeJS.ProcessEnv = process.env, file = "/etc/bos
 type Exec = (cmd: string, args: string[], timeoutMs: number) => Promise<void>;
 const exec: Exec = (cmd, args, timeoutMs) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: timeoutMs }, (err) => (err ? reject(err) : resolve())));
 
+// What the Add-ons list shows in red (Settings → Server and runner → Runner). The plain sentence comes first with the
+// next step; the tool's own error text follows after "Details:" so a person helping can still read it.
+const REBUILD = "rebuild the runner (Settings → Server and runner → Updates → Build and update runners)";
+export const UNKNOWN_ADDON_DETAIL = `This runner doesn't recognise this add-on, so it can't check it. Please ${REBUILD}.`;
+export const addonNotWorkingDetail = (title: string, raw: string) =>
+  `${title} isn't answering on this runner. Press Restart runner in Settings → Server and runner; if it stays red, ${REBUILD}. Details: ${raw}`.slice(0, 500);
+
 export async function checkAddons(list: string | undefined, run: Exec = exec): Promise<AddonReport[]> {
   return Promise.all(
     installedAddons(list).map(async ({ id, version }) => {
       const addon = addonById(id);
-      if (!addon) return { id, version, ok: false, detail: "Boss Man doesn't know this add-on." };
+      if (!addon) return { id, version, ok: false, detail: UNKNOWN_ADDON_DETAIL };
       try {
         await run(addon.check[0]!, addon.check.slice(1), 30_000);
         return { id, version, ok: true };
       } catch (err) {
-        return { id, version, ok: false, detail: String((err as Error).message ?? err).slice(0, 500) };
+        return { id, version, ok: false, detail: addonNotWorkingDetail(addon.title, String((err as Error).message ?? err)) };
       }
     }),
   );

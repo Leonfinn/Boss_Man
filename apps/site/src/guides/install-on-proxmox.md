@@ -1,6 +1,7 @@
 ---
 title: Install Boss Man on Proxmox
-description: Take a Proxmox server to the Boss Man web page: a new virtual machine, Docker, two files, the keys, start, and your owner account, from ready-made images.
+seoTitle: Run AI agents on Proxmox: install Boss Man in a VM
+description: Install Boss Man in a Proxmox VM or LXC container with Docker, step by step, with checks.
 group: Start here
 order: 2
 lead: This page takes you from a Proxmox server to the Boss Man web page in your browser. Boss Man runs inside a new virtual machine, from ready-made images.
@@ -8,12 +9,12 @@ lead: This page takes you from a Proxmox server to the Boss Man web page in your
 
 Not yet confirmed on a real Proxmox host. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
-Use a virtual machine (VM), not an LXC container. Boss Man's network guard needs the VM's own kernel to keep agents off your home network, and most LXC containers do not have what it needs. LXC is not supported. Why, and what to prove if you use one anyway, is in [`docs/32-proxmox.md`](@repo/blob/main/docs/32-proxmox.md).
+A virtual machine (VM) is the better choice. Boss Man's network guard needs the VM's own kernel to keep agents off your home network, and most LXC containers do not have what it needs. An LXC container works too, with two Proxmox settings and a safe default for the guard: see [If you use an LXC container](#if-you-use-an-lxc-container) below. Why, and what to prove, is in [`docs/32-proxmox.md`](@repo/blob/main/docs/32-proxmox.md).
 
 ## Install from ready-made images
 
 {{> install/what-you-need}}
-- a Proxmox VE server with room for a new VM: at least 4 GB of memory for it (size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need)), and 100 GB or more of disk.
+- a Proxmox VE server with room for a new VM: at least 8 GB of memory for it, 16 GB for the default settings (size it as in [What machine do I need](/guides/install-boss-man#what-machine-do-i-need)), and 100 GB or more of disk.
 
 ### 1. Make the virtual machine
 
@@ -46,6 +47,15 @@ The address is the VM's, not the Proxmox server's. A Proxmox backup or snapshot 
 Open the link the command printed. It is `http://` and the VM's address, followed by `:3100`.
 
 {{> install/owner-account}}
+
+## If you use an LXC container
+
+Not yet confirmed on a real Proxmox host. Use a Debian or Ubuntu container (64-bit) with at least 8 GB of memory (16 GB for the default settings), open its **Console**, install Docker with step 3 above, and paste the same one command from step 4. The command notices it is in an LXC container. Two things differ:
+
+1. **Docker needs two settings on the container.** In the Proxmox web page, select the container and open **Options → Features**. Tick **Nesting** and **keyctl**, then stop and start the container. Without them, Docker cannot start a container. The command tries one throwaway container first, before it asks or makes anything, and stops with one sentence naming these two settings. It has written nothing: make the change and paste the command again.
+2. **No agent runs unless the network guard loads.** The guard keeps agents off your home network, and many LXC containers cannot load it. On a new install the command sets `BOSSMAN_NETGUARD=enforce` in `images.env`, so agents do not start at all when the guard cannot load, instead of starting with no protection. After the install, open **Settings → Server and runner → Runner** to see whether the guard is on. If it says unavailable, use a virtual machine instead. Use an unprivileged container (the Proxmox default). To accept agents with no guard anyway (they still wait until you press "Run agents without the network guard"), change that line to `BOSSMAN_NETGUARD=auto` in `images.env`, remove the launcher with `docker rm -f boss-man-launcher` (the start command alone leaves the running launcher on its old setting), then run the start command from "Start Boss Man" below again. The updater makes a new launcher with the new setting within a minute or two.
+
+The address the command asks for is the container's own address on your network.
 
 ## Do it by hand
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attachmentIds, handOverRefusal, optionNeeds, promisedHandOver } from "../src/attach-options.js";
+import { attachmentIds, handOverRefusal, noteBoxKind, optionNeeds, promisedHandOver } from "../src/attach-options.js";
 
 // BOS-2742 and BOS-2798 (DR-078): which card options need a picture or a note before they can be pressed.
 describe("promisedHandOver", () => {
@@ -81,6 +81,19 @@ describe("handOverRefusal", () => {
     expect(handOverRefusal(["Done, link below", "Not now"], { noteOptions: ["Done, link below"] })).toBeNull();
     expect(handOverRefusal(["Done, screenshot attached", "No"], { attachOptions: ["Done, screenshot attached"] })).toBeNull();
     expect(handOverRefusal(["Leave a note for Zebedee", "Link it to BOS-12"], undefined)).toBeNull();
+  });
+});
+
+// BOS-3865: a question reads as a question box, a plain note as a note box, and a hand-over keeps the paste wording.
+describe("noteBoxKind", () => {
+  it("a question asks for the question", () => {
+    for (const o of ["I have a question (in my note)", "Ask a question", "Yes, I have a question"]) expect(noteBoxKind(o), o).toBe("question");
+  });
+  it("a plain note asks for a note, not a question or a paste", () => {
+    for (const o of ["Leave a note for Zebedee", "Write it in my note", "Yes, with a note", "Yes, reason in the note"]) expect(noteBoxKind(o), o).toBe("note");
+  });
+  it("an option that hands over output keeps the paste wording", () => {
+    for (const o of ["Done, output pasted in my note", "Done, the error is in my note", "Done, log pasted below", "Done, pasted in my note", "Done, I've pasted it", "I've typed it in my note"]) expect(noteBoxKind(o), o).toBe("output");
   });
 });
 

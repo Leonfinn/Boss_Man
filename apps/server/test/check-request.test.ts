@@ -221,18 +221,31 @@ describe("hand-in while the agent's own quick check is queued or running", () =>
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     const other = "00000000-0000-4000-8000-000000000000";
+    // Blocked so the move can't be held as "Being checked" (BOS-3943 holds an In progress ticket for any mover).
+    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, other)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result wakes the agent that asked for it, not you: nothing will wake you, so call schedule_check with waitFor { event: \"check_result\" } to be woken when it is recorded.");
     expect(await s.svc.reviewRefusal(s.co, s.ticket)).toMatch(/not you: nothing will wake you, so call schedule_check/);
     // A hold's job has no requester: its result books no wake for anyone.
     await s.db.update(checkJobs).set({ requestedBy: null }).where(eq(checkJobs.ticketId, s.ticket));
-    await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toBe("the quick check on headcomm hasn't passed yet (queued). Its result goes to the ticket's review hold, not you: nothing will wake you, so call schedule_check with waitFor { event: \"check_result\" } to be woken when it is recorded.");
   });
-  it("still refused when the move can't be held: another mover, or a ticket not In progress", async () => {
+  it("still refused when the move can't be held: no mover, or a ticket not In progress", async () => {
     const s = await setup();
     await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
-    expect(await s.svc.reviewRefusal(s.co, s.ticket, "00000000-0000-4000-8000-000000000000")).toMatch(/hasn't passed yet \(queued\)/);
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, null)).toMatch(/hasn't passed yet \(queued\)/);
     await s.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, s.ticket));
     expect(await s.svc.reviewRefusal(s.co, s.ticket, s.agent)).toMatch(/hasn't passed yet \(queued\)/);
+  });
+  // BOS-3943: a non-assignee (e.g. CEO) moving an In progress ticket to review is held as Being checked too, reusing a live check.
+  it("a non-assignee mover on an In progress ticket is not refused while a check is queued, and holdForReview adopts it (BOS-3943)", async () => {
+    const s = await setup();
+    await s.svc.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
+    const other = "00000000-0000-4000-8000-000000000000";
+    expect(await s.svc.reviewRefusal(s.co, s.ticket, other)).toBeNull();
+    const hold = await s.svc.holdForReview({ companyId: s.co, agentId: other, ticketId: s.ticket });
+    expect(hold.held).toBe(true);
+    const jobs = await s.db.select().from(checkJobs);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.requestedBy).toBeNull();
   });
 });

@@ -2,7 +2,7 @@
 // GitHub's script-test job (node --test scripts/*.test.mjs in ci.yml's check job) installs no Playwright.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -192,6 +192,28 @@ test("--before deletes the clone when the build fails", () => {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+// BOS-3860: an agent's Write tool can't always put a fixture JSON in its scratch folder, so the ticket page's seeded
+// data is checked in under scripts/fixtures (made-up values only) and passed as --api, with nothing written outside the repo.
+test("the checked-in ticket-page fixtures are made-up /api maps for the same paths, one per ticket state (BOS-3860)", () => {
+  const read = (name) => JSON.parse(readFileSync(join(here, "fixtures", name), "utf8"));
+  const review = read("ticket-page-review.json");
+  const inProgress = read("ticket-page-in-progress.json");
+  assert.deepEqual(Object.keys(inProgress).sort(), Object.keys(review).sort(), "both fixtures answer the same paths");
+  for (const key of Object.keys(review)) assert.match(key, /^\/api\//, `${key} is an API path`);
+  for (const path of ["/api/tickets/t1", "/api/tickets/t1/messages", "/api/tickets/t1/state-history", "/api/companies/c1/start-block"]) assert.ok(path in review, `${path} is answered`);
+  assert.equal(review["/api/tickets/t1"].systemState, "review");
+  assert.equal(review["/api/tickets/t1"].waitingOnOwner, true);
+  assert.equal(inProgress["/api/tickets/t1"].systemState, "in_progress");
+  // Made-up on purpose: no address, token or host in what is checked in.
+  const text = readFileSync(join(here, "fixtures", "ticket-page-review.json"), "utf8") + readFileSync(join(here, "fixtures", "ticket-page-in-progress.json"), "utf8");
+  assert.doesNotMatch(text, /https?:\/\/|token|secret|password|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/i);
+});
+
+test("--forced-colours is off by default and turns on with the flag (BOS-3800)", () => {
+  assert.equal(parseArgs(base).forcedColours, false);
+  assert.equal(parseArgs([...base, "--forced-colours"]).forcedColours, true);
 });
 
 test("run as a script it still parses options (importing it above did not start a capture)", () => {

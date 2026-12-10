@@ -1,6 +1,7 @@
 ---
 title: The watchdog
-description: What the watchdog watches, when it hands a stuck task to the Scrum Master, when it asks you, and where to change it.
+seoTitle: The watchdog: find and fix stuck AI agent tickets
+description: How Boss Man spots stuck work and what the Scrum Master and watchdog do about it.
 group: Everyday use
 order: 8
 lead: The watchdog checks every few minutes that no task is stuck. When one is, it hands it to the Scrum Master, an agent that nudges whoever can unstick it.
