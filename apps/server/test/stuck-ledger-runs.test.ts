@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, companies, decisions, detectorTallies, expectations, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY, runLimitHoldKind } from "../src/services/fair-share.js";
-import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
+import { APPROVED_PLAN_LINE, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "../src/services/scheduler.js";
 import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -705,5 +705,56 @@ describe("wake-held-long (criterion 6)", () => {
     expect(cards).toHaveLength(2);
     expect(cards.some((c) => c.question.includes(HELD_COMPANY))).toBe(true);
     expect(cards.some((c) => c.question.includes(HELD_ALL_COMPANIES))).toBe(true);
+  });
+
+  // BOS-4111: the scheduler's BOS-1136 priority yield holds a ticketless wake while the agent's assigned ticket wake is
+  // still waiting. That yield is the cause while the blocking wake exists, and a real stall once it is gone.
+  it("a ticketless wake held by the BOS-1136 assigned-ticket yield raises nothing while the assigned ticket wake still waits, and raises once it is gone", async () => {
+    const assigned = await ctx.ticket("Assigned work", "ready");
+    // A live run explains the blocking wake's own company-limit hold, so it raises nothing by itself.
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, model: "claude-sonnet-4-6", startedAt: clock });
+    // The blocking wake the scheduler's hasWaitingTicket finds: unstarted, for the agent's ready ticket.
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, reason: "assigned", ticketId: assigned.id, status: "queued", statusReason: HELD_COMPANY, createdAt: clock });
+    const [nudge] = await hold({ ticketId: null, reason: "nudge", statusReason: HELD_ASSIGNED_TICKET });
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 3; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    // A deadline it keeps moving, but no fault: the higher-priority ticket wake is the cause.
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, nudge!.id));
+    expect((row!.subjectRef as { knownCause?: string }).knownCause).toContain("assigned ticket wake is waiting");
+    // The blocking wake is served: the yield no longer explains the held nudge, so it raises.
+    await ctx.db.update(wakes).set({ status: "launched" }).where(and(eq(wakes.agentId, ctx.dev.id), eq(wakes.reason, "assigned")));
+    await ctx.db.update(expectations).set({ dueAt: new Date(clock.getTime() - 60_000) }).where(eq(expectations.subject, nudge!.id));
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(HELD_ASSIGNED_TICKET);
+  });
+
+  // BOS-4111: the BOS-1555 check-result yield holds a new-ticket wake while the agent's check result is waiting; explained
+  // while that result wake exists, a real stall once it is gone.
+  it("a wake held by the BOS-1555 check-result yield raises nothing while the result wake still waits, and raises once it is gone", async () => {
+    const inProgress = await ctx.ticket("In progress work", "in_progress");
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, reason: "check_result", ticketId: inProgress.id, status: "queued", createdAt: clock });
+    const [held] = await hold({ reason: "idle slot", statusReason: HELD_CHECK_RESULT });
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 3; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, held!.id));
+    expect((row!.subjectRef as { knownCause?: string }).knownCause).toContain("check-result wake is waiting");
+    // The result wake starts: the yield no longer explains the held wake, so it raises.
+    await ctx.db.update(wakes).set({ status: "launched" }).where(and(eq(wakes.agentId, ctx.dev.id), eq(wakes.reason, "check_result")));
+    await ctx.db.update(expectations).set({ dueAt: new Date(clock.getTime() - 60_000) }).where(eq(expectations.subject, held!.id));
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(HELD_CHECK_RESULT);
   });
 });

@@ -18,6 +18,7 @@ import { isUsedUpReason } from "./account-used-up.js";
 import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./scheduler.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
@@ -99,6 +100,32 @@ async function liveStatusReason(db: Db, row: { subject: string; subjectRef: unkn
 }
 /** BOS-3714 / BOS-3937: the `knownCause` label written when an active update hold explains a held wake. */
 const UPDATE_KNOWN_CAUSE = "an update is in progress, inside its own end time";
+/**
+ * BOS-4111: whether the agent still has an unstarted wake for an assigned ready/in-progress ticket (the same test the
+ * scheduler's hasWaitingTicket makes for its BOS-1136 yield). False means a wake held by that yield is a real stall.
+ */
+async function hasWaitingTicket(db: Db, agentId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: wakes.id })
+    .from(wakes)
+    .innerJoin(tickets, eq(tickets.id, wakes.ticketId))
+    .where(and(eq(wakes.agentId, agentId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), inArray(tickets.systemState, ["ready", "in_progress"])))
+    .limit(1);
+  return !!row;
+}
+/**
+ * BOS-4111: whether the agent still has an unstarted check-result wake for one of its own in-progress tickets (the same
+ * test the scheduler makes for its BOS-1555 yield). False means a wake held by that yield is a real stall.
+ */
+async function hasWaitingCheckResult(db: Db, agentId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: wakes.id })
+    .from(wakes)
+    .innerJoin(tickets, eq(tickets.id, wakes.ticketId))
+    .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, CHECK_RESULT_REASON), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), eq(tickets.assigneeAgentId, agentId), eq(tickets.systemState, "in_progress")))
+    .limit(1);
+  return !!row;
+}
 /** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
 const BUSY_RECHECK_MS = 15 * 60_000;
 /** BOS-4001: how long after an agent's run ends a wake still marked "busy" is taken as the hold just lifting, not a stall. */
@@ -307,6 +334,18 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       }
       // A used-up account (BOS-3701): its own alert names the account and the reset, once per period, so this one says nothing.
       if (isUsedUpReason(reason)) return { cause: "its account is used up (the used-up alert names it)", until: w.notBefore && w.notBefore > now ? w.notBefore : new Date(now.getTime() + BUSY_RECHECK_MS) };
+      // BOS-4111: the scheduler's two priority yields hold a lower-priority wake by design while the agent's higher-priority
+      // ticket wake is still waiting. While that blocking wake exists the yield is the cause (the blocking wake is explained
+      // by its own rules, or tracked by its own wake-held-long deadline), so this one raises nothing. Once the blocking wake
+      // is gone, the yield is no longer the scheduler's own doing and falls through to raise.
+      if (reason === HELD_ASSIGNED_TICKET) {
+        if (await hasWaitingTicket(db, w.agentId)) return { cause: "its agent's assigned ticket wake is waiting for a run slot", until: new Date(now.getTime() + BUSY_RECHECK_MS) };
+        return null;
+      }
+      if (reason === HELD_CHECK_RESULT) {
+        if (await hasWaitingCheckResult(db, w.agentId)) return { cause: "its agent's check-result wake is waiting for a run slot", until: new Date(now.getTime() + BUSY_RECHECK_MS) };
+        return null;
+      }
       // BOS-3714 / BOS-3937: an update hold blocking agent runs (runner drain, wrap-up, or server update soft hold), still
       // inside its own end time. Past it, update-wait-overdue raises and this joins it (joinKey). Checking `waits()` directly
       // covers server updates too (which cap concurrency rather than writing "update pending") and wakes held before the hold began.

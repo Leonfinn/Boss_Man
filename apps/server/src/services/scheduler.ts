@@ -238,7 +238,13 @@ function replayOfClosed(w: { reason: string; createdAt: Date }, t: { systemState
 export const DEFAULT_LIMITS: Limits = { instance: 8, company: 4, agent: 1, background: 2, maxDepth: 8, selfWakesPer10Min: 5, ticketlessPerHour: 6, staleWakeMs: 2 * 3_600_000, wikiBatchMs: 15 * 60_000, quotaHoldAt: 0.95, highPriority: 3, answerBatchMs: 2 * 60_000, answerBatchMaxMs: 5 * 60_000, quickBatchMs: 10_000, reviewBatchMs: 10_000, reviewHandoverMs: 10 * 60_000, nudgesPerPairPer10Min: 3, idleRunAfterMs: 10 * 60_000 };
 
 /** BOS-1555: a finished check's result wake; the agent picks it up before starting anything new. */
-const CHECK_RESULT_REASON = "check_result";
+export const CHECK_RESULT_REASON = "check_result";
+/**
+ * BOS-4111: the two by-design priority yields the scheduler applies before its concurrency checks (BOS-1136, BOS-1555).
+ * Exported so the stuck-work ledger's wake-held-long rule reads the same words and cannot drift from the scheduler.
+ */
+export const HELD_ASSIGNED_TICKET = "holding while the agent's assigned ticket starts";
+export const HELD_CHECK_RESULT = "holding while the agent's check result is picked up";
 /** BOS-2356: the sender of a nudge that was dropped instead of delivered is told so, with the reason. */
 export const NUDGE_DROPPED_REASON = "nudge dropped";
 /** Reasons whose older unstarted copies for one agent and ticket are dropped for the newest (BOS-1555). */
@@ -2505,12 +2511,12 @@ export function schedulerService(
         }
         // A ticketless wake an agent started doesn't take the slot its own assigned ticket is waiting for (BOS-1136).
         if (!w.ticketId && wakeClassOf(w) === "agent" && (await hasWaitingTicket(w.agentId))) {
-          await wait("holding while the agent's assigned ticket starts");
+          await wait(HELD_ASSIGNED_TICKET);
           continue;
         }
         // BOS-1555: finish first. A wake that would start the agent on a new ticket waits for its check result.
         if (NEW_TICKET_REASONS.includes(w.reason) && wakeClassOf(w) !== "waiting" && resultFor.has(w.agentId) && w.ticketId !== resultFor.get(w.agentId)) {
-          await wait("holding while the agent's check result is picked up");
+          await wait(HELD_CHECK_RESULT);
           continue;
         }
         // BOS-3703: the CEO's batch never starts beside another CEO run (work, chat or reply lane); it waits for the CEO to be idle.
