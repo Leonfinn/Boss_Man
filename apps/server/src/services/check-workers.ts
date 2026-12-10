@@ -40,6 +40,42 @@ export const MEMORY_MB_MAX = 1_048_576;
 export type WorkerSettings = { name: string; companyIds: string[]; slots: number; checkThreads: number | null; checkMemoryMb: number | null; enabled: boolean; takes?: MachineTakes; mergeKept?: number };
 /** `shared`: set up for more than one company, so other companies' jobs use its slots too (BOS-3191 then leaves it out of the company-wide quick-check reserve). */
 export type Eligible = { id: string; name: string; limit: number; limits?: CheckLimits; policy?: SlotPolicy; shared?: boolean };
+/** BOS-4073: an enabled, connected worker configured for a company that cannot take its checks right now (e.g. out-of-date tools). */
+export type IneligibleWorker = { id: string; name: string; reason: string; takes: MachineTakes };
+
+/**
+ * BOS-4073: pure tool/commit compatibility check for an enabled, online worker against a company runner's reported image.
+ * Shared by checkWorkersService.readiness() and owner-record.ts's workerSetupLines() so the CEO brief never hides an
+ * online worker that is sidelined for out-of-date tools or missing features.
+ */
+export function onlineWorkerReadiness(
+  w: Pick<CheckWorker, "companyIds" | "imageCommit" | "toolchain" | "slots" | "reportedSlots">,
+  companyId: string,
+  feats: readonly string[],
+  runnerCommit: string | null,
+  runnerToolchain: Tc | null = null,
+): Readiness {
+  if (!feats.includes("check-jobs")) return { ok: false, reason: "Its image can't run queued checks: update this machine." };
+  if (!feats.includes(BUNDLE_FEATURE)) return { ok: false, reason: "Its image can't fetch the code to check yet (needs a newer image), so it gets no checks." };
+  if (!w.imageCommit && !w.toolchain) return { ok: false, reason: "It hasn't said which tools or commit its image was built with: update this machine." };
+  if (!w.companyIds.includes(companyId)) return { ok: false, reason: "Not set up for this company." };
+  if (w.toolchain && runnerToolchain) {
+    const diff = [...toolchainDifferences(w.toolchain.tools, runnerToolchain.tools), ...toolchainMissing(w.toolchain.tools, runnerToolchain.tools)];
+    // BOS-4073: compare the tool maps directly when present rather than requiring the raw fingerprint strings to match.
+    // An existing worker or runner built before a comparison rule change (such as matching Node by major version) still
+    // carries its older fingerprint hash even when its tools now match; both sides always send the full tools map.
+    const hasTools = Object.keys(w.toolchain.tools).length > 0 || Object.keys(runnerToolchain.tools).length > 0;
+    if (!diff.length && (hasTools || w.toolchain.fingerprint === runnerToolchain.fingerprint)) return { ok: true, limit: workerLimit(w) };
+    return { ok: false, reason: `Out of date: its tools differ from your runner's (${diff.length ? diff.join("; ") : "see the tool list"}). Redeploy this worker so it rebuilds; no file edit is needed.` };
+  }
+  // One side can't report its tools: fall back to the commit.
+  if (!runnerCommit) return { ok: false, reason: "The company's runner hasn't said which tools or commit its image was built with, so results can't be compared." };
+  if (!w.imageCommit) return { ok: false, reason: "Its image is too old to report its tools and has no commit: update this machine." };
+  if (w.imageCommit.toLowerCase() !== runnerCommit.toLowerCase()) {
+    return { ok: false, reason: w.toolchain ? "Your runner's image is older and can't report its tools, and the commits differ: rebuild the runner (Build and update runners)." : "Its image is older than this check and can't report its tools, and its commit differs from your runner's: redeploy this worker from the current compose.yaml (one time only)." };
+  }
+  return { ok: true, limit: workerLimit(w) };
+}
 
 /** BOS-1602: the worker's split as the queue reads it. */
 export const workerPolicy = (w: Pick<CheckWorker, "takes" | "mergeKept">): SlotPolicy => readPolicy({ takes: w.takes, mergeKept: w.mergeKept });
@@ -102,26 +138,14 @@ export function checkWorkersService(db: Db) {
   }
 
   /**
-   * BOS-1570: a worker matches on the tools checks run with (Node, pnpm, git, ...), not on the commit its image was built
+   * BOS-1570: a worker matches on the tools checks run with (Node major, pnpm, git, ...), not on the commit its image was built
    * from, so a runner update that leaves the tools alone leaves the worker working. The commit stays the test only
    * when one side's image is too old to report its tools.
    */
   function readiness(w: CheckWorker, companyId: string, runnerCommit: string | null, runnerToolchain: Tc | null = null): Readiness {
     const why = machineReason(w);
     if (why) return { ok: false, reason: why };
-    if (!w.companyIds.includes(companyId)) return { ok: false, reason: "Not set up for this company." };
-    if (w.toolchain && runnerToolchain) {
-      const diff = [...toolchainDifferences(w.toolchain.tools, runnerToolchain.tools), ...toolchainMissing(w.toolchain.tools, runnerToolchain.tools)];
-      if (w.toolchain.fingerprint === runnerToolchain.fingerprint && !diff.length) return { ok: true, limit: workerLimit(w) };
-      return { ok: false, reason: `Out of date: its tools differ from your runner's (${diff.length ? diff.join("; ") : "see the tool list"}). Redeploy this worker so it rebuilds; no file edit is needed.` };
-    }
-    // One side can't report its tools: fall back to the commit.
-    if (!runnerCommit) return { ok: false, reason: "The company's runner hasn't said which tools or commit its image was built with, so results can't be compared." };
-    if (!w.imageCommit) return { ok: false, reason: "Its image is too old to report its tools and has no commit: update this machine." };
-    if (w.imageCommit.toLowerCase() !== runnerCommit.toLowerCase()) {
-      return { ok: false, reason: w.toolchain ? "Your runner's image is older and can't report its tools, and the commits differ: rebuild the runner (Build and update runners)." : "Its image is older than this check and can't report its tools, and its commit differs from your runner's: redeploy this worker from the current compose.yaml (one time only)." };
-    }
-    return { ok: true, limit: workerLimit(w) };
+    return onlineWorkerReadiness(w, companyId, features.get(w.id) ?? [], runnerCommit, runnerToolchain);
   }
 
   async function runnerImage(companyId: string): Promise<{ commit: string | null; toolchain: Tc | null }> {
@@ -221,6 +245,21 @@ export function checkWorkersService(db: Db) {
       for (const w of all) {
         const r = readiness(w, companyId, image.commit, image.toolchain);
         if (r.ok) out.push({ id: w.id, name: w.name, limit: r.limit, limits: limitsOf(w), policy: workerPolicy(w), shared: w.companyIds.length > 1 });
+      }
+      return out;
+    },
+
+    /** BOS-4073: enabled, connected workers set up for this company that cannot take its checks now, with why. */
+    async ineligible(companyId: string): Promise<IneligibleWorker[]> {
+      if (!connected.size) return [];
+      const all = await db.select().from(checkWorkers).where(eq(checkWorkers.enabled, true)).orderBy(asc(checkWorkers.createdAt));
+      const mine = all.filter((w) => connected.has(w.id) && w.companyIds.includes(companyId));
+      if (!mine.length) return [];
+      const image = await runnerImage(companyId);
+      const out: IneligibleWorker[] = [];
+      for (const w of mine) {
+        const r = readiness(w, companyId, image.commit, image.toolchain);
+        if (!r.ok) out.push({ id: w.id, name: w.name, reason: r.reason, takes: workerPolicy(w).takes });
       }
       return out;
     },

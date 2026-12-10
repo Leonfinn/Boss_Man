@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkWorkers, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, CHECK_SLOTS_KEY, MAX_CHECK_SLOTS, checkQueue } from "../src/services/check-queue.js";
+import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
 import { BUNDLE_FEATURE, WORKER_REPLACED_CLOSE, checkWorkersService, workerLimit, workerMemoryWarning } from "../src/services/check-workers.js";
 import { hashToken } from "../src/auth.js";
@@ -181,12 +182,51 @@ describe("check workers: scheduling (BOS-1435)", () => {
       expect(s.workers.readiness(lacking, s.co.id, COMMIT, tc(TOOLS, fp))).toEqual({ ok: true, limit: 1 });
     });
 
-    it("goes idle when a tool differs, and the reason names the tool", async () => {
+    it("keeps a connected worker taking queued jobs after an update hold lifts and the runner rebuilt onto a newer Node minor/patch of the same major, even with old raw fingerprints (BOS-4073)", async () => {
       const s = await setup({ runnerSlots: 1 });
-      const w = await withTools(s, tc({ ...TOOLS, node: "22.10.0" }), tc(TOOLS));
+      const workerTools = { ...TOOLS, node: "22.23.0" };
+      const runnerTools = { ...TOOLS, node: "22.24.0" };
+      // Distinct pre-BOS-4073 fingerprints hashed from the full Node version strings: matching reads the tool maps directly.
+      const w = await withTools(s, tc(workerTools, "a".repeat(64)), tc(runnerTools, "b".repeat(64)));
+      expect(s.workers.readiness(w, s.co.id, COMMIT, tc(runnerTools, "b".repeat(64)))).toEqual({ ok: true, limit: 1 });
+      expect((await s.workers.eligible(s.co.id)).map((e) => e.id)).toEqual([w.id]);
+      // Server update hold is active: merge checks wait; lifting the hold dispatches to both runner and worker on the next pass.
+      await s.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "window", approvedAt: new Date().toISOString() } });
+      const a = await s.req(s.co, { kind: "merge", scope: "full" });
+      const b = await s.req(s.co, { kind: "merge", scope: "full" });
+      await s.d.pump();
+      expect((await s.job(a.id)).state).toBe("queued");
+      expect((await s.job(b.id)).state).toBe("queued");
+      await s.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      await s.d.pump();
+      expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
+      expect((await s.job(b.id)).workerId).toBe(w.id);
+      expect((await s.q.status(s.co.id)).running).toHaveLength(2);
+      expect(s.d.idleSlots(s.co.id)).toEqual([]);
+    });
+
+    it("goes idle when a Node major or another tool differs, names the tool, and surfaces in idleSlots while work waits (BOS-1570, BOS-4073)", async () => {
+      const s = await setup({ runnerSlots: 1 });
+      const w = await withTools(s, tc({ ...TOOLS, node: "20.19.0" }), tc({ ...TOOLS, node: "22.24.0" }));
       expect(await s.workers.eligible(s.co.id)).toEqual([]);
       const row = (await s.workers.list()).find((x) => x.id === w.id)!;
-      expect(row.companies[0]!.reason).toMatch(/Out of date.*node 22\.10\.0 here, 22\.11\.0 on your runner.*Redeploy.*no file edit/);
+      expect(row.companies[0]!.reason).toMatch(/Out of date.*node 20\.19\.0 here, 22\.24\.0 on your runner.*Redeploy.*no file edit/);
+      const a = await s.req(s.co, { kind: "merge", scope: "full" });
+      const b = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.d.pump();
+      expect((await s.job(a.id)).runnerId).toBe(s.co.runnerId);
+      expect((await s.job(b.id)).state).toBe("queued");
+      expect((await s.q.status(s.co.id)).running).toHaveLength(1);
+      const [idle] = s.d.idleSlots(s.co.id);
+      expect(idle).toMatchObject({ machineKey: `worker:${w.id}`, code: "not_ready", expected: false, jobId: b.id });
+      expect(idle!.text).toMatch(/out of date.*node 20\.19\.0 here, 22\.24\.0 on your runner/i);
+      // Shifting the oldest queued job keeps the worker's idle clock instead of resetting the 5-minute alarm.
+      const since = idle!.since.getTime();
+      const c = await s.req(s.co, { kind: "pre_review", scope: "quick" });
+      await s.q.cancel(b.id, "dropped");
+      await s.d.pump();
+      expect(s.d.idleSlots(s.co.id)[0]).toMatchObject({ jobId: c.id, code: "not_ready" });
+      expect(s.d.idleSlots(s.co.id)[0]!.since.getTime()).toBe(since);
     });
 
     it("says 'worker code too old' when a worker's protocol is refused, instead of a bare Offline", async () => {

@@ -11,6 +11,7 @@ import {
   Toolchain,
   ciBranchFor,
   platformFingerprint,
+  toolCompareVersion,
   toolchainDifferences,
   toolchainMissing,
 } from "../src/protocol.js";
@@ -58,8 +59,13 @@ describe("toolchainDifferences (compared tools)", () => {
     expect(toolchainDifferences({ node: "22.11", git: "2.39" }, { node: "22.11", git: "2.39" })).toEqual([]);
   });
 
-  it("names a differing version on both sides", () => {
-    expect(toolchainDifferences({ node: "22.11" }, { node: "22.12" })).toEqual(["node 22.11 here, 22.12 on your runner"]);
+  it("matches Node across compatible minor/patch versions of the same major, and names a differing major or other tool (BOS-4073)", () => {
+    expect(toolCompareVersion("node", "22.23.0")).toBe("22");
+    expect(toolCompareVersion("node", "22.24.0")).toBe("22");
+    expect(toolCompareVersion("pnpm", "10.28.0")).toBe("10.28.0");
+    expect(toolchainDifferences({ node: "22.23.0" }, { node: "22.24.0" })).toEqual([]);
+    expect(toolchainDifferences({ node: "20.19.0" }, { node: "22.24.0" })).toEqual(["node 20.19.0 here, 22.24.0 on your runner"]);
+    expect(toolchainDifferences({ pnpm: "10.27.0" }, { pnpm: "10.28.0" })).toEqual(["pnpm 10.27.0 here, 10.28.0 on your runner"]);
   });
 
   it("reports a tool missing on either side", () => {
