@@ -1,14 +1,15 @@
 // BOS-4036: per-run peak memory persistence (API, transcript, MCP history) and runner.oom_kill recording + CEO alert.
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { agentProcessExitedError, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, runners, runs, wakes } from "../src/db/schema.js";
+import { activity, decisions, runners, runs, wakes, watchdogActions } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
+import { runErrorRetry } from "../src/services/run-error-retry.js";
 
 const GIB = 1024 ** 3;
 
@@ -35,10 +36,7 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   let seq = 0;
-  const emit = async (event: RunnerEvent) => {
-    await built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.toISOString(), event });
-    await new Promise((res) => setTimeout(res, 100));
-  };
+  const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: clock.toISOString(), event });
   const mcp = async (agentId: string) => {
     const [r] = await db.insert(runs).values({ companyId: company.id, agentId }).returning();
     const token = await issueRunToken(db, { companyId: company.id, runId: r!.id, agentId });
@@ -109,6 +107,7 @@ describe("run peak memory and runner OOM kills (BOS-4036)", () => {
       { id: runB, companyId: c.company.id, agentId: c.ceo.id, ticketId: null, model: "claude-opus", startedAt: new Date("2026-12-10T09:55:00Z") },
     ]);
 
+    const wakesInitial = (await c.db.select().from(wakes).where(eq(wakes.companyId, c.company.id))).length;
     await c.emit({
       type: "runner.oom_kill",
       delta: 1,
@@ -119,7 +118,14 @@ describe("run peak memory and runner OOM kills (BOS-4036)", () => {
         { runId: runA, agentBytes: 18 * GIB, childrenBytes: 512 * 1024 ** 2, agentPeakBytes: 18 * GIB, childrenPeakBytes: 512 * 1024 ** 2 },
       ],
     });
-    // Followed by runA ending with the OOM-kill error: must NOT create a second repeated_failure CEO card.
+    await vi.waitFor(async () => {
+      expect(await c.db.select().from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "runner_oom_kill")))).toHaveLength(1);
+      expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(1);
+      expect(await c.db.select().from(watchdogActions).where(eq(watchdogActions.companyId, c.company.id))).toHaveLength(1);
+    });
+    expect((await c.db.select().from(wakes).where(eq(wakes.companyId, c.company.id))).length).toBeGreaterThan(wakesInitial);
+
+    // Followed by runA ending with the OOM-kill error: must NOT create a second repeated_failure CEO card or auto-resume.
     await c.emit({
       type: "run.ended",
       runId: runA,
@@ -127,6 +133,11 @@ describe("run peak memory and runner OOM kills (BOS-4036)", () => {
       error: agentProcessExitedError(null, "", { signal: "SIGKILL", oomKill: { agentPeakBytes: 18 * GIB, childrenPeakBytes: 512 * 1024 ** 2 } }),
       memory: { agentPeakBytes: 18 * GIB, childrenPeakBytes: 512 * 1024 ** 2 },
     });
+    const resume = vi.fn();
+    const alert = vi.fn();
+    expect(await runErrorRetry(c.db, { now: () => c.clock, resume, alert }).afterRun(runA)).toBe("skipped");
+    expect(resume).not.toHaveBeenCalled();
+    expect(alert).not.toHaveBeenCalled();
 
     const acts = await c.db.select().from(activity).where(and(eq(activity.companyId, c.company.id), eq(activity.kind, "runner_oom_kill")));
     expect(acts).toHaveLength(1);
@@ -160,6 +171,12 @@ describe("run peak memory and runner OOM kills (BOS-4036)", () => {
       total: 2,
       limitBytes: 9 * GIB,
       runs: [{ runId: runB, agentBytes: 7 * GIB, childrenBytes: 0, agentPeakBytes: 7 * GIB, childrenPeakBytes: 0 }],
+    });
+    await vi.waitFor(async () => {
+      const updated = await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+      const ctx = updated[0]?.context as { items?: unknown[]; lastAppendedAt?: string } | null;
+      expect(ctx?.items).toHaveLength(2);
+      expect(ctx?.lastAppendedAt).toBeTruthy();
     });
     expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(1);
     expect((await c.db.select().from(wakes).where(eq(wakes.companyId, c.company.id))).length).toBe(wakesBefore);
