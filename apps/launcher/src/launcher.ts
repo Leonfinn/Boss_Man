@@ -6,7 +6,7 @@ import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
 import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
 
 /** The Claude pack installer's label (claude-pack.ts packInstallerSpec). */
 const PACK_LABEL = "boss-man.claude-pack";
@@ -329,7 +329,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     // BOS-4032: this company's share of the host, worked out with every other runner and container (after the old runner is gone,
     // so its own limit isn't counted twice). A failure falls back to the company's own plan, which is still within host − reserve.
     const size = await sizing(slug)
-      .then((s) => s.sizes[slug])
+      .then((s) => ownEntry(s.sizes, slug))
       .catch(() => undefined);
     const id = await docker.create(containerName(slug, cfg.stack), containerSpec(cfg, slug, image, host, size));
     try {

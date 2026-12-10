@@ -187,3 +187,39 @@ describe("planMemory (BOS-4032)", () => {
     expect(spec.Env).toContain(`BOSSMAN_AGENT_MEMORY=${6 * GIB}`);
   });
 });
+
+describe("a company slugged \"constructor\" (BOS-4089)", () => {
+  // SLUG allows "constructor", which a plain object-key read finds on Object.prototype: the company was sized from a built-in
+  // function (no agents, no checks flag) instead of its own entry, or, with no entry, read as one.
+  it("is sized from its own entry, like any other slug", () => {
+    const cfg = { ...pushed, companies: { constructor: { agents: 1, checks: false }, other: { agents: 1, checks: false } }, hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "constructor")).toEqual(planCompany(cfg, "other"));
+    expect(planCompany(cfg, "constructor").agents).toBe(1);
+    const { sizes } = planMemory(cfg, ["constructor", "other"], []);
+    expect(sizes.constructor).toEqual(sizes.other);
+  });
+
+  it("with no entry of its own, falls back to the instance-wide plan, as any slug missing from the list does", () => {
+    const cfg = { ...pushed, companies: { other: { agents: 1, checks: false } }, hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "constructor")).toEqual(planCompany(cfg, "missing"));
+    expect(planCompany(cfg, "constructor").agents).toBe(17);
+  });
+
+  it("shares a scaled budget from its own entry", () => {
+    const cfg = { ...pushed, companies: { ...companies, constructor: { agents: 1, checks: true } }, hostMemoryBytes: 40 * GIB };
+    const { budget, sizes } = planMemory(cfg, ["big", "small1", "constructor"], others);
+    expect(budget!.scaled).toBe(true);
+    expect(sizes.constructor).toEqual(sizes.small1);
+  });
+
+  it("still counts toward `over` when only one side lists it", () => {
+    const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB };
+    const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
+    // A runner still running for a company no longer planned: its 25 GB limit puts the machine over.
+    expect(withActual(budget!, sizes, { constructor: 25 * GIB }).over).toBe(true);
+    // And a planned "constructor" with no running runner yet: the sum must stay a number (it was NaN, so `over` read false).
+    const planned = planMemory({ ...cfg, companies: { ...companies, constructor: { agents: 30, checks: true } } }, ["big", "constructor"], others);
+    expect(withActual(planned.budget!, planned.sizes, {}).over).toBe(planned.budget!.over);
+    expect(withActual(planned.budget!, { ...planned.sizes, constructor: { memoryBytes: 60 * GIB, slots: 1, why: "" } }, {}).over).toBe(true);
+  });
+});

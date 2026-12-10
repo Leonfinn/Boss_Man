@@ -5,6 +5,14 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/**
+ * BOS-4089: a per-company record's own entry for `slug`, or undefined. A plain `rec[slug]` reads Object.prototype for a company
+ * slugged "constructor" (the one Object.prototype name SLUG allows) and would size it from a built-in function.
+ */
+export function ownEntry<T>(rec: Record<string, T> | undefined, slug: string): T | undefined {
+  return rec && Object.hasOwn(rec, slug) ? rec[slug] : undefined;
+}
 export const LABEL = "boss-man.launcher";
 export const COMPANY_LABEL = "boss-man.company";
 /** The network guard (BOS-324): a sidecar in each runner's network namespace that blocks private networks. */
@@ -428,7 +436,7 @@ export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {})
 
 /** BOS-4032: one company's plan on its own: its own agents number and whether its checks run here, else the instance-wide ones. */
 export function planCompany(cfg: LauncherConfig, slug: string): ChecksPlan {
-  const c = cfg.companies?.[slug];
+  const c = ownEntry(cfg.companies, slug);
   return c ? planChecks({ ...cfg, requestedAgents: c.agents }, { checks: c.checks }) : planChecks(cfg);
 }
 
@@ -484,7 +492,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
     // while everything fits, so a company holding an old large size doesn't take a share it doesn't need from the others.
     const formula = new Map(
       [...plans].map(([s, p]) => {
-        const c = cfg.companies?.[s];
+        const c = ownEntry(cfg.companies, s);
         const agents = c?.agents ?? cfg.requestedAgents!;
         const base = RUNNER_AGENT_BASE_BYTES + RUNNER_PER_AGENT_BYTES * agents;
         const own = base + (c?.checks === false ? 0 : RUNNER_PER_SLOT_BYTES * p.slots);
@@ -494,7 +502,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
     const fill = shareOut([...formula.values()].map((f) => f.bytes), budgetBytes);
     let i = 0;
     for (const [s, p] of plans) {
-      const c = cfg.companies?.[s];
+      const c = ownEntry(cfg.companies, s);
       const { agents, base, bytes } = formula.get(s)!;
       const memoryBytes = fill[i++]!;
       const least = agents >= 1 ? RUNNER_AGENT_MIN_BYTES : RUNNER_MIN_BYTES;
@@ -520,7 +528,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
 export function withActual(budget: MemoryBudget, sizes: Record<string, RunnerSize>, actual: Record<string, number>): MemoryBudget {
   const slugs = new Set([...Object.keys(sizes), ...Object.keys(actual)]);
   let promised = 0;
-  for (const s of slugs) promised += Math.max(sizes[s]?.memoryBytes ?? 0, actual[s] ?? 0);
+  for (const s of slugs) promised += Math.max(ownEntry(sizes, s)?.memoryBytes ?? 0, ownEntry(actual, s) ?? 0);
   const actualRunnersBytes = Object.values(actual).reduce((t, b) => t + b, 0);
   return { ...budget, actualRunnersBytes, over: budget.over || promised + budget.otherLimitedBytes + budget.guardBytes > budget.hostBytes - budget.reserveBytes };
 }
