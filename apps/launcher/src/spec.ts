@@ -470,7 +470,7 @@ function biggest(list: HostContainer[], k = 3): string {
 }
 
 /**
- * BOS-4032, reworked by BOS-4106 (decision record ADR-0011 in the wiki, Engineering/Architecture/Decisions): every runner of this
+ * BOS-4032, reworked by BOS-4106 (decision record DR-092 in the wiki, Engineering/Decisions): every runner of this
  * launcher sized against the whole host. A runner's memory limit is a ceiling, not a booking: each runner gets what its own company
  * needs (planCompany), capped so that this one runner can reach its limit while every other Boss Man runner on the host (this
  * launcher's and another stack's) sits idle at PEER_IDLE_BYTES and every other container uses its whole limit, all within
