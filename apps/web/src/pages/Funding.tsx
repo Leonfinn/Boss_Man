@@ -1004,7 +1004,7 @@ function KindTable({ id, v, base, firstHead, totalLabel, showNotItemised }: { id
     </>
   );
   return (
-    <div className="table-wrap" data-testid={id}>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={totalLabel} data-testid={id}>
       <table className="stack-table">
         <thead>
           <tr>

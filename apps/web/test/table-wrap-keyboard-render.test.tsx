@@ -12,7 +12,7 @@ import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 const here = (p: string) => new URL(p, import.meta.url);
 
-const PAGES: Record<string, number> = { Runs: 3, Agents: 1, Funding: 1, Secrets: 1, Engagements: 2, Features: 1 };
+const PAGES: Record<string, number> = { Runs: 3, Agents: 1, Funding: 2, Secrets: 1, Engagements: 2, Features: 1 };
 
 describe("every .table-wrap on the six pages is a named, focusable region", () => {
   for (const [page, count] of Object.entries(PAGES)) {
