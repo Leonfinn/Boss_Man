@@ -4,7 +4,7 @@ import { openPglite } from "../src/db/client.js";
 import { companies, decisions, runners, serverSizeReadings, settings } from "../src/db/schema.js";
 import { limitCounts, recordLimitHit, resetLimitCounts } from "../src/db/limit-counts.js";
 import { makeLimitWatcher, dbPoolLimits } from "../src/db/client.js";
-import { maskQuery, dataHealthService, type DockerDf } from "../src/services/data-health.js";
+import { maskQuery, dataHealthService, type DockerDf, type ContainerReading } from "../src/services/data-health.js";
 import type { RunnerFolders } from "../src/services/disk-breakdown.js";
 
 const GB = 1024 ** 3;
@@ -19,7 +19,7 @@ afterEach(async () => {
 // reservedGb: space the filesystem keeps back for root, as free blocks a normal user cannot use (bfree − bavail). Left out: no free-block count at all.
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
-async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null> } = {}) {
+async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null> } = {}) {
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");
@@ -32,6 +32,7 @@ async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: num
     // The tests that do not look at the new parts get none, so the figures they check stay as they were.
     runnerFolders: opts.runnerFolders ?? (async () => []),
     backupsBytes: opts.backupsBytes ?? (async () => null),
+    containers: opts.containers,
   });
   return { db: opened.db, svc, companyId: co!.id, setClock: (d: Date) => (clock = d) };
 }
@@ -378,6 +379,62 @@ describe("server health", () => {
 
 // BOS-3455: the used space as parts that add up. Made-up figures in the proportions of the case that was reported: a data disk
 // with a fifth of its used space in the parts Docker reports and the rest in the runner's own folders.
+describe("memory by container part (BOS-4108)", () => {
+  const MB = 1024 ** 2;
+  it("sums the containers into the parts the owner knows, with the total, and names a log with no size limit", async () => {
+    const readings: ContainerReading[] = [
+      { name: "bm-server-1", memoryBytes: 900 * MB, memoryLimitBytes: 2 * GB, logBytes: 40 * MB, logLimitBytes: 50 * MB },
+      { name: "bm-db-1", memoryBytes: 300 * MB, memoryLimitBytes: 1 * GB, logBytes: 5 * MB, logLimitBytes: 10 * MB },
+      { name: "bm-runner-1", memoryBytes: 3 * GB, memoryLimitBytes: 6 * GB, logBytes: 250 * MB, logLimitBytes: null },
+      { name: "bm-worker-2", memoryBytes: 1 * GB, memoryLimitBytes: 4 * GB, logBytes: 0, logLimitBytes: null },
+      { name: "penpot-frontend", memoryBytes: 200 * MB, memoryLimitBytes: null, logBytes: 2 * MB, logLimitBytes: null },
+    ];
+    const { svc } = await setup({ containers: async () => readings });
+    const h = await svc.read();
+    expect(h.memory).not.toBeNull();
+    const m = h.memory!;
+    expect(m.totalBytes).toBe(900 * MB + 300 * MB + 3 * GB + 1 * GB + 200 * MB);
+    const by = Object.fromEntries(m.parts.map((p) => [p.key, p]));
+    expect(by.server).toMatchObject({ label: "Server", kind: "server", memoryBytes: 900 * MB });
+    expect(by.db).toMatchObject({ label: "Database", memoryBytes: 300 * MB });
+    expect(by.runner).toMatchObject({ label: "Runners", memoryBytes: 3 * GB });
+    // A check worker and a front end are neither the server, the database nor a runner: they land in "other".
+    expect(by.other).toMatchObject({ label: "Other containers", memoryBytes: 1 * GB + 200 * MB });
+    // A container that is up with a log file and no limit is named; one with an empty log is not.
+    expect(m.noLogLimit).toEqual(["bm-runner-1", "penpot-frontend"]);
+  });
+
+  it("is null when the host reported no per-container readings", async () => {
+    const { svc } = await setup({ containers: async () => null });
+    expect((await svc.read()).memory).toBeNull();
+    const { svc: svc2 } = await setup({ containers: async () => [] });
+    expect((await svc2.read()).memory).toBeNull();
+  });
+
+  it("reads the per-container readings from the host facts by default", async () => {
+    const opened = await openPglite();
+    close = opened.close;
+    const now = new Date("2026-11-23T09:00:00Z");
+    // The facts the reporter writes: container.<name>.<field>, as host-facts.ts flattens them.
+    const facts = {
+      "container.bm-server-1.memoryBytes": { value: "104857600", source: "host", at: "" },
+      "container.bm-server-1.logBytes": { value: "10485760", source: "host", at: "" },
+      "container.bm-server-1.logLimitBytes": { value: "52428800", source: "host", at: "" },
+      "container.bm-runner-1.memoryBytes": { value: "209715200", source: "host", at: "" },
+      "container.bm-runner-1.logBytes": { value: "5242880", source: "host", at: "" },
+    };
+    await opened.db.insert(settings).values({ key: "host_facts", value: { facts, hostName: "box", reportedAt: "" } });
+    const svc = dataHealthService(opened.db, { now: () => now, statfs: disk(50), dockerDf: async () => null, workspacesBytes: async () => null, backupsBytes: async () => null, runnerFolders: async () => [] });
+    const h = await svc.read();
+    const by = Object.fromEntries((h.memory?.parts ?? []).map((p) => [p.key, p]));
+    expect(by.server?.memoryBytes).toBe(100 * MB);
+    expect(by.runner?.memoryBytes).toBe(200 * MB);
+    expect(h.memory?.totalBytes).toBe(300 * MB);
+    // The runner's log has data and no limit: it is named as able to fill the disk.
+    expect(h.memory?.noLogLimit).toEqual(["bm-runner-1"]);
+  });
+});
+
 describe("where the used space goes (BOS-3455)", () => {
   const df: DockerDf = { images: { size: 19 * GB, reclaimable: 4 * GB }, buildCache: { size: 20 * GB, reclaimable: 20 * GB }, volumes: { size: 5 * GB, reclaimable: 0 }, containers: { size: 1 * GB, reclaimable: 0 } };
   const hostFolders = (over: Partial<RunnerFolders> = {}): RunnerFolders => ({

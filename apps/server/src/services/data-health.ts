@@ -37,6 +37,12 @@ export type DockerDf = {
 /** One Docker category with its today and 7-day-ago size, for the panel and the warning. */
 export type DockerCategory = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes: number; weekAgoBytes: number | null };
 
+/** BOS-4108: one container's reading for the Server health memory-by-part list. */
+export type ContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null };
+/** BOS-4108: memory in use by part (server, database, each runner, other containers) with the total, and the containers
+ * whose log has data but no size limit (they can grow until the disk is full). */
+export type MemoryByPart = { totalBytes: number; parts: { key: string; label: string; kind: "server" | "database" | "runner" | "other"; memoryBytes: number; memoryLimitBytes: number | null }[]; noLogLimit: string[] };
+
 export type DataHealth = {
   disk: { freeBytes: number; totalBytes: number; freePercent: number; reservedBytes: number } | null;
   database: { bytes: number | null; dayAgoBytes: number | null; weekAgoBytes: number | null; growthPercent7d: number | null };
@@ -53,6 +59,9 @@ export type DataHealth = {
   breakdown: DiskBreakdown | null;
   /** BOS-3455: the database's biggest tables today, so a growing database says what grew. Empty when they could not be read. */
   biggestTables: { name: string; bytes: number }[];
+  /** BOS-4108: memory in use by container part with the total, and the containers whose log has no size limit. Null when
+   * the host reported no per-container readings (an older reporter, or Docker absent). */
+  memory: MemoryByPart | null;
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -81,6 +90,9 @@ export function dataHealthService(
     runnerFolders?: () => Promise<RunnerFolders[]>;
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
+    /** BOS-4108: each container's memory in use, memory limit, log size and log limit, as the host last reported them
+     * (empty when none). Null when no per-container reading was reported. Default: the host facts (`container.*`). */
+    containers?: () => Promise<ContainerReading[] | null>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -129,6 +141,37 @@ export function dataHealthService(
       }
     });
 
+  // BOS-4108: each container's memory and log readings, from the host facts the reporter writes (container.<name>.*). A
+  // name roll-up keeps the four figures together; a container with no reading at all is left out. Null when the host has
+  // reported no per-container facts at all (an older reporter, or no Docker), so the panel can say "not measured".
+  const containers: () => Promise<ContainerReading[] | null> =
+    deps.containers ??
+    (async () => {
+      try {
+        const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "host_facts"));
+        const facts = (row?.value as { facts?: Record<string, { value: string }> } | undefined)?.facts ?? {};
+        const by = new Map<string, ContainerReading>();
+        let any = false;
+        for (const [key, f] of Object.entries(facts)) {
+          const m = /^container\.(.+)\.(memoryBytes|memoryLimitBytes|logBytes|logLimitBytes)$/.exec(key);
+          if (!m) continue;
+          const n = Number(f.value);
+          if (!Number.isFinite(n) || n < 0) continue;
+          any = true;
+          const name = m[1]!;
+          const c = by.get(name) ?? { name, memoryBytes: 0, memoryLimitBytes: null, logBytes: null, logLimitBytes: null };
+          if (m[2] === "memoryBytes") c.memoryBytes = n;
+          else if (m[2] === "memoryLimitBytes") c.memoryLimitBytes = n;
+          else if (m[2] === "logBytes") c.logBytes = n;
+          else c.logLimitBytes = n;
+          by.set(name, c);
+        }
+        return any ? [...by.values()] : null;
+      } catch {
+        return null;
+      }
+    });
+
   /** The database's five biggest tables (data and indexes), or none when this database cannot say. */
   async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
     try {
@@ -142,6 +185,35 @@ export function dataHealthService(
     } catch {
       return [];
     }
+  }
+
+  /** BOS-4108: the containers' memory grouped into the parts the owner knows (server, database, each runner, other), the
+   * total, and the containers whose log has data but no size limit. Null when nothing per container was reported. */
+  function memoryByPart(readings: ContainerReading[] | null): MemoryByPart | null {
+    if (!readings || !readings.length) return null;
+    // The part a container belongs to, from its docker name: the server, the database, a runner, or anything else. The
+    // names are matched on the same words the stack and launchers use, so a host with its own naming lands in "Other".
+    const partOf = (name: string): { key: string; label: string; kind: MemoryByPart["parts"][number]["kind"] } => {
+      if (/(^|[-_])runner|^buildchild/.test(name)) return { key: "runner", label: "Runners", kind: "runner" };
+      if (/(^|[-_])db([-_]|$)|postgres|database/.test(name)) return { key: "db", label: "Database", kind: "database" };
+      if (/(^|[-_])server([-_]|$)/.test(name)) return { key: "server", label: "Server", kind: "server" };
+      return { key: "other", label: "Other containers", kind: "other" };
+    };
+    const parts = new Map<string, MemoryByPart["parts"][number]>();
+    let totalBytes = 0;
+    const noLogLimit: string[] = [];
+    for (const c of readings) {
+      const p = partOf(c.name);
+      const cur = parts.get(p.key) ?? { key: p.key, label: p.label, kind: p.kind, memoryBytes: 0, memoryLimitBytes: null };
+      cur.memoryBytes += c.memoryBytes;
+      // A limit is only summed when every container in the part has one; one without a limit means the part has none.
+      if (c.memoryLimitBytes !== null) cur.memoryLimitBytes = (cur.memoryLimitBytes ?? 0) + c.memoryLimitBytes;
+      else cur.memoryLimitBytes = null;
+      parts.set(p.key, cur);
+      totalBytes += c.memoryBytes;
+      if (c.logBytes !== null && c.logBytes > 0 && c.logLimitBytes === null) noLogLimit.push(c.name);
+    }
+    return { totalBytes, parts: [...parts.values()], noLogLimit };
   }
 
   function disk() {
@@ -334,6 +406,7 @@ export function dataHealthService(
         workspaces,
         breakdown,
         biggestTables: await biggestTables(),
+        memory: memoryByPart(await containers().catch(() => null)),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),

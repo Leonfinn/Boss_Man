@@ -161,6 +161,46 @@ describe("host facts settings record (BOS-419)", () => {
     expect(flat["repo.probeWhy"]).toBe(""); // present as a value, so the panel can say "no reason was given"
   });
 
+  it("gives each container's memory in use, memory limit, log size and log limit as facts (BOS-4108)", async () => {
+    // A real report from BOS-4095's follow-up: the server and database, a runner with a not-yet-set log limit, and a
+    // container whose driver keeps no log file. The figures the BOS-4095 wiki page marked "not yet read" are here.
+    const dir = await withHost({
+      ...REPORT,
+      containers: {
+        "bm-server-1": { memoryBytes: 754974720, memoryLimitBytes: 2147483648, logBytes: 52428800, logLimitBytes: 52428800 },
+        "bm-db-1": { memoryBytes: 268435456, memoryLimitBytes: 1073741824, logBytes: 10485760, logLimitBytes: 10485760 },
+        "bm-runner-1": { memoryBytes: 3221225472, memoryLimitBytes: 6442450944, logBytes: 209715200 },
+      },
+    });
+    const flat = flattenHostRecord((await hostFactsService({ dir }).read())!);
+    expect(flat["container.bm-server-1.memoryBytes"]).toBe("754974720");
+    expect(flat["container.bm-server-1.memoryLimitBytes"]).toBe("2147483648");
+    expect(flat["container.bm-server-1.logBytes"]).toBe("52428800");
+    expect(flat["container.bm-server-1.logLimitBytes"]).toBe("52428800");
+    expect(flat["container.bm-db-1.memoryBytes"]).toBe("268435456");
+    // A log with no limit: the size is there, the limit is missing (which is what the panel reports as "no limit").
+    expect(flat["container.bm-runner-1.logBytes"]).toBe("209715200");
+    expect(flat["container.bm-runner-1.logLimitBytes"]).toBeUndefined();
+  });
+
+  it("reads back each container's figures from the report for the panel (BOS-4108)", async () => {
+    const dir = await withHost({
+      ...REPORT,
+      containers: {
+        "bm-server-1": { memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40 },
+        "bm-runner-1": { memoryBytes: 500 },
+      },
+    });
+    const svc = hostFactsService({ dir });
+    expect(await svc.containers()).toEqual([
+      { name: "bm-server-1", memoryBytes: 100, memoryLimitBytes: 200, logBytes: 30, logLimitBytes: 40 },
+      { name: "bm-runner-1", memoryBytes: 500, memoryLimitBytes: null, logBytes: null, logLimitBytes: null },
+    ]);
+    // A report with no containers section (an older reporter) reads as an empty list, not "unknown".
+    const old = await withHost(REPORT);
+    expect(await hostFactsService({ dir: old }).containers()).toEqual([]);
+  });
+
   it("merges host add-on states with the server's own, keeping the worse", () => {
     const own = unknownAddons("test");
     own.ntfy = { state: "running", since: null, source: "x" };

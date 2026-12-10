@@ -104,4 +104,45 @@ describe("Server health", () => {
     expect(text("health-db")).toContain("growth: not enough history yet");
     expect(text("health-slow")).toContain("No query is running over 60 seconds.");
   });
+
+  it("shows memory by part with the total, and names a container whose log has no size limit (BOS-4108)", async () => {
+    const MB = 1024 ** 2;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          disk: null,
+          database: { bytes: 1000 * MB, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+          limits: { statementTimeouts: 0, poolFull: 0 },
+          slowQueries: [],
+          warnings: [],
+          memory: {
+            totalBytes: 5 * 1024 ** 3,
+            parts: [
+              { key: "server", label: "Server", kind: "server", memoryBytes: 900 * MB, memoryLimitBytes: 2 * 1024 ** 3 },
+              { key: "db", label: "Database", kind: "database", memoryBytes: 300 * MB, memoryLimitBytes: 1024 ** 3 },
+              { key: "runner", label: "Runners", kind: "runner", memoryBytes: 3 * 1024 ** 3, memoryLimitBytes: null },
+            ],
+            noLogLimit: ["bm-runner-1"],
+          },
+        }),
+      ),
+    );
+    render(<ServerHealth />);
+    const line = await screen.findByTestId("health-memory");
+    expect(line.textContent).toContain("Runners 3.00 GB");
+    expect(line.textContent).toContain("Server 900 MB of 2.00 GB allowed");
+    expect(line.textContent).toContain("of 5.00 GB in all");
+    expect(text("health-log-no-limit")).toContain("bm-runner-1");
+  });
+
+  it("shows no memory-by-part line when the host reported no readings", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ disk: null, database: { bytes: 1000, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null }, limits: { statementTimeouts: 0, poolFull: 0 }, slowQueries: [], warnings: [], memory: null })),
+    );
+    render(<ServerHealth />);
+    await screen.findByTestId("health-disk");
+    expect(screen.queryByTestId("health-memory")).toBeNull();
+  });
 });

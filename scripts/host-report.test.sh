@@ -57,11 +57,24 @@ cat >"$K/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 printf 'docker.%s\n' "$(printf '%s\0' "$@" | sha256sum | cut -c1-24)" >>"$FAKE_DOCKER_LOG"
 case "$*" in
+  "ps -a --filter label=com.docker.compose.project --format {{.ID}}\\t{{.Names}}")
+    printf 'abc123def456\tbm-server-1\nabc123def457\tbm-db-1\n' ;;
+  "ps -a --filter label=boss-man.launcher=1 --format {{.ID}}\\t{{.Names}}") ;;
   "ps -a --filter label=com.docker.compose.project --format "*)
     printf 'abc123def456\tbm-server-1\texited\tExited (1) 2 hours ago\t2 hours ago\tboss-man\tserver\t-\t-\n'
     printf 'abc123def457\tbm-db-1\trunning\tUp 2 hours (unhealthy)\t2 hours ago\tboss-man\tdb\t-\t-\n' ;;
   "ps -a --filter label=boss-man.launcher=1 --format "*) ;;
   "ps -aq --filter label=com.docker.compose.project") printf 'abc123def456\nabc123def457\n' ;;
+  "stats --no-stream --format "*)
+    # BOS-4108: bm-server-1 is stopped (0 in use), bm-db-1 uses 300MiB of 1GiB.
+    printf 'abc123def456\tbm-server-1\t0B / 0B\n'
+    printf 'abc123def457\tbm-db-1\t300MiB / 1GiB\n' ;;
+  "inspect -f {{.LogPath}}|"*)
+    case "${*: -1}" in
+      # bm-server-1's json-file log has no size limit (max-size unset): its growth is reported, never stopped.
+      abc123def456) printf '/var/lib/docker/containers/abc123def456/abc123def456-json.log|json-file|<no value>\n' ;;
+      abc123def457) printf '/var/lib/docker/containers/abc123def457/abc123def457-json.log|json-file|10m\n' ;;
+    esac ;;
   "ps --filter label=com.docker.compose.service=ntfy --format {{.Names}}") echo bm-ntfy-1 ;;
   "ps --filter label=com.docker.compose.service=server --format {{.ID}}") echo abc123def456 ;;
   "ps --filter label=com.docker.compose.service=server-"*) ;;
@@ -125,7 +138,8 @@ root_parity() { # awkdir dir out-file -> prints the missing keys
   (
     eval "$(sed -n '/^ADDON_SERVICES=/p;/^have_docker()/p;/^dk_key()/p;/^report_docker_facts() {/,/^}/p' "$here/host-deployer.sh")"
     declare -F report_docker_facts >/dev/null || fail "report_docker_facts is not in host-deployer.sh"
-    PATH="$awkdir:$K/bin:$PATH" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
+    mkdir -p "$dir/state"
+    PATH="$awkdir:$K/bin:$PATH" STATE="$dir/state" FAKE_DOCKER_LOG="$log" report_docker_facts "$dir"
   )
   local recorded
   recorded="$(cd "$dir" && find . -name 'docker.*.txt' | sed 's#^\./##; s#\.txt$##' | sort -u)"
@@ -154,6 +168,17 @@ for part in '"container_status": {' '"restart_counts": {' '"addons": {' '"ntfy":
   [[ $a == "$b" ]] || fail "handed root's reads, the $part section differs: by hand '$a', handed '$b'"
 done
 grep -qF '"unhealthy": 1' "$K/handed.json" || fail "the fake docker's unhealthy database was not counted"
+# 2b-2. BOS-4108: each container's memory in use, memory limit and log limit, and (from root's stat of the log file)
+# its log size. bm-db-1 uses 300MiB of a 1GiB limit and its log has a 10m limit; bm-server-1 is stopped and its log
+# driver keeps no file. The section is the same by hand and handed root's reads (the parity above covers it).
+has "$K/by-hand.json" '"containers": {"bm-server-1": {"memoryBytes": 0}, "bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logLimitBytes": 10485760}}'
+has "$K/handed.json" '"containers": {"bm-server-1": {"memoryBytes": 0}, "bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logLimitBytes": 10485760}}'
+# Handed root's log sizes, each container's log size is carried, and a log with data and no size limit is named:
+# bm-server-1's json-file log has no 10m-style limit, so it is named as able to grow until the disk is full.
+(cd "$I/src" && BOSSMAN_REPORT_DOCKER_DIR="$K/root" BOSSMAN_REPORT_PROBE=failed BOSSMAN_REPORT_LOG_SIZES=$'abc123def456 2048\nabc123def457 4096' BOSSMAN_REPORT_OUT=- bash scripts/host-report.sh >"$K/logs.json" 2>"$K/err") || { cat "$K/err"; fail "the reporter failed with root's log sizes handed over (BOS-4108)"; }
+has "$K/logs.json" '"bm-db-1": {"memoryBytes": 314572800, "memoryLimitBytes": 1073741824, "logBytes": 4096, "logLimitBytes": 10485760}'
+has "$K/logs.json" '"bm-server-1": {"memoryBytes": 0, "logBytes": 2048}'
+has "$K/logs.json" '"container_memory": {"noLogLimit": 1, "noLogLimitNames": "bm-server-1"}'
 # 2c. BOS-2919: Docker's disk use from `docker system df`. The fake reports all four types with sizes and reclaimable; the
 # section names each with its size and reclaimable in bytes (40.5GB -> 40500000000, 12GB (29%) -> 12000000000). By hand
 # (docker itself) and handed root's read, the section is the same, so it is part of the parity above.
@@ -494,6 +519,6 @@ bg_env_run() { printf '%s' "$1" >"$BGD/proxy/active.caddy"
 [[ $(bg_env_run $'# nothing here\n') == "BG=yes;COLOUR=" ]] || fail "an include with no colour must hand over an empty colour"
 # The values reach the reporter through the one block it reads.
 grep -qF 'BOSSMAN_REPORT_BLUEGREEN BOSSMAN_REPORT_LIVE_COLOUR' "$here/host-deployer.sh" || fail "report_env_block does not carry the blue/green facts"
-grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
+grep -qF 'BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES)' "$here/host-report.sh" || fail "the reporter does not accept the blue/green facts"
 
 echo "host-report.test.sh: ok"

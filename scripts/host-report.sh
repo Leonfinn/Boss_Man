@@ -56,7 +56,7 @@ if [[ -n ${BOSSMAN_REPORT_ENV:-} ]]; then
         BOSSMAN_BIND | BOSSMAN_HOST_PORT | BOSSMAN_PORTAL_BIND | BOSSMAN_PORTAL_HOST_PORT | PENPOT_BIND | PENPOT_HOST_PORT | \
         NTFY_BIND | NTFY_HOST_PORT | BOSSMAN_REPORT_DOCKER_DIR | BOSSMAN_REPORT_PROBE | BOSSMAN_REPORT_PROBE_AT | \
         BOSSMAN_REPORT_PROBE_ENC | BOSSMAN_REPORT_HOLD_SIZE | BOSSMAN_REPORT_NETGUARD_ENV | BOSSMAN_REPORT_NETGUARD_LINES | \
-        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR)
+        BOSSMAN_REPORT_BLUEGREEN | BOSSMAN_REPORT_LIVE_COLOUR | BOSSMAN_REPORT_LOG_SIZES)
         export "${_kv%%=*}=${_kv#*=}"; _report_env_keys+=" ${_kv%%=*}" ;;
     esac
   done < <(printf '%s' "$BOSSMAN_REPORT_ENV" | base64 -d 2>/dev/null || true)
@@ -232,6 +232,100 @@ docker_size_bytes() { # "40.5GB (38%)" -> bytes
     *) return 0 ;;
   esac
   awk -v n="$num" -v m="$mult" 'BEGIN { printf "%.0f", n * m }'
+}
+# BOS-4108: docker's own memory and size figures ("72.3MiB / 7.9GiB", "10m", "1g") as whole bytes, with the same 1024
+# steps docker_size_bytes uses, or empty when it isn't one. A docker log size word ("10m", "50m", "1g") has no byte
+# suffix and means 1024 of the one below, like MiB/GiB, so it is read the same way.
+docker_bytes() { # "72.3MiB" -> bytes
+  local s=$1
+  [[ $s =~ ^[0-9]+([.][0-9]+)?[mkgi]?$ ]] || { docker_size_bytes "$s"; return 0; }
+  case $s in
+    *k | *K) s="${s%?}KiB" ;;
+    *m | *M) s="${s%?}MiB" ;;
+    *g | *G) s="${s%?}GiB" ;;
+    *i | *I) s="${s%?}iB" ;;
+  esac
+  docker_size_bytes "$s"
+}
+# BOS-4108: the per-container memory and log readings, so "what is using the memory" needs no owner card. One
+# `docker stats --no-stream` (memory in use and the limit, for every container that is up), then a `docker inspect`
+# per container for its log driver's own file and its configured size, and root's size of that file
+# (BOSSMAN_REPORT_LOG_SIZES), which the reporter may not open itself. Sets CONTAINER_READINGS (a JSON object of
+# name -> {memoryBytes, memoryLimitBytes, logBytes, logLimitBytes}) and CONTAINER_NO_LOG_LIMIT (the names of containers
+# whose log has data but no size limit, so it can grow until the disk is full). Every read goes through docker_read, so
+# root records the same calls (report_docker_facts) and the reporter reads root's copy back; by hand it runs docker.
+container_facts() {
+  CONTAINER_READINGS="" CONTAINER_NO_LOG_LIMIT=""
+  [[ -n ${BOSSMAN_REPORT_DOCKER_DIR:-} ]] || have_docker || return 0
+  # The containers to read: the same two listings the container-status block uses (a Compose project, a launcher), so
+  # the report covers the server, the database, every runner and anything else Compose or the launcher started.
+  local fmt_c='{{.ID}}\t{{.Names}}'
+  local stats
+  stats="$(
+    docker_read ps -a --filter label=com.docker.compose.project --format "$fmt_c"
+    printf '\n'
+    docker_read ps -a --filter label=boss-man.launcher=1 --format "$fmt_c"
+  )" || stats=""
+  local -a cids=() cnames=()
+  local cid cname seen=""
+  while IFS=$'\t' read -r cid cname; do
+    [[ $cid =~ ^[0-9a-f]+$ && ${#cid} -ge 6 && ${#cid} -le 64 ]] || continue
+    [[ $cname =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || continue
+    [[ " $seen " == *" $cname "* ]] && continue
+    seen+=" $cname"; cids+=("$cid"); cnames+=("$cname")
+  done < <(printf '%s\n' "$stats")
+  ((${#cids[@]})) || return 0
+  # `docker stats --no-stream` with one explicit --format (Jane's BOS-2890 condition). Only containers that are up are
+  # in it; a stopped one holds no memory, so it reads as 0 in use (below).
+  local -A mem_use=() mem_lim=()
+  stats="$(docker_read stats --no-stream --format '{{.ID}}\t{{.Name}}\t{{.MemUsage}}' "${cids[@]}")" || stats=""
+  local use lim i
+  while IFS=$'\t' read -r cid cname use; do
+    [[ -n $cid && -n $use ]] || continue
+    # "72.3MiB / 7.9GiB": memory in use, then the limit (a container with no limit reports the machine's total here).
+    lim="${use#*/}"; lim="${lim#"${lim%%[![:space:]]*}"}"; lim="${lim%%[[:space:]]*}"
+    use="${use%%/*}"; use="${use//[[:space:]]/}"
+    # The stats id may be short; match it back to the listing's full id.
+    for i in "${!cids[@]}"; do
+      [[ ${cids[$i]} == "$cid"* || $cid == "${cids[$i]}"* || ${cnames[$i]} == "$cname" ]] && { cid="${cids[$i]}"; break; }
+    done
+    [[ -n ${mem_use[$cid]:-} ]] || mem_use[$cid]="$(docker_bytes "$use")"
+    [[ -n ${mem_lim[$cid]:-} ]] || mem_lim[$cid]="$(docker_bytes "$lim")"
+  done < <(printf '%s\n' "$stats")
+  local out="" sep="" nolog="" nolog_sep=""
+  local loginfo path lsize log_bytes limit_bytes rest
+  for i in "${!cids[@]}"; do
+    cid="${cids[$i]}" cname="${cnames[$i]}"
+    use="${mem_use[$cid]:-}" lim="${mem_lim[$cid]:-}"
+    [[ $use =~ ^[0-9]+$ ]] || use=0
+    # The log: its driver's own file (docker's .LogPath) and that driver's configured max-size (empty when none is set).
+    # A driver with no LogPath (journald, syslog) keeps no file here, so its log size is left out, never guessed at.
+    loginfo="$(docker_read inspect -f '{{.LogPath}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}' "$cid")" || loginfo=""
+    path="${loginfo%%|*}"; rest="${loginfo#*|}"
+    lsize="${rest#*|}"
+    [[ $path == '<no value>' ]] && path=""
+    [[ $lsize == '<no value>' ]] && lsize=""
+    log_bytes=""
+    if [[ -n $path && $path =~ ^/[A-Za-z0-9_./@+-]{1,400}$ ]]; then
+      # Root stats the file and hands over one "<id> <bytes>" per line (the reporter may not open a root-owned path).
+      log_bytes="$(printf '%s\n' "${BOSSMAN_REPORT_LOG_SIZES:-}" | sed -n "s/^$cid \([0-9][0-9]*\)$/\1/p" | head -n1)"
+    fi
+    [[ $log_bytes =~ ^[0-9]+$ ]] || log_bytes=""
+    limit_bytes=""
+    [[ -n $lsize ]] && limit_bytes="$(docker_bytes "$lsize")"
+    [[ $limit_bytes =~ ^[0-9]+$ ]] || limit_bytes=""
+    out+="$sep$(jstr "$cname"): {\"memoryBytes\": $use"
+    # A limit of 0 means docker reported none ("0B / 0B"): leave the field out, so the panel can say "no limit".
+    [[ $lim =~ ^[0-9]+$ && $lim -gt 0 ]] && out+=", \"memoryLimitBytes\": $lim"
+    [[ -n $log_bytes ]] && out+=", \"logBytes\": $log_bytes"
+    [[ -n $limit_bytes ]] && out+=", \"logLimitBytes\": $limit_bytes"
+    out+="}"; sep=", "
+    # A log with data and no size limit can grow until the disk is full: name it, so the panel can say which.
+    if [[ -n $log_bytes && -z $limit_bytes ]]; then nolog+="$nolog_sep$cname"; nolog_sep="; "; fi
+  done
+  CONTAINER_READINGS="{$out}"
+  CONTAINER_NO_LOG_LIMIT="${nolog:0:450}"
+  return 0
 }
 env_value() { # key: the value of KEY in the checkout's .env (environment first); only called for keys on PORT_KEYS
   local v="${!1:-}"
@@ -497,6 +591,13 @@ host_extra_facts() {
     [[ -n $con_s ]] && dparts+="${dparts:+, }\"containers\": {\"size\": $con_s, \"reclaimable\": ${con_r:-0}}"
     out+="$sep\"docker\": {$dparts}"
   fi
+  # --- BOS-4108: memory in use, memory limit, log size and log limit for each container (server, database, each runner,
+  # anything else), so "what is using the memory" needs no owner card. The names are the host's own container names,
+  # which the server shows and never puts on a card without its own wording. Left out when docker reports nothing.
+  CONTAINER_READINGS="" CONTAINER_NO_LOG_LIMIT=""
+  container_facts || true
+  [[ -n $CONTAINER_READINGS ]] && out+="$sep\"containers\": $CONTAINER_READINGS"
+  CONTAINER_NO_LOG_LIMIT_SUMMARY="$CONTAINER_NO_LOG_LIMIT"
   # --- read-only checks (DR-024), chosen by name from this fixed list
   # BOS-986: container_status counts only containers that are not running AND are meant to be. A one-shot setup or
   # init container that finished (exit 0, restart policy "no") is not a fault, and neither is the blue/green standby
@@ -651,6 +752,14 @@ host_extra_facts() {
     # shellcheck disable=SC2086 # docker's own ids, one per line, are meant to split
     while read -r r; do [[ $r =~ ^[0-9]+$ ]] && ((r > maxrestart)) && maxrestart=$r; done < <(docker_read inspect -f '{{.RestartCount}}' $rids)
     checks+="$csep\"restart_counts\": {\"max\": $maxrestart}"; csep=", "
+    # BOS-4108: every container whose log has data and no size limit, named, so the panel can say which can fill the
+    # disk. An empty names fact means none, which the server reads as "missing"; the count beside it says whether it ran.
+    if [[ -n $CONTAINER_READINGS ]]; then
+      local nogc=0
+      [[ -n ${CONTAINER_NO_LOG_LIMIT_SUMMARY:-} ]] && nogc="$(printf '%s' "$CONTAINER_NO_LOG_LIMIT_SUMMARY" | grep -o '; ' | wc -l | tr -d ' ')"
+      [[ -n ${CONTAINER_NO_LOG_LIMIT_SUMMARY:-} ]] && nogc=$((nogc + 1))
+      checks+="$csep\"container_memory\": {\"noLogLimit\": $nogc, \"noLogLimitNames\": $(jstr "${CONTAINER_NO_LOG_LIMIT_SUMMARY:-}")}"; csep=", "
+    fi
   fi
   local sizes="" ssep="" sf sz
   # BOS-2890: the reporter no longer opens the deployer's `state/` (root 700) for anything, so it does not stat

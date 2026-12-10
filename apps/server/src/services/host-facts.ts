@@ -61,6 +61,21 @@ const HostRecord = z.object({
   /** BOS-1004: whether the host can seal a phone-login password (it needs openssl). Absent: an older deployer, treated as unknown. */
   phoneLogin: z.object({ openssl: z.boolean() }).optional().catch(undefined),
   memory: z.object({ totalKb: z.number().int().nonnegative(), availableKb: z.number().int().nonnegative() }).optional().catch(undefined),
+  // BOS-4108: per container, its memory in use, its memory limit, its log file's size and its log size limit (bytes).
+  // A container with no limit has no limit field; a driver with no log file has no log fields. Folded into facts named
+  // `container.<name>.memoryBytes`, `.memoryLimitBytes`, `.logBytes`, `.logLimitBytes` below.
+  containers: z
+    .record(
+      z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
+      z.object({
+        memoryBytes: z.number().int().nonnegative(),
+        memoryLimitBytes: z.number().int().nonnegative().optional(),
+        logBytes: z.number().int().nonnegative().optional(),
+        logLimitBytes: z.number().int().nonnegative().optional(),
+      }),
+    )
+    .optional()
+    .catch(undefined),
   addons: z.record(z.string(), z.string()).optional().catch(undefined),
   // BOS-986: a record of numbers and short strings, or (container_status.stopped) a short list of {name,status,exit,since}.
   // A value in another shape reads as absent rather than breaking the whole report.
@@ -95,6 +110,10 @@ const HostRecord = z.object({
     .catch(undefined),
 });
 export type HostRecord = z.infer<typeof HostRecord>;
+
+/** BOS-4108: one container's memory and log readings from the host's report, as the Server health panel and the agents'
+ * host facts use them. A null is a figure the host did not report (no limit set, or no log file). */
+export type HostContainerReading = { name: string; memoryBytes: number; memoryLimitBytes: number | null; logBytes: number | null; logLimitBytes: number | null };
 
 /** One fact on the settings record: its value, where it came from, and a conflict when the host and the owner disagree. */
 export type HostFact = {
@@ -165,6 +184,18 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
   if (r.phoneLogin) o["phoneLogin.openssl"] = String(r.phoneLogin.openssl);
   if (r.ntfy?.serverReach !== undefined) o["ntfy.serverReach"] = String(r.ntfy.serverReach);
   if (r.memory) { o["memory.totalKb"] = String(r.memory.totalKb); o["memory.availableKb"] = String(r.memory.availableKb); }
+  // BOS-4108: each container's memory in use, memory limit, log size and log limit, so an agent can say what holds the
+  // memory and which log can grow without limit. Names are the host's container names; a name with a character the
+  // fact key can't carry (`-`) is left out rather than mangled.
+  if (r.containers) {
+    for (const [name, c] of Object.entries(r.containers)) {
+      const base = `container.${name}`;
+      o[`${base}.memoryBytes`] = String(c.memoryBytes);
+      if (c.memoryLimitBytes !== undefined) o[`${base}.memoryLimitBytes`] = String(c.memoryLimitBytes);
+      if (c.logBytes !== undefined) o[`${base}.logBytes`] = String(c.logBytes);
+      if (c.logLimitBytes !== undefined) o[`${base}.logLimitBytes`] = String(c.logLimitBytes);
+    }
+  }
   // BOS-2919: Docker's disk use per category (size and reclaimable bytes). Empty when a category wasn't reported.
   if (r.docker) {
     for (const [cat, v] of Object.entries({ images: r.docker.images, buildCache: r.docker.buildCache, volumes: r.docker.volumes, containers: r.docker.containers })) {
@@ -194,7 +225,9 @@ export function flattenHostRecord(r: HostRecord): Record<string, string> {
       if (check === "container_status" && (k === "unhealthyNames" || k === "unhealthyWhere" || k === "unhealthyReason" || k === "stagingUnhealthyNames" || k === "stagingStoppedNames") && !String(v).trim()) continue;
       o[`check.${check}.${k}`] = String(v);
     }
-  for (const k of Object.keys(o)) if (!/^[A-Za-z0-9_.]{1,80}$/.test(k) || o[k]!.length > 500) delete o[k];
+  // BOS-4108: a `container.<name>.<field>` key carries the host's container name, and container names use `-`, so such a
+  // key may hold one; every other fact keeps the strict name (a hyphenated port or add-on name is still dropped).
+  for (const k of Object.keys(o)) if (!(/^container\.[A-Za-z0-9_.-]{1,120}$/.test(k) || /^[A-Za-z0-9_.]{1,80}$/.test(k)) || o[k]!.length > 500) delete o[k];
   return o;
 }
 
@@ -342,5 +375,19 @@ export function hostFactsService(deps: { dir?: string; log?: (msg: string) => vo
     return Object.keys(out).length ? out : null;
   }
 
-  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf };
+  /** BOS-4108: each container's memory in use, memory limit, log size and log limit, from the host's newest report.
+   * Empty when the report has no `containers` section (an older reporter, or Docker absent). */
+  async function containers(): Promise<HostContainerReading[]> {
+    const r = await read();
+    if (!r?.containers) return [];
+    return Object.entries(r.containers).map(([name, c]) => ({
+      name,
+      memoryBytes: c.memoryBytes,
+      memoryLimitBytes: c.memoryLimitBytes ?? null,
+      logBytes: c.logBytes ?? null,
+      logLimitBytes: c.logLimitBytes ?? null,
+    }));
+  }
+
+  return { read, hosts, serverHost, deployerScript, reportAge, load, sync, confirm, value, valuesFor, reportedAddons, netguardEnv, dockerDf, containers };
 }
