@@ -18,7 +18,7 @@ import { isUsedUpReason } from "./account-used-up.js";
 import { HELD_AGENT, runLimitHoldKind } from "./fair-share.js";
 import { infoAskOf, reportedInChat } from "./owner-result.js";
 import { openBlockers } from "./ticket-links.js";
-import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./scheduler.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 import type { ActResult, ExpectRule, RuleCtx } from "./stuck-ledger.js";
 import type { StartInput } from "./stuck-ledger-handover.js";
 import { blocksClass, trackUpdateHoldFloor, type ActiveWait } from "./update-waits.js";

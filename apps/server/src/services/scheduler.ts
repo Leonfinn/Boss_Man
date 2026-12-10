@@ -43,6 +43,7 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
+import { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
@@ -237,14 +238,9 @@ function replayOfClosed(w: { reason: string; createdAt: Date }, t: { systemState
 
 export const DEFAULT_LIMITS: Limits = { instance: 8, company: 4, agent: 1, background: 2, maxDepth: 8, selfWakesPer10Min: 5, ticketlessPerHour: 6, staleWakeMs: 2 * 3_600_000, wikiBatchMs: 15 * 60_000, quotaHoldAt: 0.95, highPriority: 3, answerBatchMs: 2 * 60_000, answerBatchMaxMs: 5 * 60_000, quickBatchMs: 10_000, reviewBatchMs: 10_000, reviewHandoverMs: 10 * 60_000, nudgesPerPairPer10Min: 3, idleRunAfterMs: 10 * 60_000 };
 
-/** BOS-1555: a finished check's result wake; the agent picks it up before starting anything new. */
-export const CHECK_RESULT_REASON = "check_result";
-/**
- * BOS-4111: the two by-design priority yields the scheduler applies before its concurrency checks (BOS-1136, BOS-1555).
- * Exported so the stuck-work ledger's wake-held-long rule reads the same words and cannot drift from the scheduler.
- */
-export const HELD_ASSIGNED_TICKET = "holding while the agent's assigned ticket starts";
-export const HELD_CHECK_RESULT = "holding while the agent's check result is picked up";
+// BOS-4111: the check-result reason and the two priority-yield holds live in wake-reasons.ts (no imports) so the
+// stuck-work ledger's wake-held-long rule reads the same words as the scheduler without an import cycle.
+export { CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
 /** BOS-2356: the sender of a nudge that was dropped instead of delivered is told so, with the reason. */
 export const NUDGE_DROPPED_REASON = "nudge dropped";
 /** Reasons whose older unstarted copies for one agent and ticket are dropped for the newest (BOS-1555). */
