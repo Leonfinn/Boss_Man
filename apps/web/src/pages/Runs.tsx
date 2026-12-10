@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { AddToShortcuts } from "../pinned-pages";
-import { runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
+import { formatMemoryBytes, runHeldWords, runLabel, type RunOrigin } from "@boss-man/shared";
 import { api, NO_LIST_PRICE_CHECK, type Company, type PricedCoverage, type RunRow } from "../api";
 import { MoneyFigure, moneyText, runCoverage } from "../components/MoneyFigure";
 import { hashQuery, usePoll } from "../hooks";
@@ -87,16 +87,41 @@ export function RunLabelLink({ run, className, title }: { run: Pick<RunRow, "id"
 /** 1234 -> "1.2k", 1234567 -> "1.2M". */
 export const tokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
-/** On a subscription a run costs allowance, not money, so it shows tokens; API credit shows cost (R67). */
-export function usage(r: RunRow) {
-  // BOS-3381: a run on a model with no price is stored at $0; say so for that row instead of a bare $0.00.
-  if (r.fundingKind !== "subscription") return { text: moneyText(r.costMicros ?? 0, runCoverage(r)), title: r.costCheck === NO_LIST_PRICE_CHECK ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined };
-  // Runs from before token counts were recorded (R67) still show what paid for them.
-  if (r.inputTokens == null || r.outputTokens == null) return { text: "Subscription", title: "Paid by the subscription. This run's token use wasn't recorded." };
+/** Peak memory summary for Runs history (BOS-4036): agent program and child programs, visible without hover. */
+export function memorySummary(r: Pick<RunRow, "peakAgentMemoryBytes" | "peakChildrenMemoryBytes">): { text: string; title: string } | null {
+  if (r.peakAgentMemoryBytes == null && r.peakChildrenMemoryBytes == null) return null;
+  const agent = r.peakAgentMemoryBytes ?? 0;
+  const children = r.peakChildrenMemoryBytes ?? 0;
+  const text = children >= 1024 ** 2 ? `${formatMemoryBytes(agent)} agent, ${formatMemoryBytes(children)} child` : `${formatMemoryBytes(agent)} agent`;
   return {
+    text,
+    title: `Peak memory: ${formatMemoryBytes(agent)} agent program, ${formatMemoryBytes(children)} child programs`,
+  };
+}
+
+/** On a subscription a run costs allowance, not money, so it shows tokens; API credit shows cost (R67). Peak memory is appended when recorded (BOS-4036). */
+export function usage(r: RunRow) {
+  const mem = memorySummary(r);
+  const withMem = (base: { text: string; title: string | undefined }) =>
+    mem
+      ? {
+          text: `${base.text} · ${mem.text}`,
+          title: base.title ? `${base.title} ${mem.title}.` : `${mem.title}.`,
+        }
+      : base;
+  // BOS-3381: a run on a model with no price is stored at $0; say so for that row instead of a bare $0.00.
+  if (r.fundingKind !== "subscription")
+    return withMem({
+      text: moneyText(r.costMicros ?? 0, runCoverage(r)),
+      title: r.costCheck === NO_LIST_PRICE_CHECK ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined,
+    });
+  // Runs from before token counts were recorded (R67) still show what paid for them.
+  if (r.inputTokens == null || r.outputTokens == null)
+    return withMem({ text: "Subscription", title: "Paid by the subscription. This run's token use wasn't recorded." });
+  return withMem({
     text: `${tokens(r.inputTokens)} in · ${tokens(r.outputTokens)} out`,
     title: `${r.inputTokens.toLocaleString()} input and ${r.outputTokens.toLocaleString()} output tokens; ${(r.cachedReadTokens ?? 0).toLocaleString()} read from the cache and ${(r.cachedWriteTokens ?? 0).toLocaleString()} written to it.`,
-  };
+  });
 }
 
 /** A run's result in a few words: errors and interruptions stand out. */
@@ -137,8 +162,9 @@ function resultText(outcome: string | null | undefined) {
 
 /** The finished runs as a spreadsheet: the table's columns, times in ISO format, cost in dollars to four places as a number. */
 export function runsToCsv(rows: RunRow[], companies: Company[]): string {
+  const mb = (b: number | null | undefined) => (b == null ? "" : (b / 1024 ** 2).toFixed(1));
   return buildCsv(
-    ["ended", "company", "agent", "what_for", "woken_by", "model", "paid_from", "result", "cost_usd", "input_tokens", "output_tokens"],
+    ["ended", "company", "agent", "what_for", "woken_by", "model", "paid_from", "result", "cost_usd", "input_tokens", "output_tokens", "peak_agent_memory_mb", "peak_children_memory_mb"],
     rows.map((r) => [
       r.endedAt ? new Date(r.endedAt).toISOString() : "",
       companies.find((c) => c.id === r.companyId)?.name ?? "",
@@ -151,6 +177,8 @@ export function runsToCsv(rows: RunRow[], companies: Company[]): string {
       ((r.costMicros ?? 0) / 1e6).toFixed(4),
       r.inputTokens ?? "",
       r.outputTokens ?? "",
+      mb(r.peakAgentMemoryBytes),
+      mb(r.peakChildrenMemoryBytes),
     ]),
   );
 }

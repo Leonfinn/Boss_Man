@@ -538,6 +538,9 @@ export type RunRow = {
   outputTokens?: number | null;
   cachedReadTokens?: number | null;
   cachedWriteTokens?: number | null;
+  /** Peak anonymous resident memory over the run, in bytes (BOS-4036): agent program itself and programs it started. */
+  peakAgentMemoryBytes?: number | null;
+  peakChildrenMemoryBytes?: number | null;
   /** "subscription" or "api_credit": subscriptions show tokens, API credit shows money. */
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */

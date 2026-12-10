@@ -81,7 +81,14 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   const restartedAt = new Map<string, number>();
 
   /** Marks a run ended and logs it. Runs inside the caller's transaction so a failed apply rolls the stored event back. */
-  async function markEnded(tx: Tx, runId: string, at: Date, outcome: string | null, usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number }) {
+  async function markEnded(
+    tx: Tx,
+    runId: string,
+    at: Date,
+    outcome: string | null,
+    usage?: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number },
+    memory?: { agentPeakBytes: number; childrenPeakBytes: number },
+  ) {
     // A run Boss Man stopped on purpose (the run time limit, BOS-846) says why. A real finish keeps the outcome
     // the runner reported (BOS-866): a run that finished in the gap before the runner confirmed the stop was not
     // cut off, so only a runner that really stopped it (outcome "cancelled", or none) takes the stored reason over.
@@ -95,6 +102,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         endedAt: at,
         outcome,
         ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
+        ...(memory ? { peakAgentMemoryBytes: memory.agentPeakBytes, peakChildrenMemoryBytes: memory.childrenPeakBytes } : {}),
       })
       .where(eq(runs.id, runId))
       .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
@@ -312,7 +320,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage, event.memory);
         // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
         // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
         // its tokens at the current price. Only an out-of-band run with a priced model is touched.

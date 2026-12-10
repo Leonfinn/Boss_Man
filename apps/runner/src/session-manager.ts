@@ -107,6 +107,13 @@ export type SessionManagerOptions = {
   checkJobs?: import("./check-jobs.js").CheckJobs;
   /** BOS-2182: holds a new run while the workspace volume is almost full. */
   diskGuard?: import("./disk-guard.js").DiskGuard;
+  /** BOS-4036: reads a run's sampled peak memory and the container's cgroup oom_kill counter (backed by RunMemGuard). */
+  memory?: {
+    peekPeak: (runId: string) => import("./run-mem-guard.js").RunMemPeak | null;
+    takePeak: (runId: string, pgrp?: number) => import("./run-mem-guard.js").RunMemPeak | null;
+    oomKillCount: () => number | null;
+    checkOomKill: () => number | null;
+  };
   log?: (msg: string) => void;
 };
 
@@ -1418,6 +1425,7 @@ export class SessionManager {
     // Its own process group: the adapter runs Claude Code as a child, and if the adapter dies
     // Claude Code carries on headless with every permission denied (spike S4). Ending the run
     // kills the whole group.
+    const oomStart = this.opts.memory?.oomKillCount() ?? null;
     const noCore = withoutCoreDumps(launch);
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     // BOS-4032: if the runner's own memory limit is reached anyway, the kernel should pick an agent, never the runner process that
@@ -1623,13 +1631,15 @@ export class SessionManager {
     };
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: sample one last time before killGroup so short runs still record their peak memory.
+      const memory = this.opts.memory?.takePeak(cmd.runId, child.pid) ?? null;
       this.runs.delete(cmd.runId);
       this.saveState();
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
       for (const settle of state.pendingPermissions.values()) settle("deny");
       if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}), ...(memory ? { memory } : {}) });
       connection.close();
       killGroup(child);
       dropSkills();
@@ -1645,14 +1655,27 @@ export class SessionManager {
       finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}.`);
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
         finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${code === 127 ? "not found" : "not allowed to run"}.`);
         return;
       }
-      if (this.runs.has(cmd.runId)) finish(null, agentProcessExitedError(code, stderrTail(stderr)));
+      if (!this.runs.has(cmd.runId)) return;
+      // BOS-4036: check the container's cgroup oom_kill counter while this run is still listed as live so any
+      // runner.oom_kill event includes it, and keep the exit signal (and memory-kill reason) on the run's end.
+      const oomNow = this.opts.memory?.checkOomKill() ?? null;
+      const oomRose = oomStart !== null && oomNow !== null && oomNow > oomStart;
+      const killedByOom = oomRose && (signal === "SIGKILL" || code === 137);
+      const peak = killedByOom ? (this.opts.memory?.peekPeak(cmd.runId) ?? null) : null;
+      finish(
+        null,
+        agentProcessExitedError(code, stderrTail(stderr), {
+          signal,
+          ...(killedByOom ? { oomKill: peak ?? true } : {}),
+        }),
+      );
     });
 
     try {
