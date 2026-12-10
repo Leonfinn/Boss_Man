@@ -820,6 +820,16 @@ code { font-family: var(--mono); font-size: 0.92em; }
   .ticket-head .ticket-head-more { margin-top: 2px; }
   .ticket-head .ticket-head-more > summary { min-height: 32px; display: flex; align-items: center; }
 }
+/* On a short screen the owner's first jobs come first, as on a phone: the approval, any pending decision box
+   and the reply box sit above the description, details and record cards, so replying or approving never needs a
+   scroll (BOS-3845). It goes by height alone, so a short mouse screen gets the same order. A tall screen keeps
+   the source order. `.ticket-main` is a flex column at this width, so `order` moves the cards; an empty Scrum
+   Master log has no height and stays put. */
+@media (max-height: 800px) {
+  .ticket-main > .review-card { order: -3; }
+  .ticket-main > [data-testid="ticket-open-cards"] { order: -2; }
+  .ticket-main > .activity { order: -1; }
+}
 
 /* ---------- CEO chapters ---------- */
 .chapter-text { margin: 8px 0 0; padding: 12px; max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--sans); font-size: 13.5px; background: var(--ground); border-radius: 8px; }
