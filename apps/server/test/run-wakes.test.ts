@@ -143,7 +143,7 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     await reader.close();
   });
 
-  it("sets changedAnything true, true, true and false for a run that moves its ticket, one that only replies, one that only writes the wiki and one that does none of these", async () => {
+  it("sets changedAnything true, false, true, false and records the kind of change for a run that moves its ticket, one that only replies, one that only writes the wiki and one that does none of these", async () => {
     const c = (ctx = await setup());
     const asRun = async (agentId: string, runId: string) => {
       const token = await issueRunToken(c.db, { companyId: c.company.id, agentId, runId });
@@ -169,10 +169,12 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     const replies = await runOnNewTicket("Only replies", async (m, id) => ok(await m.callTool({ name: "ticket_reply", arguments: { ticketId: id, text: "Looked at it; nothing to do yet." } })));
     const wiki = await runOnNewTicket("Only writes the wiki", async (m, id) => ok(await m.callTool({ name: "wiki", arguments: { action: "write", slug: "notes/bos-3441", title: "Notes", body: "A note.", ticketId: id } })));
     const moves = await runOnNewTicket("Moves its ticket", async (m, id) => ok(await m.callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "blocked", summary: "Waiting for the nightly build.",blocked_until: new Date(Date.now() + 3_600_000).toISOString(), blocked_reason: "owner answer" } })));
-    expect([moves.changedAnything, replies.changedAnything, wiki.changedAnything, none.changedAnything]).toEqual([true, true, true, false]);
+    // BOS-3705: a reply alone is a note, and counts as look-only; a move or a wiki write is work.
+    expect([moves.changedAnything, replies.changedAnything, wiki.changedAnything, none.changedAnything]).toEqual([true, false, true, false]);
+    expect([moves.changeKind, replies.changeKind, wiki.changeKind, none.changeKind]).toEqual(["ticket_move", "note", "wiki_write", null]);
   });
 
-  it("sets changedAnything true when the run replied on its ticket before it ended", async () => {
+  it("records a run that only replied on its ticket as look-only, with the note kind", async () => {
     const c = (ctx = await setup());
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
     await assignAndWake(c, t.id);
@@ -180,7 +182,7 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     const start = startsOf(c).at(-1)!;
     await c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: t.id, author: "agent", agentId: c.worker.id, runId: start.runId, text: "Started." });
     await c.emit({ type: "run.ended", runId: start.runId, stopReason: "end_turn", error: null });
-    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: true });
+    expect((await c.db.select().from(runs).where(eq(runs.id, start.runId)))[0]).toMatchObject({ changedAnything: false, changeKind: "note" });
   });
 
   it("keeps the first reading when the runner sends the end of a run twice", async () => {
@@ -240,8 +242,8 @@ describe("what counts as a run having changed something", () => {
 
   type Case = { name: string; expected: RunChange; add: (c: NonNullable<typeof ctx>, s: Awaited<ReturnType<typeof seed>>) => Promise<unknown> };
   const cases: Case[] = [
-    { name: "a reply on a ticket", expected: "reply", add: (c, s) => c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: s.t.id, author: "agent", agentId: c.worker.id, runId: s.run.id, text: "Done." }) },
-    { name: "an owner chat answer", expected: "chat_reply", add: (c, s) => c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.worker.id, role: "assistant", text: "Hello", runId: s.run.id }) },
+    { name: "a reply on a ticket (a note)", expected: "note", add: (c, s) => c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: s.t.id, author: "agent", agentId: c.worker.id, runId: s.run.id, text: "Done." }) },
+    { name: "an owner chat answer (a note)", expected: "note", add: (c, s) => c.db.insert(ownerChatMessages).values({ companyId: c.company.id, agentId: c.worker.id, role: "assistant", text: "Hello", runId: s.run.id }) },
     {
       name: "a wiki write",
       expected: "wiki_write",
@@ -298,6 +300,25 @@ describe("what counts as a run having changed something", () => {
     const [orphan] = await c.db.insert(runs).values({ companyId: c.company.id, startedAt: hourAgo() }).returning();
     expect(await runChange(c.db, orphan!.id)).toBeNull();
     expect(await runChange(c.db, "00000000-0000-4000-8000-000000000000")).toBeNull();
+  });
+
+  it("credits a change to the run that made it, not both, when two runs of one agent overlap", async () => {
+    const c = (ctx = await setup());
+    const [t] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Work", number: 901 }).returning();
+    // Two of the Engineer's runs overlap: A began 40 minutes ago and ran until 10 minutes ago; B began 20 minutes ago and is
+    // still going. A move made 15 minutes ago falls in both windows, and only the earlier run (A) may claim it.
+    const fortyAgo = new Date(Date.now() - 40 * 60_000);
+    const twentyAgo = new Date(Date.now() - 20 * 60_000);
+    const tenAgo = new Date(Date.now() - 10 * 60_000);
+    const [a] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: t!.id, startedAt: fortyAgo, endedAt: tenAgo, origin: "assigned" }).returning();
+    const [b] = await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: t!.id, startedAt: twentyAgo, origin: "nudge" }).returning();
+    await c.db.insert(activity).values({ companyId: c.company.id, agentId: c.worker.id, ticketId: t!.id, kind: "state", summary: "in_progress -> review", at: new Date(Date.now() - 15 * 60_000) });
+    expect(await runChange(c.db, a!.id)).toBe("ticket_move");
+    expect(await runChange(c.db, b!.id)).toBeNull();
+    // A reply each run wrote is its own and only its own (keyed by the run).
+    await c.db.insert(ticketMessages).values({ companyId: c.company.id, ticketId: t!.id, author: "agent", agentId: c.worker.id, runId: b!.id, text: "Looked, nothing yet." });
+    expect(await runChange(c.db, a!.id)).toBe("ticket_move");
+    expect(await runChange(c.db, b!.id)).toBe("note");
   });
 });
 
@@ -390,6 +411,24 @@ describe("runs wakes", () => {
     expect(again.summary.find((s: { reason: string }) => s.reason === "hourly check")).toMatchObject({ runs: 10, changedNothing: 9, nothingShare: 0.9, looksLikeCheck: true });
     // A window longer than 14 days is refused.
     expect(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes", from: "2020-01-01", to: "2020-03-01" } }))).toBe("Ask for at most 14 days at a time.");
+    await m.close();
+  });
+
+  it("counts a run that only posted a note as look-only, and sets looksLikeCheck from the look-only share (BOS-3705)", async () => {
+    const c = (ctx = await setup());
+    const at = new Date(Date.now() - 3_600_000);
+    // 10 "check due" runs: 9 only posted a note (look-only), 1 moved its ticket (changed). Per agent and reason the
+    // share of look-only runs is 9 of 10, so this wake is a check.
+    for (let i = 0; i < 10; i++) {
+      const noteOnly = i < 9;
+      await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: "check due", changedAnything: !noteOnly, changeKind: noteOnly ? "note" : "ticket_move" });
+    }
+    // A run with no reading is not in the share.
+    await c.db.insert(runs).values({ companyId: c.company.id, agentId: c.ceo.id, startedAt: at, endedAt: new Date(at.getTime() + 1000), origin: "check due", changedAnything: null, changeKind: null });
+    const m = await c.mcp(c.ceo.id);
+    const out = JSON.parse(textOf(await m.callTool({ name: "runs", arguments: { action: "wakes" } })));
+    const line = out.summary.find((s: { reason: string }) => s.reason === "check due");
+    expect(line).toMatchObject({ runs: 11, changed: 1, changedNothing: 9, lookOnly: 9, unread: 1, nothingShare: 0.9, looksLikeCheck: true });
     await m.close();
   });
 });

@@ -63,4 +63,25 @@ describe("Check workers memory line", () => {
     expect(screen.getByText(/does not give the machine more memory/)).toBeTruthy();
     expect(screen.getByTestId("check-worker-memory-machine").textContent).toContain("Not reported yet");
   });
+
+  // BOS-3679 (Rex, criterion 4): the memory limit box turned "0,5" (a comma-decimal phone keypad) into a null, which
+  // quietly dropped the limit. It now reads the comma as a decimal point and saves the value, and says why for junk.
+  const memoryBox = () => screen.getByLabelText(/Memory limit per check/) as HTMLInputElement;
+  const saveWorker = () => screen.getByRole("button", { name: /Save/ }) as HTMLButtonElement;
+
+  it("saves '0,5' (comma) as half a gigabyte instead of silently dropping the limit", () => {
+    open(worker({}));
+    fireEvent.change(memoryBox(), { target: { value: "0,5" } });
+    expect(memoryBox().getAttribute("aria-invalid")).toBeNull();
+    expect(saveWorker().disabled).toBe(false);
+  });
+
+  it("refuses junk in the memory box, says why, and keeps the save switched off", () => {
+    open(worker({}));
+    fireEvent.change(memoryBox(), { target: { value: "abc" } });
+    expect(memoryBox().value).toBe("abc");
+    expect(memoryBox().getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toContain("Use a number from 0.25 to 1024 GB, or leave it empty.");
+    expect(saveWorker().disabled).toBe(true);
+  });
 });

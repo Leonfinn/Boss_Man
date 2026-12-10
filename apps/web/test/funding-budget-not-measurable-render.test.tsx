@@ -1,5 +1,5 @@
 // @vitest-environment node
-// BOS-3382: the Settings → Funding → Spending limits table now says "Not measurable for N runs" under a cap whose agents
+// BOS-3382: the Settings → Funding → Caps for companies table now says "Not measurable for N runs" under a cap whose agents
 // ran an unpriced model. This renders the real Settings → Funding page in Chromium with a stubbed /api/budgets at the
 // owner's devices (Safari 1550 wide, the Brave foldable 1667x724) and a 390 px phone, and checks from geometry, not
 // class names: the line sits inside its table cell, wraps rather than running off, and the table doesn't scroll sideways.
@@ -64,7 +64,7 @@ const devices = [
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-describe.skipIf(!browser || !vite)("Spending limits: a cap with unpriced runs (BOS-3382)", () => {
+describe.skipIf(!browser || !vite)("Caps for companies: a cap with unpriced runs (BOS-3382)", () => {
   it("is styled by the real stylesheet, so the geometry below reflects the page a person sees", () => {
     expect(styles).toMatch(/\.table-wrap\s*\{/);
   });
@@ -96,7 +96,7 @@ describe.skipIf(!browser || !vite)("Spending limits: a cap with unpriced runs (B
       try {
         await stubApi(page, api(whole));
         await page.goto(`${vite!.resolvedUrls.local[0]}#settings/c1/funding`, { waitUntil: "networkidle" });
-        await page.waitForSelector("text=Spending limits", { timeout: 15_000 });
+        await page.waitForSelector("text=Caps for companies", { timeout: 15_000 });
         const got = await page.evaluate(read);
         expect(got.text).not.toContain("Not measurable");
         const path = await shotPath(`before-${d.name}`);

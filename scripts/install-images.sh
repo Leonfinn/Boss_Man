@@ -19,12 +19,16 @@
 #     --host     the address the web page listens on: this machine's address on your network (the first one `hostname -I` prints), or 0.0.0.0
 #                for every address, or 127.0.0.1 for this machine only (default when not asked). Only used when images.env is new.
 #     --port     the port in the browser (default 3100). Only used when images.env is new.
-#     --dir      the folder to install in (default ~/boss-man)
+#     --dir      the folder to install in (default ~/boss-man; on TrueNAS there is no default: it is asked for, and must be on a pool, /mnt/<pool>/...)
 #     --version  a release to install, like 0.1.0-beta.3 (default: the newest, pre-releases included)
 #     --yes      never ask a question (without --host, listen on 127.0.0.1)
+# Two kinds of machine are noticed (BOS-3691): a Proxmox LXC container (Docker needs Nesting and keyctl there; a refusal to start a
+# container is explained in those words, and a new install sets BOSSMAN_NETGUARD=enforce so no agent runs without the network guard)
+# and a TrueNAS SCALE shell (the folder is asked for; Docker answers only after a pool is chosen for apps).
 # Settings in the environment: BOSSMAN_DOCKER_SOCK (the Docker socket, when it is not /var/run/docker.sock; it is written into
 # images.env), BOSSMAN_INSTALL_REPO (the GitHub repository to read releases from), BOSSMAN_INSTALL_WAIT (seconds to wait for the server).
-# Test hooks: BOSSMAN_INSTALL_FILES (a folder holding docker-compose.images.yml and images.env, used instead of a download),
+# Test hooks: BOSSMAN_INSTALL_HOST (lxc, truenas or plain, instead of looking), BOSSMAN_INSTALL_POOLS (the folder that holds the
+# TrueNAS pools, default /mnt), BOSSMAN_INSTALL_FILES (a folder holding docker-compose.images.yml and images.env, used instead of a download),
 # BOSSMAN_INSTALL_TTY (the file the question is read from, default /dev/tty), BOSSMAN_INSTALL_COSIGN (the cosign command, default cosign).
 set -euo pipefail
 
@@ -44,7 +48,7 @@ install-images.sh [--host <address>] [--port <port>] [--dir <folder>] [--version
   --host     the address the web page listens on: this machine's address on your network (the first one `hostname -I` prints), or 0.0.0.0
              for every address, or 127.0.0.1 for this machine only (default when not asked). Only used when images.env is new.
   --port     the port in the browser (default 3100). Only used when images.env is new.
-  --dir      the folder to install in (default ~/boss-man)
+  --dir      the folder to install in (default ~/boss-man; on TrueNAS it is asked for: a folder on a pool, /mnt/<pool>/boss-man)
   --version  a release to install, like 0.1.0-beta.3 (default: the newest, pre-releases included)
   --yes      never ask a question (without --host, listen on 127.0.0.1)
 Safe to run again: it keeps images.env, the keys and all data, and says what it kept.
@@ -71,15 +75,97 @@ if [ -n "$version" ]; then
   version="${version#v}"
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "'$version' is not a release like 0.1.0-beta.3."
 fi
-[ -n "$dir" ] || dir="${HOME:?HOME is not set; use --dir <folder>}/boss-man"
+# What kind of machine is this? Only two kinds need different words and one different setting (BOS-3691): a Proxmox LXC container
+# (Docker needs Nesting there, and the network guard may not load) and a TrueNAS SCALE shell (the home folder is on the boot disk, so
+# the folder must be asked for). Everything else is "plain". Not yet confirmed on a real LXC container or TrueNAS machine.
+detect_host() {
+  local v=""
+  if [ -n "${BOSSMAN_INSTALL_HOST:-}" ]; then echo "$BOSSMAN_INSTALL_HOST"; return; fi
+  if command -v systemd-detect-virt >/dev/null 2>&1; then v="$(systemd-detect-virt --container 2>/dev/null || true)"; fi
+  case "$v" in lxc|lxc-libvirt) echo lxc; return ;; esac
+  # Without systemd-detect-virt, PID 1's environment names an LXC container (readable by root only: a plain user falls through).
+  if tr '\0' '\n' </proc/1/environ 2>/dev/null | grep -qx 'container=lxc'; then echo lxc; return; fi
+  if command -v midclt >/dev/null 2>&1 || grep -qis truenas /etc/version 2>/dev/null; then echo truenas; return; fi
+  echo plain
+}
+hostkind="$(detect_host)"
+case "$hostkind" in lxc|truenas|plain) ;; *) die "BOSSMAN_INSTALL_HOST should be lxc, truenas or plain, not '$hostkind'." ;; esac
+# The default folder is in the home folder, except on TrueNAS, where it is asked for (below, after the Docker checks).
+if [ -z "$dir" ] && [ "$hostkind" != truenas ]; then dir="${HOME:?HOME is not set; use --dir <folder>}/boss-man"; fi
 
 # Preflight: everything that is missing, at once, with what to do.
 missing=()
 for t in docker curl; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
+if [ "${#missing[@]}" -gt 0 ] && [ "$hostkind" = truenas ] && [[ " ${missing[*]} " == *" docker "* ]]; then
+  die "this TrueNAS has no docker command. Docker is part of TrueNAS SCALE 24.10 and newer: update TrueNAS, then run this again."
+fi
 [ "${#missing[@]}" -eq 0 ] || die "missing on this machine: ${missing[*]}. Install Docker first (https://github.com/$repo/blob/main/docs/35-install-from-images.md, \"Install Docker\"), then run this again."
 docker compose version >/dev/null 2>&1 || die "'docker compose' (Compose v2) does not work. Install the Docker Compose plugin and run this again."
-docker info >/dev/null 2>&1 || die "Docker does not answer for this user. Is Docker running? If it says 'permission denied', add yourself to the docker group (sudo usermod -aG docker \$USER), log out and in again, or run this with sudo."
+if ! docker info >/dev/null 2>&1; then
+  case "$hostkind" in
+    truenas) die "Docker does not answer. On TrueNAS, Docker starts only after a storage pool is chosen for apps: open Apps → Configuration → Choose Pool, pick a pool, wait until Apps says it is deployed, then run this again. If it says 'permission denied' instead, run this as root (System → Shell is root) or with sudo." ;;
+    lxc) die "Docker does not answer. In an LXC container Docker needs Nesting: in the Proxmox web page select this container, open Options → Features, tick Nesting and keyctl, then stop and start the container. Also check that Docker is running (systemctl status docker). If it says 'permission denied', add yourself to the docker group or run this with sudo." ;;
+    *) die "Docker does not answer for this user. Is Docker running? If it says 'permission denied', add yourself to the docker group (sudo usermod -aG docker \$USER), log out and in again, or run this with sudo." ;;
+  esac
+fi
 [ -e "$sock" ] || die "no Docker socket at $sock. If Docker keeps it elsewhere, run this again with BOSSMAN_DOCKER_SOCK=<path>."
+
+# TrueNAS: the folder is on a storage pool (/mnt/<pool>/...), never the home folder or the boot disk, and never the apps' own hidden
+# folder. Asked for like the address; with no terminal and no --dir it stops before it makes anything.
+if [ "$hostkind" = truenas ]; then
+  pools="${BOSSMAN_INSTALL_POOLS:-/mnt}"   # test hook: the folder that holds the pools
+  if [ -z "$dir" ] && [ "$yes" = 1 ]; then
+    die "--yes never asks a question, and on TrueNAS the folder has no default. Run this again and give it: add '--dir /mnt/<your pool>/boss-man'. Nothing was made."
+  fi
+  if [ -z "$dir" ]; then
+    if { : <"$tty_file"; } 2>/dev/null; then
+      pool_names="$(find "$pools" -mindepth 1 -maxdepth 1 -not -name '.*' -printf '%f\n' 2>/dev/null | sort | paste -sd' ' - || true)"
+      echo
+      echo "Which folder should Boss Man live in? It must be on one of your storage pools${pool_names:+ (in /mnt: $pool_names)}."
+      echo "  Type a path like /mnt/<your pool>/boss-man. The folder is made if it is not there."
+      printf 'Folder: '
+      read -r dir <"$tty_file" || true
+      [ -n "$dir" ] || die "no folder given. Nothing was made; run this again."
+    else
+      die "there is no terminal to ask for the folder on. Run this again and give it: add '-s -- --dir /mnt/<your pool>/boss-man' after 'bash' (TrueNAS keeps your storage pools in /mnt; the home folder is on the boot disk, so it is not used). Nothing was made."
+    fi
+  fi
+  case "$dir" in
+    */..|*/../*) die "$dir has '..' in it. Give the folder's full path, like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/.ix-apps|"$pools"/.ix-apps/*) die "$dir is TrueNAS's own folder for apps. Choose a folder on a storage pool, like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    *//*) die "$dir has '//' in it. Give the folder's full path with single slashes, like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/.*) die "$dir is in a hidden folder of $pools, which is not a storage pool. Choose a folder like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/?*/?*)
+      # The first part after /mnt must be a pool that exists: a typo or a skipped 'cd <your pool>' would otherwise make a new folder
+      # in /mnt, which is on the boot disk, not on a pool.
+      rel="${dir#"$pools"/}"; pool="${rel%%/*}"
+      [ -d "$pools/$pool" ] || die "$pools/$pool is not a storage pool on this machine (the folders in $pools are listed by 'cd $pools && ls'). Check the pool's name and choose a folder like /mnt/<your pool>/boss-man. Nothing was made." ;;
+    "$pools"/?*) die "$dir is the top of a pool, or a folder made straight in $pools (which is on the boot disk). Put Boss Man's folder inside a pool: /mnt/<your pool>/boss-man. Nothing was made." ;;
+    *) die "$dir is not on a storage pool: TrueNAS keeps them in /mnt. Choose a folder like /mnt/<your pool>/boss-man (the home folder is on the boot disk). Nothing was made." ;;
+  esac
+fi
+
+# Docker could not start a container. In an LXC container that is almost always a missing Proxmox setting, so say which one, but only
+# when the log shows a runtime refusal and not a download problem (a pull that failed is the internet or a login, not the container).
+lxc_runtime_refusal() {
+  [ "$hostkind" = lxc ] || return 1
+  if grep -qiE 'pull access denied|no such host|TLS handshake|manifest unknown|i/o timeout|toomanyrequests|temporary failure in name resolution|network is unreachable' "$1"; then return 1; fi
+  grep -qiE 'OCI runtime|permission denied|keyctl|sysctl|error mounting|apparmor|operation not permitted|unable to apply|failed to create shim|cgroup' "$1"
+}
+die_lxc() { die "Docker could not start a container, and this machine is an LXC container. In the Proxmox web page select this container, open Options → Features, tick Nesting and keyctl, then stop and start the container and run this again (nothing is lost)."; }
+# In an LXC container, try one throwaway container before anything is asked or made, so a missing setting stops the command with
+# nothing written. Only a runtime refusal stops it: a failed download of the tiny test image (no internet, a pull limit) goes on to the
+# real steps, whose own messages cover it, and which still explain a runtime refusal if one comes later.
+if [ "$hostkind" = lxc ]; then
+  say "checking that Docker can start a container in this LXC container"
+  probe_log=""
+  trap 'rm -f "$probe_log"' EXIT   # set before the file is made, so Ctrl-C during the probe leaves nothing behind
+  probe_log="$(mktemp "${TMPDIR:-/tmp}/install-images-probe.XXXXXX")"
+  if ! docker run --rm hello-world >"$probe_log" 2>&1 </dev/null; then
+    if lxc_runtime_refusal "$probe_log"; then cat "$probe_log" >&2; rm -f "$probe_log"; die_lxc; fi
+  fi
+  rm -f "$probe_log"
+fi
 
 compose=docker-compose.images.yml
 # Compose never reads our standard input. The guide's command is `curl ... | bash`, so bash reads this script from that pipe as it goes,
@@ -121,7 +207,8 @@ if [ "$fresh" = 1 ] && [ -z "$host" ]; then
   fi
 fi
 
-mkdir -p "$dir"; dir="$(cd "$dir" && pwd)"
+mkdir -p "$dir" || die "could not make the folder $dir (see above). Choose a folder you can write to with --dir <folder>."
+dir="$(cd "$dir" && pwd)"
 cd "$dir"
 say "install folder: $dir"
 if [ "$fresh" = 0 ]; then
@@ -183,8 +270,16 @@ if [ "$fresh" = 1 ]; then
     # Login over plain http needs this; it is needed only when another computer opens the page.
     loopback "$host" || echo "BOSSMAN_INSECURE_COOKIES=1"
     [ -z "${BOSSMAN_DOCKER_SOCK:-}" ] || echo "BOSSMAN_DOCKER_SOCK=$sock"
+    if [ "$hostkind" = lxc ]; then
+      # BOS-3691: many LXC containers cannot load the firewall rules the network guard needs. "auto" would then start agents with no
+      # guard, on your home network; "enforce" starts none. Change it to auto here only if you accept that, then run `docker rm -f <project>-launcher` (compose does not own the launcher, so
+      # the start command alone leaves it on the old setting) and the start command again.
+      echo "# Set by install-images.sh on an LXC container: no agent runs unless the network guard loads."
+      echo "BOSSMAN_NETGUARD=enforce"
+    fi
   } >>images.env
   made+=("wrote the address ($host) into images.env")
+  [ "$hostkind" != lxc ] || made+=("set BOSSMAN_NETGUARD=enforce in images.env (this is an LXC container: no agent runs unless the network guard loads)")
 else
   [ -z "$host$port" ] || say "ignoring --host and --port: images.env already exists, so its settings are kept. Edit BOSSMAN_BIND and BOSSMAN_HOST_PORT there."
   host="$(grep -s '^BOSSMAN_BIND=' images.env | tail -n 1 | cut -d= -f2- || true)"; host="${host:-127.0.0.1}"
@@ -194,18 +289,24 @@ port="${port:-$(grep -s '^BOSSMAN_HOST_PORT=' images.env | tail -n 1 | cut -d= -
 
 # 4. The keys. The setup step never replaces a file that exists, and says which it made and which it kept.
 say "making the keys (safe to repeat: it never replaces a key that exists)"
+setup_log="" up_log=""
+trap 'rm -f "$setup_log" "$up_log" "${probe_log:-}"' EXIT
 setup_log="$(mktemp "$dir/.install-setup.XXXXXX")"
-trap 'rm -f "$setup_log"' EXIT
+up_log="$(mktemp "$dir/.install-up.XXXXXX")"
 if ! dc run --rm setup >"$setup_log" 2>&1; then
   cat "$setup_log" >&2
-  die "the keys step failed (see above). Nothing was started. If it says it cannot pull an image, check the internet access and 'docker login' (docs/35, \"If something goes wrong\"), then run this again."
+  ! lxc_runtime_refusal "$setup_log" || die_lxc
+  die "making the keys failed (see above). Nothing was started. If it says it cannot pull an image, check the internet access and run 'docker login', then run this again. The guide \"Install from ready-made images\" has more under \"If something goes wrong\"."
 fi
 if grep -q '^Created ' "$setup_log"; then made+=("made the keys: $(grep '^Created ' "$setup_log" | sed 's/^Created //' | paste -sd, - | sed 's/,/, /g')"); fi
 if grep -q '^Kept ' "$setup_log"; then kept+=("the keys: $(grep '^Kept ' "$setup_log" | sed 's/^Kept \(.*\) (already.*$/\1/' | paste -sd, - | sed 's/,/, /g') (never replaced)"); fi
 
 # 5. Start. Compose starts the database, its backup, the proxy and the updater; the updater makes the server and the launcher.
 say "starting Boss Man (the first start downloads the images and takes a few minutes)"
-dc up -d || die "the start command failed (see above). Running this again is safe."
+if ! dc up -d 2>&1 | tee "$up_log"; then
+  ! lxc_runtime_refusal "$up_log" || die_lxc
+  die "the start command failed (see above). Running this again is safe."
+fi
 
 # 6. Wait for the server: a deadline, not a fixed sleep.
 probe="$host"; [ "$host" != 0.0.0.0 ] || probe=127.0.0.1
@@ -216,7 +317,7 @@ until curl -fsS "$url" >/dev/null 2>&1; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     die "the server did not answer at $url within $((wait_s / 60)) minutes. See what the updater is waiting for: cd $dir && docker compose --env-file images.env -f $compose logs --tail 30 updater . Running this again is safe."
   fi
-  if [ "$SECONDS" -ge "$next_note" ]; then say "still starting (the updater is downloading the server and launcher images)"; next_note=$((SECONDS + 60)); fi
+  if [ "$SECONDS" -ge "$next_note" ]; then say "still starting (Boss Man is downloading its own parts; the first start can take several minutes)"; next_note=$((SECONDS + 60)); fi
   sleep 3
 done
 
@@ -238,6 +339,15 @@ if [ "$host" = 0.0.0.0 ]; then
   fi
 else
   say "Boss Man is running. Open http://$shown:$port in a browser and make the owner account."
+fi
+if [ "$hostkind" = lxc ]; then
+  echo
+  say "This is an LXC container. Many cannot load the firewall rules of the network guard, which keeps agents off your home network."
+  if [ "$(grep -s '^BOSSMAN_NETGUARD=' images.env | tail -n 1 | cut -d= -f2- || true)" = enforce ]; then
+    say "Open Settings → Server and runner → Runner: it shows whether the guard is on. images.env says BOSSMAN_NETGUARD=enforce, so no agent runs until it is."
+  else
+    say "Open Settings → Server and runner → Runner: it shows whether the guard is on. images.env does not say BOSSMAN_NETGUARD=enforce, so agents may run without it."
+  fi
 fi
 echo
 if grep -q '^Created ' "$setup_log"; then

@@ -87,7 +87,7 @@ describe("the check queue settings (BOS-798; the legacy mode was retired by BOS-
     const c = (ctx = await setup(["check-jobs"]));
     const legacy = await c.req("PUT", "/api/settings/check-queue", { mode: "legacy", slots: 2 });
     expect(legacy.statusCode).toBe(400);
-    expect(legacy.body).toMatch(/legacy check mode was removed/);
+    expect(legacy.json()).toMatchObject({ message: "That setting no longer exists: checks always go through the server's queue. Reload the page." });
     for (const body of [{ mode: "on", slots: 2 }, { slots: 0 }, { slots: 9 }, { slots: 1.5 }, { mode: "server" }, {}])
       expect((await c.req("PUT", "/api/settings/check-queue", body)).statusCode).toBe(400);
     expect(await c.queue.slots()).toBe(1);
@@ -115,7 +115,8 @@ describe("the check queue settings (BOS-798; the legacy mode was retired by BOS-
     expect(c.sent.filter((s) => s.type === "check.run").map((s) => (s as { jobId: string }).jobId)).toEqual([job.id]);
     await c.checks.onDone(c.runnerId, { jobId: job.id, commit: "c-t1", exitCode: 0, timedOut: false, tail: "ok" });
     expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, job.id)))[0]!.state).toBe("passed");
-    const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id && w.reason === "check_result");
+    // BOS-3703: a check_result for the CEO now waits in the CEO's batch ("ceo batch" wake), so the note is read from there.
+    const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id && (w.reason === "check_result" || w.reason === "ceo batch"));
     expect(told.some((w) => /passed/.test(w.note ?? ""))).toBe(true);
   });
 

@@ -13,7 +13,7 @@ import type { UpdateRow } from "./updates";
 const csvDay = () => new Date().toISOString().slice(0, 10);
 
 /** The runner's container when the launcher runs it (R55); null when the launcher is off. */
-type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen" } | null; error?: string } | null;
+type Launched = { slug: string; container: { state: string; status: string; image: string; guard?: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen"; packFault?: { reason: string; since: string } } | null; error?: string } | null;
 /** BOS-382: "updating" is a planned runner swap; Start, Restart and Stop wait until it is over. */
 type RunnerLiveState = "connected" | "updating" | "paused" | "failed" | "offline" | "none";
 type CompanyReport = { live: { ok: boolean; text: string; state?: RunnerLiveState }; last: UpdateRow | null };
@@ -68,8 +68,10 @@ function RunnerAddons({ report }: { report: AddonReport[] | null }) {
               {r?.ok ? <span className="tag green">Working, {r.version}</span> : r ? <span className="tag red">Not working</span> : <span className="tag">Not installed</span>}
               <p className="muted" style={{ fontSize: 14, margin: "2px 0 0" }}>
                 {a.summary}{" "}
+                {/* (BOS-3810) Hidden words give each link its own name ("About it: Penpot") in a links list; the
+                    visible "About it" stays at the start of the name so voice control still finds it. */}
                 <a href={a.homepage} target="_blank" rel="noopener noreferrer">
-                  About it
+                  About it<span className="sr-only">: {a.title}</span>
                 </a>
               </p>
               {r && !r.ok && r.detail && <p className="error" style={{ fontSize: 13, margin: "2px 0 0" }}>{r.detail}</p>}
@@ -214,7 +216,34 @@ function GuardWarning({ guard }: { guard: "off" | "unavailable" | "down" }) {
   );
 }
 
+/**
+ * BOS-3777: Claude Code couldn't be installed when this runner was last made. The launcher says why in a few words; the line says
+ * what it means (Claude agents only) and the one thing to press. Reconnect runner is the button that tries the install again:
+ * Restart only restarts the container. The launcher drops the note as soon as an install works, so the line goes by itself.
+ */
+export function ClaudeInstallLine({ reason }: { reason: string }) {
+  return (
+    <p className="error" role="alert" data-testid="runner-pack-fault">
+      Claude Code isn't installed on this runner ({reason}). Claude agents can't run here until it is; Codex and OpenCode agents are not affected. Press Reconnect runner to try the install again. It needs this host to reach the internet.
+    </p>
+  );
+}
+
 type Safety = { fingerprint: string | null; fence: { proven: boolean; runWithout: boolean }; guard: { proven: boolean; runWithout: boolean; reason: string | null } } | null;
+
+/**
+ * BOS-3776: the launcher's guard state words in plain words for the guard row. The stored words ("down", "retrying",
+ * "frozen", "unavailable") say nothing to an owner; the launcher keeps sending them (apps/launcher wording is P3a).
+ */
+const LAUNCHER_GUARD_WORDS = new Map<string, string>([
+  ["off", "off"],
+  ["down", "off"],
+  ["retrying", "starting again"],
+  ["frozen", "paused until the guard works"],
+  ["unavailable", "can't run on this machine"],
+]);
+
+const launcherGuardWord = (guard: string | undefined): string => LAUNCHER_GUARD_WORDS.get(guard ?? "") ?? "not reported";
 
 /**
  * One card per safety feature the runner hasn't proven (DR-049 point 1): agents stay stopped unless the owner chooses
@@ -315,7 +344,9 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
         <p className="muted" style={{ fontSize: 14 }}>
           Boss Man's launcher runs this company's runner as a container labelled <code className="mono">boss-man.company={launched.slug}</code> (find its name with <code className="mono">docker ps -a --filter label=boss-man.company={launched.slug}</code>; it ends in <code className="mono">-runner-{launched.slug}</code>), locked down, with its files under <code className="mono">companies/{launched.slug}</code> in your data folder.
         </p>
-        <dl className="facts" role="status">
+        {/* (BOS-3810) The live region is a wrapper: role="status" on the dl replaced its list role and left the dt/dd orphaned. */}
+        <div role="status">
+        <dl className="facts">
           <dt>Now</dt>
           <dd data-testid="runner-now">
             {s?.report ? (
@@ -352,12 +383,14 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             <>
               <dt>Network guard</dt>
               <dd data-testid="runner-guard-row">
-                Network guard: {c ? (c.guard === "on" ? "on for the launcher" : `missing for the launcher (${c.guard ?? "not reported"})`) : "missing for the launcher (no container)"} · {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on for the runner" : `missing for the runner (${s.sandbox.guard.reason})`) : "not reported for the runner yet"}
+                Network guard: {c ? (c.guard === "on" ? "on for the launcher" : `not on for the launcher: ${launcherGuardWord(c.guard)}`) : "not on for the launcher: no runner container"} · {s.sandbox?.guard ? (s.sandbox.guard.state === "on" ? "on for the runner" : `missing for the runner (${s.sandbox.guard.reason})`) : "not reported for the runner yet"}
               </dd>
             </>
           )}
         </dl>
+        </div>
         {c && (c.guard === "off" || c.guard === "unavailable" || c.guard === "down") && <GuardWarning guard={c.guard} />}
+        {c?.packFault && <ClaudeInstallLine reason={c.packFault.reason} />}
         <SafetyCards companyId={company.id} safety={s?.registered ? s.safety : null} connected={!!connected} onChanged={status.reload} />
         {launched.error && (
           <p className="error" role="alert">
@@ -395,7 +428,8 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
     <Section id="runner-h" title="Runner">
       {s && !s.registered && <p>This company has no runner yet. A runner is the container its agents work in; it connects out to this server, so it needs no open ports.</p>}
       {s?.registered && (
-        <dl className="facts" role="status">
+        <div role="status">
+        <dl className="facts">
           <dt>Now</dt>
           <dd data-testid="runner-now">
             {s.report ? (
@@ -419,6 +453,7 @@ function RunnerPanel({ company, onChanged }: { company: Company; onChanged?: () 
             </>
           )}
         </dl>
+        </div>
       )}
       {token ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

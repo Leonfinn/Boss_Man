@@ -128,11 +128,11 @@ describe("Settings → Runner during a planned swap (BOS-382 slice D)", () => {
 });
 
 describe("Settings → Runner: the network guard warning (BOS-335)", () => {
-  const launched = (guard: "on" | "off" | "unavailable" | "down") => ({
+  const launched = (guard: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen") => ({
     registered: true, runnerId: "r1", connected: true, lastSeenAt: live.at, imageVersion: live.imageVersion, diskUsedBytes: null, addons: null,
     launcher: { slug: "boss-man-co", container: { state: "running", status: "Up 1 hour (healthy)", image: "img", guard } },
   });
-  const mount = (guard: "on" | "off" | "unavailable" | "down") => {
+  const mount = (guard: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen") => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("/runner") ? json(launched(guard)) : json([]))));
     render(<Runner company={company} />);
   };
@@ -164,5 +164,59 @@ describe("Settings → Runner: the network guard warning (BOS-335)", () => {
     mount("on");
     expect(await screen.findByTestId("runner-now")).toBeTruthy();
     expect(screen.queryByTestId("guard-warning")).toBeNull();
+  });
+});
+
+// BOS-3776 (plain-words sweep part 2, row L8): the guard row says the launcher's guard state in plain words, never the
+// stored word. Each state is seeded as the launcher sends it and the row is read as the owner sees it.
+describe("Settings → Runner: the guard row in plain words (BOS-3776)", () => {
+  const mount = (guard: "on" | "off" | "unavailable" | "down" | "retrying" | "frozen" | undefined) => {
+    const status = {
+      registered: true, runnerId: "r1", connected: false, lastSeenAt: live.at, imageVersion: live.imageVersion, diskUsedBytes: null, addons: null,
+      launcher: { slug: "boss-man-co", container: { state: "running", status: "Up 1 hour", image: "img", ...(guard ? { guard } : {}) } },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => (url.includes("/runner") ? json(status) : json([]))));
+    render(<Runner company={company} />);
+  };
+  const row = async () => (await screen.findByTestId("runner-guard-row")).textContent ?? "";
+
+  it("says off when the guard is down", async () => {
+    mount("down");
+    expect(await row()).toContain("not on for the launcher: off");
+  });
+
+  it("says starting again when the guard is retrying", async () => {
+    mount("retrying");
+    expect(await row()).toContain("not on for the launcher: starting again");
+  });
+
+  it("says paused until the guard works when the guard is frozen", async () => {
+    mount("frozen");
+    expect(await row()).toContain("not on for the launcher: paused until the guard works");
+  });
+
+  it("says can't run on this machine when the guard is unavailable", async () => {
+    mount("unavailable");
+    expect(await row()).toContain("not on for the launcher: can't run on this machine");
+  });
+
+  it("says off when the guard is turned off", async () => {
+    mount("off");
+    expect(await row()).toContain("not on for the launcher: off");
+  });
+
+  it("keeps on for the launcher when the guard is on", async () => {
+    mount("on");
+    expect(await row()).toContain("on for the launcher");
+    expect((await row()).includes("missing for the launcher")).toBe(false);
+  });
+
+  it("never prints the stored guard words", async () => {
+    for (const guard of ["off", "unavailable", "down", "retrying", "frozen"] as const) {
+      cleanup();
+      mount(guard);
+      const text = await row();
+      for (const raw of ["(down)", "(retrying)", "(frozen)", "(unavailable)", "missing for the launcher"]) expect(text.includes(raw)).toBe(false);
+    }
   });
 });

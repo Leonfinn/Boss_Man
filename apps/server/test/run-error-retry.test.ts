@@ -3,11 +3,11 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import type { RunnerEvent } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, decisions, deployTargets, deploys, runners, runs, tickets, wakes } from "../src/db/schema.js";
-import { RUN_ERROR_RESUME_KIND, classifyRunError, runErrorRetry } from "../src/services/run-error-retry.js";
+import { AGY_SIGNIN_RESUMES_PER_HOUR, RUN_ERROR_RESUME_KIND, classifyRunError, runErrorRetry } from "../src/services/run-error-retry.js";
 
 const MIN = 60_000;
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -134,6 +134,28 @@ describe("a run that ends on an error (BOS-2357)", () => {
     expect(await retry.afterRun(run!.id)).toBe("skipped");
     expect(await retry.afterRun(run!.id)).toBe("skipped");
     expect(await c.db.select().from(activity).where(eq(activity.kind, RUN_ERROR_RESUME_KIND))).toHaveLength(0);
+  });
+
+  // BOS-3379, Freddy's round 3 blocker: a Google run that started (so the runner's reading said signed in) and still
+  // ended "sign-in needed" used to be put back with no limit and no card, forever. Fails on the old code: every call resumed.
+  it("a Google run that keeps saying it needs a sign-in is restarted 3 times an hour, then the CEO gets one card", async () => {
+    const c = (ctx = await setup());
+    const mk = async () => {
+      const [run] = await c.db.insert(runs).values({ companyId: c.companyId, agentId: c.agentId, ticketId: c.ticketId, startedAt: new Date(Date.now() - 5 * MIN), lastEventAt: new Date(), outcome: `error: ${AGY_SIGNIN_NEEDED} Authentication required` }).returning();
+      return run!.id;
+    };
+    let resumed = 0;
+    const raised: string[] = [];
+    const retry = runErrorRetry(c.db, { now: () => new Date(), resume: async () => (resumed++, { outcome: "queued" }), alert: async (i) => (raised.push(i.question), { id: "x" }) });
+    for (let i = 0; i < AGY_SIGNIN_RESUMES_PER_HOUR; i++) expect(await retry.afterRun(await mk())).toBe("resumed");
+    expect(await retry.afterRun(await mk())).toBe("card");
+    expect(resumed).toBe(AGY_SIGNIN_RESUMES_PER_HOUR);
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).toContain("needs a sign-in");
+    // Its own count: the passing-error limit is untouched, and a later hour starts again.
+    expect(await c.db.select().from(activity).where(eq(activity.kind, RUN_ERROR_RESUME_KIND))).toHaveLength(0);
+    const later = runErrorRetry(c.db, { now: () => new Date(Date.now() + 2 * 3_600_000), resume: async () => (resumed++, { outcome: "queued" }), alert: async () => null });
+    expect(await later.afterRun(await mk())).toBe("resumed");
   });
 
   it("a deploy's run that ends on an error (passing or not) gets one card naming the target, and no resume", async () => {

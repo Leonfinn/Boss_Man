@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, usd, type Agent, type Company, type Project } from "../../api";
+import { api, usd, type Agent, type Company, type PricedCoverage, type Project } from "../../api";
+import { moneyText } from "../../components/MoneyFigure";
 import { hashQuery, usePoll } from "../../hooks";
 import { SaveButton, useSaveState } from "../../components/SaveButton";
 import { Loader } from "../../components/Loader";
@@ -298,7 +299,7 @@ export function GithubWatch({ projectId }: { projectId: string }) {
 
 /** The project's brief page (a map of the code the CEO writes for other agents), and the button that asks for it. */
 export function ProjectBrief({ p }: { p: Project }) {
-  const brief = usePoll((signal) => api<{ slug: string; exists: boolean; commit: string | null; branch: string | null; updatedAt: string | null; ticketId: string | null }>(`/api/projects/${p.id}/brief`, { signal }), 30_000, `brief-${p.id}`);
+  const brief = usePoll((signal) => api<{ slug: string; exists: boolean; commit: string | null; branch: string | null; updatedAt: string | null; ticketId: string | null; autoNote?: string | null }>(`/api/projects/${p.id}/brief`, { signal }), 30_000, `brief-${p.id}`);
   const act = useAction();
   const b = brief.data;
   const ask = () =>
@@ -324,6 +325,11 @@ export function ProjectBrief({ p }: { p: Project }) {
       <p className="muted" style={{ fontSize: 13, margin: 0 }}>
         Agents on this project read the brief instead of exploring the whole codebase.
       </p>
+      {b?.autoNote && !b.exists && !b.ticketId && (
+        <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+          {b.autoNote}
+        </p>
+      )}
       {b &&
         (b.ticketId ? (
           <p>
@@ -343,12 +349,13 @@ export function ProjectBrief({ p }: { p: Project }) {
  * One project as a collapsed row: name, star, Kanban button and a one-line summary. "Edit settings" opens the form.
  * The form stays mounted while collapsed (just hidden), so unsaved edits are never lost by collapsing.
  */
-export type ProjectSummary = { projectId: string; open: number; inReview: number; blocked?: number; pointsLeft: number; unsized: number; finishedLast30Days: number; monthMicros: number; monthlyCapMicros: number | null; lastMergeAt: string | null };
+export type ProjectSummary = { projectId: string; open: number; inReview: number; blocked?: number; pointsLeft: number; unsized: number; finishedLast30Days: number; monthMicros: number; /** BOS-3381: how much of this month's run money has a price; missing from an older server. */ monthPricedCoverage?: PricedCoverage; monthlyCapMicros: number | null; lastMergeAt: string | null };
 
 /** The second line of a project row (BOS-2421): open work, points left, finished lately, this month's spend and the last merge. */
 export function projectSummaryLine(s: ProjectSummary): string {
   const points = `${s.pointsLeft} point${s.pointsLeft === 1 ? "" : "s"} left${s.unsized ? ` (${s.unsized} unsized)` : ""}`;
-  const spend = `${usd(s.monthMicros)} ${s.monthlyCapMicros ? `of ${usd(s.monthlyCapMicros)} this month` : "this month, no cap"}`;
+  // BOS-3381: this month's spend with its coverage, so an unpriced model's runs don't read as a complete total.
+  const spend = `${moneyText(s.monthMicros, s.monthPricedCoverage)} ${s.monthlyCapMicros ? `of ${usd(s.monthlyCapMicros)} this month` : "this month, no cap"}`;
   const merge = s.lastMergeAt ? `last merge ${new Date(s.lastMergeAt).toLocaleDateString()}` : "last merge: never";
   // BOS-2463: said only when something is stuck, so a healthy project's line stays as it was.
   const blocked = s.blocked ? `, ${s.blocked} blocked` : "";

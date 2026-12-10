@@ -44,7 +44,7 @@ describe("Plan and Engagements first load", () => {
     vi.stubGlobal("fetch", f);
     const { container, getByText } = render(<Plan companies={[company]} companyId="c1" go={() => {}} />);
     await settle();
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Couldn't load the plan");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Couldn't load the dependencies");
     const before = f.mock.calls.length;
     await act(async () => { fireEvent.click(getByText("Retry")); await vi.advanceTimersByTimeAsync(50); });
     expect(f.mock.calls.length).toBeGreaterThan(before);
@@ -69,7 +69,7 @@ describe("Plan and Engagements first load", () => {
     never();
     const { container } = render(<Plan companies={[company]} companyId="c1" go={() => {}} />);
     await settle();
-    expect(container.textContent).toContain("Loading the plan");
+    expect(container.textContent).toContain("Loading the dependencies");
   });
 
   it("Engagements list shows a loading message, not an empty table", async () => {
