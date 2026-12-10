@@ -53,6 +53,9 @@ function host() {
     async hostInfo() {
       return { dockerVersion: "27.0.1", osType: "linux" };
     },
+    async imageId() {
+      return "img";
+    },
     async createVolume() {},
   } as unknown as Docker;
   /** A container Boss Man's compose files made: a server or database, with the limit compose gives it (0 = none). */
@@ -135,6 +138,11 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
       for (let i = 2; i < passes.length; i++) expect(total(passes[i]!), `all runners on pass ${i + 1} against pass ${i}`).toBeGreaterThanOrEqual(total(passes[i - 1]!));
       // Settled, both installs together with their servers and databases are within the machine less its reserve.
       expect(total(last) + fixed, "settled sizes and the servers' and databases' limits").toBeLessThanOrEqual(c.hostGib * GIB - reserve);
+      // Staging's server and database are counted in production's host total, by name, so the server's over-the-machine card
+      // (runnerMemoryOverText lists every entry of `others`) names them when staging takes the host over.
+      const seen = (await prod.checks()).budget?.others.map((o) => `${o.name} ${o.memoryBytes / GIB}`) ?? [];
+      expect(seen).toContain(`boss-man-staging-server-1 ${c.stagingServerDb[0]! / GIB}`);
+      expect(seen).toContain(`boss-man-staging-db-1 ${c.stagingServerDb[1]! / GIB}`);
       // Every runner keeps at least 1 GB (the floor), so none is starved to nothing.
       for (const [name, bytes] of Object.entries(last)) expect(bytes, name).toBeGreaterThanOrEqual(GIB);
     });
