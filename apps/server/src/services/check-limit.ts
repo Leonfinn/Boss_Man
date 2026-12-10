@@ -88,7 +88,9 @@ export function memoryLine(lc: LauncherChecks | null, slug?: string, checksHere 
   const shared = budgetLine(lc);
   // Infra review: Settings (no slug) on a launcher that shares the host lists each company's own size, not the one-runner plan.
   if (slug === undefined && lc.budget && mine.some((r) => r.plannedBytes !== undefined)) {
-    const each = mine.map((r) => `${r.slug} ${gb(r.plannedBytes ?? r.memoryBytes)}${memoryOff(r, lc) ? ` (has ${gb(r.memoryBytes)} until its next restart)` : ""}`).join(", ");
+    // BOS-4106: a runner held under what its company's settings need says so, with the figure.
+    const less = (r: RunnerRow) => (r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes) ? ` (less than the ${gb(r.neededBytes)} it needs)` : "");
+    const each = mine.map((r) => `${r.slug} ${gb(r.plannedBytes ?? r.memoryBytes)}${less(r)}${memoryOff(r, lc) ? ` (has ${gb(r.memoryBytes)} until its next restart)` : ""}`).join(", ");
     return `${shared ?? ""} Each company's runner: ${each}.`.trim();
   }
   const line = own?.why ? `${own.why}${shared ? ` ${shared}` : ""}` : `${capacityLine(lc, checksHere) ?? lc.why}${shared ? ` ${shared}` : ""}`;
@@ -101,7 +103,7 @@ export function memoryLine(lc: LauncherChecks | null, slug?: string, checksHere 
 /**
  * BOS-4032 (infra review): how far a runner's limit may sit from its planned share before it counts as off the plan, while the
  * machine is not over-promised. The launcher rounds shares to 256 MB, so this only absorbs a step or two of drift from other
- * containers coming and going; a real change (1 GB per agent, 3 GB per check) is still applied.
+ * containers coming and going; a real change (1 GB per agent, 5 GB per check) is still applied.
  */
 export const MEMORY_DEADBAND_BYTES = 512 * 1024 ** 2;
 type RunnerRow = LauncherChecks["runners"][number];
@@ -120,18 +122,44 @@ export function runnerOff(r: RunnerRow, lc: Pick<LauncherChecks, "slots" | "memo
  * BOS-4032: one line on how the machine's memory is shared: "Runners: 27 of 33 GB; 6 GB kept for the server and database." and,
  * when the limits add up to more than the machine has, says so. Null from a launcher that doesn't share the host out.
  */
-export function budgetLine(lc: Pick<LauncherChecks, "budget">): string | null {
+export function budgetLine(lc: Pick<LauncherChecks, "budget"> & { runners?: LauncherChecks["runners"] }): string | null {
   const b = lc.budget;
   if (!b) return null;
+  if (b.peerIdleBytes !== undefined) return ceilingLine(b, lc.runners ?? []);
   const others = b.otherLimitedBytes ? `, ${gb(b.otherLimitedBytes)} for other containers` : "";
   const base = `All runners together: ${gb(b.runnersBytes)} of this ${gb(b.hostBytes)} machine${others}; ${gb(b.reserveBytes)} kept for the server and database.`;
   return b.over ? `${base} That is more than the machine has, so it may run out of memory.` : base;
 }
 
-/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 3 GB per check. */
+/** The other containers that aren't Boss Man runners, with their limits, biggest first: "penpot 4.6 GB, tool 1.8 GB". */
+function fixedOthers(b: LauncherBudget): { bytes: number; names: string; biggest: string } {
+  const fixed = b.others.filter((o) => !o.runner && o.memoryBytes > 0).sort((x, y) => y.memoryBytes - x.memoryBytes || x.name.localeCompare(y.name));
+  const names = fixed.slice(0, 3).map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ") + (fixed.length > 3 ? " and others" : "");
+  return { bytes: fixed.reduce((t, o) => t + o.memoryBytes, 0), names, biggest: fixed.slice(0, 2).map((o) => o.name).join(" or ") };
+}
+
+/**
+ * BOS-4106: the budget line from a launcher whose runner limits are ceilings (it sends peerIdleBytes): how much the other
+ * containers are allowed, that one busy runner may grow while the others idle, and, when a runner got less than it needs, what holds it.
+ */
+function ceilingLine(b: LauncherBudget, runners: RunnerRow[]): string {
+  const { bytes, names, biggest } = fixedOthers(b);
+  const held = `${gb(b.reserveBytes)} is kept for the server and database${bytes ? `, and other containers are allowed ${gb(bytes)} (${names})` : ""}.`;
+  const base = `Memory on this ${gb(b.hostBytes)} machine: ${held} Each runner may use up to its own limit while the other runners are idle (counted at ${gb(b.peerIdleBytes ?? 0)} each).`;
+  const less = runners.filter((r) => r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes)).map((r) => r.slug);
+  const short = b.short ?? [];
+  if (!less.length && !b.over) return base;
+  const who = less.length ? `${less.join(", ")} got less memory than ${less.length === 1 ? "its" : "their"} settings need, so fewer agents or checks fit at once. ` : "";
+  const under = short.length ? `${short.join(", ")} ${short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have. ` : "";
+  const fix = `To give ${less.length || short.length ? "them" : "the runners"} more: ${biggest ? `give ${biggest} a smaller memory limit, ` : ""}lower Agents at once, or add memory.`;
+  const over = b.over && !short.length ? "A runner's limit is more than one runner can have beside the others, so the machine may run out of memory. " : "";
+  return `${base} ${who}${under}${over}${fix}`;
+}
+
+/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 5 GB per check (BOS-4106: was 3 GB). */
 const BASE_GB = 2;
 const AGENT_GB = 1;
-const CHECK_GB = 3;
+const CHECK_GB = 5;
 const agentsWord = (k: number) => `${k} ${k === 1 ? "agent" : "agents"}`;
 
 /**
@@ -172,6 +200,17 @@ type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: num
 
 /** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
 export function runnerMemoryOverText(b: LauncherBudget): string {
+  if (b.peerIdleBytes !== undefined) {
+    // BOS-4106: limits are ceilings now, so "over" means one runner can't fit beside the others idle, or is under its least.
+    const { bytes, names, biggest } = fixedOthers(b);
+    const short = b.short?.length ? ` ${b.short.join(", ")} ${b.short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have, so its agents may be stopped for lack of memory.` : "";
+    return (
+      `A Boss Man runner on this ${gb(b.hostBytes)} machine has a memory limit that doesn't fit beside everything else: ${gb(b.reserveBytes)} is kept for the server, database and Docker` +
+      `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}\n\n` +
+      `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then sizes the runners itself), lower Settings → Server and runner → Limits and checks → Agents at once` +
+      `${biggest ? `, give ${biggest} a smaller memory limit` : ""}, or add memory. This card closes itself once the limits fit.`
+    );
+  }
   const others = b.others.length ? ` Other containers' limits: ${b.others.map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ")}.` : "";
   const unlimited = b.unlimited.length ? ` Running with no memory limit (covered only by the ${gb(b.reserveBytes)} kept back): ${b.unlimited.join(", ")}.` : "";
   const runners = Math.max(b.runnersBytes, b.actualRunnersBytes ?? 0);
