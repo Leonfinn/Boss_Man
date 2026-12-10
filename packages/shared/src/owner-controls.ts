@@ -528,7 +528,7 @@ export const OWNER_SECTIONS = {
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
   "Team and CEO": [
-    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "Workflow retros", "Ticket references",
+    "Pause this company", "Standing rules", "CEO chapters", "Asking the CEO for advice", "Nudges", "Run time limit", "A cheaper model for look-only wakes", "Workflow retros", "Ticket references",
     "What the CEO can do without asking", "Did it move the goal?", "Cleaning up temp files",
   ],
   Watchdog: ["Watchdog"],

@@ -925,6 +925,12 @@ export const runs = pgTable("runs", {
   contextUsed: integer("context_used"),
   contextSize: integer("context_size"),
   model: text("model"),
+  /**
+   * BOS-3726: this run was queued on a cheaper model chosen for its wake kind (wake-models.ts) instead of the agent's own
+   * model. If such a run then does work beyond look-and-route on a ticket, the next run on that ticket uses the agent's own
+   * model again. False for an ordinary run (the default: nothing changes until a wake model is set).
+   */
+  steppedDown: boolean("stepped_down").notNull().default(false),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */

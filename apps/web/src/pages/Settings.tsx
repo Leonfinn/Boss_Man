@@ -16,6 +16,7 @@ import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settin
 import { Watchdog } from "./settings/Watchdog";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
+import { WakeModels } from "./settings/WakeModels";
 import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth } from "./settings/System";
 import { ServerPanel, ThisHost, NetguardAllow } from "./settings/ThisHost";
 import { ServerCompany } from "./settings/ServerCompany";
@@ -72,6 +73,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
           { id: "advice-timeout-h", label: "Asking the CEO for advice" },
           { id: "nudge-cap-h", label: "Nudges" },
           { id: "run-time-limit-h", label: "Run time limit" },
+          { id: "wake-models-h", label: "A cheaper model for look-only wakes" },
           { id: "retro-h", label: "Workflow retros" },
           { id: "ticket-prefix-h", label: "Ticket references" },
         ],
@@ -384,6 +386,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         <AdviceTimeout company={company} onChanged={onChanged} />
         <NudgeCap company={company} onChanged={onChanged} />
         <RunTimeLimit company={company} onChanged={onChanged} />
+        <WakeModels company={company} />
         <WorkflowRetros company={company} />
         <TicketPrefix company={company} onChanged={onChanged} />
       </div>

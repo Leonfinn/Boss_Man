@@ -51,6 +51,7 @@ import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
+import { wakeModelFor } from "./wake-models.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
 import { FAILED_UPDATE_REASON } from "./owner-holds.js";
 export { WAKE_CLASS, wakeClass, type WakeClass, type WakeOutcome } from "./wake-classes.js";
@@ -1342,6 +1343,14 @@ export function schedulerService(
     if (!agent || !company) return { ok: false, reason: "agent or company gone" };
     if (!runner || !deps.runners.isConnected(runner.id)) return { ok: false, reason: RUNNER_OFFLINE };
 
+    // BOS-3726: a wake kind the company runs on a cheaper model, when this agent's harness can run it. Null means the
+    // agent's own model (the default): nothing changes until a wake model is set, and never without the harness fitting.
+    const step = await wakeModelFor(db, { reason: w.reason, ticketId: w.ticketId }, { id: agent.id, companyId: agent.companyId, agentKind: agent.agentKind });
+    const runModel = step?.model ?? agent.model;
+    // A stepped-down model is paid from its own source, unless the quota pick already chose the agent's own account for
+    // the same source; otherwise the account the agent's source pays from is kept. onSource is the scheduler's quota pick.
+    const runSource = step ? step.fundingSourceId : (onSource ?? agent.fundingSourceId ?? null);
+
     const runId = randomUUID();
     // Claim the wake before any side effect, so it can never start two runs.
     const claimed = await db
@@ -1385,7 +1394,7 @@ export function schedulerService(
     // the wrong ticket.
     const origin = w.reason;
     const aboutTicket = onTicket ? null : w.reason === "nudge" ? await ticketNamedIn(w.note, w.companyId) : null;
-    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: onSource ?? agent.fundingSourceId ?? null, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: agent.model, startedAt: now() });
+    await db.insert(runs).values({ id: runId, companyId: w.companyId, fundingSourceId: runSource, agentId: w.agentId, ticketId: runTicketId, engagementId: ticket?.engagementId ?? null, chapterId: chapter?.chapterId ?? null, purpose: chat ? "chat" : reply ? REPLY_PURPOSE : null, passedUpdateHold: !chat && !reply && passedHold.has(w.id), origin, runTicketId: aboutTicket, model: runModel, steppedDown: !!step, startedAt: now() });
     if (chat) await chat.claim(w.companyId, w.agentId, runId);
     // BOS-1082: a run with no ticket checkout (no ticket, a watch or a reply) is told so, so it doesn't take its folder for a lost checkout.
     const noCheckout = !chat && agent.role !== "ceo" && !copy && !(ticket?.repoUrl && workTicketId);
@@ -1437,9 +1446,9 @@ export function schedulerService(
       agentKind: agent.agentKind,
       // The name now, not the one the agent was hired under: a rename shows in their commits (BOS-265).
       agentName: agent.name,
-      model: agent.model,
+      model: runModel,
       ...(agent.thinking ? { thinking: agent.thinking } : {}),
-      fundingSourceId: onSource ?? agent.fundingSourceId,
+      fundingSourceId: runSource,
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),

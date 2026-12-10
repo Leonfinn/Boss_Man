@@ -147,6 +147,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
+import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { checksRunHere, memoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
 import { applyPackage, ImportError, previewPackage, readPackage } from "./services/company-import.js";
@@ -3156,6 +3157,55 @@ export async function buildApp(opts: AppOptions) {
       const { approvals } = z.object({ approvals: z.enum(AGENT_APPROVALS) }).parse(req.body);
       const saved = await agentsSvc.setApprovals(id, approvals);
       return saved === null ? reply.code(404).send({ error: "not_found" }) : { approvals: saved };
+    });
+    // BOS-3726: a model per wake kind (default: the agent's own model). Lists each kind with its look-only share and cost
+    // over the last 7 days from BOS-3705's record, and saves one kind's model after checking a funding source can pay for it.
+    owner.get("/api/companies/:id/wake-models", async (req) => {
+      const { id } = IdParam.parse(req.params);
+      const to = new Date();
+      const from = new Date(to.getTime() - 7 * 86_400_000);
+      const [kinds, options, agentRows] = await Promise.all([
+        wakeModelOverview(db, id, from, to),
+        agentsSvc.modelOptions(id),
+        db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt))),
+      ]);
+      return {
+        from: from.toISOString(),
+        to: to.toISOString(),
+        // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
+        harnessesInUse: [...new Set(agentRows.map((a) => a.harness))],
+        kinds,
+        // The model choices, named as model_options names them, so the panel and the CEO pick real values.
+        harnesses: options.harnesses,
+        fundingSources: options.fundingSources,
+        models: { runner: options.models.runner, byFundingSource: options.models.byFundingSource },
+      };
+    });
+    owner.put("/api/companies/:id/wake-models", async (req, reply) => {
+      const { id } = IdParam.parse(req.params);
+      const body = z
+        .object({
+          kind: z.string().min(1).max(80),
+          // null clears the kind back to the agent's own model.
+          choice: z.object({ model: z.string().min(1).max(200), provider: z.string().min(1).max(40), fundingSourceId: z.string().uuid() }).nullable(),
+        })
+        .parse(req.body);
+      const to = new Date();
+      const from = new Date(to.getTime() - 7 * 86_400_000);
+      try {
+        if (body.choice) {
+          const options = await agentsSvc.modelOptions(id);
+          const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
+          const checked = await checkWakeModel(db, [...new Set(agentRows.map((a) => a.harness))], body.choice, { runner: options.models.runner, api: options.models.byFundingSource });
+          await writeWakeModelKind(db, id, body.kind, checked);
+        } else {
+          await writeWakeModelKind(db, id, body.kind, null);
+        }
+      } catch (err) {
+        if (err instanceof WakeModelError) return reply.code(422).send({ error: "wake_model", message: err.message });
+        throw err;
+      }
+      return { kinds: await wakeModelOverview(db, id, from, to) };
     });
     owner.get("/api/companies/:id/agents", async (req) => agentsSvc.list(IdParam.parse(req.params).id));
     owner.post("/api/companies/:id/agents", async (req, reply) => {

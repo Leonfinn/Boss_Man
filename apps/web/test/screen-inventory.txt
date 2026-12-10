@@ -376,6 +376,7 @@ reads:
 
 ## #/settings/<company>/team
 sections: 
+  - A cheaper model for look-only wakes
   - Asking the CEO for advice
   - CEO chapters
   - Nudges
@@ -391,6 +392,7 @@ reads:
   - /api/companies/:id/retro-settings
   - /api/companies/:id/standing-rules
   - /api/companies/:id/standing-rules/history
+  - /api/companies/:id/wake-models
 
 ## #/settings/<company>/tools
 sections: 
