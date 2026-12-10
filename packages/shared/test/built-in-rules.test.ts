@@ -6,8 +6,8 @@ import { BUILT_IN_RULES } from "../src/built-in-rules.js";
 describe("built-in rules", () => {
   const text = BUILT_IN_RULES.join("\n");
 
-  it("has a heading and the four rules", () => {
-    expect(BUILT_IN_RULES).toHaveLength(5);
+  it("has a heading and the five rules", () => {
+    expect(BUILT_IN_RULES).toHaveLength(6);
     expect(BUILT_IN_RULES[0]).toMatch(/built-in rules/i);
     expect(BUILT_IN_RULES.slice(1).every((l) => l.startsWith("- "))).toBe(true);
   });
@@ -28,6 +28,16 @@ describe("built-in rules", () => {
 
   it("tells the agent to run scripts by a literal path or $BOSSMAN_SCRATCH, not a variable it set", () => {
     expect(text).toMatch(/literal path or `\$BOSSMAN_SCRATCH\/…`, never through a variable you set yourself/);
+  });
+
+  // BOS-4035: six HolidayHours delete cards (5 from reviewers) were a probe file removed in the same command as a
+  // script, an archive or a read. Those combined deletes stay owner-only (working-copy-routes.test.ts), so the
+  // fix is to stop agents making the delete: probes live in scratch, and a delete that must happen runs alone.
+  it("tells agents to keep throwaway probes in scratch, not delete them beside other commands", () => {
+    expect(text).toMatch(/throwaway probe and test scripts in `\$BOSSMAN_SCRATCH`, not in the project folder or a review copy/);
+    expect(text).toMatch(/leave them there/);
+    expect(text).toMatch(/a delete mixed with running something is a card the owner has to answer/);
+    expect(text).toMatch(/If you must delete, do it as one command on its own/);
   });
 
   it("stays short and generic: no company, host or path names", () => {

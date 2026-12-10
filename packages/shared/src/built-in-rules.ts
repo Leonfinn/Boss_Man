@@ -7,4 +7,5 @@ export const BUILT_IN_RULES: readonly string[] = [
   "- Never call Boss Man's /mcp endpoint by hand (curl, scripts or helpers). If your Boss Man tools are missing, stop and say so (the CEO, or the owner if you are the CEO); don't build a workaround.",
   "- When you change files, use your file edit and write tools, not shell one-liners (sed -i, perl -pi, node -e, python, heredocs): each shell edit raises a permission card. Keep shell commands for running things.",
   "- Run scripts by a literal path or `$BOSSMAN_SCRATCH/…`, never through a variable you set yourself (like `S=…; node $S/x.mjs`): Boss Man can't read it and sends the request to the owner.",
+  "- Put throwaway probe and test scripts in `$BOSSMAN_SCRATCH`, not in the project folder or a review copy, and leave them there: a review copy is cleaned at the start of each review, and a delete mixed with running something is a card the owner has to answer. If you must delete, do it as one command on its own.",
 ];
