@@ -19,8 +19,17 @@ on:
     # THE WEEKLY TIME: minute hour day-of-month month day-of-week, in UTC. "23 10 * * 2" is Tuesday 10:23 UTC. The minute is
     # not 0 on purpose (BOS-3198): GitHub delays or drops scheduled runs at the top of the hour, when its queue is busiest,
     # and the first "0 10 * * 2" run (1 Dec 2026, 10:00 UTC) never started. Keep it off :00 and :30 if you move it. Change this
-    # one line to move it (or delete the two lines of this schedule to switch the weekly release off).
+    # one line to move it (or delete the lines of this schedule to switch the weekly release off).
+    #
+    # SEVERAL LINES ON PURPOSE (BOS-4006): this repository's scheduled runs reach GitHub's runners hours late and some never
+    # start (the CI workflow's nightly "17 3 * * *" run starts a median of 8 hours late, and about one night in ten has none; the
+    # Release run set for Tuesday 1 December and the one for 8 December never started, and 0 scheduled Release runs exist,
+    # while the file, the default branch and the workflow's state were all fine). One chance a week is not enough, so the
+    # week has four: Tuesday 10:23, and Wednesday to Friday 03:41 (the night slot the CI lines use). The first run that
+    # starts releases; the others end green with "released N hours ago" (RELEASE_MIN_AGE_HOURS in scripts/release-pick.sh,
+    # 120 hours). The pick step prints which line started the run.
     - cron: "23 10 * * 2"
+    - cron: "41 3 * * 3,4,5"
   workflow_dispatch:
     inputs:
       version:
@@ -136,8 +145,10 @@ jobs:
         if: ${{ github.event_name == 'schedule' }}
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
+          SCHEDULE_LINE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
+          echo "Started by schedule line: $SCHEDULE_LINE (BOS-4006: which of the week's lines got through)"
           out="$(scripts/release-pick.sh pick)"
           echo "$out"
           # BOS-2666: green commits but no recorded docs check is a refusal, not a quiet skip: the run fails, so Boss Man's

@@ -502,8 +502,11 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
           return { ok: false, reason: "it has no pinned version to check" };
         }
       } catch (e) {
-        // The source is gone, or no longer a skill: that is a change. Anything else (network, rate limit) is not, and can be tried again.
-        if (e instanceof SkillError && (e.status === 404 || e.status === 400)) return { ok: false, reason: "it is no longer at its link" };
+        // The owner has already said yes, and a pinned commit cannot change, so only a 404 says the source is gone (BOS-3617).
+        // Every other failure (a rate limit, a failed lookup, a 5xx, a refusal such as a 403 or a 400) says nothing about
+        // the files: it goes up, the card stays open and the owner presses Add again. A 400 used to count as "gone",
+        // which turned a failed DNS lookup ("isn't a public address") into a lost approval.
+        if (e instanceof SkillError && e.status === 404) return { ok: false, reason: "it is no longer at its link" };
         throw e;
       }
       if (!again) return { ok: false, reason: "it is no longer at its link" };
