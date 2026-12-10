@@ -134,6 +134,21 @@ describe("scorecard", () => {
     expect(wide.overall).toMatchObject({ done: 3, medianCycleMs: D, answered: 2 });
   });
 
+  it("still counts a retired agent's finished work, but not as a current head (BOS-4055)", async () => {
+    const c = await seed();
+    // Vince finished a ticket 3 days ago, then was retired: his history stays in the scorecard,
+    // but he no longer counts towards the role's current head-count.
+    const vince = await c.agent("Vince", "developer");
+    await c.ticket([["backlog", 4 * D], ["in_progress", 3 * D + 2 * H], ["done", 3 * D]], { assigneeAgentId: vince.id });
+    await c.db.update(agents).set({ paused: true, retiredAt: new Date() }).where(eq(agents.id, vince.id));
+
+    const card = await c.svc.scorecard(c.company.id, 14);
+    const dev = card.byRole.find((r) => r.role === "developer")!;
+    // Both Dee's three and Vince's one still count; only Dee is a current head.
+    expect(dev).toMatchObject({ done: 4, agents: 1 });
+    expect(card.byAgent.find((r) => r.agentId === vince.id)).toMatchObject({ name: "Vince", role: "developer", done: 1 });
+  });
+
   it("scores roles and agents", async () => {
     const c = await seed();
     const card = await c.svc.scorecard(c.company.id, 14);

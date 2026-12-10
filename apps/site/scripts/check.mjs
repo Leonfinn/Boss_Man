@@ -60,6 +60,40 @@ function checkFeed(dist, problems, siteUrl) {
   if (!text.includes("<entry>")) problems.push("whats-new.xml has no entries");
 }
 
+/**
+ * The guide markup must be usable without a mouse (BOS-3782): a sideways-scrolling code block is a named, focusable
+ * region (`scrollable-region-focusable`), two landmarks (`role=region` or `aside`) never share a name
+ * (`landmark-unique`), no header cell is empty (`empty-table-header`), and each Copy button has its own name.
+ * Contrast, focus rings and keyboard order need a browser and are not checked here.
+ */
+export function accessibilityProblems(html) {
+  const problems = [];
+  for (const pre of html.match(/<pre\b[^>]*>/gi) ?? []) {
+    if (attr(pre, "tabindex") === undefined) problems.push("a code block is not focusable (its <pre> has no tabindex)");
+    if (!attr(pre, "aria-label")) problems.push("a code block has no name (its <pre> has no aria-label)");
+  }
+  const names = new Map();
+  for (const [tag, re] of [
+    ["region", /<(\w+)\b[^>]*\brole="region"[^>]*>/gi],
+    ["aside", /<aside\b[^>]*>/gi],
+  ]) {
+    for (const m of html.matchAll(re)) {
+      const label = attr(m[0], "aria-label");
+      if (!label) continue;
+      const key = `${tag}: ${label}`;
+      if (names.has(key)) problems.push(`two ${tag} landmarks share the name "${label}"`);
+      else names.set(key, true);
+    }
+  }
+  for (const th of html.match(/<th\b[^>]*>[\s\S]*?<\/th>/gi) ?? []) {
+    if (!th.replace(/<[^>]*>/g, "").trim()) problems.push("a table header cell is empty");
+  }
+  for (const button of html.match(/<button\b[^>]*\bdata-copy\b[^>]*>/gi) ?? []) {
+    if (!attr(button, "aria-label")) problems.push("a Copy button has no aria-label");
+  }
+  return problems;
+}
+
 /** `umami` ({ scriptUrl, origin, websiteId }, from checkUmami in build.mjs) makes every page need the Umami script and the policy allow it. */
 export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
   const problems = [];
@@ -119,6 +153,7 @@ export function checkSite(dist, { siteUrl = "", umami = null } = {}) {
     const h1s = (html.match(/<h1[\s>]/gi) ?? []).length;
     if (h1s !== 1) problems.push(`${page}: has ${h1s} h1 headings, expected 1`);
     if (!/id="main"/.test(html)) problems.push(`${page}: no #main target for the skip link`);
+    for (const problem of accessibilityProblems(html)) problems.push(`${page}: ${problem}`);
     // The Content-Security-Policy allows only the site's own files, so an inline style or script would silently not apply.
     if (/<style[\s>]/i.test(html) || /\sstyle=["']/i.test(html)) problems.push(`${page}: inline style (the Content-Security-Policy blocks it)`);
     if (/<script(?![^>]*(\ssrc=|type="application\/ld\+json"))[^>]*>/i.test(html)) problems.push(`${page}: inline script (the Content-Security-Policy blocks it)`);
