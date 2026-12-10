@@ -2,9 +2,11 @@
 // in-memory test database with no app built. Each case pins one branch of the function: an open run on
 // this ticket or another, a chat run ignored, a queued/deferred review wake, and the rows left out.
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_REVIEW_POLICY } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, projects, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
 import { REVIEW_REASON, reviewWaits } from "../src/services/review-kinds.js";
+import { eq } from "drizzle-orm";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -20,8 +22,8 @@ async function setup() {
     .returning();
   const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
   let n = 0;
-  const agent = async (name: string) =>
-    (await db.insert(agents).values({ companyId: co!.id, name, role: "worker", agentKind: "claude" }).returning())[0]!;
+  const agent = async (name: string, patch: Partial<typeof agents.$inferInsert> = {}) =>
+    (await db.insert(agents).values({ companyId: co!.id, name, role: "worker", agentKind: "claude", ...patch }).returning())[0]!;
   const ticket = async (patch: Partial<typeof tickets.$inferInsert> = {}) =>
     (await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "T", number: ++n, systemState: "review", ...patch }).returning())[0]!;
   const review = async (ticketId: string, reviewerAgentId: string | null, patch: Partial<typeof reviewRequests.$inferInsert> = {}) =>
@@ -30,7 +32,7 @@ async function setup() {
     (await db.insert(runs).values({ companyId: co!.id, agentId, ticketId, ...patch }).returning())[0]!;
   const wake = async (agentId: string, note: string | null, patch: Partial<typeof wakes.$inferInsert> = {}) =>
     (await db.insert(wakes).values({ companyId: co!.id, agentId, reason: REVIEW_REASON, note, ...patch }).returning())[0]!;
-  return { db, close, agent, ticket, review, run, wake };
+  return { db, close, company: co!, agent, ticket, review, run, wake };
 }
 
 const noteTail = `"T": look at the diff`;
@@ -152,5 +154,35 @@ describe("reviewWaits", () => {
     const s = (ctx = await setup());
     const t = await s.ticket();
     expect((await reviewWaits(s.db, [t.id, "00000000-0000-4000-8000-000000000000"])).size).toBe(0);
+  });
+
+  // BOS-3943: a stand-in review names the stand-in reason on every board line and still writes one with no run or wake.
+  it("names the stand-in reason on a stand-in review, even with no live run or queued wake (BOS-3943)", async () => {
+    const s = (ctx = await setup());
+    const policy = structuredClone(DEFAULT_REVIEW_POLICY);
+    policy.medium.kinds = { infra: "marked" };
+    await s.db.update(companies).set({ reviewPolicy: policy }).where(eq(companies.id, s.company.id));
+    const ceo = await s.agent("CEO", { role: "ceo" });
+    const dougal = await s.agent("Dougal", { reviewKind: "infra" });
+    const t = await s.ticket({ assigneeAgentId: dougal.id, risk: "medium" });
+    await s.review(t.id, ceo.id, { kind: "infra" });
+
+    // No live run and no queued wake: still writes a line naming the stand-in reason.
+    const idleLine = (await reviewWaits(s.db, [t.id])).get(t.id);
+    expect(idleLine).toMatch(/^waiting for CEO for the infra review \(stand-in: .*Dougal.*\)$/);
+
+    // Queued wake: includes "(stand-in: ...)".
+    const w = await s.wake(ceo.id, `- ${t.id} ${noteTail}`, { status: "queued" });
+    expect((await reviewWaits(s.db, [t.id])).get(t.id)).toMatch(/^CEO \(stand-in: .*Dougal.*\) is about to start$/);
+    await s.db.delete(wakes).where(eq(wakes.id, w.id));
+
+    // Busy on another ticket: includes "(stand-in: ...)".
+    const other = await s.ticket({ number: 7 });
+    const r = await s.run(ceo.id, other.id);
+    expect((await reviewWaits(s.db, [t.id])).get(t.id)).toMatch(/^CEO \(stand-in: .*Dougal.*\) is busy on BOS-7$/);
+
+    // Reviewing this ticket now: includes "(stand-in: ...)".
+    await s.db.update(runs).set({ ticketId: t.id }).where(eq(runs.id, r.id));
+    expect((await reviewWaits(s.db, [t.id])).get(t.id)).toMatch(/^CEO \(stand-in: .*Dougal.*\) is reviewing it now$/);
   });
 });

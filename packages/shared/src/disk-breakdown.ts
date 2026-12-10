@@ -5,12 +5,13 @@
 // BOS-3472: moved here from apps/server/src/services/disk-breakdown.ts (which re-exports it) so the TOTALS_CARDS register
 // and its one test can run this builder beside every other totals card's. Pure: the server reads the figures and passes them in.
 import { breakdown, type Breakdown, type BreakdownPart } from "./breakdown.js";
+import { ceilingFor, type FolderCeilingKey } from "./folder-ceilings.js";
 
-export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
+export type FolderKey = FolderCeilingKey;
 export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
 export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
-/** The Docker figures the card adds (the server's DockerCategory carries more; only these are read). */
-export type DiskDockerPart = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; weekAgoBytes: number | null };
+/** The Docker figures the card adds (the server's DockerCategory carries more, such as reclaimableBytes; only these are read). */
+export type DiskDockerPart = { key: "images" | "buildCache" | "volumes" | "containers"; sizeBytes: number; reclaimableBytes?: number; weekAgoBytes: number | null };
 
 const DOCKER_LABEL: Record<DiskDockerPart["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Docker volumes", containers: "Docker containers" };
 const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
@@ -19,6 +20,8 @@ const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
   claude: { label: "Claude run history", note: "transcripts of Claude runs" },
   opencode: { label: "OpenCode run history", note: "OpenCode's session database" },
 };
+/** The card's name for a runner folder key, or the key itself for one this build does not know. */
+export const folderLabel = (key: string): string => (FOLDER_LABEL as Record<string, { label: string } | undefined>)[key]?.label ?? key;
 const FOLDER_ORDER: FolderKey[] = ["workspaces", "runnerData", "opencode", "claude"];
 /** A runner counts for this disk when the disk it reports is within this share of the server's data disk's size. */
 const SAME_DISK_TOLERANCE = 0.02;
@@ -79,7 +82,8 @@ export function diskBreakdown(input: DiskBreakdownInput): DiskBreakdown {
   for (const f of input.folders) {
     const meta = FOLDER_LABEL[f.key];
     // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
-    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+    // BOS-3548: each folder carries the ceiling its clean-up ships with (null: none set), shown beside its size and watched by the server.
+    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, ceiling: ceilingFor(f.key), note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
   }
   if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });

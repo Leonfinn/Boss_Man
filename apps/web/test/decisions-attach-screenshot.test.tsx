@@ -70,7 +70,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     render(<Decisions decisions={[card()]} companies={[company]} loaded agentsWorking={0} onAnswered={onAnswered} />);
     const box = screen.getByLabelText(/Screenshot for "Done, screenshot of the result attached": paste it here or use Attach file\./);
     expect(screen.getByRole("button", { name: "Attach file" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: `${DONE_SHOT}, recommended` }));
+    fireEvent.click(screen.getByRole("button", { name: `${DONE_SHOT} Recommended` }));
     expect((await screen.findByRole("alert")).textContent).toMatch(/^Attach the screenshot first/);
     expect(s.answers).toEqual([]);
     expect(onAnswered).not.toHaveBeenCalled();
@@ -85,7 +85,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     paste(box);
     await waitFor(() => expect(screen.getByRole("img", { name: "live-test.png" })).toBeTruthy());
     expect(s.uploads[0]).toMatchObject({ ticketId: "t1" });
-    fireEvent.click(screen.getByRole("button", { name: `${DONE_SHOT}, recommended` }));
+    fireEvent.click(screen.getByRole("button", { name: `${DONE_SHOT} Recommended` }));
     await waitFor(() => expect(s.answers).toHaveLength(1));
     expect(s.answers[0]).toMatchObject({ answer: DONE_SHOT });
     expect(String(s.answers[0]!.note)).toContain("It passed.");

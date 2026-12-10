@@ -6,9 +6,11 @@
 // what is left over as "Other".
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import type { FolderCeilingKey } from "@boss-man/shared";
 import { diskUsage } from "./workspace.js";
 
-export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
+/** The folders this runner reports: one list with the server's ceilings (packages/shared/src/folder-ceilings.ts), so a new folder needs an entry there (BOS-3548). */
+export type FolderKey = FolderCeilingKey;
 export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean };
 
 /** Walking the folders is slow on a big disk (hundreds of thousands of files), and they change slowly: measure again only after this long. */
