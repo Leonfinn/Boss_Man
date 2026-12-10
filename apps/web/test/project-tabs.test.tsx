@@ -102,4 +102,13 @@ describe("project page tabs", () => {
     expect((await screen.findByRole("link", { name: /open the ticket/ })).getAttribute("href")).toBe("#/tickets/t9");
     expect(screen.queryByRole("button", { name: "Refresh brief" })).toBeNull();
   });
+
+  it("config tab says why the first brief was not started by itself (BOS-3467)", async () => {
+    const why = "The first brief was not started: the company has no git token (GIT_TOKEN), so the code can't be read.";
+    briefState = { slug: "brief-p1", exists: false, commit: null, branch: null, updatedAt: null, ticketId: null, autoNote: why };
+    stub();
+    show("config");
+    expect(await screen.findByText(why)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Write brief" })).toBeTruthy();
+  });
 });

@@ -1,0 +1,264 @@
+// BOS-3955 / BOS-3925: replay of the anonymised 24h+ live check_jobs and merge_line hold/takeover window (7-8 Dec 2026)
+// across 1, 3 and 5 slots. Asserts:
+//   1. Every queued job starts (at 1, 3 and 5 slots).
+//   2. No merge check ever waits behind a pre-review check that queued after it (at 1, 3 and 5 slots).
+//   3. Every hold kind seen in the 24h window (sign_off, card, quick_check, waits_on) plus review_hold and release_window
+//      is stopped by refuseIfHeld(..., { beforePush: true }), keeps its hold across takeovers, and releases once cleared.
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { openPglite } from "../src/db/client.js";
+import { activity, agents, checkJobs, companies, decisions, projects, reviewHolds, settings, ticketDependencies, tickets } from "../src/db/schema.js";
+import { checkQueue, QUICK_STARVE_MS } from "../src/services/check-queue.js";
+import { resetTrains } from "../src/services/merge-train.js";
+import { createHold, mergeHolds } from "../src/services/review-holds.js";
+import { isSignoffPending, ReviewHeldError } from "../src/services/review-common.js";
+import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
+import { RELEASE_WINDOW_LIMIT_MS, releaseWindowKey, type ReleaseWindowState } from "../src/services/release-window.js";
+import { DEC7_CHECK_JOBS, DEC7_HOLD_EVENTS } from "./fixtures/merge-line-7-dec.js";
+
+const shared = openPglite();
+afterAll(async () => (await shared).close());
+beforeEach(() => resetTrains());
+
+async function replayQueue(slots: number) {
+  const { db } = await shared;
+  await db.delete(checkJobs);
+  await db.delete(settings);
+  const [co] = await db.insert(companies).values({ name: `Replay Co ${slots}` }).returning();
+  const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main" }).returning();
+  const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
+  const q = checkQueue(db);
+  await q.setSlots(slots);
+
+  // Pre-create one ticket per queued job so same-letter retries from the 24h window do not cancel each other in-flight.
+  const ticketIds = (
+    await db
+      .insert(tickets)
+      .values(
+        DEC7_CHECK_JOBS.map((row, i) => ({
+          companyId: co!.id,
+          projectId: p!.id,
+          title: `Job ${row.who}-${i}`,
+          number: i + 1,
+          assigneeAgentId: dev!.id,
+        })),
+      )
+      .returning({ id: tickets.id })
+  ).map((t) => t.id);
+
+  type Running = { jobId: string; kind: "merge" | "pre_review"; finishAt: number };
+  type QueuedMeta = { jobId: string; kind: "merge" | "pre_review"; queuedAt: number };
+
+  const running: Running[] = [];
+  const waiting = new Map<string, QueuedMeta>();
+  const startedJobs = new Set<string>();
+  let violations = 0;
+  let maxWaiting = 0;
+
+  const jobs = DEC7_CHECK_JOBS.map((row, idx) => ({
+    idx,
+    ticketId: ticketIds[idx]!,
+    kind: row.kind,
+    scope: row.scope,
+    queuedAt: Date.parse(row.queued),
+    durMs: row.durMs,
+  })).sort((a, b) => a.queuedAt - b.queuedAt || a.idx - b.idx);
+
+  let nextIdx = 0;
+
+  const claimAt = async (nowMs: number) => {
+    const claimed = await q.claimNext(null, new Date(nowMs), co!.id);
+    for (const c of claimed) {
+      const meta = waiting.get(c.id);
+      if (!meta) continue;
+      // Invariant: when a merge slot is eligible (not reserved for quick checks under BOS-1435 at slots >= 2 when
+      // slots-1 merges are already running, and not a 1-slot BOS-3743 starved-quick turn), no merge check waits
+      // behind a pre-review check that queued after it.
+      if (meta.kind === "pre_review") {
+        const runningMerges = running.filter((r) => r.kind === "merge").length;
+        const reservedForQuick = slots >= 2 && runningMerges >= slots - 1;
+        const singleSlotStarvedQuick = slots === 1 && nowMs - meta.queuedAt >= QUICK_STARVE_MS;
+        if (!reservedForQuick && !singleSlotStarvedQuick) {
+          for (const w of waiting.values()) {
+            if (w.kind === "merge" && w.queuedAt < meta.queuedAt) {
+              violations++;
+            }
+          }
+        }
+      }
+      waiting.delete(c.id);
+      startedJobs.add(c.id);
+      const src = jobs.find((x) => x.ticketId === c.ticketId)!;
+      running.push({ jobId: c.id, kind: meta.kind, finishAt: nowMs + src.durMs });
+    }
+    if (waiting.size > maxWaiting) maxWaiting = waiting.size;
+  };
+
+  while (nextIdx < jobs.length || running.length > 0) {
+    const nextArrival = nextIdx < jobs.length ? jobs[nextIdx]!.queuedAt : Infinity;
+    let nextFinish = Infinity;
+    for (const r of running) if (r.finishAt < nextFinish) nextFinish = r.finishAt;
+
+    if (nextFinish <= nextArrival) {
+      const nowMs = nextFinish;
+      // Finish all jobs completing at or before nowMs.
+      for (let i = running.length - 1; i >= 0; i--) {
+        if (running[i]!.finishAt <= nowMs) {
+          const done = running.splice(i, 1)[0]!;
+          await db.update(checkJobs).set({ state: "passed", endedAt: new Date(nowMs) }).where(eq(checkJobs.id, done.jobId));
+        }
+      }
+      await claimAt(nowMs);
+    } else {
+      const nowMs = nextArrival;
+      while (nextIdx < jobs.length && jobs[nextIdx]!.queuedAt <= nowMs) {
+        const j = jobs[nextIdx]!;
+        nextIdx++;
+        const { job } = await q.enqueue({
+          companyId: co!.id,
+          projectId: p!.id,
+          ticketId: j.ticketId,
+          kind: j.kind,
+          scope: j.scope,
+          commit: `c-${j.idx}`,
+          tree: `t-${j.idx}`,
+          priority: 1,
+          placeAt: new Date(j.queuedAt),
+        });
+        waiting.set(job.id, { jobId: job.id, kind: j.kind, queuedAt: j.queuedAt });
+      }
+      if (waiting.size > maxWaiting) maxWaiting = waiting.size;
+      if (running.length < slots) await claimAt(nowMs);
+    }
+  }
+
+  return { total: jobs.length, started: startedJobs.size, violations, maxWaiting };
+}
+
+describe("24h live queue replay (BOS-3955)", () => {
+  for (const slots of [1, 3, 5]) {
+    it(`replays all ${DEC7_CHECK_JOBS.length} live jobs with ${slots} slot(s): every job starts and no merge waits behind a later-queued pre-review check`, async () => {
+      const r = await replayQueue(slots);
+      expect(r.started).toBe(r.total);
+      expect(r.violations).toBe(0);
+    }, 60_000);
+  }
+});
+
+describe("24h live hold & takeover replay through refuseIfHeld beforePush (BOS-3925, BOS-3955)", () => {
+  it("replays every live hold event and takeover, holding before push and releasing cleanly once cleared", async () => {
+    const { db } = await shared;
+    await db.delete(checkJobs);
+    await db.delete(settings);
+    const [co] = await db.insert(companies).values({ name: "Hold Replay Co" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Main" }).returning();
+    const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
+    const [rev] = await db.insert(agents).values({ companyId: co!.id, name: "Reviewer", role: "worker", agentKind: "claude", title: "Reviewer" }).returning();
+
+    const makeCtx = () => reviewContext(db, {} as ReviewDeps);
+    let rctx = makeCtx();
+
+    const [blocker] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Blocker", number: 900, assigneeAgentId: dev!.id, systemState: "in_progress" })
+      .returning();
+
+    let seq = 1;
+    const heldTickets: Array<{ id: string; kind: string; clear: () => Promise<void> }> = [];
+    let takeovers = 0;
+
+    for (const ev of DEC7_HOLD_EVENTS) {
+      if (ev.event === "takeover") {
+        // Simulate server restart/takeover: drop in-memory context and construct a fresh one on the same DB.
+        rctx = makeCtx();
+        takeovers++;
+        // Every still-held ticket remains held after takeover.
+        for (const h of heldTickets) {
+          expect((await mergeHolds(db, h.id)).length).toBeGreaterThan(0);
+        }
+        continue;
+      }
+
+      const [t] = await db
+        .insert(tickets)
+        .values({ companyId: co!.id, projectId: p!.id, title: `Held ${ev.who}-${seq}`, number: seq++, assigneeAgentId: dev!.id, systemState: "review", diffFiles: ["src/a.ts"] })
+        .returning();
+      await db.insert(activity).values({ companyId: co!.id, ticketId: t!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
+
+      let clear: () => Promise<void>;
+      if (ev.hold === "sign_off") {
+        const [card] = await db
+          .insert(decisions)
+          .values({ companyId: co!.id, kind: "question", raisedByAgentId: null, question: "Merge it?", options: ["Approve and merge", "Send it back"], recommendedOption: "Approve and merge", context: { type: "risk_review", ticketId: t!.id, head: "a".repeat(40) } })
+          .returning();
+        clear = async () => {
+          await db.update(decisions).set({ status: "answered", answer: "Approve and merge" }).where(eq(decisions.id, card!.id));
+        };
+      } else if (ev.hold === "card") {
+        const [card] = await db
+          .insert(decisions)
+          .values({ companyId: co!.id, kind: "question", raisedByAgentId: rev!.id, question: "Hold merge?", options: ["Yes", "No"], recommendedOption: "Yes", context: { type: "question", holdsMerge: true } })
+          .returning();
+        await db.insert(ticketDependencies).values({ blockedTicketId: t!.id, blockerDecisionId: card!.id });
+        clear = async () => {
+          await db.update(decisions).set({ status: "answered", answer: "Yes" }).where(eq(decisions.id, card!.id));
+        };
+      } else if (ev.hold === "quick_check") {
+        const [job] = await db
+          .insert(checkJobs)
+          .values({ companyId: co!.id, projectId: p!.id, ticketId: t!.id, kind: "pre_review", scope: "quick", commit: "d".repeat(40), tree: `tree-qc-${seq}`, state: "running", requestedBy: dev!.id })
+          .returning();
+        clear = async () => {
+          await db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
+          await db.update(reviewHolds).set({ status: "released", closedAt: new Date(), closedBy: "Boss Man" }).where(and(eq(reviewHolds.ticketId, t!.id), eq(reviewHolds.status, "open")));
+        };
+      } else {
+        await db.insert(ticketDependencies).values({ blockedTicketId: t!.id, blockerTicketId: blocker!.id, until: "merged" });
+        clear = async () => {
+          await db.delete(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, t!.id));
+          await db.update(reviewHolds).set({ status: "released", closedAt: new Date(), closedBy: "Boss Man" }).where(and(eq(reviewHolds.ticketId, t!.id), eq(reviewHolds.status, "open")));
+        };
+      }
+
+      const err = await rctx.refuseIfHeld(t!.id, { beforePush: true }).catch((e) => e);
+      if (ev.hold === "sign_off") {
+        expect(isSignoffPending(err)).toBe(true);
+      } else {
+        expect(err).toBeInstanceOf(ReviewHeldError);
+      }
+      if (ev.hold === "waits_on") {
+        expect((err as Error).message).not.toMatch(/nothing was checked|check didn't run/i);
+        expect((err as Error).message).toMatch(/nothing was pushed/i);
+      }
+      heldTickets.push({ id: t!.id, kind: ev.hold, clear });
+    }
+
+    // Also verify reviewer hold and release window through the same beforePush path.
+    const [revT] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Reviewer held", number: seq++, assigneeAgentId: dev!.id, systemState: "review", diffFiles: ["src/a.ts"] })
+      .returning();
+    await db.insert(activity).values({ companyId: co!.id, ticketId: revT!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
+    await createHold(db, { ticketId: revT!.id, reviewRequestId: null, reviewerAgentId: rev!.id, reason: "Hold for sequence", releaseAt: null, waits: [{ ticketId: blocker!.id }] });
+    expect(await rctx.refuseIfHeld(revT!.id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
+
+    const [winT] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: p!.id, title: "Workflow held", number: seq++, assigneeAgentId: dev!.id, systemState: "review", diffFiles: [".github/workflows/ci.yml"] })
+      .returning();
+    await db.insert(activity).values({ companyId: co!.id, ticketId: winT!.id, kind: "merge_line", summary: "Merge line: approved", detail: { event: "approved", by: "Reviewer" } });
+    const now = new Date();
+    const wState: ReleaseWindowState = { record: "b".repeat(40), seen: true, checkedAt: now.toISOString(), open: { record: "b".repeat(40), openedAt: now.toISOString(), closesBy: new Date(now.getTime() + RELEASE_WINDOW_LIMIT_MS).toISOString() } };
+    await db.insert(settings).values({ key: releaseWindowKey(p!.id), value: wState }).onConflictDoUpdate({ target: settings.key, set: { value: wState } });
+    expect(await rctx.refuseIfHeld(winT!.id, { beforePush: true }).catch((e) => e)).toBeInstanceOf(ReviewHeldError);
+
+    expect(takeovers).toBe(3);
+    expect(heldTickets.length).toBe(8);
+
+    // Clear every hold and confirm refuseIfHeld beforePush now allows each ticket to push.
+    for (const h of heldTickets) {
+      await h.clear();
+      await expect(rctx.refuseIfHeld(h.id, { beforePush: true })).resolves.toBeUndefined();
+    }
+  });
+});

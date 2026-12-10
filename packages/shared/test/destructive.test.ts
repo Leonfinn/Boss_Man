@@ -1322,3 +1322,260 @@ describe("node -e that only prints Playwright's executablePath (BOS-3899)", () =
     expect(recommendedVerdict(exec(LIVE))).toBe("allow"); // row 14
   });
 });
+
+describe("a program run in a container or cluster that is only known when it runs (BOS-4034)", () => {
+  it.each([
+    // A. The word after `--` is the program, not an option's value (the reported gap).
+    "kubectl exec p -- $X",
+    "kubectl exec p -- $X -rf /",
+    'kubectl exec p -- "$X"',
+    "kubectl exec p -- ${X}/x",
+    "kubectl exec -it p -- $X",
+    "kubectl -n ns exec p -c app -- $X",
+    "kubectl exec p --container app -- $(cat /tmp/prog)",
+    "podman exec c $X/x",
+    "docker exec c $X/x",
+    "docker exec c -- $X",
+    // B. The same shape in the tools that had no handler.
+    "oc exec p -- $X",
+    "oc exec p -- $X -rf /",
+    "oc rsh p $X",
+    "lxc exec c -- $X",
+    "lxc exec c -- $X -rf /",
+    "incus exec c -- $X",
+    "crictl exec c $X",
+    "nerdctl exec c $X",
+    "nerdctl run --rm alpine $X",
+    "nerdctl -n k8s.io exec c $X",
+    "lxc-attach -n c -- $X",
+    "lxc-execute -n c -- $X",
+    "kubectl debug node/n -it --image=busybox -- $X",
+    "kubectl run x --image=alpine -- $X",
+    "kubectl create job j --image=alpine -- $X",
+    // C. A command that is plainly destructive, in each tool.
+    "oc exec p -- rm -rf /data",
+    "oc rsh p rm -rf /data",
+    "oc delete project x",
+    "oc -n x delete pod p",
+    "lxc exec c -- rm -rf /data",
+    "lxc --project p exec c -- rm -rf /data",
+    "incus exec c -- rm -rf /data",
+    "incus exec c --env A=b -- sh -c 'rm -rf /data'",
+    "crictl exec c rm -rf /data",
+    "crictl --runtime-endpoint unix:///run/x.sock exec c rm -rf /data",
+    "nerdctl exec c rm -rf /data",
+    "nerdctl -n k8s.io exec c rm -rf /data",
+    "nerdctl run --rm -v /srv:/srv alpine rm -rf /srv/x",
+    "nerdctl rm c",
+    "nerdctl -n k8s.io rm c",
+    "nerdctl compose exec db rm -rf /data",
+    "finch exec c rm -rf /data",
+    "lxc-attach -n c -- rm -rf /data",
+    "lxc-execute -n c -- rm -rf /data",
+    "kubectl debug node/n -it --image=busybox -- rm -rf /host/data",
+    "kubectl run x --image=alpine -- rm -rf /data",
+    "kubectl run x --image=alpine --command -- sh -c 'rm -rf /data'",
+    "kubectl create job j --image=alpine -- rm -rf /data",
+    "docker --tlscacert ca.pem exec c rm -rf /data",
+    // D. A verb only known when it runs.
+    "oc $V p",
+    "lxc $V c",
+    "incus $V c",
+    "crictl $V c",
+    "echo ok; lxc exec c -- $X",
+    "sudo lxc exec c -- $X",
+    "env A=1 kubectl exec p -- $X",
+    "timeout 5 oc exec p -- $X",
+    "/usr/bin/kubectl exec p -- $X",
+    // E. bwrap has the same `--` shape as `inside` (infra review round 1).
+    "bwrap --ro-bind / / -- $X -rf /",
+    "bwrap --ro-bind / / -- $X",
+    "bwrap --ro-bind / / -- rm -rf /x",
+    "sudo bwrap --ro-bind / / -- $X",
+    // F. lxc-attach / lxc-execute without `--` (it is optional when the command has no options of its own).
+    "lxc-attach -n c $X",
+    "lxc-attach -n c $X -rf /",
+    "lxc-execute -n c $X",
+    "lxc-attach -n c rm -rf /data",
+    "lxc-execute -n c rm -rf /data",
+    "lxc-attach -n c sh -c 'rm -rf /data'",
+    "echo ok; lxc-attach -n c $X",
+    "sudo lxc-attach -n c $X",
+  ])("sends %j to the owner, recommended Deny", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+    expect(recommendedVerdict(exec(c)), c).toBe("deny");
+  });
+
+  it.each([
+    // Ordinary work stays allowed.
+    "kubectl exec p -- ls",
+    "kubectl exec p -- ls -la /app",
+    "kubectl exec -it p -- sh",
+    "kubectl exec $POD -- ls",
+    "kubectl exec -it $POD -- ls",
+    "kubectl -n $NS exec p -c $CTR -- ls",
+    "kubectl exec p -c $CTR -- ls",
+    "kubectl get pods",
+    "kubectl logs p",
+    "kubectl run x --image=nginx",
+    "kubectl debug p -it --image=busybox -- ls",
+    "oc exec p -- ls",
+    "oc rsh p ls",
+    "oc get pods",
+    "oc -n $NS get pods",
+    "oc logs p",
+    "lxc exec c -- ls",
+    "lxc exec $C -- ls",
+    "lxc list",
+    "lxc --project $P list",
+    "incus exec c -- ls",
+    "incus list",
+    "crictl ps",
+    "crictl --timeout 5s ps",
+    "crictl exec c ls",
+    "nerdctl exec c ls",
+    "nerdctl ps",
+    "nerdctl -n k8s.io ps",
+    "nerdctl run --rm alpine ls",
+    "finch ps",
+    "lxc-attach -n c -- ls",
+    "lxc-attach -n c ls",
+    "lxc-attach -n c ls -la /tmp",
+    "lxc-attach -n $C ls",
+    "lxc-attach -n $C -- ls",
+    "lxc-attach -n c",
+    "lxc-execute -n c ls",
+    "bwrap --ro-bind / / -- ls",
+    "bwrap --ro-bind / / -- ls -la",
+    "lxc-ls",
+    "docker --tlscacert ca.pem ps",
+  ])("leaves %j alone", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+});
+
+describe("$BOSSMAN_SCRATCH as program word and as tar -C value (BOS-4027)", () => {
+  // Both positions raised a destructive-guard owner card before BOS-4027.
+  it.each([
+    "$BOSSMAN_SCRATCH/sweep.mjs",
+    '"$BOSSMAN_SCRATCH/sweep.mjs"',
+    "${BOSSMAN_SCRATCH}/sweep.mjs --flag val",
+    "${BOSSMAN_SCRATCH:-/tmp}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sub/sweep.mjs arg",
+    "FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "timeout 30 $BOSSMAN_SCRATCH/sweep.mjs",
+    "env FOO=1 $BOSSMAN_SCRATCH/sweep.mjs",
+    "bash -c '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "TMPDIR=$BOSSMAN_SCRATCH/t; $BOSSMAN_SCRATCH/sweep.mjs",
+    "tar -x -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -C $BOSSMAN_SCRATCH/dir/",
+    "tar -x -C ${BOSSMAN_SCRATCH}/dir",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp}/dir",
+    "tar -xzf a.tgz -C $BOSSMAN_SCRATCH/dir",
+    "tar -xC $BOSSMAN_SCRATCH/dir -f a.tar",
+    "tar -x --directory $BOSSMAN_SCRATCH/dir",
+    "tar -x --directory=$BOSSMAN_SCRATCH/dir",
+    "tar -x -C$BOSSMAN_SCRATCH/dir",
+    "git archive HEAD | tar -x -C $BOSSMAN_SCRATCH/before",
+    "bash -c 'tar -x -C $BOSSMAN_SCRATCH/dir'",
+  ])("lets %j through without a destructive-guard card", (c) => {
+    expect(commandRisks(c), c).toEqual([]);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("allow");
+  });
+
+  it("lets argv bash -lc forms through for both positions", () => {
+    for (const argv of [
+      ["bash", "-lc", "$BOSSMAN_SCRATCH/sweep.mjs"],
+      ["bash", "-lc", "tar -x -C $BOSSMAN_SCRATCH/dir"],
+    ]) {
+      expect(commandRisks(argv)).toEqual([]);
+      expect(evaluatePermission({ title: argv.join(" "), kind: "execute", rawInput: { command: argv } }, []).outcome).toBe("allow");
+    }
+  });
+
+  // Any other variable, unsafe path shape, destructive basename, reassignment, IFS or remote context still asks the owner.
+  it.each([
+    // Other variables in program position
+    "$A",
+    "$S",
+    "$T",
+    "$A/sweep.mjs",
+    "$S/sweep.mjs",
+    "$T/sweep.mjs",
+    '"$S/sweep.mjs"',
+    "$TMPDIR/sweep.mjs",
+    '"$TMPDIR/sweep.mjs"',
+    // Other variables in tar -C position
+    "tar -C $X",
+    "tar -x -C $X",
+    "tar -x -C $X/dir",
+    "tar -x -C $A/dir",
+    "tar -x -C $S/dir",
+    "tar -x -C $T/dir",
+    "tar -x -C $TMPDIR/dir",
+    "tar -x --directory=$X/dir",
+    "tar -x -C$X/dir",
+    // Bare, trailing slash on program, traversal, globs, braces or second variable
+    "$BOSSMAN_SCRATCH",
+    "$BOSSMAN_SCRATCH/",
+    "$BOSSMAN_SCRATCH/.",
+    "$BOSSMAN_SCRATCH/..",
+    "$BOSSMAN_SCRATCH/../x",
+    "$BOSSMAN_SCRATCH/a/../b",
+    "${BOSSMAN_SCRATCH}x/sweep.mjs",
+    "$BOSSMAN_SCRATCH2/sweep.mjs",
+    "$bossman_scratch/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-$HOME}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-rel}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:=/tmp}/sweep.mjs",
+    "${BOSSMAN_SCRATCH:-/tmp/..}/sweep.mjs",
+    "$BOSSMAN_SCRATCH/*",
+    "$BOSSMAN_SCRATCH/{a,b}",
+    "$BOSSMAN_SCRATCH/$X",
+    "$BOSSMAN_SCRATCH/sweep.mjs$(rm -rf /)",
+    "tar -x -C $BOSSMAN_SCRATCH",
+    "tar -x -C $BOSSMAN_SCRATCH/",
+    "tar -x -C $BOSSMAN_SCRATCH///",
+    "tar -x -C $BOSSMAN_SCRATCH/..",
+    "tar -x -C $BOSSMAN_SCRATCH/../x",
+    "tar -x -C $BOSSMAN_SCRATCH/*",
+    "tar -x -C $BOSSMAN_SCRATCH/{a,b}",
+    "tar -x -C $BOSSMAN_SCRATCH/$X",
+    "tar -x -C ${BOSSMAN_SCRATCH:-/tmp/..}/dir",
+    // Destructive basenames under $BOSSMAN_SCRATCH are still judged
+    "$BOSSMAN_SCRATCH/rm -rf /",
+    "$BOSSMAN_SCRATCH/bash -c 'rm -rf /'",
+    `$BOSSMAN_SCRATCH/node -e 'require("fs").rmSync("/")'`,
+    'echo "rm -rf /" | $BOSSMAN_SCRATCH/sh',
+    "$BOSSMAN_SCRATCH/env rm -rf /",
+    // Destructive tar options or non--C positions
+    "tar -x -C $BOSSMAN_SCRATCH/dir --delete",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --to-command=rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir --remove-files",
+    "tar -x -C $BOSSMAN_SCRATCH/dir -I rm",
+    "tar -x -C $BOSSMAN_SCRATCH/dir $X",
+    "tar -xfC $BOSSMAN_SCRATCH/dir",
+    "tar -x -f -C $BOSSMAN_SCRATCH/dir",
+    "tar -x -- -C $BOSSMAN_SCRATCH/dir",
+    // Reassignment, quoted-space hiding, IFS splitting, remote/container execution
+    "BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "BOSSMAN_SCRATCH=/tmp/x; tar -x -C $BOSSMAN_SCRATCH/dir",
+    'BOSSMAN_SCRATCH="/tmp/a --to-command=rm "; tar -x -C $BOSSMAN_SCRATCH/dir',
+    'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs',
+    `bash -c 'TMPDIR="/tmp/a -e "; node $TMPDIR/x.mjs'`,
+    "export BOSSMAN_SCRATCH=/tmp/x; $BOSSMAN_SCRATCH/sweep.mjs",
+    "unset BOSSMAN_SCRATCH; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "IFS=/; $BOSSMAN_SCRATCH/sweep.mjs",
+    "IFS=0; tar -x -C $BOSSMAN_SCRATCH/dir",
+    "docker exec c $BOSSMAN_SCRATCH/sweep.mjs",
+    "docker exec c tar -x -C $BOSSMAN_SCRATCH/dir",
+    "ssh host '$BOSSMAN_SCRATCH/sweep.mjs'",
+    "$'\\x24BOSSMAN_SCRATCH'/sweep.mjs",
+    "$BOSSMAN_SCRATCH/sweep.mjs; $S/other.mjs",
+  ])("still sends %j to the owner", (c) => {
+    expect(destroys(c), c).toBe(true);
+    expect(evaluatePermission(exec(c), []).outcome, c).toBe("owner");
+  });
+});

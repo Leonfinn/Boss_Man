@@ -123,8 +123,7 @@ export function judgePermission(question: string, command: string | null, ownFol
   if (/\b(pkill|killall)\b|\bkill\b(?!\s+(-\w+\s+)*(\$!|%\d))/.test(c)) return result("kills");
   if (/\/workspaces\/\.pnpm-store|\/workspaces\/repos\/[^\s]*\.git\/(config|hooks)|core\.hooksPath|\/home\/[\w.-]+\/\.claude\b|~\/\.claude\b|\$HOME\/\.claude/.test(c)) return result("others");
   if (/\.\.\/[0-9a-f]{8}-[0-9a-f]{4}/.test(c)) return result("others");
-  if (/\brm\b[^;&|\n]*(^|\s)\.?pnpm-store\b/.test(c) && !own) return result("others");
-  if (/\brm\b[^;&|\n]*\s\.pnpm-store\b/.test(c)) return result("others"); // same name as the shared store: the path must be absolute
+  if (rmTouchesPnpmStore(c, Boolean(own))) return result("others");
   // Network.
   for (const m of c.matchAll(/https?:\/\/([^/\s:'"]+)|\b(?:ssh|scp)\s+(?:-\S+\s+)*(?:\w+@)?([\w.-]+)|connect\(\d+\s*,\s*['"]([\w.-]+)['"]/g)) {
     const h = (m[1] ?? m[2] ?? m[3])!;
@@ -308,6 +307,23 @@ export function judgePermission(question: string, command: string | null, ownFol
     }
   }
   return result("ok");
+}
+
+/**
+ * True when an `rm` segment names a relative `.pnpm-store` (or `pnpm-store` when the own folder is unknown): same name as
+ * the shared store, so the path must be absolute. Scans each `[;&|\n]` segment once from its first `rm` word instead of
+ * backtracking `/\brm\b[^;&|\n]*.../` across repeated `rm` tokens (BOS-4060: quadratic on `"rm ".repeat(3333)`).
+ */
+function rmTouchesPnpmStore(c: string, hasOwn: boolean): boolean {
+  if (!c.includes("pnpm-store")) return false;
+  for (const seg of c.split(/[;&|\n]/)) {
+    const rm = /\brm\b/.exec(seg);
+    if (!rm) continue;
+    const after = seg.slice(rm.index + 2);
+    if (/\s\.pnpm-store\b/.test(after)) return true; // same name as the shared store: the path must be absolute
+    if (!hasOwn && /\s\.?pnpm-store\b/.test(after)) return true;
+  }
+  return false;
 }
 
 /**

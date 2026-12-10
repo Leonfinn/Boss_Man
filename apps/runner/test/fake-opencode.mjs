@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 // A stand-in for `opencode acp`: records its argv, the config it was given and the model it was told to use.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const dump = { argv: process.argv.slice(2), config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "null"), autoupdateOff: process.env.OPENCODE_DISABLE_AUTOUPDATE, browserArgs: process.env.AGENT_BROWSER_ARGS ?? null, runnerOnly: process.env.SOME_RUNNER_ONLY_SETTING ?? null, model: null, effort: null, mcpServers: null, skillText: null };
+// BOS-4044: whether OpenCode's config folder could be written when this program started (null: no such folder yet).
+try {
+  // Like OpenCode: $XDG_CONFIG_HOME, or ~/.config when it isn't set.
+  dump.configHomeWritable = (statSync(path.join(process.env.XDG_CONFIG_HOME ?? path.join(process.env.HOME ?? "/nonexistent", ".config"), "opencode")).mode & 0o222) !== 0;
+} catch {
+  dump.configHomeWritable = null;
+}
 // BOS-2264: what a real OpenCode would find in the config's skills.paths: the named skill's SKILL.md, read while the run is live.
 try {
   const folder = dump.config?.skills?.paths?.[0];
