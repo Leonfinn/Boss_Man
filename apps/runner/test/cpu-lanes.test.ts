@@ -144,12 +144,14 @@ describe("the company runner's lanes keep CPUs for agents and the server, and th
     expect(lanes.acquire("a").cpus).toBe("8-11");
   });
 
-  it("free memory caps the lane's width like scripts/check-threads.mjs, and an owner's threads setting does not use it", () => {
+  it("free memory caps the worker count like scripts/check-threads.mjs while keeping the full CPU lane, and an owner's threads setting does not use it", () => {
     const mem = (limitGb: number, usedGb: number) => (p: string) =>
       p === "/proc/self/status" ? "Cpus_allowed_list:\t0-11\n" : p === "/sys/fs/cgroup/memory.max" ? String(limitGb * GB) : p === "/sys/fs/cgroup/memory.current" ? String(usedGb * GB) : null;
-    // 12 GB limit, 6 GB used, 3 slots: 6 / 3 / 1.2 = 1.66 -> 1 thread, not the CPU rule's 3.
+    // 12 GB limit, 6 GB used, 3 slots: 6 / 3 / 1.2 = 1.66 -> 1 worker thread, while the lane keeps its 4 CPUs.
     const tight = CpuLanes.create({ slots: 3, env: {}, log: () => {}, read: mem(12, 6), probe: () => true })!;
-    expect(tight.acquire("a").threads).toBe(1);
+    const a = tight.acquire("a");
+    expect(a.threads).toBe(1);
+    expect(a.cpus).toBe("8-11");
     // Plenty of memory: the CPU rule decides (4).
     const roomy = CpuLanes.create({ slots: 3, env: {}, log: () => {}, read: mem(64, 4), probe: () => true })!;
     expect(roomy.acquire("a").threads).toBe(4);
@@ -157,6 +159,67 @@ describe("the company runner's lanes keep CPUs for agents and the server, and th
     expect(tight.acquire("b", 3).threads).toBe(3);
     expect(memoryThreads(3, () => null)).toBeUndefined();
     expect(cgroupFreeMemory(mem(12, 6))).toBe(6 * GB);
+  });
+
+  it("BOS-4114: 2 busy slots on a 16 GiB company runner do not double-count running checks or pin the 3rd check to 1 CPU", () => {
+    let usedGb = 3;
+    const inactiveGb = 2;
+    const read = (p: string) =>
+      p === "/proc/self/status"
+        ? "Cpus_allowed_list:\t0-11\n"
+        : p === "/sys/fs/cgroup/memory.max"
+          ? String(16 * GB)
+          : p === "/sys/fs/cgroup/memory.current"
+            ? String((usedGb + inactiveGb) * GB)
+            : p === "/sys/fs/cgroup/memory.stat"
+              ? `anon 1\ninactive_file ${inactiveGb * GB}\n`
+              : null;
+    const said: string[] = [];
+    const lanes = CpuLanes.create({ slots: 3, env: { BOSSMAN_CHECK_CPU_LANES: "on" }, optIn: true, log: (m) => said.push(m), read, probe: () => true })!;
+
+    // 1st check starts (0 busy, 13 GiB free / 3 slots): full 3 threads on lane 0 (CPUs 9-11).
+    const first = lanes.acquire("check-1");
+    expect(first.threads).toBe(3);
+    expect(first.cpus).toBe("9-11");
+
+    // 2nd check starts (1 busy, 9.5 GiB free / 2 remaining slots): full 3 threads on lane 1 (CPUs 6-8).
+    usedGb = 6.5;
+    const second = lanes.acquire("check-2");
+    expect(second.threads).toBe(3);
+    expect(second.cpus).toBe("6-8");
+
+    // 3rd check starts (2 busy, 9.5 GiB active used -> 6.5 GiB free / 1 remaining slot):
+    // must NOT divide 6.5 GiB by all 3 slots (which gave 1 thread and pinned it to CPU 9, colliding with lane 0).
+    usedGb = 9.5;
+    const third = lanes.acquire("check-3");
+    expect(third.threads).toBe(3);
+    expect(third.cpus).toBe("3-5");
+    third.release();
+
+    // Even when memory IS genuinely tight (14 GiB active used -> 2 GiB free / 1 remaining slot),
+    // vitest workers cap to 1 for OOM safety while the taskset CPU lane stays 3 disjoint CPUs (3-5), not 1 CPU.
+    usedGb = 14;
+    const tight = lanes.acquire("check-tight");
+    expect(tight.threads).toBe(1);
+    expect(tight.cpus).toBe("3-5");
+    expect(said.at(-1)).toMatch(/cpu lane 2: check-tight runs on CPUs 3-5 \(3 CPUs, 1 worker thread/);
+
+    tight.release();
+    second.release();
+    first.release();
+
+    // Even when defaultThreads(usable, slots) is 1 (4 allowed CPUs / 3 slots), each lane gets at least 2 CPUs so
+    // browser test trees are not pinned to 1 CPU; a 1-CPU host still clamps cleanly to 1 CPU.
+    const small = new CpuLanes({ slots: 3, allowed: range(0, 3) });
+    const s = small.acquire("small");
+    expect(s.threads).toBe(1);
+    expect(parseCpuList(s.cpus).length).toBe(2);
+    s.release();
+    const single = new CpuLanes({ slots: 1, allowed: [0] });
+    const oneCpu = single.acquire("single");
+    expect(oneCpu.threads).toBe(1);
+    expect(oneCpu.cpus).toBe("0");
+    oneCpu.release();
   });
 });
 
@@ -176,12 +239,18 @@ describe("two real checks in two lanes", () => {
       return { n: Number(n), cpus: parseCpuList((listed ?? "").split(":")[1]) };
     };
     const [one, two] = await Promise.all([see(l1.cpus), see(l2.cpus)]);
-    expect(one.n).toBe(l1.threads);
-    expect(two.n).toBe(l2.threads);
+    const w1 = parseCpuList(l1.cpus).length;
+    const w2 = parseCpuList(l2.cpus).length;
+    expect(one.n).toBe(w1);
+    expect(two.n).toBe(w2);
+    expect(l1.threads).toBeGreaterThanOrEqual(1);
+    expect(l1.threads).toBeLessThanOrEqual(w1);
+    expect(l2.threads).toBeGreaterThanOrEqual(1);
+    expect(l2.threads).toBeLessThanOrEqual(w2);
     expect(one.cpus).toEqual(parseCpuList(l1.cpus));
     expect(two.cpus).toEqual(parseCpuList(l2.cpus));
     const union = new Set([...one.cpus, ...two.cpus]);
-    expect(union.size).toBeLessThanOrEqual(2 * l1.threads);
+    expect(union.size).toBeLessThanOrEqual(w1 + w2);
     // Every CPU used is one this container was allowed to use.
     const allowed = new Set(allowedCpus());
     expect([...union].every((c) => allowed.has(c))).toBe(true);
