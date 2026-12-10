@@ -1,0 +1,2 @@
+CREATE INDEX "activity_remerge_pending" ON "activity" USING btree ("ticket_id","kind","at") WHERE "activity"."kind" in ('remerge_pending', 'remerge_pending_ended');--> statement-breakpoint
+CREATE INDEX "activity_remerge_yield" ON "activity" USING btree ("ticket_id") WHERE "activity"."kind" = 'overlap_hold' and "activity"."detail"->>'remerge' = 'true';

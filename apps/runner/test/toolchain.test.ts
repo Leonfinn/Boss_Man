@@ -50,12 +50,13 @@ describe("toolchain fingerprint", () => {
     expect(toolchainDifferences(withPw.tools, noPw.tools)).toEqual([]);
   });
 
-  it("changes when a tool changes or goes missing, but not when only the browser differs", async () => {
-    const base = await readToolchain({ run, nodeVersion: "22.11.0", os: "debian-12" });
-    expect((await readToolchain({ run, nodeVersion: "22.12.0", os: "debian-12" })).fingerprint).not.toBe(base.fingerprint);
-    const noGit = await readToolchain({ run: (c, a) => (c === "git" ? Promise.reject(new Error("gone")) : run(c, a)), nodeVersion: "22.11.0", os: "debian-12" });
+  it("changes when a Node major or another tool changes or goes missing, but not on a Node minor/patch bump or browser change (BOS-4073)", async () => {
+    const base = await readToolchain({ run, nodeVersion: "22.23.0", os: "debian-12" });
+    expect((await readToolchain({ run, nodeVersion: "22.24.0", os: "debian-12" })).fingerprint).toBe(base.fingerprint);
+    expect((await readToolchain({ run, nodeVersion: "24.0.0", os: "debian-12" })).fingerprint).not.toBe(base.fingerprint);
+    const noGit = await readToolchain({ run: (c, a) => (c === "git" ? Promise.reject(new Error("gone")) : run(c, a)), nodeVersion: "22.23.0", os: "debian-12" });
     expect(noGit.fingerprint).not.toBe(base.fingerprint);
-    const noBrowser = await readToolchain({ run: (c, a) => (c === "chromium" ? Promise.reject(new Error("gone")) : run(c, a)), nodeVersion: "22.11.0", os: "debian-12" });
+    const noBrowser = await readToolchain({ run: (c, a) => (c === "chromium" ? Promise.reject(new Error("gone")) : run(c, a)), nodeVersion: "22.23.0", os: "debian-12" });
     expect(noBrowser.tools.chromium).toBeUndefined();
     expect(noBrowser.fingerprint).toBe(base.fingerprint);
     expect(toolchainDifferences(noGit.tools, base.tools)).toEqual(["git missing here, 2.39.5 on your runner"]);

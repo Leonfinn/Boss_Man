@@ -857,7 +857,7 @@ function FeatureList({ companies, company, go }: { companies: Company[]; company
               ))}
             </div>
           ) : d ? (
-            <div className="table-wrap">
+            <div className="table-wrap" tabIndex={0} role="region" aria-label="Features">
               <table className="features">
                 <thead>
                   <tr>

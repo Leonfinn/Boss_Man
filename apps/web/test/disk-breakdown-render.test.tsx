@@ -54,8 +54,9 @@ const parts = [
   { key: "buildCache", label: "Rebuild leftovers", value: 20 * GB, weekAgo: 10 * GB, note: "pieces Docker keeps to speed up building a server update; safe to clear" },
   { key: "volumes", label: "Docker volumes", value: 5 * GB, weekAgo: null, note: null },
   { key: "containers", label: "Docker containers", value: 1 * GB, weekAgo: null, note: null },
-  { key: "workspaces", label: "Runner workspaces", value: 60 * GB, weekAgo: 55 * GB, note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
-  { key: "opencode", label: "OpenCode run history", value: 80 * GB, weekAgo: 60 * GB, note: "OpenCode's session database" },
+  { key: "workspaces", label: "Runner workspaces", value: 60 * GB, weekAgo: 55 * GB, ceiling: null, note: "ticket checkouts, shared repositories, kept scratch folders and the package cache" },
+  // BOS-3548: a folder with a ceiling it is over (80 GB against 20 GB), and one with none set.
+  { key: "opencode", label: "OpenCode run history", value: 80 * GB, weekAgo: 60 * GB, ceiling: 20 * GB, note: "OpenCode's session database" },
   { key: "backups", label: "Daily database backups", value: 3 * GB, weekAgo: null, note: "the newest daily copies of the database the backup service keeps" },
   { key: "reserved", label: "Reserved by the filesystem", value: 12 * GB, weekAgo: null, note: "space the disk keeps back for the system administrator" },
 ];
@@ -93,6 +94,10 @@ const read = () => {
     cardRight: card.getBoundingClientRect().right,
     pageWidth: document.documentElement.clientWidth,
     scrollOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    ceilingOpencode: document.querySelector('[data-testid="health-ceiling-opencode"]')?.textContent ?? null,
+    ceilingWorkspaces: document.querySelector('[data-testid="health-ceiling-workspaces"]')?.textContent ?? null,
+    ceilingDocker: document.querySelector('[data-testid="health-ceiling-images"]')?.textContent ?? null,
+    ceilingRight: document.querySelector('[data-testid="health-ceiling-opencode"]')?.getBoundingClientRect().right ?? 0,
     counted: ["images", "buildCache", "volumes", "containers", "workspaces", "opencode", "backups", "reserved"].map((k) => gbOf(`health-part-${k}`)),
     remainder: gbOf("health-remainder"),
     hasRemainder: !!document.querySelector('[data-testid="health-remainder"]'),
@@ -120,6 +125,11 @@ describe.skipIf(!browser)("server health 'where the used space goes' in a real b
         expect(got.text).toContain("+20.0 GB in 7 days"); // OpenCode 60 -> 80
         expect(got.text).toContain("Shown for information, not added above: Database 6.0 GB");
         expect(got.text).not.toContain("Other");
+        // BOS-3548: each folder's ceiling sits under its name, inside the card: the one it is over says by how much, and one with none says so.
+        expect(got.ceilingOpencode).toBe("Should stay under 20.0 GB: over it by 60.0 GB");
+        expect(got.ceilingWorkspaces).toBe("No size limit set yet");
+        expect(got.ceilingDocker).toBeNull();
+        expect(got.ceilingRight).toBeLessThanOrEqual(got.cardRight + 0.5);
         // The figures on screen add up: the parts plus the leftover are the used figure.
         expect(got.hasRemainder).toBe(true);
         expect(got.hasOverlap).toBe(false);

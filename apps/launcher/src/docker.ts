@@ -55,6 +55,11 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call<ContainerSummary[]>("GET", `/containers/json?all=1&filters=${encodeURIComponent(JSON.stringify({ label: [label] }))}`);
       return r.status === 200 && r.json ? r.json : fail(r, "Listing containers failed");
     },
+    /** BOS-4032: every running container on the host, whoever made it, so runners can be sized against what else is promised memory. */
+    async listRunning(): Promise<ContainerSummary[]> {
+      const r = await call<ContainerSummary[]>("GET", `/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running", "paused", "restarting"] }))}`);
+      return r.status === 200 && r.json ? r.json : fail(r, "Listing containers failed");
+    },
     async inspect(nameOrId: string): Promise<ContainerInfo | null> {
       const r = await call<ContainerInfo>("GET", `/containers/${encodeURIComponent(nameOrId)}/json`);
       if (r.status === 404) return null;
@@ -258,4 +263,6 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
   };
 }
 
-export type Docker = ReturnType<typeof dockerClient>;
+type Client = ReturnType<typeof dockerClient>;
+/** listRunning (BOS-4032) is optional so a stand-in Docker without it still fits: the launcher then sizes runners without other containers' limits. */
+export type Docker = Omit<Client, "listRunning"> & Partial<Pick<Client, "listRunning">>;

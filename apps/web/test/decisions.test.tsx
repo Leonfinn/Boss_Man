@@ -72,11 +72,11 @@ describe("decision queue", () => {
     const { container } = render(<Decisions decisions={[plan]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.getByText("Gets from the start: dogfood", { exact: false })).toBeTruthy();
     // The hire button follows the ticks (BOS-2824): both to start, then one after unticking Rae.
-    expect(screen.getByRole("button", { name: "Hire the 2 ticked, recommended" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hire the 2 ticked Recommended" })).toBeTruthy();
     fireEvent.click(screen.getByRole("checkbox", { name: /Rae/ }));
-    expect(screen.getByRole("button", { name: "Hire the 1 ticked, recommended" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hire the 1 ticked Recommended" })).toBeTruthy();
     // The answer sent is still the plan's own option, so the server ticks the rows it knows.
-    fireEvent.click(screen.getByRole("button", { name: "Hire the 1 ticked, recommended" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hire the 1 ticked Recommended" }));
     // (BOS-2824) The model setup is folded into "Technical details" and the plain cost line is on the card,
     // so the card says each hire once.
     expect(container.textContent).toContain("On your Claude Max: no extra cost");
@@ -130,7 +130,7 @@ describe("decision queue", () => {
     // The list really is newest first, so the subtitle says so rather than "ranked by what they unblock".
     expect(screen.getByText(`1 needs you in ${company.name}, newest first.`, { exact: false })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Raise to $80, recommended" }));
+    fireEvent.click(screen.getByRole("button", { name: "Raise to $80 Recommended" }));
     await waitFor(() => expect(screen.getByText("Answered: Raise to $80.")).toBeTruthy());
     expect(fetch).toHaveBeenCalledWith("/api/decisions/d1/answer", expect.objectContaining({ method: "POST", body: JSON.stringify({ answer: "Raise to $80" }) }));
     expect(onAnswered).toHaveBeenCalled();
@@ -476,7 +476,7 @@ describe("permission cards", () => {
     expect(screen.getByRole("link", { name: "BOS-208" }).getAttribute("href")).toBe(`#/tickets/${ticketId}`);
     expect(screen.getByText("Pushes to main.")).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toContain("Pushes to main.");
-    expect(screen.getByRole("button", { name: "Deny, recommended" }).className).toContain("primary");
+    expect(screen.getByRole("button", { name: "Deny" }).className).toContain("primary");
   });
 
   it("lead with plain words and keep the command behind a fold", () => {
@@ -495,7 +495,7 @@ describe("permission cards", () => {
     expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
     // Each button says what it sets off, and describes the button.
     expect(screen.getByText("The command runs this one time. CEO carries on.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Allow once, recommended" }).getAttribute("aria-describedby")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Allow once" }).getAttribute("aria-describedby")).toBeTruthy();
   });
 
   it("folds a command longer than three lines behind 'Show the exact command' (BOS-1236)", () => {
@@ -572,7 +572,7 @@ describe("Allow always", () => {
     expect(fold.open).toBe(false);
     expect(fold.textContent).toContain("^mcp__github__(get|list)_");
     expect(fold.textContent).toContain("Then: Allow");
-    expect(screen.getByRole("button", { name: "Add this rule, recommended" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add this rule Recommended" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Write my own answer" })).toBeTruthy();
   });
 });
@@ -940,7 +940,7 @@ describe("approval card while the merge runs", () => {
       }),
     );
     render(<Decisions decisions={[approval()]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Approve and merge, recommended" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Approve and merge" }));
     expect(await screen.findByText(/Already being checked and merged since .*nothing more to do\./)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve and merge" })).toBeNull();
@@ -955,7 +955,7 @@ describe("approval card while the merge runs", () => {
       context: { type: "workflow_change" },
     });
     render(<Decisions decisions={[change]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
-    const apply = screen.getByRole("button", { name: "Apply the change, recommended" });
+    const apply = screen.getByRole("button", { name: "Apply the change Recommended" });
     expect((apply as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "Skip the change" }) as HTMLButtonElement).disabled).toBe(true);
     expect(apply.getAttribute("title")).toBe("Type a reason above to Apply or Skip");
@@ -967,14 +967,14 @@ describe("approval card while the merge runs", () => {
 
     fireEvent.change(box, { target: { value: "Adds a skill; waits for BOS-172" } });
     expect(screen.queryByText("Type a reason above to Apply or Skip")).toBeNull();
-    expect((screen.getByRole("button", { name: "Apply the change, recommended" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByRole("button", { name: "Apply the change, recommended" }).getAttribute("title")).toBeNull();
+    expect((screen.getByRole("button", { name: "Apply the change Recommended" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Apply the change Recommended" }).getAttribute("title")).toBeNull();
   });
 
   it("other card kinds never show the reason hint (BOS-799)", () => {
     const ask = decision({ kind: "budget", question: "Raise the budget?", context: undefined });
     render(<Decisions decisions={[ask]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);
     expect(screen.queryByText("Type a reason above to Apply or Skip")).toBeNull();
-    expect((screen.getByRole("button", { name: "Raise to $80, recommended" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Raise to $80 Recommended" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

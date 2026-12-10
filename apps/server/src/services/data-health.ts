@@ -5,6 +5,7 @@ import { and, desc, eq, gte, isNotNull, isNull, sql, type AnyColumn } from "driz
 import type { Db } from "../db/client.js";
 import { companies, decisions, runners, serverSizeReadings, settings } from "../db/schema.js";
 import { limitCounts } from "../db/limit-counts.js";
+import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
@@ -227,6 +228,8 @@ export function dataHealthService(
     }
     const since = dayKey(new Date(at.getTime() - 13 * DAY_MS));
     const rows = await db.select().from(serverSizeReadings).where(gte(serverSizeReadings.day, since)).orderBy(desc(serverSizeReadings.day));
+    // BOS-3548: what the folders are against their ceilings now, for the ledger's fault (a failure here must not break the card).
+    await trackFolders(db, folders, rows.map((r) => ({ day: r.day, parts: r.parts })), at).catch(() => undefined);
     const near = (days: number) => rows.find((r) => r.day === dayKey(new Date(at.getTime() - days * DAY_MS)))?.dbBytes ?? null;
     const history = rows.slice(0, 14).reverse().map((r) => ({ day: r.day, bytes: Number(r.dbBytes) }));
     const diskHistory = rows
