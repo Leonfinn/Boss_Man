@@ -199,6 +199,30 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     expect((await s.q.claimNext(null, new Date(), s.co.id)).map((j) => j.ticketId)).toEqual([starved]);
   });
 
+  // BOS-3879: an urgent ticket joins at tier 0 already, so moveSeatWaiter's old retier(0) changed nothing and prioritise_merge
+  // said "nothing to move". It now moves the ticket to the front of the waiting line even when it is already tier 0.
+  it("moves an urgent ticket (already tier 0) waiting for a seat to the front of the waiting line", async () => {
+    const s = await setup({ slots: 1 });
+    const head = await s.merge({ minutesAgo: 60 });
+    const older = await s.merge({ minutesAgo: 40 });
+    const urgent = await s.merge({ minutesAgo: 2 });
+    await s.db.update(tickets).set({ urgent: true }).where(eq(tickets.id, urgent));
+    const tr = s.train();
+    tr.join(head, { priority: 1, place: 1 });
+    tr.join(older, { priority: 1, place: 2 });
+    tr.join(urgent, { priority: 0, place: 3 });
+    expect(tr.seated(head)).toBe(true);
+    expect(tr.queue()).toEqual([older, urgent]);
+    expect(await s.q.moveSeatWaiter(s.co.id, urgent, "The CEO", "urgent")).toBe(true);
+    expect(tr.queue()).toEqual([urgent, older]);
+    // A second move finds it already first.
+    expect(await s.q.moveSeatWaiter(s.co.id, urgent, "The CEO", "urgent")).toBe(false);
+    // A ticket not waiting for a seat cannot be moved this way.
+    expect(await s.q.moveSeatWaiter(s.co.id, head, "The CEO", "urgent")).toBe(false);
+    const log = await s.db.select().from(activity).where(eq(activity.ticketId, urgent));
+    expect(log.some((a) => a.summary.includes("The CEO moved this merge to the front of the merge line"))).toBe(true);
+  });
+
   it("changes nothing with the switch off, or with no train in this process", async () => {
     const s = await setup({ train: false });
     const member = await s.merge({ minutesAgo: 30 });

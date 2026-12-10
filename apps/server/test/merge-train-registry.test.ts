@@ -2,6 +2,7 @@
 // stall sweep read. In-memory only (cleared by a restart), so every test starts from resetTrains().
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  frontWaiting,
   mainGen,
   mainMoved,
   resetTrains,
@@ -109,6 +110,45 @@ describe("retierWaiting: raising a waiting ticket's tier", () => {
 
     expect(retierWaiting(P, "b", 0)).toBe(false); // already that high
     expect(retierWaiting(P, "a", 2)).toBe(false); // only a lower tier number moves it up
+  });
+});
+
+// BOS-3879: an urgent ticket is already tier 0, so retierWaiting(0) had nothing to change and prioritise_merge said "nothing to
+// move" (BOS-3859, BOS-3873). frontWaiting makes it the very next ticket seated, at any tier.
+describe("frontWaiting: moving a waiting ticket to the front of the line", () => {
+  it("is false when no train on this server has the ticket waiting", () => {
+    expect(frontWaiting("a")).toBe(false);
+    const { train } = trainFor(P, 1);
+    train.join("a", { priority: 1, place: 1 });
+    train.join("b", { priority: 1, place: 2 });
+    train.seated("a");
+    expect(frontWaiting("a")).toBe(false); // seated: a member is never pushed out
+    expect(frontWaiting("unknown")).toBe(false);
+  });
+
+  it("puts an urgent ticket (already tier 0) that waits behind an older one next in line", () => {
+    const { train } = trainFor(P, 1);
+    train.join("head", { priority: 1, place: 1 });
+    train.join("old", { priority: 1, place: 2 });
+    train.join("urgent", { priority: 0, place: 5 });
+    train.seated("head");
+    // Urgent is already tier 0 but joined later: it waits behind the older ordinary ticket.
+    expect(trainView(P)!.waiting).toEqual(["old", "urgent"]);
+    expect(retierWaiting(P, "urgent", 0)).toBe(false);
+
+    expect(frontWaiting("urgent")).toBe(true);
+    expect(trainView(P)!.waiting).toEqual(["urgent", "old"]);
+    // A second move leaves it alone: it is already first.
+    expect(frontWaiting("urgent")).toBe(false);
+  });
+
+  it("finds the ticket in whichever project's train it waits in", () => {
+    trainFor(P, 1);
+    const { train } = trainFor(Q, 1);
+    train.join("x", { priority: 1, place: 1 });
+    train.join("y", { priority: 1, place: 2 });
+    expect(frontWaiting("y")).toBe(true);
+    expect(trainView(Q)!.waiting).toEqual(["y", "x"]);
   });
 });
 

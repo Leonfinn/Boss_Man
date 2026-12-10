@@ -72,6 +72,8 @@ export type Facts = {
   /** The ticket's last merge-line row, if it is in the line. */
   line: { event: string; hold?: string; at: Date; to?: string } | null;
   seatsFree: boolean;
+  /** BOS-3879: how many places the ticket's project merge line has in all, for the seat alert's words (null: not known). */
+  seats: number | null;
   lastRun: { id: string; outcome: string | null; endedAt: Date | null } | null;
   /** The newest backwards state move in the event window, from the history. */
   movedBack: { id: string; text: string } | null;
@@ -140,8 +142,15 @@ export function judge(f: Facts, now: Date): Verdict {
   if (lr && lr.endedAt && lr.outcome && CUT_OFF.test(lr.outcome) && !f.liveRuns.length && now.getTime() - lr.endedAt.getTime() < EVENT_WINDOW_MS) {
     alarms.push({ cause: "cut_off", key: `cut_off:${lr.id}`, text: seen(`its last run was cut off (${lr.outcome}, ended ${ageWords(now.getTime() - lr.endedAt.getTime())} ago)`) });
   }
+  // BOS-3879: the alarm's words say which wait it is: every place in the line taken (a full train, and Move to front is the
+  // lever), or a place free that nothing is taking. "Check slot" was wrong for a seat wait, and said the opposite of the truth.
   if (waitingSeat && f.seatsFree && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
-    alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text: `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())} for a place in the merge line while a check slot is free` });
+    const took = `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())}`;
+    alarms.push({
+      cause: "seat_free",
+      key: `seat_free:${lineEv!.at.toISOString()}`,
+      text: f.seats !== null ? `${took} for a place in the merge line, and every place is taken (all ${f.seats} in use): moves first once one frees` : `${took} for a place in the merge line while a check slot is free`,
+    });
   }
   for (const c of ciRuns) {
     const ran = now.getTime() - c.since.getTime();
@@ -295,6 +304,9 @@ export function priorityWatchService(
       line,
       githubCi: githubCi ? { since: githubCi.at, commit: githubCi.commit } : null,
       seatsFree: busyJobs < slots,
+      // BOS-3879: a seat wait is against the project's merge line, whose places are its check slots; the ticket's project is
+      // the one its landing is in, so the same setting serves both. Null when the project isn't known: the older words are used.
+      seats: t.projectId ? slots : null,
       lastRun: lastRun ? { id: lastRun.id, outcome: lastRun.outcome, endedAt: lastRun.endedAt } : null,
       movedBack,
       heldBusy,

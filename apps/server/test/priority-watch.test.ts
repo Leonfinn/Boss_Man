@@ -28,6 +28,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
   bookedUntil: null,
   line: null,
   seatsFree: false,
+  seats: null,
   lastRun: null,
   movedBack: null,
   left: null,
@@ -84,6 +85,15 @@ describe("priority watch: what counts as a next step", () => {
     const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
     expect(alarm!.text).toMatch(/for a place in the merge line while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
+  });
+
+  // BOS-3879: the seat alert names the wait in words the owner reads: a full line, every place in use, not a check slot.
+  it("with a seat count, the wait says every place is taken and how many, not that a check slot is free", () => {
+    const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: true, seats: 4 }), NOW).alarms;
+    expect(alarm!.cause).toBe("seat_free");
+    expect(alarm!.text).toMatch(/for a place in the merge line, and every place is taken \(all 4 in use\)/);
+    expect(alarm!.text).not.toMatch(/check slot/);
   });
 
   it("registers its wake as one that is never dropped", () => {
