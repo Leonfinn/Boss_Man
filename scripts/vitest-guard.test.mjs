@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -17,9 +17,11 @@ import {
   decide,
   lightBlocker,
   lightNeedBytes,
+  lineBanner,
   memoryLimitBytes,
   parseArgs,
   slotCommand,
+  slotFolder,
 } from "./vitest-guard.mjs";
 
 const GB = 1024 ** 3;
@@ -69,6 +71,71 @@ test("parseArgs skips option values", () => {
 
 test("slotCommand quotes every argument", () => {
   assert.equal(slotCommand("/a b", "/n", "/v.mjs", ["run", "it's.test.ts"]), `cd '/a b' && '/n' '/v.mjs' 'run' 'it'\\''s.test.ts'`);
+});
+
+test("slotFolder distinguishes different commands/packages/filters while deduping equivalent runs (BOS-4057)", () => {
+  const server = "/repo/apps/server";
+  const web = "/repo/apps/web";
+  const shared = "/repo/packages/shared";
+
+  // Different files in the same package, or same file in different packages, never share a key.
+  assert.notEqual(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(server, ["run", "test/b.test.ts"]));
+  assert.notEqual(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(web, ["run", "test/a.test.ts"]));
+
+  // Same file with different -t / --testNamePattern (e.g. check-guards.sh owner-figures vs claim-wording) never share a key.
+  const ownerFigures = slotFolder(shared, ["run", "test/owner-figures-wording.test.ts", "-t", "(R43, BOS-2583)"]);
+  const claimWording = slotFolder(shared, ["run", "test/owner-figures-wording.test.ts", "-t", "(R60, BOS-2737)"]);
+  assert.notEqual(ownerFigures, claimWording);
+  assert.equal(
+    ownerFigures,
+    slotFolder(shared, ["run", "--testNamePattern=(R43, BOS-2583)", "test/owner-figures-wording.test.ts"]),
+  );
+
+  // Equivalent invocations of the same command share one key (BOS-558 dedupe).
+  assert.equal(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(server, ["run", "./test/a.test.ts"]));
+  assert.equal(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(server, ["run", `${server}/test/a.test.ts`]));
+  assert.equal(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(server, ["--run", "test/a.test.ts"]));
+  assert.equal(slotFolder(server, ["run", "test/a.test.ts"]), slotFolder(server, ["run", "--reporter", "dot", "test/a.test.ts"]));
+  assert.equal(
+    slotFolder(server, ["run", "test/a.test.ts", "test/b.test.ts"]),
+    slotFolder(server, ["run", "./test/b.test.ts", "test/a.test.ts"]),
+  );
+
+  // Related targets, --changed refs, and repo-root vitest vs plain repo-root check-quick stay distinct.
+  assert.notEqual(slotFolder(server, ["related", "--run", "src/a.ts"]), slotFolder(server, ["related", "--run", "src/b.ts"]));
+  assert.notEqual(slotFolder(server, ["run", "--changed"]), slotFolder(server, ["run", "--changed=origin/main"]));
+  assert.notEqual(slotFolder("/repo", ["run", "test/a.test.ts"]), "/repo");
+
+  // Single-line, no leading/trailing whitespace (compatible with check-slot.sh `read -r` and slotlog), bounded & collision-free.
+  const multiline = slotFolder(server, ["run", "test/a.test.ts", "-t", "line1\nline2\t "]);
+  const trimmed = slotFolder(server, ["run", "test/a.test.ts", "-t", "line1 line2"]);
+  assert.ok(!/[\r\n\t]/.test(multiline), multiline);
+  assert.equal(multiline, multiline.trim());
+  assert.notEqual(multiline, trimmed);
+
+  const manyA = Array.from({ length: 20 }, (_, i) => `test/very-long-test-file-name-${i}.test.ts`);
+  const manyB = [...manyA.slice(0, -1), "test/very-long-test-file-name-99.test.ts"];
+  const keyA = slotFolder(server, ["run", ...manyA]);
+  const keyB = slotFolder(server, ["run", ...manyB]);
+  assert.notEqual(keyA, keyB);
+  assert.ok(keyA.length <= server.length + 150, `key too long: ${keyA.length}`);
+
+  // Symlinked cwd resolves to its physical path, matching check-slot.sh's pwd -P.
+  const dir = mkdtempSync(join(tmpdir(), "vg-sym-"));
+  try {
+    const real = join(dir, "real");
+    const link = join(dir, "link");
+    mkdirSync(real);
+    symlinkSync(real, link);
+    assert.equal(slotFolder(real, ["run", "test/a.test.ts"]), slotFolder(link, ["run", "test/a.test.ts"]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lineBanner says only a second waiting run of the same command replaces this one", () => {
+  const msg = lineBanner("test reason");
+  assert.match(msg, /A second waiting run of the same command in this folder replaces this one\./);
 });
 
 // End to end through a stub "vitest" that loads the guard the way a config does.
@@ -272,6 +339,126 @@ test("guardVitest: a one-file run sizes its memory threshold from the runner's l
     assert.match(busy.stderr, /because both quick-run places stayed busy/);
   } finally {
     for (const h of holders) h.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// BOS-4057 end to end through check-all.sh + check-slot.sh: a second waiting vitest or guard run for a different test
+// from the same checkout must not drop the first waiter, while a duplicate of the same command still replaces it (BOS-558).
+test("guardVitest: different waiting runs from the same checkout keep their queue places; a duplicate command still replaces the older waiter", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vg-slot-"));
+  const procs = [];
+  const waitFor = async (cond, msg, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      assert.ok(Date.now() < deadline, msg);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  try {
+    const guard = join(import.meta.dirname, "vitest-guard.mjs");
+    const pkgA = join(dir, "pkg-a");
+    const pkgB = join(dir, "pkg-b");
+    mkdirSync(join(pkgA, "test"), { recursive: true });
+    mkdirSync(join(pkgB, "test"), { recursive: true });
+    writeFileSync(join(pkgA, "test", "a.test.ts"), "");
+    writeFileSync(join(pkgA, "test", "b.test.ts"), "");
+    writeFileSync(join(pkgB, "test", "a.test.ts"), "");
+    const stub = join(dir, "vitest.mjs");
+    writeFileSync(
+      stub,
+      `import { guardVitest } from ${JSON.stringify(guard)};\nguardVitest();\nconsole.log("RAN " + process.cwd() + " :: " + process.argv.slice(2).join(" "));\n`,
+    );
+    const lock = join(dir, "lock");
+    const qdir = `${lock}.queue`;
+    const slotlog = `${lock}.slotlog`;
+    const base = {
+      ...agent,
+      CHECK_ALL_LOCK: lock,
+      CHECK_ALL_PAIR_PROOF: join(dir, "proof"),
+      BOSSMAN_CHECK_STORE: "off",
+      // Force the check line (below the 2.0 GiB quick-lane floor) so real test files queue like on a busy runner.
+      BOSSMAN_CHECK_MEMORY_LIMIT: String(9 * GB),
+      BOSSMAN_CHECK_FREE_MEMORY: String(1 * GB),
+    };
+    const holdSlot = async () => {
+      const h = spawn("bash", ["-c", 'exec 9>"$1"; flock 9; exec sleep 60', "holder", `${lock}.slot.1`], { stdio: "ignore" });
+      procs.push(h);
+      await waitFor(() => spawnSync("flock", ["-n", `${lock}.slot.1`, "true"]).status !== 0, "holder never took slot 1");
+      return () => h.kill("SIGKILL");
+    };
+    const startRun = (cwd, args) => {
+      const c = spawn(process.execPath, [stub, ...args], { cwd, env: { PATH: process.env.PATH, ...base } });
+      procs.push(c);
+      const state = { stdout: "", stderr: "", status: null };
+      c.stdout.on("data", (d) => (state.stdout += d));
+      c.stderr.on("data", (d) => (state.stderr += d));
+      const done = new Promise((resolveDone) => c.on("close", (status) => {
+        state.status = status;
+        resolveDone(state);
+      }));
+      return { state, done };
+    };
+    const queueCount = () => {
+      try {
+        return readdirSync(qdir).filter((f) => f.startsWith("1-")).length;
+      } catch {
+        return 0;
+      }
+    };
+
+    // 1. Different test files in the same package, a second -t filter on the same file, and another package all wait together.
+    let release = await holdSlot();
+    const w1 = startRun(pkgA, ["run", "test/a.test.ts"]);
+    await waitFor(() => w1.state.stdout.includes("waiting for a free check slot"), `w1 never queued: ${w1.state.stdout}${w1.state.stderr}`);
+    const w2 = startRun(pkgA, ["run", "test/b.test.ts"]);
+    await waitFor(() => w2.state.stdout.includes("waiting for a free check slot"), `w2 never queued: ${w2.state.stdout}${w2.state.stderr}`);
+    const w3 = startRun(pkgA, ["run", "test/a.test.ts", "-t", "(R43, BOS-2583)"]);
+    await waitFor(() => w3.state.stdout.includes("waiting for a free check slot"), `w3 never queued: ${w3.state.stdout}${w3.state.stderr}`);
+    const w4 = startRun(pkgB, ["run", "test/a.test.ts"]);
+    await waitFor(() => w4.state.stdout.includes("waiting for a free check slot"), `w4 never queued: ${w4.state.stdout}${w4.state.stderr}`);
+
+    assert.equal(queueCount(), 4, `expected 4 distinct waiting runs in queue, got ${queueCount()}`);
+    assert.equal(w1.state.status, null, `w1 was dropped prematurely: ${w1.state.stderr}`);
+    assert.equal(w2.state.status, null, `w2 was dropped prematurely: ${w2.state.stderr}`);
+    assert.equal(w3.state.status, null, `w3 was dropped prematurely: ${w3.state.stderr}`);
+    release();
+
+    const [r1, r2, r3, r4] = await Promise.all([w1.done, w2.done, w3.done, w4.done]);
+    for (const [label, r, want] of [
+      ["w1", r1, /RAN .*pkg-a :: run test\/a\.test\.ts/],
+      ["w2", r2, /RAN .*pkg-a :: run test\/b\.test\.ts/],
+      ["w3", r3, /RAN .*pkg-a :: run test\/a\.test\.ts -t \(R43, BOS-2583\)/],
+      ["w4", r4, /RAN .*pkg-b :: run test\/a\.test\.ts/],
+    ]) {
+      assert.equal(r.status, 0, `${label} failed (exit ${r.status}): ${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, want);
+      assert.ok(!r.stderr.includes("replaced by a newer check"), `${label} was unexpectedly replaced: ${r.stderr}`);
+    }
+    // Slotlog stays single-line per event and records each distinct folder key.
+    const logLines = readFileSync(slotlog, "utf8").trim().split("\n");
+    const starts = logLines.filter((l) => l.includes(" start "));
+    assert.equal(starts.length, 4, `expected 4 slotlog start lines:\n${logLines.join("\n")}`);
+    assert.ok(starts.some((l) => l.includes(`folder=${slotFolder(pkgA, ["run", "test/a.test.ts"])}`)));
+    assert.ok(starts.some((l) => l.includes(`folder=${slotFolder(pkgA, ["run", "test/b.test.ts"])}`)));
+    assert.ok(starts.some((l) => l.includes(`folder=${slotFolder(pkgA, ["run", "test/a.test.ts", "-t", "(R43, BOS-2583)"])}`)));
+    assert.ok(starts.some((l) => l.includes(`folder=${slotFolder(pkgB, ["run", "test/a.test.ts"])}`)));
+
+    // 2. Duplicate waiting run of the SAME command in the same folder still replaces the older waiter (BOS-558).
+    release = await holdSlot();
+    const dupOld = startRun(pkgA, ["run", "test/a.test.ts"]);
+    await waitFor(() => dupOld.state.stdout.includes("waiting for a free check slot"), `dupOld never queued: ${dupOld.state.stdout}${dupOld.state.stderr}`);
+    const dupNew = startRun(pkgA, ["run", "./test/a.test.ts"]);
+    const oldRes = await dupOld.done;
+    assert.equal(oldRes.status, 75, `older duplicate should exit 75, got ${oldRes.status}: ${oldRes.stdout}${oldRes.stderr}`);
+    assert.match(oldRes.stderr, /replaced by a newer check of this folder/);
+    assert.equal(queueCount(), 1, `expected 1 queue entry after duplicate replacement, got ${queueCount()}`);
+    release();
+    const newRes = await dupNew.done;
+    assert.equal(newRes.status, 0, `newer duplicate failed: ${newRes.stdout}${newRes.stderr}`);
+    assert.match(newRes.stdout, /RAN .*pkg-a :: run \.\/test\/a\.test\.ts/);
+  } finally {
+    for (const p of procs) p.kill("SIGKILL");
     rmSync(dir, { recursive: true, force: true });
   }
 });
