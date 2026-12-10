@@ -21,6 +21,7 @@ import { ticketBlockerFinished } from "./ticket-links.js";
 import { activity, agents, checkJobs, companies, decisions, notifications, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../db/schema.js";
 import { CHECK_SLOTS_KEY, DEFAULT_CHECK_SLOTS } from "./check-queue.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
+import { trainFacts } from "./merge-train.js";
 import { HELD_AGENT } from "./fair-share.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
 import { heldTicketIds, pendingPreflight } from "./review-holds.js";
@@ -72,8 +73,10 @@ export type Facts = {
   /** The ticket's last merge-line row, if it is in the line. */
   line: { event: string; hold?: string; at: Date; to?: string } | null;
   seatsFree: boolean;
-  /** BOS-3879: how many places the ticket's project merge line has in all, for the seat alert's words (null: not known). */
-  seats: number | null;
+  /** BOS-3879: how many places of the project's merge line are taken (seated members) and how many it has in all, from the
+   * project's train, for the seat alert's words. Both null when this server has no train for the ticket's project. */
+  taken: number | null;
+  capacity: number | null;
   lastRun: { id: string; outcome: string | null; endedAt: Date | null } | null;
   /** The newest backwards state move in the event window, from the history. */
   movedBack: { id: string; text: string } | null;
@@ -142,15 +145,22 @@ export function judge(f: Facts, now: Date): Verdict {
   if (lr && lr.endedAt && lr.outcome && CUT_OFF.test(lr.outcome) && !f.liveRuns.length && now.getTime() - lr.endedAt.getTime() < EVENT_WINDOW_MS) {
     alarms.push({ cause: "cut_off", key: `cut_off:${lr.id}`, text: seen(`its last run was cut off (${lr.outcome}, ended ${ageWords(now.getTime() - lr.endedAt.getTime())} ago)`) });
   }
-  // BOS-3879: the alarm's words say which wait it is: every place in the line taken (a full train, and Move to front is the
-  // lever), or a place free that nothing is taking. "Check slot" was wrong for a seat wait, and said the opposite of the truth.
-  if (waitingSeat && f.seatsFree && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
+  // BOS-3879: the alarm's words say which wait it is. A seat waiter whose train's places are all taken (seated >= capacity) is
+  // stuck behind a full line, and Move to front is the lever: the seats taken and the capacity come from the project's train,
+  // never from the check-slot count. A place free while the ticket waits is the odd state this alarm exists to flag; when the
+  // train's facts are unknown (no train on this server) fall back to the check-slot reading and the older words.
+  if (waitingSeat && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
     const took = `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())}`;
-    alarms.push({
-      cause: "seat_free",
-      key: `seat_free:${lineEv!.at.toISOString()}`,
-      text: f.seats !== null ? `${took} for a place in the merge line, and every place is taken (all ${f.seats} in use): moves first once one frees` : `${took} for a place in the merge line while a check slot is free`,
-    });
+    const full = f.taken !== null && f.capacity !== null && f.capacity > 0 && f.taken >= f.capacity;
+    // No train facts on this server: the older check-slot reading, kept so a free slot is still flagged.
+    const text = full
+      ? `${took} for a place in the merge line (all ${f.capacity} places taken): moves first once one frees`
+      : f.taken !== null
+        ? `${took} for a place in the merge line (${f.taken} of ${f.capacity ?? "?"} places taken) while a place is free: moves first once one frees`
+        : f.seatsFree
+          ? `${took} for a place in the merge line while a check slot is free`
+          : null;
+    if (text) alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text });
   }
   for (const c of ciRuns) {
     const ran = now.getTime() - c.since.getTime();
@@ -304,9 +314,10 @@ export function priorityWatchService(
       line,
       githubCi: githubCi ? { since: githubCi.at, commit: githubCi.commit } : null,
       seatsFree: busyJobs < slots,
-      // BOS-3879: a seat wait is against the project's merge line, whose places are its check slots; the ticket's project is
-      // the one its landing is in, so the same setting serves both. Null when the project isn't known: the older words are used.
-      seats: t.projectId ? slots : null,
+      // BOS-3879: the seat alert reads the project's merge train itself, so "all N places taken" is the seated count against
+      // the train's own capacity (Rex's review: the earlier code used the check-slot count, which nothing had seated against).
+      taken: trainFacts(t.projectId)?.seated.length ?? null,
+      capacity: trainFacts(t.projectId)?.seats ?? null,
       lastRun: lastRun ? { id: lastRun.id, outcome: lastRun.outcome, endedAt: lastRun.endedAt } : null,
       movedBack,
       heldBusy,
