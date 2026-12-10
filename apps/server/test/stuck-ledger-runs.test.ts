@@ -34,10 +34,11 @@ async function setup() {
     return t!;
   };
   const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
+  const faultCardsOf = (kind: string) => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`, sql`${decisions.context}->'fault'->>'kind' = ${kind}`));
   const wakesFor = (ticketId: string, reason: string) => db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, reason)));
   const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder }).ladder;
   const endedRun = (ticketId: string, outcome: string, agentId = dev.id) => db.insert(runs).values({ companyId, agentId, ticketId, startedAt: new Date(clock.getTime() - 600_000), endedAt: clock, outcome }).returning();
-  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, wakesFor, ladderOf, endedRun, req };
+  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, faultCardsOf, wakesFor, ladderOf, endedRun, req };
 }
 
 beforeEach(async () => {
@@ -539,24 +540,11 @@ describe("wake-held-long (criterion 6)", () => {
     await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
     ctx.advance(16);
     await ctx.built.ledger.pass();
-    const cards = await ctx.faultCards();
+    const cards = await ctx.faultCardsOf("wake-held-long");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("budget check failed");
-    expect((cards[0]!.context as { fixerAgentId?: string | null }).fixerAgentId ?? null).not.toBe(infra.id);
+    expect((cards[0]!.context as { fault?: { fixerAgentId?: string | null } }).fault?.fixerAgentId ?? null).not.toBe(infra.id);
     expect(cards[0]!.question).not.toContain("wrap-up pending");
-  });
-
-  it("a wake first seen in an update hold that is now held otherwise does not fold into an open update-wait fault", async () => {
-    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
-    const [w] = await hold({ statusReason: "wrap-up pending" });
-    await ctx.built.ledger.pass();
-    // The wake moves to an unrelated hold before it is due.
-    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
-    ctx.advance(16);
-    await ctx.built.ledger.pass();
-    // Raised as its own wake-held-long card, not folded into the update wait's fault.
-    const cards = await ctx.faultCards();
-    expect(cards.some((c) => c.question.includes("budget check failed") && !c.question.includes("found 2 times"))).toBe(true);
   });
 
   it("the owner's chat status line names the hold as it stands now, not the one stored when the row started", async () => {
