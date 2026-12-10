@@ -35,7 +35,8 @@ const tokensFull = (n: number) => {
 
 /**
  * A breakdown of all four token kinds, biggest first, so the total adds up on the page (BOS-3425):
- * "1.8B cached read · 60M cached write · 4M output · 0.1M input". Kinds under 0.1% of the total are left out.
+ * "1.8B cached read · 60M cached write · 4M output · 0.1M input". All four are always shown, a small input too (BOS-3593:
+ * the owner could not see it when it was under 0.1% of the total), so every row can be checked against its figure.
  */
 const tokenBreakdown = (t: Tokens) => {
   const parts: Array<[string, number]> = [
@@ -44,9 +45,14 @@ const tokenBreakdown = (t: Tokens) => {
     ["output", t.output],
     ["input", t.input],
   ];
-  const shown = parts.filter(([, n]) => n >= Math.max(1, t.total * 0.001));
-  return shown.map(([label, n]) => `${shortTokens(n)} ${label}`).join(" · ");
+  return parts.map(([label, n]) => `${shortTokens(n)} ${label}`).join(" · ");
 };
+
+/** The split under a figure, on its own line, when the figure has any tokens (BOS-3593). */
+function TokenSplit({ t }: { t: Tokens }) {
+  if (t.total <= 0) return null;
+  return <span className="tk-split muted">{tokenBreakdown(t)}</span>;
+}
 
 /** A rate in % an hour: one decimal under 10% (0.3% and 1.5% must not read as 0% and 2%). */
 const rateText = (perHour: number) => {
@@ -55,7 +61,17 @@ const rateText = (perHour: number) => {
 };
 
 /** The limit estimate under a quota bar (R78): how fast it's going, and whether it lasts until the reset. */
-function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string }) {
+function Forecast({ f, held, observedAt, window }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string; window?: string }) {
+  // The account's weekly limit is used up (BOS-3633): no limit of it can run on, so none gets a run-out time. The weekly
+  // limit says so itself; the others say the account is held until it resets. Ignored once that reset time has passed.
+  if (f?.usedUpUntil && new Date(f.usedUpUntil).getTime() > Date.now()) {
+    const text = window === "seven_day" ? `Used up. Work on this account is held until it resets ${dayAndTime(f.usedUpUntil)}` : `No run-out time: this account's weekly limit is used up, so work on it is held until that resets ${dayAndTime(f.usedUpUntil)}`;
+    return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>{text}</span>;
+  }
+  // The week runs out first (BOS-3633): this limit has no later time of its own.
+  if (f?.weekRunsOutAt && new Date(f.weekRunsOutAt).getTime() > Date.now()) {
+    return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>The account's weekly limit runs out first, about {dayAndTime(f.weekRunsOutAt)}; work on it is held from then</span>;
+  }
   if (!f || f.perHour === null) return null;
   // A run-out time already in the past is never shown (BOS-2670): at or over the hold level it says since when.
   if (f.perHour > 0 && f.runsOutAt && new Date(f.runsOutAt).getTime() <= Date.now()) {
@@ -121,6 +137,18 @@ function Daily({ s }: { s: FundingStatus }) {
           );
         })}
       </ul>
+      {s.daily.some((d) => d.tokens.total > 0) && (
+        <ul className="day-split muted" aria-label="Tokens per day, split by kind">
+          {s.daily
+            .filter((d) => d.tokens.total > 0)
+            .map((d) => (
+              <li key={d.day}>
+                <strong>{new Date(`${d.day}T12:00:00Z`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</strong>: {shortTokens(d.tokens.total)} tokens, {d.runs} run{d.runs === 1 ? "" : "s"}
+                <span className="tk-split">{tokenBreakdown(d.tokens)}</span>
+              </li>
+            ))}
+        </ul>
+      )}
       <span className="muted" style={{ fontSize: 12 }}>
         Counts the runs this account served, cache reads and writes included. Days follow the server's time zone{s.timeZone ? ` (${s.timeZone})` : ""}.
       </span>
@@ -223,6 +251,7 @@ function ByCompany({ s }: { s: FundingStatus }) {
             <span className="mono nowrap">
               {sub ? `${shortTokens(r.tokens.total)} tokens` : usd(r.costMicros)} · {r.runs} run{r.runs === 1 ? "" : "s"}
             </span>
+            <TokenSplit t={r.tokens} />
           </li>
         ))}
       </ul>
@@ -245,6 +274,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       <span className="mono nowrap">
         {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
       </span>
+      <TokenSplit t={r.tokens} />
     </li>
   );
   const list = (title: string, rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
@@ -286,6 +316,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
                     <span className="mono nowrap">
                       {[w.totalTokens.total > 0 ? `${shortTokens(r.tokens.total)} tokens` : null, w.totalMicros > 0 ? usd(r.costMicros) : null, pct(r.share)].filter(Boolean).join(" · ")}
                     </span>
+                    <TokenSplit t={r.tokens} />
                   </li>
                 ))}
               </ul>
@@ -753,7 +784,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            <Forecast f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
+            <Forecast window={q.window} f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
           </div>
           );
         })
@@ -845,7 +876,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
             Caps for companies
           </h2>
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Caps for companies">
             <table>
               <thead>
                 <tr>

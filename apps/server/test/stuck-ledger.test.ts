@@ -285,10 +285,15 @@ describe("receipts and climbs (criterion 4)", () => {
 });
 
 describe("update-wait-overdue (the adapter)", () => {
-  it("a wait past its expected end raises once, to the CEO when there is no infra engineer, and closes when the wait ends", async () => {
+  // BOS-3714 (criterion 3): judged at the wait's own end (60 minutes for a wrap-up, plus 5 for the sweep that ends it), not at
+  // its expected time (30): between the two it is doing what it was built to do, and raised on 25 waits of 25 on 2-5 Dec.
+  it("a wait still on past its own end raises once, to the CEO when there is no infra engineer, and closes when the wait ends", async () => {
     const since = clock.toISOString();
     await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since, forUpdate: "none" } });
-    ctx.advance(29);
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(34);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
     ctx.advance(1);
@@ -298,6 +303,7 @@ describe("update-wait-overdue (the adapter)", () => {
     expect(cards).toHaveLength(1);
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
     expect(cards[0]!.question).toContain("agents to wrap up their work");
+    expect(cards[0]!.question).toContain("should have gone ahead or ended by itself by 15:00 UTC");
     // BOS-3363: a fault about the update itself wakes under "update fault", the one fault reason an update hold passes.
     expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).map((w) => w.reason)).toEqual(["update fault"]);
     expect(await ctx.faultWakes()).toHaveLength(0);

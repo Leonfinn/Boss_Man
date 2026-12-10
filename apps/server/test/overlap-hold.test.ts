@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, decisions, reviewRequests, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { record } from "../src/services/activity.js";
+import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
@@ -315,5 +317,41 @@ describe("urgent work is never held behind non-urgent work (BOS-2968)", () => {
     expect((await row(b.id)).systemState).toBe("blocked");
     expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     expect(await deps(a.id)).toEqual([]);
+  });
+});
+
+// BOS-3893: a ticket whose quick check passed has sat in review longer than the 10-minute grace, so the "no agent can review"
+// sweep used to raise its owner card in the same second the same-files hold parked the ticket (and withdrew it again).
+describe('no "no agent can review" card for a ticket the same-files hold is about to park (BOS-3893)', () => {
+  const longAgo = () => new Date(Date.now() - 25 * 60_000);
+  const openCards = async () => (await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.co.company.id), eq(decisions.status, "open")))).filter((d) => d.question.includes("No agent can review it"));
+
+  it("ticket past the grace, no review open, sharing files with approved work: parked in Blocked, no owner card", async () => {
+    const a = await mk("Deployer self-update", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
+    await approve(a.id);
+    const b = await mk("Image clean-up", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+
+    expect(await openCards()).toEqual([]);
+    expect((await row(b.id)).systemState).toBe("blocked");
+    expect((await deps(b.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
+  });
+
+  it("the same ticket with nothing ahead of it still gets its card (the hold is not a way to skip one)", async () => {
+    const b = await mk("Lonely", { diffFiles: DEPLOYER, stateChangedAt: longAgo() });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
+    expect((await row(b.id)).systemState).toBe("review");
+  });
+
+  it("a ticket whose quick check passed a minute ago (the reviews are opening now) gets no card; one that passed 20 minutes ago does", async () => {
+    const fresh = await mk("Just passed", { stateChangedAt: longAgo() });
+    await record(ctx.db, { companyId: ctx.co.company.id, ticketId: fresh.id, kind: "check_passed_review_opened", summary: "The quick check of aaaaaaaa passed, so the reviews opened.", at: new Date(Date.now() - 60_000) });
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(0);
+    expect(await openCards()).toEqual([]);
+    await ctx.db.update(activity).set({ at: new Date(Date.now() - 20 * 60_000) }).where(eq(activity.ticketId, fresh.id));
+    expect(await sweepNoReviewerCards(ctx.db)).toBe(1);
+    expect(await openCards()).toHaveLength(1);
   });
 });

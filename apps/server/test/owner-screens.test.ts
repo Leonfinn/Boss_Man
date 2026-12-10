@@ -199,6 +199,14 @@ describe("R8: a path part must exist (BOS-1649)", () => {
       expect(r8([s]), s).toEqual([]);
   });
 
+  it("passes the Settings menu's Company group and its one page, and still refuses a made-up page under it (BOS-3760)", () => {
+    // pages/Settings.tsx lists "Company" as the last group, holding "Purpose and toggles" (BOS-3256); the website guides write it so.
+    expect(r8(["Open Settings → Company → Purpose and toggles and pick a purpose."])).toEqual([]);
+    expect(r8(["Open Settings → Company."])).toEqual([]);
+    const [f] = r8(["Open Settings → Company → Facts nobody gave."]);
+    expect(f?.problem).toContain('no "Facts nobody gave" under Settings → Company');
+  });
+
   it("does not hold a menu item without a page list to unknown words", () => {
     expect(r8(["Open Dashboard → Overview."])).toEqual([]);
   });

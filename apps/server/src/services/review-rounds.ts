@@ -12,9 +12,9 @@ import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
-import { activeRows, decide, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
+import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
@@ -306,6 +306,8 @@ export async function submit(
     const askedHead = await this.diff(ticketId).then((x) => x.head || null, () => null);
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
   }
+  // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
+  await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
 }
 
@@ -660,7 +662,17 @@ export async function withdrawRepeatRounds(this: ReviewSelf, ctx: ReviewCtx, jud
 export async function requireSignoff(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets.$inferSelect, head: string | null, because?: string) {
   const { db } = ctx;
   const d = await derivedSignoff(db, t, head || null);
-  if (d.state === "not_needed") return;
+  if (d.state === "not_needed") {
+    // BOS-4024 (Dougal's round-1 finding): a risk the policy doesn't ask the owner to sign off can still have reviews no
+    // agent could take. Landing past them would merge code nobody reviewed. This is the owner's wait, not a gate fault:
+    // raise the one card and treat it as a sign-off wait, so no retry card or "merges keep failing" alert is raised.
+    const held = (await latestRows(db, t.id)).filter((r) => r.status === "pending" && !r.reviewerAgentId);
+    if (held.length) {
+      await restoreNoReviewerCard(db, t, new Date(), async () => head || null);
+      throw new SignoffPendingError();
+    }
+    return;
+  }
   if (d.state === "signed_off" && (head === null || head === "" || d.head === null || d.head === head)) {
     // No commit was read (the runner was away or its diff failed): a failed prep, never a different commit.
     // land() asks again like for a runner that went away; the sign-off is not in question (BOS-1396).
@@ -686,7 +698,17 @@ export async function requireSignoff(this: ReviewSelf, ctx: ReviewCtx, t: typeof
     await restoreSignoffCard(db, t, "a merge was about to start without it", head || null, because);
     throw new SignoffPendingError();
   }
-  if (d.state === "reviews_pending") throw new ReviewError(409, "This ticket needs the owner's sign-off and its reviews aren't all in, so it wasn't merged.");
+  if (d.state === "reviews_pending") {
+    // BOS-4024: when the only reviews still open are ones no agent could take (held by the owner), this is the owner's
+    // wait, not a gate fault: raise the one card they need and treat it as a sign-off wait. Otherwise a merge attempt
+    // raised a fresh retry card and a "merges keep failing" alert each time, with no card to answer the review itself.
+    const pending = (await latestRows(db, t.id)).filter((r) => r.status === "pending");
+    if (pending.length && pending.every((r) => !r.reviewerAgentId)) {
+      await restoreNoReviewerCard(db, t, new Date(), async () => head || null);
+      throw new SignoffPendingError();
+    }
+    throw new ReviewError(409, "This ticket needs the owner's sign-off and its reviews aren't all in, so it wasn't merged.");
+  }
   // Signed off, but for another commit: the code changed after the owner approved it.
   throw new ReviewError(409, `The owner signed off commit ${d.head!.slice(0, 8)}, but ${head!.slice(0, 8)} would merge, so nothing was merged. It needs a new review and sign-off.`);
 }

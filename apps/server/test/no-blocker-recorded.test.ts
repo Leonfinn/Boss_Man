@@ -71,7 +71,9 @@ describe("the gate's same-files hold before review is a recorded blocker (BOS-35
     const links = await ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, b.id));
     expect(links.map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     const card = (await ctx.board()).find((c) => c.id === b.id)!;
-    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    // BOS-3636: the label names the lane the blocker is shown in. Approved here but with no review on record, it is
+    // "unreviewed", so the Board puts its card in "Your review" — the label says "waiting for you", not "in review".
+    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (waiting for you)" });
     // Long past the promise, still not counted as "no blocker recorded".
     await ctx.db.update(tickets).set({ stateChangedAt: ago(NO_BLOCKER_ALERT_MIN + 60) }).where(eq(tickets.id, b.id));
     expect((await noBlockerTickets(ctx.db, new Date())).map((t) => t.id)).not.toContain(b.id);
@@ -83,8 +85,11 @@ describe("a hold behind a re-approved blocker is a recorded blocker everywhere (
     const { a, b } = await heldBehindReopened();
     const card = (await ctx.board()).find((c) => c.id === b.id)!;
     expect(card.blockedBy.map((x) => x.ticketId)).toEqual([a.id]);
-    // The Board's group rule: this is "waits on BOS-3415 (in review)", not "no blocker recorded".
-    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (in review)" });
+    // BOS-3636: no opinionated reviewer, so the blocker's own card is in "Your review" (waitingOnOwner); the label follows it.
+    expect((card.blockedBy[0] as { ticketWaitingOnOwner?: boolean }).ticketWaitingOnOwner).toBe(true);
+    // BOS-3636: the Board's group rule names the blocker's lane. Re-approved but with no review on record it sits in
+    // "Your review", so this is "waits on BOS-3415 (waiting for you)", never "no blocker recorded".
+    expect(blockGroupKey({ systemState: "blocked", blockedBy: card.blockedBy }, Date.now(), (n) => (n ? `BOS-${n}` : null))).toMatchObject({ kind: "ticket", what: "BOS-3415 (waiting for you)" });
     const links = await ctx.planning.ticketLinks(b.id);
     expect(links.waitsOn.map((w) => w.open)).toEqual([true]);
     expect(await openSql(b.id)).toBe(true);
@@ -157,5 +162,68 @@ describe("a ticket the release can't free raises one CEO card (BOS-3568)", () =>
     expect((await row(t.id)).systemState).toBe("ready");
     const cards = await ctx.db.select().from(decisions).where(sql`${decisions.context}->'fault'->>'kind' = 'blocked-no-blocker'`);
     expect(cards).toEqual([]);
+  });
+});
+
+describe("the 15-minute wait counts from when the last blocker ended (BOS-3999)", () => {
+  it("does not fire when a blocker just merged (mergeCommit with null mergedAt, or mergedAt < 15m) or blockedUntil just passed, until 15m after the hold ended", async () => {
+    const now = new Date();
+    const before = (min: number) => new Date(now.getTime() - min * 60_000);
+    // Mid-merge window (merge-attempt.ts:516 writes mergeCommit before closeAfterMerge sets mergedAt).
+    const midMergeBlocker = await mk("Mid-merge blocker", { mergeCommit: "95fa50ca", mergedAt: null, systemState: "review", stateChangedAt: before(120) });
+    const midMergeDep = await mk("Mid-merge dependent", { number: 3923, systemState: "blocked", stateChangedAt: before(1676) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: midMergeDep.id, blockerTicketId: midMergeBlocker.id, until: "merged" });
+
+    // Blocker merged < 15 min ago.
+    const recentBlocker = await mk("Recent blocker", { mergeCommit: "95fa50ca", mergedAt: before(NO_BLOCKER_ALERT_MIN - 5), systemState: "done", stateChangedAt: before(NO_BLOCKER_ALERT_MIN - 5) });
+    const recentDep = await mk("Recent dependent", { number: 3954, systemState: "blocked", stateChangedAt: before(851) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: recentDep.id, blockerTicketId: recentBlocker.id, until: "merged" });
+
+    // blockedUntil passed < 15 min ago.
+    const dated = await mk("Dated hold just passed", { number: 3534, systemState: "blocked", stateChangedAt: before(613), blockedUntil: before(NO_BLOCKER_ALERT_MIN - 5) });
+
+    // Blocker until done finished < 15 min ago (even though it merged hours earlier).
+    const doneBlocker = await mk("Done blocker", { mergeCommit: "abc1234", mergedAt: before(120), systemState: "done", stateChangedAt: before(NO_BLOCKER_ALERT_MIN - 5) });
+    const doneDep = await mk("Done dependent", { number: 3990, systemState: "blocked", stateChangedAt: before(600) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: doneDep.id, blockerTicketId: doneBlocker.id, until: "done" });
+
+    const raised: DetectedFault[] = [];
+    const fault = async (f: DetectedFault) => {
+      raised.push(f);
+      return ctx.ledger.raiseDetected(f);
+    };
+
+    expect(await alertNoBlocker(ctx.db, now, fault)).toBe(0);
+    expect(raised).toEqual([]);
+
+    // 10 minutes later, the three holds that ended 10m ago are now past 15m; the mid-merge one still has mergedAt null.
+    const later = new Date(now.getTime() + 10 * 60_000);
+    expect(await alertNoBlocker(ctx.db, later, fault)).toBe(3);
+    expect(raised.map((r) => r.ticketId).sort()).toEqual([recentDep.id, dated.id, doneDep.id].sort());
+  });
+
+  it("reports minutes without a blocker rather than the whole Blocked stretch", async () => {
+    const now = new Date();
+    const before = (min: number) => new Date(now.getTime() - min * 60_000);
+    const mergedMin = NO_BLOCKER_ALERT_MIN + 7;
+    const datedMin = NO_BLOCKER_ALERT_MIN + 4;
+
+    const blocker = await mk("Finished blocker", { mergeCommit: "abc1234", mergedAt: before(mergedMin), systemState: "done", stateChangedAt: before(mergedMin) });
+    const dep = await mk("Long-blocked dependent", { number: 4001, systemState: "blocked", stateChangedAt: before(1000) });
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: dep.id, blockerTicketId: blocker.id, until: "merged" });
+
+    const dated = await mk("Long-blocked dated", { number: 4002, systemState: "blocked", stateChangedAt: before(600), blockedUntil: before(datedMin) });
+
+    const raised: DetectedFault[] = [];
+    const fault = async (f: DetectedFault) => {
+      raised.push(f);
+      return ctx.ledger.raiseDetected(f);
+    };
+
+    expect(await alertNoBlocker(ctx.db, now, fault)).toBe(2);
+    const depFault = raised.find((r) => r.ticketId === dep.id)!;
+    const datedFault = raised.find((r) => r.ticketId === dated.id)!;
+    expect(depFault.evidence).toContain(`APP-4001 "Long-blocked dependent" has been in Blocked for ${mergedMin} minutes with no blocker recorded`);
+    expect(datedFault.evidence).toContain(`APP-4002 "Long-blocked dated" has been in Blocked for ${datedMin} minutes with no blocker recorded`);
   });
 });
