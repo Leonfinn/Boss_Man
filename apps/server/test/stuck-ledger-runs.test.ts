@@ -532,19 +532,31 @@ describe("wake-held-long (criterion 6)", () => {
   });
 
   // BOS-4048: fixer(), joinKey() and afterRaise() read the live wake's hold, not the one stored when the row started.
-  it("a wake first seen in an update hold that has since ended does not route its fault to infra", async () => {
+  it("a wake first seen in an update hold that has since ended is treated as the hold it is now: CEO fixer, no update-wait fold", async () => {
     const infra = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Infra", template: "senior-infra" })).json() as { id: string };
-    const [w] = await hold({ statusReason: "wrap-up pending" });
+    // The same update wait as "a held update wake joins the open update-wait fault for the same hold": a chat wake is first
+    // seen under it (stored "wrap-up pending") and, past the update's own end, an update-wait-overdue fault opens.
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
+    const [w] = await hold({ reason: "owner_chat", statusReason: "wrap-up pending" });
     await ctx.built.ledger.pass();
-    // The update ends and the wake is now held for an unrelated reason.
+    // The update ends and the scheduler moves the wake to an unrelated hold before the overdue look.
+    for (const m of [16, 14, 34]) {
+      ctx.advance(m);
+      await ctx.built.ledger.pass();
+    }
     await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
-    ctx.advance(16);
+    ctx.advance(1);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCardsOf("wake-held-long");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("budget check failed");
     expect((cards[0]!.context as { fault?: { fixerAgentId?: string | null } }).fault?.fixerAgentId ?? null).not.toBe(infra.id);
     expect(cards[0]!.question).not.toContain("wrap-up pending");
+    // joinKey: the chat wake raises its own fault rather than folding into the open update-wait fault ("found 2 times").
+    expect(cards[0]!.question).not.toContain("found 2 times");
+    const updateFaults = (await ctx.faultCards()).filter((d) => d !== cards[0]);
+    const updateItems = ((updateFaults[0]?.context as { items?: Array<{ question: string }> })?.items ?? []).map((i) => i.question).join("\n");
+    expect(updateItems).not.toContain("has been held since 14:00");
   });
 
   it("the owner's chat status line names the hold as it stands now, not the one stored when the row started", async () => {
