@@ -274,14 +274,28 @@ export async function queueStartHold(db: Db, t: Pick<typeof tickets.$inferSelect
 }
 
 /**
+ * BOS-4062: only the agent's own limit, for any ticket (started before or not): the agent already has `limits.agent` tickets in
+ * progress, not counting `t`. Null when it has room, has no limit, or the ticket is urgent (it may go over, as a new start may).
+ * Read by a failed quick check's send-back, to choose Ready over In progress, and by `agentWipHold` for a ticket that send-back held.
+ */
+export async function agentLimitHold(db: Db, t: Pick<typeof tickets.$inferSelect, "id" | "assigneeAgentId" | "urgent">): Promise<WipHold | null> {
+  if (!t.assigneeAgentId || t.urgent) return null;
+  const limit = (await readWipLimits(db)).agent;
+  if (limit == null || (await agentWipCount(db, t.assigneeAgentId, t.id)) < limit) return null;
+  const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
+  return { limit, scope: "agent", reason: `Waiting: ${a?.name ?? "the agent"} is at the limit of ${limit} in-progress ticket${limit === 1 ? "" : "s"}; starts when one finishes.` };
+}
+
+/**
  * Whether a move of `t` into in_progress is a new start that the limit holds. Only backlog or ready tickets
- * are held, and never one that was in progress before. An urgent ticket may start one over (the caller
- * says so on the ticket).
+ * are held, and never one that was in progress before, except a ticket a failed quick check sent back to Ready because its agent was
+ * at the limit (`wipHeldAt` set, BOS-4062): it waits for the agent's limit alone, not for the merge line or a run. An urgent ticket may
+ * start one over (the caller says so on the ticket).
  */
 export async function agentWipHold(db: Db, t: typeof tickets.$inferSelect, opts: { by?: string | null } = {}): Promise<{ hold: WipHold | null; urgentOver: boolean }> {
   const none = { hold: null, urgentOver: false };
   if (!t.assigneeAgentId || (t.systemState !== "backlog" && t.systemState !== "ready")) return none;
-  if (await wasStarted(db, t.id)) return none;
+  if (await wasStarted(db, t.id)) return t.wipHeldAt ? { hold: await agentLimitHold(db, t), urgentOver: false } : none;
   const limits = await readWipLimits(db);
   let hold: WipHold | null = null;
   if (limits.agent != null) {
