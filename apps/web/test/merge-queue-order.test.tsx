@@ -99,7 +99,7 @@ describe("Quick checks tab order (BOS-3948)", () => {
     window.location.hash = "#/merge-queue/c1/checks";
     const queued = { id: "q1", ticketId: "tq", ref: "APP-71", title: "Queued check", kind: "quick", requestedBy: "Bungle", state: "waiting", position: 1, minutes: 3, fixesMain: false, heldBy: null, heldByMain: false };
     const running = { id: "r1", ticketId: "tr", ref: "APP-72", title: "Running check", kind: "quick", requestedBy: "Bungle", state: "running", position: null, minutes: 1, fixesMain: false, heldBy: null, heldByMain: false };
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => json(String(url).includes("check-queue") ? { slots: 5, running: 1, serverHost: "docker-01", rows: [queued, running] } : { ...base, running: [] })));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => json(String(url).includes("check-queue") ? { slots: 5, running: 1, serverHost: "docker-01", rows: [queued, running] } : { ...base, running: [], waiting: [] })));
     render(<MergeQueue companies={[company]} companyId="c1" />);
     await screen.findByText("Running check");
     const rows = [...document.querySelectorAll("article[data-check-state]")];
