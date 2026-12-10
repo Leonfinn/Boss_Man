@@ -21,7 +21,7 @@ lead: Every change an agent makes is reviewed by another agent, then checked and
 
 If the company has no senior developer, the CEO reviews instead. A ticket with no risk level counts as medium. High and critical work also runs the project's slower, fuller check before merging, and gets a security review, by the CEO unless you name someone else.
 
-The table is a starting point. In **Settings > Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
+The table is a starting point. In **Settings → Reviews**, you can change who approves the plan and who reviews the code at each level, and turn on extra reviews: **Security review**, **Infrastructure review** and **Adversarial review**. Each can name one agent or several. All the reviews a ticket needs must approve before it merges. To give one project its own rules, open it on the **Projects** page and use **Reviews for this project**.
 
 ## What a review checks
 
@@ -77,7 +77,7 @@ Each row in Waiting to merge has one state word:
 
 The row then says what is happening and who is acting. If a card holds the work, the row names the card and who raised it, with a link to open it.
 
-Work from background agents (slow, low-priority jobs; an agent counts as one when its job title includes "Background", such as a Background Developer) lets newer everyday work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings > Server and runner > Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
+Work from background agents (slow, low-priority jobs; an agent counts as one when its job title includes "Background", such as a Background Developer) lets newer everyday work merge first, then takes its place by when it joined. Its row says so, for example "background lane: newer ordinary work goes first for up to 40 min more". You set how long in **Background checks give way for**, in the **Checks** box under **Settings → Server and runner → Limits and checks**: 120 minutes by default, up to 1440. 0 means it always goes after ordinary work.
 
 ### The landing turn
 
@@ -87,7 +87,7 @@ While a passed change waits to land (to be added to main), other changes can rea
 
 A ticket waiting behind a turn says so in its history, for example: "Merge line: waiting behind another ticket's landing turn: "Fix the login page" has the landing turn; this merge pushes when it lands or the turn ends". If main changes its files meanwhile, it does not wait for the turn to end: it is built again and checked again at once, and its history says so. You do not need to do anything.
 
-Two settings in the **Checks** box under **Settings > Server and runner > Limits and checks** control this. Both are on by default:
+Two settings in the **Checks** box under **Settings → Server and runner → Limits and checks** control this. Both are on by default:
 
 - **Land passed merges when main moved elsewhere**: a passed change lands even though main moved, as long as main's newer changes touch none of its files and none of the project's files that list its parts, set up its build, set up GitHub's checks or change its database. GitHub's own automatic checks then run on the result on main. Turn it off to test every change again whenever main moves.
 - **Landing turn**: how many minutes a turn lasts, from 0 to 240 (60 by default). 0 turns landing turns off. Choose **Save landing turn**.
@@ -128,7 +128,7 @@ When nothing is queued, the tab says "No quick checks queued." and how many plac
 
 If a place to run a check is free but a queued check is not taking it, the tab says **Idle check capacity.** and which machine it is, which check and why. If it lasts 5 minutes, the CEO is told. If it lasts 30 minutes, Boss Man sends you a notification. A free place that is idle for a reason you already know about, such as a server update, is listed without the alert.
 
-The line at the top says how many are busy, for example "1 of 4 check slots busy, shared with merge checks" (the app calls each place a slot). Quick checks and merge checks take turns in the same places. You set the number under **Settings > Server and runner > Limits and checks**, in **Checks at once**. The tab is read-only.
+The line at the top says how many are busy, for example "1 of 4 check slots busy, shared with merge checks" (the app calls each place a slot). Quick checks and merge checks take turns in the same places. You set the number under **Settings → Server and runner → Limits and checks**, in **Checks at once**. The tab is read-only.
 
 How checks use your machine's memory and processor, and how to add a second machine for them, is in [Using checks and check workers](/guides/checks-and-check-workers#how-much-machine-power-checks-need).
 
