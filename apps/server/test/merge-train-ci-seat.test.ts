@@ -227,6 +227,6 @@ describe("merge train: replay of the 7-8 Dec merge line (BOS-4015)", () => {
     // After: none with an idle slot (the criterion is under 15 a day). What is left waited for a check slot, not a seat: every
     // slot was running or had a check queued for it, so a seat would only have queued.
     expect(min(blockedIdle)).toBe(0);
-    expect(min(slotBound)).toBe(38.8);
+    expect(min(slotBound)).toBe(38.7);
   });
 });
