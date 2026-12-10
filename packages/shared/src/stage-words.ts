@@ -90,6 +90,9 @@ function reviewStageWords(stage: ReviewStage): string {
   }
 }
 
+/** BOS-3711: the lowercase words for a card's Board lane (a label after a ticket reference: "BOS-10 (in review)"). */
+const laneCasual = (word: string): string => word.toLowerCase();
+
 /** The stage a review sub-stage stands for. */
 function reviewStageKind(stage: ReviewStage): TicketStageKind {
   switch (stage) {
@@ -156,4 +159,46 @@ export function ticketStage(t: StageInput, now: number = Date.now(), ref: (n: nu
 
   const stage = t.systemState as TicketStageKind;
   return { stage, words: stateWords(t.systemState, t.outcome), waitsOn: null };
+}
+
+/**
+ * BOS-3636 / BOS-3711: the lane a card is shown in on the Board, and its lowercase words. One rule for the Board's own
+ * lanes and every label that names a ticket's lane (a blocker's "waits on BOS-3246 (approved, waiting to merge)").
+ *
+ * It is built on the same words as ticketStage(), so a card's lane and its own page cannot disagree: waiting on the owner
+ * is "waiting for you"; approved work waiting to merge (merging now or held behind another) is "approved, waiting to merge".
+ */
+export type BoardLaneKey = "your_review" | "checking" | "merging" | "held" | "in_review" | "watching" | "blocked" | "backlog" | "ready" | "in_progress" | "done";
+export type BoardLane = { key: BoardLaneKey; words: string };
+export type BoardLaneInput = {
+  systemState: string;
+  /** The Board's review sub-lane: "checking", "merging", "held" or "awaiting_review" (BOS-1906, BOS-667, BOS-808). */
+  reviewStage?: ReviewStage | null;
+  /** Every ticket whose next step is the owner's sits in "Your review", whatever its column. */
+  waitingOnOwner?: boolean | null;
+};
+
+export function boardLane(t: BoardLaneInput): BoardLane {
+  if (t.waitingOnOwner) return { key: "your_review", words: "waiting for you" };
+  switch (t.systemState) {
+    case "review":
+      // Approved and only waiting to merge reads the same whether it is merging now or held on purpose behind another
+      // ticket's merge: to the owner both are approved and waiting to merge.
+      if (t.reviewStage === "checking") return { key: "checking", words: laneCasual(reviewStageWords("checking")) };
+      if (t.reviewStage === "merging" || t.reviewStage === "held") return { key: t.reviewStage, words: "approved, waiting to merge" };
+      return { key: "in_review", words: laneCasual(reviewStageWords("awaiting_review")) };
+    case "watching":
+      return { key: "watching", words: "merged, watching" };
+    case "backlog":
+      // Not started: the lane's own word for a ticket no one has picked up (BOS-3636).
+      return { key: "backlog", words: "not started" };
+    case "blocked":
+    case "in_progress":
+    case "ready":
+    case "done":
+      return { key: t.systemState, words: laneCasual(stateWords(t.systemState)) };
+    default:
+      // An unrecognised stored state has no lane words, so the label leaves it out than guess ("BOS-7", not "BOS-7 (parked)").
+      return { key: "backlog", words: "" };
+  }
 }

@@ -19,10 +19,10 @@ export function opencodeVacuumAlerts(deps: { alert: (input: AlertInput) => Promi
         from: "ceo",
         why: "a runner housekeeping problem: only the CEO or an infra engineer can look into it",
         question:
-          `The runner stopped the one-off compaction (VACUUM) of ${which} (${gb(cut.bytes)}) after ${minutes} min, because it held every new OpenCode run for that long. ` +
-          `OpenCode runs are going again, and SQLite undid the half-done compaction, so no data is lost; old sessions are still deleted, but the file doesn't shrink. ` +
-          `The runner tries again in a day. If this card comes back, ask an infra engineer to check the runner's disk speed and free space (the runner log says which database), ` +
-          `or turn the session clean-up off with BOSSMAN_OPENCODE_SESSION_DAYS=0.`,
+          `The runner's clean-up of old OpenCode history ran too long and was stopped. It was shrinking ${which} (${gb(cut.bytes)}) and had held every new OpenCode run for ${minutes} min. ` +
+          `Nothing is lost: OpenCode runs are going again, the half-done clean-up was undone, and old sessions are still removed, but the file doesn't shrink yet. ` +
+          `The runner tries again tomorrow. If this card comes back, the runner's disk is probably slow or nearly full: look at Settings → Server and runner → Runner. ` +
+          `To turn the clean-up off instead, set BOSSMAN_OPENCODE_SESSION_DAYS=0.`,
         dedupeKey: `opencode-vacuum:${runner.id}:${at.toISOString().slice(0, 10)}`,
       });
     },

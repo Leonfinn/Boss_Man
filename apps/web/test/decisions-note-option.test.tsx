@@ -51,7 +51,7 @@ function stub() {
   return { answers };
 }
 
-const pasted = () => screen.getByRole("button", { name: `${PASTED}, recommended` }) as HTMLButtonElement;
+const pasted = () => screen.getByRole("button", { name: `${PASTED} Recommended` }) as HTMLButtonElement;
 
 describe("an option that needs a note (BOS-2798, DR-078)", () => {
   it("shows the box above the buttons, named for the option, and keeps the option disabled while the note is blank", () => {
@@ -95,7 +95,7 @@ describe("an option that needs a note (BOS-2798, DR-078)", () => {
     const todo = card({ options: ["Done, output in my note", "A step failed"], recommendedOption: "Done, output in my note", context: { type: "owner_todo", steps: ["Run df -h on the host."], noteOptions: ["Done, output in my note"] } });
     render(<Decisions decisions={[todo]} companies={[company]} loaded agentsWorking={0} onAnswered={vi.fn()} />);
     const box = screen.getByLabelText(/^Paste your output here for "Done, output in my note"/);
-    const done = screen.getByRole("button", { name: "Done, output in my note, recommended" }) as HTMLButtonElement;
+    const done = screen.getByRole("button", { name: "Done, output in my note Recommended" }) as HTMLButtonElement;
     expect(box.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(done.disabled).toBe(true);
     expect(screen.queryByLabelText(/^What went wrong/)).toBeNull();

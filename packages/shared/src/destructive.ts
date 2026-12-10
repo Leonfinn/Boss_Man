@@ -365,23 +365,45 @@ const plainWords = (texts: string[]): Word[] => texts.map((text) => ({ text, dyn
 const ROOT_NAME = "(?:BOSSMAN_SCRATCH|TMPDIR)";
 const PLAIN_PATH = "[\\w./@+-]*";
 const SAFE_ROOT_PATH = new RegExp(`^(?:\\$${ROOT_NAME}(?![\\w])|\\$\\{${ROOT_NAME}(?::-/${PLAIN_PATH})?\\})/${PLAIN_PATH}$`);
+/** BOS-4027: `$BOSSMAN_SCRATCH/<path>` only (not `$TMPDIR` or any other variable), for program word and `tar -C`. */
+const SAFE_SCRATCH_PATH = new RegExp(`^(?:\\$BOSSMAN_SCRATCH(?![\\w])|\\$\\{BOSSMAN_SCRATCH(?::-(/${PLAIN_PATH}))?\\})/(${PLAIN_PATH})$`);
 /** A read of one of the two variables, whole: $NAME, ${NAME} or ${NAME:-/abs}. */
 const ROOT_READ = new RegExp(`\\$${ROOT_NAME}(?![\\w])|\\$\\{${ROOT_NAME}(?::-/${PLAIN_PATH})?\\}`, "g");
 // Builtins and wrappers that can set, bind or unset a variable, or build a name or command from text.
 const BINDERS = new Set("export declare typeset readonly local read printf mapfile readarray getopts unset let env command builtin set eval exec source . for select".split(" "));
 
 /**
- * False when the command could change BOSSMAN_SCRATCH or TMPDIR before the words that use them are expanded, so
- * `$TMPDIR/x` could mean something else. Read on the command's text with quotes and escapes taken out, so it also
- * covers scripts passed to `bash -c` and anything nested. The only change allowed is a plain prefix assignment
- * to an expression built from those variables, a literal absolute path and plain path characters
- * (`TMPDIR=${BOSSMAN_SCRATCH:-/tmp}/t`). Anything it can't be sure of counts as a change (fails closed).
+ * True when a word is `$BOSSMAN_SCRATCH/<path>` (or `${BOSSMAN_SCRATCH}` / `${BOSSMAN_SCRATCH:-/abs}`) with a
+ * non-empty tail and no `..` segment (BOS-4027). Programs disallow a trailing `/` or `.` basename; `tar -C` allows a
+ * trailing `/` on a named folder.
+ */
+function safeScratchPath(text: string, allowTrailingSlash = false): boolean {
+  const m = SAFE_SCRATCH_PATH.exec(text);
+  if (!m) return false;
+  const def = m[1] ?? "";
+  const tail = m[2]!;
+  if (!tail || (!allowTrailingSlash && tail.endsWith("/"))) return false;
+  if (!tail.replace(/\/+$/, "")) return false;
+  if (def.split("/").includes("..") || tail.split("/").includes("..")) return false;
+  if (!allowTrailingSlash && tail.split("/").pop() === ".") return false;
+  return true;
+}
+
+/**
+ * False when the command could change BOSSMAN_SCRATCH, TMPDIR or IFS before the words that use them are expanded, so
+ * `$TMPDIR/x` or `$BOSSMAN_SCRATCH/x` could mean something else or split on a hyphen in a ticket UUID. Read on the
+ * command's text with quotes and escapes taken out, so it also covers scripts passed to `bash -c` and anything nested.
+ * For `roots` (BOS-1454), the only change allowed is a plain prefix assignment to an expression built from those
+ * variables, a literal absolute path and plain path characters (`TMPDIR=${BOSSMAN_SCRATCH:-/tmp}/t`).
+ * For `scratch` (BOS-4027: first word, `tar -C`), BOSSMAN_SCRATCH may not be reassigned at all. Anything unsure fails closed.
  * Accepted limit: a file the command sources could set them; a script file isn't read at all, by design.
  */
-function rootsKept(text: string): boolean {
+function rootsKept(text: string): { roots: boolean; scratch: boolean } {
   // $'…' and $"…" hide characters of a name behind escapes Boss Man doesn't decode.
-  if (/\$['"]/.test(text)) return false;
+  if (/\$['"]/.test(text)) return { roots: false, scratch: false };
   const t = text.replace(/[\\'"]/g, "").replace(ROOT_READ, "\u0001");
+  // Changing IFS can split an unquoted $BOSSMAN_SCRATCH or $TMPDIR (e.g. on a UUID hyphen) into a `-…` option.
+  if (/\bIFS\b/.test(t)) return { roots: false, scratch: false };
   const name = new RegExp(ROOT_NAME);
   const safeValue = new RegExp(`^${ROOT_NAME}=[\\u0001/][\\w./@+\\u0001-]*$`);
   for (const seg of t.split(/[;&|\n(){}`]/)) {
@@ -390,20 +412,20 @@ function rootsKept(text: string): boolean {
     // Prefix assignments: only the safe expression may name one of the two.
     while (i < ws.length && /^[^\s=]*=/.test(ws[i]!)) {
       const w = ws[i]!;
-      if (/[$`]/.test(w.slice(0, w.indexOf("=")))) return false; // a name built when it runs
-      if (name.test(w) && !safeValue.test(w)) return false;
+      if (/[$`]/.test(w.slice(0, w.indexOf("=")))) return { roots: false, scratch: false }; // a name built when it runs
+      if (name.test(w) && !safeValue.test(w)) return { roots: false, scratch: false };
       i++;
     }
     const rest = ws.slice(i);
     // A command word that is itself an expansion (other than a read of the two) could be export or declare.
-    if (rest.length > 1 && /^[$`]/.test(rest[0]!)) return false;
+    if (rest.length > 1 && /^[$`]/.test(rest[0]!)) return { roots: false, scratch: false };
     const binds = rest.some((w) => BINDERS.has(w));
     for (const w of rest) {
-      if (name.test(w)) return false; // named other than as a read, outside the safe prefix form
-      if (binds && /[$`]/.test(w.replace(/\u0001/g, ""))) return false;
+      if (name.test(w)) return { roots: false, scratch: false }; // named other than as a read, outside the safe prefix form
+      if (binds && /[$`]/.test(w.replace(/\u0001/g, ""))) return { roots: false, scratch: false };
     }
   }
-  return true;
+  return { roots: true, scratch: !/\bBOSSMAN_SCRATCH\b/.test(t) };
 }
 
 /** True when a word before the program's first plain operand may turn into an option, so whether it runs inline code (bash -c, python -c) is only known when it runs. */
@@ -483,6 +505,15 @@ const SCRIPT_OPTION: Record<string, (args: Word[]) => Word[]> = {
 };
 // ssh's options that take a value; the words after the host are a command for the remote shell.
 const SSH_VALUED = "-B -b -c -D -E -e -F -I -i -J -L -l -m -O -o -p -Q -R -S -W -w".split(" ");
+// docker's global options that take a value, and nerdctl's (which add its own); the word after one isn't the subcommand.
+const DOCKER_VALUED = ["-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"];
+const NERDCTL_VALUED = [...DOCKER_VALUED, "-n", "--namespace", "-a", "--address", "--data-root", "--cgroup-manager", "--cni-path", "--cni-netconfpath", "--snapshotter", "--storage-driver", "--hosts-dir", "--host-gateway-ip", "--bridge-ip"];
+// Container tools that run a command with `exec` (lxc/incus: `lxc exec c -- cmd`) and their global options with a value.
+const EXEC_TOOLS: Record<string, string[]> = {
+  lxc: ["--project"],
+  incus: ["--project"],
+  crictl: ["-r", "--runtime-endpoint", "-i", "--image-endpoint", "-t", "--timeout", "-c", "--config"],
+};
 // Global options that take a value, so the word after them isn't the subcommand.
 const KUBE_VALUED = ["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "-s", "--server", "--user", "--token", "-l", "--selector", "-o", "--output", "-c", "--container", "-f", "--filename"];
 const AWS_VALUED = ["--profile", "--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle", "--cli-read-timeout", "--cli-connect-timeout"];
@@ -677,8 +708,23 @@ export function commandRisks(command: string | string[]): Risk[] {
   try {
     const whole = typeof command === "string" ? command : command.join(" ");
     const top = typeof command === "string" ? parse(command) : { cmds: [{ words: plainWords(command), stdin: [], piped: false, nested: false }], unparsed: false };
-    // BOS-1454: false when the command could change $BOSSMAN_SCRATCH or $TMPDIR, or can't be read.
-    const roots = !top.unparsed && rootsKept(whole);
+    // BOS-1454 / BOS-4027: false when the command could change $BOSSMAN_SCRATCH, $TMPDIR or $IFS, or can't be read.
+    const kept = top.unparsed ? { roots: false, scratch: false } : rootsKept(whole);
+    let roots = kept.roots;
+    let scratch = kept.scratch;
+    const rootName = new RegExp(ROOT_NAME);
+    const safeRootAssign = new RegExp(`^${ROOT_NAME}=[\\u0001/][\\w./@+\\u0001-]*$`);
+    // Also check parsed words (where quoted or escaped spaces stay inside one word) so
+    // `TMPDIR="/tmp/a -e "` or `BOSSMAN_SCRATCH="/tmp/a --delete "` cannot sneak spaces past the quote-stripped scan.
+    const checkRootAssigns = (cmds: Cmd[]) => {
+      for (const c of cmds) {
+        for (const w of c.words) {
+          const v = w.text.replace(ROOT_READ, "\u0001");
+          if (rootName.test(v) && !safeRootAssign.test(v)) roots = scratch = false;
+        }
+      }
+    };
+    checkRootAssigns(top.cmds);
     const flat = top.cmds.flatMap((c) => [...c.words, ...c.stdin].map((w) => w.text)).join(" ");
     if (top.unparsed) risks.push({ kind: "destroys", why: "Boss Man couldn't read this command", text: whole, plain: false });
     // Words judged inside containers, where every position is tried: a cap keeps nested `docker exec` cheap.
@@ -703,6 +749,7 @@ export function commandRisks(command: string | string[]): Risk[] {
       const p = parse(script);
       if (p.unparsed) add("destroys", "Boss Man couldn't read a script it runs", plainWords([script]), false);
       collectEnv(p.cmds);
+      checkRootAssigns(p.cmds);
       for (const c of p.cmds) judge({ ...c, nested: true, elsewhere }, depth, false);
     };
 
@@ -729,7 +776,9 @@ export function commandRisks(command: string | string[]): Risk[] {
         const all = w;
         const plain = !cmd.nested && !wrapped && !bulk && all.every((x) => !x.dynamic && !x.quoted);
         const destroys = (why: string) => add("destroys", why, all, plain);
-        if (first.dynamic) return destroys("runs a program whose name is only known when it runs");
+        // BOS-4027: $BOSSMAN_SCRATCH/<file> as the program runs a file in the ticket's scratch folder; still judge its basename below.
+        const trustedScratchProgram = scratch && !cmd.elsewhere && safeScratchPath(first.text);
+        if (first.dynamic && !trustedScratchProgram) return destroys("runs a program whose name is only known when it runs");
         const prog = first.text.split("/").pop()!;
         const args = w.slice(1);
 
@@ -765,7 +814,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           containerWords += words.length;
           if (depth >= MAX_DEPTH || containerWords > 2000) return destroys("too many commands inside containers to read");
           words.forEach((x, i) => {
-            if (x.dynamic && (i === 0 || words[i - 1]!.text.startsWith("-"))) return;
+            // After `--` no word is an option's value: `kubectl exec p -- $X` runs $X (BOS-4034).
+            if (x.dynamic && (i === 0 || (words[i - 1]!.text.startsWith("-") && words[i - 1]!.text !== "--"))) return;
             judge({ ...cmd, words: words.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
           });
         };
@@ -794,7 +844,8 @@ export function commandRisks(command: string | string[]): Risk[] {
           // the program can't be told: judge every position as elsewhere, like docker exec (BOS-571).
           const rest = afterOptions(args);
           rest.forEach((x, i) => {
-            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-"))) return;
+            // After `--` no word is an option's value: `bwrap --ro-bind / / -- $X` runs $X (BOS-4034).
+            if (x.text.startsWith("-") || (x.dynamic && i > 0 && rest[i - 1]!.text.startsWith("-") && rest[i - 1]!.text !== "--")) return;
             judge({ ...cmd, words: rest.slice(i), nested: true, elsewhere: true }, depth + 1, bulk);
           });
           return;
@@ -928,8 +979,19 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (args.some((a, i) => rm(a.text) || execAction(a.text) || execActionNext(i))) return destroys("deletes files or runs a command while it archives (tar --delete)");
           // A word only known when it runs could be that option, unless it is the value of -f or -C (tar czf "$OUT" dir).
           const valued = (i: number) => i > 0 && (/^(-[a-zA-Z]*[fC]|--file|--directory)$/.test(args[i - 1]!.text) || (i === 1 && /^[a-zA-Z]*f$/.test(args[0]!.text)));
+          // BOS-4027: an unquoted $BOSSMAN_SCRATCH/<dir> as the value of -C/--directory expands to one absolute path
+          // with no spaces (the runner sets BOSSMAN_SCRATCH, and `scratch` guarantees it wasn't changed or IFS-split).
+          const scratchDirArg = (a: Word, i: number): boolean => {
+            if (!scratch || cmd.elsewhere || a.many || args.slice(0, i).some((x) => x.text === "--")) return false;
+            const prev = i > 0 ? args[i - 1]!.text : "";
+            const afterC = (/^-[xctruvzjJpkmhoOwalPSUW]*C$/.test(prev) || prev === "--directory") && !valued(i - 1);
+            if (afterC && safeScratchPath(a.text, true)) return true;
+            if (a.text.startsWith("--directory=") && safeScratchPath(a.text.slice(12), true)) return true;
+            const joinedC = /^-[xctruvzjJpkmhoOwalPSUW]*C(.+)$/.exec(a.text);
+            return !!joinedC && safeScratchPath(joinedC[1]!, true);
+          };
           if ((args[0] && bundled(args[0].text)) || args.some((a) => run(a.text) || dashed(a.text))) return destroys("runs a command while it archives (tar --to-command)");
-          if (args.some((a, i) => mayBeOption(a) && !(valued(i) && !a.split && !a.many))) return destroys("tar with an option only known when it runs");
+          if (args.some((a, i) => mayBeOption(a) && !(valued(i) && !a.split && !a.many) && !scratchDirArg(a, i))) return destroys("tar with an option only known when it runs");
           return;
         }
         if (prog === "zip") {
@@ -1146,8 +1208,9 @@ export function commandRisks(command: string | string[]): Risk[] {
           }
           return;
         }
-        if (prog === "docker" || prog === "podman") {
-          const rest = afterOptions(args, ["-H", "--host", "--context", "-c", "--config", "-l", "--log-level"]);
+        // nerdctl and finch take docker's commands: same checks, plus nerdctl's own global options with a value (BOS-4034).
+        if (prog === "docker" || prog === "podman" || prog === "nerdctl" || prog === "finch") {
+          const rest = afterOptions(args, prog === "nerdctl" || prog === "finch" ? NERDCTL_VALUED : DOCKER_VALUED);
           const [a, b] = [rest[0]?.text, afterOptions(rest.slice(1))[0]?.text];
           const group = /^(system|volume|container|image|network|builder)$/.test(a ?? "");
           if (rest[0]?.dynamic || (group && afterOptions(rest.slice(1))[0]?.dynamic)) return destroys(`runs a ${prog} command only known when it runs`);
@@ -1160,17 +1223,38 @@ export function commandRisks(command: string | string[]): Risk[] {
           return;
         }
         if (prog === "docker-compose" || prog === "podman-compose") return compose(args, prog);
-        if (prog === "kubectl") {
+        // oc is OpenShift's kubectl: the same verbs, plus `oc rsh pod cmd` (BOS-4034).
+        if (prog === "kubectl" || prog === "oc") {
           const cmdWords = afterOptions(args, KUBE_VALUED);
-          if (cmdWords[0]?.dynamic) return destroys("runs a kubectl command only known when it runs");
-          const at = args.findIndex((a) => a.text === "exec" || a.text === "delete");
-          if (args[at]?.text === "delete") return destroys("deletes cluster resources (kubectl delete)");
+          if (cmdWords[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          const at = args.findIndex((a) => a.text === "exec" || a.text === "delete" || (prog === "oc" && a.text === "rsh"));
+          if (args[at]?.text === "delete") return destroys(`deletes cluster resources (${prog} delete)`);
           // BOS-571: --prune deletes what the manifests no longer list; replace --force deletes and recreates an object.
           const verb = cmdWords[0]?.text;
           if (verb === "apply" && args.some((a) => longOf(a.text, ["prune"]) || a.text.startsWith("--prune-"))) return destroys("deletes resources missing from the manifests (kubectl apply --prune)");
           if (verb === "replace" && args.some((a) => longOf(a.text, ["force"]))) return destroys("deletes and recreates a resource (kubectl replace --force)");
-          // kubectl exec runs a command in a pod: see `inside` above.
+          // kubectl exec runs a command in a pod: see `inside` above. So do the other verbs that take a command after
+          // `--` (debug, run, create job): the words from the first `--` on are judged the same way (BOS-4034).
           if (at >= 0) inside(args.slice(at + 1));
+          else {
+            const dash = args.findIndex((a) => a.text === "--");
+            if (dash >= 0) inside(args.slice(dash));
+          }
+          return;
+        }
+        // lxc/incus/crictl `exec`, and lxc-attach/lxc-execute (`lxc-attach -n c -- cmd`): the command runs in the
+        // container, judged with `inside` like docker exec (BOS-4034).
+        if (Object.hasOwn(EXEC_TOOLS, prog)) {
+          if (afterOptions(args, EXEC_TOOLS[prog])[0]?.dynamic) return destroys(`runs a ${prog} command only known when it runs`);
+          const at = args.findIndex((a) => a.text === "exec");
+          if (at >= 0) inside(args.slice(at + 1));
+          return;
+        }
+        if (prog === "lxc-attach" || prog === "lxc-execute") {
+          // `--` is optional when the command has no options of its own (`lxc-attach -n c $X`), so without it the
+          // whole argument list is judged the same way (-n's value is passed over like any option's value).
+          const dash = args.findIndex((a) => a.text === "--");
+          inside(dash >= 0 ? args.slice(dash) : args);
           return;
         }
         // Other tools that sync a folder to cloud storage and delete what the source lacks (BOS-1064).

@@ -60,15 +60,17 @@ function parseList(lines, ctx) {
   return ordered ? `<ol class="g-steps">${li.join("")}</ol>` : `<ul class="g-list">${li.join("")}</ul>`;
 }
 
-function parseTable(lines, ctx) {
+function parseTable(lines, ctx, regionLabel) {
   const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
   const head = cells(lines[0]);
   if (!/^[\s|:-]+$/.test(lines[1] ?? "")) throw new Error(`${ctx.name}: table without a separator row`);
   const body = lines.slice(2).map(cells);
   for (const r of body) if (r.length !== head.length) throw new Error(`${ctx.name}: table row has ${r.length} cells, expected ${head.length}: ${r.join(" | ")}`);
-  const th = head.map((c) => `<th scope="col">${inline(c, ctx)}</th>`).join("");
+  const th = head
+    .map((c, i) => (c ? `<th scope="col">${inline(c, ctx)}</th>` : `<th scope="col"><span class="sr-only">Column ${i + 1}</span></th>`))
+    .join("");
   const tr = body.map((r) => `<tr>${r.map((c) => `<td>${inline(c, ctx)}</td>`).join("")}</tr>`).join("");
-  return `<div class="g-table" tabindex="0" role="region" aria-label="Table, scrolls sideways on a small screen"><table><thead><tr>${th}</tr></thead><tbody>${tr}</tbody></table></div>`;
+  return `<div class="g-table" tabindex="0" role="region" aria-label="${escapeHtml(regionLabel)}"><table><caption class="sr-only">${escapeHtml(regionLabel)}</caption><thead><tr>${th}</tr></thead><tbody>${tr}</tbody></table></div>`;
 }
 
 /** Returns { html, headings: [{id, text}] } where headings are the page's h2s. */
@@ -83,6 +85,18 @@ export function renderMarkdown(source, ctx) {
     ids.add(id);
     return id;
   };
+  // A page has one region and one note per landmark role, so each table and each note needs its own name. Names come
+  // from the nearest ## heading above them, and a second one under the same heading is numbered ("… (2)").
+  let section = "";
+  const named = new Map();
+  const uniqueName = (kind, text) => {
+    const base = text ? `${text} — ${kind}` : kind;
+    const n = (named.get(base) ?? 0) + 1;
+    named.set(base, n);
+    return n === 1 ? base : `${base} (${n})`;
+  };
+  // An aria-label is plain text: drop any inline markup a heading or code label carries.
+  const plain = (text) => text.replace(/<[^>]*>/g, "");
 
   function blocks(lines) {
     const out = [];
@@ -99,7 +113,8 @@ export function renderMarkdown(source, ctx) {
         if (i >= lines.length) throw new Error(`${ctx.name}: a code block is never closed`);
         i++;
         const label = fence[2] ? `<p class="g-code-label">${inline(fence[2], ctx)}</p>` : "";
-        out.push(`<div class="g-code">${label}<pre><code>${escapeHtml(body.join("\n"))}</code></pre><button type="button" class="copy" data-copy>Copy</button></div>`);
+        const name = uniqueName("code", plain(fence[2] ? inline(fence[2], ctx) : section));
+        out.push(`<div class="g-code">${label}<pre tabindex="0" role="region" aria-label="${escapeHtml(name)}"><code>${escapeHtml(body.join("\n"))}</code></pre><button type="button" class="copy" data-copy aria-label="Copy: ${escapeHtml(name)}">Copy</button></div>`);
         continue;
       }
 
@@ -111,7 +126,7 @@ export function renderMarkdown(source, ctx) {
         if (i >= lines.length) throw new Error(`${ctx.name}: a ::: box is never closed`);
         i++;
         const html = blocks(inner);
-        if (box[1] === "note") out.push(`<aside class="note">${box[2] ? `<h2>${inline(box[2], ctx)}</h2>` : ""}${html}</aside>`);
+        if (box[1] === "note") out.push(`<aside class="note" aria-label="${escapeHtml(uniqueName("note", plain(box[2] ? inline(box[2], ctx) : section)))}">${box[2] ? `<h2>${inline(box[2], ctx)}</h2>` : ""}${html}</aside>`);
         else if (box[1] === "worked") out.push(`<div class="check"><span class="tick" aria-hidden="true">✓</span><div><p><strong>It worked if</strong></p>${html}</div></div>`);
         else throw new Error(`${ctx.name}: unknown box "${box[1]}"`);
         continue;
@@ -121,7 +136,10 @@ export function renderMarkdown(source, ctx) {
       if (h) {
         const text = h[2].trim();
         const id = uid(text);
-        if (h[1] === "##") headings.push({ id, text });
+        if (h[1] === "##") {
+          headings.push({ id, text });
+          section = text.replace(/<[^>]*>/g, "");
+        }
         const tag = h[1].length;
         out.push(`<h${tag} id="${id}">${inline(text, ctx)}</h${tag}>`);
         i++;
@@ -145,7 +163,7 @@ export function renderMarkdown(source, ctx) {
       if (/^\|/.test(line)) {
         const rows = [];
         while (i < lines.length && /^\|/.test(lines[i])) rows.push(lines[i++]);
-        out.push(parseTable(rows, ctx));
+        out.push(parseTable(rows, ctx, uniqueName("table", section)));
         continue;
       }
 

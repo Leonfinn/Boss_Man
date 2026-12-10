@@ -30,7 +30,7 @@ These are the default times. You can change each one.
 
 The Scrum Master can only do a few things: nudge an agent, give unassigned work to someone, wake an agent again, chase a review, put a flag off for a while, pass the problem to the CEO, or ask you. It cannot do the work itself.
 
-Every action is listed under **Activity > Scrum Master log**, with the reason, and can be undone.
+Every action is listed under **Activity → Scrum Master log**, with the reason, and can be undone.
 
 ## When it asks you
 
@@ -40,8 +40,8 @@ Every action is listed under **Activity > Scrum Master log**, with the reason, a
 
 ## Set it up
 
-1. Hire a Scrum Master: open **Team > Agents**, choose **Hire** and start from the **Scrum Master** role.
-2. Open **Settings > Watchdog**.
+1. Hire a Scrum Master: open **Team → Agents**, choose **Hire** and start from the **Scrum Master** role.
+2. Open **Settings → Watchdog**.
 3. Under **Scrum Master**, pick the agent you hired, and choose **Save**.
 4. If the line under the heading says **Off.**, choose **Switch on**.
 

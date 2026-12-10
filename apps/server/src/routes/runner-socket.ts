@@ -100,6 +100,12 @@ export async function runnerSocketRoutes(
               if (msg.liveRuns) runners.reconcileLater(runner, msg.liveRuns);
               if (msg.pending?.length) await runners.resumed(runner, msg.pending).catch((err) => app.log.error({ err, runnerId: runner.id, companyId: runner.companyId }, "re-sending verdicts failed"));
               await opts.checks?.onHello(runner.id, msg.checkJobs, msg.checkSlots).catch((err) => app.log.error({ err, runnerId: runner.id }, "check queue hello failed"));
+              // BOS-4031: touch() and lastSeq() read the database; a timeout there must not end the process
+              // (every runner says hello again after an outage). The link is closed instead, as a failed event
+              // does, so the runner reconnects and says hello again once the database answers.
+            }).catch((err) => {
+              app.log.error({ err, runnerId: runner.id, companyId: runner.companyId }, "runner hello failed");
+              socket.close(1011, "hello failed");
             });
             return;
           case "event":

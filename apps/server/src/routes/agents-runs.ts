@@ -64,7 +64,12 @@ export function agentRunsRoutes(
     if (err instanceof AgentError) {
       // A move from a plan to pay-as-you-go comes back as its own code, so the page asks the owner to confirm (BOS-3335).
       const payg = /^confirm_payg:(.*)$/s.exec(err.message);
-      if (payg) return reply.code(409).send({ error: "confirm_payg", ...(JSON.parse(payg[1]!) as object) });
+      if (payg) {
+        const { from, to } = JSON.parse(payg[1]!) as { from: string; to: string };
+        // The page's own check normally asks first; this sentence is what shows when the two disagree (BOS-3641).
+        const message = `This moves the agent from the plan ${from} to ${to}, which is paid for per use. Save again to confirm.`;
+        return reply.code(409).send({ error: "confirm_payg", message, from, to });
+      }
       return reply.code(err.status).send({ error: "agent", message: err.message });
     }
     throw err;

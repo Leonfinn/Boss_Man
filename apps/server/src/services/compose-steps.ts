@@ -113,7 +113,7 @@ export function composeFindings(steps: readonly ComposeStep[], facts: ComposeFac
 
     // R31a: the filled `{{host.compose.cmd}}` after the card changed COMPOSE_FILE.
     if (editedAt && facts.cmd && facts.files.length && s.code.some((c) => c.includes(facts.cmd!))) {
-      say(step, "R31", `R31a: uses {{host.compose.cmd}} after step ${editedAt} changes COMPOSE_FILE, but that command lists the compose files from the host's last report, without the change. Use \`cd {{host.paths.src}} && docker compose …\`, which reads COMPOSE_FILE from .env`);
+      say(step, "R31", `uses {{host.compose.cmd}} after step ${editedAt} changes COMPOSE_FILE, but that command lists the compose files from the host's last report, without the change. Use \`cd {{host.paths.src}} && docker compose …\`, which reads COMPOSE_FILE from .env`);
     }
     // R31a: a -f file the host didn't report and no step up to here adds.
     if (facts.files.length) {
@@ -121,7 +121,7 @@ export function composeFindings(steps: readonly ComposeStep[], facts: ComposeFac
         for (const f of c.files) {
           if (!YAML_FILE.test(norm(f))) continue;
           if (facts.files.some((r) => sameFile(r, f)) || added.some((a) => sameFile(a, f))) continue;
-          say(step, "R31", `R31a: names the compose file ${norm(f)}, which the host doesn't list in its compose files (${facts.files.join(", ")}) and no earlier step adds. Add it to COMPOSE_FILE in an earlier step, or use a file the host reports`);
+          say(step, "R31", `names the compose file ${norm(f)}, which the host doesn't list in its compose files (${facts.files.join(", ")}) and no earlier step adds. Add it to COMPOSE_FILE in an earlier step, or use a file the host reports`);
         }
     }
 
@@ -130,10 +130,10 @@ export function composeFindings(steps: readonly ComposeStep[], facts: ComposeFac
       const services = servicesIn(c.args);
       // R31b
       if ((c.sub === "up" || c.sub === "start") && !services.length)
-        say(step, "R31", `R31b: runs \`docker compose ${c.sub}\` with no service named. On a blue/green host that starts every service, including the standby colour. Name the service you mean (for example \`up -d --no-deps <service>\`)`);
+        say(step, "R31", `runs \`docker compose ${c.sub}\` with no service named. On a blue/green host that starts every service, including the copy that is not live. Name the service you mean (for example \`up -d --no-deps <service>\`)`);
       // R31d
       if ((c.sub === "restart" || c.sub === "up" || c.sub === "start") && services.includes("server"))
-        say(step, "R31", `R31d: runs \`docker compose ${c.sub} server\`, but on a blue/green host the service "server" is parked in a profile, so this does nothing or fails. The live colour is served through the proxy under the name "server"; restart the proxy, or the colour the host reports as live`);
+        say(step, "R31", `runs \`docker compose ${c.sub} server\`, but on a blue/green host the service "server" is parked in a profile, so this does nothing or fails. The live copy is served through the proxy under the name "server"; restart the proxy, or the service of the live copy (server-blue or server-green, whichever the host reports as live)`);
     }
 
     // R31c, in a command run now: the live colour must be known, and it must not be the standby.
@@ -144,16 +144,16 @@ export function composeFindings(steps: readonly ComposeStep[], facts: ComposeFac
           for (const m of w.matchAll(COLOUR)) {
             const colour = m[1]!;
             if (!/blue|green/.test(facts.liveColour)) {
-              say(step, "R31", `R31c: names ${m[0]}, but the host hasn't reported which colour is live, so this may be the standby. Name the service "server" (the proxy's alias), or wait for the host's report`);
+              say(step, "R31", `names ${m[0]}, but the host hasn't reported which copy is live, so this may be the copy that is not live. Name the service "server" (the proxy's alias), or wait for the host's report`);
             } else if (!facts.liveColour.includes(colour)) {
-              say(step, "R31", `R31c: names ${m[0]}, the standby colour (the live one is ${facts.liveColour}). Starting or changing the standby is the deploy's job, not a card's`);
+              say(step, "R31", `names ${m[0]}, the copy that is not live (the live one is ${facts.liveColour}). Starting or changing the copy that is not live is the deploy's job, not a card's`);
             }
           }
         }
       }
     }
     // R31c, in a value that lasts: the live colour flips at the next deploy, so a URL, a .env line or a bookmark naming one breaks.
-    const lasting = (m: string) => say(step, "R31", `R31c: puts ${m} in a value that lasts (a URL, a .env line, a tunnel or bookmark). The live colour changes at the next deploy; use "server", the proxy's alias, which always reaches the live one`);
+    const lasting = (m: string) => say(step, "R31", `puts ${m} in a value that lasts (a URL, a .env line, a tunnel or bookmark). Which copy is live changes at the next deploy; use "server", the proxy's alias, which always reaches the live one`);
     for (const m of text.matchAll(/(?:[a-z][a-z0-9+.-]*:\/\/|=\s*['"]?)[^\s'"]*?(server-(?:blue|green)(?:-front)?)\b/gi)) lasting(m[1]!);
     for (const m of text.matchAll(/\bserver-(?:blue|green)(?:-front)?:\d+/gi)) lasting(m[0].replace(/:\d+$/, ""));
     for (const m of s.prose.matchAll(COLOUR)) if (LASTING_PROSE.test(s.prose)) lasting(m[0]);

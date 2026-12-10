@@ -1,0 +1,21 @@
+{
+  "_comment": "Measured from the video files by scripts/media-facts.mjs, never typed from memory (BOS-3694). The site build reads the full video's length here for its label, and apps/site/test/promo-facts.test.ts fails when a number here differs from the file. Regenerate rather than edit by hand: node scripts/media-facts.mjs <FILE> --json --no-ffprobe, then copy the numbers.",
+  "full": {
+    "file": "apps/site/public/img/promo-full.mp4",
+    "bytes": 2411543,
+    "seconds": 63.136,
+    "width": 1920,
+    "height": 1080,
+    "fps": 29.999195672304523,
+    "hasAudio": false
+  },
+  "loop": {
+    "file": "apps/site/public/img/promo-loop.mp4",
+    "bytes": 60677,
+    "seconds": 10,
+    "width": 720,
+    "height": 406,
+    "fps": 15,
+    "hasAudio": false
+  }
+}
