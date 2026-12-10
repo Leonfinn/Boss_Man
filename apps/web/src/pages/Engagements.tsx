@@ -181,7 +181,7 @@ export function Engagements() {
               : "No engagements with this status.")}
         </p>
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Engagements">
           <table>
             <thead>
               <tr>
@@ -309,7 +309,7 @@ export function Engagement({ id }: { id: string }) {
             <p className="muted" style={{ fontSize: 13 }}>
               {e.tickets.filter((t) => t.state === "done").length} of {e.tickets.length} done
             </p>
-            <div className="table-wrap">
+            <div className="table-wrap" tabIndex={0} role="region" aria-label="Tickets in this engagement">
               <table>
                 <thead>
                   <tr>
