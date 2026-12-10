@@ -125,8 +125,10 @@ describe("wiki and ticket outputs (R69)", () => {
     await c.req("POST", base, { title: "Guide to the boss", body: "The man with the plan." });
     await c.req("POST", base, { title: "Boss man notes", body: "Misc." });
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Make the guide" })).json() as { id: string; number: number };
-    const { wikiPages } = await import("../src/db/schema.js");
+    const { wikiPages, companies } = await import("../src/db/schema.js");
     await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "research/shipped-for-a-ticket", folder: "Research", title: "Shipped for a ticket", body: "Nothing about bosses.", ticketId: t.id });
+    const [co] = await c.db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, c.company.id));
+    const prefix = co?.prefix ?? "T";
     const slugs = (q: string) => (c.req("GET", `${base}?q=${encodeURIComponent(q)}`).then((r) => r.json()) as Promise<Array<{ slug: string }>>).then((rows) => rows.map((p) => p.slug));
     const search = (q: string) => c.req("GET", `${base}?q=${encodeURIComponent(q)}`).then((r) => r.json()) as Promise<Array<{ slug: string; snippet?: string }>>;
     // The exact title is first, even though the other pages share the common words "guide", "boss" and "man".
@@ -134,8 +136,13 @@ describe("wiki and ticket outputs (R69)", () => {
     // All the words in a title beat only some of them: "Boss man notes" (all) before "Guide to the boss" (some).
     const ranked = await slugs("boss man");
     expect(ranked.indexOf("boss-man-notes")).toBeLessThan(ranked.indexOf("guide-to-the-boss"));
-    // Typing a ticket number puts the page made for that ticket first.
+    // Typing a ticket number puts the page made for that ticket first, in every form the box takes:
+    // "#n", and the "PREFIX-n" the owner actually types (BOS-3998 review: this split into two words).
     expect((await slugs(`#${t.number}`))[0]).toBe("research/shipped-for-a-ticket");
+    expect((await slugs(`${prefix}-${t.number}`))[0]).toBe("research/shipped-for-a-ticket");
+    // A wrong prefix is not the company's ticket, and a number with no ticket finds nothing extra.
+    expect(await slugs(`ZZZ-${t.number}`)).not.toContain("research/shipped-for-a-ticket");
+    expect(await slugs(`${prefix}-999999`)).not.toContain("research/shipped-for-a-ticket");
     // Every search row carries a snippet with the words in it.
     const rows = await search("listed");
     expect(rows[0]!.snippet).toContain("listed");

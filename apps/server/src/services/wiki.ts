@@ -628,7 +628,7 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       const ref = /^(?:([a-z][a-z0-9]*)-|#)(\d{1,9})$/i.exec(term);
       const refNumber = ref ? Number(ref[2]) : null;
       const ticketPages = new Set<string>();
-      if (refNumber !== null && words.length === 1) {
+      if (refNumber !== null) {
         const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
         if (!ref![1] || ref![1].toUpperCase() === (co?.prefix || "T").toUpperCase()) {
           const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.number, refNumber)));
