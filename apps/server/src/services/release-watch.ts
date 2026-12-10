@@ -4,6 +4,7 @@
 // owner turned that on. A source install has none of the three env values, so it is never offered an image release.
 import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
+import { safeLoop } from "../background.js";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
@@ -500,24 +501,29 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
       if (deps.isLeader && !deps.isLeader()) return;
       void due().then((d) => (d ? check() : undefined)).catch((e) => deps.log?.(`release check failed: ${(e as Error).message}`));
     };
-    const watchSyncTick = () => {
-      if (!linked || (deps.isLeader && !deps.isLeader())) return;
-      void syncAlertRoute().catch(() => undefined);
-      void syncWatchIncident().catch((e) => deps.log?.(`watch incident sync failed: ${(e as Error).message}`));
-    };
+    const watchLoop = linked
+      ? safeLoop({
+          name: "updater watch sync",
+          everyMs: opts.watchSyncEveryMs ?? 5 * 60_000,
+          run: async () => {
+            if (deps.isLeader && !deps.isLeader()) return;
+            await syncAlertRoute();
+            await syncWatchIncident();
+          },
+          onError: (err, name, wait) => deps.log?.(`${name} failed: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`),
+        })
+      : null;
     const first = setTimeout(tick, opts.firstMs ?? 3 * 60_000);
     const every = setInterval(tick, opts.everyMs ?? 3_600_000);
-    const watchFirst = linked ? setTimeout(watchSyncTick, opts.watchSyncFirstMs ?? 10_000) : null;
-    const watchEvery = linked ? setInterval(watchSyncTick, opts.watchSyncEveryMs ?? 5 * 60_000) : null;
+    const watchFirst = watchLoop ? setTimeout(() => void watchLoop.run(), opts.watchSyncFirstMs ?? 10_000) : null;
     first.unref();
     every.unref();
     watchFirst?.unref();
-    watchEvery?.unref();
     return () => {
       clearTimeout(first);
       clearInterval(every);
       if (watchFirst) clearTimeout(watchFirst);
-      if (watchEvery) clearInterval(watchEvery);
+      watchLoop?.stop();
     };
   }
 
