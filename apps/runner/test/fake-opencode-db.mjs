@@ -5,7 +5,7 @@
 // the controls are in $XDG_DATA_HOME/opencode/fake.json: { "fail": "<id>" } makes deleting that
 // session fail, { "listFail": true } makes listing fail.
 // Like the real OpenCode, it runs any plugin under .opencode/plugin/ in its cwd or a folder above.
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 for (let at = process.cwd(); ; at = path.dirname(at)) {
@@ -20,7 +20,14 @@ const sessions = JSON.parse(readFileSync(file, "utf8"));
 const control = existsSync(path.join(dir, "fake.json")) ? JSON.parse(readFileSync(path.join(dir, "fake.json"), "utf8")) : {};
 const args = process.argv.slice(2);
 appendFileSync(path.join(dir, "calls.log"), `${JSON.stringify(args)}\n`);
-appendFileSync(path.join(dir, "runs.log"), `${JSON.stringify({ cwd: process.cwd(), env: Object.keys(process.env).sort() })}\n`);
+// BOS-4044: the config folder it was given, and whether that folder could be written to when it started (null: no folder).
+let configHomeWritable = null;
+try {
+  configHomeWritable = (statSync(path.join(process.env.XDG_CONFIG_HOME ?? "/nonexistent", "opencode")).mode & 0o222) !== 0;
+} catch {
+  // no config folder
+}
+appendFileSync(path.join(dir, "runs.log"), `${JSON.stringify({ cwd: process.cwd(), env: Object.keys(process.env).sort(), xdgConfigHome: process.env.XDG_CONFIG_HOME ?? null, configHomeWritable })}\n`);
 
 if (args[0] === "db") {
   if (control.listFail) {

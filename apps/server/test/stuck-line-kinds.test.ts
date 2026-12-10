@@ -562,6 +562,21 @@ describe("seat-no-check: a passed check waiting to land behind a running one (BO
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(2);
   });
 
+  // BOS-4023: 8 Dec, BOS-4010's check failed at 21:42 and, as a back seat, it waited on the seat ahead (the train's design).
+  it("raises nothing for a back seat whose check failed and that waits on the seat ahead", async () => {
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", startedAt: clock });
+    const back = await ctx.ticket("Back change");
+    await checkEnded(back, false);
+    ctx.advance(1);
+    const ledger = stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => [{ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: back.id, failedWaiting: true }], now: () => clock });
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
   it("a row opened while nothing ran is met once a check ahead is running and the seat's check has passed", async () => {
     const a = await ctx.ticket("Seated change");
     await checkEnded(a, true);
@@ -617,6 +632,31 @@ describe("check-over-limit: a check running past its scope's limit plus 10 minut
     ctx.advance(120);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("check-over-limit")).toHaveLength(0);
+  });
+
+  it("BOS-3996: a check requeued by a takeover or a lost worker and started again is timed from its new start, not the cut-off one", async () => {
+    const a = await ctx.ticket("Quick-checked change", { systemState: "in_progress" });
+    const j = await ctx.job(a.id, { kind: "pre_review", scope: "quick", state: "running", startedAt: clock });
+    await ctx.built.ledger.pass();
+    // 13 minutes in, the server is taken over: the job goes back to the line and starts again 8 minutes later.
+    ctx.advance(13);
+    await ctx.db.update(checkJobs).set({ state: "queued", startedAt: null }).where(eq(checkJobs.id, j.id));
+    await ctx.built.ledger.pass();
+    ctx.advance(8);
+    const restartedAt = clock;
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: restartedAt }).where(eq(checkJobs.id, j.id));
+    await ctx.built.ledger.pass();
+    // 40 minutes after the FIRST start (19 into the new run): the old deadline passes and nothing is raised.
+    ctx.advance(19);
+    await ctx.built.ledger.pass();
+    expect(clock.getTime() - restartedAt.getTime()).toBe(19 * MIN);
+    expect(await ctx.faultCards("check-over-limit")).toHaveLength(0);
+    // 40 minutes after the NEW start the check is still running: now it is a real fault, worded from the new start.
+    ctx.advance(21);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("check-over-limit");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(`running since ${restartedAt.toISOString().slice(11, 16)}`);
   });
 });
 

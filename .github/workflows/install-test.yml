@@ -3,8 +3,9 @@ name: Install test
 # BOS-974: installs Boss Man the way the guide says (docs/35-install-from-images.md) on a real x86 runner and a real arm64 runner:
 # pull by digest, setup twice, start, answer /api/health, start a runner from the published image.
 # It starts by itself when the Release workflow finishes successfully (nobody has to remember), and tests that release.
-# A red run means the release can't be installed: it is reported like any failed workflow. The one skip (green, with a notice)
-# is a release whose release.json lists no runner image, which by design has no install files. It can also be started by hand:
+# A red run means the release can't be installed: it is reported like any failed workflow. The two skips (green, with a notice)
+# are a release whose release.json lists no runner image, which by design has no install files, and a Release run that made no
+# release (a weekly run inside the 120-hour wait, BOS-4006: the gate job). It can also be started by hand:
 # Actions > Install test > Run workflow, type the version (like 0.1.0-beta.1).
 # It only reads a published release; it changes nothing in the repository or the registries.
 on:
@@ -24,7 +25,53 @@ permissions:
   packages: read
 
 jobs:
+  # BOS-4006: the Release workflow now has four schedule lines a week, and the lines after the week's release end green with
+  # its `release` job skipped and no new release (a weekly run waits 120 hours after the newest beta). That is a run with
+  # nothing to test, not a failure: this job reads the Release run's `release` job and, when it was skipped, says so in a
+  # notice and lets the jobs below skip, so a skipped weekly run never boots two machines or turns main's CI red. A Release run
+  # whose `release` job succeeded but made no release still fails red below (the "Find the version" step). If the jobs list
+  # cannot be read, it falls through to the test (the old behaviour) rather than hiding a failure.
+  gate:
+    name: gate (did the Release run make a release?)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    permissions:
+      contents: read
+      actions: read # reads the Release run's job list; needed on a private fork too
+    outputs:
+      release_skipped: ${{ steps.gate.outputs.release_skipped }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read whether the Release run's release job was skipped
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          skipped=false
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            state=""
+            for attempt in 1 2 3; do
+              if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID/jobs?per_page=100" \
+                --jq '[.jobs[] | select(.name == "release") | .conclusion] | first // "none"')"; then break; fi
+              state=""
+              sleep "${GATE_RETRY_SLEEP:-5}"
+            done
+            case "$state" in
+              skipped)
+                skipped=true
+                echo "::notice::The Release run $RELEASE_RUN_ID made no release (its release job was skipped, for example a weekly run inside the 120-hour wait), so there is nothing to install. Skipping." ;;
+              "") echo "::warning::Could not read the Release run's jobs; testing the newest release as usual." ;;
+              *) echo "The Release run's release job ended: $state." ;;
+            esac
+          fi
+          echo "release_skipped=$skipped" >> "$GITHUB_OUTPUT"
+
   install:
+    needs: gate
     strategy:
       fail-fast: false
       matrix:
@@ -36,8 +83,8 @@ jobs:
     name: install (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    # After a Release run, only a successful one has a release to test.
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # After a Release run, only a successful one that made a release has one to test (BOS-4006: see the gate job).
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.outputs.release_skipped != 'true' }}
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
@@ -149,8 +196,8 @@ jobs:
   # the release, and marks the release in its title and notes when the test failed. The install guide on the website reads
   # that file at its next build (apps/site/scripts/build.mjs). Only a pass shows a "last tested" line.
   record:
-    needs: install
-    if: ${{ always() && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') }}
+    needs: [gate, install]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && needs.gate.result == 'success' && needs.gate.outputs.release_skipped != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
