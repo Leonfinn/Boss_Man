@@ -876,7 +876,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
           <h2 id="budget-limits-h" style={{ fontSize: 18, fontWeight: 600 }}>
             Caps for companies
           </h2>
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Caps for companies">
             <table>
               <thead>
                 <tr>

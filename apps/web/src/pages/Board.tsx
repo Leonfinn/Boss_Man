@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -1066,14 +1066,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-1909: in Ready the "Next up" tickets (an agent's one waiting start) sit on top.
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];
     if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];
+    // BOS-3636: the review sub-lanes come from the shared boardLane function, so a blocker's label ("approved, waiting to
+    // merge") and the lane its own card shows can't disagree. The column's state is authoritative here (we are splitting
+    // the review column), so pass it rather than each card's own state.
+    const lane = (t: (typeof open)[number]) => boardLane({ systemState: col.systemState, reviewStage: t.reviewStage, waitingOnOwner: t.waitingOnOwner }).key;
     // A reviewer's hold (BOS-808): passed, kept from merging on purpose. Its own lane, shown only when something is held.
-    const held = open.filter((t) => t.reviewStage === "held");
+    const held = open.filter((t) => lane(t) === "held");
     // BOS-1906: handed in, its quick check is queued or running, no reviewer is asked yet. Its own lane at the top, shown only when there is one.
-    const checking = open.filter((t) => t.reviewStage === "checking");
+    const checking = open.filter((t) => lane(t) === "checking");
     return [
       ...(checking.length ? [{ col, tickets: checking, mine: false, checking: true }] : []),
-      { col, tickets: open.filter((t) => t.reviewStage !== "merging" && t.reviewStage !== "held" && t.reviewStage !== "checking"), mine: false },
-      { col, tickets: open.filter((t) => t.reviewStage === "merging"), mine: false, merging: true },
+      { col, tickets: open.filter((t) => lane(t) === "in_review"), mine: false },
+      { col, tickets: open.filter((t) => lane(t) === "merging"), mine: false, merging: true },
       ...(held.length ? [{ col, tickets: held, mine: false, held: true }] : []),
       { col, tickets: waiting, mine: true },
     ];
@@ -1082,6 +1086,29 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
   const lanes = yourReviewFirst(laneList);
   const heldCount = lanes.find((l) => l.held)?.tickets.length ?? 0;
   const shownTotal = lanes.reduce((n, l) => n + l.tickets.filter(passes).length, 0);
+  // BOS-3971: the In review column is split into lanes that render to its right (Being checked, Approved merging, Passed
+  // held, and the owner's "Your review"). At phone width the plain In review lane reads "0 / Nothing to review" with the
+  // cards off-screen. So for each review column, count what sits in its sibling lanes, so its own header can say where the
+  // rest are instead of a bare "Nothing to review".
+  const reviewElsewhere = new Map<string, { merging: number; held: number; checking: number; yours: number }>();
+  // BOS-3971: every review ticket in the column, search/filters aside, so an empty-looking lane can tell "no match" (a
+  // search hid real review tickets) from "Nothing to review" (the project genuinely has none).
+  const reviewRaw = new Map<string, number>();
+  for (const lane of lanes) {
+    if (lane.col.systemState !== "review") continue;
+    // The "Your review" lane carries waitingOnOwner tickets from every column, so count only the review-state ones here.
+    reviewRaw.set(lane.col.id, (reviewRaw.get(lane.col.id) ?? 0) + (lane.mine ? lane.tickets.filter((t) => t.systemState === "review").length : lane.tickets.length));
+    if (!(lane.merging || lane.held || lane.checking || lane.mine)) continue;
+    const cur = reviewElsewhere.get(lane.col.id) ?? { merging: 0, held: 0, checking: 0, yours: 0 };
+    const n = lane.tickets.filter(passes).length;
+    if (lane.merging) cur.merging += n;
+    if (lane.held) cur.held += n;
+    if (lane.checking) cur.checking += n;
+    // BOS-3971: "Your review" carries every waitingOnOwner ticket from every column, so count only those in
+    // the review state here: a Blocked or In-progress ticket waiting on the owner must not inflate "In review".
+    if (lane.mine) cur.yours += lane.tickets.filter((t) => t.systemState === "review" && passes(t)).length;
+    reviewElsewhere.set(lane.col.id, cur);
+  }
   const downloadCsv = () => {
     const seen = new Set<string>();
     const rows = lanes.flatMap((l) =>
@@ -1490,6 +1517,34 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
             const parkedShown = parked && !moreOpen[parkedKey] ? parkedRows.slice(0, PARKED_SHOWN) : parkedRows;
             // BOS-3106: the really-blocked lane groups its cards under what they wait on.
             const blockGroups = col.systemState === "blocked" && !parked && shown.length ? groupBlocked(shown, nowMs, (n) => (n ? ticketRef(company?.ticketPrefix, n) ?? null : null)) : null;
+            // BOS-3971: the plain In review lane, and what sits in its sibling lanes to the right (merging, held, being
+            // checked, the owner's review) so its header can name them rather than read "Nothing to review".
+            const isReviewBase = col.systemState === "review" && !mine && !merging && !held && !checking && !parkedUntil;
+            const elsewhere = isReviewBase ? reviewElsewhere.get(col.id) : undefined;
+            const reviewElsewhereCount = elsewhere ? elsewhere.merging + elsewhere.held + elsewhere.checking + elsewhere.yours : 0;
+            // BOS-3971: a ticket in this review column or its sibling lanes, search/filters aside, so the empty text can say
+            // review tickets exist (hidden by a search) rather than fall through to "Nothing to review". The base lane's own
+            // tickets are the plain ones; the sibling lanes emit even when empty, so count their real tickets too.
+            const reviewLooksEmpty = isReviewBase && (reviewRaw.get(col.id) ?? 0) > 0;
+            // BOS-3971: Being checked renders BEFORE the plain In review lane, and "Your review" (a ticket in the review
+            // state waiting on the owner) is hoisted to the first lane when it has cards. So name the left-side ones to the
+            // left and the right-side ones to the right; a single "→" sent phone users the wrong way.
+            const yoursOnLeft = lanes.find((l) => l.mine)?.tickets.some((t) => t.systemState === "review" && passes(t)) ?? false;
+            const leftParts = elsewhere
+              ? ([
+                  [elsewhere.checking, "being checked"],
+                  ...(yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
+                ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
+              : [];
+            const rightParts = elsewhere
+              ? ([
+                  [elsewhere.merging, "merging"],
+                  [elsewhere.held, "held"],
+                  ...(!yoursOnLeft ? ([[elsewhere.yours, "in Your review"]] as const) : []),
+                ] as const).filter(([n]) => n > 0).map(([n, word]) => `${n} ${word}`)
+              : [];
+            const elsewhereParts = [...leftParts, ...rightParts];
+            const rightSuffix = rightParts.length ? ` → ${rightParts.join(" · ")}` : "";
             const renderCard = (t: (typeof shown)[number]) => (
               <TicketCard
                 key={t.id}
@@ -1563,12 +1618,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     <div className="lane-title">
                       <h2 id={`lane-${col.id}`} tabIndex={-1}>{label(col)}</h2>
                       <span className="mono" style={full ? { color: "var(--amber-ink)" } : undefined}>
-                        {col.wipLimit != null ? `${counted} / ${col.wipLimit}` : done && !words.length && shown.length === tickets.length && board.data?.doneTotal != null ? board.data.doneTotal : shown.length}
+                        {col.wipLimit != null ? `${counted} / ${col.wipLimit}` : done && !words.length && shown.length === tickets.length && board.data?.doneTotal != null ? board.data.doneTotal : isReviewBase && reviewElsewhereCount > 0 ? shown.length + reviewElsewhereCount : shown.length}
                       </span>
                       <button type="button" className="icon-btn" aria-label={`Rename the ${label(col)} column`} title="Rename this column. Agents always see the fixed state." onClick={() => setRenaming(col.id)}>
                         <svg width="15" height="15" {...iconProps}>{PENCIL}</svg>
                       </button>
                     </div>
+                    {/* BOS-3971: the plain In review lane names what sits in its sibling lanes, so its header never reads "Nothing to review" while review tickets exist. Left-side lanes point left, right-side lanes point right. */}
+                    {isReviewBase && elsewhereParts.length > 0 && (
+                      <span className="lane-hint" data-testid="lane-review-elsewhere">
+                        {leftParts.length > 0 ? `${leftParts.join(" · ")} ← · ` : ""}{shown.length} waiting for review{rightSuffix}
+                      </span>
+                    )}
                     {/* BOS-3081: every card the strip's "in progress" leaves out (the strip filters on wipExempt: busy agent, plan with owner, waits on another). With a work limit the heading shows "n / limit" over counted cards only, so it already differs on purpose and the hint is skipped. */}
                     {col.systemState === "in_progress" && col.wipLimit == null && shown.some((t) => t.wipExempt) && (
                       <span className="lane-hint" data-testid="lane-busy-left-out">
@@ -1599,7 +1660,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
                     </button>
                   </p>
                 ) : (
-                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
+                  shown.length === 0 && <p className="lane-empty">{merging ? (heldCount > 0 ? `Nothing is merging right now. ${heldCount === 1 ? "1 approved task is" : `${heldCount} approved tasks are`} held, waiting: see "Passed, held" next.` : hasCode ? "Nothing approved is waiting to merge." : "Nothing approved yet.") : isReviewBase && reviewElsewhereCount > 0 ? `Nothing is waiting for a reviewer right now.${leftParts.length ? ` ${leftParts.join(" · ")} ←` : ""}${leftParts.length && rightParts.length ? " ·" : ""}${rightParts.length ? ` ${rightParts.join(" · ")} →` : ""}` : reviewLooksEmpty ? "No review tasks match your search or filters." : (EMPTY_HINT[col.systemState] ?? "No tasks here.")}</p>
                 )}
                 {done ? (
                   <>

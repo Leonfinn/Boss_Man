@@ -164,7 +164,7 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
         {log.data && <UseSummaryView summary={log.data.summary} />}
         <p className="label">Recent use</p>
         {log.data?.entries.length ? (
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Recent use of secrets">
             <table>
               <thead>
                 <tr>
