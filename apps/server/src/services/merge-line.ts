@@ -247,6 +247,29 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
 }
 
 /**
+ * Teardown rows an exiting landing can write after a "left" row (BOS-4110): they do not start a new pass through the line,
+ * so `lastLineLeft` looks past them when checking whether a landing still owns the ticket's merge check.
+ */
+const TEARDOWN = ["check_ended", "ci_wait_ended"];
+
+/**
+ * BOS-4110: returns the ticket's latest "left" row when no newer non-teardown merge-line event (such as a fresh "attempt")
+ * has followed it, or null otherwise. Lets the orphan sweep and the landing poll tell whether a landing owns a merge check
+ * job even while the ticket stays in review (e.g. after cancel_merge). Through the partial index on (ticket_id, at).
+ */
+export async function lastLineLeft(db: Db, ticketId: string): Promise<{ at: Date; to: string; by?: string } | null> {
+  const [row] = await db
+    .select({ at: activity.at, detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), notInArray(sql`${activity.detail}->>'event'`, TEARDOWN)))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (!row) return null;
+  const e = row.detail as unknown as MergeLineEvent;
+  return e.event === "left" ? { at: row.at, to: e.to, ...(e.by ? { by: e.by } : {}) } : null;
+}
+
+/**
  * A wait for GitHub CI that no longer counts as open: the wait's own 90-minute ceiling (ci-publish.ts) ends it with a
  * `ci_wait_ended` row, so a `ci_wait_started` row older than this with no end row was lost to a crash, not still waiting.
  */

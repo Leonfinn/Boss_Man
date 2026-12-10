@@ -6,6 +6,8 @@ import { openPglite } from "../src/db/client.js";
 import { checkJobs, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY, checkQueue } from "../src/services/check-queue.js";
 import { checkDispatcher } from "../src/services/check-dispatcher.js";
+import { lineEvent, recordCancelled } from "../src/services/merge-line.js";
+import { runnerBusy, runnerChecks } from "../src/services/runner-busy.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -136,5 +138,49 @@ describe("merge check of a ticket that left review (BOS-1757)", () => {
     await s.d.sweep();
     const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, queued.id));
     expect(row!.state).toBe("cancelled");
+  });
+
+  // BOS-4110: a stopped merge leaves the ticket in review, with a merge_line "left" (to: cancelled) row. The orphan sweep
+  // stops its running check, frees the slot for the next waiting check, and clears it from the runner drain.
+  it("stops a running merge check whose merge attempt was cancelled even though the ticket stayed in review", async () => {
+    const s = await setup();
+    const cancelled = await s.ticket("review");
+    const waiting = await s.ticket("review");
+    const [tk] = await s.db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, cancelled));
+    await lineEvent(s.db, tk!, { event: "attempt", by: "the CEO" });
+    const first = await s.merge(cancelled, "c1");
+    await s.merge(waiting, "c2");
+    await s.d.pump();
+    expect(s.sent[0]!.command.jobId).toBe(first.id);
+    expect((await runnerBusy(s.db, true)).checksTotal).toBe(1);
+
+    await recordCancelled(s.db, tk!, "the CEO (Ada)");
+    // Even if an exiting landing wrote a teardown check_ended row after "left", the sweep still sees it left the line.
+    await lineEvent(s.db, tk!, { event: "check_ended", check: "pnpm test", way: "queue", jobId: first.id, passed: null, why: "the merge attempt was stopped" });
+    s.sent.length = 0;
+    await s.d.sweep();
+
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, first.id));
+    expect(row!.state).toBe("cancelled");
+    expect(row!.reason).toMatch(/merge attempt was stopped/);
+    expect(s.sent.some((m) => m.command.type === "check.cancel" && m.command.jobId === first.id)).toBe(true);
+    expect(s.sent.some((m) => m.command.type === "check.run" && m.command.jobId !== first.id)).toBe(true);
+    expect((await runnerChecks(s.db, new Date())).some((c) => c.id === first.id)).toBe(false);
+  });
+
+  // BOS-1769 + BOS-4110: a ticket that went out of review and straight back with a new "attempt" row keeps its running check.
+  it("leaves a running merge check alone when a new attempt followed an earlier left row (BOS-1769)", async () => {
+    const s = await setup();
+    const t = await s.ticket("review");
+    const [tk] = await s.db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, t));
+    const t0 = new Date(Date.now() - 5_000);
+    await lineEvent(s.db, tk!, { event: "attempt", by: "first" }, t0);
+    await lineEvent(s.db, tk!, { event: "left", to: "in_progress" }, new Date(t0.getTime() + 1_000));
+    await lineEvent(s.db, tk!, { event: "attempt", by: "retry" }, new Date(t0.getTime() + 2_000));
+    const kept = await s.merge(t, "k2");
+    await s.d.pump();
+    await s.d.sweep();
+    const [row] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, kept.id));
+    expect(row!.state).toBe("running");
   });
 });

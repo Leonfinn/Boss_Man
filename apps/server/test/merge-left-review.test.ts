@@ -14,7 +14,7 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { activity, checkJobs, reviewRequests, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, decisions, reviewRequests, settings, tickets } from "../src/db/schema.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -145,5 +145,39 @@ describe("a landing whose ticket left review is over (BOS-1769)", () => {
     await c.pass(job!.id);
     expect(await c.waitFor(async () => (await c.landing())?.state === "finished")).toBe(true);
     expect(await c.landing()).toMatchObject({ outcome: "merged" });
+  });
+
+  // BOS-4110: cancel_merge on a ticket whose merge check is running cancels the check job right away, ends the landing
+  // cleanly (no stuck-check card), keeps the ticket in review, and lets a fresh retry_merge land.
+  it("cancel_merge stops a running merge check, ends the landing without a stuck-check card, and lets retry_merge land", async () => {
+    const c = await setup();
+    expect((await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" })).statusCode).toBe(202);
+    expect(await c.waitFor(async () => (await c.jobs()).length === 1)).toBe(true);
+    const [first] = await c.jobs();
+    await c.db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.id, first!.id));
+
+    const stop = await c.req("POST", `/api/tickets/${c.ticket.id}/merge/cancel`);
+    expect(stop.statusCode).toBe(200);
+    const body = stop.json() as { stopped: boolean; stoppedChecks: Array<{ id: string; was: string }>; message: string };
+    expect(body.stopped).toBe(true);
+    expect(body.stoppedChecks).toEqual([{ id: first!.id, was: "running" }]);
+    expect(body.message).toContain(`Stopped running merge check ${first!.id} and freed its slot.`);
+
+    const [cancelledJob] = await c.jobs();
+    expect(cancelledJob).toMatchObject({ id: first!.id, state: "cancelled" });
+    expect(await c.waitFor(async () => (await c.landing())?.state === "finished")).toBe(true);
+    expect(await c.landing()).toMatchObject({ state: "finished", outcome: "check_stuck" });
+    // Clean cancel: no stuck-check decision card raised.
+    expect(await c.db.select().from(decisions)).toEqual([]);
+    expect(c.state.finishes).toBe(0);
+
+    // Retry starts a fresh attempt and lands.
+    await expect(c.retry()).resolves.toMatchObject({ state: "running" });
+    expect(await c.waitFor(async () => (await c.jobs()).some((j) => j.state === "queued"))).toBe(true);
+    const fresh = (await c.jobs()).find((j) => j.state === "queued")!;
+    await c.pass(fresh.id);
+    expect(await c.waitFor(async () => (await c.landing())?.state === "finished")).toBe(true);
+    expect(await c.landing()).toMatchObject({ outcome: "merged" });
+    expect(c.state.finishes).toBe(1);
   });
 });

@@ -3,9 +3,9 @@
 // blip), and the merges started again after one lands. Each is a review service method moved out whole: it takes the
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { deepChecks, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, runners, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { evaluate, latestRows } from "./review-kinds.js";
@@ -42,21 +42,60 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   return this.startLanding(ticketId, "the CEO (retrying the merge)", input.causedByRunId);
 }
 
+export type StoppedMergeCheck = { id: string; was: "queued" | "running" };
+
+/** Plain-language summary of any merge checks stopped by cancelMerge (BOS-4110). */
+export function stoppedChecksNote(stopped: StoppedMergeCheck[]): string {
+  const running = stopped.filter((c) => c.was === "running").map((c) => c.id);
+  const queued = stopped.filter((c) => c.was === "queued").map((c) => c.id);
+  if (running.length && queued.length) {
+    return `Stopped running merge check ${running.join(", ")} (freed its slot) and cancelled queued merge check ${queued.join(", ")}.`;
+  }
+  if (running.length) {
+    return `Stopped running merge check ${running.join(", ")} and freed its slot.`;
+  }
+  if (queued.length) {
+    return `Cancelled queued merge check ${queued.join(", ")} (no check was running).`;
+  }
+  return "No merge check was running or queued.";
+}
+
 /**
- * BOS-3542: the CEO or the owner stops a merge attempt that is under way on an approved ticket (it waits for a train seat, a
- * check slot or GitHub CI), so its place in line is free and nothing behind it waits on it. The ticket stays in review and
- * approved; the attempt ends from the stored "left" row (merge-line.ts recordCancelled) within about 30 seconds, which is the
- * wait for GitHub's next poll, and retry_merge or the owner's merge button starts a fresh one. It never skips a check, and it
- * stops nothing on GitHub's side. Refused for a ticket with no attempt running, so a press on an idle ticket changes nothing.
+ * BOS-3542 / BOS-4110: the CEO or the owner stops a merge attempt that is under way on an approved ticket (it waits for a
+ * merge slot, a check slot or GitHub CI), so its place in the merge queue is free and nothing behind it or a runner drain
+ * waits on it. The ticket stays in review and approved; any queued or running merge check is stopped right away (and its
+ * slot freed), the attempt ends from the stored "left" row (merge-line.ts recordCancelled) within about 30 seconds, and
+ * retry_merge or the owner's merge button starts a fresh one. It never skips a check, and it stops nothing on GitHub's side.
+ * Refused for a ticket with no attempt running, so a press on an idle ticket changes nothing.
  */
-export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, input: { by: string; byAgentId?: string | null; companyId: string }): Promise<{ stopped: true }> {
-  const { db, landings, ticketWithRepo } = ctx;
+export async function cancelMerge(
+  this: ReviewSelf,
+  ctx: ReviewCtx,
+  ticketId: string,
+  input: { by: string; byAgentId?: string | null; companyId: string },
+): Promise<{ stopped: true; stoppedChecks: StoppedMergeCheck[] }> {
+  const { db, deps, landings, queue, ticketWithRepo } = ctx;
   const { t } = await ticketWithRepo(ticketId, input.companyId);
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
   await recordCancelled(db, t, input.by);
-  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.` });
-  return { stopped: true };
+  // BOS-4110: a merge check job lives only while a landing owns it. Cancel any queued or running merge jobs right after
+  // recording "left" so the runner stops the check immediately, its slot frees, and a runner drain stops waiting for it.
+  const liveChecks = await db
+    .select({ id: checkJobs.id, state: checkJobs.state })
+    .from(checkJobs)
+    .where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+  const reason = `${input.by} stopped the merge attempt, so its merge check was stopped.`;
+  const stoppedChecks: StoppedMergeCheck[] = [];
+  for (const j of liveChecks) {
+    const cancelled = deps.cancelCheck
+      ? await deps.cancelCheck(j.id, reason).catch(() => null)
+      : await queue.cancel(j.id, reason).catch(() => null);
+    if (cancelled !== null) stoppedChecks.push({ id: j.id, was: j.state === "running" ? "running" : "queued" });
+  }
+  const checkSuffix = stoppedChecks.length ? ` ${stoppedChecksNote(stoppedChecks)}` : "";
+  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in the merge queue.${checkSuffix} The ticket is still approved and in review; the merge can be started again.` });
+  return { stopped: true, stoppedChecks };
 }
 
 /** Claims the ticket's merge marker, so the page shows the merge from its first moment. */

@@ -43,6 +43,7 @@ import { runnerWatchService } from "./services/runner-watch.js";
 import { runnerReportService } from "./services/runner-report.js";
 import { createErrorBuffer, logCompany, logMessage } from "./services/error-buffer.js";
 import { serverStatusService } from "./services/server-status.js";
+import { stoppedChecksNote } from "./services/merge-land.js";
 import { WRAP_LINE } from "./services/watch-triggers.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
@@ -3463,12 +3464,13 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
       if (!t) return reply.code(404).send({ error: "not_found" });
+      let result: Awaited<ReturnType<typeof review.cancelMerge>>;
       try {
-        await review.cancelMerge(id, { by: `the owner (${await ownerName(req)})`, companyId: t.companyId });
+        result = await review.cancelMerge(id, { by: `the owner (${await ownerName(req)})`, companyId: t.companyId });
       } catch (err) {
         return reviewErrors(reply)(err);
       }
-      return { stopped: true, message: "The merge attempt is being stopped: it gives up its place in line within about 30 seconds. The ticket stays approved and in review." };
+      return { stopped: true, stoppedChecks: result.stoppedChecks, message: `The merge attempt is being stopped: it gives up its place in the merge queue within about 30 seconds. ${stoppedChecksNote(result.stoppedChecks)} The ticket stays approved and in review.` };
     });
     // Try the ticket's pull request again now, rather than waiting for the sync (R59).
     owner.post("/api/tickets/:id/pull-request/merge", async (req, reply) => review.mergePullRequest(IdParam.parse(req.params).id).catch(reviewErrors(reply)));
