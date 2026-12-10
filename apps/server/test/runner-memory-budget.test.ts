@@ -112,4 +112,33 @@ describe("runner memory over the machine", () => {
     const q = runnerMemoryOverText({ ...over, runnersBytes: 20 * GB, actualRunnersBytes: 75 * GB, guardBytes: 0.25 * GB });
     expect(q).toContain("Boss Man's runners 75 GB (some runners still have the larger limits they were made with; they get their share at their next restart) plus other containers 14.3 GB");
   });
+
+  // BOS-4106 (infra review): a launcher whose runner limits are ceilings (it sends peerIdleBytes).
+  const ceiling: LauncherBudget = {
+    ...over,
+    others: [
+      { name: "boss-man-staging-runner-a", memoryBytes: 4 * GB, runner: true },
+      { name: "penpot", memoryBytes: 4.6 * GB },
+    ],
+    otherLimitedBytes: 8.6 * GB,
+    peerIdleBytes: GB,
+    short: [],
+    runnersBytes: 37 * GB,
+  };
+
+  it("the ceiling card still names unlimited containers and runners not yet remade at their new limit", () => {
+    const q = runnerMemoryOverText({ ...ceiling, actualRunnersBytes: 60 * GB });
+    expect(q).toContain("other containers are allowed 4.6 GB (penpot 4.6 GB), and each other runner is counted at 1 GB while idle.");
+    expect(q).toContain("Some runners still have the larger limits they were made with; they get their new limit at their next restart.");
+    expect(q).toContain("Running with no memory limit (covered only by the 6 GB kept back): boss-man-db-1, some-app.");
+    expect(runnerMemoryOverText(ceiling)).not.toContain("still have the larger limits");
+  });
+
+  it("the ceiling card's close reason doesn't add up the runners' limits or count the other stack's runners at their limit", async () => {
+    const watch = runnerBudgetWatch(db, { now: () => T0, homeCompany: async () => "co-1", raise: async () => undefined, isOpen: async () => false });
+    expect(await watch({ ...ceiling, over: false })).toBe("fits");
+    const why = await runnerMemoryFitsReason(db, T0);
+    expect(why).toBe("the runners' memory limits fit the machine again (on 40 GB with 6 GB kept back and 4.6 GB for other containers, each runner can reach its limit while the other runners are idle at 1 GB each)");
+    expect(why).not.toContain("37 GB");
+  });
 });
