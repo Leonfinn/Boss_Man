@@ -104,6 +104,22 @@ describe("compose memory limits", () => {
     }
   });
 
+  // BOS-4038: staging sits beside production on one host. Its server and database get a default limit and are not protected
+  // ahead of production's runners; the launcher counts the limits in the host's total (BOS-4032).
+  it("staging's server and database have a default limit and a kill preference between the runners and production's server", () => {
+    const stg = services("deploy/staging.yml");
+    const main = services("docker-compose.yml");
+    const runner = parse(readFileSync(path.join(root, "docker-compose.yml"), "utf8"))["x-runner"];
+    expect(String(stg.server!.mem_limit)).toBe("${BOSSMAN_SERVER_MEMORY:-3g}");
+    expect(String(stg.db!.mem_limit)).toBe("${BOSSMAN_DB_MEMORY:-1g}");
+    for (const [n, s] of [["server", stg.server], ["db", stg.db]] as const) {
+      expect(s!.oom_score_adj, n).toBeGreaterThan(0);
+      // Killed after the runners (the launcher remakes those) but long before production's protected server and database.
+      expect(s!.oom_score_adj, n).toBeLessThan(runner.oom_score_adj);
+      expect(s!.oom_score_adj, n).toBeGreaterThan(main[n]!.oom_score_adj!);
+    }
+  });
+
   it("tool servers are the first to be killed", () => {
     for (const [name, s] of Object.entries(services("deploy/tool-servers.yml"))) expect(s.oom_score_adj, name).toBeGreaterThan(0);
   });

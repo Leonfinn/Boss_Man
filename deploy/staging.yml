@@ -5,12 +5,29 @@
 # which stack the launcher manages, so it can't see or stop production's runners. The compose project name (set by the
 # script, boss-man-staging by default) keeps containers, volumes and networks apart; the ports, bind address, data folder
 # and secrets come from the staging folder's own .env and secrets/.
+#
+# Memory (BOS-4038): staging shares the host with production, so its server and database get a limit and a kill preference of
+# their own. docker-compose.yml leaves both uncapped (mem_limit 0) and protected from the kernel's memory killer (oom_score_adj
+# -500), which is right for production's server but not for a disposable copy beside it: staging would be spared ahead of
+# production's runners and could take any amount of the host's memory (the 8-9 Dec 2026 outage).
+#   limit:  3g for the server and 1g for the database, unless the staging folder's .env sets BOSSMAN_SERVER_MEMORY or
+#           BOSSMAN_DB_MEMORY (0 = no limit). The server's JS heap cap is 1536 MiB (BOSSMAN_SERVER_HEAP_MB) and an empty
+#           staging database is small, so these leave room above the heap; the launcher counts both in the host's total.
+#   kill:   oom_score_adj 200. Runners are 500 (killed first, and the launcher remakes them), production's server and database
+#           are -500, and everything else on the host is 0 or near it. Staging is disposable, so it goes after the runners but
+#           before production and before ordinary containers.
+# Not measured on a real staging stack when these were chosen: see docs/22-staging.md, "What staging may use".
 services:
   server:
     build:
       args:
         # Set by scripts/deploy-staging.sh so /api/health shows the commit staging runs (BOS-1472).
         BOSSMAN_COMMIT: ${BOSSMAN_COMMIT:-dev}
+    mem_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
+    oom_score_adj: 200
+  db:
+    mem_limit: ${BOSSMAN_DB_MEMORY:-1g}
+    oom_score_adj: 200
   launcher:
     image: boss-man-staging-launcher:current
     environment:

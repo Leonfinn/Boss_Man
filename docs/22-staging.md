@@ -17,6 +17,21 @@ Staging is a complete, separate Boss Man (its own server, database, data folder,
 
 The launcher reads `BOSSMAN_STACK`. With it empty (production) names, labels and images are exactly as before. With `staging` it only lists, restarts and removes containers that carry its own stack label, so staging can never see or stop a production runner.
 
+## What staging may use (memory)
+
+Staging runs beside production on the same machine, so it has its own memory limits and is not protected from the kernel's memory killer ahead of production (BOS-4038). With nothing set in the staging folder's `.env`:
+
+| Container | Limit | Kill preference (`oom_score_adj`) | Change it with |
+|---|---|---|---|
+| Staging server | 3 GB | 200 | `BOSSMAN_SERVER_MEMORY` |
+| Staging database | 1 GB | 200 | `BOSSMAN_DB_MEMORY` |
+| Staging runners | 4 GB each, or the size the setup step gives (`BOSSMAN_RUNNER_MEMORY=2g` below) | 500 | `BOSSMAN_RUNNER_MEMORY`, and Settings → Server and runner |
+
+- **Why these sizes.** The server's JavaScript heap is capped at 1536 MiB (`BOSSMAN_SERVER_HEAP_MB`) and an empty staging database is small, so 3 GB for the server leaves room above the heap and 1 GB is plenty for a database that holds a few test tickets. These are chosen from the settings, **not yet confirmed on a real staging stack** (no staging was running where this was written). Measure yours: with staging up and a smoke run done, run `docker stats --no-stream` on the host and read the memory column for the two staging containers; if a figure is near its limit, raise it in the staging `.env`, then `scripts/deploy-staging.sh <commit>` again to apply it. A container that hits its limit is killed and restarted by Docker, so a limit that is too low shows up as a restart, not as a slowdown. `0` means no limit.
+- **Why the kill preference is 200.** When the host runs out of memory the kernel kills the container with the highest score first. Runners are 500 (killed first; the launcher makes them again). Production's server and database are -500 (protected). Staging is disposable, so it sits between: after the runners, before production and before ordinary containers (0). Before this change staging's server and database inherited production's -500 and were spared ahead of production's runners.
+- **The host's total.** The launcher on each install adds up every limit on the machine: its own runners, the other install's runners, and the other install's server and database. Production's launcher therefore sees staging's 3 GB + 1 GB + runners and shares what is left among production's runners, and the host warning in Settings → Server and runner (BOS-4032) shows when all limits together are more than the machine has. Two installs plan in turn and settle at the same sizes: see `apps/launcher/test/two-installs-settle.test.ts`. If the warning appears after you start staging, lower staging's `BOSSMAN_RUNNER_MEMORY`, or put staging on another machine (your choice, nothing here needs it).
+- **An existing staging folder** takes the new limits at its next `scripts/deploy-staging.sh <commit>` (the containers are recreated). A staging `.env` that already sets `BOSSMAN_SERVER_MEMORY` or `BOSSMAN_DB_MEMORY` keeps its value.
+
 ## First-time setup (any Docker host)
 
 Do this on the host that will run staging, with `docker` and `git`. Nothing here touches production.
