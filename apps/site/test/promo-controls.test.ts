@@ -197,33 +197,45 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
             label: pause.getAttribute("aria-label"),
             pressed: pause.getAttribute("aria-pressed"),
             pausedMarker: pause.getAttribute("data-paused"),
+            loopPaused: loop.paused,
             hasFocus: document.activeElement === pause,
           };
         });
       // The loop carries role="img" so a screen reader reads its label rather than an unlabelled video; the pause
-      // control is shown by the script (it shipped hidden) and starts as "Pause".
+      // control is shown by the script (it shipped hidden). Its state must match the loop's own: headless Chromium
+      // may refuse the loop's codec, so autoplay not starting means the loop is paused and the button truthfully
+      // reads "Play" (never a lie). Assert agreement with loop.paused, not a fixed "Pause" at load.
       let s = await state();
       expect(s.role).toBe("img");
       expect(s.pauseHidden).toBe(false);
       expect(s.buttonHiddenAttr).toBe(false);
-      expect(s.visibleText).toBe("Pause");
-      expect(s.label).toBe("Pause the silent loop");
       expect(s.pressed).toBeNull();
-      // Keyboard: focus the Pause button and press Enter. It stops the loop, the visible text flips to Play (and the
-      // accessible name with it), and focus stays on the same control.
+      const expectAgrees = (st: typeof s) => {
+        if (st.loopPaused) {
+          expect(st.visibleText).toBe("Play");
+          expect(st.label).toBe("Play the silent loop");
+          expect(st.pausedMarker).toBe("true");
+        } else {
+          expect(st.visibleText).toBe("Pause");
+          expect(st.label).toBe("Pause the silent loop");
+          expect(st.pausedMarker).toBeNull();
+        }
+      };
+      expectAgrees(s);
+      // Keyboard: focus the pause control and press Enter. It flips the loop the other way (stops a running loop, or
+      // starts a stopped one), the visible text and accessible name follow the loop, and focus stays on the control.
       await page.evaluate(() => (document.querySelector(".promo-pause") as HTMLButtonElement).focus());
+      const before = s.loopPaused;
       await page.keyboard.press("Enter");
       s = await state();
-      expect(s.visibleText).toBe("Play");
-      expect(s.label).toBe("Play the silent loop");
-      expect(s.pausedMarker).toBe("true");
+      expect(s.loopPaused).toBe(!before);
+      expectAgrees(s);
       expect(s.hasFocus).toBe(true);
-      // Space starts it again and the visible text flips back to Pause.
+      // Space flips it back and the visible text and name follow again.
       await page.keyboard.press(" ");
       s = await state();
-      expect(s.visibleText).toBe("Pause");
-      expect(s.label).toBe("Pause the silent loop");
-      expect(s.pausedMarker).toBeNull();
+      expect(s.loopPaused).toBe(before);
+      expectAgrees(s);
       expect(s.hasFocus).toBe(true);
     } finally {
       await context.close();
