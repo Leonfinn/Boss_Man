@@ -12,13 +12,13 @@ import type { Db } from "../db/client.js";
 import { companies, decisions, tickets } from "../db/schema.js";
 import { ticketBlockerOpenSql } from "./blocker-sql.js";
 import type { DetectedFault } from "./stuck-ledger-detectors.js";
-import { blockedHolds, type BlockedHold } from "./ticket-links.js";
+import { blockedHolds, lastBlockerFinishedAt, type BlockedHold } from "./ticket-links.js";
 
 /** Minutes in Blocked with no blocker recorded before the CEO is told: past the release sweep's 10 and its next pass. */
 export const NO_BLOCKER_ALERT_MIN = 15;
 
-/** One card per ticket and Blocked stretch: a later stretch (it moved out and back) is a new key. */
-export const noBlockerKey = (ticketId: string, blockedSince: Date) => `blocked-no-blocker:${ticketId}:${blockedSince.toISOString()}`;
+/** One card per ticket and blocker-free stretch: a later stretch (it moved out and back, or a new hold ended) is a new key. */
+export const noBlockerKey = (ticketId: string, freeSince: Date) => `blocked-no-blocker:${ticketId}:${freeSince.toISOString()}`;
 
 const HOLD_WORDS: Record<BlockedHold["kind"], string> = {
   date: "a blocked-until date still ahead",
@@ -29,18 +29,27 @@ const HOLD_WORDS: Record<BlockedHold["kind"], string> = {
   check_watch: "the watch of the build it checks",
 };
 
-/** The tickets the Board shows under "no blocker recorded" that have been there NO_BLOCKER_ALERT_MIN or more. */
+/** The tickets the Board shows under "no blocker recorded" that have been blocker-free for NO_BLOCKER_ALERT_MIN or more. */
 export async function noBlockerTickets(db: Db, now: Date) {
-  return db
-    .select({ id: tickets.id, companyId: tickets.companyId, number: tickets.number, title: tickets.title, since: tickets.stateChangedAt, prefix: companies.ticketPrefix })
+  const cutoff = new Date(now.getTime() - NO_BLOCKER_ALERT_MIN * 60_000);
+  const rows = await db
+    .select({
+      id: tickets.id,
+      companyId: tickets.companyId,
+      number: tickets.number,
+      title: tickets.title,
+      stateChangedAt: tickets.stateChangedAt,
+      blockedUntil: tickets.blockedUntil,
+      prefix: companies.ticketPrefix,
+    })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .where(
       and(
         eq(tickets.systemState, "blocked"),
         eq(companies.paused, false),
-        lte(tickets.stateChangedAt, new Date(now.getTime() - NO_BLOCKER_ALERT_MIN * 60_000)),
-        or(isNull(tickets.blockedUntil), lte(tickets.blockedUntil, now)),
+        lte(tickets.stateChangedAt, cutoff),
+        or(isNull(tickets.blockedUntil), lte(tickets.blockedUntil, cutoff)),
         isNull(tickets.watchTrigger),
         // The Board shows every card or engagement link as what the ticket waits on, answered or not; a ticket link only while open.
         sql`not exists (select 1 from ticket_dependencies td left join tickets b on b.id = td.blocker_ticket_id
@@ -48,6 +57,19 @@ export async function noBlockerTickets(db: Db, now: Date) {
       ),
     )
     .limit(200);
+  // BOS-3999: count the 15-minute wait from when the last blocker ended, not when the ticket first entered Blocked.
+  const finishedAt = await lastBlockerFinishedAt(
+    db,
+    rows.map((r) => r.id),
+    now,
+  );
+  return rows
+    .map(({ stateChangedAt, blockedUntil, ...r }) => {
+      const candidates = [stateChangedAt, blockedUntil, finishedAt.get(r.id) ?? null].filter((d): d is Date => !!d);
+      const since = candidates.reduce((a, b) => (b.getTime() > a.getTime() ? b : a));
+      return { ...r, since };
+    })
+    .filter((r) => r.since.getTime() <= cutoff.getTime());
 }
 
 /**
