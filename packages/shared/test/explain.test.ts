@@ -20,6 +20,14 @@ describe("$BOSSMAN_SCRATCH script path (BOS-1454)", () => {
     expect(ownerWhy("node $BOSSMAN_SCRATCH/x.mjs", rule)).not.toMatch(/destructive-command guard caught/);
     expect(ownerWhy("node $S/x.mjs", rule)).toMatch(/destructive-command guard caught/);
   });
+
+  it("gives no owner reason for $BOSSMAN_SCRATCH as program or tar -C, and still gives one for other variables (BOS-4027)", () => {
+    const rule = "Destructive commands go to the owner";
+    expect(ownerWhy("$BOSSMAN_SCRATCH/sweep.mjs", rule)).not.toMatch(/destructive-command guard caught/);
+    expect(ownerWhy("tar -x -C $BOSSMAN_SCRATCH/dir", rule)).not.toMatch(/destructive-command guard caught/);
+    expect(ownerWhy("$S/sweep.mjs", rule)).toMatch(/destructive-command guard caught/);
+    expect(ownerWhy("tar -C $X", rule)).toMatch(/destructive-command guard caught/);
+  });
 });
 
 describe("agent-browser test commands (BOS-752)", () => {

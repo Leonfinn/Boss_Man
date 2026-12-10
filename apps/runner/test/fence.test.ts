@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { gitAuthEnv } from "../src/workspace.js";
-import { addGitConfig, applyCheckSlots, APP_ROOT, checkQueueDirs, claudeProjectSlug, fencedCommand, fenceProfile, levelFor, pnpmStoreDir, probeLandlock, pruneStore, pruneStores, repoGrant, runnerFence, sandboxSelfTest, shortTmpName, SOCKET_SUFFIX_ROOM, SUN_PATH_MAX } from "../src/fence.js";
+import { addGitConfig, applyCheckSlots, APP_ROOT, checkQueueDirs, claudeProjectSlug, fencedCommand, fenceProfile, levelFor, pnpmStoreDir, probeLandlock, pruneStore, pruneStores, repoGrant, runnerFence, sandboxSelfTest, shortTmpName, SOCKET_SUFFIX_ROOM, SUN_PATH_MAX, WEBKIT_MEDIA_DIR, webkitMediaGrant } from "../src/fence.js";
 import { randomUUID } from "node:crypto";
 
 const { abi } = probeLandlock();
@@ -66,6 +66,38 @@ describe("fence profile", () => {
 
   it("names Claude Code's project folder the way Claude Code does", () => {
     expect(claudeProjectSlug("/home/node/workspaces/repos/473754fd-edfe-4179-96d6-267ebd93e294.git")).toBe("-home-node-workspaces-repos-473754fd-edfe-4179-96d6-267ebd93e294-git");
+  });
+});
+
+// BOS-3846: Playwright's Linux WebKit writes the media it plays to /var/tmp/WebKit-Media-XXXXXX, a path compiled into the
+// browser, and the fence refused /var/tmp, so a video that buffers to disk (the promo's full video) never played.
+describe("WebKit's media temp folder (BOS-3846)", () => {
+  it("is granted read-write when the image holds the webkit add-on, and not otherwise", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wk-media-"));
+    expect(webkitMediaGrant("webkit@1.64.1", dir)).toEqual([dir]);
+    expect(webkitMediaGrant("agent-browser@0.39.0,webkit@1.64.1", dir)).toEqual([dir]);
+    expect(webkitMediaGrant("agent-browser@0.39.0", dir)).toEqual([]);
+    expect(webkitMediaGrant("", dir)).toEqual([]);
+    expect(webkitMediaGrant("webkit@1.64.1", path.join(dir, "missing"))).toEqual([]);
+  });
+
+  it("is /var/tmp, and never /tmp, /var or anything wider", () => {
+    expect(WEBKIT_MEDIA_DIR).toBe("/var/tmp");
+    const rules = fenceProfile({ cwd: "/work/t1", home: "/work/h1", tmp: "/work/h1/tmp", readWrite: [WEBKIT_MEDIA_DIR] });
+    expect(rules.rw).toContain("/var/tmp");
+    for (const wide of ["/tmp", "/var", "/"]) expect(rules.rw).not.toContain(wide);
+  });
+
+  it.skipIf(!live)("lets a fenced process create its temp file there, and refuses the same write without the grant", () => {
+    const inside = mkdtempSync(path.join(tmpdir(), "wk-fence-"));
+    const media = mkdtempSync(path.join(tmpdir(), "wk-media-"));
+    const script = `: > '${media}/WebKit-Media-abc123' && echo wrote`;
+    const granted = fenced(inside, script, {}, { readWrite: webkitMediaGrant("webkit@1.64.1", media) });
+    expect(granted.stdout).toContain("wrote");
+    expect(existsSync(path.join(media, "WebKit-Media-abc123"))).toBe(true);
+    const refused = fenced(inside, script.replace("abc123", "def456"), {}, {});
+    expect(refused.stdout).not.toContain("wrote");
+    expect(existsSync(path.join(media, "WebKit-Media-def456"))).toBe(false);
   });
 });
 

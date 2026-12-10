@@ -72,6 +72,34 @@ describe("limit estimate and daily use (R78)", () => {
     expect(new Date(f.runsOutAt).getTime()).toBeGreaterThanOrEqual(weekReset * 1000);
   });
 
+  // BOS-3633: Claude Max at 100% for the week said Fable "runs out Sat 5 Dec 01:21". Fable runs out at its own 50% cap, and
+  // nothing outlasts a used-up week.
+  it("stops Fable at its 50% cap, and gives no limit a run-out time once the week is used up", async () => {
+    const c = (ctx = await setup());
+    const weekReset = new Date(Date.now() + 3_600_000);
+    const fableReset = new Date(Date.now() + 20 * 3_600_000);
+    const fable = "seven_day_overage_included";
+    const rows = (week: number) => [
+      { fundingSourceId: c.sub.id, window: fable, utilization: 0.1, resetsAt: fableReset, observedAt: new Date(Date.now() - 12 * 3_600_000) },
+      { fundingSourceId: c.sub.id, window: fable, utilization: 0.34, resetsAt: fableReset, observedAt: new Date() },
+      { fundingSourceId: c.sub.id, window: "seven_day", utilization: 0.3, resetsAt: weekReset, observedAt: new Date(Date.now() - 12 * 3_600_000) },
+      { fundingSourceId: c.sub.id, window: "seven_day", utilization: week, resetsAt: weekReset, observedAt: new Date() },
+    ];
+    await c.db.insert(quotaSamples).values(rows(0.6));
+    const open = (await c.req("GET", `/api/funding-sources/${c.sub.id}/status`)).json().forecasts[fable];
+    // 24% over 12 h is 2% an hour: 8 hours to the 50% cap (33 hours to 100%), and the fable window resets in 20.
+    const startedAt = rows(0.6)[1]!.observedAt.getTime();
+    expect((new Date(open.runsOutAt).getTime() - startedAt) / 3_600_000).toBeCloseTo(8, 0);
+    expect(open.beforeReset).toBe(true);
+
+    await c.db.delete(quotaSamples);
+    await c.db.insert(quotaSamples).values(rows(1));
+    const status = (await c.req("GET", `/api/funding-sources/${c.sub.id}/status`)).json();
+    for (const w of ["seven_day", fable]) {
+      expect(status.forecasts[w]).toMatchObject({ runsOutAt: null, runsOutPerHour: null, beforeReset: false, usedUpUntil: weekReset.toISOString() });
+    }
+  });
+
   it("adds up a week of runs and spend per day", async () => {    const c = (ctx = await setup());
     const agent = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", fundingSourceId: c.sub.id })).json() as { id: string };
     const credit = (await c.req("POST", "/api/funding-sources", { name: "API", kind: "api_credit", provider: "anthropic", monthlyGrantUsd: 100, cycleAnchor: new Date(Date.now() - 86_400_000).toISOString() })).json() as { id: string };

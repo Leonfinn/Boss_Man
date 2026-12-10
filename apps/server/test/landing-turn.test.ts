@@ -194,8 +194,16 @@ describe("mergeState waiting on GitHub CI (BOS-2605)", () => {
   it("adds the time its check passed when it is known (BOS-2605 criterion 1)", () => {
     const since = Date.parse("2026-11-25T15:25:39Z");
     const passed = Date.parse("2026-11-25T15:10:05Z");
-    expect(ciPhaseWords(since, passed)).toBe("waiting for GitHub CI since 15:25 UTC (its check passed at 15:10)");
-    expect(holderPhase({ ...(ctx({ ci: since }) as object), landings: new Map(), phases: new Map() } as never, "a", passed)).toBe("waiting for GitHub CI since 15:25 UTC (its check passed at 15:10)");
+    expect(ciPhaseWords(since, { at: passed, passed: true })).toBe("waiting for GitHub CI since 15:25 UTC (its check passed at 15:10)");
+    expect(holderPhase({ ...(ctx({ ci: since }) as object), landings: new Map(), phases: new Map() } as never, "a", { at: passed, passed: true })).toBe("waiting for GitHub CI since 15:25 UTC (its check passed at 15:10)");
+  });
+  it("never says passed for a check that failed (BOS-4023: BOS-4010 on 8 Dec, check failed 21:42, seat waiting on the seat ahead)", () => {
+    const since = Date.parse("2026-12-08T22:11:00Z");
+    const failed = Date.parse("2026-12-08T21:42:27Z");
+    const want = "waiting for GitHub CI since 22:11 UTC (its check failed at 21:42; waiting on the merge ahead of it before it is retried or restacked)";
+    expect(ciPhaseWords(since, { at: failed, passed: false })).toBe(want);
+    expect(holderPhase({ ...(ctx({ ci: since }) as object), landings: new Map(), phases: new Map() } as never, "a", { at: failed, passed: false })).toBe(want);
+    expect(want).not.toMatch(/passed/);
   });
   it("without a CI wait it still says merging", async () => {
     expect(await mergeState.call({ landing: l } as never, ctx({}), "a")).toBe("merge merging (since 15:25 UTC)");
