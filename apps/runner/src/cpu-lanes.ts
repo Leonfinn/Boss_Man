@@ -99,7 +99,7 @@ export function cgroupFreeMemory(read: Read = readFile): number | undefined {
   return Math.max(0, limit - Math.max(0, used - cache));
 }
 
-/** Threads the free memory allows one check (1.2 GB a worker, free memory split across the slots); undefined when there is no memory limit. */
+/** Threads the free memory allows one check (1.2 GB a worker, free memory split across the slots still starting or free); undefined when there is no memory limit. */
 export function memoryThreads(slots: number, read: Read = readFile): number | undefined {
   const free = cgroupFreeMemory(read);
   return free === undefined ? undefined : Math.max(1, Math.floor(free / Math.max(1, slots) / BYTES_PER_WORKER));
@@ -129,7 +129,7 @@ export class CpuLanes {
   private busy = new Map<number, number>();
 
   constructor(
-    private readonly opts: { slots: number; allowed: number[]; quota?: number; log?: (m: string) => void; memory?: () => number | undefined },
+    private readonly opts: { slots: number; allowed: number[]; quota?: number; log?: (m: string) => void; memory?: (remainingSlots: number) => number | undefined },
   ) {}
 
   /** How many CPUs this machine lets the checks use in all (the allowed CPUs, or the quota when that is lower). */
@@ -141,11 +141,21 @@ export class CpuLanes {
   /** Takes the first lane nobody holds (the least used one when all are held). `want` is the owner's threads-per-check setting. */
   acquire(label: string, want?: number): Lane {
     const slots = Math.max(1, this.opts.slots);
-    // BOS-1027: with no threads-per-check set, free memory (1.2 GB a worker, split across the slots) still caps the lane's width, as it
-    // does in scripts/check-threads.mjs; BOSSMAN_CHECK_THREADS is exported from the lane, so it must not lift that cap.
-    const byMemory = want && want >= 1 ? undefined : this.opts.memory?.();
-    const wanted = want && want >= 1 ? Math.floor(want) : Math.min(defaultThreads(this.usable, slots), byMemory ?? Infinity);
-    const threads = Math.max(1, Math.min(wanted, this.opts.allowed.length));
+    let active = 0;
+    for (const n of this.busy.values()) active += n;
+    const remainingSlots = Math.max(1, slots - active);
+    const explicit = want && want >= 1 ? Math.floor(want) : undefined;
+    const cpuDefault = defaultThreads(this.usable, slots);
+    // BOS-4114: separate the taskset CPU lane width from the memory-capped worker count. Each slot keeps its full
+    // CPU lane (at least 2 CPUs when allowed CPUs permit, unless an explicit `want` is given) so lanes stay disjoint
+    // and Chromium/Node/Vite are not pinned onto 1 logical CPU when free memory or slot count caps vitest to 1 worker.
+    const laneWidth = explicit
+      ? Math.max(1, Math.min(explicit, this.opts.allowed.length))
+      : Math.min(Math.max(2, cpuDefault), this.opts.allowed.length);
+    // BOS-1027 / BOS-4114: with no threads-per-check set, free memory (1.2 GB a worker, split only across the slots
+    // starting or still free, not the ones already running inside memory.current) caps BOSSMAN_CHECK_THREADS.
+    const byMemory = explicit ? undefined : this.opts.memory?.(remainingSlots);
+    const threads = explicit ? laneWidth : Math.max(1, Math.min(cpuDefault, byMemory ?? Infinity, this.opts.allowed.length));
     let index = 0;
     let least = Infinity;
     for (let i = 0; i < slots; i++) {
@@ -156,8 +166,11 @@ export class CpuLanes {
       }
     }
     this.busy.set(index, (this.busy.get(index) ?? 0) + 1);
-    const cpus = cpuList(laneCpus(this.opts.allowed, index, threads));
-    this.opts.log?.(`cpu lane ${index}: ${label} runs on CPUs ${cpus} (${threads} threads)`);
+    const assigned = laneCpus(this.opts.allowed, index, laneWidth);
+    const cpus = cpuList(assigned);
+    const why = byMemory !== undefined && byMemory < cpuDefault ? " (memory cap)" : "";
+    const detail = assigned.length === threads ? `${threads} threads` : `${assigned.length} CPUs, ${threads} worker thread${threads === 1 ? "" : "s"}${why}`;
+    this.opts.log?.(`cpu lane ${index}: ${label} runs on CPUs ${cpus} (${detail})`);
     let released = false;
     return {
       index,
@@ -208,7 +221,7 @@ export class CpuLanes {
       return null;
     }
     const slots = Math.max(1, opts.slots);
-    const lanes = new CpuLanes({ slots: opts.slots, allowed, quota: quotaCpus(opts.read), log, memory: () => memoryThreads(slots, opts.read) });
+    const lanes = new CpuLanes({ slots: opts.slots, allowed, quota: quotaCpus(opts.read), log, memory: (remaining) => memoryThreads(remaining, opts.read) });
     const t = Math.min(defaultThreads(lanes.usable, opts.slots), memoryThreads(slots, opts.read) ?? Infinity);
     log(
       `cpu lanes: on. ${slots} check(s) at once, ${Math.max(1, t)} threads each by default, from the top of CPUs ${cpuList(allowed)}` +
