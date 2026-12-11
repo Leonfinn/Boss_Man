@@ -39,19 +39,24 @@ const FAULT_HEADER = /\((?:fault|decision) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 /**
  * The fault cards a fault wake's note names ("(fault <id>)" for a fixer, "(decision <id>)" for the CEO), or null when the
- * note's first line does not open with one. A fault note is a few lines about one card (the card's own text is in an
- * <untrusted> block that may hold blank lines), and notes of the same agent, ticket and reason are joined with a blank
- * line (scheduler.ts notify), so every note starts with its header and nothing else is in it. A wake whose note does not
- * start that way is left alone. A card id inside the untrusted text can only add a card that has to be closed too.
+ * note is not provably only about fault cards. A fault note is a few lines about one card, with the card's own text in an
+ * <untrusted> block that may hold blank lines; notes of the same agent, ticket and reason are joined with a blank line
+ * (scheduler.ts notify). So with the untrusted blocks taken out, every paragraph must open with its header: a paragraph
+ * that does not (the owner's message before or after, a command) means the wake carries other work and is left alone.
+ * Only headers outside the untrusted blocks count, so card text cannot add or hide a card. A block that never closes is
+ * not taken out, its blank lines split it, and the pieces without a header keep the wake.
  */
 export function faultCardsOfNote(note: string | null | undefined): string[] | null {
-  const text = (note ?? "").trim();
-  if (!text.split("\n")[0]!.match(new RegExp(FAULT_HEADER.source, "i"))) return null;
-  return [...new Set([...text.matchAll(FAULT_HEADER)].map((m) => m[1]!.toLowerCase()))];
+  const outside = (note ?? "").replace(/<untrusted\b[^>]*>[\s\S]*?<\/untrusted>/gi, "[card text]");
+  const paragraphs = outside.split(/\n\s*\n/).filter((p) => p.trim());
+  if (!paragraphs.length) return null;
+  const ids = new Set<string>(); // local to one call, gone when it returns, so nothing to lose on restart
+  for (const p of paragraphs) {
+    if (!new RegExp(FAULT_HEADER.source, "i").test(p.trim().split("\n")[0]!)) return null;
+    for (const m of p.matchAll(FAULT_HEADER)) ids.add(m[1]!.toLowerCase());
+  }
+  return [...ids];
 }
-
-/** The reason a card wake of this kind is dropped, in the words the activity line and the wake row carry. */
-export const settledDropWhy = (reason: string): string => (FAULT_WAKE_REASONS.includes(reason) ? SETTLED_FAULT_DROP_WHY : SETTLED_CARD_DROP_WHY);
 
 /** The activity line for a dropped card wake: a card wake is the CEO's, a fault wake is its fixer's or the CEO's. */
 export const droppedCardWakeSummary = (reason: string, why: string): string => `Dropped a "${reason}" wake${FAULT_WAKE_REASONS.includes(reason) ? "" : " for the CEO"}: ${why}`;

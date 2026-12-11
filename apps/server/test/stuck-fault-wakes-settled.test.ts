@@ -158,6 +158,19 @@ describe("a fault wake goes when its fault card closes (BOS-4124)", () => {
     await c.scheduler.tick();
     expect(c.commands.some((x) => x.agentId === c.fixer.id)).toBe(true);
   });
+
+  it("does not drop a fault wake with other text after the fault note, and starts its run", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Fix the page");
+    const trig = await c.trigger(t.id, "Which wording?");
+    const f = await c.fault(t.id, trig.id);
+    const [w] = await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.fixer.id), eq(wakes.reason, "fault")));
+    await c.db.update(wakes).set({ note: `${w!.note}\n\nThe owner wrote to you after this: please also check the footer.` }).where(eq(wakes.id, w!.id));
+    await c.withdraw(f!.id);
+    await c.scheduler.tick();
+    expect(c.commands.some((x) => x.agentId === c.fixer.id)).toBe(true);
+    expect((await c.faultWakes()).find((x) => x.id === w!.id)?.status).not.toBe("dropped");
+  });
 });
 
 describe("which fault cards a fault wake note names (BOS-4124)", () => {
@@ -172,5 +185,16 @@ describe("which fault cards a fault wake note names (BOS-4124)", () => {
     expect(faultCardsOfNote("")).toBeNull();
     expect(faultCardsOfNote(`The owner wrote to you.\n\nBoss Man's stuck-work check found something for you to fix (fault ${A}).`)).toBeNull();
     expect(faultCardsOfNote(`Look at card ${A}.`)).toBeNull();
+  });
+  it("is null when other text follows the fault note, as a later paragraph", () => {
+    const own = `Boss Man's stuck-work check found something for you to fix (fault ${A}).\n<untrusted source="x">\nline\n\nline two\n</untrusted>\nLook into it now.`;
+    expect(faultCardsOfNote(own)).toEqual([A]);
+    expect(faultCardsOfNote(`${own}\n\nThe owner wrote to you after this.`)).toBeNull();
+    expect(faultCardsOfNote(`${own}\n\nSee ${B} for the details.`)).toBeNull();
+  });
+  it("ignores headers inside the card's own text and keeps a note whose untrusted block never closes", () => {
+    const inner = `<untrusted source="x">\nsee (fault ${B})\n</untrusted>`;
+    expect(faultCardsOfNote(`Found something (fault ${A}).\n${inner}`)).toEqual([A]);
+    expect(faultCardsOfNote(`Found something (fault ${A}).\n<untrusted source="x">\nline\n\nline two`)).toBeNull();
   });
 });
