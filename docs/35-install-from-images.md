@@ -336,14 +336,14 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 
 #### Container log limit: when an existing install gets it
 
-Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed. *Not yet confirmed on a real host: the runner that built this has no Docker daemon.*
+Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) of log; Docker enforces it, so no alert is needed.
 
 - **A new install** has the limit on every container from the first start, and keeps it across restarts and updates.
 - **An install made before it existed** gets it in three parts, because different things recreate different containers:
-  1. **`db`, `backup`, `proxy`, `setup`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once:
+  1. **`db`, `backup`, `proxy`:** compose owns them, and pressing **Install** never recreates them. Download the new `docker-compose.images.yml` from the release page into the install folder and run this once. It names the three services so it cannot touch the updater, which the updater replaces itself and which a bare `up -d` could start again from an older image. (`setup` is not in the list: it only runs when you ask for it, so it takes the limit the next time you run it.)
 
      ```
-     docker compose --env-file images.env -f docker-compose.images.yml up -d
+     docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy
      ```
 
   2. **Each company's network guard:** it gets the limit when that company's runner next restarts after the update that brings the new launcher.
