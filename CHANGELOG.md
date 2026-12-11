@@ -73,10 +73,10 @@ Release step: adding to this file is part of every release (Release Manager, on 
    newest commits fails; record that commit's sha, or when it prints none, fix the reason it names (no green CI run, an
    image missing, or workflow files that differ) before recording anything. A branch that moves this line to a commit
    these three rules turn down is refused before it can merge, so a wrong line is caught where it is written. Write the
-   line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record <sha> writes the
-   line (replacing the old one, never adding a second) and refuses a commit Release cannot use, and the label command in
-   step 8 writes the labels; commit both together so a label cannot claim a version for work the released commit does not
-   hold. A pressed Release with
+   line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record --label
+   0.1.0-beta.N <sha> writes the line (replacing the old one, never adding a second), refuses a commit Release cannot
+   use, and writes this week's "In image" labels on the same file in the same step, so a label cannot claim a version for
+   work the released commit does not hold; commit both together. A pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a

@@ -28,17 +28,28 @@ case "$url" in
   https://api.github.com/repos/acme/boss-man/*)
     echo "fake curl: unexpected API call $url" >&2; exit 22 ;;
   https://ghcr.io/token*)
+    # A registry that cannot be read at all (a network drop, a rate limit) fails at the token step too.
+    [ -e "$FAKE/registry-unreachable" ] && { echo "curl: (7) Failed to connect to ghcr.io port 443: Connection refused" >&2; exit 7; }
     echo '{"token":"anon"}' ;;
   https://ghcr.io/v2/*/manifests/*)
+    # A registry that is up but unreachable for every request is a read failure, not a missing image.
+    [ -e "$FAKE/registry-unreachable" ] && { echo "curl: (7) Failed to connect to ghcr.io port 443: Connection refused" >&2; exit 7; }
     # The digest we answer is a hash of the image reference (name+tag), so an unknown tag is still a stable "found"
     # digest: the fake registry holds every tag. A missing image is modelled with a single-arch marker per image name.
     ref="${url#https://ghcr.io/v2/}"; name="${ref%%/manifests/*}"; last="${url##*/manifests/}"
-    # -I is the head request that reads the digest: answer a hash of the image reference (name+tag), so an unknown tag is
-    # still a stable "found" digest. The body request asks for a digest; use it as-is. A single-arch marker is keyed by the
-    # image's short name and that digest.
+    # -I is the head request that reads the status and the digest. -D writes the headers to the file after it, -w appends
+    # the status code. A single-arch marker is keyed by the image's short name and the digest.
     if printf '%s\n' "$@" | grep -qx -- '-I'; then
       dig="$(printf 'sha256:%s' "$(printf '%s:%s' "${name##*/}" "$last" | sha256sum | cut -c1-64)")"
-      echo "HTTP/2 200"; echo "docker-content-digest: $dig"
+      # A missing image in the registry (the package was never published for that tag): answer 404.
+      if [ -e "$FAKE/notfound/${name##*/}_${last}" ]; then
+        # The test always passes -D <file>; write the 404 headers there and the status on stdout.
+        prev=""; for a in "$@"; do if [ "$prev" = "-D" ]; then echo "HTTP/2 404" >"$a"; fi; prev="$a"; done
+        printf '404'
+      else
+        prev=""; for a in "$@"; do if [ "$prev" = "-D" ]; then echo "HTTP/2 200" >"$a"; echo "docker-content-digest: $dig" >>"$a"; fi; prev="$a"; done
+        printf '200'
+      fi
     else
       echo "FAKEBODY name=$name last=$last check=$FAKE/single/${name##*/}_${last} exists=$([ -e "$FAKE/single/${name##*/}_${last}" ] && echo y || echo n)" >&2
       if [ -e "$FAKE/single/${name##*/}_${last}" ]; then
@@ -67,7 +78,8 @@ tag_of() { printf 'sha-%s' "$(printf '%s' "$1" | cut -c1-12)"; }
 # The digest the fake registry answers for an image name at a commit's tag (a hash of "name:tag", as the fake makes it).
 dig_of() { printf 'sha256:%s' "$(printf '%s:%s' "$1" "$(tag_of "$2")" | sha256sum | cut -c1-64)"; }
 reset_fake() {
-  rm -rf "$S/fake/ci" "$S/fake/single" "$S/fake/ci-error"; mkdir -p "$S/fake/ci" "$S/fake/single"
+  rm -rf "$S/fake/ci" "$S/fake/single" "$S/fake/ci-error" "$S/fake/registry-unreachable" "$S/fake/notfound"
+  mkdir -p "$S/fake/ci" "$S/fake/single"
 }
 # Every image present for a commit, both architectures (a multi-arch index, the default in the fake curl).
 all_images() { :; }
@@ -160,6 +172,38 @@ run docs-record "$C4" >/dev/null && fail "an error body must not let the docs li
 why="$(run explain "$C4")" || : # explain exits 1 when nothing is ready, which is what we assert on below
 ! printf '%s' "$why" | grep -q "no green CI run" || fail "an error body must not be reported as 'no green CI run': $why"
 printf '%s' "$why" | grep -q "could not read the CI runs" || fail "an error body must be 'could not read the CI runs': $why"
+
+# --- 7c. a registry that cannot be read is "could not read", never "images missing" ----------------------------------
+# (BOS-4158, Rex's must-fix 1: on a host that cannot reach ghcr.io the gate must skip, not refuse with a false
+# "images missing". A transport failure (no connection, a timeout, a rate limit) is a read failure, not a missing image.)
+reset_fake; good "$C4"; touch "$S/fake/registry-unreachable"
+run docs-record "$C4" >/dev/null && fail "an unreadable registry must not let the docs line name the commit"
+why="$(run docs-record "$C4" 2>&1)" || :
+printf '%s' "$why" | grep -q "could not read the images" || fail "an unreadable registry must say 'could not read the images': $why"
+! printf '%s' "$why" | grep -q "images missing" || fail "an unreadable registry must not be reported as 'images missing': $why"
+# The docs-record gate skips on "could not read", so a branch that moves the line to this commit is not refused (the
+# release run judges it again where the network is known good). A small repository with a branch that adds the line,
+# compared with a base that does not have it, so the gate judges the new commit.
+G7="$S/repo7"; mkdir -p "$G7"
+git -C "$G7" init -q -b main; git -C "$G7" config user.email t@example.com; git -C "$G7" config user.name t
+printf '# What\x27s new\n\n## 2026-12-11\n\n- a change\n' >"$G7/CHANGELOG.md"
+git -C "$G7" add -A; git -C "$G7" commit -qm base
+B7="$(git -C "$G7" rev-parse HEAD)"; good "$B7"
+git -C "$G7" update-ref refs/remotes/origin/main "$B7"
+git -C "$G7" checkout -q -b mover
+printf '# What\x27s new\n\n<!-- Docs checked up to %s -->\n\n## 2026-12-11\n\n- a change\n' "$B7" >"$G7/CHANGELOG.md"
+git -C "$G7" add -A; git -C "$G7" commit -qm "move the line"
+out="$(cd "$G7" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" GH_TOKEN=test-token RELEASE_DOCS_BRANCH="origin/main" \
+  "$REPO_ROOT/scripts/docs-record-gate.sh" check origin/main 2>&1)" || fail "an unreadable registry should let the gate pass with a skip, not refuse: $out"
+printf '%s' "$out" | grep -q "SKIPPED" || fail "the gate should skip, not refuse, when the registry cannot be read: $out"
+
+# --- 7d. a real 404 in the registry is still "images missing" -------------------------------------------------------
+# (The other half of must-fix 1: a package that is genuinely not published must read as missing, not as a read failure.)
+reset_fake; good "$C4"; mkdir -p "$S/fake/notfound"
+touch "$S/fake/notfound/boss-man-launcher_$(tag_of "$C4")"
+why="$(run docs-record "$C4" 2>&1)" && fail "a 404 image must not let the docs line name the commit"
+printf '%s' "$why" | grep -q "images missing (no boss-man-launcher image)" || fail "a 404 must say 'no <name> image', not a read failure: $why"
 
 # --- 8. no Docker or cosign is used; gh is only a fallback for a developer's logged-in copy -----------------------
 # The PATH here holds only the fake curl and the git the test itself runs with: if the script reached for docker or cosign

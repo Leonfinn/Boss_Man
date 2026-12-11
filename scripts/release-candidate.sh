@@ -100,11 +100,20 @@ ci_reason() {
 
 # Rule 2: every image there for both architectures, as a digest per image. Prints nothing when it passes.
 images_reason() {
-  local sha="$1" tag first name fails=()
+  local sha="$1" tag first name arch fails=() unread=()
   tag="sha-$(printf '%s' "$sha" | cut -c1-12)"
   first="$(prefix)"
   for name in $(images); do
-    if ! arch="$(image_arches "$first/$name:$tag")"; then
+    # image_arches exits 0 with the platforms, 3 when the image really is not there (HTTP 404/401: not found, or a package
+    # this token may not see), 4 when it could not be read at all (a network drop, a rate limit, no anonymous token). A
+    # "could not read" is never reported as "images missing": the gate only skips on "could not read", and a false "missing"
+    # would refuse a branch on a host that cannot reach the registry (BOS-4158).
+    arch="$(image_arches "$first/$name:$tag")"; local rc=$?
+    if [ "$rc" = 4 ]; then
+      unread+=("$name")
+      continue
+    fi
+    if [ "$rc" != 0 ]; then
       fails+=("no $name image")
       continue
     fi
@@ -112,6 +121,12 @@ images_reason() {
       fails+=("$name lacks amd64 or arm64")
     fi
   done
+  if [ "${#unread[@]}" -gt 0 ]; then
+    local joined="" f
+    for f in "${unread[@]}"; do joined="${joined:+$joined, }$f"; done
+    echo "could not read the images ($joined)"
+    return 1
+  fi
   if [ "${#fails[@]}" -gt 0 ]; then
     local joined="" f
     for f in "${fails[@]}"; do joined="${joined:+$joined, }$f"; done
@@ -121,8 +136,10 @@ images_reason() {
 }
 
 # The platforms of a multi-arch image in a registry, one "os/arch" per line, read with curl and jq (no Docker). Accepts the
-# registry's anonymous pull token for ghcr.io/docker.io; other registries are assumed to be pullable with no token, which
-# is true for the public images and gives a plain "could not read" for a private one with no credentials.
+# registry's anonymous pull token for ghcr.io/docker.io; other registries are assumed to be pullable with no token.
+# Exit 0 with the platforms; 3 when the image is not there (HTTP 404, or 401 for a package this credential may not see);
+# 4 when it could not be read at all (a network drop, a rate limit, a timeout, no anonymous token). The caller must never
+# report 4 as "the image is missing" (BOS-4158: the gate skips on "could not read", never on "missing").
 image_arches() {
   local ref="$1" host path token apiurl accept tag
   # Split "<registry>/<namespace>/<name>:<tag>" into the registry host, the repository path and the tag.
@@ -136,26 +153,35 @@ image_arches() {
   if [ "$host" = ghcr.io ] || [ "$host" = docker.io ] || [ "$host" = index.docker.io ]; then
     token="$(curl -fsS --max-time 20 "https://${host}/token?scope=repository:${path}:pull&service=${host}" 2>/dev/null | jq -r '.token // empty' 2>/dev/null)" || token=""
   fi
-  local headers
+  # One HEAD request: -D writes the headers to a temp file, -w appends the status code, and a transport failure (no
+  # connection, a timeout, a rate limit) exits 4 with no status to read.
+  local hdr code digest ok=0
+  hdr="$(mktemp "${TMPDIR:-/tmp}/rc-hdr.XXXXXX")" || return 4
   if [ -n "${token:-}" ]; then
-    headers="$(curl -fsS -I --max-time 20 -H "$accept" -H "Authorization: Bearer $token" "${apiurl}${path}/manifests/${tag}" 2>/dev/null)" || return 1
+    code="$(curl -sS -I --max-time 20 -D "$hdr" -o /dev/null -w '%{http_code}' -H "$accept" -H "Authorization: Bearer $token" "${apiurl}${path}/manifests/${tag}" 2>/dev/null)" || ok=$?
   else
-    headers="$(curl -fsS -I --max-time 20 -H "$accept" "${apiurl}${path}/manifests/${tag}" 2>/dev/null)" || return 1
+    code="$(curl -sS -I --max-time 20 -D "$hdr" -o /dev/null -w '%{http_code}' -H "$accept" "${apiurl}${path}/manifests/${tag}" 2>/dev/null)" || ok=$?
   fi
-  local digest
-  digest="$(printf '%s' "$headers" | tr -d '\r' | sed -nE 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*(sha256:[0-9a-f]+).*/\1/p' | head -n 1)"
-  [ -n "$digest" ] || return 1
+  if [ "$ok" != 0 ]; then rm -f "$hdr"; return 4; fi
+  case "${code: -3}" in
+    200) ;;
+    404 | 401) rm -f "$hdr"; return 3 ;;
+    *) rm -f "$hdr"; return 4 ;;
+  esac
+  digest="$(tr -d '\r' <"$hdr" | sed -nE 's/^[Dd]ocker-[Cc]ontent-[Dd]igest:[[:space:]]*(sha256:[0-9a-f]+).*/\1/p' | head -n 1)"
+  rm -f "$hdr"
+  [ -n "$digest" ] || return 4
   local body
   if [ -n "${token:-}" ]; then
-    body="$(curl -fsS --max-time 30 -H "$accept" -H "Authorization: Bearer $token" "${apiurl}${path}/manifests/${digest}" 2>/dev/null)" || return 1
+    body="$(curl -fsS --max-time 30 -H "$accept" -H "Authorization: Bearer $token" "${apiurl}${path}/manifests/${digest}" 2>/dev/null)" || return 4
   else
-    body="$(curl -fsS --max-time 30 -H "$accept" "${apiurl}${path}/manifests/${digest}" 2>/dev/null)" || return 1
+    body="$(curl -fsS --max-time 30 -H "$accept" "${apiurl}${path}/manifests/${digest}" 2>/dev/null)" || return 4
   fi
   # A multi-arch image is an index (manifests); a single-arch one is a manifest with no manifests list. Both are read.
   printf '%s' "$body" | jq -r '
     if (.manifests? // empty) then
       [.manifests[]? | select(.platform.os == "linux") | "linux/" + (.platform.architecture // "")]
-    else ["linux/unknown"] end | .[]' 2>/dev/null || return 1
+    else ["linux/unknown"] end | .[]' 2>/dev/null || return 4
 }
 
 # Rule 3: the commit's workflow files equal main's. Prints nothing when it passes.

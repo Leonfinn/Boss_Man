@@ -103,4 +103,22 @@ grep -q "^<!-- Docs checked up to $GOOD -->$" "$G/CHANGELOG.md" || fail "record 
 rec record "$BAD" >/dev/null && fail "record must refuse a commit the release cannot use"
 [ "$(grep -c '^<!-- Docs checked up to ' "$G/CHANGELOG.md")" = 1 ] || fail "a refused record must not change the file"
 
+# record --label: the line and this week's "In image <version>" labels are written in one step, on the same file (criterion
+# 4), so a label cannot claim a version for work the recorded commit does not hold. The label command is the real
+# scripts/changelog-label.sh, which the test points at with CHANGELOG_LABEL_SH.
+git -C "$G" checkout -q main
+: >"$S/ready/$GOOD"
+printf "# What's new\n\n## 8 January 2026\n\n**Not in an image yet:** \n\n- A new thing you will notice.\n\n## 1 January 2026\n\n- Old line.\n" >"$G/CHANGELOG.md"
+commit "before record --label" >/dev/null
+rec2() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" READY="$S/ready" BADCI="$S/badci" \
+  RELEASE_CANDIDATE_SH="$S/bin/fake-candidate.sh" CHANGELOG_LABEL_SH="$REPO_ROOT/scripts/changelog-label.sh" \
+  "$GATE" "$@" 2>&1); }
+out="$(rec2 record --label 0.1.0-beta.9 "$GOOD")" || fail "record --label should write the line and the labels: $out"
+grep -q "^<!-- Docs checked up to $GOOD -->$" "$G/CHANGELOG.md" || fail "record --label should still write the line"
+grep -q '^\*\*In image 0.1.0-beta.9\*\*$' "$G/CHANGELOG.md" || fail "record --label should write the In image label: $(cat "$G/CHANGELOG.md")"
+echo "$out" | grep -q "commit both in one change" || fail "record --label should say to commit both together: $out"
+# A bad version is refused by the label command, and the caller is told to fix it by hand in the same commit.
+out="$(rec2 record --label not-a-version "$GOOD")" && fail "record --label should refuse a bad version: $out"
+echo "$out" | grep -q "by hand in the same commit" || fail "a refused label should tell the caller to fix it by hand: $out"
+
 echo "docs-record-gate.test.sh: ok"

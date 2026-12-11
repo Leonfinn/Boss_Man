@@ -15,12 +15,12 @@
 #       docs-record (a green push CI run, every image for amd64 and arm64, workflow files equal to main's); otherwise the
 #       branch is refused with the plain reason, before it can merge. It also refuses a branch that adds a second line, or
 #       that writes a line without the exact shape, since the release gate refuses both.
-#   docs-record-gate.sh record <sha> [file]
+#   docs-record-gate.sh record [--label <version>] <sha> [file]
 #       Write the "Docs checked up to" line in one change (CHANGELOG.md by default), replacing an existing one rather than
-#       adding a second. The image labels are written in the same change by the release runbook (the branch that lands runs
-#       changelog-label.sh label-release first and this on the same commit), so a label cannot claim a version for work the
-#       released commit does not hold. Refuses (exit 1) when the commit does not pass release-candidate.sh docs-record, so
-#       a bad line is never committed in the first place.
+#       adding a second. With --label <version> it also writes this week's "In image <version>" labels on the same file in
+#       the same step (scripts/changelog-label.sh label), so the line and the labels are one change and a label cannot claim
+#       a version for work the recorded commit does not hold (BOS-4158, criterion 4). Refuses (exit 1) the line when the
+#       commit does not pass release-candidate.sh docs-record, so a bad line is never committed in the first place.
 #
 # The commit is judged by scripts/release-candidate.sh, the same three rules the weekly pick uses, so the record, the labels
 # and the release never disagree.
@@ -38,7 +38,19 @@ die() { echo "docs-record-gate: $*" >&2; exit 2; }
 record_shas() { printf '%s\n' "$1" | sed -nE "s/$RECORD_RE/\\1/p"; }
 
 cmd_record() {
-  local sha="${1:?commit}" f="${2:-$FILE}"
+  local label="" sha="" f=""
+  # Options first: --label <version> also writes this week's "In image <version>" labels on the same file in the same
+  # step, so the "Docs checked up to" line and the labels are one change and a label cannot claim a version for work the
+  # recorded commit does not hold (BOS-4158, criterion 4). Then the commit, then the file.
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --label) label="${2:-}"; shift 2 ;;
+      --label=*) label="${1#--label=}"; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  sha="${1:?commit}"; f="${2:-$FILE}"
   [ -f "$f" ] || die "$f is missing"
   # Judge the commit first: a line that cannot be released is never written.
   local why
@@ -69,6 +81,17 @@ cmd_record() {
   cat "$tmp" > "$f"
   rm -f "$tmp"
   echo "docs-record-gate: recorded the docs check up to ${sha:0:12} in $f"
+  if [ -n "$label" ]; then
+    # The labels are written in the same step, on the same file, so both land in one change (criterion 4). The label
+    # command is the one the runbook's step 8 uses; if it refuses (a bad version), the line is already written and the
+    # caller is told, so they can fix and re-run with the same version.
+    local labelsh="${CHANGELOG_LABEL_SH:-$HERE/changelog-label.sh}"
+    if ! "$labelsh" label "$label" "$f"; then
+      echo "docs-record-gate: the \"Docs checked up to\" line was written, but the labels for $label were not. Run $labelsh label $label $f by hand in the same commit (BOS-4158)." >&2
+      return 1
+    fi
+    echo "docs-record-gate: wrote the line and the \"In image $label\" labels together; commit both in one change."
+  fi
 }
 
 # The shas this branch changed the line to: the new line's shas that main's line did not already have.

@@ -137,8 +137,16 @@ cmd_pick() {
       # The newest few commits the walk examined, newest first, so the report stays short.
       mapfile -t probe < <(printf '%s\n' "$list" | head -n "${RELEASE_REFUSE_REPORT:-5}")
       if [ -x "$check_sh" ] && [ "${#probe[@]}" -gt 0 ]; then
+        local explain_err="" explain_rc=0
+        explain_err="$(mktemp "${TMPDIR:-/tmp}/pick-explain.XXXXXX")" || explain_err=/dev/null
         # shellcheck disable=SC2086  # one commit per argument; shas have no spaces
-        reasons_out="$("$check_sh" explain "${probe[@]}" 2>/dev/null || true)"
+        reasons_out="$("$check_sh" explain "${probe[@]}" 2>"$explain_err")" || explain_rc=$?
+        if [ "$explain_rc" -ge 2 ]; then
+          # explain died (exit 2: a setting missing, a repository it cannot read): say why on the run page rather than
+          # fall silently to the old blanket wording, and keep any line it printed first.
+          say "release-candidate.sh explain failed (exit $explain_rc): $(tr '\n' ' ' <"$explain_err" | head -c 500)"
+        fi
+        [ "$explain_err" = /dev/null ] || rm -f "$explain_err"
       fi
       if [ -n "$reasons_out" ]; then
         real="$(printf '%s' "$reasons_out" | grep -v ': ok$' | tr '\n' '; ' | sed 's/; $//')"
