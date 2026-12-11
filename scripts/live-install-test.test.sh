@@ -11,6 +11,7 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 
 for tool in node jq curl script; do
+  # test-lines-ok: a presence probe; a missing tool prints its own "skip" line on the next statement
   command -v "$tool" >/dev/null 2>&1 || { echo "skip: no $tool"; exit 0; }
 done
 
@@ -95,6 +96,21 @@ grep -q 'given: host=\[127.0.0.1\]' "$T/pass/output-2.log" && ok "the --host com
 grep -q "system prune -af --volumes" "$T/docker-calls.log" && ok "Docker is wiped before and after each command (fake docker saw prune)" || bad "no prune seen: $(cat "$T/docker-calls.log")"
 # The command files are the page's text, byte for byte.
 [ "$(cat "$T/pass/command-2.sh")" = "curl -fsSL \"$base/install-images.sh\" | bash -s -- --host \"\$(echo 127.0.0.1)\"" ] && ok "the command file is the page's text unchanged" || bad "command-2.sh differs: $(cat "$T/pass/command-2.sh")"
+
+# 6b. The case that broke the website (BOS-4137): the release the command picks has no install-images.sh, so the download is a 404.
+cat > "$T/site/guides/install-on-linux" <<EOF
+<html><body>
+<pre><code>curl -fsSL &quot;$base/no-such-release/install-images.sh&quot; | bash</code></pre>
+</body></html>
+EOF
+run notfound
+[ "$?" = 1 ] && grep -q "exit code 22" "$T/notfound/output-1.log" && jq -r .reason "$T/notfound/result.json" | grep -q "did not install a healthy Boss Man" && ok "a command whose download is a 404 fails the run (the BOS-4137 case)" || bad "404 case: $(cat "$T/notfound.out")"
+cat > "$T/site/guides/install-on-linux" <<EOF
+<html><body>
+<pre><code>curl -fsSL &quot;$base/install-images.sh&quot; | bash</code></pre>
+<pre><code>curl -fsSL &quot;$base/install-images.sh&quot; | bash -s -- --host &quot;\$(echo 127.0.0.1)&quot;</code></pre>
+</body></html>
+EOF
 
 # 7. A command that stops part-way fails, with its output kept.
 : > "$T/site/fail-install"
