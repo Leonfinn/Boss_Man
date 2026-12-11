@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, write
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkSite } from "./check.mjs";
+import { checkCommandPlaceholders } from "./commands.mjs";
 import { checkUmami } from "./umami.mjs";
 import { escapeHtml, inline, renderMarkdown } from "./markdown.mjs";
 
@@ -651,9 +652,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!process.env.UMAMI_SCRIPT_URL) console.warn("WARNING: UMAMI_SCRIPT_URL and UMAMI_WEBSITE_ID are not set: this build has no visitor statistics");
   // The pre-publish check: a page missing its head tags or the Umami script stops the publish here, before anything is deployed.
   const problems = checkSite(outDir, { siteUrl: (process.env.SITE_URL ?? "").replace(/\/+$/, ""), umami: checkUmami(process.env.UMAMI_SCRIPT_URL, process.env.UMAMI_WEBSITE_ID) });
-  if (problems.length) {
-    console.error(problems.map((p) => "- " + p).join("\n"));
-    console.error(`\nSite check failed: ${problems.length} problem(s)`);
+  // BOS-4138: no copyable command may carry a placeholder the reader must fill in. This part needs no network, so it runs on
+  // every build (and so on every branch); publish-site.sh runs the full check, every URL and release file, before it deploys.
+  const commandProblems = checkCommandPlaceholders({ dist: outDir });
+  if (problems.length || commandProblems.length) {
+    console.error([...problems, ...commandProblems].map((p) => "- " + p).join("\n"));
+    console.error(`\nSite check failed: ${problems.length + commandProblems.length} problem(s)`);
     process.exit(1);
   }
 }

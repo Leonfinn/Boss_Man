@@ -340,6 +340,10 @@ fi
   # BOS-1549: two guides in docs/ must not share a number, counting pages main added since this branch left it. Runs on
   # every branch (it takes well under a second), since a clash can come from main even when the branch touched no doc.
   step "docs numbers are unique" node scripts/check-doc-numbers.mjs "$base"
+  # BOS-4138: a copyable command in README or an install guide must work as pasted (no placeholder the reader fills in that
+  # breaks the shell). Offline and fast (it reads only those files, no build); the built site's own placeholders are checked
+  # by the apps/site tests and, every URL too, by publish-site.sh. A website change runs it because the guides feed the site.
+  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then step "install commands have no placeholder" node apps/site/scripts/commands.mjs --repo-only; fi
   # BOS-2732: the branch must not add proof files (core dumps, logs, scratch folders, screenshots and recordings outside docs/
   # and the shipped image folders). Files main already has are never flagged. Runs on every branch; it reads only added paths.
   step "no added proof files" node scripts/check-proof-files.mjs "$base"
