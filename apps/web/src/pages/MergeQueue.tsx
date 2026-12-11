@@ -17,7 +17,7 @@ import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTota
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
 type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
-type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
+export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
 /** The card a waiting merge is held by (BOS-1078): named, with who raised it and a link straight to it. */
@@ -394,14 +394,49 @@ function StopMerge({ row, onStopped }: { row: WaitingRow; onStopped: () => void 
 }
 
 /**
+/**
+ * BOS-3948: how far along a waiting merge is, for the Merges tab's order. A ticket holding a seat in the line (its landing
+ * is under way: waiting for GitHub CI, or for another ticket's landing turn) comes first; then one next in line for a seat
+ * or a check; then everything else (held by a card, waiting on another ticket, a failed check to retry, waiting on the host).
+ * The owner saw the On GitHub tickets buried at the bottom of 29 rows, below tickets that were only waiting.
+ */
+export const mergeWaitingTier = (state: WaitingState): number =>
+  state === "waiting_for_ci" || state === "waiting_for_turn" || state === "checking"
+    ? 0
+    : state === "waiting_for_seat" || state === "waiting_for_check_capacity" || state === "waiting_for_slot"
+      ? 1
+      : 2;
+
+/**
+ * BOS-3948: the Merges tab's order, most active first. Within a tier the server's order is kept (Array.prototype.sort is
+ * stable), so the waiting tickets stay in their current queue order and rows never jump while nothing has changed.
+ */
+export function orderMergeWaiting<T extends { state: WaitingState }>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => mergeWaitingTier(a.state) - mergeWaitingTier(b.state));
+}
+
+/**
+ * BOS-3948: the Quick checks tab's order: running checks first, then queued (and held) ones. The server already lists them
+ * this way; the sort keeps that rule here too, and a stable sort leaves the queue order inside each group as it was.
+ */
+export function orderQuickChecks<T extends { state: string }>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => Number(a.state !== "running") - Number(b.state !== "running"));
+}
+
+/** The order faces of the waiting list: "Most active first: …" plus, while a search is on, "x of y". */
+const WAITING_ORDER_FACT = "Most active first: on GitHub or next in line, then the rest; within each group, urgent then the longest wait";
+
+/**
  * `firstNumber` (BOS-2508): the running rows above are unnumbered, so the first waiting merge is (running shown + 1) and the
  * last number equals the tab's count. `places` (BOS-3944) maps each ticket to its real place in the full line, so a row found
  * by a search keeps its true position rather than being renumbered in the filtered list.
  */
-export function Waiting({ rows, companyId, onMoved, serverHost, firstNumber = 1, places, filtered, total, onClearFilter }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number; places?: Map<string, number>; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
+export function Waiting({ rows: given, companyId, onMoved, serverHost, firstNumber = 1, places, filtered, total, onClearFilter }: { rows: WaitingRow[]; companyId?: string; onMoved?: () => void; serverHost?: string | null; firstNumber?: number; places?: Map<string, number>; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
+  // BOS-3948: seated and next-in-line merges first; waiting ones keep their queue order below them.
+  const rows = orderMergeWaiting(given);
   const firstFailed = rows.findIndex((r) => r.actor !== "owner" && r.state === "check_failed_retrying");
   const firstStuck = rows.findIndex((r) => r.actor !== "owner" && r.state !== "check_failed_retrying" && r.stuck);
-  const fact = filtered && total !== undefined ? `In merge order: urgent first, then the longest wait · ${shownCountText(rows.length, total)}` : "In merge order: urgent first, then the longest wait";
+  const fact = filtered && total !== undefined ? `${WAITING_ORDER_FACT} · ${shownCountText(rows.length, total)}` : WAITING_ORDER_FACT;
   return (
     <section>
       <SectionHead title="Waiting to merge" fact={fact} />
@@ -562,7 +597,8 @@ export const quickCheckPlaces = (rows: CheckRow[]): Map<string, number> => {
 export function QueuedChecks({ data, allRows, heldBehind, paused, filtered, total, onClearFilter }: { data: CheckQueueData; allRows?: CheckRow[]; heldBehind?: HeldSummary | null; paused?: PausedSummary | null; filtered?: boolean; total?: number; onClearFilter?: () => void }) {
   const held = data.rows.filter((r) => r.heldByMain).length;
   const free = Math.max(0, data.slots - data.running);
-  const rows = quickChecksOf(data.rows);
+  // BOS-3948: running checks above queued ones (the server already orders them so; this keeps the rule in one place too).
+  const rows = orderQuickChecks(quickChecksOf(data.rows));
   const places = quickCheckPlaces(quickChecksOf(allRows ?? data.rows));
   const filteredPart = filtered && total !== undefined && total !== rows.length ? ` · showing ${rows.length} of ${total}` : "";
   return (
@@ -675,12 +711,14 @@ export function MergeQueue({ companies, companyId }: { companies: Company[]; com
   // each section says "x of y" while a filter is on.
   const match = (ref: string | null, title: string, agent: string | null | undefined) => !filtering || matchesFilter(words, searchableText(ref, title, agent));
   const runningRows = data ? data.running.filter((r) => match(r.ref, r.title, r.startedBy)) : [];
-  const waitingRows = data ? data.waiting.filter((r) => match(r.ref, r.title, null)) : [];
+  // BOS-3948: most active first, worked out once on the full list so the rows shown and their place numbers agree.
+  const orderedWaiting = data ? orderMergeWaiting(data.waiting) : [];
+  const waitingRows = orderedWaiting.filter((r) => match(r.ref, r.title, null));
   const recentRows = data ? data.recent.filter((r) => match(r.ref, r.title, null)) : [];
-  const checkRows = cq ? quickChecksOf(cq.rows) : [];
+  const checkRows = cq ? orderQuickChecks(quickChecksOf(cq.rows)) : [];
   // BOS-3944: each waiting merge's real place in the full line, from the unfiltered rows, so a searched row keeps its number.
   const waitingPlaces = new Map<string, number>();
-  data?.waiting.forEach((r, i) => waitingPlaces.set(r.ticketId, data.running.length + 1 + i));
+  orderedWaiting.forEach((r, i) => waitingPlaces.set(r.ticketId, data!.running.length + 1 + i));
   const checkMatch = (r: CheckRow) => !filtering || matchesFilter(words, searchableText(r.ref, r.title, r.requestedBy));
   const cqFiltered: CheckQueueData | null = cq
     ? { ...cq, rows: cq.rows.filter((r) => r.kind === "merge" || checkMatch(r)), finished: cq.finished?.filter((f) => !filtering || matchesFilter(words, searchableText(f.ref, f.title, null))) }
