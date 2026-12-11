@@ -164,7 +164,7 @@ if command -v flock >/dev/null; then
   fi
   # BOS-674: one CPU budget reaches what runs in the slot (check-quick's heavy phase, queued vitest runs): set, or this
   # slot's share as scripts/check-threads.mjs works it out from the slot count in the proof file.
-  budget() { (cd "$here/.." && env -u BOSSMAN_CHECK_THREADS -u GOMAXPROCS -u RAYON_NUM_THREADS -u TOKIO_WORKER_THREADS -u BOSSMAN_CHECK_SLOTS \
+  budget() { (cd "$here/.." && env -u BOSSMAN_CHECK_THREADS -u GOMAXPROCS -u RAYON_NUM_THREADS -u TOKIO_WORKER_THREADS -u BOSSMAN_CHECK_SLOTS -u BOSSMAN_CHECK_SLOTS_BUSY \
       CHECK_ALL_LOCK="$t/tlock" CHECK_ALL_PAIR_PROOF="$t/tproof" "$@" \
       CHECK_ALL_SLOT_COMMAND='echo "got $BOSSMAN_CHECK_THREADS $GOMAXPROCS $RAYON_NUM_THREADS $TOKIO_WORKER_THREADS"' ./scripts/check-all.sh 2>&1); }
   # BOS-2218: no grep -q on these: it quits at the match, and the memory report the script prints after the slot command then
@@ -175,8 +175,15 @@ if command -v flock >/dev/null; then
   # BOS-1261: free memory caps the budget and moves with the runner's load, so both readings get the same fixed amount
   # (6 GiB: split over 3 slots it gives 1 worker, over 1 slot the cap of 4, on any host with 3+ CPUs, so a slot count that is
   # not passed on fails the test even where the CPU rule alone gives 4 either way).
-  want=$(env -u BOSSMAN_CHECK_THREADS BOSSMAN_CHECK_SLOTS=3 BOSSMAN_CHECK_FREE_MEMORY=6442450944 node "$here/check-threads.mjs")
+  want=$(env -u BOSSMAN_CHECK_THREADS -u BOSSMAN_CHECK_SLOTS_BUSY BOSSMAN_CHECK_SLOTS=3 BOSSMAN_CHECK_FREE_MEMORY=6442450944 node "$here/check-threads.mjs")
   budget BOSSMAN_CHECK_FREE_MEMORY=6442450944 | grep -x "got $want $want $want $want" >/dev/null || fail "3-slot budget is not $want: $(budget BOSSMAN_CHECK_FREE_MEMORY=6442450944)"
+  # BOS-4114: with 2 of 3 slots already held, check-slot.sh exports BOSSMAN_CHECK_SLOTS_BUSY=2 so free memory is not divided by all 3 slots.
+  ( exec 7>"$t/tlock.slot.1"; flock 7; exec 8>"$t/tlock.slot.2"; flock 8; : >"$t/busy.ready"; exec sleep 300 ) & busy_h=$!
+  for _ in $(seq 100); do [ -e "$t/busy.ready" ] && break; sleep 0.05; done
+  [ -e "$t/busy.ready" ] || fail "3rd slot with 2 busy: slot holder never acquired locks"
+  want3=$(env -u BOSSMAN_CHECK_THREADS BOSSMAN_CHECK_SLOTS=3 BOSSMAN_CHECK_SLOTS_BUSY=2 BOSSMAN_CHECK_FREE_MEMORY=6442450944 node "$here/check-threads.mjs")
+  budget BOSSMAN_CHECK_FREE_MEMORY=6442450944 | grep -x "got $want3 $want3 $want3 $want3" >/dev/null || fail "3rd slot with 2 busy is not $want3: $(budget BOSSMAN_CHECK_FREE_MEMORY=6442450944)"
+  kill "$busy_h" || true; wait "$busy_h" || true
   rm -f "$t/tproof"
   mkdir "$t/bin"; printf '#!/bin/sh\nexit 0\n' >"$t/bin/pnpm"; cp "$t/bin/pnpm" "$t/bin/node"; chmod +x "$t/bin/pnpm" "$t/bin/node"
   lock() { (cd "$here/.." && PATH="$t/bin:$PATH" CHECK_ALL_LOCK="$t/lock" CHECK_ALL_STOP_AFTER_LOCK=1 CHECK_ALL_QUEUE_REPORT=1 CHECK_ALL_PAIR_PROOF="$t/proof" "$@" ./scripts/check-all.sh 2>&1); }
