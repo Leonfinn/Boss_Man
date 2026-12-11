@@ -185,7 +185,7 @@ export function runsToCsv(rows: RunRow[], companies: Company[]): string {
 
 function RunTable({ rows, companies, finished }: { rows: RunRow[]; companies: Company[]; finished: boolean }) {
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={finished ? "Finished runs" : "Runs in progress"}>
       <table>
         <thead>
           <tr>
@@ -293,7 +293,7 @@ function WaitingTable({ rows, companies, onChanged }: { rows: WaitingWake[]; com
     }
   };
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Waiting run starts">
       <table>
         <thead>
           <tr>
@@ -411,7 +411,7 @@ export function ReasonSummary({ rows, onPick }: { rows: ReasonRow[]; onPick: (re
     <details>
       <summary>Why runs started, last 7 days</summary>
       {rows.length ? (
-        <div className="table-wrap">
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Why runs started, last 7 days">
           <table>
             <thead>
               <tr>

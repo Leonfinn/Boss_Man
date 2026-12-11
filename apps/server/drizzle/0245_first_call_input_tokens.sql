@@ -1,0 +1,1 @@
+ALTER TABLE "runs" ADD COLUMN "first_call_input_tokens" integer;

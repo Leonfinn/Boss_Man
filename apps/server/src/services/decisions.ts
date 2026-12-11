@@ -285,7 +285,8 @@ export type DecisionContext =
   | { type: "permission"; runnerId: string; runId: string; requestId: string; /** The tool call this was raised for and its title: a later request for the same call is covered by an Allow here. */ toolCallId?: string; toolTitle?: string | null; /** The whole tool input, normalised, so only an exact repeat matches this card (BOS-376). */ toolInput?: string; plan?: boolean; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; ticketId?: string | null; explain?: PermissionExplanation; /** What the rules judge made of it and the company setting at the time (BOS-337); the human's answer is logged next to it. */ judge?: JudgeNote; always?: AlwaysChoice[]; /** The agent that asked, so an "always" rule can be limited to it (BOS-294). */ alwaysAgent?: { id: string; name: string }; /** Temp-file cleanup, sent to the CEO first (BOS-111). */ tempCleanup?: boolean; /** Deletes in the agent's working copy, sent to the CEO first (BOS-120). */ workingCopy?: WorkingCopy; /** Who on the team settled it, and why (BOS-111 audit). */ settled?: Settled; /** A repeat of a command this run already had an Allow once for (BOS-376): the card answered at once, with sameAs. */ settledByRepeat?: { sameAs: string; at: string }; /** A repeat of the same command in the same run, settled from this card when its answer arrives (BOS-376). */ repeats?: Array<{ requestId: string; runnerId: string; at: string; settled?: "allow" | "deny" }> }
   | { type: "engagement"; engagementId: string }
   | { type: "question"; /** Why only the owner can take this card (BOS-1318). Counted by Moony; the CEO may never answer one. */ ownerOnly?: OwnerOnlyKind; ownerOnlyWhy?: string; /** What the agent tried first, and why only the owner can do this. */ triedFirst?: string; /** Numbered steps when the owner must do something, with no checker tags (BOS-1665). */ steps?: string[]; /** Where each step's clicks came from (R19), by step; the owner reads a muted line from it, never the tag. */ stepSources?: Array<StepSource | null>; /** Why this ask is still fresh even though the owner answered something like it before (BOS-123). */ stillNeeded?: string; /** The card opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** The owner has to act (BOS-243 rule 1: never phone-approvable). */ ownerMustDo?: true; /** The raiser marked it as holding the linked ticket's merge until it is answered (BOS-1078); without it the card never holds a merge. */ holdsMerge?: true; /** One line, by the asking agent, on what the recommended option does: the phone Approve text (BOS-243). */ approveSummary?: string; /** What the owner-step lint flagged, and a CEO override (BOS-417). */ lint?: CardLint; /** A plan put by submit_plan for a plan-first ticket that has no ExitPlanMode (BOS-531): approving it sets planApprovedAt. */ plan?: boolean; /** BOS-3339: the planner's plain-words summary of the plan, shown first on the card. */ ownerSummary?: string; ticketId?: string; /** The after-merge criteria this card settles, as 0-based indexes into the ticket's list (BOS-963): the owner's answer records those, whatever its wording. Unset means the card's own words decide. */ criterionIndexes?: number[]; /** What each option means for those criteria, by option text: pass, fail or none (BOS-1155). The only thing that turns an answer into a verdict. */ optionVerdicts?: Record<string, "pass" | "fail" | "none">; /** Ordering against other owner cards (BOS-551): this one has to be done after these. */ doAfter?: OrderLink[]; /** Ordering against other owner cards: this one has to be done before these. */ doBefore?: OrderLink[]; /** A restart of the server would reset what this card measures, so a server update card lists it to do first (BOS-551). */ resetsOnRestart?: boolean; /** BOS-2085 (R54): the card asks the owner to put something live; a repo security alert opening or closing sends it back for a re-check. */ goLive?: true; /** The full commit sha the card's question or steps name as the one to release. */ releasesCommit?: string; /** BOS-2742: options the raiser marked as needing a screenshot (raise_decision needsAttachment), on top of the ones whose words promise one. */ attachOptions?: string[]; /** BOS-2798: options the raiser marked as needing text in the note (raise_decision needsNote), on top of the ones whose words promise it. */ noteOptions?: string[]; /** BOS-3513: every answer the owner took back, newest first: kept as its history, never deleted. */ takenBack?: TakenBackAnswer[]; /** BOS-3513: the other tickets one answer released along with ticketId (BOS-1591), recorded so a take-back can refuse a card whose answer freed several tickets. */ alsoBlockedTicketIds?: string[] }
-  | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockerTicketId: string | null; blockerEngagementId: string | null }
+  /** BOS-4056: blockedTicketIds are all the tickets one blocker holds, and a grouped card's options act on all of their links. A one-ticket card leaves it unset and keeps blockedTicketId alone. */
+  | { type: "stale_blocker"; dependencyId: string; blockedTicketId: string; blockedTicketIds?: string[]; blockerTicketId: string | null; blockerEngagementId: string | null }
   | { type: "stalled_run"; runnerId: string; runId: string }
   | { type: "deploy"; deployId: string; /** BOS-1516: the owner's Priority 1 work is in this deploy: the card is marked urgent, headed "Ready to put live". */ urgent?: DeployUrgent }
   /** The follow-up after a feature ships: did it move its key result? */
@@ -444,6 +445,8 @@ export const CAN_TAKE_BACK_SCAN = 400;
  * choice: dropping one as a "duplicate" would take away that choice.
  */
 const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
+/** BOS-3825: proposal cards the CEO may withdraw itself while nobody has answered them. Not deploys, sign-offs, permissions or skills. */
+const CEO_OWN_PROPOSAL_TYPES = new Set(["model_change", "instructions", "rename", "team_plan"]);
 
 /** BOS-3183: the most cards one raise_decision `replaces` list may close. */
 export const REPLACES_MAX = 10;
@@ -1721,11 +1724,25 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
 
   async function answerStaleBlocker(ctx: Extract<DecisionContext, { type: "stale_blocker" }>, answer: string, extra: AnswerExtra) {
     const [blocked] = await db.select({ title: tickets.title }).from(tickets).where(eq(tickets.id, ctx.blockedTicketId));
+    // BOS-4056: one card can name several tickets held by the same blocker; its answer acts on every one of them.
+    const blockedIds = ctx.blockedTicketIds?.length ? ctx.blockedTicketIds : [ctx.blockedTicketId];
+    const dependencyIds = ctx.dependencyId
+      ? [
+          ctx.dependencyId,
+          ...(await db
+            .select({ id: ticketDependencies.id })
+            .from(ticketDependencies)
+            .where(and(inArray(ticketDependencies.blockedTicketId, blockedIds), ctx.blockerTicketId ? eq(ticketDependencies.blockerTicketId, ctx.blockerTicketId) : ctx.blockerEngagementId ? eq(ticketDependencies.blockerEngagementId, ctx.blockerEngagementId) : sql`false`)))
+            .map((r) => r.id),
+        ]
+      : [];
     if (answer === DROP) {
-      await db.delete(ticketDependencies).where(eq(ticketDependencies.id, ctx.dependencyId));
-      await releaseIfFree(ctx.blockedTicketId);
+      await db.delete(ticketDependencies).where(inArray(ticketDependencies.id, [...new Set(dependencyIds)]));
+      for (const id of blockedIds) await releaseIfFree(id);
       return;
     }
+    // BOS-4056: a grouped card names every ticket the blocker holds, so its wake says what is waiting in all of them.
+    const waiting = blockedIds.length === 1 ? `"${blocked?.title ?? "Another ticket"}"` : `${blockedIds.length} tickets`;
     if (ctx.blockerTicketId) {
       const assignee = answer === REASSIGN ? extra.assigneeAgentId! : undefined;
       const [before] = assignee ? await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ctx.blockerTicketId)) : [];
@@ -1742,7 +1759,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           ticketId: t.id,
           reason: assignee ? "assigned" : "chased",
           priority: 3,
-          note: `"${blocked?.title ?? "Another ticket"}" is waiting on this ticket${assignee ? ", which has been handed to you" : ", which has had no activity for a while"}. Move it forward, or raise a decision if you're stuck.`,
+          note: `${waiting} is waiting on this ticket${assignee ? ", which has been handed to you" : ", which has had no activity for a while"}. Move it forward, or raise a decision if you're stuck.`,
         });
       }
       return;
@@ -1750,7 +1767,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (ctx.blockerEngagementId) {
       const [eng] = await db.select().from(engagements).where(eq(engagements.id, ctx.blockerEngagementId));
       if (!eng) return;
-      await db.insert(engagementMessages).values({ engagementId: eng.id, fromCompanyId: eng.requesterCompanyId, body: `Chasing: "${blocked?.title ?? "our work"}" is waiting on this engagement.` });
+      await db.insert(engagementMessages).values({ engagementId: eng.id, fromCompanyId: eng.requesterCompanyId, body: `Chasing: ${blockedIds.length === 1 ? `"${blocked?.title ?? "our work"}"` : `${blockedIds.length} of our tickets are`} waiting on this engagement.` });
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, eng.providerCompanyId), eq(agents.role, "ceo")));
       if (ceo && wake) await wake({ agentId: ceo.id, reason: "chased", priority: 3, note: `The engagement "${eng.title}" (${eng.id}) is holding up the requesting company's work. Move it forward, or tell them what's in the way.` });
     }
@@ -3681,7 +3698,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // it is waiting on the owner and can only be answered, not dropped (BOS-149).
       const direct = isSystemCard(d) && ctx.type !== "check_stuck";
       const staleOnly = OWNER_ONLY_ANSWER_TYPES.has(ctx.type) || STALE_ONLY_WITHDRAW_TYPES.has(ctx.type);
-      if (staleOnly) {
+      // BOS-3825: the CEO's own unanswered proposal (model change, instructions, rename, team plan) is the CEO's to take
+      // back. The stale-only rule exists so the CEO can't remove a choice from the owner (BOS-149); retracting a
+      // proposal the CEO itself made, before anyone answered it, takes no choice away. The card is open (checked above),
+      // so nobody has answered it, and it must name this CEO as its author. The withdraw note still goes to the audit list.
+      const ownProposal = CEO_OWN_PROPOSAL_TYPES.has(ctx.type) && (ctx as { byAgentId?: string }).byAgentId === input.agentId;
+      if (ownProposal) {
+        // Allowed whether or not the card is stale.
+      } else if (staleOnly) {
         // Two open sign-offs or loop cards for one ticket are normal (one per round), so a duplicate
         // is not a reason to clear one of the owner's own cards: only a finished ticket is.
         if (!(await cardInvalidReason(db, d))) {
@@ -4164,6 +4188,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           } catch (err) {
             // Nothing changed, so leave the card open for another try.
             await db.update(decisions).set({ status: "open", answer: null, answeredAt: null }).where(eq(decisions.id, id));
+            // BOS-3824: the agent's setup is no longer the one this card was raised against (the owner changed it since).
+            // Another try can't succeed, so Boss Man closes the card with the reason and the agent stays as it is.
+            if ((err as { staleCard?: boolean }).staleCard) {
+              const reason = (err as Error).message;
+              await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+              throw new AnswerError(`${reason} Boss Man closed this card instead of applying it, so nothing was changed.`);
+            }
             throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
           }
         }
@@ -4221,8 +4252,20 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
-        else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
+        if (answer === APPROVE_MERGE) {
+          // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
+          // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
+          // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
+          const { settleOwnerHeldReviews, pendingAgentReviewKinds } = await import("./signoff.js");
+          await settleOwnerHeldReviews(db, ctx.ticketId, now(), extra.settledBy ? null : ctx.head ?? null);
+          // Dougal's round-1 finding: an agent review still pending is that reviewer's wait, never signed off ahead of it.
+          // Starting a merge now would bounce a high-risk ticket (ReviewError 409 → retry card + alert) or land/close a
+          // medium/low-risk one past the unreviewed change. Settle only what the owner holds, and leave the ticket in
+          // review on the agent's verdict: the merge starts itself once the last review is in.
+          if (await pendingAgentReviewKinds(db, ctx.ticketId).then((k) => k.length === 0)) {
+            await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
+          }
+        } else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
       } else if (ctx.type === "check_stuck") {
         if (answer === CHECK_SEND_BACK) await loopHooks?.sendBack(ctx.ticketId, `The review was approved, but ${ctx.command ? `the check \`${ctx.command}\`` : "the merge"} couldn't finish, so the ticket can't be merged yet. Fix it, then move the ticket back to review.\n\nLast output:\n${ctx.output}`, "the owner");
         else

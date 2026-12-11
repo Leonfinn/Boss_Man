@@ -16,7 +16,8 @@ import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
-import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 
@@ -225,6 +226,17 @@ leader.onPromote(async () => {
   // Cloud's table), so an owner's past runs stop reading as free. Guarded by a setting so it runs once; a failure leaves
   // the guard unset for the next start. Runs after startBackground() so it never delays the loops.
   void repriceUnpricedRunsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpriced reprice failed"));
+  // BOS-3609: once after this ships, move the runs booked to a source that can't serve their model (a kimi run on a
+  // Claude Max card) to the source that did, so they leave the wrong card and count on the right one. Guarded by a
+  // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
+  // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
+  void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
+  // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
+  // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.
+  void repriceRunsOnSourceChange(db)
+    .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
+    .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

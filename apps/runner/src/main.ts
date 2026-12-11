@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, overMessage, RunMemGuard, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -162,7 +162,7 @@ const sessions = new SessionManager({
   // BOS-4036: memGuard is constructed once `sessions` exists below and only read when runs start/end.
   memory: {
     peekPeak: (runId) => memGuard.peekPeak(runId),
-    takePeak: (runId, pgrp) => memGuard.takePeak(runId, pgrp),
+    takePeak: (runId, root) => memGuard.takePeak(runId, root),
     oomKillCount: () => memGuard.readOomKillCount(),
     checkOomKill: () => memGuard.checkOomKill(),
   },
@@ -309,6 +309,7 @@ const beat = setInterval(() => {
 const cpuLog = path.join(checkQueueDirs(coordDir).gate, "cpu-samples.log");
 const cpuSampler = new CpuSampler({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   checkGroups,
   emit: (message) => appendCpuLogLine(cpuLog, message),
 });
@@ -318,15 +319,26 @@ cpuBeat.unref();
 // BOS-4032 & BOS-4036: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its
 // own run and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
 // The same sampler also tracks per-run peak memory and watches the container's cgroup oom_kill counter.
-const runnerMemLimit = runnerLimitBytes();
-const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerMemLimit);
+const runnerLimit = runnerLimitBytes();
+const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
+const mb = (b: number) => Math.round(b / 1024 ** 2);
 const memGuard = new RunMemGuard({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   ceilingBytes: agentCeiling,
   onOver: (runId, used, ceiling) => {
     const message = overMessage(used, ceiling);
-    log(`run ${runId} stopped for memory: ${Math.round(used / 1024 ** 2)} MB over ${Math.round(ceiling / 1024 ** 2)} MB`);
+    log(`run ${runId} stopped for memory: ${mb(used)} MB over ${mb(ceiling)} MB`);
+    connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
+    sessions.stopForMemory(runId, message);
+  },
+  // BOS-4089: the whole runner nearly full; the run using the most (above an even share) is stopped with a reason.
+  runnerLimit,
+  runnerAnon: () => runnerAnonBytes(),
+  onFull: (runId, used, share, runnerUsed, limit) => {
+    const message = fullMessage(used, share, runnerUsed, limit);
+    log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
   },
@@ -336,7 +348,7 @@ const memGuard = new RunMemGuard({
       type: "runner.oom_kill",
       delta: report.delta,
       total: report.total,
-      ...(runnerMemLimit !== null ? { limitBytes: runnerMemLimit } : {}),
+      ...(runnerLimit !== null ? { limitBytes: runnerLimit } : {}),
       runs: report.runs,
     });
   },

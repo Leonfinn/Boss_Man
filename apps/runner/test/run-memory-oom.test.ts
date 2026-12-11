@@ -138,8 +138,8 @@ describe("SessionManager + RunMemGuard memory and OOM reporting (BOS-4036)", () 
       runGroups: () => manager.runGroups(),
       ceilingBytes: 0,
       onOver: () => {},
-      readProcs: (groups) => {
-        if (!pgid || !groups.has(pgid) || oomCount > 10) return [];
+      readProcs: (roots) => {
+        if (!pgid || !roots.some((r) => r.pid === pgid) || oomCount > 10) return [];
         return [
           { pid: pgid, pgrp: pgid, anonBytes: 18 * GIB },
           { pid: pgid + 1, pgrp: pgid, anonBytes: 512 * 1024 ** 2 },
