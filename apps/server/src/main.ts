@@ -18,6 +18,7 @@ import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
+import { linkUnpaidDefaultAgentsOnce } from "./services/agents.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
 import { installRejectionGuard } from "./process-guards.js";
 
@@ -231,6 +232,9 @@ leader.onPromote(async () => {
   // setting so it runs once; a failure leaves the guard unset for the next start. Never delays the loops. A run left
   // with no source that serves it raises one owner card, so it is not silent (BOS-3609 review).
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
+  // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
+  // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
+  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

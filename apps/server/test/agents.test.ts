@@ -5,8 +5,8 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { AGENT_TEMPLATES } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, ceoChapters, fundingSources, runs, tickets, wakes } from "../src/db/schema.js";
-import { teamCostLine } from "../src/services/agents.js";
+import { activity, agents, ceoChapters, fundingSources, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { UNPAID_AGENT_BACKFILL_DONE, linkUnpaidDefaultAgentsOnce, teamCostLine } from "../src/services/agents.js";
 import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -261,15 +261,51 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ model: null, fundingSourceId: claude!.id });
   });
 
-  it("links an unpaid default-model agent to the account that can run it on the next Agents page load (BOS-3586)", async () => {
-    // The built-in Wiki Maintainer is created with no model and no account; on a company with a Claude plan it
-    // should name the plan and show no warning.
+  it("links an unpaid default-model agent to a subscription that can run it, once at start (BOS-3586)", async () => {
+    // The built-in Wiki Maintainer is created with no model and no account; on a company with a Claude plan the
+    // one-time start-up backfill links the plan, so its row names it and shows no warning. The Agents page GET no
+    // longer writes: the link is made before the page is read.
     const c = (ctx = await setup());
     const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
     const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
     expect(wiki!.fundingSourceId).toBeNull();
+    await linkUnpaidDefaultAgentsOnce(c.db);
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]).toMatchObject({ fundingSourceId: claude!.id });
     const row = ((await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === wiki!.id)!;
     expect(row.funding).toBe("Claude Max");
+  });
+
+  it("never links an unpaid agent with a named model, even when a pay-as-you-go account fits it (BOS-3586)", async () => {
+    // Rod's must-fix: the backfill must not move a real model onto an account nobody chose, least of all an API
+    // key that bills for the time it works. Only a blank (Default) model is linked.
+    const c = (ctx = await setup());
+    await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_credit", provider: "anthropic" });
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    await c.db.update(agents).set({ model: "claude-opus-4-5", fundingSourceId: null }).where(eq(agents.id, wiki!.id));
+    await linkUnpaidDefaultAgentsOnce(c.db);
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
+  });
+
+  it("does not link a default-model agent to a pay-as-you-go account, only to a subscription (BOS-3586)", async () => {
+    // A blank model is the harness's default; only a plan pays for it at no extra cost. An API key is never linked
+    // without the owner choosing it.
+    const c = (ctx = await setup());
+    await c.db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_credit", provider: "anthropic" });
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    expect(wiki!.fundingSourceId).toBeNull();
+    await linkUnpaidDefaultAgentsOnce(c.db);
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
+  });
+
+  it("links a later company's default-model agent on a restart, when the plan is already in place (BOS-3586)", async () => {
+    // A company created after the first start (a later Wiki Maintainer) is linked the next time the server starts,
+    // with the plan already connected. The pass is guarded and idempotent; here the guard is cleared to stand for
+    // that restart.
+    const c = (ctx = await setup());
+    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    await c.db.delete(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
+    await linkUnpaidDefaultAgentsOnce(c.db);
     expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]).toMatchObject({ fundingSourceId: claude!.id });
   });
 

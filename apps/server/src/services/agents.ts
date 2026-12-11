@@ -43,6 +43,48 @@ export class StaleModelCardError extends AgentError {
  */
 export const currentAgents = (): SQL => isNull(agents.retiredAt);
 
+/** The guard that makes the unpaid-agent backfill run once, however often the server starts (run-source-repair's pattern). */
+export const UNPAID_AGENT_BACKFILL_DONE = "agent_unpaid_backfill:bos-3586";
+
+/**
+ * BOS-3586, one-time pass at start (like repairRunSourcesOnce): links the agents hired or set up before this fix
+ * with no account AND no model (the built-in Wiki Maintainer on a new company, an older Default hire) to a
+ * subscription account that can run their harness, so their row names the plan instead of "No account to run on yet".
+ *
+ * It is deliberately narrow. Only a blank model is linked: a blank model is the harness's default, so any
+ * subscription that can run the harness pays for it at no extra cost. An agent with a named model is left as it is
+ * (the owner chose no saved source could pay it), so a real model is never moved onto an account nobody chose - least
+ * of all a pay-as-you-go one (BOS-3335's confirm). It runs once at start rather than on a read, so the Agents page GET
+ * never writes, and a company created later gets it on the next start. A failure leaves the guard unset and is retried.
+ * Never throws.
+ */
+export async function linkUnpaidDefaultAgentsOnce(db: Db, log: (message: string) => void = (m) => console.warn(m)): Promise<{ applied: boolean; linked: number }> {
+  try {
+    const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
+    if (done) return { applied: false, linked: 0 };
+    const sources = await db.select().from(fundingSources);
+    // A subscription is the "no extra cost" account a Default agent runs on; nothing else is linked automatically.
+    const plans = sources.filter((s) => s.kind === "subscription");
+    let linked = 0;
+    if (plans.length) {
+      const unpaid = await db.select({ id: agents.id, agentKind: agents.agentKind }).from(agents).where(and(isNull(agents.retiredAt), isNull(agents.fundingSourceId), sql`coalesce(${agents.model}, '') = ''`));
+      const fits: FundingFit[] = plans.map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
+      for (const a of unpaid) {
+        const pick = fitsFundingSources(a.agentKind, "", fits, null)[0];
+        if (!pick) continue;
+        await db.update(agents).set({ fundingSourceId: pick.id }).where(eq(agents.id, a.id));
+        linked += 1;
+      }
+    }
+    await db.insert(settings).values({ key: UNPAID_AGENT_BACKFILL_DONE, value: { at: new Date().toISOString(), linked } }).onConflictDoNothing();
+    if (linked) log(`unpaid-agent backfill (BOS-3586): linked ${linked} default-model agent${linked === 1 ? "" : "s"} with no account to a subscription that can run them.`);
+    return { applied: true, linked };
+  } catch (err) {
+    log(`unpaid-agent backfill (BOS-3586) failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`);
+    return { applied: false, linked: 0 };
+  }
+}
+
 type AgentRow = typeof agents.$inferSelect;
 export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred" | "workingHours">>;
 /** Fields whose changes are kept, and can be undone, under the name the history shows. */
@@ -800,19 +842,6 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     async list(companyId: string) {
       const t = now();
       const monthStart = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));
-      // BOS-3586: an agent hired (or set up before this fix) with no account, whose model can be paid for now,
-      // is linked to the account that fits on this load, so the Wiki Maintainer and older Default hires stop
-      // showing "No account to run on yet". Only the assignee-less setup agents need this; each is done once.
-      const unpaid = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), isNull(agents.fundingSourceId)));
-      if (unpaid.length) {
-        const all = await db.select().from(fundingSources);
-        if (all.length) {
-          for (const a of unpaid) {
-            const pick = (await fittingSources(companyId, a.agentKind, a.model ?? "", null, all))[0];
-            if (pick) await db.update(agents).set({ fundingSourceId: pick.id }).where(eq(agents.id, a.id));
-          }
-        }
-      }
       const rows = await db.select({ a: agents, funding: fundingSources.name, fundingKind: fundingSources.kind }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(eq(agents.companyId, companyId));
       const live = await db
         .select({ agentId: runs.agentId, ticketId: runs.ticketId, ticket: tickets.title, purpose: runs.purpose })
