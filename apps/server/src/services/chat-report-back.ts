@@ -9,13 +9,19 @@
 // The wake is an ordinary owner_chat wake (same class, same merge into a waiting wake, same recovery after a restart),
 // so a wake queued across a runner swap still fires; the due list is on the ticket row, not in memory.
 import { and, asc, eq, gt, inArray, isNotNull, lte } from "drizzle-orm";
-import { ASK_A_QUESTION, ticketRef } from "@boss-man/shared";
+import { ASK_A_QUESTION, slugify, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
 
 const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
+
+// BOS-4167: a card that names a wiki page says so as a page link the screen can make clickable, so the owner
+// opens the report in one click. The page is named by title, and its address is built from that title with the
+// one rule the wiki itself stores pages by (packages/shared/src/slug.ts). Cards raised before this still carry
+// the old plain "(page <slug>)" text; the card renderer links that too, so old cards work as well.
+const pageLink = (p: { title: string; slug: string }) => `"${p.title}" (page [[${slugify(p.title)}]])`;
 
 /** A chat run changed this ticket: it is to be reported back in that run's agent's chat. The first chat run to touch it keeps the mark. */
 export async function markReportInChat(db: Db, runId: string, ticketId: string, now: Date = new Date()): Promise<void> {
@@ -78,7 +84,7 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
   const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
   const made = ids.length ? await db.select({ number: tickets.number, title: tickets.title }).from(tickets).where(and(inArray(tickets.id, ids), eq(tickets.companyId, t.companyId))) : [];
   return {
-    pages: pages.map((p) => `"${p.title}" (page ${p.slug})`),
+    pages: pages.map(pageLink),
     followUps: made.sort((a, b) => (a.number ?? 0) - (b.number ?? 0)).map((f) => `${ticketRef(c?.prefix, f.number) ?? "a ticket"} "${f.title}"`),
   };
 }
@@ -107,7 +113,7 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   // A code ticket with no page produced nothing the owner can read; its chat report stands. A noCode report always closes.
   if (!t.noCode && !pages.length) return [];
   const f = await factsOf(db, due);
-  const parts = [`${due.ref} "${t.title}" ${outcomeWords(due)}.`, ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []), ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : [])];
+  const parts = [`${due.ref} "${t.title}" ${outcomeWords(due)}.`, ...(pages.length ? [`The report: ${pages.map(pageLink).join(", ")}.`] : []), ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : [])];
   const [row] = await db
     .insert(decisions)
     .values({

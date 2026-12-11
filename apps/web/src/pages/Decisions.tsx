@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
@@ -28,6 +28,7 @@ import { StartBlockBar, type StartBlock } from "../components/StartBlock";
 import { LoadError } from "../components/LoadError";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { GuideLink } from "../guide-links";
+import { linkContext, linkPieces } from "../links";
 
 // A card's note and own-word answer are kept in this browser as they are typed (BOS-637): a
 // freeze or a reload must not cost the owner what they wrote. The cards arrive one at a time, so
@@ -159,7 +160,7 @@ const ALREADY_LANDING = /already being checked and merged|merge is running now/i
 const PREVIEW_LINES = 8;
 
 /** Long text shows its first lines and opens in place, so a card stays short until it's read. */
-export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
+export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs, companyId, noun }: { text: string; label?: string; lines?: number; chars?: number; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; /** Names what opens ("plan": "Show the whole plan (21 lines)"). */ noun?: string }) {
   const [open, setOpen] = useState(false);
   const lines = text.split("\n");
   const byLines = lines.length > keep + 2 ? lines.slice(0, keep).join("\n") : text;
@@ -168,7 +169,7 @@ export function MoreText({ text, label, lines: keep = PREVIEW_LINES, chars, refs
   return (
     <div>
       {label && <p style={{ fontWeight: 600, margin: "8px 0 4px" }}>{label}</p>}
-      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} />…</> : <Linked text={text} refs={refs} />}</p>
+      <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{long && !open ? <><Linked text={preview} refs={refs} companyId={companyId} />…</> : <Linked text={text} refs={refs} companyId={companyId} />}</p>
       {long && (
         <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? "▾ Show less" : noun ? `▸ Show the whole ${noun} (${lines.length} line${lines.length === 1 ? "" : "s"})` : `▸ Show all${byLines !== text ? ` (${lines.length - keep} more lines)` : ""}`}
@@ -356,7 +357,7 @@ function DeployUpdateView({ u }: { u: DeployUpdate }) {
  * The fences are read by the same parser as the server's card lint (BOS-550), so a step the lint accepts renders
  * its commands as blocks, labelled fence lines and indented list items included.
  */
-function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"]; stored?: StepSource | null }) {
+function StepText({ text, refs, companyId, stored }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links (BOS-4167). */ companyId?: string; stored?: StepSource | null }) {
   // BOS-1665: the server takes the R19 tag out once and keeps the step's source beside it (`stored`). A card raised
   // before that still has the tag in its text, so it is split here too; either way the owner reads a muted line.
   const split = splitStepSource(text);
@@ -366,7 +367,7 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   const parts: StepPiece[] = parsed.length ? parsed : [{ type: "text", text: shown }];
   return (
     <>
-      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} /></span>))}
+      {parts.map((p, i) => (p.type === "command" ? <CommandBlock key={i} command={p.text} where={p.where} /> : <span key={i} style={{ display: "block", whiteSpace: "pre-wrap" }}><Linked text={p.text} refs={refs} companyId={companyId} /></span>))}
       {source?.kind === "seen" && (
         <span className="muted" data-step-source style={{ display: "block", fontSize: 12 }}>Written from <a href={`/api/ticket-images/${source.imageId}`} target="_blank" rel="noreferrer">your screenshot</a>{source.takenAt ? ` of ${source.takenAt}` : ""}</span>
       )}
@@ -377,13 +378,23 @@ function StepText({ text, refs, stored }: { text: string; refs?: Decision["refs"
   );
 }
 
-function Linked({ text, refs }: { text: string; refs?: Decision["refs"] }) {
-  if (!refs || !Object.keys(refs).length) return <>{text}</>;
+/**
+ * A card's text with its links made clickable (BOS-4167): the same shared builder chat, Markdown and the wiki use
+ * (links.ts), so a wiki page named on a card opens in one click and a ticket number inside a page address is never
+ * turned into a ticket. It reads the card's own resolved tickets (`refs`), which keep the server's wording exactly,
+ * and the company, so [[slug]] names a page in this company's wiki. The card's own text decides the page address,
+ * not a title: a page Boss Man writes as "(page <slug>)" is linked to that slug, and an old card works the same.
+ */
+export function Linked({ text, refs, companyId }: { text: string; refs?: Decision["refs"]; /** The card's company, for page links. */ companyId?: string }) {
+  const ctx = linkContext(companyId, refs ? Object.values(refs).find((t) => t.ref)?.ref.replace(/-\d+$/, "") : null, { tickets: refs ? Object.values(refs).map((t) => ({ id: t.ticketId, number: Number(t.ref.replace(/^.*-/, "")), prefix: t.ref.replace(/-\d+$/, "") })) : undefined });
   return (
     <>
-      {text.split(/\b([A-Za-z][A-Za-z0-9]{0,9}-\d{1,9})\b/).map((part, i) => {
-        const t = i % 2 ? refs[part.toUpperCase()] : undefined;
-        return t ? <a key={i} href={`#/tickets/${t.ticketId}`} title={t.title}>{part}</a> : part;
+      {linkPieces(text, ctx).map((p, i) => {
+        if (p.kind === "text") return <Fragment key={i}>{p.text}</Fragment>;
+        if (p.kind === "image") return <a key={i} href={p.src} target="_blank" rel="noreferrer"><img src={p.src} alt={p.alt} loading="lazy" style={{ maxWidth: "100%" }} /></a>;
+        if (p.kind === "file") return <a key={i} href={p.href} download>{p.text}</a>;
+        const title = refs?.[p.text.toUpperCase()]?.title;
+        return <a key={i} href={p.href} title={title}>{p.text}</a>;
       })}
     </>
   );
@@ -1209,29 +1220,29 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (
                       // The question's first paragraph is the heading shown just above; the rest is the usual deploy question.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n") || d.question} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : d.context?.type === "instructions" && d.context.instructions ? (
                       <>
                         {/* The question holds only the start of the new text; the decision keeps all of it, and that is what's applied. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\nNew instructions:")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         <MoreText label="New instructions" text={d.context.instructions} />
                       </>
                     ) : d.context?.type === "standing_rules" ? (
                       <>
                         {/* The decision holds the exact text that will be saved, already stripped and capped; show all of it. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.text ? <MoreText label="New rules" text={d.context.text} /> : <p>This clears the standing rules.</p>}
                       </>
                     ) : d.context?.type === "owner_setup" ? (
                       // The server's question repeats the steps as plain numbered text (raiseOwnerSetup), so any
                       // command block in them showed as raw ``` lines (BOS-550). The steps show once, as blocks, under
                       // "What to do"; the heading is only the first line.
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : d.context?.type === "team_plan" ? (
                       <>
                         {/* BOS-2824: the heading, who covers what and the cost line in plain words; each hire is
                             one row below with its technical details folded, so the card is not read twice. */}
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                         {d.context.covered && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}>Already covered: {d.context.covered}</p>}
                         {d.context.costLine && <p style={{ margin: 0, fontWeight: 600 }}>{d.context.costLine}</p>}
                         <p style={{ margin: 0 }}>
@@ -1240,21 +1251,21 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       </>
                     ) : !x && !rule && d.question.split("\n").length > PREVIEW_LINES + 2 ? (
                       <>
-                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
-                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} />
+                        <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
+                        <MoreText text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} />
                       </>
                     ) : x ? (
                       <h2 style={{ whiteSpace: "pre-wrap" }}>{d.agentName && !x.push ? `Let ${d.agentName} run a command that ${EFFECT_WORDS[x.effect]}?` : x.title}</h2>
                     ) : rule ? (
-                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} /></h2>
+                      <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n")[0]!} refs={d.refs} companyId={d.companyId} /></h2>
                     ) : (
                       // (BOS-1236) The first sentence is the heading; whatever follows reads as a normal paragraph.
                       (() => {
                         const [head, rest] = firstSentence(d.question);
                         return (
                           <>
-                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} /></h2>
-                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} /></p>}
+                            <h2 style={{ whiteSpace: "pre-wrap" }}><Linked text={head} refs={d.refs} companyId={d.companyId} /></h2>
+                            {rest && <p style={{ whiteSpace: "pre-wrap", margin: 0 }}><Linked text={rest} refs={d.refs} companyId={d.companyId} /></p>}
                           </>
                         );
                       })()
@@ -1273,7 +1284,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     )}
                     {rule && (
                       <>
-                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} /></p>
+                        <p style={{ whiteSpace: "pre-wrap" }}><Linked text={d.question.split("\n\n").slice(1).join("\n\n")} refs={d.refs} companyId={d.companyId} /></p>
                         <details>
                           <summary>The exact rule</summary>
                           <ul style={{ paddingLeft: 18 }}>
@@ -1422,7 +1433,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         {d.context.handSteps && d.context.handSteps.length > 0 ? (
                           <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                             {d.context.handSteps.map((s, i) => (
-                              <li key={i}><StepText text={s} refs={d.refs} /></li>
+                              <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} /></li>
                             ))}
                           </ol>
                         ) : (
@@ -1443,7 +1454,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>What to do</p>
                         <ol data-steps style={{ paddingLeft: 20, fontSize: 14 }}>
                           {d.context.steps.map((s, i) => (
-                            <li key={i}><StepText text={s} refs={d.refs} stored={d.context?.stepSources?.[i]} /></li>
+                            <li key={i}><StepText text={s} refs={d.refs} companyId={d.companyId} stored={d.context?.stepSources?.[i]} /></li>
                           ))}
                         </ol>
                         {/* The lint's findings (BOS-417): small, under the steps, never the headline. */}
@@ -1466,13 +1477,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.check && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to check it worked</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.check} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.rollback && (
                       <div>
                         <p style={{ fontWeight: 600, marginBottom: 4 }}>How to roll back</p>
-                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} /></div>
+                        <div style={{ fontSize: 14 }}><StepText text={d.context.rollback} refs={d.refs} companyId={d.companyId} /></div>
                       </div>
                     )}
                     {d.context?.quiet && (
@@ -1497,13 +1508,13 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                     {d.context?.triedFirst && (
                       <details className="plan">
                         <summary>What {d.agentName ?? "the agent"} tried first</summary>
-                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} /></p>
+                        <p style={{ fontSize: 14 }}><Linked text={d.context.triedFirst} refs={d.refs} companyId={d.companyId} /></p>
                       </details>
                     )}
                     {d.context?.planText && (
                       // (BOS-1236) About four lines to start; "Show the whole plan" opens it in place.
                       <div className="plan-preview">
-                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} />
+                        <MoreText text={d.context.planText} chars={240} lines={4} noun="plan" refs={d.refs} companyId={d.companyId} />
                       </div>
                     )}
                     {d.context?.output && (

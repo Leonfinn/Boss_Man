@@ -69,13 +69,17 @@ const IMG = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 // address are both written out, a bare in-app route, a page name in double brackets, and a
 // ticket reference. A bare route must start the text or follow whitespace, an opening bracket or
 // punctuation (not sit inside a URL or a word), and stops before whitespace or closing punctuation.
+// BOS-4167: a slash, dash or hash before a ticket reference, or one inside a path with a word or
+// digit before it, is a piece of a page name or address (engineering/bos-3455-…,
+// #/wiki/<company>/bos-3455-…), never a ticket; a standalone one still links.
+const REF_PATTERN = `(?<![\\w/\\-#])([A-Za-z][A-Za-z0-9]*-\\d+)(?![\\w-])`;
 const PATTERN = new RegExp(
   [
     `(!?)\\[([^\\]]*)\\]\\((/api/ticket-images/${IMG})\\)`,
     `\\[([^\\]]+)\\]\\((#[\\/][a-z]+(?:\\/[^\\s)\\]]*)?)\\)`,
     `(?<![^\\s([{:;"'*\`])(#[\\/][a-z]+(?:\\/[0-9a-f-]{36})?(?:\\/[^\\s\`]*?(?=[.,;:!?)\\s\\]]|$))?)`,
     `\\[\\[([^\\]#|]+?)(#[^\\]]*)?\\]\\]`,
-    `(?<![\\w/-])([A-Za-z][A-Za-z0-9]*-\\d+)(?![\\w-])`,
+    REF_PATTERN,
   ].join("|"),
   "g",
 );

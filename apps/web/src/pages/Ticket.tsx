@@ -1299,7 +1299,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
           {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
               on a ticket that waits on a card, and a long feed must not push it out of sight. */}
-          <TicketOpenCards ticketId={t.id} />
+          <TicketOpenCards ticketId={t.id} companyId={t.companyId} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
           <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
           <TicketRecord ticketId={t.id} />

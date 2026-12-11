@@ -140,9 +140,14 @@ function cardText(d: typeof decisions.$inferSelect): string {
 /**
  * Ticket references (BOS-70) written in each card's text, resolved to tickets in the card's own company only.
  * A reference that matches nothing there is left out, so it stays plain text.
+ * BOS-4167: the same whole-word rule as the web linker (links.ts): a number inside a page name or address
+ * ("engineering/bos-3455-…", "#/wiki/<company>/bos-3455-…", "BOS-12-3") is part of that path, not a ticket, so the
+ * card is never given the wrong ticket for it.
  */
+export const CARD_REF_PATTERN = /(?<![\w/\-#])([A-Za-z][A-Za-z0-9]*-)(\d+)(?![\w-])/g;
+
 async function resolveRefs(db: Db, cards: Array<{ id: string; companyId: string; text: string }>) {
-  const wanted = cards.map((c) => ({ ...c, found: [...new Set([...c.text.matchAll(/\b([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,9})\b/g)].map((m) => `${m[1]!.toUpperCase()}-${m[2]}`))] }));
+  const wanted = cards.map((c) => ({ ...c, found: [...new Set([...c.text.matchAll(CARD_REF_PATTERN)].map((m) => `${m[1]!.toUpperCase()}${m[2]}`))] }));
   const numbers = [...new Set(wanted.flatMap((w) => w.found.map((r) => Number(r.slice(r.lastIndexOf("-") + 1)))))];
   // lost on restart, harmless because it only lives for this one call
   const byCompany = new Map<string, Map<string, { ticketId: string; title: string; ref: string }>>();

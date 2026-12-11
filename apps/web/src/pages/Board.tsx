@@ -6,6 +6,7 @@ import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, B
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
+import { MessageText } from "../components/MessageText";
 import { art } from "../brand";
 import { watchingWords } from "../ticket-wait-line";
 import { dayWords } from "../dates";
@@ -764,7 +765,17 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
       <h3>
         <a ref={titleRef} className={open ? undefined : "clamp2"} href={`#/tickets/${t.id}`} data-shortcut-open title={hover(titleCut, t.title)}>{t.title}</a>
       </h3>
-      {mine && <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>}
+      {/* BOS-4167: in Your review the card's own first line is shown, with the links a decision card has (a wiki page
+          opens in one click); other lanes keep the short plain line they had. The whole line is still one link to the card. */}
+      {mine && t.ownerQuestion ? (
+        <a href={t.ownerQuestionId ? `#/decisions/${t.ownerQuestionId}` : "#/decisions"} className="note" style={{ color: "inherit", textDecoration: "none" }} title={hover(noteCut, noteText)}>
+          <span ref={noteRef} className={open ? undefined : "clamp2"} style={{ whiteSpace: "pre-wrap" }}>
+            <MessageText text={t.ownerQuestion.split("\n")[0]!} wikiCompanyId={companyId} ctx={{ prefix }} />
+          </span>
+        </a>
+      ) : mine ? (
+        <span ref={noteRef} className={`note${open ? "" : " clamp2"}`} title={hover(noteCut, noteText)}>{noteText}</span>
+      ) : null}
       {mine && sameAs && sameAs.length > 0 && <SameQuestionLine text={sameQuestionText(sameAs, (n) => ticketRef(prefix, n) ?? `#${n}`)} />}
       {t.recheckingBy && !mine && <span className="note" data-testid="board-rechecking">Card being re-checked by {t.recheckingBy}</span>}
       {mine && (
