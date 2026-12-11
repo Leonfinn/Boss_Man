@@ -122,7 +122,8 @@ describe("scheduler", () => {
     expect(second.prompt).not.toContain("Your kept scratch for this ticket");
   });
 
-  it("records a run's tokens and says how it's paid for, so subscriptions show tokens (R67)", async () => {    ctx = await setup();
+  it("records a run's tokens and says how it's paid for, so subscriptions show tokens (R67)", async () => {
+    ctx = await setup();
     const source = (await ctx.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
     await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: source.id });
     await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "woken by owner" });
