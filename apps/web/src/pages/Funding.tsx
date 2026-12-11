@@ -61,7 +61,17 @@ const rateText = (perHour: number) => {
 };
 
 /** The limit estimate under a quota bar (R78): how fast it's going, and whether it lasts until the reset. */
-function Forecast({ f, held, observedAt }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string }) {
+function Forecast({ f, held, observedAt, window }: { f: FundingStatus["forecasts"][string] | undefined; held?: boolean; observedAt?: string; window?: string }) {
+  // The account's weekly limit is used up (BOS-3633): no limit of it can run on, so none gets a run-out time. The weekly
+  // limit says so itself; the others say the account is held until it resets. Ignored once that reset time has passed.
+  if (f?.usedUpUntil && new Date(f.usedUpUntil).getTime() > Date.now()) {
+    const text = window === "seven_day" ? `Used up. Work on this account is held until it resets ${dayAndTime(f.usedUpUntil)}` : `No run-out time: this account's weekly limit is used up, so work on it is held until that resets ${dayAndTime(f.usedUpUntil)}`;
+    return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>{text}</span>;
+  }
+  // The week runs out first (BOS-3633): this limit has no later time of its own.
+  if (f?.weekRunsOutAt && new Date(f.weekRunsOutAt).getTime() > Date.now()) {
+    return <span style={{ fontSize: 12, color: "var(--amber-ink)" }}>The account's weekly limit runs out first, about {dayAndTime(f.weekRunsOutAt)}; work on it is held from then</span>;
+  }
   if (!f || f.perHour === null) return null;
   // A run-out time already in the past is never shown (BOS-2670): at or over the hold level it says since when.
   if (f.perHour > 0 && f.runsOutAt && new Date(f.runsOutAt).getTime() <= Date.now()) {
@@ -774,7 +784,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
                 Not in the latest report; last reported by {s.source.provider === "anthropic" ? "Claude" : "the account"} {when(q.observedAt)}
               </span>
             )}
-            <Forecast f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
+            <Forecast window={q.window} f={s.forecasts[q.window]} held={!beforeReset && utilization >= (s.source.quotaHoldAt ?? 0.95)} observedAt={q.observedAt} />
           </div>
           );
         })

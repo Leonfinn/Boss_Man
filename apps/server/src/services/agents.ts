@@ -1,6 +1,6 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
-import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, harnessProviders, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
@@ -26,6 +26,13 @@ export class AgentError extends Error {
     super(message);
   }
 }
+
+/**
+ * The one rule for "an agent who still counts as current": not retired (R62). Retiring an agent sets
+ * `retiredAt` and `paused`, so a list filtering on `paused` alone leaks the retired ones (BOS-4055).
+ * Use this predicate in every list that should leave retired agents out, so no list can forget it.
+ */
+export const currentAgents = (): SQL => isNull(agents.retiredAt);
 
 type AgentRow = typeof agents.$inferSelect;
 export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred" | "workingHours">>;

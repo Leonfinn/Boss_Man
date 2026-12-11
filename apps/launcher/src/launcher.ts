@@ -264,7 +264,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
 
   /**
    * BOS-4032: every running container on the host that isn't one of this launcher's runners, with its memory limit (0 = none):
-   * another stack's runners (staging), the server and database, and anything else on the machine. Empty when this Docker
+   * another stack's runners (staging, marked `runner`), the server and database, and anything else on the machine. Empty when this Docker
    * can't list them (an older stand-in), so runners are then sized against the host and reserve alone.
    */
   // Infra review: this launcher's own guards (counted per runner in planMemory) and Claude pack installers (one-shot, gone within
@@ -278,7 +278,10 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       if (own.has(c.Id) || ownHelper(c)) continue;
       const info = await docker.inspect(c.Id).catch(() => null);
       if (!info) continue;
-      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0 });
+      // BOS-4106: another stack's (or another install's) Boss Man runner is counted idle, not at its limit (planMemory).
+      const l = c.Labels ?? {};
+      const runner = l[LABEL] === "1" && SLUG.test(l[COMPANY_LABEL] ?? "") && l[NETGUARD_LABEL] !== "1" && l[PACK_LABEL] !== "1";
+      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0, ...(runner ? { runner: true } : {}) });
     }
     return out;
   }
@@ -396,7 +399,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       let plan = planChecks(cfg);
       const common = Object.values(sizes)[0];
       if (!cfg.companies && common) plan = { ...plan, memoryBytes: common.memoryBytes, slots: common.slots, why: common.why };
-      const runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string }[] = [];
+      const runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string; neededBytes?: number }[] = [];
       const actual: Record<string, number> = {};
       for (const r of await this.list()) {
         const c = await docker.inspect(containerName(r.slug, cfg.stack)).catch(() => null);
@@ -404,7 +407,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         const slots = Number((c.Config.Env ?? []).find((e) => e.startsWith("BOSSMAN_CHECK_SLOTS="))?.split("=")[1] ?? 1) || 1;
         const s = sizes[r.slug];
         actual[r.slug] = c.HostConfig?.Memory ?? 0;
-        runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why } : {}) });
+        runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why, ...(s.neededBytes !== undefined ? { neededBytes: s.neededBytes } : {}) } : {}) });
       }
       // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
       return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };

@@ -135,6 +135,18 @@ describe("merge train: failure attribution", () => {
     expect(tr.failure("b")).toBe("stands");
   });
 
+  it("facts name the seats whose failed check waits on the seat ahead, until it stands (BOS-4023)", () => {
+    const tr = train();
+    for (const [id, place] of [["a", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
+    tr.seated("a");
+    prep(tr, "a", "main0", "A1");
+    prep(tr, "b", "A1", "B1");
+    tr.failed("b");
+    expect(tr.facts().failedWaiting).toEqual(["b"]);
+    tr.passed("a");
+    expect(tr.facts().failedWaiting).toEqual([]); // the failure now stands: B's own, not a wait
+  });
+
   it("drops the failure of the member behind when the one ahead fails too: it restacks, charged nothing", () => {
     const tr = train();
     for (const [id, place] of [["a", 1], ["b", 2]] as const) tr.join(id, { priority: 1, place });
