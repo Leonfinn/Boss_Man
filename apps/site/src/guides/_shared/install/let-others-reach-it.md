@@ -5,7 +5,7 @@ printf '\nBOSSMAN_BIND=0.0.0.0\nBOSSMAN_INSECURE_COOKIES=1\n' >> images.env
 ```
 
 - `BOSSMAN_BIND=0.0.0.0` shows the web page on every address of the machine
-- `BOSSMAN_INSECURE_COOKIES=1` lets you log in over plain `http://` (remove it once you use HTTPS)
+- `BOSSMAN_INSECURE_COOKIES=1` lets you sign in on a page that is not encrypted (plain `http://`) (remove it once you use HTTPS)
 
 Keep the port off the internet.
 

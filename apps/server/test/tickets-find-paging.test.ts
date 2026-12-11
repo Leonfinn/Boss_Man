@@ -124,6 +124,111 @@ describe("tickets find paging and assignee (BOS-2262)", () => {
     await client.close();
   });
 
+  it("tickets find and read show each watching ticket's Board watch end date or 'no end date', and state=watching counts missing dates (BOS-3949)", async () => {
+    const c = (ctx = await setup());
+    const sha = "a".repeat(40);
+    const live = new Date("2026-12-01T12:00:00.000Z");
+    const explicitEnd = new Date("2026-12-20T09:30:00.000Z");
+    const defaultEnd = new Date(live.getTime() + 14 * 86_400_000);
+
+    const [withDate] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6001, title: "WatchExplicit", systemState: "watching", mergeCommit: sha, liveAt: live, watchUntil: explicitEnd }).returning();
+    const [withDefault] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6002, title: "WatchDefault", systemState: "watching", mergeCommit: sha, liveAt: live, watchUntil: null }).returning();
+    const [checkTicket] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6003, title: "WatchCheckOfBuild", systemState: "watching", checksTicketId: withDate!.id }).returning();
+    const [noDate] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6004, title: "WatchNoDate", systemState: "watching", mergeCommit: sha, liveAt: null, mergedAt: null, watchUntil: null }).returning();
+    const [notWatching] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6005, title: "NotWatching", systemState: "ready" }).returning();
+
+    // Board cards are the source of truth; tickets find/read must agree with every one of them.
+    const boardCards = new Map((await c.work.board(c.project.id)).columns.flatMap((col) => col.tickets).map((t) => [t.id, t]));
+    expect(boardCards.get(withDate!.id)?.watchEndsAt).toBe(explicitEnd.toISOString());
+    expect(boardCards.get(withDefault!.id)?.watchEndsAt).toBe(defaultEnd.toISOString());
+    expect(boardCards.get(checkTicket!.id)?.watchEndsAt).toBe(explicitEnd.toISOString());
+    expect(boardCards.get(noDate!.id)?.watchEndsAt).toBeNull();
+
+    const client = await c.mcp();
+    const find = async (args: Record<string, unknown>) => split(textOf(await client.callTool({ name: "tickets", arguments: { action: "find", ...args } })));
+    const read = async (id: string) => textOf(await client.callTool({ name: "tickets", arguments: { action: "read", ticketId: id } }));
+
+    const watching = await find({ state: "watching" });
+    const byId = new Map((watching.rows as unknown as Array<Record<string, unknown> & { id: string }>).map((r) => [r.id, r]));
+    expect(byId.get(withDate!.id)?.watchEndsAt).toBe(explicitEnd.toISOString());
+    expect(byId.get(withDate!.id)).not.toHaveProperty("watchEndDefault");
+    expect(byId.get(withDefault!.id)?.watchEndsAt).toBe(defaultEnd.toISOString());
+    expect(byId.get(withDefault!.id)?.watchEndDefault).toBe(true);
+    expect(byId.get(checkTicket!.id)?.watchEndsAt).toBe(explicitEnd.toISOString());
+    expect(byId.get(checkTicket!.id)).not.toHaveProperty("watchEndDefault");
+    expect(byId.get(noDate!.id)?.watchEndsAt).toBe("no end date");
+    expect(byId.get(noDate!.id)).not.toHaveProperty("watchEndDefault");
+    expect(watching.note).toContain("Watching end dates: 1 of 4 matching watches have no end date (1 uses the 14-day default).");
+
+    // Non-watching tickets omit watchEndsAt, and find without state=watching omits the Watching end dates line.
+    const readyFind = await find({ q: "NotWatching" });
+    expect((readyFind.rows[0] as Record<string, unknown>)).not.toHaveProperty("watchEndsAt");
+    expect(readyFind.note).not.toContain("Watching end dates:");
+
+    // tickets read matches the same watch end for each case.
+    expect(await read(withDate!.id)).toContain("Watch ends: 2026-12-20 09:30 UTC.");
+    expect(await read(withDate!.id)).not.toContain("14-day default");
+    expect(await read(withDefault!.id)).toContain("Watch ends: 2026-12-15 12:00 UTC (14-day default).");
+    expect(await read(checkTicket!.id)).toContain("Watch ends: 2026-12-20 09:30 UTC.");
+    expect(await read(noDate!.id)).toContain("Watch ends: no end date.");
+    expect(await read(notWatching!.id)).not.toContain("Watch ends:");
+
+    // Count covers all matching watching tickets, even beyond the 40-row page size.
+    await c.db.insert(tickets).values(
+      Array.from({ length: 40 }, (_, i) => ({
+        companyId: c.company.id,
+        projectId: c.project.id,
+        number: 6100 + i,
+        title: `ExtraWatch ${i}`,
+        systemState: "watching" as const,
+        mergeCommit: sha,
+        liveAt: null,
+        mergedAt: null,
+        watchUntil: null,
+      })),
+    );
+    const paged = await find({ state: "watching" });
+    expect(paged.rows).toHaveLength(40);
+    expect(paged.note).toContain("Showing 1 to 40 of 44");
+    expect(paged.note).toContain("Watching end dates: 41 of 44 matching watches have no end date (1 uses the 14-day default).");
+
+    await client.close();
+  });
+
+  it("check ticket with its own watchUntil shows its own date (not the parent's) on Board, tickets find, and tickets read (BOS-4030)", async () => {
+    const c = (ctx = await setup());
+    const sha = "b".repeat(40);
+    const live = new Date("2026-12-01T12:00:00.000Z");
+    const parentEnd = new Date("2026-12-27T00:00:00.000Z");
+    const checkEnd = new Date("2026-12-10T12:00:00.000Z");
+
+    const [parent] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6201, title: "ParentBuild", systemState: "done", mergeCommit: sha, liveAt: live, watchUntil: parentEnd }).returning();
+    const [checkWithOwn] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6202, title: "CheckOwnDate", systemState: "watching", checksTicketId: parent!.id, watchUntil: checkEnd }).returning();
+    const [checkInherited] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 6203, title: "CheckInheritedDate", systemState: "watching", checksTicketId: parent!.id, watchUntil: null }).returning();
+
+    const boardCards = new Map((await c.work.board(c.project.id)).columns.flatMap((col) => col.tickets).map((t) => [t.id, t]));
+    expect(boardCards.get(checkWithOwn!.id)?.watchEndsAt).toBe(checkEnd.toISOString());
+    expect(boardCards.get(checkInherited!.id)?.watchEndsAt).toBe(parentEnd.toISOString());
+
+    const client = await c.mcp();
+    const find = async (args: Record<string, unknown>) => split(textOf(await client.callTool({ name: "tickets", arguments: { action: "find", ...args } })));
+    const read = async (id: string) => textOf(await client.callTool({ name: "tickets", arguments: { action: "read", ticketId: id } }));
+
+    const watching = await find({ state: "watching" });
+    const byId = new Map((watching.rows as unknown as Array<Record<string, unknown> & { id: string }>).map((r) => [r.id, r]));
+    expect(byId.get(checkWithOwn!.id)?.watchEndsAt).toBe(checkEnd.toISOString());
+    expect(byId.get(checkWithOwn!.id)).not.toHaveProperty("watchEndDefault");
+    expect(byId.get(checkInherited!.id)?.watchEndsAt).toBe(parentEnd.toISOString());
+    expect(byId.get(checkInherited!.id)).not.toHaveProperty("watchEndDefault");
+    expect(watching.note).toContain("Watching end dates: 0 of 2 matching watches have no end date.");
+
+    expect(await read(checkWithOwn!.id)).toContain("Watch ends: 2026-12-10 12:00 UTC.");
+    expect(await read(checkWithOwn!.id)).not.toContain("14-day default");
+    expect(await read(checkInherited!.id)).toContain("Watch ends: 2026-12-27 00:00 UTC.");
+
+    await client.close();
+  });
+
   it("the board says when it shows only the oldest 300 open tickets", async () => {
     const c = (ctx = await setup());
     await c.db.insert(tickets).values(Array.from({ length: 302 }, (_, i) => ({ companyId: c.company.id, projectId: c.project.id, number: 1000 + i, title: `Bulk ${i}` })));

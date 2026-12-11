@@ -11,6 +11,7 @@ import { issueRunToken } from "../src/mcp.js";
 import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { signedInOwner } from "./helpers/owner-session.js";
+import { seedTeam } from "./helpers.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -54,6 +55,18 @@ async function setup() {
 }
 
 describe("owner chat", () => {
+  // BOS-4055: the owner's chat list is an agent list, so a retired agent (which retire leaves paused) must not
+  // appear in it; a paused-but-not-retired agent still does.
+  it("leaves retired agents out of the chat thread list, and keeps a paused one", async () => {
+    const c = await setup();
+    const team = await seedTeam(c.db, c.company.id);
+    const rows = (await c.req("GET", `/api/companies/${c.company.id}/chat/threads`)).json() as Array<{ id: string }>;
+    const ids = rows.map((r) => r.id);
+    expect(ids).not.toContain(team.retired);
+    expect(ids).toContain(team.active);
+    expect(ids).toContain(team.paused);
+  });
+
   it("says why a message is held, such as the agent being paused", async () => {
     const c = await setup();
     await c.req("PATCH", `/api/agents/${c.ceo.id}`, { paused: true });
@@ -312,7 +325,7 @@ describe("owner chat", () => {
 
     // Its MCP server has the board tools, plus looking up tickets, the wiki and skills (R77).
     const client = await c.mcp(start.runId);
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "board", "clear_check", "create_feature", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "features", "feedback", "handoff", "link_tickets", "list_my_work", "log_feedback", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "schedule_check", "server_status", "set_agent_picture", "set_milestone", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision"]);
     // The CEO can build the roadmap from chat too.
     expect(textOf(await client.callTool({ name: "roadmap", arguments: { action: "add_objective", title: "Grow search traffic", reason: "Owner asked in chat." } }))).toMatch(/^Added the objective "Grow search traffic"/);
     // It asks a colleague itself, rather than asking the owner to pass a message on.
@@ -455,6 +468,7 @@ describe("owner chat", () => {
     const client = await c.mcp(start.runId, c.worker.id);
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
       "agent_instructions",
+      "agent_setup",
       "board",
       "create_feature",
       "create_ticket",

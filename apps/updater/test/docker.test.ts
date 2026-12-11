@@ -126,7 +126,7 @@ describe("what a create may ask for", () => {
     ["capabilities kept", (s) => ({ ...s, HostConfig: { ...s.HostConfig, CapDrop: [] } })],
     ["a device", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Devices: [{ PathOnHost: "/dev/sda" }] } })],
   ])("refuses %s", (_n, mutate) => {
-    expect(() => assertSafeCreate(mutate(good()), key)).toThrowError(/refused to create/);
+    expect(() => assertSafeCreate(mutate(good()), key)).toThrowError(/refused an unsafe step/);
   });
 
   test("create sends nothing when the spec is unsafe", async () => {
@@ -184,21 +184,23 @@ describe("what a server colour, the migrate one-shot or the next updater may ask
     ["a device", (s) => ({ ...s, HostConfig: { ...s.HostConfig, Devices: [{ PathOnHost: "/dev/sda" }] } })],
     ["no restart policy", (s) => ({ ...s, HostConfig: { ...s.HostConfig, RestartPolicy: undefined } })],
   ])("a colour refuses %s", (_n, mutate) => {
-    expect(() => assertSafeServerCreate(mutate(colour()), allow("colour"))).toThrowError(/refused to create/);
+    expect(() => assertSafeServerCreate(mutate(colour()), allow("colour"))).toThrowError(/refused an unsafe step/);
   });
 
   test("the next updater may bind only the socket, and nothing else, and must have it", () => {
     const u = updaterSpec(sw, image, "0.2.0", sha("7"));
-    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: ["/:/host"] } }, allow("updater"))).toThrowError(/refused to create/);
-    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: [...u.HostConfig.Binds, "/etc:/e"] } }, allow("updater"))).toThrowError(/refused to create/);
-    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, CapAdd: ["SETUID", "SETGID", "NET_ADMIN"] } }, allow("updater"))).toThrowError(/refused to create/);
-    expect(() => assertSafeServerCreate({ ...u, User: "1000:1000" }, allow("updater"))).toThrowError(/refused to create/);
+    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: ["/:/host"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, Binds: [...u.HostConfig.Binds, "/etc:/e"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate({ ...u, HostConfig: { ...u.HostConfig, CapAdd: ["SETUID", "SETGID", "NET_ADMIN"] } }, allow("updater"))).toThrowError(/refused an unsafe step/);
+    expect(() => assertSafeServerCreate({ ...u, User: "1000:1000" }, allow("updater"))).toThrowError(/refused an unsafe step/);
   });
 
   test("a network that is not the install's is refused before anything is sent", async () => {
     const { calls, transport } = fakeTransport(() => ({ json: ours }));
     const docker = dockerClient(transport, { ...opts, networks: [cfg.network, "test_front"] });
-    expect((await refuse(docker.connect("bridge", "abc", []))).code).toBe("docker_refused");
+    const e = await refuse(docker.connect("bridge", "abc", []));
+    expect(e.code).toBe("docker_refused");
+    expect(e.message).toBe("Boss Man refused an unsafe step and changed nothing. Tell support.");
     expect((await refuse(docker.disconnect("host", "abc"))).code).toBe("docker_refused");
     expect(calls).toEqual([]);
   });

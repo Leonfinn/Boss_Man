@@ -161,9 +161,11 @@ describe("a waiting merge takes the new main (BOS-1344)", () => {
     await c.db.insert(tickets).values({ companyId: mine!.companyId, projectId: mine!.projectId, title: "Fix the merge check", systemState: "in_progress", fixesMergeCheck: true });
     c.state.mainMoved = true;
     await c.db.update(checkJobs).set({ state: "passed", exitCode: 0, startedAt: new Date(), endedAt: new Date() }).where(eq(checkJobs.id, job.id));
-    // finish refuses the old tree (main moved); before, the landing prepared again and queued a new job for the new tree.
+    // BOS-3888: the hold is now read just before the push (heldBeforePush), so finish is never asked about the old tree. Before
+    // that, finish refused it (main moved) and heldBeforeRebuild held the merge; before BOS-1805 the landing prepared again and
+    // queued a new job for the new tree. Either way: held, nothing pushed, no second check.
     expect((await res).json()).toMatchObject({ outcome: "held" });
-    expect(c.state.finishTree).toBe(OLD.tree);
+    expect(c.state.finishTree).toBeNull();
     expect(c.state.prepares).toBe(1);
     expect(await c.db.select({ id: checkJobs.id }).from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id))).toHaveLength(1);
     expect((await holdView(c.db, c.ticket.id))?.system).toBe(true);

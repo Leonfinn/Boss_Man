@@ -13,7 +13,7 @@
 //   check_ended    it ended: passed true/false, or null when it never finished (killed, runner gone, stuck)
 //   restacked      merge train (BOS-1366): prepared again on a new base (why: ahead_left | ahead_changed | main_moved)
 //   rerun          merge train: a failed check that stood ran once more on the same tree (passed: true is a flaky pass)
-//   hold_started   the line held it: hold carried | sign_off | card | host | unchecked | waits_on | train (waiting for a seat)
+//   hold_started   the line held it: hold carried | sign_off | card | review_hold | host | unchecked | waits_on | train (waiting for a seat)
 //                  | turn (BOS-1762: waiting to push while another ticket has the landing turn)
 //                  | quick_check (BOS-2303: approved while its own first quick check runs), with carried/note/decisionId
 //   hold_ended     the hold ended (hold, since, heldMs); written by the next event that moves the line (a check,
@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -59,7 +59,7 @@ export const MERGE_LINE_KIND = "merge_line";
 /** BOS-3542: the `to` of a "left" row written when the CEO or the owner stops a merge attempt that is still in review. */
 export const CANCELLED = "cancelled";
 
-export type HoldReason = "carried" | "sign_off" | "card" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
+export type HoldReason = "carried" | "sign_off" | "card" | "review_hold" | "host" | "unchecked" | "waits_on" | "train" | "turn" | "quick_check" | "release_window";
 export type CheckWay = "gate" | "merged" | "queue";
 
 export type MergeLineEvent =
@@ -267,6 +267,51 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
     .limit(1);
   if (!row || (row.detail as unknown as MergeLineEvent).event !== "ci_wait_started") return null;
   return now.getTime() - row.at.getTime() <= OPEN_CI_WAIT_MAX_MS ? row.at : null;
+}
+
+/**
+ * BOS-4020: every open wait for GitHub CI of a ticket still in review, across projects: the same test as openCiWaitSince (the
+ * ticket's newest `ci_wait_started` or `ci_wait_ended` row is a start, not older than OPEN_CI_WAIT_MAX_MS), read in one query
+ * for the stuck-work ledger's no-landing clock. `since` is the start row's time.
+ */
+export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: string; projectId: string; companyId: string; since: Date }>> {
+  const rows = await db
+    .select({ ticketId: activity.ticketId, projectId: tickets.projectId, companyId: tickets.companyId, at: activity.at, detail: activity.detail })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, new Date(now.getTime() - OPEN_CI_WAIT_MAX_MS)), eq(tickets.systemState, "review"), isNull(tickets.mergedAt), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
+    .orderBy(desc(activity.at));
+  // Rows are newest first, so a ticket's first row is its newest: keep a start row only when it is that one.
+  // not state: a local of this call, built from the rows just read and dropped when it returns
+  const seen = new Set<string>();
+  const open: Array<{ ticketId: string; projectId: string; companyId: string; since: Date }> = [];
+  for (const r of rows) {
+    if (!r.ticketId || !r.projectId || seen.has(r.ticketId)) continue;
+    seen.add(r.ticketId);
+    if ((r.detail as unknown as MergeLineEvent).event === "ci_wait_started") open.push({ ticketId: r.ticketId, projectId: r.projectId, companyId: r.companyId, since: r.at });
+  }
+  return open;
+}
+
+/**
+ * BOS-3950: true when the ticket's newest `check_ended` row at or after `since` says passed. After a server restart this is the
+ * point where a restarted merge stops being heavy work: its check is done and what is left is the wait for GitHub CI, the push
+ * and the landing turn, none of which holds a check slot. A pass from before `since` belongs to the attempt the restart ended,
+ * so it does not count. Read from the stored rows, through the partial index on (ticket_id, at).
+ * BOS-4010: a `ci_covered` row counts as a pass too. The ticket landed on the GitHub pass of a ticket behind it in the train, so its
+ * check work is over. On 8 Dec one such merge had its own check restacked (a `check_ended` row with no verdict), landed this way,
+ * and never wrote a passed row, so it kept its restart place until its landing ended.
+ */
+export async function checkPassedSince(db: Db, ticketId: string, since: Date): Promise<boolean> {
+  const [row] = await db
+    .select({ detail: activity.detail })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, since), inArray(sql`${activity.detail}->>'event'`, ["check_ended", "ci_covered"])))
+    .orderBy(desc(activity.at))
+    .limit(1);
+  if (!row) return false;
+  const e = row.detail as unknown as MergeLineEvent;
+  return e.event === "ci_covered" || (e.event === "check_ended" && e.passed === true);
 }
 
 /**

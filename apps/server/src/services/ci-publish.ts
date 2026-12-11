@@ -22,6 +22,9 @@ export const CI_TIMING = {
  * is tried once more by itself, and a second time the CEO gets a card (ci-gave-up in merge-ci-step.ts). Before, only the
  * 90-minute ceiling above applied, and it restarts after GitHub's one retry or a time-out re-run (BOS-1733, BOS-3114), so a
  * stale "running" run held a seat, and the line behind it, for hours (4 Dec, BOS-3381).
+ * BOS-3952: 30 minutes is now only the floor and the fallback. GitHub's own run took 30 to 49 minutes on 7 Dec, so the merge gate
+ * sets `timing.afterGatePassMs` from GitHub's recent runs on main (ci-wait-budget.ts, 30 to 60 minutes) and only keeps this when
+ * those runs can't be read.
  */
 export const CI_AFTER_GATE_PASS_MS = 30 * 60_000;
 export type CiTiming = typeof CI_TIMING & { afterGatePassMs?: number };
@@ -270,7 +273,9 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       // BOS-3542: the gate's own check of this merge passed, and GitHub still has not finished: only this long more, whatever
       // was retried, so a stale "running" run can't hold the seat for the rest of the ceiling.
       if (stop.ownPassedAt !== undefined && Date.now() - stop.ownPassedAt >= ciAfterGatePassMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
-      if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
+      // BOS-4011: a re-run of a cancelled run restarts the count too (BOS-3670: a re-run started 53 minutes in was bounced at
+      // 90 minutes from the first push, with its own jobs 37 minutes in).
+      if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0, rerunAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();
       await sleep(deps.timing.pollMs);
