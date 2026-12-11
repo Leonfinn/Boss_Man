@@ -50,7 +50,7 @@ export function faultCardsOfNote(note: string | null | undefined): string[] | nu
   const outside = (note ?? "").replace(/<untrusted\b[^>]*>[\s\S]*?<\/untrusted>/gi, "[card text]");
   const paragraphs = outside.split(/\n\s*\n/).filter((p) => p.trim());
   if (!paragraphs.length) return null;
-  const ids = new Set<string>(); // local to one call, gone when it returns, so nothing to lose on restart
+  const ids = new Set<string>(); // not state: local to one call, gone when it returns
   for (const p of paragraphs) {
     if (!new RegExp(FAULT_HEADER.source, "i").test(p.trim().split("\n")[0]!)) return null;
     for (const m of p.matchAll(FAULT_HEADER)) ids.add(m[1]!.toLowerCase());
