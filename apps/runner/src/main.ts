@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { machineMemoryMb, startupMemoryWarning } from "./machine-memory.js";
 import { CpuSampler, appendCpuLogLine, checkGroups } from "./cpu-sampler.js";
-import { agentCeilingFrom, overMessage, RunMemGuard, runnerLimitBytes } from "./run-mem-guard.js";
+import { agentCeilingFrom, fullMessage, oomKillCount, overMessage, RunMemGuard, runnerAnonBytes, runnerLimitBytes } from "./run-mem-guard.js";
 import { checkClaude } from "./claude-check.js";
 import { adapterBin, claudeBin, lockHash, PACK_SOURCE, readPack } from "./claude-pack.js";
 import { GUARD_REASONS, probeGuardWhenReady } from "./guard-probe.js";
@@ -145,6 +145,7 @@ const sessions = new SessionManager({
   antigravity,
   mcpUrl: env.BOSSMAN_MCP_URL ?? `${httpBase}/mcp`,
   mcpPreflightMs: Number(env.BOSSMAN_MCP_PREFLIGHT_MS ?? 20_000),
+  oomKills: () => oomKillCount(),
   emit: (event) => connection.emit(event),
   resolveEnv: async (runId) => {
     const res = await fetch(`${httpBase}/api/runner/env?runId=${encodeURIComponent(runId)}`, { headers: { authorization: `Bearer ${token}` } });
@@ -311,15 +312,26 @@ cpuBeat.unref();
 
 // BOS-4032: one agent run may use at most this much memory before it is stopped, so a runaway agent ends inside its own run
 // and never fills the runner (or, with the runner's limit, the machine). The launcher passes BOSSMAN_AGENT_MEMORY.
-const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimitBytes());
+const runnerLimit = runnerLimitBytes();
+const { bytes: agentCeiling, invalid: agentCeilingFault } = agentCeilingFrom(process.env.BOSSMAN_AGENT_MEMORY, runnerLimit);
 if (agentCeilingFault) log(agentCeilingFault);
+const mb = (b: number) => Math.round(b / 1024 ** 2);
 const memGuard = new RunMemGuard({
   runGroups: () => sessions.runGroups(),
   runRoots: () => sessions.runRoots(),
   ceilingBytes: agentCeiling,
   onOver: (runId, used, ceiling) => {
     const message = overMessage(used, ceiling);
-    log(`run ${runId} stopped for memory: ${Math.round(used / 1024 ** 2)} MB over ${Math.round(ceiling / 1024 ** 2)} MB`);
+    log(`run ${runId} stopped for memory: ${mb(used)} MB over ${mb(ceiling)} MB`);
+    connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
+    sessions.stopForMemory(runId, message);
+  },
+  // BOS-4089: the whole runner nearly full; the run using the most (above an even share) is stopped with a reason.
+  runnerLimit,
+  runnerAnon: () => runnerAnonBytes(),
+  onFull: (runId, used, share, runnerUsed, limit) => {
+    const message = fullMessage(used, share, runnerUsed, limit);
+    log(`run ${runId} stopped for memory: runner at ${mb(runnerUsed)} of ${mb(limit)} MB, run at ${mb(used)} MB over a share of ${mb(share)} MB`);
     connection.emit({ type: "runner.log", level: "warn", message: `Run ${runId}: ${message}` });
     sessions.stopForMemory(runId, message);
   },
