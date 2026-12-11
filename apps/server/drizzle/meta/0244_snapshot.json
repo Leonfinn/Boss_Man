@@ -1,5 +1,5 @@
 {
-  "id": "39024d28-d209-4f12-ab29-c11359acd714",
+  "id": "dcab2b06-cdaa-40ea-bdac-804a3fc5fb3d",
   "prevId": "f5a262ba-7661-4d93-a795-e934070497b8",
   "version": "7",
   "dialect": "postgresql",
@@ -10427,13 +10427,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "stepped_down": {
-          "name": "stepped_down",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "started_at": {
           "name": "started_at",
           "type": "timestamp with time zone",
@@ -11100,6 +11093,12 @@
         },
         "parts": {
           "name": "parts",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tables": {
+          "name": "tables",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

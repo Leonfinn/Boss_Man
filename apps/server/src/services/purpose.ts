@@ -2,7 +2,7 @@
 // module (packages/shared/src/purpose.ts); this file is the small server side: reading the toggles as they are now,
 // applying a change to them, and a plain line for the activity log.
 import { eq } from "drizzle-orm";
-import { DEFAULT_TOGGLES, PURPOSE_TOGGLES, presetToggles, purposeLabel, toggleWords, type Purpose, type PurposeToggles, type PurposeToggle } from "@boss-man/shared";
+import { DEFAULT_TOGGLES, PURPOSE_TOGGLES, effectiveToggles, effectiveValues, presetToggles, purposeLabel, toggleWords, type Purpose, type PurposeToggles, type PurposeToggle } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies } from "../db/schema.js";
 
@@ -15,10 +15,11 @@ export function mergeToggles(current: PurposeToggles | null | undefined, patch: 
 }
 
 /** What a purpose change the owner confirmed would change, in plain words, for the activity log. */
-export function presetChangeLine(purpose: Purpose, before: PurposeToggles | null | undefined): string {
-  const from = togglesOf(before);
+export function presetChangeLine(purpose: Purpose, before: PurposeToggles | null | undefined, beforePurpose: Purpose | null | undefined, mergeTrainOn: boolean): string {
+  // BOS-3941: compare with how the company really behaved (a company with no purpose, the merge train switch), not the stored table.
+  const from = effectiveValues(effectiveToggles({ purpose: beforePurpose ?? null, stored: before, mergeTrainOn }));
   const to = presetToggles(purpose);
-  const changed = PURPOSE_TOGGLES.filter((k) => JSON.stringify(from[k]) !== JSON.stringify(to[k]));
+  const changed = PURPOSE_TOGGLES.filter((k) => k !== "mergeTrain" && JSON.stringify(from[k]) !== JSON.stringify(to[k]));
   if (!changed.length) return `Owner picked the purpose ${purposeLabel(purpose)}; no toggle changed`;
   return `Owner picked the purpose ${purposeLabel(purpose)}; toggles changed: ${changed.map((k) => `${k} ${toggleWords(from[k])} → ${toggleWords(to[k])}`).join(", ")}`;
 }
