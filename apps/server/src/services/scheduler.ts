@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -28,7 +28,7 @@ import { startForBlockers, startForFeatures } from "./stuck-ledger.js";
 import { agentWipHold, canStartNow, oldestMovableInProgress, WIP_REFUSED_REASON } from "./agent-wip.js";
 import { monthStartUtc, projectSpendMicros } from "./project-spend.js";
 import { effectivePolicy } from "./review-policy.js";
-import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, wakeReviewers } from "./review-kinds.js";
+import { endedNormally, handOverReviews, requeueUnansweredReviews, REVIEW_REASON, requestReviews, reviewTicketsOf, trimAnsweredReviewWake, wakeReviewers } from "./review-kinds.js";
 import { buildBrief } from "./brief.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, holdReasonFor, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { createLaneWatch } from "./lane-watch.js";
@@ -1097,6 +1097,37 @@ export function schedulerService(
     // A "could not start" card closes itself once the runner is back and this wake has started (DR-017 E, BOS-475).
     const clearWhen: ClearWhen[] = /runner offline/i.test(reason) ? [{ kind: "runnerConnected", companyId: w.companyId, wakeId: w.id }] : [];
     await deps.alert(w.companyId, `${agent?.name ?? "An agent"} could not start${t ? ` on "${t.title}"` : ""} (wake: ${w.reason}): ${reason}. Boss Man will keep trying; look into it if the reason does not clear.`, { kind: "could_not_start", about: [w.agentId], ticketId: w.ticketId, dedupeKey: `start-fail:${w.agentId}:${w.id}`, cause: { agents: [w.agentId] }, clearWhen });
+  }
+
+  /**
+   * BOS-3609: the source that actually serves this model, for an agent whose stored source can't. Reads the
+   * company's own funding sources and keeps those the model fits (`sourceServesModel`), so a non-Claude model is
+   * never answered with a Claude subscription. An ordered Claude account still serves Claude models; a source that
+   * is a subscription is preferred over a pay-as-you-go one (no extra cost), then the owner's account order, then name.
+   */
+  async function servingSourceFor(harness: string, model: string) {
+    // Funding sources belong to the whole install (they have no company), so any company's agents may use them.
+    const rows = await db.select().from(fundingSources);
+    const serving = rows.filter((s) => sourceServesModel(harness, s, model));
+    // A reported model list would narrow this further, but provider+model is the rule that decides attribution here.
+    return (
+      serving.sort((a, b) => (a.kind === "subscription" ? 0 : 1) - (b.kind === "subscription" ? 0 : 1) || (a.fallbackRank ?? 99) - (b.fallbackRank ?? 99) || a.name.localeCompare(b.name))[0] ?? null
+    );
+  }
+
+  /**
+   * BOS-3609: the agent's model fits none of the company's funding sources, so no run can be booked to the right
+   * account. One card per agent, naming the model and what to do; it closes once the agent runs OK on a fitting source.
+   */
+  async function flagNoServingSource(w: typeof wakes.$inferSelect, agent: typeof agents.$inferSelect) {
+    const key = `no-serving-source:${agent.id}`;
+    const [open] = await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1);
+    if (open) return;
+    await deps.alert(
+      w.companyId,
+      `${agent.name} runs ${agent.model}, and none of your funding sources can pay for it, so their runs are not booked to an account. Add a source that serves ${agent.model} in Settings → Funding, or move ${agent.name} to a model your sources serve.`,
+      { kind: "no_serving_source", about: [agent.id], ticketId: w.ticketId, dedupeKey: key, cause: { agents: [agent.id] }, clearWhen: [{ kind: "agentRanOk", agentId: agent.id }] },
+    );
   }
 
   /** The owner's ranked Claude subscriptions in order, when this source is one of them (BOS-383). */
@@ -2490,6 +2521,19 @@ export function schedulerService(
           result.dropped++;
           continue;
         }
+        // BOS-3943 (companion to reversing R85's mover-skip): a review wake whose ticket(s) have already been answered (e.g. by the mover in the same run) is dropped or trimmed before starting a run.
+        if (w.reason === REVIEW_REASON) {
+          const trimmed = await trimAnsweredReviewWake(db, w);
+          if (trimmed.dropped) {
+            await db.update(wakes).set({ status: "dropped", statusReason: "review already answered" }).where(eq(wakes.id, w.id));
+            result.dropped++;
+            continue;
+          }
+          if (trimmed.note !== undefined) {
+            await db.update(wakes).set({ note: trimmed.note }).where(eq(wakes.id, w.id));
+            w.note = trimmed.note;
+          }
+        }
         // A stale nudge or other agent-started wake with no ticket is dropped, not delivered (BOS-1136).
         const stale = await staleAgentWake(w, passCompanies.get(w.companyId)?.prefix ?? null);
         if (stale) {
@@ -2665,17 +2709,30 @@ export function schedulerService(
         }
         if (agent?.fundingSourceId) {
           const [source] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
+          // BOS-3609: a non-Claude model is never booked to a Claude subscription, and never switched onto one. An
+          // agent stored with a setup its own source can't serve (say, kimi on Claude Max, from before the save path
+          // refused it) pays from a source that actually serves the model instead, so the run leaves the Claude card;
+          // the account switch below is skipped. A Claude model on a Claude account is served, so it takes that path.
+          const storedSourceServes = !agent.model || !source || sourceServesModel(agent.agentKind, source, agent.model);
+          if (!storedSourceServes) {
+            const serving = await servingSourceFor(agent.agentKind, agent.model!);
+            // No source serves this model: leave onSource unset so the run is not booked to the wrong source, and
+            // tell the owner plainly (raised once per agent, closes when the agent is fixed).
+            if (serving) onSource = serving.id;
+            else await flagNoServingSource(w, agent);
+          }
           // BOS-3379: Google work runs only inside a signed-in agy; signed out (or never read) it waits, every wake alike,
           // and starts by itself once a reading says signed in. The owner has one card for it (app.ts googleSignin).
           // The sign-in is in each company's own runner, so it is that runner's state that counts, not another company's.
-          const agyState = source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
-          if (source?.provider === "google" && agyState !== "signed_in") {
+          const agyState = storedSourceServes && source?.provider === "google" ? (passRunners.get(w.companyId)?.agy ?? null) : null;
+          if (storedSourceServes && source?.provider === "google" && agyState !== "signed_in") {
             await defer(`Google sign-in needed: ${source.name} is ${agyState === "unknown" ? "not readable on this company's runner" : agyState === "signed_out" ? "signed out on this company's runner" : "not signed in on this company's runner yet"} (press Sign in to Google under Settings → Funding → Funding sources)`, null);
             continue;
           }
           // Infinite mode doesn't spend the plan's credits (BOS-279), so an agent on an infinite model never waits for the
           // quota. It's the agent's own model that matters, not its plan: a normal agent sharing the plan is still held.
-          if (source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
+          // BOS-3609: the account switch only runs when the agent's own source can serve its model.
+          if (storedSourceServes && source?.kind === "subscription" && !isInfiniteModel(agent?.model)) {
             // An agent on one of the owner's ranked Claude subscriptions goes to the first one with
             // room (BOS-383); an agent on any other source is checked against its own as before.
             const pool = source.fallbackRank != null && source.provider === "anthropic" ? await claudeAccounts(source) : [];
@@ -2792,14 +2849,14 @@ export function schedulerService(
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
     },
 
-    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, unless they moved it or have it themselves (R85). */
-    async onTicketReview(ticketId: string, byAgentId: string | null, causedByRunId?: string | null) {
+    /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
+    async onTicketReview(ticketId: string, _byAgentId: string | null, causedByRunId?: string | null) {
       // BOS-2968: a branch sharing files with approved work in the merge line waits for it to land before any review opens.
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
       const rows = await requestReviews(db, t);
-      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [byAgentId, t.assigneeAgentId], causedByRunId);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId], causedByRunId);
     },
 
     /**

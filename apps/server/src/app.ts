@@ -17,6 +17,7 @@ import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
+import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -134,7 +135,7 @@ import { softHold } from "./services/deploy-wait-hold.js";
 import { checkGate } from "./services/check-gate.js";
 import { RetroError, retroService } from "./services/retro.js";
 import { workflowService } from "./services/workflow.js";
-import { skillsService } from "./services/skills.js";
+import { SkillError, skillsService } from "./services/skills.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
@@ -1073,6 +1074,8 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: serverCo,
     // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
     detected: (f) => ledger.raiseDetected(f),
+    // BOS-4010: a merge the restart cap held over an hour raises "restart-cap-held" through the ledger.
+    lineFault: (kind, f) => ledger.found(kind, f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
@@ -1211,7 +1214,16 @@ export async function buildApp(opts: AppOptions) {
     ended: (companyId, proposalId) => retro.proposalEnded(companyId, proposalId),
     now: opts.now,
   });
-  decisionsSvc.setSkillHook((ctx, companyId, answer, by) => skillProposals.decide(companyId, ctx.proposalId, answer, by));
+  decisionsSvc.setSkillHook(async (ctx, companyId, answer, by) => {
+    try {
+      await skillProposals.decide(companyId, ctx.proposalId, answer, by);
+    } catch (err) {
+      // A refusal the install could not settle (GitHub rate-limiting, a failed lookup, a 5xx): the card reopens, and the owner is
+      // told in words why nothing happened and that Add can be pressed again, not shown an empty "internal error" (BOS-3617).
+      if (err instanceof SkillError) throw new AnswerError(`Nothing was installed. ${err.message} Your answer was not lost: the card is still open, so press it again in a little while.`);
+      throw err;
+    }
+  });
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });
@@ -1478,7 +1490,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
-    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCapSince(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
@@ -2401,6 +2413,20 @@ export async function buildApp(opts: AppOptions) {
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
+
+    /**
+     * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
+     * booked to a source that can't serve their model and where they went. Once the repair has run, it answers with the
+     * report kept on the guard row (the runs it moved, the ones it left, and before/after counts per source). Before
+     * that (or on an install where it has not started yet) it answers with the same list computed live, as a preview,
+     * with the current counts; nothing is written.
+     */
+    owner.get("/api/run-source-repair", async () => {
+      const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUN_SOURCE_REPAIR_DONE));
+      if (done) return { applied: true, ...(done.value as Record<string, unknown>) };
+      const { rows, stranded } = await findMisBookedRuns(db);
+      return { applied: false, preview: true, moved: rows.length, stranded: stranded.length, runs: rows, left: stranded, before: await sourceCounts(db) };
+    });
 
     // Cost events keep their amounts, but readers use the source's current kind, so a kind change also recounts past spend.
     owner.patch("/api/funding-sources/:id", async (req, reply) => {

@@ -2,6 +2,7 @@
 // stall sweep read. In-memory only (cleared by a restart), so every test starts from resetTrains().
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  frontWaiting,
   mainGen,
   mainMoved,
   resetTrains,
@@ -109,6 +110,50 @@ describe("retierWaiting: raising a waiting ticket's tier", () => {
 
     expect(retierWaiting(P, "b", 0)).toBe(false); // already that high
     expect(retierWaiting(P, "a", 2)).toBe(false); // only a lower tier number moves it up
+  });
+});
+
+// BOS-3879: an urgent ticket is already tier 0, so retierWaiting(0) had nothing to change and prioritise_merge said "nothing to
+// move" (BOS-3859, BOS-3873). frontWaiting makes it the very next ticket seated, at any tier.
+describe("frontWaiting: moving a waiting ticket to the front of the line", () => {
+  it("is false when no train on this server has the ticket waiting", () => {
+    expect(frontWaiting("a")).toBe(false);
+    const { train } = trainFor(P, 1);
+    train.join("a", { priority: 1, place: 1 });
+    train.join("b", { priority: 1, place: 2 });
+    train.seated("a");
+    expect(frontWaiting("a")).toBe(false); // seated: a member is never pushed out
+    expect(frontWaiting("unknown")).toBe(false);
+  });
+
+  it("puts an urgent ticket (already tier 0) that waits behind an older tier-0 one next in line", () => {
+    // A full line: the two seats are taken, so the two waiters below are not admitted (the unproven cap is lifted as in the
+    // check-queue tests, so both seats can be filled).
+    const { train } = trainFor(P, 2, undefined, 20);
+    train.join("seat1", { priority: 0, place: 1 });
+    train.join("seat2", { priority: 0, place: 2 });
+    // BOS-3859: the urgent ticket waited behind an older ticket that was also tier 0 (a fix, or another urgent one).
+    train.join("fix", { priority: 0, place: 3 });
+    train.join("urgent", { priority: 0, place: 4 });
+    expect(train.seated("seat1")).toBe(true);
+    expect(train.seated("seat2")).toBe(true);
+    // Both waiters are tier 0, so the tier-only raise changes nothing and the urgent one stays behind the older fix.
+    expect(trainView(P)!.waiting).toEqual(["fix", "urgent"]);
+    expect(retierWaiting(P, "urgent", 0)).toBe(false);
+
+    expect(frontWaiting("urgent")).toBe(true);
+    expect(trainView(P)!.waiting).toEqual(["urgent", "fix"]);
+    // A second move leaves it alone: it is already first.
+    expect(frontWaiting("urgent")).toBe(false);
+  });
+
+  it("finds the ticket in whichever project's train it waits in", () => {
+    trainFor(P, 1);
+    const { train } = trainFor(Q, 1);
+    train.join("x", { priority: 1, place: 1 });
+    train.join("y", { priority: 1, place: 2 });
+    expect(frontWaiting("y")).toBe(true);
+    expect(trainView(Q)!.waiting).toEqual(["y", "x"]);
   });
 });
 

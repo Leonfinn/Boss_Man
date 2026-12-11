@@ -4,6 +4,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import type { BlockedHold } from "./ticket-links.js";
 
 /** This many date-only parks in a row, with no link between them, wake the CEO once. */
@@ -13,7 +14,7 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The name of another agent in the company that the text names (full name, or the first name before " - "), or null. */
 export async function namedColleague(db: Db, companyId: string, selfAgentId: string | null | undefined, text: string): Promise<string | null> {
-  const rows = await db.select({ id: agents.id, name: agents.name }).from(agents).where(eq(agents.companyId, companyId));
+  const rows = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
   for (const a of rows) {
     if (a.id === selfAgentId) continue;
     const first = a.name.split(" - ")[0]!.trim();

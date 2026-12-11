@@ -1,5 +1,5 @@
 {
-  "id": "2333e9ba-31cc-47c2-922d-f8ead9b15c99",
+  "id": "f5a262ba-7661-4d93-a795-e934070497b8",
   "prevId": "1c3afc7e-a6d9-4a32-8405-4f0a810e1507",
   "version": "7",
   "dialect": "postgresql",
@@ -121,6 +121,50 @@
           ],
           "isUnique": false,
           "where": "\"activity\".\"kind\" = 'run_cost_lost'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_pending": {
+          "name": "activity_remerge_pending",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" in ('remerge_pending', 'remerge_pending_ended')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_remerge_yield": {
+          "name": "activity_remerge_yield",
+          "columns": [
+            {
+              "expression": "ticket_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity\".\"kind\" = 'overlap_hold' and \"activity\".\"detail\"->>'remerge' = 'true'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -14319,13 +14363,6 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
-        },
-        "company_lessons": {
-          "name": "company_lessons",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
         },
         "updated_by_agent_id": {
           "name": "updated_by_agent_id",

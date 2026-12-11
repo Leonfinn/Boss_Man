@@ -23,8 +23,10 @@ function progressFor(output: string) {
 describe("check job progress while in the runner's check line (BOS-805)", () => {
   it("says it is waiting for a runner check slot while the queue line is the last marker", () => {
     const [p] = progressFor(`pnpm install\n${CHECK_QUEUED_MARKER} (place 2)\n`);
-    expect(p!.tail.startsWith("waiting for a runner check slot\n")).toBe(true);
+    expect(p!.tail.startsWith("waiting for a free place to run checks on this runner\n")).toBe(true);
     expect(p!.tail).toContain(CHECK_QUEUED_MARKER);
+    // BOS-3772 (R12): the word "slot" is on the owner terms list; the Checks tab says "a free place" instead.
+    expect(p!.tail.split("\n")[0]).not.toMatch(/slot/i);
   });
 
   it("is plain output once the slot is taken after the wait", () => {
@@ -40,7 +42,7 @@ describe("check job progress while in the runner's check line (BOS-805)", () => 
 
   it("waits again when it queues a second time after a first slot (the last marker wins)", () => {
     const [p] = progressFor(`${CHECK_QUEUED_MARKER}\n${CHECK_STARTED_MARKER}\n${CHECK_QUEUED_MARKER}\n`);
-    expect(p!.tail.startsWith("waiting for a runner check slot\n")).toBe(true);
+    expect(p!.tail.startsWith("waiting for a free place to run checks on this runner\n")).toBe(true);
   });
 
   it("keeps the progress tail within 8192 characters even with the waiting prefix", () => {

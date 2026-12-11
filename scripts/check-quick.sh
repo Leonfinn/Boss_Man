@@ -22,6 +22,9 @@ base="${BASE:-origin/main}"
 BOSSMAN_CHECK_THREADS="${BOSSMAN_CHECK_THREADS:-$(node scripts/check-threads.mjs 2>/dev/null || true)}"
 [[ "$BOSSMAN_CHECK_THREADS" =~ ^[1-9][0-9]{0,3}$ ]] || BOSSMAN_CHECK_THREADS=2
 export BOSSMAN_CHECK_THREADS GOMAXPROCS="${GOMAXPROCS:-$BOSSMAN_CHECK_THREADS}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$BOSSMAN_CHECK_THREADS}" TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-$BOSSMAN_CHECK_THREADS}"
+# BOS-3923: server test files that apps/server/test/process-sharing.ts calls safe share a process in a check, which cuts the per-file
+# start-up CPU. BOSSMAN_TEST_SHARE_PROCESS=0 in the caller's environment gives every file its own process again, as before.
+export BOSSMAN_TEST_SHARE_PROCESS="${BOSSMAN_TEST_SHARE_PROCESS:-1}"
 
 # A ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592, set by the runner): keep the whole output of this run there too,
 # so a failed step can be read back after the runner restarted. Best effort, and for the outer run only: the heavy
@@ -132,7 +135,7 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || {
   has '^apps/server/src/|^apps/server/test/wake-classes\.test\.ts$|^scripts/check-guards\.sh$' && g_wake=1
   has '^apps/web/src/pages/|^apps/web/src/components/|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
-  has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^scripts/check-guards\.sh$' && g_screen=1
+  has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^apps/web/test/live-signal-guard\.test\.ts$|^scripts/check-guards\.sh$' && g_screen=1
   }
   if [ $((g_wake + g_owner + g_screen)) -gt 0 ] && [ ! -d node_modules ]; then
     # A fresh tree (the queued check job) has no packages yet; install them here, as the later install step would.
@@ -154,6 +157,8 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ "$g_wake" -eq 0 ] || step "guard: served account (usage reads the run's account)" scripts/check-guards.sh served-account
   [ "$g_owner" -eq 0 ] || step "guard: owner controls (every button and field is listed)" scripts/check-guards.sh owner-controls
   [ "$g_screen" -eq 0 ] || step "guard: screen inventory (screen-inventory.txt is current)" scripts/check-guards.sh screen-inventory
+  # BOS-3534 (DR-089): same trigger (any web source): pulse and working-now live marks stay inside LiveWorkMark and the CSS allowlist.
+  [ "$g_screen" -eq 0 ] || step "guard: live signal (working-now pulse stays in LiveWorkMark)" scripts/check-guards.sh live-signal
 fi
 
 # Tests that find their source files by path (readFileSync, readdirSync) instead of importing them: vitest related can't
@@ -222,8 +227,11 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   # A test may read through a helper in its test folder, at any depth (screen-inventory.test.ts imports screen-scan.ts): the helper
   # counts too, and so does a helper that only imports a reading helper, until no new one turns up.
   cands="$(find "$d/test" -name node_modules -prune -o -type f \( -name '*.ts' -o -name '*.tsx' -o -name '*.mts' -o -name '*.js' -o -name '*.mjs' \) ! -name '*.test.*' -print 2>/dev/null)" || cands=""
+  # BOS-4007: no helper files at all leaves $cands empty, and grep with no file reads stdin: in a terminal (a PTY) that never ends.
+  # So the call is skipped on an empty list, and stdin is /dev/null in case a list turns up empty some other way.
+  helpers=""
   # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-  helpers=" $({ grep -lE "$whole_repo_read" $cands 2>/dev/null || true; } | { xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true; } | tr '\n' ' ')"
+  [ -z "$cands" ] || helpers=" $({ grep -lE "$whole_repo_read" $cands </dev/null 2>/dev/null || true; } | { xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true; } | tr '\n' ' ')"
   while :; do
     new=""
     for f in $cands; do
@@ -237,13 +245,13 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   done
   # shellcheck disable=SC2086
   want="$({
-    { grep -lE "$whole_repo_read" $all 2>/dev/null || true; } | xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true
+    { grep -lE "$whole_repo_read" $all </dev/null 2>/dev/null || true; } | xargs -r grep -lE "$whole_repo_locate" 2>/dev/null || true
     for t in $all; do
       for h in $helpers; do
         if whole_repo_imports "$t" "$h"; then echo "$t"; break; fi
       done
     done
-    [ "$d" != apps/web ] || grep -lE "$whole_repo_browser" $all 2>/dev/null || true
+    [ "$d" != apps/web ] || grep -lE "$whole_repo_browser" $all </dev/null 2>/dev/null || true
   } | sort -u)"
   for t in $want; do
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
@@ -254,7 +262,7 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
       case " ${touched[*]-} " in *" $p "*) out="$out$t"$'\n'; continue 2 ;; esac
     done
     # shellcheck disable=SC2086
-    if [ -n "$wr_outside" ] && grep -qF -f <(printf '%s\n' "$wr_outside") $closure 2>/dev/null; then out="$out$t"$'\n'; fi
+    if [ -n "$wr_outside" ] && [ -n "$closure" ] && grep -qF -f <(printf '%s\n' "$wr_outside") $closure </dev/null 2>/dev/null; then out="$out$t"$'\n'; fi
   done
   printf '%s' "$out" | sed "s#^$d/##"
   return 0
@@ -802,9 +810,10 @@ squeeze_files() { # prints the added or changed test files to squeeze (added fir
     done
   done
 }
-if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
-  # BOS-3913: at the merge gate the ticket is already approved, so a SQUEEZE line can't be acted on before merge and the step
-  # never fails the check; it took a median 237 s of a check slot. Pre-review and hand runs still squeeze.
+if [ -n "${BOSSMAN_MERGE_CHECK:-}" ] && [ -z "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
+  # BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK without BOSSMAN_PRE_REVIEW_CHECK; BOS-2977) the ticket is already approved,
+  # so a SQUEEZE line can't be acted on before merge and the step never fails the check; it took a median 237 s of a check slot.
+  # Queued pre-review checks set both BOSSMAN_MERGE_CHECK and BOSSMAN_PRE_REVIEW_CHECK, so they (and hand runs) still squeeze.
   echo "SKIP  squeeze (report only): not run at the merge gate, the ticket is already approved; pre-review checks run it"
 elif [ "${CHECK_QUICK_SQUEEZE:-}" != 0 ] && [ "$failed" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$env_fault" -eq 0 ] && [ -x scripts/squeeze-test.sh ]; then
   sq_all="$(squeeze_files | { grep . || true; })"

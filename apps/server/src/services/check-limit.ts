@@ -3,10 +3,11 @@
 // BOS-993 pushed the setting to the launcher only when the owner changed it or a runner was recreated. A launcher that lost its copy
 // (a rebuilt or replaced launcher with no saved file) fell back to 1 slot, the server never sent the setting again, and the panel
 // showed "1 at once" with no reason because the launcher's number was not the setting it had been sent. This service closes that gap.
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, count, eq, isNotNull, like } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { projects, settings } from "../db/schema.js";
-import type { LauncherChecks } from "./launcher.js";
+import { agents, decisions, projects, settings } from "../db/schema.js";
+import type { AlertInput } from "./alert-ladder.js";
+import { RUNNER_SLUG_KEY, type LauncherBudget, type LauncherChecks } from "./launcher.js";
 
 type RunLimits = { instance: number; company: number; background: number };
 /**
@@ -16,9 +17,41 @@ type RunLimits = { instance: number; company: number; background: number };
 export const agentsAtOnce = (l: RunLimits) => Math.min(l.company, l.instance) + l.background;
 /** The same from the owner's saved run limits (settings.run_limits), else `defaults`. */
 export async function readRunnerAgents(db: Db, defaults: RunLimits): Promise<number> {
+  return agentsAtOnce(await readRunLimits(db, defaults));
+}
+async function readRunLimits(db: Db, defaults: RunLimits): Promise<RunLimits> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, "run_limits"));
   const v = row?.value as Partial<RunLimits> | undefined;
-  return agentsAtOnce({ instance: v?.instance ?? defaults.instance, company: v?.company ?? defaults.company, background: v?.background ?? defaults.background });
+  return { instance: v?.instance ?? defaults.instance, company: v?.company ?? defaults.company, background: v?.background ?? defaults.background };
+}
+
+/** The launcher's slug rule and agents ceiling (apps/launcher/src/spec.ts SLUG, MAX_AGENTS): rows outside them are not sent. */
+const LAUNCHER_SLUG = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const MAX_LAUNCHER_AGENTS = 64;
+/** BOS-4032: what one company's runner carries, keyed by its launcher slug (the launcher's PUT /checks `companies`). */
+export type CompanyNeeds = Record<string, { agents: number; checks: boolean }>;
+/**
+ * BOS-4032: each company's real need, so its runner is sized for itself and not for the busiest company. Agents: the run limit
+ * plus the background slots (agentsAtOnce), but never more than the company's unpaused agents (one run each at a time).
+ * Checks: checksRunHere for that company. Only companies that have a runner slug are listed. Before this every runner was sized
+ * from the one instance-wide number, so a company with 3 agents was given Boss Man Co's 25 GB (8 Dec 2026 outage).
+ */
+export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[]): Promise<CompanyNeeds> {
+  const l = await readRunLimits(db, defaults);
+  const cap = Math.min(l.company, l.instance);
+  const slugRows = await db.select({ key: settings.key, value: settings.value }).from(settings).where(like(settings.key, `${RUNNER_SLUG_KEY}%`));
+  const counts = new Map((await db.select({ companyId: agents.companyId, n: count() }).from(agents).where(eq(agents.paused, false)).groupBy(agents.companyId)).map((r) => [r.companyId, Number(r.n)] as const));
+  const withRepo = new Set((await db.selectDistinct({ companyId: projects.companyId }).from(projects).where(isNotNull(projects.repoUrl))).map((r) => r.companyId));
+  const out: CompanyNeeds = {};
+  for (const r of slugRows) {
+    const companyId = r.key.slice(RUNNER_SLUG_KEY.length);
+    // Infra review: a stale or odd slug setting is skipped, so the launcher never refuses the whole list (400) for one row.
+    if (typeof r.value !== "string" || !LAUNCHER_SLUG.test(r.value)) continue;
+    const checks = withRepo.has(companyId) && !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === companyId));
+    // Each agent has at most one run going, background ones included, so the unpaused agents bound the whole number.
+    out[r.value] = { agents: Math.min(cap + l.background, counts.get(companyId) ?? 0, MAX_LAUNCHER_AGENTS), checks };
+  }
+  return out;
 }
 
 /**
@@ -48,18 +81,85 @@ const gb = (b: number) => `${Math.round((b / 1024 ** 3) * 10) / 10} GB`;
  */
 export function memoryLine(lc: LauncherChecks | null, slug?: string, checksHere = true): string | null {
   if (!lc?.why) return null;
-  const line = capacityLine(lc, checksHere) ?? lc.why;
   const mine = lc.runners.filter((r) => slug === undefined || r.slug === slug);
-  const off = mine.filter((r) => r.memoryBytes !== lc.memoryBytes);
+  // BOS-4032: a launcher that shares the host between runners gives each its own size and line; the company's own line leads,
+  // then how the machine is shared out.
+  const own = slug !== undefined ? mine.find((r) => r.why) : undefined;
+  const shared = budgetLine(lc);
+  // Infra review: Settings (no slug) on a launcher that shares the host lists each company's own size, not the one-runner plan.
+  if (slug === undefined && lc.budget && mine.some((r) => r.plannedBytes !== undefined)) {
+    // BOS-4106: a runner held under what its company's settings need says so, with the figure.
+    const less = (r: RunnerRow) => (r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes) ? ` (less than the ${gb(r.neededBytes)} it needs)` : "");
+    const each = mine.map((r) => `${r.slug} ${gb(r.plannedBytes ?? r.memoryBytes)}${less(r)}${memoryOff(r, lc) ? ` (has ${gb(r.memoryBytes)} until its next restart)` : ""}`).join(", ");
+    return `${shared ?? ""} Each company's runner: ${each}.`.trim();
+  }
+  const line = own?.why ? `${own.why}${shared ? ` ${shared}` : ""}` : `${capacityLine(lc, checksHere) ?? lc.why}${shared ? ` ${shared}` : ""}`;
+  const off = mine.filter((r) => memoryOff(r, lc));
   if (!off.length) return line;
   const now = [...new Set(off.map((r) => gb(r.memoryBytes)))].join(" or ");
   return `Has ${now} now; from its next restart, ${line}`;
 }
 
-/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 3 GB per check. */
+/**
+ * BOS-4032 (infra review): how far a runner's limit may sit from its planned share before it counts as off the plan, while the
+ * machine is not over-promised. The launcher rounds shares to 256 MB, so this only absorbs a step or two of drift from other
+ * containers coming and going; a real change (1 GB per agent, 5 GB per check) is still applied.
+ */
+export const MEMORY_DEADBAND_BYTES = 512 * 1024 ** 2;
+type RunnerRow = LauncherChecks["runners"][number];
+/** Whether this runner's memory limit is off its plan (its own share when the launcher sends one, else the one plan). */
+export function memoryOff(r: RunnerRow, lc: Pick<LauncherChecks, "memoryBytes" | "budget">): boolean {
+  const planned = r.plannedBytes ?? lc.memoryBytes;
+  if (lc.budget && !lc.budget.over && r.plannedBytes !== undefined) return Math.abs(r.memoryBytes - planned) > MEMORY_DEADBAND_BYTES;
+  return r.memoryBytes !== planned;
+}
+/** Whether this runner would be recreated: its check slots or memory are off its plan. One rule for the reconciler and Settings. */
+export function runnerOff(r: RunnerRow, lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget">): boolean {
+  return r.slots !== (r.plannedSlots ?? lc.slots) || memoryOff(r, lc);
+}
+
+/**
+ * BOS-4032: one line on how the machine's memory is shared: "Runners: 27 of 33 GB; 6 GB kept for the server and database." and,
+ * when the limits add up to more than the machine has, says so. Null from a launcher that doesn't share the host out.
+ */
+export function budgetLine(lc: Pick<LauncherChecks, "budget"> & { runners?: LauncherChecks["runners"] }): string | null {
+  const b = lc.budget;
+  if (!b) return null;
+  if (b.peerIdleBytes !== undefined) return ceilingLine(b, lc.runners ?? []);
+  const others = b.otherLimitedBytes ? `, ${gb(b.otherLimitedBytes)} for other containers` : "";
+  const base = `All runners together: ${gb(b.runnersBytes)} of this ${gb(b.hostBytes)} machine${others}; ${gb(b.reserveBytes)} kept for the server and database.`;
+  return b.over ? `${base} That is more than the machine has, so it may run out of memory.` : base;
+}
+
+/** The other containers that aren't Boss Man runners, with their limits, biggest first: "penpot 4.6 GB, tool 1.8 GB". */
+function fixedOthers(b: LauncherBudget): { bytes: number; names: string; biggest: string } {
+  const fixed = b.others.filter((o) => !o.runner && o.memoryBytes > 0).sort((x, y) => y.memoryBytes - x.memoryBytes || x.name.localeCompare(y.name));
+  const names = fixed.slice(0, 3).map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ") + (fixed.length > 3 ? " and others" : "");
+  return { bytes: fixed.reduce((t, o) => t + o.memoryBytes, 0), names, biggest: fixed.slice(0, 2).map((o) => o.name).join(" or ") };
+}
+
+/**
+ * BOS-4106: the budget line from a launcher whose runner limits are ceilings (it sends peerIdleBytes): how much the other
+ * containers are allowed, that one busy runner may grow while the others idle, and, when a runner got less than it needs, what holds it.
+ */
+function ceilingLine(b: LauncherBudget, runners: RunnerRow[]): string {
+  const { bytes, names, biggest } = fixedOthers(b);
+  const held = `${gb(b.reserveBytes)} is kept for the server and database${bytes ? `, and other containers are allowed ${gb(bytes)} (${names})` : ""}.`;
+  const base = `Memory on this ${gb(b.hostBytes)} machine: ${held} Each runner may use up to its own limit while the other runners are idle (counted at ${gb(b.peerIdleBytes ?? 0)} each).`;
+  const less = runners.filter((r) => r.neededBytes !== undefined && r.neededBytes > (r.plannedBytes ?? r.memoryBytes)).map((r) => r.slug);
+  const short = b.short ?? [];
+  if (!less.length && !b.over) return base;
+  const who = less.length ? `${less.join(", ")} got less memory than ${less.length === 1 ? "its" : "their"} settings need, so fewer agents or checks fit at once. ` : "";
+  const under = short.length ? `${short.join(", ")} ${short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have. ` : "";
+  const fix = `To give ${less.length || short.length ? "them" : "the runners"} more: ${biggest ? `give ${biggest} a smaller memory limit, ` : ""}lower Agents at once, or add memory.`;
+  const over = b.over && !short.length ? "A runner's limit is more than one runner can have beside the others, so the machine may run out of memory. " : "";
+  return `${base} ${who}${under}${over}${fix}`;
+}
+
+/** BOS-1498 sizing, the same as the launcher's: 2 GB for the runner, 1 GB per agent, 5 GB per check (BOS-4106: was 3 GB). */
 const BASE_GB = 2;
 const AGENT_GB = 1;
-const CHECK_GB = 3;
+const CHECK_GB = 5;
 const agentsWord = (k: number) => `${k} ${k === 1 ? "agent" : "agents"}`;
 
 /**
@@ -93,26 +193,128 @@ export async function checksRunHere(db: Db, workers: { companies: { id: string }
   return rows.some((r) => !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === r.companyId)));
 }
 
+/** BOS-4032: where the leader keeps the launcher's last memory budget, for the alert's closer and server status. */
+export const RUNNER_BUDGET_KEY = "runner_memory_budget";
+export const RUNNER_MEMORY_ALERT_KEY = "alert:runner-memory-over";
+/** BOS-4106: `peerIdleBytes` and `fixedBytes` (other containers that aren't runners) are kept from a launcher whose limits are ceilings. */
+type SavedBudget = { over: boolean; runnersBytes: number; otherLimitedBytes: number; hostBytes: number; reserveBytes: number; at: string; peerIdleBytes?: number; fixedBytes?: number };
+
+/** The card's text: what is promised, to whom, and what to do. Names every container with no limit, which only the reserve covers. */
+export function runnerMemoryOverText(b: LauncherBudget): string {
+  if (b.peerIdleBytes !== undefined) {
+    // BOS-4106: limits are ceilings now, so "over" means one runner can't fit beside the others idle, or is under its least.
+    const { bytes, names, biggest } = fixedOthers(b);
+    const short = b.short?.length ? ` ${b.short.join(", ")} ${b.short.length === 1 ? "is" : "are"} under the 6 GB a runner with an agent should have, so its agents may be stopped for lack of memory.` : "";
+    // Infra review: a runner not yet remade still has its older, larger limit; the plan alone may fit.
+    const stale = (b.actualRunnersBytes ?? 0) > b.runnersBytes ? ` Some runners still have the larger limits they were made with; they get their new limit at their next restart.` : "";
+    const unlimited = b.unlimited.length ? ` Running with no memory limit (covered only by the ${gb(b.reserveBytes)} kept back): ${b.unlimited.join(", ")}.` : "";
+    return (
+      `A Boss Man runner on this ${gb(b.hostBytes)} machine has a memory limit that doesn't fit beside everything else: ${gb(b.reserveBytes)} is kept for the server, database and Docker` +
+      `${bytes ? `, other containers are allowed ${gb(bytes)} (${names})` : ""}, and each other runner is counted at ${gb(b.peerIdleBytes)} while idle.${short}${stale}${unlimited}\n\n` +
+      `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then sizes the runners itself), lower Settings → Server and runner → Limits and checks → Agents at once` +
+      `${biggest ? `, give ${biggest} a smaller memory limit` : ""}, or add memory. This card closes itself once the limits fit.`
+    );
+  }
+  const others = b.others.length ? ` Other containers' limits: ${b.others.map((o) => `${o.name} ${gb(o.memoryBytes)}`).join(", ")}.` : "";
+  const unlimited = b.unlimited.length ? ` Running with no memory limit (covered only by the ${gb(b.reserveBytes)} kept back): ${b.unlimited.join(", ")}.` : "";
+  const runners = Math.max(b.runnersBytes, b.actualRunnersBytes ?? 0);
+  const stale = (b.actualRunnersBytes ?? 0) > b.runnersBytes ? ` (some runners still have the larger limits they were made with; they get their share at their next restart)` : "";
+  return (
+    `The memory limits on this ${gb(b.hostBytes)} machine add up to more than it has: Boss Man's runners ${gb(runners)}${stale} plus other containers ${gb(b.otherLimitedBytes + (b.guardBytes ?? 0))}, ` +
+    `against ${gb(b.hostBytes - b.reserveBytes)} once ${gb(b.reserveBytes)} is kept for the server, database and Docker.${others}${unlimited} ` +
+    `If they all fill up at once the machine runs out of memory and the server and database stall.\n\n` +
+    `What to do: remove BOSSMAN_RUNNER_MEMORY from the host's .env if it is set (Boss Man then shares the memory out itself), lower Settings → Server and runner → Limits and checks → Agents at once, give the other containers smaller limits, or add memory. ` +
+    `This card closes itself once the limits fit.`
+  );
+}
+
+/**
+ * BOS-4032: after each reconciler pass, keeps the launcher's budget and raises one card while runners and other containers are
+ * promised more memory than the machine has. It starts with the CEO (who can hand it to the owner) and closes itself
+ * (runnerMemoryFits) once the sums fit. An older launcher sends no budget: nothing is kept or raised.
+ */
+export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean> }) {
+  const now = deps.now ?? (() => new Date());
+  const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
+  return async (b: LauncherBudget | null | undefined): Promise<"none" | "fits" | "open" | "raised"> => {
+    if (!b) return "none";
+    const value: SavedBudget = {
+      over: b.over,
+      runnersBytes: b.runnersBytes,
+      otherLimitedBytes: b.otherLimitedBytes,
+      hostBytes: b.hostBytes,
+      reserveBytes: b.reserveBytes,
+      at: now().toISOString(),
+      ...(b.peerIdleBytes !== undefined ? { peerIdleBytes: b.peerIdleBytes, fixedBytes: fixedOthers(b).bytes } : {}),
+    };
+    await db.insert(settings).values({ key: RUNNER_BUDGET_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    if (!b.over) return "fits";
+    if (await isOpen(RUNNER_MEMORY_ALERT_KEY)) return "open";
+    const companyId = await deps.homeCompany();
+    if (!companyId) return "none";
+    await deps.raise({
+      companyId,
+      kind: "runner_memory_over",
+      from: "ceo",
+      why: "only the CEO or the owner can change the host's .env or the run limits",
+      question: runnerMemoryOverText(b),
+      dedupeKey: RUNNER_MEMORY_ALERT_KEY,
+      clearWhen: [{ kind: "runnerMemoryFits" }],
+      context: { runnerMemory: { ...value, others: b.others, unlimited: b.unlimited } },
+    });
+    return "raised";
+  };
+}
+
+/** For the closer: why the card can go (the launcher's last budget fits, read in the last 10 minutes), or null. */
+export async function runnerMemoryFitsReason(db: Db, now: Date): Promise<string | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUNNER_BUDGET_KEY));
+  const v = row?.value as Partial<SavedBudget> | undefined;
+  if (!v || v.over !== false || typeof v.at !== "string" || now.getTime() - Date.parse(v.at) > 10 * 60_000) return null;
+  // BOS-4106 (infra review): with ceilings the runners' limits are not meant to add up under the host, so don't print their sum.
+  if (typeof v.peerIdleBytes === "number")
+    return `the runners' memory limits fit the machine again (on ${gb(v.hostBytes ?? 0)} with ${gb(v.reserveBytes ?? 0)} kept back and ${gb(v.fixedBytes ?? 0)} for other containers, each runner can reach its limit while the other runners are idle at ${gb(v.peerIdleBytes)} each)`;
+  return `the runners' memory limits fit the machine again (${gb(v.runnersBytes ?? 0)} for runners, ${gb(v.otherLimitedBytes ?? 0)} for other containers, on ${gb(v.hostBytes ?? 0)} with ${gb(v.reserveBytes ?? 0)} kept back)`;
+}
+
+function sameNeeds(a: CompanyNeeds, b: CompanyNeeds | undefined): boolean {
+  if (!b) return false;
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k]!.agents === b[k]!.agents && a[k]!.checks === b[k]!.checks);
+}
+
 type Deps = {
   slots: () => Promise<number>;
   /** BOS-1498: the agents number (agentsAtOnce) that sizes the runner's memory. */
   agents?: () => Promise<number>;
-  launch: { enabled: boolean; setChecks: (n: number, agents?: number) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
+  /** BOS-4032: each company's own need (readCompanyNeeds), so the launcher sizes all runners together against the host. */
+  companies?: () => Promise<CompanyNeeds>;
+  /** BOS-4032: told the launcher's budget after each pass (runnerBudgetWatch). */
+  onBudget?: (b: LauncherBudget | null | undefined) => Promise<unknown>;
+  launch: { enabled: boolean; setChecks: (n: number, agents?: number, companies?: CompanyNeeds) => Promise<void>; checks: () => Promise<LauncherChecks | null> };
   /** Whether a drain or hold is already going (a second start would only join it). */
   holdActive: () => Promise<boolean>;
   startDrain: () => Promise<unknown>;
   now?: () => number;
   /** Least time between two drains this service starts, so a recreate that cannot reach the plan does not hold the runners over and over. */
   cooldownMs?: number;
+  /** Passes in a row a runner must be off its share before a drain, while the machine isn't over-promised (default SETTLE_PASSES). */
+  settlePasses?: number;
 };
+
+/** BOS-4032 (infra review): the reconciler runs once a minute, so 3 passes is about 3 minutes of the same drift. */
+export const SETTLE_PASSES = 3;
 
 export function checkLimitReconciler(deps: Deps) {
   const now = deps.now ?? Date.now;
   const cooldown = deps.cooldownMs ?? 10 * 60_000;
+  const settle = deps.settlePasses ?? SETTLE_PASSES;
   let lastStart = -Infinity;
+  let offPasses = 0;
   return {
     /** One pass: push the setting if the launcher has another, then drain the runners that are off the plan. Returns what it did. */
-    async step(): Promise<"off" | "ok" | "pushed" | "draining" | "waiting"> {
+    async step(): Promise<"off" | "ok" | "pushed" | "draining" | "waiting" | "settling"> {
       if (!deps.launch.enabled) return "off";
       const setting = await deps.slots();
       let lc = await deps.launch.checks();
@@ -121,13 +323,26 @@ export function checkLimitReconciler(deps: Deps) {
       const agents = await deps.agents?.();
       // A launcher too old for the agents number reports no `agents` at all: only the slots are compared, so it isn't pushed every minute.
       const agentsOff = agents !== undefined && lc.agents !== undefined && lc.agents !== agents;
-      if (lc.requested !== setting || agentsOff) {
-        await deps.launch.setChecks(setting, agents);
+      // BOS-4032: a launcher that reports a `budget` (null or not) takes the per-company list; an older one never sees it.
+      const companies = lc.budget !== undefined ? await deps.companies?.() : undefined;
+      const companiesOff = companies !== undefined && !sameNeeds(companies, lc.companies);
+      if (lc.requested !== setting || agentsOff || companiesOff) {
+        await deps.launch.setChecks(setting, agents, companies);
         lc = (await deps.launch.checks()) ?? lc;
         did = "pushed";
       }
-      const off = lc.runners.some((r) => r.slots !== lc!.slots || r.memoryBytes !== lc!.memoryBytes);
-      if (!off) return did;
+      await deps.onBudget?.(lc.budget);
+      // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
+      const off = lc.runners.some((r) => runnerOff(r, lc!));
+      if (!off) {
+        offPasses = 0;
+        return did;
+      }
+      // Infra review: while the machine is not over-promised, a runner off its share must stay off for SETTLE_PASSES passes in a
+      // row before every company is drained for it, so another stack recreating a runner (a minute or two) doesn't swap ours.
+      // Over-promised, or from a launcher that doesn't share the host, it drains at once as before.
+      offPasses++;
+      if (lc.budget && !lc.budget.over && offPasses < settle) return "settling";
       if (await deps.holdActive()) return "waiting";
       if (now() - lastStart < cooldown) return "waiting";
       lastStart = now();
