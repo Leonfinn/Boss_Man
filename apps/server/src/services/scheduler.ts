@@ -295,6 +295,16 @@ const scratchBytesFor = (list: { ticketId: string; bytes: number }[], ticketId: 
   return found && found.bytes >= SCRATCH_TICKET_CEILING_BYTES ? { scratchBytes: found.bytes } : {};
 };
 
+/**
+ * BOS-4051: the line a run sees on its ticket when its kept scratch (BOSSMAN_SCRATCH) is over the ceiling, so the agent knows
+ * its folder is big and can clear what it no longer needs. Null under the ceiling, so nothing is said.
+ */
+const scratchOverCeilingLine = (bytes: number | null | undefined): string | null => {
+  if (bytes === null || bytes === undefined || bytes < SCRATCH_TICKET_CEILING_BYTES) return null;
+  const gb = (n: number) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
+  return `Your kept scratch for this ticket (BOSSMAN_SCRATCH) is ${gb(bytes)}, over the ${gb(SCRATCH_TICKET_CEILING_BYTES)} it should stay under. Delete what you no longer need (old proofs, logs and copies) so the runner's disk doesn't fill up. A live ticket's scratch is never deleted for you.`;
+};
+
 /** Boss Man's own alerts go up the alert ladder (BOS-64): the Scrum Master, then the CEO, then the owner. */
 type Alert = (companyId: string, question: string, opts?: Omit<AlertInput, "companyId" | "question">) => Promise<unknown>;
 
@@ -946,6 +956,12 @@ export function schedulerService(
         // On an open skill-review ticket the note is a way to talk to the reviewer, so it is
         // untrusted like the ticket body, whoever wrote it (BOS-86, round 9).
         if (note) lines.push("", (await openReviewProposal(db, t.t.companyId, t.t.id)) ? untrusted("state note on a skill review ticket", note) : note);
+        // BOS-4051: the runner's last report of this ticket's kept scratch, so a run on an over-ceiling folder is told plainly.
+        if (!reviewing) {
+          const [scratchRunner] = await db.select({ diskScratch: runners.diskScratch }).from(runners).where(eq(runners.companyId, t.t.companyId));
+          const scratchLine = scratchOverCeilingLine(scratchRunner?.diskScratch?.find((s) => s.ticketId === t.t.id)?.bytes);
+          if (scratchLine) lines.push("", scratchLine);
+        }
         if (t.t.engagementId) lines.push("", `This ticket does work for engagement ${t.t.engagementId}. Use the engagement tool to view it, message the requester, or deliver.`);
         if (t.t.risk) {
           const serious = t.t.risk === "high" || t.t.risk === "critical";

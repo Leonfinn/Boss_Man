@@ -9,6 +9,7 @@ import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
 import type { Breakdown as BreakdownData } from "@boss-man/shared";
+import { SCRATCH_TICKET_CEILING_BYTES } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -89,6 +90,8 @@ type ServerHealthView = {
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
   biggestTables?: { name: string; bytes: number }[];
+  /** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, biggest first. Absent from an older server. */
+  scratch?: { ticketId: string; title: string; bytes: number }[];
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -255,6 +258,18 @@ export function BiggestTables({ tables }: { tables: { name: string; bytes: numbe
   );
 }
 
+/** BOS-4051: tickets whose kept scratch is over the per-ticket ceiling, named in the Server health runner-folder list.
+ * Nothing is deleted for them: a live ticket's scratch holds its proofs, and its agent is told on its next run to clear it. */
+export function BiggestScratch({ scratch }: { scratch: { ticketId: string; title: string; bytes: number }[] | undefined }) {
+  if (!scratch?.length) return null;
+  return (
+    <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-scratch">
+      Tickets whose kept scratch is over the {healthGb(SCRATCH_TICKET_CEILING_BYTES)} ceiling (each ticket's agent is asked to clear what it no longer needs on its next run, and nothing is deleted for you):{" "}
+      {scratch.map((s) => `${s.title} ${healthGb(s.bytes)}`).join(", ")}.
+    </p>
+  );
+}
+
 /** BOS-2380: the server's own disk, database size and query limits, read when the page loads. Read-only: no buttons. */
 export function ServerHealth() {
   const view = usePoll((signal) => api<ServerHealthView>("/api/data-health", { signal }), 60_000, "data-health");
@@ -273,6 +288,7 @@ export function ServerHealth() {
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
+            <BiggestScratch scratch={v.scratch} />
             <DockerLine docker={v.docker} />
             <li data-testid="health-db">
               Database: {healthGb(v.database.bytes)}. 1 day ago {healthGb(v.database.dayAgoBytes)}, 7 days ago {healthGb(v.database.weekAgoBytes)}

@@ -108,6 +108,9 @@ describe("scheduler", () => {
     expect(ctx.commands).toHaveLength(1);
     expect(ctx.commands[0]!.workspace?.ticketId).toBe(big.id);
     expect(ctx.commands[0]!.scratchBytes).toBe(6 * 1024 ** 3);
+    // The run's own prompt says the folder is over the ceiling, so its agent sees it and can clear what it no longer needs.
+    expect(ctx.commands[0]!.prompt).toContain("Your kept scratch for this ticket (BOSSMAN_SCRATCH) is 6.0 GiB, over the 5.0 GiB it should stay under");
+    expect(ctx.commands[0]!.prompt).toContain("Delete what you no longer need");
     await ctx.endRun(ctx.commands[0]!.runId);
     await flush();
     // A ticket under the ceiling gets no field, so its run says nothing.
@@ -116,6 +119,7 @@ describe("scheduler", () => {
     await ctx.tick();
     const second = ctx.commands.find((c) => c.workspace?.ticketId === small.id)!;
     expect(second.scratchBytes).toBeUndefined();
+    expect(second.prompt).not.toContain("Your kept scratch for this ticket");
   });
 
   it("records a run's tokens and says how it's paid for, so subscriptions show tokens (R67)", async () => {    ctx = await setup();
