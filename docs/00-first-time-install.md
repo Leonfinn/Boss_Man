@@ -44,7 +44,7 @@ Not yet confirmed on a real host (tested with a stand-in Docker only, 23 Nov 202
 
 - The commands are written for a **root shell**. On a normal Linux host, either run them as root, or put `sudo` in front of each command (a redirect such as `> file` then needs `sudo sh -c '...'`), or add your user to the `docker` group. On TrueNAS there is no `sudo`: use the root shell.
 - Each command is in its own box. Copy it whole.
-- Where you see something in `<angle brackets>`, replace it, brackets and all. Only the private-repo clone commands have one (`<repo-https-url>`, `<repo-ssh-url>`); the other commands read the values they need from the machine or from `.env`.
+- Where you see something in `<angle brackets>`, replace it, brackets and all. No command in a box has one: those boxes paste as they stand, and read what they need from the machine or from `.env`. A value only you know (your own repo's address) is a step of its own that says what to type.
 
 ## If you're on TrueNAS SCALE
 
@@ -82,12 +82,12 @@ You should see the folder listed.
 
 ## 2. Get the code onto the host
 
-How the host reads the code depends on the repo. Use the case that matches yours. Replace `<repo-https-url>` and `<repo-ssh-url>` with your repo's own addresses (the clone address your git host shows).
+How the host reads the code depends on the repo. Use the case that matches yours.
 
-**Public repo: https, no key.** Clone it into `<install-dir>/src`:
+**Public repo: https, no key.** Clone Boss Man's public repo into `<install-dir>/src`:
 
 ```sh
-git clone <repo-https-url> $B/src
+git clone https://github.com/Leonfinn/Boss_Man.git $B/src
 ```
 
 **Private repo: a read-only deploy key, one per host.** A deploy key is an SSH key that gives read access to one repo. Do not reuse another host's key.
@@ -105,10 +105,11 @@ git clone <repo-https-url> $B/src
    ```
 
 3. In your git host, add it as a deploy key on the repo, with write access **off**. On GitHub: the repo's Settings > Deploy keys > Add deploy key.
-4. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key:
+4. Say which repo to clone. Type `REPO=` followed by your repo's SSH clone address (the one your git host shows), with no spaces, and press Enter. For example: `REPO=git@github.com:example/boss-man.git`.
+5. Clone with the key. `-c core.sshCommand=...` also saves the setting in the checkout, so later `git pull` and `git ls-remote` use the same key. If you skipped step 4, it stops with "set REPO to your repo SSH address first" and clones nothing:
 
    ```sh
-   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src
+   git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" "${REPO:?set REPO to your repo SSH address first}" $B/src
    ```
 
    The first time, ssh asks whether to trust the git host. Type `yes` only if the fingerprint matches the one your git host publishes (for GitHub, its "SSH key fingerprints" page).

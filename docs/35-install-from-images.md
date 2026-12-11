@@ -145,11 +145,7 @@ Each prints `Verified OK` when the file is the one the release signed.
 The images are the same bytes in every registry, so this only decides where Docker downloads them from.
 
 - **GitHub's registry (`ghcr.io`) is the default** and the only one published today. It has no download limit for public images.
-- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`:
-
-  ```
-  BOSSMAN_REGISTRY=docker.io/<namespace>
-  ```
+- **Docker Hub** is supported by the setting but is **not published yet**, so it is untested. When it is, you change one line in `images.env`: `BOSSMAN_REGISTRY=` followed by `docker.io/` and the Docker Hub account the images are published under (not named yet, because nothing is published there yet).
 
   Docker Hub limits anonymous downloads per IP address. If a pull fails with "toomanyrequests", run `docker login` with a free Docker Hub account and try again, or go back to `ghcr.io`: the digests are identical, so nothing else changes.
 
