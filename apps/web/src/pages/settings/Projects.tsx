@@ -518,7 +518,7 @@ export function CostRepairPanel({ r, onRefresh }: { r: CostRepairReadout; onRefr
   );
 }
 
-function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats, showCostRepair }: { p: Project; go: (to: string) => void; agents: Agent[]; onStar: () => void; starBusy?: boolean; onChanged: () => void; stats?: ProjectSummary; showCostRepair?: boolean }) {
+function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p: Project; go: (to: string) => void; agents: Agent[]; onStar: () => void; starBusy?: boolean; onChanged: () => void; stats?: ProjectSummary }) {
   const [open, setOpen] = useState(false);
   const summary = p.repoUrl ? `Repo set · ${p.landing === "pull_request" ? "opens pull requests" : "merges into the default branch"}` : "Documents and research · work is kept in the wiki and on each task";
   return (
@@ -537,9 +537,11 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats, showCo
       {stats && <p className="muted" style={{ fontSize: 13, margin: "2px 0 0" }} title={POINTS_EXPLAINED}>{projectSummaryLine(stats)}</p>}
       <div id={`settings-${p.id}`} hidden={!open} style={{ marginTop: 10 }}>
         <ProjectRow p={p} agents={agents} onChanged={onChanged} />
-        {/* BOS-3415 review: the figures come from one company-wide row, so the panel is on one card only, and only while
-            that card is open — otherwise opening the Projects page sent one slow request per project at once. */}
-        {open && showCostRepair && <CostRepairReadout p={p} />}
+        {/* BOS-4059: the figures are read once per card and only while that card is open (CostRepairReadout loads on mount
+            with no polling), so showing the panel on every open card still sends one slow read at a time, not one per
+            project. It used to draw on the first active project card only (BOS-3719), which hid it on the card the owner
+            was actually looking at. */}
+        {open && <CostRepairReadout p={p} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>
@@ -624,7 +626,7 @@ export function ProjectsPage({ companies, companyId, go, onChanged }: { companie
             )}
             {projects.data?.length
               ? sortProjects(active, sort, statsFor).map((p) => (
-                  <ProjectCard key={p.id} p={p} go={go} agents={company.agents} onStar={() => patch(p.id, { starred: !p.starred })} starBusy={act.busy} stats={statsFor(p.id)} showCostRepair={p.id === active[0]?.id} onChanged={() => { projects.reload(); onChanged?.(); }} />
+                   <ProjectCard key={p.id} p={p} go={go} agents={company.agents} onStar={() => patch(p.id, { starred: !p.starred })} starBusy={act.busy} stats={statsFor(p.id)} onChanged={() => { projects.reload(); onChanged?.(); }} />
                 ))
               : projects.data && <p>No projects yet.</p>}
             {act.view}
