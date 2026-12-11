@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
-import { DEPLOY_UNCHANGED_REASON, selfDeployService } from "../src/services/self-deploy.js";
+import { DEPLOY_STATUS_RESULTS, DEPLOY_UNCHANGED_REASON, diagnosisTitle, selfDeployService, updateNoticeTitle } from "../src/services/self-deploy.js";
 import { currentHold, FAILED_UPDATE_REASON, linkHold, releaseHold } from "../src/services/owner-holds.js";
 import { wakeWatchers } from "../src/services/watch-triggers.js";
 import { setOwnerTodoFacts } from "../src/services/decisions.js";
@@ -312,7 +312,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.question).toContain("4 files changed, 1 database migration.");
+    expect(d!.question).toContain("1 change is ready (including 1 database migration).");
     expect(await c.open()).toHaveLength(1);
     expect(d).toMatchObject({ tier: "owner", options: ["Deploy", "Not now"], recommendedOption: "Deploy", context: { type: "self_deploy", target: "server", commit: B, fromCommit: A } });
     expect((d!.context as { update: { total: number; otherCommits: string[] } }).update).toMatchObject({ total: 1, otherCommits: ["Add rate limiting"] });
@@ -529,7 +529,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(remaining).toBeUndefined();
     const answered = (await c.db.select().from(decisions)).find((d) => (d.context as { type: string; commit?: string }).type === "owner_todo" && (d.context as { commit?: string }).commit === C);
     expect(answered!.status).toBe("answered");
-    expect(answered!.answer).toContain(`Covered by the newer update card ("Apply update ${B.slice(0, 8)} on the machine that runs Boss Man")`);
+    expect(answered!.answer).toContain(`Covered by the newer update card ("Apply this update on the machine that runs Boss Man")`);
     expect(answered!.answer).toContain("BOS-490");
   });
 
@@ -627,7 +627,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     const told = await c.db.select().from(notifications);
     expect(told).toHaveLength(1);
-    expect(told[0]).toMatchObject({ level: "note", title: `Boss Man updated to ${B.slice(0, 8)}`, decisionId: null, body: "Deployed aaaaaaaa to bbbbbbbb.\n\nWhat changed:\n- Add rate limiting" });
+    expect(told[0]).toMatchObject({ level: "note", title: `Boss Man updated with 2 changes (${B.slice(0, 8)})`, decisionId: null, body: "Deployed aaaaaaaa to bbbbbbbb.\n\nWhat changed:\n- Add rate limiting" });
     expect((await c.db.select().from(decisions).where(eq(decisions.id, d!.id)))[0]!.context).toMatchObject({ result: { result: "deployed" } });
     const [runner] = await c.open();
     expect(runner).toMatchObject({ options: ["Update runners", "Not now"], context: { type: "self_deploy", target: "runner", commit: B } });
@@ -641,17 +641,18 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect((await c.req("GET", "/api/self-deploy")).json()).toMatchObject({ enabled: true, pending: true, status: { result: "deployed" } });
   });
 
-  // BOS-835: the merge gate runs in the runner, so a server update alone leaves it on old code (BOS-690's
+  // BOS-835 / BOS-3980: merge checks run in the runner, so a server update alone leaves them on old code (BOS-690's
   // renumbering was on main and live on the server, yet BOS-619 and BOS-708 still bounced). BOS-3720: on the one-click
   // Deploy card the point lives in the question's own "after the trial" sentence, not in a repeated risk line, and the
   // card no longer says "separate approval after this" or "Boss Man raises that card after the trial".
-  it("names Build and update runners and the stale merge gate in the question on a server card whose update changes runner code", async () => {
+  it("names Build and update runners and stale merge checks in the question on a server card whose update changes runner code", async () => {
     const c = (ctx = await setup());
     await c.available({ runnerChanged: true });
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d!.question).toContain("Settings → Server and runner → Updates → Build and update runners");
-    expect(d!.question).toContain("the merge gate keeps running the old code");
+    expect(d!.question).toContain("merge checks keep running the old code");
+    expect(d!.question).not.toContain("merge gate");
     expect(d!.question).not.toContain("separate approval after this");
     expect(d!.question).not.toContain("Boss Man raises that card after the trial");
     expect(d!.options).toEqual(["Deploy, then update runners after the trial", "Deploy", "Not now"]);
@@ -664,24 +665,26 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     const [d] = await c.open();
     expect(d!.question).not.toContain("Build and update runners");
     expect(d!.question).not.toContain("merge gate");
+    expect(d!.question).not.toContain("merge checks");
     const risks = (d!.context as { update: { risks: string[] } }).update.risks;
-    expect(risks.some((r) => r.includes("merge gate") || r.includes("Build and update runners"))).toBe(false);
+    expect(risks.some((r) => r.includes("merge gate") || r.includes("merge checks") || r.includes("Build and update runners"))).toBe(false);
   });
 
   // QA (BOS-848): the hand-apply card is built on another branch of the same code, and the runner's own card must not repeat the line.
-  it("names the stale merge gate in the risks of a hand-apply card whose update changes runner code, and not otherwise", async () => {
+  it("names stale merge checks in the risks of a hand-apply card whose update changes runner code, and not otherwise", async () => {
     const c = (ctx = await setup());
     await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml", "apps/runner/Dockerfile"], runnerChanged: true });
     await c.selfDeploy.sync();
     const [yes] = await c.open();
     const yesRisks = (yes!.context as { update: { risks: string[] } }).update.risks;
-    expect(yesRisks.some((r) => r.includes("Build and update runners") && r.includes("merge gate"))).toBe(true);
+    expect(yesRisks.some((r) => r.includes("Build and update runners") && r.includes("merge checks"))).toBe(true);
+    expect(yesRisks.some((r) => r.includes("merge gate"))).toBe(false);
     await c.db.delete(decisions);
     await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], runnerChanged: false });
     await c.selfDeploy.sync();
     const [no] = await c.open();
     const noRisks = (no!.context as { update: { risks: string[] } }).update.risks;
-    expect(noRisks.some((r) => r.includes("merge gate") || r.includes("Build and update runners"))).toBe(false);
+    expect(noRisks.some((r) => r.includes("merge gate") || r.includes("merge checks") || r.includes("Build and update runners"))).toBe(false);
   });
 
   it("does not add the 'after this, rebuild the runners' line to the runner update card itself", async () => {
@@ -690,7 +693,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.updateRunners(); // the card the press raises; the route then approves it (BOS-2859)
     const runnerCards = (await c.open()).filter((d) => (d.context as { target?: string }).target === "runner");
     expect(runnerCards.length).toBeGreaterThan(0);
-    for (const d of runnerCards) expect(d.question).not.toContain("the merge gate keeps running the old code");
+    for (const d of runnerCards) expect(d.question).not.toContain("merge checks keep running the old code");
   });
 
   it("pages the owner when a deploy fails, and flags a refusal", async () => {
@@ -708,8 +711,8 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d).toMatchObject({ options: ["Approve", "Not now"], context: { infra: true } });
-    // BOS-3074: a plain question first, then what Approve does; the reason it is by hand is said once, on the web card.
-    expect(d!.question.split("\n\n")[0]).toBe(`Apply update ${B.slice(0, 8)} on the machine that runs Boss Man?`);
+    // BOS-3074 / BOS-3980: a plain question first, then what Approve does; the reason it is by hand is said once, on the web card.
+    expect(d!.question.split("\n\n")[0]).toBe("Apply this update on the machine that runs Boss Man?");
     expect(d!.question).toContain("Pressing Approve doesn't change anything yet");
     expect(d!.question).not.toContain("applied by hand");
     // The numbered list holds only steps: no layout line before them, no "no copy needed" line after.
@@ -778,7 +781,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml"], ...layout });
       await c.selfDeploy.sync();
       const [d] = await c.open();
-      expect(d!.question.split("\n\n")[0]).toBe(`Apply update ${B.slice(0, 8)} on the machine that runs Boss Man?`);
+      expect(d!.question.split("\n\n")[0]).toBe("Apply this update on the machine that runs Boss Man?");
       expect(d!.question).not.toMatch(/Main has moved|applied by hand/);
       const steps = (d!.context as { handSteps: string[] }).handSteps;
       expect(steps.join("\n")).not.toMatch(/This install runs|steps below|no copy needed/);
@@ -1224,7 +1227,7 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       await c.status({ id: randomUUID(), result: "deployed", message: "Deployed and healthy on the new version.", to_commit: B, ended: "2026-10-20T12:05:30Z" });
       await c.selfDeploy.sync();
       expect(c.made.length).toBeGreaterThan(start);
-      expect((await c.db.select().from(notifications)).map((n) => n.title)).toContain("Boss Man updated to bbbbbbbb");
+      expect((await c.db.select().from(notifications)).map((n) => n.title)).toContain("Boss Man updated (20 Oct, 12:05 UTC, bbbbbbbb)");
     });
   });
 
@@ -1598,15 +1601,15 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
       await c.status({ id: randomUUID(), target: "restart", result: "deployed", message: "Restarted at bbbbbbbb.", from_commit: B, to_commit: B });
       await c.selfDeploy.sync();
       const told = async (title: string) => (await c.db.select().from(notifications)).find((n) => n.title === title);
-      expect(await told("Boss Man restarted (bbbbbbbb)")).toMatchObject({ level: "note" });
+      expect(await told("Boss Man restarted (20 Oct, 12:03 UTC, bbbbbbbb)")).toMatchObject({ level: "note" });
       // A restart is not an update: the runner hold and the last-update record are left alone.
       const held = await c.db.select().from(settings).where(eq(settings.key, "self_deploy_runner_due"));
       const last = await c.db.select().from(settings).where(eq(settings.key, "self_deploy_last_server"));
       expect([held, last]).toEqual([[], []]);
       for (const [result, title, level] of [
         ["rejected", "Restart refused", "flag"],
-        ["failed", "Restart failed (bbbbbbbb)", "page"],
-        ["rolled_back", "Restart switched back (bbbbbbbb)", "page"],
+        ["failed", "Restart failed (20 Oct, 12:03 UTC, bbbbbbbb)", "page"],
+        ["rolled_back", "Restart switched back (20 Oct, 12:03 UTC, bbbbbbbb)", "page"],
       ] as const) {
         await c.status({ id: randomUUID(), target: "restart", result, message: "x", from_commit: B, to_commit: B });
         await c.selfDeploy.sync();
@@ -1926,7 +1929,8 @@ describe("no second Deploy card while an approved server update is on its way (B
     expect(open).toHaveLength(1);
     expect(open[0]!.context).toMatchObject({ target: "server", commit: C, fromCommit: B });
     // It lists only the change since the live version, not the ones the update already carried.
-    expect(open[0]!.question).toContain(`${B.slice(0, 8)} -> ${C.slice(0, 8)}`);
+    expect(open[0]!.question).toContain("Update Boss Man now? 1 change is ready.");
+    expect(open[0]!.question).not.toContain("->");
     expect(JSON.stringify(open[0]!.context)).toContain("Newer work");
     expect(JSON.stringify(open[0]!.context)).not.toContain("Add rate limiting");
   });
@@ -2018,8 +2022,13 @@ describe("no second Deploy card while an approved server update is on its way (B
     await c.selfDeploy.sync();
     const [gone] = await c.db.select().from(decisions).where(eq(decisions.id, old!.id));
     expect(gone).toMatchObject({ status: "withdrawn" });
-    expect((gone!.context as { result?: { message: string } }).result?.message).toContain(`${D.slice(0, 8)} runs now`);
-    expect((await c.db.select().from(activity)).some((a) => a.summary.includes(`Closed the Deploy card for ${A.slice(0, 8)} -> ${B.slice(0, 8)}`))).toBe(true);
+    const msg = (gone!.context as { result?: { message: string } }).result?.message ?? "";
+    expect(msg).toContain("Closed the server update card:");
+    expect(msg).toContain(`version ${D.slice(0, 8)} runs now`);
+    expect(msg).not.toContain("->");
+    expect(msg).not.toMatch(/Deploy card/);
+    expect(msg.match(/\b[0-9a-f]{8}\b/gi) ?? []).toHaveLength(1);
+    expect((await c.db.select().from(activity)).some((a) => a.summary.includes("Closed the server update card:") && a.summary.includes(`version ${D.slice(0, 8)} runs now`) && !a.summary.includes("->"))).toBe(true);
     const open = await c.open();
     expect(open).toHaveLength(1);
     expect(open[0]!.id).not.toBe(old!.id);
@@ -2072,7 +2081,7 @@ describe("a deploy card carrying the fix for a live problem (BOS-639)", () => {
     await c.selfDeploy.sync();
     const [d] = await c.open();
     expect(d!.question.split("\n\n")[0]).toBe(`${HEADING}.`);
-    expect(d!.question).toContain(`Deploy Boss Man ${A.slice(0, 8)} -> ${B.slice(0, 8)}?`);
+    expect(d!.question).toContain("Update Boss Man now?");
     expect(urgentOf(d!)).toEqual({ heading: HEADING, fixes: [{ ticketId: s.fix.id, ref: "BOS-410", symptom: "server freezes as memory climbs." }] });
     // Boss Man still never deploys by itself: the owner approves.
     expect(await readdir(path.join(c.dir, "inbox"))).toEqual([]);
@@ -2118,7 +2127,7 @@ describe("a deploy card carrying the fix for a live problem (BOS-639)", () => {
     await c.available({ commits: s.commits });
     await c.selfDeploy.sync();
     const [d] = await c.open();
-    expect(d!.question).toMatch(/^Deploy Boss Man /);
+    expect(d!.question).toMatch(/^Update Boss Man now\? /);
     expect(d!.question).not.toContain("Urgent");
     expect(urgentOf(d!)).toBeUndefined();
     const newer = await s.newer();
@@ -2215,7 +2224,9 @@ describe("an approved server update that leaves the live commit unchanged (BOS-1
     await c.status({ id: d!.id, result: "rejected", message: "Refused: another deploy ran 3 minutes ago. Try again in 7 minute(s).", from_commit: A, to_commit: B });
     await c.selfDeploy.sync();
     await c.selfDeploy.sync();
-    expect((await c.db.select().from(notifications)).find((n) => n.title === `Update refused: ${B.slice(0, 8)}`)?.body).toContain("Try again in 7 minute(s)");
+    const refused = (await c.db.select().from(notifications)).find((n) => n.title.startsWith("Update refused: server update"));
+    expect(refused?.title).toContain(B.slice(0, 8));
+    expect(refused?.body).toContain("Try again in 7 minute(s)");
     const told = (await c.db.select().from(wakes)).filter((w) => w.agentId === ceo!.id && w.reason === DEPLOY_UNCHANGED_REASON);
     expect(told).toHaveLength(1);
     expect(told[0]!.note).toContain(`card ${d!.id.slice(0, 8)}`);
@@ -2582,7 +2593,7 @@ describe("a failed update is picked up by someone, and the panel says who (BOS-2
     const [t, ...more] = await diagnoses(c);
     expect(more).toHaveLength(0);
     expect(t).toMatchObject({ projectId: project.id, assigneeAgentId: infra!.id, urgent: true, risk: "medium", systemState: "ready" });
-    expect(t!.title).toBe("Diagnose the failed runner update (bbbbbbbb, failed)");
+    expect(t!.title).toBe("Find out why the runner update failed");
     expect(t!.body).toContain("no space left on device");
     expect(t!.body).toContain(B);
     expect(t!.body).toContain("Host: nas01.");
@@ -2759,7 +2770,7 @@ describe("an approval when main moves on before the host runs it (BOS-753)", () 
     await c.available({ deployed: C, tip: C });
     await c.selfDeploy.sync();
     const [told] = await c.db.select().from(notifications);
-    expect(told).toMatchObject({ title: `Boss Man updated to ${C.slice(0, 8)}` });
+    expect(told).toMatchObject({ title: `Boss Man updated (20 Oct, 12:03 UTC, ${C.slice(0, 8)})` });
     expect(told!.body).toContain(`You approved ${B.slice(0, 8)}`);
     expect(told!.body).toContain(`What changed, up to the approved ${B.slice(0, 8)} (the newer merges up to ${C.slice(0, 8)} went out too):`);
     // The Updates panel shows the host's message as the last deploy.
@@ -4364,6 +4375,127 @@ describe("phone card before a hand card (BOS-2901)", () => {
       expect(source).not.toContain("Self-deploy is not set up");
       expect(source).not.toContain("staging lane is off");
       expect(source).not.toContain("in its standby window");
+    });
+  });
+
+  // BOS-3980: update card, update notices and failed-update diagnosis ticket in plain owner words.
+  describe("plain words on update cards, notices and diagnosis tickets (BOS-3980)", () => {
+    it("gives every stored deploy result a plain diagnosis ticket title with no underscore or commit code", () => {
+      for (const target of ["server", "runner"] as const) {
+        for (const result of DEPLOY_STATUS_RESULTS) {
+          const title = diagnosisTitle(target, result);
+          expect(title).toMatch(/^Find out why the (server|runner) update /);
+          expect(title).not.toContain("_");
+          expect(title).not.toContain("rolled_back");
+          expect(title).not.toContain("nothing_new");
+          expect(title).not.toMatch(/[0-9a-f]{7,}/i);
+        }
+      }
+      expect(diagnosisTitle("server", "rolled_back")).toBe("Find out why the server update was switched back");
+      expect(diagnosisTitle("server", "partial")).toBe("Find out why the server update only half finished");
+      expect(diagnosisTitle("server", "failed")).toBe("Find out why the server update failed");
+      expect(diagnosisTitle("runner", "rolled_back")).toBe("Find out why the runner update was switched back");
+    });
+
+    it("opens the failed-update ticket with a plain owner paragraph first and puts agent details below 'For the agent:'", async () => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      const p = (await c.req("POST", `/api/companies/${co!.id}/projects`, { name: "Development" })).json() as { id: string };
+      await c.db.update(projects).set({ repoUrl: "https://example.com/boss-man.git" }).where(eq(projects.id, p.id));
+      await c.status({ id: randomUUID(), target: "server", result: "rolled_back", message: "Health check timed out; switched back.", from_commit: A, to_commit: B, started: "2026-12-08T00:38:24.506Z", ended: "2026-12-08T00:39:10.000Z" });
+      await c.available({ deployed: A, tip: B });
+      await c.selfDeploy.sync();
+      const [t] = await c.db.select().from(tickets);
+      expect(t!.title).toBe("Find out why the server update was switched back");
+      expect(t!.title).not.toContain("rolled_back");
+      expect(t!.title).not.toContain(B.slice(0, 8));
+      const parts = t!.body!.split("\n\nFor the agent:\n");
+      expect(parts).toHaveLength(2);
+      const [ownerPara, agentPart] = parts as [string, string];
+      // Plain owner paragraph: what happened, usual date format, what Boss Man did, nothing needed.
+      expect(ownerPara).toContain("The server update was switched back on 8 Dec, 00:39 UTC.");
+      expect(ownerPara).toContain("Boss Man opened this ticket by itself");
+      expect(ownerPara).toContain("holding the next server update card");
+      expect(ownerPara).toContain("Nothing is needed from you right now.");
+      // No internal names, tool names, commit ids or ISO timestamps above "For the agent:".
+      expect(ownerPara).not.toMatch(/rolled_back|server_status|release_hold|retry_safe|do_not_retry|ownerText/);
+      expect(ownerPara).not.toMatch(/[0-9a-f]{8,}/i);
+      expect(ownerPara).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      // Agent diagnostics remain intact below "For the agent:".
+      expect(agentPart).toContain(`(result "rolled_back")`);
+      expect(agentPart).toContain(A);
+      expect(agentPart).toContain(B);
+      expect(agentPart).toContain("2026-12-08T00:38:24.506Z");
+      expect(agentPart).toContain("server_status");
+      expect(agentPart).toContain("release_hold");
+      expect(agentPart).toContain("retry_safe or do_not_retry");
+    });
+
+    it("words update card headlines as plain sentences with no commit code or '->', and shows a short code at most once", async () => {
+      const c = (ctx = await setup());
+      // 1. One-click server card with 2 changes ready
+      await c.available({
+        commits: [{ sha: B, subject: "First fix" }, { sha: C, subject: "Second fix" }],
+        paths: ["apps/server/src/a.ts", "apps/server/src/b.ts"],
+        runnerChanged: true,
+      });
+      await c.selfDeploy.sync();
+      const [oneClick] = await c.open();
+      const oneClickHead = oneClick!.question.split("\n\n")[0]!;
+      expect(oneClickHead).toContain("Update Boss Man now? 2 changes are ready.");
+      expect(oneClickHead).not.toContain("->");
+      expect(oneClickHead).not.toMatch(/[0-9a-f]{7,}/i);
+      expect(oneClick!.question.match(new RegExp(B.slice(0, 8), "gi")) ?? []).toHaveLength(0);
+      expect(oneClick!.question).toContain("merge checks keep running the old code");
+      expect(oneClick!.question).not.toMatch(/merge gate/i);
+
+      // 2. Hand-apply server card
+      await c.db.delete(decisions);
+      await c.available({ infraPaths: ["docker-compose.yml"], paths: ["docker-compose.yml", "apps/runner/Dockerfile"], runnerChanged: true });
+      await c.selfDeploy.sync();
+      const [hand] = await c.open();
+      const handHead = hand!.question.split("\n\n")[0]!;
+      expect(handHead).toBe("Apply this update on the machine that runs Boss Man?");
+      expect(handHead).not.toContain("->");
+      expect(handHead).not.toMatch(/[0-9a-f]{7,}/i);
+      expect(hand!.question.match(new RegExp(B.slice(0, 8), "gi")) ?? []).toHaveLength(1);
+
+      // 3. Runner update card
+      await c.db.delete(decisions);
+      await c.available({ deployed: B, tip: B });
+      await c.selfDeploy.updateRunners();
+      const [runner] = await c.open();
+      const runnerHead = runner!.question.split("\n\n")[0]!;
+      expect(runnerHead).toBe("Update the runners now?");
+      expect(runnerHead).not.toContain("->");
+      expect(runnerHead).not.toMatch(/[0-9a-f]{7,}/i);
+      expect(runner!.question.match(new RegExp(B.slice(0, 8), "gi")) ?? []).toHaveLength(1);
+    });
+
+    it("names updates in plain words on Update failed, Boss Man updated and already-live notices", async () => {
+      const base = { id: "", target: "server" as const, message: "x", from_commit: A, to_commit: B, started: "2026-12-08T00:38:00Z", ended: "2026-12-08T00:39:00Z", backup: "" };
+      const failed = updateNoticeTitle({ ...base, result: "failed" });
+      expect(failed).toBe(`Update failed: server update from 8 Dec, 00:39 UTC (${B.slice(0, 8)})`);
+      expect(failed).not.toBe(`Update failed: ${B.slice(0, 8)}`);
+
+      const switchedBack = updateNoticeTitle({ ...base, result: "rolled_back" });
+      expect(switchedBack).toBe(`Update failed: server update from 8 Dec, 00:39 UTC was switched back (${B.slice(0, 8)})`);
+
+      const updatedByTime = updateNoticeTitle({ ...base, result: "deployed" });
+      expect(updatedByTime).toBe(`Boss Man updated (8 Dec, 00:39 UTC, ${B.slice(0, 8)})`);
+      expect(updatedByTime).not.toBe(`Boss Man updated to ${B.slice(0, 8)}`);
+
+      const updatedWithChanges = updateNoticeTitle(
+        { ...base, result: "deployed" },
+        { type: "self_deploy", target: "server", commit: B, fromCommit: A, changes: ["First", "Second"] },
+      );
+      expect(updatedWithChanges).toBe(`Boss Man updated with 2 changes (${B.slice(0, 8)})`);
+    });
+
+    it("never says 'merge gate' in any non-comment code in self-deploy.ts", async () => {
+      const source = await readFile(path.join(import.meta.dirname, "../src/services/self-deploy.ts"), "utf8");
+      const codeOnly = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      expect(codeOnly).not.toMatch(/merge gate/i);
     });
   });
 

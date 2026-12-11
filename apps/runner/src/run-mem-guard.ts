@@ -11,9 +11,11 @@
 // RSS does. Measured on this runner on 9 Dec 2026: the sum over all processes was 3.44 GiB against the cgroup's own anon
 // 3.46 GiB, while summed RSS came to about 28 GiB.
 //
-// Limits: a process that left its run's group (setsid) is counted nowhere; shared anonymous memory after a fork is counted in
-// each process (rare in agents' tools, and it only makes a stop earlier).
+// BOS-4084: a process that left its run's group (setsid, as every shell command of OpenCode and Claude Code does) counts in its
+// run through the run's mark (run-procs.ts). Limits: shared anonymous memory after a fork is counted in each process (rare in
+// agents' tools, and it only makes a stop earlier); run-procs.ts says which processes a run can still lose.
 import { readdirSync, readFileSync } from "node:fs";
+import { readProcTable, RunProcs, runProcs, type RunRoot } from "./run-procs.js";
 
 const GIB = 1024 ** 3;
 /** Default ceiling: half the runner's memory, but at least AGENT_MIN and at most AGENT_MAX. */
@@ -50,21 +52,23 @@ const read: Read = (f) => {
   }
 };
 
-/** Every live process's group and anonymous memory. Only processes in `groups` are read in full (status), to keep a pass cheap. */
-export function readProcMem(groups: Set<number>, readFile: Read = read, list: () => string[] = () => readdirSync("/proc")): ProcMem[] {
+/**
+ * The anonymous memory of every process of the given runs, each under its run's group id (the started program's pid). A run
+ * is its group, plus (BOS-4084) every process carrying its mark and their descendants (run-procs.ts): a shell command in a
+ * session of its own counts in its run's figure. A bare group id (no mark) counts the group and its descendants. Only the
+ * runs' processes are read in full (status), to keep a pass cheap.
+ */
+export function readProcMem(
+  roots: Set<number> | RunRoot[],
+  readFile: Read = read,
+  list: () => string[] = () => readdirSync("/proc"),
+  finder: RunProcs = readFile === read ? runProcs : new RunProcs(readFile, list),
+): ProcMem[] {
   const out: ProcMem[] = [];
-  let names: string[];
-  try {
-    names = list();
-  } catch {
-    return out; // no /proc (macOS): nothing to watch
-  }
-  for (const name of names) {
-    if (!/^\d+$/.test(name)) continue;
-    const stat = readFile(`/proc/${name}/stat`);
-    const pgrp = stat ? pgrpOf(stat) : null;
-    if (pgrp === null || !groups.has(pgrp)) continue;
-    const status = readFile(`/proc/${name}/status`);
+  const runs: RunRoot[] = Array.isArray(roots) ? roots : [...roots].map((pid) => ({ pid, mark: null }));
+  const owners = finder.owners(runs, readProcTable(readFile, list));
+  for (const [pid, pgrp] of owners) {
+    const status = readFile(`/proc/${pid}/status`);
     if (status) out.push({ pgrp, anonBytes: anonOf(status) });
   }
   return out;
@@ -129,11 +133,13 @@ export const overMessage = (used: number, ceiling: number) =>
 export type GuardDeps = {
   /** Process groups of the agent runs live now: group id -> run id. */
   runGroups: () => Map<number, string>;
+  /** BOS-4084: the runs' marks by group id (SessionManager.runRoots), so commands in a session of their own count too. */
+  runRoots?: () => RunRoot[];
   /** Bytes; 0 = measure only. */
   ceilingBytes: number;
   /** Called once per run that goes over; the caller ends the run and kills its group. */
   onOver: (runId: string, usedBytes: number, ceilingBytes: number) => void;
-  readProcs?: (groups: Set<number>) => ProcMem[];
+  readProcs?: (roots: RunRoot[]) => ProcMem[];
 };
 
 export class RunMemGuard {
@@ -150,7 +156,9 @@ export class RunMemGuard {
     for (const id of [...this.stopped]) if (!live.has(id)) this.stopped.delete(id);
     if (!groups.size) return [];
     const used = new Map<number, number>();
-    for (const p of (this.d.readProcs ?? readProcMem)(new Set(groups.keys()))) used.set(p.pgrp, (used.get(p.pgrp) ?? 0) + p.anonBytes);
+    const marks = new Map((this.d.runRoots?.() ?? []).map((r) => [r.pid, r.mark]));
+    const roots: RunRoot[] = [...groups.keys()].map((pid) => ({ pid, mark: marks.get(pid) ?? null }));
+    for (const p of (this.d.readProcs ?? readProcMem)(roots)) used.set(p.pgrp, (used.get(p.pgrp) ?? 0) + p.anonBytes);
     const out: string[] = [];
     for (const [pgrp, runId] of groups) {
       const bytes = used.get(pgrp) ?? 0;
