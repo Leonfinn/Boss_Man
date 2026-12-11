@@ -4214,6 +4214,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           } catch (err) {
             // Nothing changed, so leave the card open for another try.
             await db.update(decisions).set({ status: "open", answer: null, answeredAt: null }).where(eq(decisions.id, id));
+            // BOS-3824: the agent's setup is no longer the one this card was raised against (the owner changed it since).
+            // Another try can't succeed, so Boss Man closes the card with the reason and the agent stays as it is.
+            if ((err as { staleCard?: boolean }).staleCard) {
+              const reason = (err as Error).message;
+              await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+              throw new AnswerError(`${reason} Boss Man closed this card instead of applying it, so nothing was changed.`);
+            }
             throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
           }
         }

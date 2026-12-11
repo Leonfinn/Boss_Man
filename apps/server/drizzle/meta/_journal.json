@@ -1580,8 +1580,15 @@
     {
       "idx": 244,
       "version": "7",
-      "when": 1796731116810,
-      "tag": "0244_company_lessons",
+      "when": 1796770704093,
+      "tag": "0244_db_table_readings",
+      "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1796978794692,
+      "tag": "0245_company_lessons",
       "breakpoints": true
     }
   ]
