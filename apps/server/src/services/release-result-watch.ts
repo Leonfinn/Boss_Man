@@ -1,0 +1,187 @@
+// Wake the Release Manager when a GitHub Release's install result lands (BOS-4228). The install guide's "Last tested on ..."
+// line comes from the release's install-result.json, which the Install test attaches 10 minutes or more after the release
+// is published. The only Release Manager wake used to be "Release log: record" (release-log.ts), fired when the live server
+// commit changes, so a release with no deploy near it left the guide stale until the next deploy (beta.5: 102 minutes).
+// GitHub cannot message Boss Man, so the server reads the project's public releases list and wakes once per release.
+//
+// Generic by design: the repo comes from the project's own address, the file name is the Install test's convention, and
+// nothing names a host. It reads public data (a token is used only for a higher rate limit). Only the home company, whose
+// projects are Boss Man's own code (go-live-wait.ts serverIsGoLive), has a release to publish a site for.
+//
+// State lives in the settings table (key release_result_watch:<projectId>), never in memory: a restart or a second
+// server reads the same list of releases already woken for, so a second look at a release never wakes again.
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { projects, settings, tickets, wakes } from "../db/schema.js";
+import { serverIsGoLive } from "./go-live-wait.js";
+import { findReleaseManager, releasesProjectIdOf, RELEASE_REASON } from "./release-log.js";
+import type { GitHostConfig, PublishedRelease, gitHostService } from "./git-hosts.js";
+
+/** The file the Install test workflow attaches to the release once the test is done, pass or fail. */
+export const INSTALL_RESULT_ASSET = "install-result.json";
+/** The ticket for one release's site publish carries this prefix (a different one from "Release log: record ", so the two never fold). */
+export const SITE_TICKET_PREFIX = "Release site: publish v";
+/** A release older than this with no record is old news (a watch started long after it, or a result added late): no wake. */
+export const NEWS_WINDOW_MS = 7 * 24 * 3_600_000;
+/** How many tags the list of releases already woken for keeps. */
+const SEEN_MAX = 100;
+
+export const releaseResultKey = (projectId: string) => `release_result_watch:${projectId}`;
+
+export type ReleaseResultState = {
+  /** Tags already woken for (or already carrying a result when the watch first looked), newest first. */
+  seen: string[];
+  checkedAt: string;
+  /** The last read failed with this; cleared by the next good one. Logged once per change, not on every pass. */
+  error?: string;
+};
+
+type Project = { id: string; companyId: string; name: string; repoUrl: string | null; gitHost: string | null; gitApiBase: string | null };
+
+const isSha = (s: string) => /^[0-9a-f]{40}$/i.test(s);
+
+export function releaseResultWatchService(
+  db: Db,
+  deps: {
+    gitHosts: Pick<ReturnType<typeof gitHostService>, "releases">;
+    /** A token for the company's git host, only for a higher rate limit: the releases list is public. */
+    gitToken?: (companyId: string) => Promise<string | undefined>;
+    /** Creates the ticket on the company's board (work.createTicket), returning the full row. */
+    createTicket: (projectId: string, input: { title: string; body: string; assigneeAgentId: string; state: "ready"; noCode: true; risk: "trivial" }) => Promise<{ id: string; title: string }>;
+    /** Queues the wake on that ticket (scheduler.notify). */
+    notify: (agentId: string, input: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<{ status?: string; statusReason?: string | null } & Record<string, unknown>>;
+    now?: () => Date;
+    log?: (msg: string) => void;
+  },
+) {
+  const log = deps.log ?? (() => {});
+  const now = deps.now ?? (() => new Date());
+
+  async function stateOf(projectId: string): Promise<ReleaseResultState | null> {
+    const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, releaseResultKey(projectId)));
+    return (row?.value as ReleaseResultState | undefined) ?? null;
+  }
+  async function save(projectId: string, value: ReleaseResultState) {
+    await db.insert(settings).values({ key: releaseResultKey(projectId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+  }
+
+  const versionOf = (tag: string) => (tag.startsWith("v") ? tag.slice(1) : tag);
+  const hasResult = (r: PublishedRelease) => r.assets.includes(INSTALL_RESULT_ASSET);
+
+  /** Opens (or finds) the one ticket for this release and makes sure exactly one "live release" wake waits on it. Returns whether a wake was queued. */
+  async function wakeFor(p: Project, rmId: string, r: PublishedRelease): Promise<boolean> {
+    const version = versionOf(r.tag);
+    const title = `${SITE_TICKET_PREFIX}${version}`;
+    const commit = isSha(r.commit) ? r.commit.toLowerCase() : null;
+    const from = commit ? `commit ${commit}` : `the commit tag ${r.tag} points at (git fetch --tags, then git rev-parse ${r.tag}^{commit})`;
+    const note = `Release ${r.tag} has its ${INSTALL_RESULT_ASSET} now${/FAILED/i.test(r.name) ? " (the install test FAILED)" : ""}. Republish the website from ${from} with scripts/publish-site.sh, read the live install guide to check it shows this release's date, version and minutes, and say in the Release log entry what the test gave and whether the site was republished. Then finish this ticket.`;
+    let ticket = await db
+      .select({ id: tickets.id, title: tickets.title })
+      .from(tickets)
+      .where(and(eq(tickets.companyId, p.companyId), eq(tickets.title, title), ne(tickets.systemState, "done")))
+      .then((x) => x[0] ?? null);
+    if (!ticket) {
+      const projectId = (await releasesProjectIdOf(db, p.companyId)) ?? p.id;
+      const body = [
+        `Release ${r.tag} was published${r.publishedAt ? ` at ${r.publishedAt}` : ""}, and its Install test has attached ${INSTALL_RESULT_ASSET} (pass or fail).`,
+        "",
+        `Republish the website from ${from} with scripts/publish-site.sh (docs/18-website.md), so the install guide's "Last tested on ..." line shows this release. Read the live guide afterwards.`,
+        `If the release title ends "(install test FAILED)", also raise a ticket for the CEO with create_ticket (project Development, risk high, size 1), saying which release failed.`,
+        `In the Release log entry say what the test gave (pass or fail, minutes) and whether the site was republished.`,
+        "",
+        `Release: ${r.url || r.tag}`,
+        commit ? `Commit: ${commit}` : `Tag: ${r.tag}`,
+        "This ticket is the wake, not the work: it was opened by Boss Man's watch on the releases list, not by a deploy.",
+      ].join("\n");
+      ticket = await deps.createTicket(projectId, { title, body, assigneeAgentId: rmId, state: "ready", noCode: true, risk: "trivial" });
+    }
+    const waiting = await db
+      .select({ id: wakes.id, reason: wakes.reason })
+      .from(wakes)
+      .where(and(eq(wakes.ticketId, ticket.id), eq(wakes.agentId, rmId), inArray(wakes.status, ["queued", "deferred"])));
+    const already = waiting.find((w) => w.reason === RELEASE_REASON);
+    if (already) {
+      await db.update(wakes).set({ note }).where(eq(wakes.id, already.id));
+      for (const w of waiting) if (w.reason === "assigned") await db.delete(wakes).where(eq(wakes.id, w.id));
+      return false;
+    }
+    // Creating the ticket queued its own "assigned" wake: it becomes the release wake rather than doubling it.
+    const assigned = waiting.find((w) => w.reason === "assigned");
+    if (assigned) {
+      await db.update(wakes).set({ reason: RELEASE_REASON, note }).where(eq(wakes.id, assigned.id));
+      return true;
+    }
+    const w = await deps.notify(rmId, { ticketId: ticket.id, reason: RELEASE_REASON, priority: 2, note });
+    if (w?.status === "dropped") throw new Error(`the wake for ${r.tag} was dropped (${String(w.statusReason ?? "unknown")})`);
+    return true;
+  }
+
+  /** One project: reads its releases list and wakes for each new release that has a result. Returns how many wakes were queued. */
+  async function watchProject(p: Project): Promise<number> {
+    const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
+    if (!addr || addr.kind !== "github" || p.gitHost !== "github" || !p.gitApiBase) return 0;
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const before = await stateOf(p.id);
+    let list: PublishedRelease[];
+    try {
+      list = await deps.gitHosts.releases(cfg, (await deps.gitToken?.(p.companyId).catch(() => undefined)) ?? null);
+    } catch (err) {
+      const error = (err as Error).message.slice(0, 200);
+      // The seen list is kept as it was: a failed read never wakes and never forgets.
+      if (before?.error !== error) log(`release result watch: ${p.name}: ${error}`);
+      await save(p.id, { seen: before?.seen ?? [], checkedAt: now().toISOString(), error });
+      return 0;
+    }
+    const withResult = list.filter(hasResult);
+    // The first look only records what already has a result, so switching this on never wakes anyone for old releases.
+    if (!before) {
+      await save(p.id, { seen: withResult.map((r) => r.tag).slice(0, SEEN_MAX), checkedAt: now().toISOString() });
+      return 0;
+    }
+    const known = new Set(before.seen);
+    const fresh = withResult.filter((r) => !known.has(r.tag) && (!r.publishedAt || now().getTime() - Date.parse(r.publishedAt) <= NEWS_WINDOW_MS));
+    const rm = fresh.length ? await findReleaseManager(db, p.companyId) : null;
+    let woken = 0;
+    const done: string[] = [];
+    // Oldest first, so the newest release's wake is the last one and leads the Release Manager's queue.
+    for (const r of [...fresh].reverse()) {
+      // A company with no Release Manager still records the release, so one hired later isn't woken for old news.
+      if (rm) {
+        try {
+          if (await wakeFor(p, rm.id, r)) woken++;
+        } catch (err) {
+          log(`release result watch: ${p.name}: ${r.tag}: ${(err as Error).message}`);
+          continue; // not recorded: the next pass tries again
+        }
+      }
+      done.push(r.tag);
+    }
+    await save(p.id, { seen: [...done.reverse(), ...before.seen].slice(0, SEEN_MAX), checkedAt: now().toISOString() });
+    return woken;
+  }
+
+  return {
+    /** One pass over the home company's GitHub projects. A failure on one project never stops the rest. Returns the wakes queued. */
+    async run(): Promise<number> {
+      const rows: Project[] = await db
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase })
+        .from(projects)
+        .where(isNull(projects.archivedAt));
+      let woken = 0;
+      const home = new Map<string, boolean>();
+      for (const p of rows) {
+        if (!p.repoUrl) continue;
+        if (!home.has(p.companyId)) home.set(p.companyId, await serverIsGoLive(db, p.companyId));
+        if (!home.get(p.companyId)) continue;
+        try {
+          woken += await watchProject(p);
+        } catch (err) {
+          log(`release result watch: ${p.name}: ${(err as Error).message}`);
+        }
+      }
+      return woken;
+    },
+  };
+}
+export type ReleaseResultWatch = ReturnType<typeof releaseResultWatchService>;

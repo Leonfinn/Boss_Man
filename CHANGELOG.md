@@ -30,10 +30,13 @@ Release step: adding to this file is part of every release (Release Manager, on 
    and say in the log entry whether the site was republished. Run `scripts/publish-site.sh` (docs/18-website.md): it builds,
    deploys and sends the IndexNow notice of the changed pages in one go.
 6. The install guide's "Last tested on ..." line comes from the release's Install test, which starts when the Release
-   workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. Before you finish the
-   wake, check the new release (`gh release view v<version>`, or the releases page): it has an `install-result.json` file
-   once the test is done. Wait for it (schedule_check, do not poll). Then republish the site yourself from the release's
-   commit with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
+   workflow ends and takes 10 minutes or more, so the publish in step 5 shows the previous result. You do not wait for
+   it and you do not poll: Boss Man watches the public releases list every 10 minutes (BOS-4228) and, once a release has
+   an `install-result.json` file (pass or fail), wakes you once with the reason "live release" on its own ticket,
+   "Release site: publish v<version>", whether or not a deploy happened near it. That ticket's note names the commit the
+   release was made from. Finish the step 5 wake without waiting for the result. On the "Release site" wake,
+   republish the site yourself from that commit
+   with `scripts/publish-site.sh` (since BOS-3288 this is the normal path: the release notes say "Website:
    publishes from this release's commit once its install test finishes (Boss Man), not from GitHub", and GitHub's own
    "site" job runs only where the repository variable SITE_PUBLISH_IN_GITHUB is true); check the live guide shows the
    new date, version and minutes. Where that variable is true, also read the release notes (`gh release view
