@@ -343,6 +343,34 @@ describe("runner protocol (R31)", () => {
     expect(await closed).toBe(1011);
     await waitFor(async () => runnerIngestWaiting(), (n) => n === before);
   });
+
+  it("a hello whose database read times out, with nothing queued behind it, closes the link instead of ending the server (BOS-4031)", async () => {
+    // On the old code the hello chain had no .catch: this rejection was unhandled, and Node ends the process on that.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (r: unknown) => void unhandled.push(r);
+    process.on("unhandledRejection", onUnhandled);
+    const touch = ctx.built.runners.touch;
+    try {
+      ctx.built.runners.touch = async () => { throw new Error("Connection terminated due to connection timeout"); };
+      const ws = new WebSocket(ctx.url, { headers: { authorization: `Bearer ${ctx.reg.token}` } });
+      await new Promise((r) => ws.once("open", r));
+      const closed = new Promise<number>((r) => ws.once("close", (code) => r(code)));
+      ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "test", imageVersion: null }));
+      expect(await closed).toBe(1011);
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+
+      // The database answers again: the runner's reconnect is welcomed as usual.
+      ctx.built.runners.touch = touch;
+      const { conn } = runner();
+      conn.start();
+      await waitFor(async () => conn.isLive, Boolean);
+      conn.stop();
+    } finally {
+      ctx.built.runners.touch = touch;
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 describe("runner env endpoint", () => {

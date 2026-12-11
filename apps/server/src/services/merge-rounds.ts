@@ -15,6 +15,7 @@ import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
+import { fixFirstReason } from "./fix-first.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -249,8 +250,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         let prep = ref.prep;
         // BOS-3247: while the project's main is red, the ticket marked as fixing the merge check is the one merge job the queue still
         // serves (check-queue serving(): a red main holds every other merge job). Without this mark the red the writer now sets
-        // would hold the very fix for it.
-        const fixesMain = t.fixesMergeCheck && (await db.select({ s: projects.mainState }).from(projects).where(eq(projects.id, t.projectId)))[0]?.s === "red";
+        // would hold the very fix for it. BOS-3569 rule D: a ticket whose branch changes one of main's red files is main's fix too.
+        const fixesMain = !!(await fixFirstReason(db, t).catch(() => null));
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
         // the tree is the same; a job for another tree (main moved) is left over and would hold a slot beside this one.
@@ -309,7 +310,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // BOS-1833: a hold set after the attempt began (a merge-check fix hold, a card, a waits-on link) still applies to a
           // check that has not started. refuseIfHeld ran only at the attempt's start, so a check waiting for a slot, or queued
           // again after main moved, used to start under a hold (18 Nov: BOS-1774, BOS-1669, BOS-1670). A running check is left
-          // alone: stopping it wastes work and the hold still stops the merge before it lands.
+          // alone: stopping it wastes work. Its hold is read again just before the push (heldBeforePush, BOS-3888): until then a
+          // link added while a check ran was only read on a failure, so a passing check pushed past it.
           if (cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
@@ -404,13 +406,17 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     if (window) throw window;
   };
   /**
-   * BOS-3211: a release window that opened while this merge's check ran still stops a workflow-file change before it
-   * reaches main: the push is the moment a Release's docs-check record would be spoiled. Held, the attempt ends as
-   * "Passed, held" and the window's close starts it again.
+   * The last read before the push, after the check (and GitHub CI) passed. Held, the attempt ends as "Passed, held" with the
+   * approvals kept and nothing pushed.
+   * BOS-3888, BOS-3925: re-reads every hold kind (mergeHolds via refuseIfHeld: open owner sign-off card, reviewer hold,
+   * holding card, pending own check, waits-on link or merge-check fix, release window) so nothing added while a running
+   * check finished can be pushed past. A running check is left alone (BOS-1833) because the hold stops the merge here.
+   * The cost is accepted: the pass is wasted if main moves before the hold lifts, and the merge is checked again.
+   * BOS-3211: a release window that opened while the check ran still stops a workflow-file change before it reaches main: the
+   * push is the moment a Release's docs-check record would be spoiled. The window's close starts the attempt again.
    */
   const heldBeforePush = async () => {
-    const window = await holdForWindow(ticketId);
-    if (window) throw window;
+    await refuseIfHeld(ticketId, { beforePush: true });
   };
   type ServerMergeEnd = MergeResult | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" };
   // Server mode: build the merge commit, queue a merge job for its tree, wait on the job's row (and GitHub CI beside it when

@@ -181,6 +181,13 @@ export async function backtest(db: Db, companyId: string, days: number, s: Watch
     (h) => h.ticketId,
   );
   const ownerBy = group(ownerKeys, (d) => d.dedupeKey!.split(":")[1] ?? null);
+  const planCardsBy = group(
+    decs.filter((d) => {
+      const c = d.context as { type?: string; plan?: boolean; ticketId?: string | null } | null;
+      return c?.plan === true && (c.type === "permission" || c.type === "question") && !!c.ticketId;
+    }),
+    (d) => (d.context as { ticketId?: string | null }).ticketId ?? null,
+  );
 
   const runsOf = runRows
     .filter((r) => r.purpose !== "chat" && r.ticketId)
@@ -210,7 +217,10 @@ export async function backtest(db: Db, companyId: string, days: number, s: Watch
           (checks.get(x.id) ?? []).some(([a, b]) => a <= t && t < b) ||
           (carryOn.get(x.id) ?? []).some((a) => a.at.getTime() <= t && t - a.at.getTime() < 20 * 60_000) ||
           (wakesBy.get(x.id) ?? []).some((w) => w.agentId === who && w.createdAt.getTime() <= t && (w.launchedAt ? w.launchedAt.getTime() > t : w.status === "queued" || w.status === "deferred")),
-        awaitingPlan: x.planFirst && (!x.planApprovedAt || x.planApprovedAt.getTime() > t),
+        awaitingPlan:
+          x.planFirst &&
+          (!x.planApprovedAt || x.planApprovedAt.getTime() > t) &&
+          (planCardsBy.get(x.id) ?? []).some((d) => d.createdAt.getTime() <= t && (d.answeredAt ? d.answeredAt.getTime() > t : d.status === "open")),
         withOwner: (ownerBy.get(x.id) ?? []).some((d) => d.createdAt.getTime() <= t && (!d.answeredAt || d.answeredAt.getTime() > t)),
         // As the live sweep (BOS-1167): an open review hold is on purpose, and send-backs count only from
         // when the last hold ended. A released and a cancelled hold both end the count, as in the live sweep.
