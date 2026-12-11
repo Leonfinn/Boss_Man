@@ -277,9 +277,10 @@ describe("the CEO builds the team (R62)", () => {
     expect(textOf(await client.callTool({ name: "propose_model_change", arguments: change }))).toMatch(/waiting for the owner/);
     const [d] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change");
     expect(d).toMatchObject({ options: ["Approve", "Edit", "Reject"], recommendedOption: "Approve" });
-    // Nothing changes until the owner answers.
-    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
-    expect(d!.question).toContain("Harness: Claude Code · Provider: not set · Model: default · Paid from: not set");
+    // Nothing changes until the owner answers. The Engineer starts on the blank (Default) model, paid from the only
+    // Claude plan, so the card shows that as its current setup and the proposal only takes effect on the owner's say-so.
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: c.funding.id });
+    expect(d!.question).toContain("Current: Harness: Claude Code · Provider: Anthropic · Model: default · Paid from: Claude Max");
     expect(d!.question).toContain("Harness: OpenCode · Provider: Ollama · Model: qwen3:8b · Paid from: Ollama Cloud");
 
     // An edit is checked with the same rules: a Claude Code harness on Ollama is refused and the card stays open.
@@ -290,7 +291,7 @@ describe("the CEO builds the team (R62)", () => {
 
     // Reject changes nothing.
     expect((await c.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Reject" })).statusCode).toBe(200);
-    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+    expect((await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: c.funding.id });
 
     // A second proposal, approved, lands only between runs and says so.
     await client.callTool({ name: "propose_model_change", arguments: change });

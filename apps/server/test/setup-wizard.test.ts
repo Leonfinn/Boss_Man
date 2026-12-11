@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
-import { agents, runners as runnersTable, tickets } from "../src/db/schema.js";
+import { runners as runnersTable, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -166,10 +166,9 @@ describe("the setup wizard (R56)", () => {
     await c.req("PATCH", `/api/agents/${ceo.id}`, { fundingSourceId: source.id });
     const done = await read();
     expect(done.items).toEqual([]);
-    // Every agent but the paused Wiki Maintainer (it has no funding until the owner starts it) is paid for.
-    const [unpaid] = await c.db.select({ name: agents.name }).from(agents).where(eq(agents.id, done.noFunding[0]!));
-    expect(done.noFunding).toHaveLength(1);
-    expect(unpaid!.name).toBe("Wiki Maintainer");
+    // Connecting the Claude plan also pays the paused Wiki Maintainer on its Default model (BOS-3586), so no agent is
+    // left without an account.
+    expect(done.noFunding).toEqual([]);
   });
 
   it("says when the token can't push", async () => {
