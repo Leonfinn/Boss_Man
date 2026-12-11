@@ -1,12 +1,14 @@
 // BOS-3990, the replay the BOS-3955 review rule asks for: the 24 hours of live merge-line rows in fixtures/merge-line-7-8-dec.ts
 // (7 Dec 17:58 to 8 Dec 17:58 UTC, ticket ids as t1, t2…) replayed through the seat-no-check code. The window holds the real
-// incident: on 8 Dec 05:30–05:36 UTC two back seats' own GitHub CI ended failed (t47 at 05:31:07, t46 at 05:32:07) while the seat
-// ahead (t45) still waited on its own GitHub CI until 05:35:18, then restacked them onto main at 05:35:12–05:35:13.
+// incident: on 8 Dec t47's own GitHub CI ended failed at 05:31:07 and t46's at 05:32:24, while the seat ahead (t45) still
+// waited on its own GitHub CI until 05:35:27, then t46 restacked onto main at 05:35:32.
 //
 // What this shows on the live rows:
 //  - the ticket's rule: a seat-no-check card is never raised for a seated ticket while a seat ahead of it in the same project
-//    still runs its check or waits on GitHub CI. Without the fix the two back seats above would each get a card 3 minutes after
-//    their own CI ended, because the seat ahead was still waiting;
+//    still runs its check or waits on GitHub CI. Without the fix t46 gets a card 3 minutes after its own CI ended (05:35:24),
+//    because the seat ahead was still waiting;
+//  - t47 is not the proof here: the kept rows leave its queued merge check open (a reused check has no check_ended row), which
+//    on its own excuses it, so the replay proves the rule on t46;
 //  - the window was a real load window: it has 5+ merge checks waiting at once, and every queued job in the rows started;
 //  - the check line is untouched: the replay creates only the jobs the rows' `check_queued` events name.
 //
@@ -155,11 +157,15 @@ async function replay() {
     (await openCiWaitSince(ctx.db, id, clock)) !== null ||
     !!(await ctx.db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1));
 
-  // Pass every 30 minutes over the whole day, and every 5 seconds across the incident (05:28–06:00) so a 3-minute clock is
-  // sampled right after its deadline, before the seat ahead's wait can end. Each pass sees exactly the rows written before it.
+  // Pass every 30 minutes over the whole day, every 5 seconds across the incident (05:28–06:00), and every second from one
+  // second after t46's own GitHub CI ends (05:32:24) to just after t45's does (05:35:27). The second passes start at +1 so a
+  // row never starts on the same second as the trigger row it follows: a row started at the exact same timestamp is met by the
+  // "moved in the merge line" guard when it comes due, which would hide the bug. Starting a second later, its 3-minute deadline
+  // falls two seconds before t45's wait ends, the 8 Dec shape. Each pass sees the rows written before it.
   const passTimes = new Set<number>();
   for (let t = 0; t <= 86400; t += 1800) passTimes.add(t);
-  for (let t = 41500; t <= 41900; t += 5) passTimes.add(t);
+  for (let t = 41501; t <= 41900; t += 5) passTimes.add(t);
+  for (let t = 41636; t <= 41818; t += 1) passTimes.add(t);
   const times = [...new Set([...DEC7_LINE.map(([t]) => t), ...passTimes])].sort((a, b) => a - b);
 
   const violations: string[] = [];
@@ -206,14 +212,15 @@ describe("24h live merge-line replay through seat-no-check (BOS-3990, BOS-3955)"
     expect(Math.max(...DEC7_JOBS.filter(([, s]) => s !== null).map(([q]) => DEC7_JOBS.filter(([qq, s, f]) => qq <= q && q < (s ?? f ?? Infinity)).length))).toBeGreaterThanOrEqual(5);
     // The check line is untouched by the replay: only the jobs the rows' check_queued events name exist.
     expect(await ctx.db.select({ id: checkJobs.id }).from(checkJobs)).toHaveLength(out.seededJobs);
-    // The 8 Dec shape, on the live rows: t47's own CI ends failed at 05:31:07 and t46's at 05:32:07, while the seat ahead t45
-    // still waits on GitHub CI until 05:35:18. Nothing may be raised for either back seat before t45's wait ends.
+    // The 8 Dec shape, on the live rows: t47's own CI ends failed at 05:31:07 and t46's at 05:32:24, while the seat ahead t45
+    // still waits on GitHub CI until 05:35:27. Nothing may be raised for either back seat before t45's wait ends; without the
+    // fix the replay raises one for t46 at 05:35:25, two seconds before that wait ends.
     for (const [t, subjects] of out.cardsByTime) {
       if (t < 41558 || t > 41818) continue;
       expect(subjects, `${new Date(at(t)).toISOString()}`).not.toContain(seq("t47"));
       expect(subjects, `${new Date(at(t)).toISOString()}`).not.toContain(seq("t46"));
     }
-    // At 05:32:09 (t46's own wait has ended, t45's is open) the only thing keeping t46 quiet is the seat-ahead exemption: its own
+    // At 05:32:29 (t46's own wait has ended, t45's is open) the only thing keeping t46 quiet is the seat-ahead exemption: its own
     // wait is closed and it has no queued or running check of its own.
     expect(out.snap.t46OwnWaitAt41640).toBeNull();
     expect(out.snap.t46JobsAt41640).toEqual([]);

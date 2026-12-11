@@ -34,14 +34,14 @@ To see what is paused, look at your tasks. The board says **Held by the quota ho
 
 If the pauses get in your way, you can:
 
-- change the 95% level, or let urgent work carry on using your plan's extra usage, on **Settings > Funding**
+- change the 95% level, or let urgent work carry on using your plan's extra usage, on **Settings → Funding**
 - add a second Claude plan, so new work moves to whichever plan has room
 
 Both are explained in [Agents and models](/guides/agents-and-models#when-a-plan-is-nearly-used-up).
 
 ## Why don't a project's tokens match its dollars?
 
-Open the project's **Budget** tab (the same figures are under **Settings > Funding > Caps per project**). There are two reasons the numbers look apart:
+Open the project's **Budget** tab (the same figures are under **Settings → Funding → Caps per project**). There are two reasons the numbers look apart:
 
 - **Cached tokens.** The token figures count all four kinds: cached read, cached write, output and input, with the split beside each total.
 - **Subscription runs.** The token figures count every run, subscription runs included. The dollar figures are list-price estimates for API and credit runs only.

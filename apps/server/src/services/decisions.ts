@@ -445,6 +445,8 @@ export const CAN_TAKE_BACK_SCAN = 400;
  * choice: dropping one as a "duplicate" would take away that choice.
  */
 const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
+/** BOS-3825: proposal cards the CEO may withdraw itself while nobody has answered them. Not deploys, sign-offs, permissions or skills. */
+const CEO_OWN_PROPOSAL_TYPES = new Set(["model_change", "instructions", "rename", "team_plan"]);
 
 /** BOS-3183: the most cards one raise_decision `replaces` list may close. */
 export const REPLACES_MAX = 10;
@@ -3696,7 +3698,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // it is waiting on the owner and can only be answered, not dropped (BOS-149).
       const direct = isSystemCard(d) && ctx.type !== "check_stuck";
       const staleOnly = OWNER_ONLY_ANSWER_TYPES.has(ctx.type) || STALE_ONLY_WITHDRAW_TYPES.has(ctx.type);
-      if (staleOnly) {
+      // BOS-3825: the CEO's own unanswered proposal (model change, instructions, rename, team plan) is the CEO's to take
+      // back. The stale-only rule exists so the CEO can't remove a choice from the owner (BOS-149); retracting a
+      // proposal the CEO itself made, before anyone answered it, takes no choice away. The card is open (checked above),
+      // so nobody has answered it, and it must name this CEO as its author. The withdraw note still goes to the audit list.
+      const ownProposal = CEO_OWN_PROPOSAL_TYPES.has(ctx.type) && (ctx as { byAgentId?: string }).byAgentId === input.agentId;
+      if (ownProposal) {
+        // Allowed whether or not the card is stale.
+      } else if (staleOnly) {
         // Two open sign-offs or loop cards for one ticket are normal (one per round), so a duplicate
         // is not a reason to clear one of the owner's own cards: only a finished ticket is.
         if (!(await cardInvalidReason(db, d))) {
@@ -4179,6 +4188,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           } catch (err) {
             // Nothing changed, so leave the card open for another try.
             await db.update(decisions).set({ status: "open", answer: null, answeredAt: null }).where(eq(decisions.id, id));
+            // BOS-3824: the agent's setup is no longer the one this card was raised against (the owner changed it since).
+            // Another try can't succeed, so Boss Man closes the card with the reason and the agent stays as it is.
+            if ((err as { staleCard?: boolean }).staleCard) {
+              const reason = (err as Error).message;
+              await closeCardBySystem(db, d, reason, { markRead: (cid, when) => markDecisionNotificationRead(db, cid, when), release: (tid) => releaseIfFree(tid), now, notify: feed });
+              throw new AnswerError(`${reason} Boss Man closed this card instead of applying it, so nothing was changed.`);
+            }
             throw err instanceof AnswerError ? err : new AnswerError((err as Error).message);
           }
         }
@@ -4236,8 +4252,20 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const signedOff = { head: ctx.head, risk: ctx.risk ?? null, at: now().toISOString(), by: "owner" as const };
           await db.update(decisions).set({ context: sql`${decisions.context} || ${JSON.stringify({ signedOff })}::jsonb` }).where(eq(decisions.id, id));
         }
-        if (answer === APPROVE_MERGE) await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
-        else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
+        if (answer === APPROVE_MERGE) {
+          // BOS-4024: the owner's one approval settles every review kind they hold (no agent could take them), so the
+          // reviews pass and the merge goes through on this press instead of looping with "its reviews aren't all in".
+          // Loaded here, not at the top: signoff.ts imports this module (APPROVE_MERGE, supersedeSignoffs).
+          const { settleOwnerHeldReviews, pendingAgentReviewKinds } = await import("./signoff.js");
+          await settleOwnerHeldReviews(db, ctx.ticketId, now(), extra.settledBy ? null : ctx.head ?? null);
+          // Dougal's round-1 finding: an agent review still pending is that reviewer's wait, never signed off ahead of it.
+          // Starting a merge now would bounce a high-risk ticket (ReviewError 409 → retry card + alert) or land/close a
+          // medium/low-risk one past the unreviewed change. Settle only what the owner holds, and leave the ticket in
+          // review on the agent's verdict: the merge starts itself once the last review is in.
+          if (await pendingAgentReviewKinds(db, ctx.ticketId).then((k) => k.length === 0)) {
+            await loopHooks?.land(ctx.ticketId, "the owner", extra.merge);
+          }
+        } else await loopHooks?.sendBack(ctx.ticketId, `The owner sent this back.${extra.note ? ` ${extra.note}` : ""}`, "the owner");
       } else if (ctx.type === "check_stuck") {
         if (answer === CHECK_SEND_BACK) await loopHooks?.sendBack(ctx.ticketId, `The review was approved, but ${ctx.command ? `the check \`${ctx.command}\`` : "the merge"} couldn't finish, so the ticket can't be merged yet. Fix it, then move the ticket back to review.\n\nLast output:\n${ctx.output}`, "the owner");
         else
