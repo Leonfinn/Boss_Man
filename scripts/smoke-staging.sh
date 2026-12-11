@@ -85,9 +85,11 @@ else
 fi
 
 # 2, 4, 5. Sign-in, a ticket and the runner, with the smoke account.
-CRED="${SMOKE_CREDENTIALS:-}" user="" pass=""
+CRED="${SMOKE_CREDENTIALS:-}" user="" pass="" setup_code="${BOSSMAN_SETUP_CODE:-}"
 if [[ -n $CRED && -f $CRED && ! -L $CRED ]]; then
   user="$(grep -E '^smoke_username=' "$CRED" | head -n 1 | cut -d= -f2-)"; pass="$(grep -E '^smoke_password=' "$CRED" | head -n 1 | cut -d= -f2-)"
+  setup_code="$(grep -E '^setup_code=' "$CRED" | head -n 1 | cut -d= -f2- || true)"
+  setup_code="${setup_code:-${BOSSMAN_SETUP_CODE:-}}"
 fi
 if [[ -z $health ]]; then
   report signin skipped "the address did not answer"; report ticket skipped "the address did not answer"; report runner skipped "the address did not answer"
@@ -95,9 +97,12 @@ elif [[ -z $user || -z $pass ]]; then
   report signin skipped "not set up: no smoke account file"; report ticket skipped "not set up: no smoke account file"; report runner skipped "not set up: no smoke account file"
 else
   # JSON-escape backslash and quote (a bare one made invalid JSON or a wrong password); drop a CR left by a Windows-edited file.
-  user="${user%$'\r'}"; pass="${pass%$'\r'}"
+  user="${user%$'\r'}"; pass="${pass%$'\r'}"; setup_code="${setup_code%$'\r'}"
   user="${user//\\/\\\\}"; user="${user//\"/\\\"}"; pass="${pass//\\/\\\\}"; pass="${pass//\"/\\\"}"
+  setup_code="${setup_code//\\/\\\\}"; setup_code="${setup_code//\"/\\\"}"
   body="$(printf '{"username":"%s","password":"%s"}' "$user" "$pass")"
+  setup_body="$body"
+  [[ -z $setup_code ]] || setup_body="$(printf '{"username":"%s","password":"%s","setupCode":"%s"}' "$user" "$pass" "$setup_code")"
   # A fresh staging (new host, or its data removed with down -v) has no owner at all, so the smoke account can't exist yet.
   # Boss Man's first-run setup (POST /api/setup) creates the one owner and refuses with 409 once an owner exists, so it can
   # never change an account that is already there. Staging holds no real data; the smoke account becomes its owner.
@@ -105,7 +110,7 @@ else
   if [[ $(api "$BASE/api/setup" 2>/dev/null | field needsSetup) == true ]]; then
     needs=1
     # Boss Man refuses a password under 12 characters (and a name over 64), so setup fails with 400 and no owner is made.
-    scode="$(printf '%s' "$body" | api -o /dev/null -w '%{http_code}' --data-binary @- "$BASE/api/setup" 2>/dev/null)"
+    scode="$(printf '%s' "$setup_body" | api -o /dev/null -w '%{http_code}' --data-binary @- "$BASE/api/setup" 2>/dev/null)"
     [[ $scode == 201 ]] && created=1
   fi
   code="$(printf '%s' "$body" | api -o /dev/null -w '%{http_code}' --data-binary @- "$BASE/api/login" 2>/dev/null)"

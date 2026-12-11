@@ -23,10 +23,11 @@ describe("login", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("Too many failed logins. Try again in 15 minutes.");
   });
 
-  it("logs in", async () => {
+  it("logs in without asking for a setup code", async () => {
     const onDone = vi.fn();
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ username: "leon" }), { status: 200 })));
     render(<Auth firstRun={false} onDone={onDone} />);
+    expect(screen.queryByLabelText("Setup code")).toBeNull();
     fill();
     await vi.waitFor(() => expect(onDone).toHaveBeenCalledWith("leon"));
   });
@@ -44,9 +45,27 @@ describe("first run (BOS-2826)", () => {
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
     fireEvent.change(box, { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse batterx" } });
+    const codeBox = screen.getByLabelText("Setup code");
+    expect(document.getElementById(codeBox.getAttribute("aria-describedby")!)!.textContent).toBe("Printed in your terminal when Boss Man installed.");
+    fireEvent.change(codeBox, { target: { value: "ABCD-EFGH-JKLM-NPQR" } });
     fireEvent.click(screen.getByRole("button", { name: "Create owner account" }));
     expect((await screen.findByRole("alert")).textContent).toBe("The two passwords don't match.");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends the setup code to /api/setup on first run (BOS-4208)", async () => {
+    const onDone = vi.fn();
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ username: "leon" }), { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<Auth firstRun={true} onDone={onDone} />);
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
+    fireEvent.change(screen.getByLabelText("Password", { selector: "input" }), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText("Setup code"), { target: { value: "  ABCD-EFGH-JKLM-NPQR  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Create owner account" }));
+    await vi.waitFor(() => expect(onDone).toHaveBeenCalledWith("leon"));
+    const init = (fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1];
+    expect(JSON.parse(String(init.body))).toEqual({ username: "leon", password: "correct horse battery", setupCode: "ABCD-EFGH-JKLM-NPQR" });
   });
 });
 
@@ -55,6 +74,7 @@ describe("first run refusals (BOS-3640)", () => {
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "leon" } });
     fireEvent.change(screen.getByLabelText("Password", { selector: "input" }), { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Type the password again"), { target: { value: "correct horse battery" } });
+    fireEvent.change(screen.getByLabelText("Setup code"), { target: { value: "ABCD-EFGH-JKLM-NPQR" } });
     fireEvent.click(screen.getByRole("button", { name: "Create owner account" }));
   };
 
@@ -65,6 +85,14 @@ describe("first run refusals (BOS-3640)", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("This Boss Man already has an owner account. Sign in instead.");
     expect(screen.getByRole("button", { name: "Log in" })).toBeTruthy();
     expect(screen.queryByLabelText("Type the password again")).toBeNull();
+    expect(screen.queryByLabelText("Setup code")).toBeNull();
+  });
+
+  it("shows the server's message when the setup code is wrong (BOS-4208)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "invalid_setup_code", message: "That setup code does not match. Check the terminal output from when Boss Man installed." }), { status: 403 })));
+    render(<Auth firstRun={true} onDone={() => {}} />);
+    submitFirstRun();
+    expect((await screen.findByRole("alert")).textContent).toBe("That setup code does not match. Check the terminal output from when Boss Man installed.");
   });
 
   it("shows the server's own sentence for a refused input, not the fixed 12-character line", async () => {

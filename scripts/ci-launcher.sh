@@ -63,7 +63,8 @@ docker compose up -d --no-build db server launcher
 base="http://127.0.0.1:$BOSSMAN_HOST_PORT"
 for _ in $(seq 60); do curl -fs "$base/api/health" >/dev/null && break; sleep 2; done
 jar="$(mktemp)"
-curl -fs -c "$jar" -H 'content-type: application/json' -d '{"username":"ci","password":"correct horse battery"}' "$base/api/setup" >/dev/null
+setup_code="$(docker compose logs server 2>/dev/null | grep -oE 'One-time setup code: [A-Z0-9-]+' | tail -n 1 | awk '{print $NF}' || true)"
+curl -fs -c "$jar" -H 'content-type: application/json' -d "{\"username\":\"ci\",\"password\":\"correct horse battery\",\"setupCode\":\"$setup_code\"}" "$base/api/setup" >/dev/null
 id="$(curl -fs -b "$jar" -H 'content-type: application/json' -d '{"name":"CI Co"}' "$base/api/companies" | node -e 'let s="";process.stdin.on("data",(d)=>(s+=d)).on("end",()=>console.log(JSON.parse(s).company.id))')"
 
 status=""

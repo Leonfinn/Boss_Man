@@ -143,6 +143,13 @@ until curl -fsS "$url" >/dev/null 2>&1; do
 done
 
 shown="$host"; [ "$host" != 0.0.0.0 ] || shown="<this machine's address>"
+setup_code="$(docker compose logs server 2>/dev/null | grep -oE 'One-time setup code: [A-Z0-9-]+' | tail -n 1 | awk '{print $NF}' || true)"
 echo
 say "Boss Man is running. Open http://$shown:$port and make the owner account."
+if [ -n "$setup_code" ]; then
+  say "One-time setup code: $setup_code"
+  say 'Enter this code on the "Create owner account" page. Once the owner account exists, the code stops working.'
+else
+  say "On a fresh install, view the one-time setup code with: docker compose logs server | grep 'One-time setup code'"
+fi
 say "Now copy $key somewhere safe outside this machine. Without it, stored secrets cannot be read again."

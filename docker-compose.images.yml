@@ -243,6 +243,7 @@ services:
         DATABASE_URL=postgres://bossman@db:5432/bossman
         BOSSMAN_DATABASE_PASSWORD_FILE=/run/db/db_password
         BOSSMAN_MASTER_KEY_FILE=/run/config/master.key
+        BOSSMAN_SETUP_CODE_FILE=/run/config/setup.code
         BOSSMAN_LAUNCHER=1
         BOSSMAN_DRAIN_MINUTES=${BOSSMAN_DRAIN_MINUTES:-30}
         BOSSMAN_LAUNCHER_URL=http://launcher:3105

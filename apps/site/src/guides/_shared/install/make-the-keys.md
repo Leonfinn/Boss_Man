@@ -2,7 +2,7 @@
 docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
 ```
 
-This writes the master key into a storage area Docker keeps for it (a Docker volume) called `config`, and the database password into one called `db-secret`. It is safe to run again: it never replaces a file that exists.
+This writes the master key and a **one-time setup code** into a storage area Docker keeps for them (a Docker volume) called `config`, and the database password into one called `db-secret`. It also prints the one-time setup code in your terminal — keep that terminal open (or note the code down) for the "Create owner account" page. Once your owner account exists, the setup code stops working. It is safe to run again: it never replaces a file that exists.
 
 **Back up both of them**, and keep the copies off this machine. Without the master key, Boss Man cannot read your stored secrets again. Without the database password, the server cannot reach its database. Run these two in the same folder (they use the default project name `boss-man`; not yet run on a real install):
 

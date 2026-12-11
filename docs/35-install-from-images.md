@@ -138,7 +138,9 @@ Run these in the folder with the two files.
    docker compose --env-file images.env -f docker-compose.images.yml run --rm setup
    ```
 
-   It writes the master key into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+   It writes the master key and a **one-time setup code** into a Docker volume called `config` and the database password into a second one called `db-secret` (in a project named `boss-man`, they are `boss-man_config` and `boss-man_db-secret`). The database container gets only `db-secret`, so it never sees the master key. The `setup` step prints the one-time setup code (`One-time setup code: XXXX-XXXX-XXXX-XXXX`); you will enter it on the "Create owner account" page so nobody else who reaches the server can claim it first. Once your owner account exists, the setup code stops working. **Back up both volumes.** Without `master.key`, the secrets Boss Man stores cannot be read again, and without the database password the server cannot reach its database.
+
+   When you use `install-images.sh`, it repeats the one-time setup code right below the web address at the end of the install, and prints a warning if the address you chose is a public internet address (rather than a private network address, loopback, or Tailscale `100.64.0.0/10`) because plain HTTP exposes sign-in traffic on the internet.
 
 2. If Boss Man is on a server or NAS, do this step. By default Boss Man listens only on the machine itself (`127.0.0.1`), so another computer cannot open it. This adds `BOSSMAN_BIND=0.0.0.0` (the page on every address of the machine) and `BOSSMAN_INSECURE_COOKIES=1` (login over plain `http://` on your home network; without it, login needs HTTPS) to the end of `images.env`, with no text editor. Keep the port off the internet.
 
@@ -180,7 +182,7 @@ Run these in the folder with the two files.
    hostname -I
    ```
 
-   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, and create the owner account.
+   Open `http://<that address>:3100` in a browser, for example `http://192.168.1.20:3100`, enter the one-time setup code printed by `setup` (or `install-images.sh`), and create the owner account. Once the owner account exists, the setup code stops working.
 
 Company data (workspaces, agent sessions) lives in Docker volumes created by Boss Man's launcher, not in a folder you choose. List them with `docker volume ls`.
 

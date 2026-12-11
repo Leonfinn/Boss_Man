@@ -192,6 +192,7 @@ import { createLeader, type Leader } from "./leader.js";
 import { diskService, type DiskLimits } from "./services/disk.js";
 import { opencodeVacuumAlerts } from "./services/opencode-vacuum.js";
 import { DEFAULT_LOGIN_LIMITS, loginLimiter, lockoutNoticeGate, type LoginLimits } from "./login-limit.js";
+import { clearStoredSetupCode, setupCodesMatch } from "./setup-code.js";
 import { refusedInputMessage } from "./refused-input.js";
 import { policyRulesService } from "./services/policy-rules.js";
 import { notificationsService } from "./services/notifications.js";
@@ -278,9 +279,12 @@ export type AppOptions = {
   drainSettleMs?: number;
   /** Who is in charge (leader.ts). Default: a lone server that always leads. */
   leader?: Leader;
+  /** One-time setup code required on POST /api/setup before the first owner exists (BOS-4208). */
+  setupCode?: string;
 };
 
 const Credentials = z.object({ username: z.string().trim().min(1).max(64), password: z.string().min(12).max(256) });
+const SetupCredentials = Credentials.extend({ setupCode: z.string().max(128).optional() });
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
 // An address for the activity log: no login, query or fragment, which could carry a secret.
@@ -1883,11 +1887,36 @@ export async function buildApp(opts: AppOptions) {
   });
 
   /** First run only: create the single owner account. */
+  let activeSetupCode = opts.setupCode?.trim() || undefined;
+  const setupAttempts = loginLimiter(opts.loginLimits, () => (opts.now ? opts.now().getTime() : Date.now()));
   app.post("/api/setup", async (req, reply) => {
-    const body = Credentials.parse(req.body);
     const [row] = await db.select({ n: count() }).from(owners);
     if ((row?.n ?? 0) > 0) return reply.code(409).send({ error: "already_set_up", message: "This Boss Man already has an owner account. Sign in instead." });
+    if (activeSetupCode) {
+      // Per-IP only (passing req.ip for both slots) so a scanner from one address cannot lock out the real owner.
+      const wait = setupAttempts.retryAfter(req.ip, req.ip);
+      if (wait > 0) {
+        const minutes = Math.ceil(wait / 60_000);
+        return reply
+          .code(429)
+          .header("retry-after", String(Math.ceil(wait / 1000)))
+          .send({ error: "too_many_attempts", message: `Too many wrong setup codes. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.` });
+      }
+      const rawCode = typeof (req.body as { setupCode?: unknown } | null)?.setupCode === "string" ? (req.body as { setupCode: string }).setupCode : "";
+      if (!rawCode.trim()) {
+        setupAttempts.failed(req.ip, req.ip);
+        return reply.code(403).send({ error: "setup_code_required", message: "Enter the one-time setup code printed when Boss Man installed." });
+      }
+      if (!setupCodesMatch(activeSetupCode, rawCode)) {
+        setupAttempts.failed(req.ip, req.ip);
+        return reply.code(403).send({ error: "invalid_setup_code", message: "That setup code does not match. Check the terminal output from when Boss Man installed." });
+      }
+    }
+    const body = SetupCredentials.parse(req.body);
     const [owner] = await db.insert(owners).values({ username: body.username, passwordHash: await hashPassword(body.password) }).returning();
+    activeSetupCode = undefined;
+    setupAttempts.succeeded(req.ip, req.ip);
+    await clearStoredSetupCode(db);
     await startSession(req, reply, owner!.id);
     return reply.code(201).send({ username: owner!.username });
   });

@@ -1,12 +1,36 @@
 // `docker compose run --rm setup` (BOS-974): makes the secrets a pull-only install needs, inside a volume, with nothing on the host.
 // Safe to run twice: a file that exists is never touched, because a new master key would make every stored secret unreadable.
-import { chownSync, closeSync, constants, existsSync, linkSync, openSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chownSync, closeSync, constants, existsSync, linkSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { socketModeProblem } from "./startup.js";
 
 /** The user the server runs as; it must be able to read what it is given. */
 const SERVER_UID = 1000;
+
+/** Unambiguous 32-character alphabet (no 0/O or 1/I): 16 characters = 80 bits of entropy (BOS-4208). */
+const SETUP_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+export function generateSetupCode(rand: (n: number) => Buffer = randomBytes): string {
+  const bytes = rand(16);
+  let chars = "";
+  for (let i = 0; i < 16; i++) chars += SETUP_CODE_ALPHABET[bytes[i]! & 31];
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
+}
+
+export function readSetupCode(dir: string): string | null {
+  const file = path.join(dir, "setup.code");
+  if (!existsSync(file)) return null;
+  const code = readFileSync(file, "utf8").trim();
+  return code || null;
+}
+
+export function setupCodeLines(code: string): string[] {
+  return [
+    `One-time setup code: ${code}`,
+    "Enter this code when you create the owner account. Once the owner account exists, the code stops working.",
+  ];
+}
 
 export type SetupResult = { created: string[]; kept: string[] };
 
@@ -86,6 +110,8 @@ export function runSetup(dir: string, dbDir: string, chown: Chown = chownSync, r
     // Hex only, so it needs no escaping in the database address. The database's group may read it too (0440): its start-up
     // script reads the file again after it drops to its own user.
     ["db_password", dbDir, () => `${rand(24).toString("hex")}\n`, 0o440, DB_GID],
+    // One-time setup code for first-owner sign-up (BOS-4208). Server only (0400); inert once an owner exists.
+    ["setup.code", dir, () => `${generateSetupCode(rand)}\n`, 0o400, SERVER_UID],
   ];
   for (const [name, where, make, mode, gid] of files) (writeOnce(path.join(where, name), make(), chown, mode, gid) ? result.created : result.kept).push(name);
   return result;
@@ -147,11 +173,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const problem = checkSocket(process.env.BOSSMAN_SETUP_SOCKET);
     if (problem) throw new Error(problem);
-    const r = runSetup(process.env.BOSSMAN_CONFIG_DIR ?? "/config", process.env.BOSSMAN_DB_SECRET_DIR ?? "/db-secret");
+    const configDir = process.env.BOSSMAN_CONFIG_DIR ?? "/config";
+    const r = runSetup(configDir, process.env.BOSSMAN_DB_SECRET_DIR ?? "/db-secret");
     prepareLauncherKeyDir(process.env.BOSSMAN_LAUNCHER_KEY_DIR ?? "/launcher-key");
     if (prepareUpdaterKey(process.env.BOSSMAN_UPDATER_KEY_DIR ?? "/updater-key")) r.created.push("updater key");
     else r.kept.push("updater key");
     for (const line of setupLines(r)) console.log(line);
+    const code = readSetupCode(configDir);
+    if (code) for (const line of setupCodeLines(code)) console.log(line);
     console.log(doneMessage(process.env.BOSSMAN_PROJECT_NAME, process.env.BOSSMAN_DB_IMAGE));
   } catch (err) {
     console.error((err as Error).message);

@@ -258,11 +258,17 @@ Container logs are capped so they can't slowly fill the disk: each container kee
 
 ## 6. Open the web page and make the owner account
 
+On a fresh install, Boss Man requires a **one-time setup code** so nobody else who reaches the server can claim the owner account first. If you used `scripts/install.sh`, it prints the code at the end. Otherwise, read it from the server log in `$B/src`:
+
+```sh
+docker compose logs server | grep "One-time setup code"
+```
+
 On your own computer, open `http://<host-ip>:3100` in a browser. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."
-1. Type a **Username** and a **Password** (at least 12 characters).
-2. Choose **Create owner account**.
+1. Type a **Username**, a **Password** (at least 12 characters), and the **Setup code** from your terminal.
+2. Choose **Create owner account**. Once the owner account exists, the setup code stops working.
 
 You are logged in and the **setup wizard** opens. It has eight steps, each skippable. It remembers where you were. If you leave it, **Finish setting up** shows on **Decisions**. **Settings > Run the setup wizard** brings it back.
 

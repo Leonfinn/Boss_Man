@@ -171,7 +171,13 @@ If you see `Connection refused`, the server has not started yet or the port is w
 
 ### 6. Make the owner account
 
-Open `http://<host-ip>:3100` in your browser. Type a username and a password of at least 12 characters, and choose **Create owner account**.
+On a fresh install, Boss Man requires a **one-time setup code** so nobody else can claim the owner account first. Read it from the server log:
+
+```sh Run in the boss-man source folder
+docker compose logs server | grep "One-time setup code"
+```
+
+Open `http://<host-ip>:3100` in your browser. Type a username, a password of at least 12 characters, and the **Setup code** from your terminal, then choose **Create owner account**. Once your owner account exists, the setup code stops working.
 
 There is only one owner account, and it controls every company on the server. The setup wizard opens next. Carry on with [Your first company and task](/guides/first-company-and-ticket).
 
