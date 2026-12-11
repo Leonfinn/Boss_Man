@@ -76,8 +76,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record <sha> writes the
    line (replacing the old one, never adding a second) and refuses a commit Release cannot use, and the label command in
    step 8 writes the labels; commit both together so a label cannot claim a version for work the released commit does not
-   hold. A
-   pressed Release with
+   hold. A pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
