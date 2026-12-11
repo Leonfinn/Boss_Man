@@ -3,11 +3,13 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
+import { INFINITE_MODEL_CHOICE } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, companies, decisions, detectorTallies, expectations, notifications, ownerChatMessages, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
+import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY, runLimitHoldKind } from "../src/services/fair-share.js";
 import { APPROVED_PLAN_LINE } from "../src/services/scheduler.js";
 import { PLAN_APPROVED_NOTE } from "../src/services/stuck-ledger-runs.js";
 
@@ -32,10 +34,11 @@ async function setup() {
     return t!;
   };
   const faultCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`));
+  const faultCardsOf = (kind: string) => db.select().from(decisions).where(and(eq(decisions.companyId, companyId), sql`${decisions.context}->>'decisionsKind' in ('alert:fault', 'alert:fault_owner')`, sql`${decisions.context}->'fault'->>'kind' = ${kind}`));
   const wakesFor = (ticketId: string, reason: string) => db.select().from(wakes).where(and(eq(wakes.ticketId, ticketId), eq(wakes.reason, reason)));
   const ladderOf = async (id: string) => ((await db.select().from(decisions).where(eq(decisions.id, id)))[0]!.context as { ladder: Ladder }).ladder;
   const endedRun = (ticketId: string, outcome: string, agentId = dev.id) => db.insert(runs).values({ companyId, agentId, ticketId, startedAt: new Date(clock.getTime() - 600_000), endedAt: clock, outcome }).returning();
-  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, wakesFor, ladderOf, endedRun, req };
+  return { db, close, built, companyId, dev, ceo: ceo!, advance, ticket, faultCards, faultCardsOf, wakesFor, ladderOf, endedRun, req };
 }
 
 beforeEach(async () => {
@@ -431,11 +434,14 @@ describe("wake-held-long (criterion 6)", () => {
     await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
     await hold({ statusReason: "wrap-up pending" });
     await ctx.built.ledger.pass();
-    // At 15 minutes the update's own deadline (30) still covers the held wake: nothing is raised for it alone.
-    ctx.advance(16);
-    await ctx.built.ledger.pass();
-    expect(await ctx.faultCards()).toHaveLength(0);
-    ctx.advance(14);
+    // BOS-3714: until the update's own end (60, plus 5) the update covers the held wake: nothing is raised for it alone,
+    // and nothing at the update's expected time (30) either.
+    for (const m of [16, 14, 34]) {
+      ctx.advance(m);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards()).toHaveLength(0);
+    }
+    ctx.advance(1);
     await ctx.built.ledger.pass();
     const cards = await ctx.faultCards();
     expect(cards).toHaveLength(1);
@@ -446,6 +452,158 @@ describe("wake-held-long (criterion 6)", () => {
     expect(items).toContain("has been held since 14:00 UTC");
   });
 
+  // BOS-3714 criterion 1: 12 of 14 held wakes on 5 Dec were held only because their agent was busy.
+  it("a wake held because its agent is busy with a run inside its time limit raises nothing; past the limit it raises", async () => {
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: clock });
+    await hold();
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 3; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    // 45 minutes held behind a run with a 60-minute limit: inside the limit at every look.
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const tally = async () => (await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "wake-held-long")))[0];
+    expect(await tally()).toMatchObject({ found: 0, raised: 0 });
+    // The run reaches its limit and the wake is still held: that is a stall.
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("this agent is busy");
+  });
+
+  // BOS-4001, the 8 Dec 10:15 card: a wake held "busy" since 09:59, the agent's run ended and another run on the same ticket
+  // started at 10:08, replied and parked it; the held row was still queued when the 15-minute look came, and the card went out.
+  it("a wake still marked busy after the agent ran on its ticket raises nothing", async () => {
+    const t = await ctx.ticket("Old card check", "blocked");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: new Date(clock.getTime() - 5 * 60_000), endedAt: new Date(clock.getTime() + 8 * 60_000) });
+    await hold({ ticketId: t.id, reason: "checking an old card" });
+    await ctx.built.ledger.pass();
+    ctx.advance(8);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: clock, endedAt: new Date(clock.getTime() + 4 * 60_000), outcome: "ended" });
+    ctx.advance(7);
+    await ctx.built.ledger.pass();
+    ctx.advance(30);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  it("a run on the ticket that began before the wake was held does not meet it", async () => {
+    const t = await ctx.ticket("Old card check", "blocked");
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: t.id, startedAt: new Date(clock.getTime() - 20 * 60_000), endedAt: new Date(clock.getTime() - 10 * 60_000), outcome: "ended" });
+    await hold({ ticketId: t.id });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+  });
+
+  it("a wake marked busy just after its agent's run ended raises nothing yet; with nobody running past the grace it raises", async () => {
+    await hold();
+    await ctx.built.ledger.pass();
+    ctx.advance(13);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, startedAt: new Date(clock.getTime() - 60 * 60_000), endedAt: clock, outcome: "ended" });
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // The run ended 2 minutes ago: the hold has just lifted. Five minutes after it ended, still marked busy, it is a stall.
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("this agent is busy");
+  });
+
+  it("the card names the hold as it stands when it is raised, not the one stored when the wake was first seen", async () => {
+    const [w] = await hold();
+    await ctx.built.ledger.pass();
+    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+    expect(cards[0]!.question).not.toContain("this agent is busy");
+  });
+
+  // BOS-4048: fixer(), joinKey() and afterRaise() read the live wake's hold, not the one stored when the row started.
+  it("a wake first seen in an update hold that has since ended is treated as the hold it is now: CEO fixer, no update-wait fold", async () => {
+    const infra = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Infra", template: "senior-infra" })).json() as { id: string };
+    // The same update wait as "a held update wake joins the open update-wait fault for the same hold": a chat wake is first
+    // seen under it (stored "wrap-up pending") and, past the update's own end, an update-wait-overdue fault opens.
+    await ctx.db.insert(settings).values({ key: "maintenance", value: { kind: "wrapup", since: clock.toISOString(), forUpdate: "none" } });
+    const [w] = await hold({ reason: "owner_chat", statusReason: "wrap-up pending" });
+    await ctx.built.ledger.pass();
+    // The update ends and the scheduler moves the wake to an unrelated hold before the overdue look.
+    for (const m of [16, 14, 34]) {
+      ctx.advance(m);
+      await ctx.built.ledger.pass();
+    }
+    await ctx.db.update(wakes).set({ statusReason: "budget check failed" }).where(eq(wakes.id, w!.id));
+    ctx.advance(1);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCardsOf("wake-held-long");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("budget check failed");
+    expect((cards[0]!.context as { fault?: { fixerAgentId?: string | null } }).fault?.fixerAgentId ?? null).not.toBe(infra.id);
+    expect(cards[0]!.question).not.toContain("wrap-up pending");
+    // joinKey: the chat wake raises its own fault rather than folding into the open update-wait fault ("found 2 times").
+    expect(cards[0]!.question).not.toContain("found 2 times");
+    const updateFaults = (await ctx.faultCards()).filter((d) => d !== cards[0]);
+    const updateItems = ((updateFaults[0]?.context as { items?: Array<{ question: string }> })?.items ?? []).map((i) => i.question).join("\n");
+    expect(updateItems).not.toContain("has been held since 14:00");
+  });
+
+  it("the owner's chat status line names the hold as it stands now, not the one stored when the row started", async () => {
+    const [w] = await hold({ reason: "owner_chat", statusReason: "budget check failed" });
+    await ctx.built.ledger.pass();
+    await ctx.db.update(wakes).set({ statusReason: "at a concurrency limit: all run slots are busy" }).where(eq(wakes.id, w!.id));
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const lines = await ctx.db.select().from(ownerChatMessages);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.text).toContain("(at a concurrency limit: all run slots are busy)");
+    expect(lines[0]!.text).not.toContain("budget check failed");
+  });
+
+  it("a held wake's second find folds into the open card and is counted as found, not raised", async () => {
+    await hold();
+    await hold({ reason: "idle slot" });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    const [t] = await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "wake-held-long"));
+    expect(t).toMatchObject({ found: 2, raised: 1 });
+  });
+
+  // BOS-3714 criterion 2: during a used-up account, the used-up alert (BOS-3701) names the cause once; no held-wake card per agent.
+  it("wakes held for a used-up account raise nothing while the hold lasts, for any number of agents", async () => {
+    const other = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Reviewer" })).json() as { id: string };
+    const reset = new Date(clock.getTime() + 3 * 3_600_000);
+    const usedUp = { status: "deferred" as const, statusReason: "subscription used up: waiting for Claude Max to reset at Tue 1 Dec 17:00 UTC", notBefore: reset };
+    await hold(usedUp);
+    await hold({ ...usedUp, agentId: other.id, reason: "review" });
+    await ctx.built.ledger.pass();
+    for (let m = 0; m < 11; m++) {
+      ctx.advance(15);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards()).toHaveLength(0);
+    const rows = await ctx.db.select().from(expectations).where(eq(expectations.kind, "wake-held-long"));
+    expect(rows).toHaveLength(2);
+    for (const r of rows) {
+      expect(r.dueAt.getTime()).toBe(reset.getTime());
+      expect((r.subjectRef as { knownCause?: string }).knownCause).toContain("used up");
+    }
+  });
+
   it("a wake held for quiet or working hours, or one that started, raises nothing", async () => {
     await hold({ status: "deferred", statusReason: "working hours", notBefore: new Date(clock.getTime() + 3_600_000) });
     const [started] = await hold();
@@ -454,5 +612,98 @@ describe("wake-held-long (criterion 6)", () => {
     ctx.advance(20);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards()).toHaveLength(0);
+  });
+
+  // BOS-3756: run-limit holds share the scheduler's own constants (fair-share.ts), so text and rule cannot drift apart.
+  it("runLimitHoldKind matches the scheduler's own run-limit constants (with or without a slots suffix) and ignores other holds", () => {
+    expect(runLimitHoldKind(HELD_BACKGROUND)).toBe("background");
+    expect(runLimitHoldKind(`${HELD_BACKGROUND} (2 of 2 slots busy)`)).toBe("background");
+    expect(runLimitHoldKind(HELD_COMPANY)).toBe("company");
+    expect(runLimitHoldKind(`${HELD_COMPANY} (3 of 3 slots busy)`)).toBe("company");
+    expect(runLimitHoldKind(HELD_ALL_COMPANIES)).toBe("all-companies");
+    expect(runLimitHoldKind(`${HELD_ALL_COMPANIES} (6 of 6 slots busy)`)).toBe("all-companies");
+    expect(runLimitHoldKind(HELD_AGENT)).toBeNull();
+    expect(runLimitHoldKind(HELD_CHAT)).toBeNull();
+    expect(runLimitHoldKind(HELD_REPLY)).toBeNull();
+    expect(runLimitHoldKind("budget check failed")).toBeNull();
+  });
+
+  // BOS-3756: wakes held at the background (infinite mode) run limit are not stalls while live background runs hold the slots
+  // inside their time limit; the deadline moves to the earliest slot end (capped at 15 min), and a run past its limit raises.
+  it("a wake held at the background run limit with 2 live background runs inside their limit raises nothing and moves its deadline; once a run passes its limit it raises", async () => {
+    const bg1 = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "BgOne" })).json() as { id: string };
+    const bg2 = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "BgTwo" })).json() as { id: string };
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    // Run 1 started 25 min ago (ends at +35 min); Run 2 started now (ends at +60 min).
+    const r1Start = new Date(clock.getTime() - 25 * 60_000);
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: bg1.id, model: INFINITE_MODEL_CHOICE.value, startedAt: r1Start });
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: bg2.id, model: INFINITE_MODEL_CHOICE.value, startedAt: clock });
+    const [heldWake] = await hold({ statusReason: `${HELD_BACKGROUND} (2 of 2 slots busy)` });
+    await ctx.built.ledger.pass();
+    // At +15 min: earliest run ends at +35 min (20 min ahead), so dueAt moves by 15 min (+30 min).
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    let [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, heldWake!.id));
+    expect(row!.dueAt.getTime()).toBe(clock.getTime() + 15 * 60_000);
+    expect((row!.subjectRef as { knownCause?: string }).knownCause).toContain("background (infinite mode)");
+    // At +30 min: earliest run ends in 5 min (+35 min), so dueAt moves to +35 min (not +45 min).
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    [row] = await ctx.db.select().from(expectations).where(eq(expectations.subject, heldWake!.id));
+    expect(row!.dueAt.getTime()).toBe(r1Start.getTime() + 60 * 60_000);
+    // At +35 min: Run 1 reaches its 60-minute limit while Run 2 is still inside its limit -> raises one fault.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(HELD_BACKGROUND);
+  });
+
+  // BOS-3756: a background-limit hold with no live background run (even if a normal run is live) raises, and a held wake for
+  // another agent alongside a valid background-limit hold still raises.
+  it("a background-limit hold with no live background run raises; another agent's held wake still raises beside a valid background hold", async () => {
+    const other = (await ctx.req("POST", `/api/companies/${ctx.companyId}/agents`, { name: "Other" })).json() as { id: string };
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    // Only a normal (non-infinite) run is live: does NOT cover HELD_BACKGROUND.
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, model: "claude-sonnet-4-6", startedAt: clock });
+    const [noBg] = await hold({ agentId: other.id, statusReason: HELD_BACKGROUND });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(1);
+    expect((await ctx.faultCards())[0]!.question).toContain(HELD_BACKGROUND);
+    // Clear the first wake and now add a live background run, plus an unrelated held wake for `other`.
+    await ctx.db.update(wakes).set({ status: "launched" }).where(eq(wakes.id, noBg!.id));
+    await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, model: INFINITE_MODEL_CHOICE.value, startedAt: clock });
+    await hold({ statusReason: HELD_BACKGROUND });
+    await hold({ agentId: other.id, statusReason: HELD_AGENT });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(2);
+    expect(cards.some((c) => c.question.includes(HELD_AGENT) && c.question.includes("Other"))).toBe(true);
+  });
+
+  // BOS-3756: company and all-companies concurrency holds follow the same rule (normal live runs inside their time limit).
+  it("company and all-companies run-limit holds raise nothing while live work runs fill the slots inside their limit, and raise without one", async () => {
+    await ctx.db.update(companies).set({ maxRunMinutes: 60 }).where(eq(companies.id, ctx.companyId));
+    const [workRun] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.dev.id, model: "claude-sonnet-4-6", startedAt: clock }).returning();
+    await hold({ statusReason: HELD_COMPANY });
+    await hold({ statusReason: HELD_ALL_COMPANIES });
+    await ctx.built.ledger.pass();
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards()).toHaveLength(0);
+    // End the live work run: with no live work run holding the slots, both holds now raise on the next pass.
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "done" }).where(eq(runs.id, workRun!.id));
+    ctx.advance(15);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards();
+    expect(cards).toHaveLength(2);
+    expect(cards.some((c) => c.question.includes(HELD_COMPANY))).toBe(true);
+    expect(cards.some((c) => c.question.includes(HELD_ALL_COMPANIES))).toBe(true);
   });
 });

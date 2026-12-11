@@ -80,6 +80,36 @@ export function defaultThreads(usable: number, slots: number): number {
   return Math.max(1, Math.min(MAX_THREADS_PER_CHECK, Math.floor(usable / Math.max(1, slots))));
 }
 
+/** Memory one test worker may need: the same figure as BYTES_PER_WORKER in scripts/check-threads.mjs (BOS-1027). */
+export const BYTES_PER_WORKER = 1.2 * 1024 ** 3;
+
+/** Bytes the cgroup still has free (limit minus use, not counting reclaimable cache); undefined with no limit or when unreadable. Same rule as scripts/check-threads.mjs. */
+export function cgroupFreeMemory(read: Read = readFile): number | undefined {
+  const num = (s: string | null) => (s !== null && /^\s*\d+\s*$/.test(s) ? Number(s) : undefined);
+  let limit = num(read("/sys/fs/cgroup/memory.max"));
+  let used = num(read("/sys/fs/cgroup/memory.current"));
+  let stat = read("/sys/fs/cgroup/memory.stat");
+  if (limit === undefined || used === undefined) {
+    limit = num(read("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+    used = num(read("/sys/fs/cgroup/memory/memory.usage_in_bytes"));
+    stat = read("/sys/fs/cgroup/memory/memory.stat");
+  }
+  if (limit === undefined || used === undefined || limit >= 2 ** 60) return undefined;
+  const cache = Number(/^(?:total_)?inactive_file (\d+)$/m.exec(stat ?? "")?.[1] ?? 0);
+  return Math.max(0, limit - Math.max(0, used - cache));
+}
+
+/** Threads the free memory allows one check (1.2 GB a worker, free memory split across the slots); undefined when there is no memory limit. */
+export function memoryThreads(slots: number, read: Read = readFile): number | undefined {
+  const free = cgroupFreeMemory(read);
+  return free === undefined ? undefined : Math.max(1, Math.floor(free / Math.max(1, slots) / BYTES_PER_WORKER));
+}
+
+/** CPUs kept free of checks on the shared company runner (BOS-3871): a quarter of the CPUs, at least 2, and always at least 1 left for lanes. */
+export function reservedCpus(total: number): number {
+  return Math.max(0, Math.min(Math.max(2, Math.ceil(total / 4)), total - 1));
+}
+
 /** The CPUs of lane `index` (0 = the top of the list), `threads` wide; lanes past what fits share from the top again. */
 export function laneCpus(allowed: number[], index: number, threads: number): number[] {
   const t = Math.max(1, Math.min(threads, allowed.length));
@@ -99,7 +129,7 @@ export class CpuLanes {
   private busy = new Map<number, number>();
 
   constructor(
-    private readonly opts: { slots: number; allowed: number[]; quota?: number; log?: (m: string) => void },
+    private readonly opts: { slots: number; allowed: number[]; quota?: number; log?: (m: string) => void; memory?: () => number | undefined },
   ) {}
 
   /** How many CPUs this machine lets the checks use in all (the allowed CPUs, or the quota when that is lower). */
@@ -111,7 +141,11 @@ export class CpuLanes {
   /** Takes the first lane nobody holds (the least used one when all are held). `want` is the owner's threads-per-check setting. */
   acquire(label: string, want?: number): Lane {
     const slots = Math.max(1, this.opts.slots);
-    const threads = Math.max(1, Math.min(want && want >= 1 ? Math.floor(want) : defaultThreads(this.usable, slots), this.opts.allowed.length));
+    // BOS-1027: with no threads-per-check set, free memory (1.2 GB a worker, split across the slots) still caps the lane's width, as it
+    // does in scripts/check-threads.mjs; BOSSMAN_CHECK_THREADS is exported from the lane, so it must not lift that cap.
+    const byMemory = want && want >= 1 ? undefined : this.opts.memory?.();
+    const wanted = want && want >= 1 ? Math.floor(want) : Math.min(defaultThreads(this.usable, slots), byMemory ?? Infinity);
+    const threads = Math.max(1, Math.min(wanted, this.opts.allowed.length));
     let index = 0;
     let least = Infinity;
     for (let i = 0; i < slots; i++) {
@@ -141,14 +175,24 @@ export class CpuLanes {
    * The lanes for this machine, or null when they cannot work here (taskset missing or refused) or are switched off with
    * BOSSMAN_CHECK_CPU_LANES=off. Says which on `log`, so a worker's log shows the limit is on.
    */
-  static create(opts: { slots: number; env?: NodeJS.ProcessEnv; log?: (m: string) => void; read?: Read; probe?: (list: string) => boolean }): CpuLanes | null {
+  static create(opts: { slots: number; env?: NodeJS.ProcessEnv; log?: (m: string) => void; read?: Read; probe?: (list: string) => boolean; optIn?: boolean }): CpuLanes | null {
     const env = opts.env ?? process.env;
     const log = opts.log ?? (() => {});
-    if ((env.BOSSMAN_CHECK_CPU_LANES ?? "").trim().toLowerCase() === "off") {
+    const setting = (env.BOSSMAN_CHECK_CPU_LANES ?? "").trim().toLowerCase();
+    // BOS-3871: the company runner shares its CPUs with agents and the Boss Man server, so there lanes are opt-in: only
+    // BOSSMAN_CHECK_CPU_LANES=on turns them on. A check worker (nothing else on it) keeps them on unless set to off.
+    if (opts.optIn && setting !== "on") {
+      log("cpu lanes: off (opt-in on this runner; set BOSSMAN_CHECK_CPU_LANES=on to give each queued check its own CPUs)");
+      return null;
+    }
+    if (setting === "off") {
       log("cpu lanes: off (BOSSMAN_CHECK_CPU_LANES=off); checks may use every CPU this container has");
       return null;
     }
-    const allowed = allowedCpus(opts.read);
+    const everyCpu = allowedCpus(opts.read);
+    // BOS-3871: on the shared company runner, agents and the Boss Man server need CPUs checks never use: the lowest ones stay out of every lane.
+    const reserve = opts.optIn ? reservedCpus(everyCpu.length) : 0;
+    const allowed = everyCpu.slice(reserve);
     const probe =
       opts.probe ??
       ((list: string) => {
@@ -163,9 +207,13 @@ export class CpuLanes {
       log("cpu lanes: not available (taskset is missing or refused here); checks are limited only by the container's own CPU setting");
       return null;
     }
-    const lanes = new CpuLanes({ slots: opts.slots, allowed, quota: quotaCpus(opts.read), log });
-    const t = defaultThreads(lanes.usable, opts.slots);
-    log(`cpu lanes: on. ${Math.max(1, opts.slots)} check(s) at once, ${t} threads each by default, from the top of CPUs ${cpuList(allowed)}`);
+    const slots = Math.max(1, opts.slots);
+    const lanes = new CpuLanes({ slots: opts.slots, allowed, quota: quotaCpus(opts.read), log, memory: () => memoryThreads(slots, opts.read) });
+    const t = Math.min(defaultThreads(lanes.usable, opts.slots), memoryThreads(slots, opts.read) ?? Infinity);
+    log(
+      `cpu lanes: on. ${slots} check(s) at once, ${Math.max(1, t)} threads each by default, from the top of CPUs ${cpuList(allowed)}` +
+        (reserve ? `; CPUs ${cpuList(everyCpu.slice(0, reserve))} are kept free of checks for agents and the server` : ""),
+    );
     return lanes;
   }
 }

@@ -2,12 +2,13 @@
 // Docker and the database report, so on a host that keeps the runner's folders outside Docker volumes (253 GB used, about
 // 50 GB listed) most of the disk was shown nowhere. This adds every part Boss Man can measure and lets the shared
 // `breakdown()` close the list with "Not itemised" (used minus the parts counted), so it always reconciles with the figure above it.
-import { breakdown, type Breakdown, type BreakdownPart } from "@boss-man/shared";
+import { breakdown, ceilingFor, type Breakdown, type BreakdownPart, type FolderCeilingKey } from "@boss-man/shared";
 import type { DockerCategory } from "./data-health.js";
 
-export type FolderKey = "workspaces" | "runnerData" | "claude" | "opencode";
-export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean }[] };
-export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean };
+export type FolderKey = FolderCeilingKey;
+// BOS-3603: `insideKey` is the folder whose figure already holds this one (the runner judges it by path), so the card can say "of which".
+export type RunnerFolders = { totalBytes: number | null; folders: { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey }[] };
+export type Folder = { key: FolderKey; bytes: number; inDockerVolume: boolean; insideKey?: FolderKey };
 
 const DOCKER_LABEL: Record<DockerCategory["key"], string> = { images: "Docker images", buildCache: "Rebuild leftovers", volumes: "Docker volumes", containers: "Docker containers" };
 const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
@@ -16,6 +17,8 @@ const FOLDER_LABEL: Record<FolderKey, { label: string; note: string }> = {
   claude: { label: "Claude run history", note: "transcripts of Claude runs" },
   opencode: { label: "OpenCode run history", note: "OpenCode's session database" },
 };
+/** The card's name for a runner folder key, or the key itself for one this build does not know. */
+export const folderLabel = (key: string): string => (FOLDER_LABEL as Record<string, { label: string } | undefined>)[key]?.label ?? key;
 const FOLDER_ORDER: FolderKey[] = ["workspaces", "runnerData", "opencode", "claude"];
 /** A runner counts for this disk when the disk it reports is within this share of the server's data disk's size. */
 const SAME_DISK_TOLERANCE = 0.02;
@@ -26,7 +29,7 @@ const SAME_DISK_TOLERANCE = 0.02;
  */
 export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal: number): { here: Folder[]; elsewhereBytes: number } {
   // not state: a local of this one call, built from the reports passed in and dropped when it returns.
-  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean }>();
+  const sum = new Map<FolderKey, { bytes: number; inDockerVolume: boolean; insideKey?: FolderKey | null }>();
   let elsewhereBytes = 0;
   for (const r of runnerReports) {
     const same = r.totalBytes !== null && dataDiskTotal > 0 && Math.abs(r.totalBytes - dataDiskTotal) / dataDiskTotal <= SAME_DISK_TOLERANCE;
@@ -38,10 +41,19 @@ export function foldersOnThisDisk(runnerReports: RunnerFolders[], dataDiskTotal:
     for (const f of r.folders) {
       const cur = sum.get(f.key);
       // A key is a Docker volume only when every runner's copy is: one host folder among them is outside Docker's figures.
-      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume });
+      // BOS-3603: likewise inside another folder only when every runner's copy is inside the same one; a runner that says nothing
+      // (an older one, or one where it is a folder of its own) keeps the whole figure as a line of its own, so the lines never undercount.
+      const inside = cur ? (cur.insideKey === (f.insideKey ?? null) ? cur.insideKey : null) : (f.insideKey ?? null);
+      sum.set(f.key, { bytes: (cur?.bytes ?? 0) + f.bytes, inDockerVolume: (cur?.inDockerVolume ?? true) && f.inDockerVolume, insideKey: inside });
     }
   }
-  return { here: FOLDER_ORDER.flatMap((key) => (sum.has(key) ? [{ key, ...sum.get(key)! }] : [])), elsewhereBytes };
+  return {
+    here: FOLDER_ORDER.flatMap((key) => {
+      const s = sum.get(key);
+      return s ? [{ key, bytes: s.bytes, inDockerVolume: s.inDockerVolume, ...(s.insideKey ? { insideKey: s.insideKey } : {}) }] : [];
+    }),
+    elsewhereBytes,
+  };
 }
 
 export type DiskBreakdown = Breakdown;
@@ -71,10 +83,22 @@ export function diskBreakdown(input: {
       note: c.key === "buildCache" ? "pieces Docker keeps to speed up building a server update; safe to clear" : null,
     });
   }
+  // BOS-3603: a folder that sits inside another host folder the card adds is marked, so the card shows it as "of which" and does not add it twice.
+  const addedFolders = new Set(input.folders.filter((f) => !f.inDockerVolume).map((f) => f.key));
   for (const f of input.folders) {
     const meta = FOLDER_LABEL[f.key];
+    const holder = !f.inDockerVolume && f.insideKey && f.insideKey !== f.key && addedFolders.has(f.insideKey) ? f.insideKey : null;
     // A folder this host keeps in a Docker volume is already inside "Docker volumes" above: shown, not added a second time.
-    (f.inDockerVolume ? apart : parts).push({ key: f.key, label: meta.label, value: f.bytes, weekAgo: input.weekAgoParts?.[f.key] ?? null, note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : meta.note });
+    // BOS-3548: each folder carries the ceiling its clean-up ships with (null: none set), shown beside its size and watched by the server.
+    (f.inDockerVolume ? apart : parts).push({
+      key: f.key,
+      label: meta.label,
+      value: f.bytes,
+      weekAgo: input.weekAgoParts?.[f.key] ?? null,
+      ceiling: ceilingFor(f.key),
+      ...(holder ? { insideKey: holder } : {}),
+      note: f.inDockerVolume ? `${meta.note}; this host keeps it in a Docker volume, so it is inside Docker volumes above` : holder ? `${meta.note}; already counted in ${folderLabel(holder)}` : meta.note,
+    });
   }
   if (input.backupsBytes !== null) {
     parts.push({ key: "backups", label: "Daily database backups", value: input.backupsBytes, weekAgo: input.weekAgoParts?.backups ?? null, note: "the newest daily copies of the database that the backup service keeps" });
