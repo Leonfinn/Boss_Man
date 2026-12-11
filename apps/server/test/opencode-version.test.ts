@@ -30,8 +30,8 @@ describe("majorAt: the version in force at a run's start (BOS-3540)", () => {
     { ...at("2026-11-01T00:00:00Z"), major: 1 },
     { ...at("2026-12-03T00:00:00Z"), major: 2 },
   ];
-  it("before the first step, reads the oldest known version (never a guess of complete)", () => {
-    expect(majorAt(history, new Date("2026-10-01T00:00:00Z"))).toBe(1);
+  it("before the first step, is not known (0), never a guess of complete", () => {
+    expect(majorAt(history, new Date("2026-10-01T00:00:00Z"))).toBe(0);
   });
   it("between steps, reads the step in force", () => {
     expect(majorAt(history, new Date("2026-12-02T00:00:00Z"))).toBe(1);
@@ -40,9 +40,9 @@ describe("majorAt: the version in force at a run's start (BOS-3540)", () => {
   it("an empty history is not known (0), so the run reads low", () => {
     expect(majorAt([], new Date("2026-12-02T00:00:00Z"))).toBe(0);
   });
-  it("a run before a known 2.x step is not made complete by it (reads the oldest step)", () => {
+  it("a run before a known 2.x step is not made complete by it (not known, 0)", () => {
     const onlyTwo: OpencodeTransition[] = [{ major: 2, at: "2026-12-03T00:00:00Z" }];
-    expect(majorAt(onlyTwo, new Date("2026-11-01T00:00:00Z"))).toBe(2);
+    expect(majorAt(onlyTwo, new Date("2026-11-01T00:00:00Z"))).toBe(0);
   });
 });
 

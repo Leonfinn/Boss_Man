@@ -304,6 +304,18 @@ describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", 
     expect(status.incompleteSince ?? null).toBeNull();
   });
 
+  it("a runner first heard from on 2.x does not make the runs before that complete (Dougal, round 3)", async () => {
+    const appCo = await company("App Co");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const runner = await seedRunner(appCo, "2.4.4");
+    await recordHistory(runner.id, [{ major: 2, at: "2026-12-03T00:00:00Z" }]); // nothing recorded before 2.x
+    const [agent] = await t.db.insert(agents).values({ companyId: appCo, name: "Freddy", role: "worker", agentKind: "opencode", fundingSourceId: ollama.id } as never).returning();
+    const before = new Date("2026-12-02T10:00:00Z"); // version not known
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: agent!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: before }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    expect((await statusAt(ollama.id, "2026-12-05T12:00:00Z")).incompleteSince).toBe(before.toISOString());
+  });
+
   it("judges each company's runs by its own runner on a source shared across companies", async () => {
     const appCo = await company("App Co");
     const otherCo = await company("Other Co");

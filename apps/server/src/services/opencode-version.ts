@@ -6,11 +6,11 @@
 //
 // The history is a `settings` row per runner: an append-only list of version transitions, newest last, bounded at
 // MAX_TRANSITIONS. No migration: `settings` is a key/value jsonb table. A run is paired with the transition in force when
-// it started, capped at the end of what the history covers; when it predates the history the oldest known version is
-// used, so an old run is never guessed complete.
-import { eq, like } from "drizzle-orm";
+// it started; a run that predates the history is "not known" (0), so an old run is never guessed complete.
+// A deleted runner's row stays (at most MAX_TRANSITIONS steps, about 1 KB); nothing in the server deletes runners today.
+import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { runners, settings } from "../db/schema.js";
+import { settings } from "../db/schema.js";
 
 /** One step of a runner's OpenCode version history: a whole major version from `at` on. */
 export type OpencodeTransition = { major: number; at: string };
@@ -54,30 +54,18 @@ export async function recordOpencodeMajor(db: Db, runnerId: string, major: numbe
 }
 
 /**
- * The major version in force for a runner at `at`, from its history. The oldest known version covers anything before
- * the history begins. A history with no step at or before `at` reads its oldest step, but a step after `at` (a known
- * 2.x runner that has only just been rebuilt) does not make an earlier run complete: a run with no known 1.x/2.x before
- * it (an empty history) is "not known" (0), so it reads low.
+ * The major version in force for a runner at `at`, from its history. A run before the first recorded step (or with an
+ * empty history) is "not known" (0), so it reads low: a step after `at` (a runner first heard from on 2.x) never makes
+ * an earlier run complete.
  */
 export function majorAt(history: readonly OpencodeTransition[], at: Date): number {
   if (!history.length) return 0;
   const t = at.getTime();
   let current: OpencodeTransition = history[0]!;
-  if (t < Date.parse(current.at)) return current.major; // before the first known version: read the oldest
+  if (t < Date.parse(current.at)) return 0; // before the first known version: not known
   for (const step of history) {
     if (Date.parse(step.at) <= t) current = step;
     else break;
   }
   return current.major;
-}
-
-/** Prunes the version history of runners that no longer exist, so a deleted company leaves nothing behind. */
-export async function pruneOpencodeHistories(db: Db): Promise<number> {
-  const rows = await db.select({ key: settings.key }).from(settings).where(like(settings.key, "opencode-version-log:%"));
-  if (!rows.length) return 0;
-  const live = new Set((await db.select({ id: runners.id }).from(runners)).map((r) => r.id));
-  const stale = rows.map((r) => r.key).filter((k) => !live.has(k.slice("opencode-version-log:".length)));
-  if (!stale.length) return 0;
-  for (const k of stale) await db.delete(settings).where(eq(settings.key, k));
-  return stale.length;
 }
