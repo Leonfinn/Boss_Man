@@ -326,6 +326,24 @@ run 0 "a web change at the gate (again, for the build)" env BOSSMAN_MERGE_CHECK=
 # A hand run (no whole-repo tests) still builds after the slot, as before.
 run 0 "a hand run of a web change builds once" env
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "hand run: web built not exactly once: $(cat "$LOG")"
+# BOS-4138: a site change runs the command gate over the changed files (a site .md runs no related test, so the step itself is
+# what reads a guide page or a shared block); the website's own gate test is left to the merge gate on a hand run.
+g checkout -q -B sitegate1 origin/main; commit apps/site/src/guides/install-on-linux.md
+run 0 "a site change runs the command gate on the changed file" env
+logged "node apps/site/scripts/commands.mjs --changed=A	apps/site/src/guides/install-on-linux.md" "site change gate step"
+notlogged "test/commands-site-gate.test.ts" "hand run leaves the whole-repo gate test out"
+# A change to a site guide's shared block (a .md, not a .ts, so no related test) still runs the site's publish-gate test at
+# the gate: it reads the repo (build.mjs) and builds the site, so the gate runs it as a whole-repo test of apps/site.
+g checkout -q -B sitegate2 origin/main; commit apps/site/src/guides/_shared/install/get-the-files.md
+run 0 "a guide change at the gate runs the website's own publish-gate test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/site exec vitest run test/commands-site-gate.test.ts" "site gate test on a guide change"
+notlogged "test/layout.test.ts" "site gate: an unrelated site test stays out"
+# A site change that is not a shared guide block does not add the site's whole-repo test on top of its related ones.
+g checkout -q -B sitegate3 origin/main; commit apps/site/src/pages/index.html
+run 0 "plain site change at the gate" env BOSSMAN_MERGE_CHECK=1
+notlogged "test/commands-site-gate.test.ts" "site gate test only for a shared guide block"
+# Back to the web-change branch: the cases below expect its whole-repo tests.
+g checkout -q wr2
 # A failing whole-repo test fails the check.
 run 1 "a failing whole-repo test fails the gate" env BOSSMAN_MERGE_CHECK=1 FAIL_ON=inventory.test
 grep -q "^FAIL  whole-repo tests (apps/web" "$t/out" || fail "no FAIL line: $(cat "$t/out")"

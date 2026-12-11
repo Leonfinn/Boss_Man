@@ -173,6 +173,8 @@ fi
 #   - it renders the built app in a browser (apps/web only): the file uses real-page, playwright or chromium.
 # Without that, main went red at our gate five times (BOS-1733) on tests that reach the code without importing it.
 # A hand run does not run them (up to about 100 files); CHECK_QUICK_WHOLE_REPO=1 runs them anyway.
+# BOS-4138: apps/site is not in the package list these loops use. Its one whole-repo test (the website's own publish gate)
+# builds the site, so it runs only when a shared guide block changes, not on every site change beside the related tests.
 whole_repo_read='readFileSync|readdirSync|readFile\(|readdir\(|statSync|existsSync|git ls-files'
 # BOS-3360: vitest runs from the package folder, so a read of a literal relative path ("src", "./x", "../web/src") finds the repo
 # too. The server's phone-approve-writers.test.ts (the decision-card writers guard) reads "src" that way and was never picked, so
@@ -268,11 +270,17 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   return 0
 }
 
+# The changed-file status list, for a step that needs to know which kind of change a path is (BOS-4138: a guide's shared
+# block, a doc). It is the same diff as $changed, with git's status letter (A, M, D, R...).
+changed_status() { git diff --name-status "$base"...HEAD; }
+
 # Packages with changed files; a change to the root config (lockfile, tsconfig, package.json) or to shared code touches all of them.
 pkgs=()
 for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
   has "^$d/" && pkgs+=("$d")
 done
+# A site change beside a shared one (BOS-4138): the shared change runs every package, and the site's own tests beside it.
+has '^packages/shared/' && has '^apps/site/' && pkgs+=(apps/site)
 if has '^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.json)$' || has '^packages/shared/'; then
   pkgs=(apps/launcher apps/runner apps/server apps/web packages/shared)
 fi
@@ -341,9 +349,10 @@ fi
   # every branch (it takes well under a second), since a clash can come from main even when the branch touched no doc.
   step "docs numbers are unique" node scripts/check-doc-numbers.mjs "$base"
   # BOS-4138: a copyable command in README or an install guide must work as pasted (no placeholder the reader fills in that
-  # breaks the shell). Offline and fast (it reads only those files, no build); the built site's own placeholders are checked
-  # by the apps/site tests and, every URL too, by publish-site.sh. A website change runs it because the guides feed the site.
-  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then step "install commands have no placeholder" node apps/site/scripts/commands.mjs --repo-only; fi
+  # breaks the shell). The site part builds the site into a temp folder and reads the BUILT pages the changed files feed (a
+  # guide or a shared block), so a change to a guide's shared block is caught even though it runs no related test. All of it
+  # is offline; every URL and release file is checked live by publish-site.sh before it deploys.
+  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then step "install commands have no placeholder" node apps/site/scripts/commands.mjs "--changed=$(changed_status)"; fi
   # BOS-2732: the branch must not add proof files (core dumps, logs, scratch folders, screenshots and recordings outside docs/
   # and the shipped image folders). Files main already has are never flagged. Runs on every branch; it reads only added paths.
   step "no added proof files" node scripts/check-proof-files.mjs "$base"
@@ -608,6 +617,10 @@ without_ran() { # without_ran <package dir> <files>: sets kept (the files no ear
   left_out=$(($(grep -c . <<<"$2" || true) - $(grep -c . <<<"$kept" || true)))
 }
 kept="" left_out=0
+# BOS-4138: a shared guide block (a .md) runs no related test, so this is what puts the website's own gate test in the slot
+# (set outside the phase check, so the heavy phase, in its own process, sees it).
+site_block_guide=0
+if has '^apps/site/src/guides/_shared/'; then site_block_guide=1; fi
 
 if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # Runs inside the check slot (started by check-all.sh below): exits non-zero when a step failed, with no summary line.
@@ -669,6 +682,8 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # its setup files apply). Named files, so vitest-guard accepts it inside the slot.
   if whole_repo_on; then
     # BOS-1789: every package is looked at, not only the touched ones: a test that reads a touched package runs too.
+    # BOS-4138: apps/site only when a shared guide block changed (its .md runs no related test, and its own test builds the
+    # real site, which would otherwise run on every site change three times over beside the related ones).
     for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
       [ "${#pkgs[@]}" -gt 0 ] || [ -n "$wr_outside" ] || break
       files="$(whole_repo_tests "$d" "${pkgs[@]}")"
@@ -687,6 +702,10 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     done
   fi
+  # BOS-4138: a shared guide block is a .md, so no related test picks it; the site's own gate test builds the real site and
+  # fails when a block a page pulls in carries a command the reader would fill in. It also runs in a hand run (in the
+  # slot): the step is the same and a hand edit of a shared block is where a broken command is most likely.
+  if [ "$site_block_guide" -eq 1 ]; then step "the website's own publish gate (a shared guide block changed)" pnpm --filter @boss-man/site exec vitest run test/commands-site-gate.test.ts; fi
   return "$failed"
 fi
 
@@ -715,6 +734,8 @@ for d in "${pkgs[@]}" apps/site; do
     fi
   else need_slot=1; fi
 done
+# BOS-4138: a shared guide block (a .md) runs no related test, so this is what puts the website's own gate test in the slot.
+[ "$site_block_guide" -eq 0 ] || need_slot=1
 # BOS-2386: name each test picked for a removed string, and the string that picked it; they run in the slot.
 if [ -n "$removed_tests" ] || [ -n "$removed_notes" ]; then
   echo "INFO  tests that name a string the branch removed or renamed: $(grep -c . <<<"$removed_tests") to run"
@@ -735,6 +756,7 @@ if [ "$need_slot" -eq 0 ] && [ -n "$wr_outside" ] && whole_repo_on; then
   for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
     [ -z "$(whole_repo_tests "$d")" ] || { need_slot=1; break; }
   done
+  [ "$need_slot" -eq 1 ] || [ -z "$(whole_repo_tests apps/site)" ] || need_slot=1
 fi
 # A fresh tree has no packages (BOS-952): the server-owned check queue runs this script in a new detached worktree, and
 # typecheck, vitest and the web build then fail with "tsc: not found". Install them first, here before the slot wait so
