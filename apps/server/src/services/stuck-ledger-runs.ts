@@ -87,6 +87,16 @@ function causeOf(w: { statusReason: string; agentId: string }): string {
   return w.statusReason === HELD_AGENT ? `busy-agent:${w.agentId}` : w.statusReason.replace(/\d+/g, "#").slice(0, 120);
 }
 const isUpdateHold = (statusReason: string) => /update|wrap-up/i.test(statusReason);
+
+/**
+ * BOS-4048: the hold a wake sits in now, not the one stored when the expectation row started. A wake held "busy" can be moved
+ * to another hold by the scheduler, so the row's stored reason goes stale; the live row is the truth. Falls back to the stored
+ * reason only when the wake row is gone (or the subject is not a wake id).
+ */
+async function liveStatusReason(db: Db, row: { subject: string; subjectRef: unknown }): Promise<string | undefined> {
+  const [w] = UUID.test(row.subject) ? await db.select({ statusReason: wakes.statusReason }).from(wakes).where(eq(wakes.id, row.subject)) : [];
+  return w ? (w.statusReason ?? undefined) : ((row.subjectRef as Partial<HeldRef>).statusReason || undefined);
+}
 /** BOS-3714 / BOS-3937: the `knownCause` label written when an active update hold explains a held wake. */
 const UPDATE_KNOWN_CAUSE = "an update is in progress, inside its own end time";
 /** BOS-3714: how often a busy agent's or used-up account's held wake is looked at again when its cause gives no end of its own. */
@@ -310,15 +320,18 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       return null;
     },
     async fixer(db, row) {
-      const ref = row.subjectRef as Partial<HeldRef>;
-      return ref.statusReason && isUpdateHold(ref.statusReason) ? infraId(db, row.companyId) : null;
+      // BOS-4048: route to infra only when the wake is held by an update hold now, not the one it was first seen in.
+      const reason = await liveStatusReason(db, row);
+      return reason && isUpdateHold(reason) ? infraId(db, row.companyId) : null;
     },
     blocksOwner: async () => false,
     faultKey: (row) => `wake-held-long:${(row.subjectRef as Partial<HeldRef>).cause ?? "unknown"}`,
     // A fault already open for the same update hold takes this one in (evidence added, nobody woken).
     async joinKey(db, row) {
       const ref = row.subjectRef as Partial<HeldRef>;
-      if (!ref.statusReason || (!isUpdateHold(ref.statusReason) && ref.wakeReason === CHAT_WAKE)) return null;
+      // BOS-4048: join an update-wait fault only when the wake is held by an update hold now, not the stored reason.
+      const reason = await liveStatusReason(db, row);
+      if (!reason || (!isUpdateHold(reason) && ref.wakeReason === CHAT_WAKE)) return null;
       const [open] = await db
         .select({ key: sql<string>`${decisions.context}->'fault'->>'key'` })
         .from(decisions)
@@ -332,8 +345,8 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const who = ref.agentId ? (await agentFacts(db, ref.agentId))?.name : null;
       // BOS-4001: the hold as it stands now. The reason stored when the row started can be hours old (a wake held "busy" that
       // the scheduler has since moved to another hold), and a card must not name a cause that no longer holds it.
-      const [now] = UUID.test(row.subject) ? await db.select({ statusReason: wakes.statusReason }).from(wakes).where(eq(wakes.id, row.subject)) : [];
-      return `A wake for ${who ?? "an agent"} (${ref.wakeReason ?? "a wake"}${ref.ticketId ? ` on ${await titleOf(db, ref.ticketId)}` : ""}) has been held since ${hhmm(row.startedAt)}: ${now?.statusReason ?? ref.statusReason ?? "no reason recorded"}.`;
+      const reason = await liveStatusReason(db, row);
+      return `A wake for ${who ?? "an agent"} (${ref.wakeReason ?? "a wake"}${ref.ticketId ? ` on ${await titleOf(db, ref.ticketId)}` : ""}) has been held since ${hhmm(row.startedAt)}: ${reason ?? "no reason recorded"}.`;
     },
     ticketOf: async () => null,
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
@@ -346,7 +359,9 @@ export const RUN_RULES: Record<RunKind, ExpectRule> = {
       const fixer = await agentFacts(db, fixerId);
       const [newest] = fixer ? await db.select({ startedAt: runs.startedAt }).from(runs).where(and(eq(runs.agentId, fixer.id), gte(runs.startedAt, row.startedAt))).orderBy(desc(runs.startedAt)).limit(1) : [];
       const claim = actionClaim({ who: fixer?.name ?? "The CEO", raisedAt: now, run: newest && fixer ? { agent: fixer.name, startedAt: newest.startedAt } : null });
-      const text = `Boss Man: your message to ${agent?.name ?? "the agent"} has been held since ${hhmm(row.startedAt)} (${ref.statusReason ?? "no reason recorded"}), so it has not been read yet. ${claim.text}`;
+      // BOS-4048: the status line names the hold as it stands now, matching words(), not the one stored when the row started.
+      const reason = await liveStatusReason(db, row);
+      const text = `Boss Man: your message to ${agent?.name ?? "the agent"} has been held since ${hhmm(row.startedAt)} (${reason ?? "no reason recorded"}), so it has not been read yet. ${claim.text}`;
       await db.insert(ownerChatMessages).values({ companyId: row.companyId, agentId: ref.agentId, role: "system", text });
     },
   },
