@@ -343,7 +343,7 @@ function TeamRecord({ companyId }: { companyId: string }) {
         rows.length === 0 ? (
           <p className="muted">No agents yet.</p>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Team record">
             <table data-testid="team-record">
               <thead>
                 <tr>

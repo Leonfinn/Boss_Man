@@ -35,7 +35,8 @@ async function setup() {
 describe("merge line: background lane goes last (BOS-1403)", () => {
   it("priorities: broken-main/urgent 0, ordinary 1, lane 2", () => {
     expect(checkPriority({ urgent: true, background: true })).toBe(0);
-    expect(checkPriority({ title: "Arch fix 3: x", background: true })).toBe(0);
+    // BOS-3569 rule E: an "Arch fix" title no longer lifts a ticket out of its lane.
+    expect(checkPriority({ title: "Arch fix 3: x", background: true })).toBe(2);
     expect(checkPriority({ title: "Add a button" })).toBe(1);
     expect(checkPriority({ title: "Tests for x (Background lane)", background: true })).toBe(2);
     expect(isBackgroundLaneTitle("Background Developer")).toBe(true);

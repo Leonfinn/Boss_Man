@@ -70,7 +70,7 @@ From: [Install Boss Man](/guides/install-boss-man) and [Add-ons](/guides/add-ons
 
 ### The runner says Offline or Not started, or never says Connected.
 
-Open **Settings > Server and runner** and find **Runner**.
+Open **Settings → Server and runner** and find **Runner**.
 
 1. If it says **Not started**, choose **Start runner**. It can take up to a minute.
 2. If an error shows under the runner, Boss Man could not start it. On an image install, check that `launcher` is in the container list (see the top of this page); if it is missing, read the updater's log as in "The server does not start" above. On a build-from-source install, check that `BOSSMAN_DOCKER_GID` in `.env` matches the output of `stat -c %g /var/run/docker.sock`, then run `docker compose up -d`.
@@ -91,7 +91,7 @@ From: [Your first company and task](/guides/first-company-and-ticket).
 
 This fix is for a build-from-source install. On an image install, runner add-ons are not available yet: the published runner image has none, and this install cannot build its own (see [Add-ons](/guides/add-ons#runner-add-ons-extra-tools-for-agents)).
 
-Check **Settings > Server and runner > Runner > Add-ons**. For Not installed, tick the add-on there, press **Save add-ons**, then press **Build and update runners** in Settings > Server and runner > Updates. Skills that need an add-on are left out of agents' runs until it says Working.
+Check **Settings → Server and runner → Runner → Add-ons**. For Not installed, tick the add-on there, press **Save add-ons**, then press **Build and update runners** in Settings → Server and runner → Updates. Skills that need an add-on are left out of agents' runs until it says Working.
 
 If the boxes are locked and say **Can't tell which add-ons are on yet**, the runner is offline and nothing has been built or saved yet. Wait for the runner to connect; the boxes then unlock. Saving before that could drop add-ons you set in `.env`.
 
@@ -113,7 +113,7 @@ From: [Agents and models](/guides/agents-and-models).
 
 ### OpenCode agents on Synthetic stop starting, and I got "Routine work paused".
 
-The plan's weekly credits reached your hold level (95% unless you changed it). Chats, reviews and Infinite-mode agents still run, and so do urgent tickets until the limit. Routine work starts again by itself once credits come back (2% at a time). If your Synthetic account has paid top-up credit, open **Settings > Funding** and set **I have top-up credit** on the plan's card to **Keep all work running on top-up credit**. To pause later instead, raise **Hold routine work at**.
+The plan's weekly credits reached your hold level (95% unless you changed it). Chats, reviews and Infinite-mode agents still run, and so do urgent tickets until the limit. Routine work starts again by itself once credits come back (2% at a time). If your Synthetic account has paid top-up credit, open **Settings → Funding** and set **I have top-up credit** on the plan's card to **Keep all work running on top-up credit**. To pause later instead, raise **Hold routine work at**.
 
 From: [Agents and models](/guides/agents-and-models).
 
@@ -125,13 +125,13 @@ From: [Agents and models](/guides/agents-and-models).
 
 ### I gave the CEO a ticket and nothing happens.
 
-Open **Agents** and check the agent is not paused. Then check that **Settings > Server and runner** says the runner is **Connected**. When it works, a run shows under **Activity > Runs** in the sidebar within a minute or two.
+Open **Agents** and check the agent is not paused. Then check that **Settings → Server and runner** says the runner is **Connected**. When it works, a run shows under **Activity → Runs** in the sidebar within a minute or two.
 
 From: [Your first company and task](/guides/first-company-and-ticket).
 
 ### Nothing starts in any company.
 
-Look at the top of the page. A banner shows if all work is stopped, if agents were asked to wrap up, or if an update is pending. "All work is stopped" means someone chose **Stop all work**: choose **Resume** on the banner. Also check **Settings > Team and CEO** in case the company is paused.
+Look at the top of the page. A banner shows if all work is stopped, if agents were asked to wrap up, or if an update is pending. "All work is stopped" means someone chose **Stop all work**: choose **Resume** on the banner. Also check **Settings → Team and CEO** in case the company is paused.
 
 From: [Stopping work](/guides/stopping-work#if-something-goes-wrong).
 
@@ -219,7 +219,7 @@ From: [Phone notifications](/guides/phone-notifications).
 
 ### Some notifications never reach my phone.
 
-Check **Notifications > How you're told**. During **Quiet hours**, pages and asks become flags, which do not go to your phone. **Per agent, per hour** turns an agent's flags and pages into notes after 6 in an hour. **Send to my phone** sets what reaches your phone: **Urgent only** (the default) or **All decisions**.
+Check **Notifications → How you're told**. During **Quiet hours**, pages and asks become flags, which do not go to your phone. **Per agent, per hour** turns an agent's flags and pages into notes after 6 in an hour. **Send to my phone** sets what reaches your phone: **Urgent only** (the default) or **All decisions**.
 
 From: [Phone notifications](/guides/phone-notifications).
 
@@ -241,7 +241,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 On an image install there is no separate runner update: a working runner moves to the new release the next time it restarts. The rest of this entry is for a build-from-source install.
 
-Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings > Server and runner > Updates**.
+Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings → Server and runner → Updates**.
 
 1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, new work starts again 90 minutes after the update began, and the swap waits for each company to go quiet.
 2. To get agents to stop sooner, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To stop the update, choose **Cancel the runner update**.
@@ -273,7 +273,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 **What to check first.** Run `docker system df`. On a build-from-source install, also run `df -h $B`. An image install keeps everything in Docker volumes, so `docker system df` covers it. Building runner images also uses space, so look at these figures before you remove anything.
 
-**What Boss Man shows.** With the host deployer set up, **Settings > Server and runner > Updates** has a **Server health** card, read once a day. It shows Docker's four parts, each with its change over 7 days and how much can be freed:
+**What Boss Man shows.** With the host deployer set up, **Settings → Server and runner → Updates** has a **Server health** card, read once a day. It shows Docker's four parts, each with its change over 7 days and how much can be freed:
 
 - **Images**
 - **Rebuild leftovers** (pieces kept to speed up building an update, safe to clear)
@@ -284,7 +284,7 @@ Above them, **Where the … used goes** adds the runner's folders on the disk ou
 
 **When the disk fills fast.** The daily warning on **Decisions** names the part that grew most, for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed". The last figure is for the whole part, not only this week's growth.
 
-**What Boss Man does about runner workspaces.** **Settings > Server and runner > Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings > Server and runner > Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher.
+**What Boss Man does about runner workspaces.** **Settings → Server and runner → Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings → Server and runner → Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher.
 
 Boss Man also clears the workspaces of tickets that finished more than 7 days ago. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
 

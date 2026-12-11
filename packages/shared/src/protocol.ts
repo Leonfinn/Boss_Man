@@ -149,7 +149,10 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     /** BOS-3455: the size of each folder the runner keeps on the host's disk, whole (not only ticket workspaces), and whether the
      * folder is a Docker volume (then `docker system df` already counts it) or a plain host folder (then nothing else does).
      * Measured every few hours, not every pass; absent from an older runner. */
-    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean() })).max(8).optional(),
+    /** BOS-3603: `insideKey` names the folder in this list that holds this one on the runner's disk (OpenCode's history under the runner's
+     * working data, when the agents' home is set there), so its bytes are already in that folder's figure. Absent: not inside another one,
+     * or an older runner that does not say. */
+    folders: z.array(z.object({ key: z.enum(FOLDER_KEYS), bytes: z.number().nonnegative(), inDockerVolume: z.boolean(), insideKey: z.enum(FOLDER_KEYS).optional() })).max(8).optional(),
     /** True when the runner is holding new runs and checks for lack of space. */
     holding: z.boolean().optional(),
     /** Releases that failed since this runner started and haven't worked since, so a failing release can't hide in a log line (BOS-3062). */
@@ -437,18 +440,36 @@ export const TOOLCHAIN_NOT_COMPARED = ["chromium"] as const;
  */
 export const TOOLCHAIN_ONE_WAY = ["playwright"] as const;
 
+/**
+ * BOS-4073: tools compared by major version only. `FROM node:22-bookworm-slim` floats across Node 22 minor/patch releases
+ * (and GitHub CI uses `node-version: 22`), so a routine `docker build --pull` during "Build and update runners" can bump
+ * the runner from e.g. 22.23.x to 22.24.0 while existing check workers stay on 22.23.x. Comparing only the major number
+ * keeps workers working across compatible minor/patch updates while still flagging a major upgrade (e.g. 20 vs 22).
+ */
+export const TOOLCHAIN_MAJOR_ONLY = ["node"] as const;
+
+/** The version value compared and hashed for one tool: major number for TOOLCHAIN_MAJOR_ONLY, full version otherwise. */
+export function toolCompareVersion(name: string, version: string): string {
+  if ((TOOLCHAIN_MAJOR_ONLY as readonly string[]).includes(name)) return version.split(".")[0] ?? version;
+  return version;
+}
+
 /** One-way tools the runner has and the worker lacks, in the owner's words. Empty when the worker has all it needs. */
 export function toolchainMissing(worker: Record<string, string>, runner: Record<string, string>): string[] {
   return TOOLCHAIN_ONE_WAY.filter((n) => runner[n] && !worker[n]).map((n) => `${n} missing here, ${runner[n]} on your runner`);
 }
 
-/** In the owner's words, which compared tools differ between a worker and the runner ("Node 22.11 here, 22.12 on your runner"). Empty when none. */
+/** In the owner's words, which compared tools differ between a worker and the runner ("node 20.19.0 here, 22.24.0 on your runner"). Empty when none. */
 export function toolchainDifferences(worker: Record<string, string>, runner: Record<string, string>): string[] {
   const out: string[] = [];
   for (const name of [...new Set([...Object.keys(worker), ...Object.keys(runner)])].sort()) {
     if ((TOOLCHAIN_NOT_COMPARED as readonly string[]).includes(name)) continue;
     if ((TOOLCHAIN_ONE_WAY as readonly string[]).includes(name)) continue;
-    if (worker[name] !== runner[name]) out.push(`${name} ${worker[name] ?? "missing"} here, ${runner[name] ?? "missing"} on your runner`);
+    const wv = worker[name];
+    const rv = runner[name];
+    if (wv === rv) continue;
+    if (wv !== undefined && rv !== undefined && toolCompareVersion(name, wv) === toolCompareVersion(name, rv)) continue;
+    out.push(`${name} ${wv ?? "missing"} here, ${rv ?? "missing"} on your runner`);
   }
   return out;
 }

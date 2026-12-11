@@ -32,6 +32,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { LiveWorkMark } from "../components/LiveWorkMark";
 import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
@@ -894,12 +895,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         </span>
       )}
-      {!!t.working?.length && (
-        <span className="working" role="status">
-          <span className="pulse-dot" aria-hidden="true" />
-          {t.working.join(" and ")}
-        </span>
-      )}
+      <LiveWorkMark variant="card" liveCount={t.working?.length ?? 0} label={t.working?.join(" and ") ?? ""} />
       <div className="row">
         <span className="who" title={who ? `${who.name} (${who.agentKind})` : undefined}>
           {who && <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -142,6 +142,28 @@ describe("modelFitProblem (BOS-477)", () => {
     expect(modelFitProblem("codex", "openai", "gpt-5")).toBeNull();
     expect(modelFitProblem("codex", "openai", "o3")).toBeNull();
     expect(modelFitProblem("opencode", "bedrock", "us.anthropic.claude-sonnet-4")).toBeNull();
+  });
+});
+
+describe("sourceServesModel (BOS-3609)", () => {
+  it("a Claude subscription never serves a non-Claude model, so it is never booked to or switched onto", () => {
+    const claudeMax = { provider: "anthropic" };
+    expect(sourceServesModel("opencode", claudeMax, "ollama-cloud/kimi-k3.1-pro")).toBe(false);
+    expect(sourceServesModel("opencode", claudeMax, "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(sourceServesModel("opencode", claudeMax, "gpt-5")).toBe(false);
+    // A Claude model is served, in any harness.
+    expect(sourceServesModel("opencode", claudeMax, "claude-sonnet-4-5")).toBe(true);
+    expect(sourceServesModel("claude", claudeMax, "opus")).toBe(true);
+  });
+
+  it("the Ollama account serves the kimi run the Claude card wrongly listed", () => {
+    expect(sourceServesModel("opencode", { provider: "ollama" }, "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+  });
+
+  it("is generic: it is the same rule modelFitProblem uses, for every provider", () => {
+    for (const provider of FUNDING_PROVIDERS) {
+      expect(sourceServesModel("opencode", { provider }, "claude-sonnet-4-5")).toBe(modelFitProblem("opencode", provider, "claude-sonnet-4-5") === null);
+    }
   });
 });
 
