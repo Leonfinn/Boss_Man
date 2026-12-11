@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { freemem } from "node:os";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { checkThreads } from "../../scripts/check-threads.mjs";
 import { guardVitest } from "../../scripts/vitest-guard.mjs";
+import { splitTestFiles } from "./test/process-sharing.js";
 import StaggerSequencer from "./test/stagger-sequencer.js";
 
 // Keeps whole-suite runs at the merge gate for agent sessions; see scripts/vitest-guard.mjs.
@@ -46,12 +48,38 @@ function workers() {
   return Math.max(1, Math.min(cap, Math.floor((free / GB - 1.6) / 0.9)));
 }
 
+// A shared worker keeps what its files leave behind (BOS-3923, 7 Dec: 542 shared files in 2 workers passed the check's 6.8 GB
+// ceiling), so the shared files go in groups of 30 (BOSSMAN_TEST_SHARE_CHUNK), each its own vitest project: 542 files in groups of 30
+// with 4 workers peaked at 5.2 GB; one group of 542 with 2 workers was stopped at 6.9 GB.
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+const split = process.env.BOSSMAN_TEST_SHARE_PROCESS === "1" ? splitTestFiles(fileURLToPath(new URL(".", import.meta.url))) : undefined;
+
 export default defineConfig({
   test: {
     // Each test file opens its own in-process Postgres; scrypt hashing is deliberately slow.
     testTimeout: 30_000,
     hookTimeout: 30_000,
     maxWorkers: workers(),
+    // BOS-3923: BOSSMAN_TEST_SHARE_PROCESS=1 (set by check-quick.sh and check-all.sh unless the caller sets it) lets the test
+    // files that test/process-sharing.ts calls safe share a worker's process (vitest `isolate: false`), so each stops paying for
+    // loading the server modules again; the other files keep one process each. Anything else (a hand run, =0): every file gets
+    // a fresh process, as before.
+    ...(split
+      ? {
+          projects: [
+            ...chunks(split.shared, Number(process.env.BOSSMAN_TEST_SHARE_CHUNK) >= 1 ? Math.floor(Number(process.env.BOSSMAN_TEST_SHARE_CHUNK)) : 30).map((include, i) => ({
+              extends: true as const,
+              test: { name: `shared-${i + 1}`, include, isolate: false },
+            })),
+            { extends: true as const, test: { name: "isolated", include: split.isolated } },
+          ],
+        }
+      : {}),
     // Don't start the four biggest files together (BOS-2220); see test/stagger-sequencer.ts.
     sequence: { sequencer: StaggerSequencer },
     globalSetup: ["test/global-setup.ts"],

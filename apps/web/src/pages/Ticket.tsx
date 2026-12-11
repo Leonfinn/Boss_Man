@@ -487,13 +487,18 @@ const inText = (ms: number) => (ms <= 0 ? "Due now" : ms < 3_600_000 ? `In ${Mat
 const localInput = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 
 const PROPS_KEY = "bossman.ticket.workCollapsed";
-/** The remembered choice; with none, phones and narrow tablets (just above the stacking width) start collapsed. */
+/**
+ * The remembered choice; with none, the Work panel starts folded where the room is short (BOS-3845): phones and
+ * narrow tablets (just above the stacking width) folded as before, and now the owner's 724px-tall screen, where an
+ * open panel would crowd the reply box and approve controls below the fold. Its heading then shows status and
+ * assignee (.props-glance in styles.css), so a short laptop loses nothing.
+ */
 const readPropsCollapsed = () => {
   try {
     const saved = localStorage.getItem(PROPS_KEY);
     if (saved !== null) return saved === "1";
   } catch {}
-  return window.innerWidth <= 640 || (window.innerWidth > 900 && window.innerWidth < 1100);
+  return window.innerWidth <= 640 || (window.innerWidth > 900 && window.innerWidth < 1100) || window.innerHeight <= 724;
 };
 
 export function Ticket({ id, companies }: { id: string; companies: Company[] }) {
@@ -907,16 +912,21 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   );
   return (
     <>
-      <header className="page-head">
+      <header className="page-head ticket-head">
         <div>
           <p className="label">
             <a href={`#/board/${t.projectId}`}>{t.project}</a> · task{t.ref && <span className="mono"> · {t.ref}</span>}
           </p>
           <h1>{t.title}</h1>
-        </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap", justifyContent: "flex-end" }}>
-          <TicketDownloadButton t={t} />
-          <CopyLinkButton />
+          {/* A short screen (BOS-3845): Download and Copy link fold into one line under the title, so the title stays
+              one line and the reply box and approve controls keep their place above the fold. */}
+          <details className="more-options ticket-head-more">
+            <summary>Download or copy a link</summary>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
+              <TicketDownloadButton t={t} />
+              <CopyLinkButton />
+            </div>
+          </details>
         </div>
       </header>
 
@@ -963,10 +973,9 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
 
       <div className={`ticket-layout${propsCollapsed ? " props-collapsed" : ""}`}>
         <div className="ticket-main">
-          <TicketOpenCards ticketId={t.id} />
-          <TicketRecord ticketId={t.id} />
-          <TicketChecks ticketId={t.id} />
-          <TicketStateHistory ticketId={t.id} />
+          {/* The order is what the owner does first (BOS-3845): the approval, the description, any pending decision
+              box and the reply box come before the record cards, so on a short screen the things they came to do
+              sit above the fold. */}
           <section className="card" aria-labelledby="desc-h" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <h2 id="desc-h" style={{ fontSize: 17, fontWeight: 600 }}>
@@ -1288,8 +1297,14 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             </p>
           )}
 
+          {/* The pending decision box stays above the conversation (BOS-1159): it is the owner's main action
+              on a ticket that waits on a card, and a long feed must not push it out of sight. */}
+          <TicketOpenCards ticketId={t.id} />
           <ScrumMasterLog companyId={t.companyId} ticketId={t.id} folded />
           <TicketActivity ticketId={t.id} companyId={t.companyId} assignee={t.assignee} assigneeId={t.assigneeAgentId} agents={agents} reviews={reviews} ticketNumber={t.number} prefix={t.ref?.replace(/-[0-9]+$/, "") ?? null} />
+          <TicketRecord ticketId={t.id} />
+          <TicketChecks ticketId={t.id} />
+          <TicketStateHistory ticketId={t.id} />
         </div>
 
         <aside className="card ticket-props" aria-label="Properties">

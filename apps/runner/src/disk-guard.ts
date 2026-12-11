@@ -52,7 +52,7 @@ export function classify(space: DiskSpace, levels: DiskLevels): DiskState {
 }
 
 export const holdReason = (freeBytes: number) =>
-  `Runner disk almost full: ${Math.floor(freeBytes / MB)} MB free; free space and it restarts on its own.`;
+  `The runner's disk is almost full (${Math.floor(freeBytes / MB)} MB left), so new work waits. Free up space on the host (Settings → Server and runner shows what uses it). Work starts again by itself.`;
 
 export class DiskGuard {
   private last: DiskSpace | null = null;

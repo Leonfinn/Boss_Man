@@ -79,7 +79,7 @@ cd $B/src && scripts/update-runner.sh
 It builds a new runner image and checks it with networking off. If the check fails, the script says "The safety check failed, so nothing changed: the runners keep running the image they have now", and the runners keep the old image. If the check passes, the script also rebuilds the launcher, the part that starts each company's runner. Then the runners move to the new image:
 
 - **With the host deployer set up** (see below), Boss Man stops starting new runs, lets the current ones finish, and swaps each company's runner when it is idle.
-- **Without the host deployer**, the runners stay on the old image until you start the swap. Open **Settings > Server and runner**, find **Updates**, and choose **Update runners (finish runs first)**.
+- **Without the host deployer**, the runners stay on the old image until you start the swap. Open **Settings → Server and runner**, find **Updates**, and choose **Update runners (finish runs first)**.
 - **If no launcher is running**, the script restarts the runners at once. This cuts off any runs in progress.
 
 Follow the swap in **Updates**, which also has **Cancel the update**. While the swap waits for agents, **Ask agents to wrap up** asks them to save their work and stop sooner (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To undo, run `scripts/update-runner.sh --rollback`.
@@ -91,7 +91,7 @@ With the optional host deployer, you can update from Boss Man. The host deployer
 Once it is set up:
 
 - when the main branch moves, a card on Decisions asks whether to deploy, with **Deploy** and **Not now**
-- **Settings > Server and runner > Updates** shows the same offer (**Review and deploy**, or **Check for updates now** when there is none), and has **Build and update runners** and **Restart the server**
+- **Settings → Server and runner → Updates** shows the same offer (**Review and deploy**, or **Check for updates now** when there is none), and has **Build and update runners** and **Restart the server**
 
 A server deploy updates the server only, never the runners. When an update changes the runners' code, the Deploy card says so, and Boss Man raises a second card later to update the runners. On that Deploy card you can also choose **Deploy, then update runners after the trial**. You can also choose **Build and update runners** yourself.
 
@@ -141,4 +141,4 @@ Run every command as root from `$B/src`. These steps are for a single-server ins
 
 ## Export a company
 
-**Settings > Import and export** downloads a company as `<company>.bossman.zip`, with its wiki and its open or all tickets if you choose. Secret values, logins, runs and costs are never exported. An import always makes a new company, with every agent paused and no secrets.
+**Settings → Import and export** downloads a company as `<company>.bossman.zip`, with its wiki and its open or all tickets if you choose. Secret values, logins, runs and costs are never exported. An import always makes a new company, with every agent paused and no secrets.

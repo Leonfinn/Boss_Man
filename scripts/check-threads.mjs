@@ -7,8 +7,8 @@
 // container may use (CPU affinity and the cgroup's cpu.max quota, so a Docker --cpus limit counts; no hardcoded core
 // counts), capped at DEFAULT_MAX so one check never fills a big host, and never below 1. The slot count is
 // BOSSMAN_CHECK_SLOTS, else the number check-all.sh reads from its proof file, else 1. It is also capped by the cgroup's
-// free memory (limit minus use, minus reclaimable cache) at about 1.2 GB per worker, split across the slots (BOS-1027);
-// with no readable memory limit that cap does not apply.
+// free memory (limit minus use, minus reclaimable cache) at about 1.2 GB per worker, split across the slots starting
+// or still free (slots minus BOSSMAN_CHECK_SLOTS_BUSY, BOS-1027 / BOS-4114); with no readable memory limit that cap does not apply.
 // Run as a script, it prints the number (for the shell scripts).
 import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -70,7 +70,10 @@ export function checkThreads({ env = process.env, cpus = availableParallelism(),
   // BOSSMAN_CHECK_FREE_MEMORY (bytes) stands in for the live reading, so two readings agree (the shell test pins it).
   const pinned = /^\s*\d{1,15}\s*$/.test(env.BOSSMAN_CHECK_FREE_MEMORY ?? "") ? Number(env.BOSSMAN_CHECK_FREE_MEMORY) : undefined;
   const free = pinned ?? cgroupFreeMemory(readFile);
-  const byMemory = free === undefined ? Infinity : Math.floor(free / slots / BYTES_PER_WORKER);
+  // BOS-4114: free memory already excludes checks currently running, so split it only across slots starting or still free.
+  const busy = whole(env.BOSSMAN_CHECK_SLOTS_BUSY) || 0;
+  const remainingSlots = Math.max(1, slots - busy);
+  const byMemory = free === undefined ? Infinity : Math.floor(free / remainingSlots / BYTES_PER_WORKER);
   return Math.max(1, Math.min(byCpu, byMemory));
 }
 

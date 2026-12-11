@@ -17,6 +17,7 @@ import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
+import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -134,7 +135,7 @@ import { softHold } from "./services/deploy-wait-hold.js";
 import { checkGate } from "./services/check-gate.js";
 import { RetroError, retroService } from "./services/retro.js";
 import { workflowService } from "./services/workflow.js";
-import { skillsService } from "./services/skills.js";
+import { SkillError, skillsService } from "./services/skills.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
@@ -1078,6 +1079,8 @@ export async function buildApp(opts: AppOptions) {
     homeCompany: serverCo,
     // BOS-3345: the unreleased review hold and "nothing is running" raise through the stuck-work ledger (built below; resolved per pass).
     detected: (f) => ledger.raiseDetected(f),
+    // BOS-4010: a merge the restart cap held over an hour raises "restart-cap-held" through the ledger.
+    lineFault: (kind, f) => ledger.found(kind, f),
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
@@ -1216,7 +1219,16 @@ export async function buildApp(opts: AppOptions) {
     ended: (companyId, proposalId) => retro.proposalEnded(companyId, proposalId),
     now: opts.now,
   });
-  decisionsSvc.setSkillHook((ctx, companyId, answer, by) => skillProposals.decide(companyId, ctx.proposalId, answer, by));
+  decisionsSvc.setSkillHook(async (ctx, companyId, answer, by) => {
+    try {
+      await skillProposals.decide(companyId, ctx.proposalId, answer, by);
+    } catch (err) {
+      // A refusal the install could not settle (GitHub rate-limiting, a failed lookup, a 5xx): the card reopens, and the owner is
+      // told in words why nothing happened and that Add can be pressed again, not shown an empty "internal error" (BOS-3617).
+      if (err instanceof SkillError) throw new AnswerError(`Nothing was installed. ${err.message} Your answer was not lost: the card is still open, so press it again in a little while.`);
+      throw err;
+    }
+  });
   // A limit or auth failure closes into one card per account (DR-017 B, BOS-469 point 3): the agent's own
   // funding source, or the one the run used when it says so.
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });
@@ -1422,6 +1434,7 @@ export async function buildApp(opts: AppOptions) {
   const mainCi = mainCiService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
+    gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     createTicket: (projectId, input) => work.createTicket(projectId, input),
     // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
     joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
@@ -1485,7 +1498,7 @@ export async function buildApp(opts: AppOptions) {
   const checkQueueSvc = checkQueue(db);
   const mergeQueue = mergeQueueService(db, {
     runningMerges: () => review.runningMerges(),
-    restartCapHeld: (ticketId) => sweeps.heldByRestartCap(ticketId),
+    restartCapHeld: (ticketId) => sweeps.heldByRestartCapSince(ticketId),
     limit: () => checkGate(db).limit(),
     // BOS-1942: where each running check runs, and where a finished merge check ran (read from the job records).
     runningChecks: (companyId) => runningCheckJobs(db, companyId),
@@ -2049,7 +2062,7 @@ export async function buildApp(opts: AppOptions) {
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
       const purposePatch =
         purpose !== undefined
-          ? { purpose, purposeToggles: presetToggles(purpose) }
+          ? { purpose, purposeToggles: { ...presetToggles(purpose), mergeTrain: await checkQueueSvc.train() } } // BOS-3941: the merge train is a server-wide switch a purpose doesn't change, so the stored flag keeps what is really on
           : purposeToggles !== undefined
             ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
             : {};
@@ -2083,7 +2096,7 @@ export async function buildApp(opts: AppOptions) {
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
-      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles), detail: { purpose } });
+      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, await checkQueueSvc.train()), detail: { purpose } });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
@@ -2112,7 +2125,9 @@ export async function buildApp(opts: AppOptions) {
       // Retired agents (R62) only show on the Agents page, so they can't be given new work.
       const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
-      return rows.map((c) => ({ ...c, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
+      const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
+      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.
@@ -2408,6 +2423,20 @@ export async function buildApp(opts: AppOptions) {
     });
 
     owner.get("/api/funding-sources", async () => funding.list());
+
+    /**
+     * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
+     * booked to a source that can't serve their model and where they went. Once the repair has run, it answers with the
+     * report kept on the guard row (the runs it moved, the ones it left, and before/after counts per source). Before
+     * that (or on an install where it has not started yet) it answers with the same list computed live, as a preview,
+     * with the current counts; nothing is written.
+     */
+    owner.get("/api/run-source-repair", async () => {
+      const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RUN_SOURCE_REPAIR_DONE));
+      if (done) return { applied: true, ...(done.value as Record<string, unknown>) };
+      const { rows, stranded } = await findMisBookedRuns(db);
+      return { applied: false, preview: true, moved: rows.length, stranded: stranded.length, runs: rows, left: stranded, before: await sourceCounts(db) };
+    });
 
     // Cost events keep their amounts, but readers use the source's current kind, so a kind change also recounts past spend.
     owner.patch("/api/funding-sources/:id", async (req, reply) => {

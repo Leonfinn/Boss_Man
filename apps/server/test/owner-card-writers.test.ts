@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { checkOwnerSetup } from "../src/services/owner-setup-check.js";
 import { lintLines, outsideSiteKeys, SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
 import { CI_IDENTITY_STEPS, CI_KEEP_EMAILS } from "../src/services/ci-identity-card.js";
+import { WATCH_ALERT_CHANNEL_SKIP, WATCH_ALERT_CHANNEL_STEPS } from "../src/services/self-deploy.js";
 import { TODO_DONE, TODO_FAILED } from "../src/services/decisions.js";
 
 /** The options raiseOwnerTodo builds for a card: a step on an outside site adds "My screen looks different". */
@@ -23,6 +24,14 @@ describe("fixed step lists pass the owner-card check", () => {
     const c = checkOwnerSetup(CI_IDENTITY_STEPS, { options: optionsFor(CI_IDENTITY_STEPS, [CI_KEEP_EMAILS]), mismatchedSites: { github: "2026-11-10T10:00:00Z" }, now, todo: true }, "raise");
     expect(c.hard.length + c.soft.length).toBeGreaterThan(0);
   });
+
+  it("the watch-alert-channel card (BOS-4025) passes both before and after paths.deployer is known", () => {
+    const options = optionsFor(WATCH_ALERT_CHANNEL_STEPS, [WATCH_ALERT_CHANNEL_SKIP]);
+    const generic = checkOwnerSetup(WATCH_ALERT_CHANNEL_STEPS, { options, todo: true }, "raise");
+    expect(lintLines([...generic.hard, ...generic.soft]) || "no findings").toBe("no findings");
+    const filled = checkOwnerSetup(WATCH_ALERT_CHANNEL_STEPS, { values: { "paths.deployer": "/srv/bm/deployer" }, options, todo: true }, "raise");
+    expect(lintLines([...filled.hard, ...filled.soft]) || "no findings").toBe("no findings");
+  });
 });
 
 const SRC = join(__dirname, "..", "src");
@@ -36,7 +45,7 @@ describe("every owner-card writer is listed", () => {
   it("raiseOwnerTodo callers (each checked inside raiseOwnerTodo itself)", () => {
     const callers = Object.fromEntries(all.map((f) => [f.file, count(f.text, /\braiseOwnerTodo\(/g)]).filter(([file, n]) => (n as number) > 0 && file !== "services/decisions.ts"));
     // A new caller needs its steps added to the rows above (or a test that raises its card) before it is listed here.
-    expect(callers).toEqual({ "services/ci-identity-card.ts": 1, "services/self-deploy.ts": 4 });
+    expect(callers).toEqual({ "services/ci-identity-card.ts": 1, "services/self-deploy.ts": 5 });
     // The hand-apply to-do is raised inside decisions.ts (its handSteps come from self-deploy.ts's builder).
     expect(count(all.find((f) => f.file === "services/decisions.ts")!.text, /\braiseOwnerTodo\(db,/g)).toBe(1);
   });
@@ -50,6 +59,7 @@ describe("every owner-card writer is listed", () => {
       "services/self-deploy.ts (deployer-script card)": ["self-deploy.test.ts", ["holds a new deployer-script card on an R6 refusal", "keeps the open deployer-script card's old steps when the refreshed ones are refused"]],
       "services/self-deploy.ts (by-hand steps left, BOS-2783)": ["self-deploy.test.ts", ["holds the remaining-steps card on an R6 refusal"]],
       "services/self-deploy.ts (finish-the-update card, BOS-3039)": ["self-deploy.test.ts", ["holds the finish-the-update card on an R6 refusal, once"]],
+      "services/self-deploy.ts (watch-alert-channel card, BOS-4025)": ["self-deploy.test.ts", ["holds the watch-alert-channel card when the card check refuses its steps"]],
       "services/decisions.ts (hand-apply to-do)": ["owner-todo-check.test.ts", ["is held on an R6 host fence refusal", "is held on an R31 compose refusal", "a held card is raised again by the sweep"]],
     };
     for (const [writer, [file, titles]] of Object.entries(tests)) {

@@ -47,6 +47,8 @@ const WAKE_TABLE = {
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
+  "fix first picked": "waiting",
   // The start brake has no limit and the merge line has grown for an hour (R47): the CEO hears once per stretch. Never dropped.
   "merge start brake off": "waiting",
   // Nothing can start (BOS-1662): free slots and idle agents, but every open ticket waits on another. The CEO must hear it.
@@ -77,6 +79,9 @@ const WAKE_TABLE = {
   // BOS-3369: a host-warning card (host-warnings.ts) wakes the CEO in the reply lane, passing update holds: the two live
   // warnings of 2 Dec both came from an update's swap, and a plain "decision" wake started no CEO run for either.
   "host warning": "waiting",
+  // BOS-3565: the CEO's chat reply promised later work and no ticket backs it (mcp-common.ts UNBACKED_PROMISE_REASON); the
+  // reply was already sent, so the CEO is woken to file the ticket. The owner was told it would happen: never dropped.
+  "unbacked promise": "waiting",
   // Scheduled by Boss Man.
   "ticket watch": "scheduled",
   "tree stopped": "scheduled",
@@ -216,6 +221,7 @@ const CEO_TREATMENT = {
   fault: "immediate",
   "update fault": "immediate",
   "host warning": "immediate",
+  "unbacked promise": "immediate",
   // "The CEO must hear it", often against a deadline.
   "priority watch": "immediate",
   "merge line stalled": "immediate",
@@ -225,6 +231,7 @@ const CEO_TREATMENT = {
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "fix first picked": "immediate",
   "merge start brake off": "immediate",
   "nothing startable": "immediate",
   "ticket moved off plan": "immediate",

@@ -9,6 +9,8 @@ lead: This page takes you from TrueNAS SCALE to the Boss Man web page in your br
 
 Not yet confirmed on a real TrueNAS machine for this install. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
+**Why this page leads with the steps, not a one command.** One-command install is coming with the next release (0.1.0-beta.5). It isn't available yet, so the steps below are the whole install. They run in System → Shell and do not use the Apps screen, which is only where you choose the storage pool that Docker uses.
+
 ## Install from ready-made images
 
 {{> install/what-you-need}}
@@ -21,7 +23,7 @@ In the TrueNAS web page, open **System → Shell**. It is a root shell on the ma
 
 ### 2. Check Docker works
 
-TrueNAS SCALE 24.10 or newer comes with Docker. Check that Compose answers:
+TrueNAS SCALE 24.10 or newer comes with Docker. It starts only once a storage pool has been chosen for apps (**Apps → Configuration → Choose Pool**). Check that Compose answers:
 
 ```sh Run in the TrueNAS shell
 docker compose version
@@ -30,6 +32,8 @@ docker compose version
 :::worked
 It prints `Docker Compose version` and a number.
 :::
+
+If it says the Docker service is not running, choose the apps pool as above, wait until Apps says it is deployed, and check again.
 
 ### 3. Make the folder
 
@@ -83,3 +87,11 @@ In your browser, open the same address you use for the TrueNAS web page, with `:
 - **The page does not open from another computer.** Check you used the TrueNAS address with `:3100` (step 9), and that `tail -2 images.env` shows the two lines from step 7. If they are missing, run step 7, then step 8 again. If the page still does not open, run the `curl` line from step 8 in the shell: if it answers there, a firewall is blocking port 3100.
 
 {{> install/no-port-forward}}
+
+## One command: not yet
+
+One-command install is coming with the next release (0.1.0-beta.5). It isn't available yet, so use the steps above.
+
+Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. The steps above take you through that, and the folder holds only the two release files and Boss Man's settings: the database and the keys live in Docker's own storage on your apps pool.
+
+For snapshots of the folder's dataset, see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md).

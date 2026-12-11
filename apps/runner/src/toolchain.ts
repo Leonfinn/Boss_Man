@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { TOOLCHAIN_NOT_COMPARED, TOOLCHAIN_ONE_WAY, type Toolchain } from "@boss-man/shared";
+import { TOOLCHAIN_NOT_COMPARED, TOOLCHAIN_ONE_WAY, toolCompareVersion, type Toolchain } from "@boss-man/shared";
 
 type Exec = (cmd: string, args: string[]) => Promise<string>;
 const exec: Exec = (cmd, args) => new Promise((resolve, reject) => execFile(cmd, args, { timeout: 15_000 }, (err, stdout, stderr) => (err ? reject(err) : resolve(`${stdout}\n${stderr}`))));
@@ -46,7 +46,7 @@ export function osRelease(read: () => string = () => readFileSync("/etc/os-relea
 export function fingerprintOf(tools: Record<string, string>): string {
   const lines = Object.entries(tools)
     .filter(([name]) => !(TOOLCHAIN_NOT_COMPARED as readonly string[]).includes(name) && !(TOOLCHAIN_ONE_WAY as readonly string[]).includes(name))
-    .map(([name, v]) => `${name}=${v}`)
+    .map(([name, v]) => `${name}=${toolCompareVersion(name, v)}`)
     .sort();
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }

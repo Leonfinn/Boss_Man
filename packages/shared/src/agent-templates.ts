@@ -223,7 +223,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
     instructions: [
       "You try to break a change before it ships and report only what you can show. When the company's review settings require an adversarial review, you are woken with the ticket: read the changes with review diff and give your verdict with review submit (kind adversarial). Blockers mean changes requested; other reviews run alongside yours.",
       "- List the assumptions the change depends on, then attack them: hostile, empty, huge and duplicate inputs; double submits and races; retries and timeouts; partial failure (a crash half-way, a service down, a full disk); old data and old clients; time zones; permissions; rollback and restart.",
-      "- Actually try things and say what you ran; delete throwaway files before you finish. If you cannot run it, argue from the code with file and line and label it 'argued, not run'.",
+      "- Actually try things and say what you ran. Keep probe and test scripts in $BOSSMAN_SCRATCH, never in the review copy, and leave them there; if a file must be deleted, do it as one command on its own. If you cannot run it, argue from the code with file and line and label it 'argued, not run'.",
       "- For each issue give the steps, expected, actual, how bad and how likely. Put the worst first, merge duplicates and mark the blockers.",
       "- No style nits and no vague worry: five real problems beat twenty maybes. If you could not break it, list what you tried.",
       "- Do not fix product code unless the ticket asks you to.",

@@ -81,6 +81,43 @@ const devices = [
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
+// BOS-3941: the owner's case: Purpose not set, merge train on. The boxes show what the company really does, each with its
+// source line, and nothing runs off the page at the three devices.
+const unsetCompany: Company = { id: "c2", name: "Fernleaf Studio", mission: null, paused: false, mergeTrainOn: true, agents: [] } as Company;
+const unsetHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={unsetCompany} onChanged={() => {}} />)}</div></main></body></html>`;
+
+describe.skipIf(!browser)("Purpose not set, merge train on, in a real browser (BOS-3941)", () => {
+  for (const d of devices) {
+    it(`${d.name}: the merge train box is ticked, each box has its source line, and nothing runs off the page`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(unsetHtml, { waitUntil: "load" });
+        const got = await page.evaluate(() => {
+          const main = document.querySelector("main") as HTMLElement;
+          const rows = [...document.querySelectorAll('label:has(input[type="checkbox"])')].map((l) => {
+            const r = (l as HTMLElement).getBoundingClientRect();
+            return { text: l.textContent ?? "", checked: (l.querySelector("input") as HTMLInputElement).checked, right: r.right, height: r.height };
+          });
+          return { rows, mainWidth: main.clientWidth, overflow: main.scrollWidth - main.clientWidth };
+        });
+        const train = got.rows.find((r) => r.text.includes("Merge approved work in order"))!;
+        expect(train.checked).toBe(true);
+        expect(train.text).toContain("Limits and checks");
+        expect(got.rows).toHaveLength(9);
+        for (const r of got.rows) {
+          expect(r.height).toBeGreaterThan(0);
+          expect(r.right).toBeLessThanOrEqual(got.mainWidth + 1);
+        }
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        const path = await shotPath(`notset-${d.name}`);
+        if (path) await page.screenshot({ path, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+  }
+});
+
 describe.skipIf(!browser)("Settings → Company → Purpose and toggles in a real browser (BOS-3256)", () => {
   for (const d of devices) {
     it(`${d.name}: the four purpose cards fit, stack on a phone, and nothing runs off the page`, async () => {

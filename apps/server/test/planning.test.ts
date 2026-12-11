@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
-import { activity, decisions, features, ticketDependencies, tickets } from "../src/db/schema.js";
+import { activity, decisions, features, reviewHolds, reviewRequests, ticketDependencies, tickets } from "../src/db/schema.js";
 import { effectiveSize, forecastMilestone } from "../src/services/planning.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { daysFromToday } from "./helpers/today.js";
@@ -221,6 +221,21 @@ describe("plan", () => {
     expect(lines.map((l) => l.summary)).toContainEqual(expect.stringMatching(/^The owner removed the wait on APP-\d+ Design the API$/));
     expect((await c.db.select().from(tickets).where(eq(tickets.id, api.id)))[0]!.systemState).toBe("ready");
     expect((await c.req("GET", `/api/companies/${c.company.id}/open-tickets`)).json()).toHaveLength(4);
+  });
+
+  // BOS-3636: the ticket page's "waits on" line names the blocker by the lane its card is in. An approved blocker held
+  // behind another ticket's merge reads as "approved, waiting to merge" (reviewStage "held"), not its stored state "review".
+  it("names a held blocker's lane on the ticket page's waits-on line (BOS-3636)", async () => {
+    const c = await setup();
+    const blocker = await c.ticket("Approved and held");
+    const waiting = await c.ticket("Waits on the held one");
+    await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, blocker.id));
+    await c.db.insert(reviewRequests).values({ ticketId: blocker.id, kind: "code", round: 1, status: "approved" });
+    await c.db.insert(reviewHolds).values({ ticketId: blocker.id, reason: "held behind another ticket's merge", status: "open" });
+    await c.db.insert(ticketDependencies).values({ blockedTicketId: waiting.id, blockerTicketId: blocker.id, until: "merged" });
+
+    const link = (await c.req("GET", `/api/tickets/${waiting.id}/links`)).json().waitsOn.find((w: { id: string }) => w.id === blocker.id);
+    expect(link).toMatchObject({ kind: "ticket", reviewStage: "held", waitingOnOwner: false });
   });
 });
 
