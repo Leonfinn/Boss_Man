@@ -114,7 +114,9 @@ describe("check gate", () => {
     await tick();
     release.normal!();
     await Promise.all(all);
-    expect(checkPriority({ title: "Arch fix 7: one check" })).toBe(0);
+    // BOS-3569 rule E: a title is no priority anyone can claim; "Arch fix" with nothing else is an ordinary ticket.
+    expect(checkPriority({ title: "Arch fix 7: one check" })).toBe(1);
+    expect(checkPriority({ title: "arch fix: the gate", background: true })).toBe(2);
     expect(checkPriority({ title: "Add a button" })).toBe(1);
     expect(checkPriority({ title: "Add a button", fixesMergeCheck: true })).toBe(0);
     expect(checkPriority({ title: "Add a button", fixesMergeCheck: false })).toBe(1);
