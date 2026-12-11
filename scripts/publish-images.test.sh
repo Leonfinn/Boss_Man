@@ -203,13 +203,13 @@ for wf in publish.yml release.yml; do
   grep -q '^ *- name: Pull BuildKit' ".github/workflows/$wf" || continue
   awk '
     /- name: Pull BuildKit/ { pre = NR }
-    /uses: docker\/setup-buildx-action@v3/ { b = NR; d = 0 }
+    /uses: docker\/setup-buildx-action@v[0-9]+/ { b = NR; d = 0 }
     /driver-opts: image=moby\/buildkit:buildx-stable-1/ { d = NR; if (pre && b && pre < b && b < d) { pre = b = d = 0; ok++ } else bad = 1 }
     END { exit !(ok && !bad && !pre && !b && !d) }
   ' ".github/workflows/$wf" || fail "$wf must pre-pull BuildKit before each setup-buildx and boot from the same tag"
   # The pairing is one-for-one: as many pulls, setup-buildx boots and pinned tags, so a job that missed its pull or tag is caught.
   pulls=$(grep -c '^ *- name: Pull BuildKit' ".github/workflows/$wf")
-  buildx=$(grep -c 'uses: docker/setup-buildx-action@v3' ".github/workflows/$wf")
+  buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
   opted=$(grep -c 'driver-opts: image=moby/buildkit:buildx-stable-1' ".github/workflows/$wf")
   if [ "$pulls" != "$buildx" ] || [ "$buildx" != "$opted" ]; then
     fail "$wf must pull BuildKit and pin setup-buildx once per setup-buildx ($pulls pulls, $buildx boots, $opted pinned)"

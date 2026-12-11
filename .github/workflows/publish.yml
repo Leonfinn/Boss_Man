@@ -113,7 +113,7 @@ jobs:
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
       # BOS-3366: retried, so one EOF from the registry's token service does not fail the whole publish.
@@ -187,7 +187,7 @@ jobs:
           mkdir -p digests
           jq -r '."containerimage.digest"' meta.json > "digests/$NAME-$ARCH"
           echo "$NAME $ARCH $(cat "digests/$NAME-$ARCH")"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.image }}-${{ matrix.arch }}
           path: digests/${{ matrix.image }}-${{ matrix.arch }}
@@ -225,7 +225,7 @@ jobs:
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
@@ -244,7 +244,7 @@ jobs:
           DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: scripts/docker-login.sh
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: digest-${{ matrix.image }}-*
           merge-multiple: true

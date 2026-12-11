@@ -185,7 +185,7 @@ jobs:
           cat "$RUNNER_TEMP/out/result-$ARCH.json"
       - name: Keep the result for the record job
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-${{ matrix.arch }}
           path: ${{ runner.temp }}/out/result-${{ matrix.arch }}.json
@@ -208,7 +208,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: install-result-*
           path: results
@@ -263,7 +263,7 @@ jobs:
           gh release edit "v$version" --repo "$GITHUB_REPOSITORY" --notes "$body"$'\n\n'"Website: publishes from this release's commit once its install test finishes (Boss Man), not from GitHub."
       - name: Keep the joined result for the site job
         if: ${{ always() && steps.join.outputs.result != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-result-joined
           path: install-result.json
@@ -346,7 +346,7 @@ jobs:
           # and a tag moved since the check would be taken (BOS-2801 security review).
           ref: ${{ steps.source.outputs.commit }}
           fetch-depth: 0 # the sitemap dates need the history
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: install-result-joined
           path: ${{ runner.temp }}/joined
