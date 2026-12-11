@@ -3,8 +3,51 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { FOLDER_REFRESH_MS, INSIDE_MAX, allocated, folderMeter, folderPaths, inDockerVolume, measureFolder, topParts } from "../src/disk-folders.js";
+import { FOLDER_REFRESH_MS, INSIDE_MAX, allocated, folderMeter, folderPaths, inDockerVolume, measureFolder, nestedFolders, topParts } from "../src/disk-folders.js";
 import { diskUsage } from "../src/workspace.js";
+
+// BOS-3603: which folder sits inside which, from paths alone (made-up folders; `real` stands in for realpath).
+describe("nestedFolders (BOS-3603)", () => {
+  const same = (d: string) => d;
+  it("finds OpenCode's history inside the working data when the agents' home is set there", () => {
+    const paths = folderPaths({ HOME: "/home/node/runner-data/agents/example" }, "/home/node/workspaces", "/home/node/runner-data");
+    expect([...nestedFolders(paths, same)]).toEqual([
+      ["claude", "runnerData"],
+      ["opencode", "runnerData"],
+    ]);
+  });
+  it("says nothing for the usual layout, where the folders are side by side", () => {
+    expect(nestedFolders(folderPaths({ HOME: "/home/node" }, "/home/node/workspaces", "/home/node/runner-data"), same).size).toBe(0);
+  });
+  it("is not fooled by a sibling that only shares a prefix, and picks the nearest holder", () => {
+    const paths = [
+      { key: "workspaces" as const, dir: "/data" },
+      { key: "runnerData" as const, dir: "/data/runner" },
+      { key: "claude" as const, dir: "/data/runnerx/.claude" },
+      { key: "opencode" as const, dir: "/data/runner/home/opencode" },
+    ];
+    expect([...nestedFolders(paths, same)]).toEqual([
+      ["runnerData", "workspaces"],
+      ["claude", "workspaces"],
+      ["opencode", "runnerData"],
+    ]);
+  });
+  it("two entries on one path: the earlier holds the later, never both inside each other", () => {
+    const m = nestedFolders([{ key: "runnerData", dir: "/same" }, { key: "opencode", dir: "/same/" }], same);
+    expect([...m]).toEqual([["opencode", "runnerData"]]);
+  });
+  it("the meter reports insideKey on the nested folder only", async () => {
+    const paths = folderPaths({ HOME: "/home/node/runner-data/agents/example" }, "/home/node/workspaces", "/home/node/runner-data");
+    const got = await folderMeter({ paths, usage: async () => 1, mountinfo: () => "", realpath: same }).read();
+    expect(got.map((f) => [f.key, f.insideKey])).toEqual([
+      ["workspaces", undefined],
+      ["runnerData", undefined],
+      ["claude", "runnerData"],
+      ["opencode", "runnerData"],
+    ]);
+    expect("insideKey" in got[0]!).toBe(false);
+  });
+});
 
 // BOS-3455. Made-up mount lines in the layout of /proc/self/mountinfo: id parent major:minor root mount-point options - fstype source options.
 const MOUNTS = [

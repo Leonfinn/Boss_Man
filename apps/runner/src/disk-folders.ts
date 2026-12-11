@@ -7,7 +7,7 @@
 //
 // BOS-3475: each folder also reports what is inside it, as its biggest parts by name, so the card can say what the 75 GB or
 // the 87 GB is made of. The measuring walk finds that on the way (each top-level entry is walked on its own), so it costs nothing extra.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { FolderCeilingKey } from "@boss-man/shared";
@@ -16,7 +16,40 @@ import type { FolderCeilingKey } from "@boss-man/shared";
 export type FolderKey = FolderCeilingKey;
 /** One part of a folder: a name an owner can read (a file or folder name, or a short description) and its size. */
 export type InsidePart = { name: string; bytes: number };
-export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; inside?: InsidePart[] };
+export type FolderReport = { key: FolderKey; bytes: number; inDockerVolume: boolean; /** BOS-3603: the folder in this list that holds this one, so its bytes are inside that one's figure. */ insideKey?: FolderKey; inside?: InsidePart[] };
+
+function realOrResolved(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * BOS-3603: for each folder, the other listed folder that holds it on this host's disk (the nearest one, when several do), judged by
+ * path alone. The agents' homes live under the runner's working data, so when HOME or XDG_DATA_HOME point there OpenCode's history is
+ * measured twice: once on its own and once inside the working data's figure. The server needs to know, so the card can say "of which".
+ * A folder that is not inside another is left out of the answer. Two entries on the same path: the earlier in the list holds the later.
+ * Links are followed when the folder exists (a home reached through a link is still the same disk space); one that does not exist is judged by its written path.
+ */
+export function nestedFolders(paths: { key: FolderKey; dir: string }[], real: (dir: string) => string = realOrResolved): Map<FolderKey, FolderKey> {
+  const norm = (d: string) => path.resolve(real(d));
+  const inside = new Map<FolderKey, FolderKey>();
+  paths.forEach((p, i) => {
+    const mine = norm(p.dir);
+    let best: { key: FolderKey; len: number } | null = null;
+    paths.forEach((o, j) => {
+      if (i === j || o.key === p.key) return;
+      const theirs = norm(o.dir);
+      const same = theirs === mine;
+      const under = same ? j < i : mine.startsWith(theirs.endsWith(path.sep) ? theirs : theirs + path.sep);
+      if (under && (!best || theirs.length > best.len)) best = { key: o.key, len: theirs.length };
+    });
+    if (best) inside.set(p.key, (best as { key: FolderKey }).key);
+  });
+  return inside;
+}
 
 /** How many named parts a folder reports; the rest are added up as one "N smaller" part so the parts still add up to the folder. */
 export const INSIDE_MAX = 8;
@@ -161,7 +194,7 @@ export function inDockerVolume(dir: string, mountinfo: string): boolean {
 }
 
 /** The cache and the walk, injectable so a test needs no real folders. */
-export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; measure?: (key: FolderKey, dir: string) => Promise<{ bytes: number; inside: InsidePart[] }>; mountinfo?: () => string; now?: () => number }) {
+export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; usage?: (dir: string) => Promise<number>; measure?: (key: FolderKey, dir: string) => Promise<{ bytes: number; inside: InsidePart[] }>; mountinfo?: () => string; now?: () => number; realpath?: (dir: string) => string }) {
   // With only `usage` given (tests) a folder is one number; with neither, the real walk that also names the parts.
   const measure = deps.measure ?? (deps.usage ? async (_key: FolderKey, dir: string) => ({ bytes: await deps.usage!(dir), inside: [] as InsidePart[] }) : (key: FolderKey, dir: string) => measureFolder(key, dir));
   const mountinfo = deps.mountinfo ?? (() => readFileSync("/proc/self/mountinfo", "utf8"));
@@ -180,10 +213,12 @@ export function folderMeter(deps: { paths: { key: FolderKey; dir: string }[]; us
           // No /proc: every folder is then taken as a host folder, which is the safe side for the "Other" line (it can only be too small).
         }
         const folders: FolderReport[] = [];
+        const nested = nestedFolders(deps.paths, deps.realpath);
         for (const p of deps.paths) {
           try {
             const m = await measure(p.key, p.dir);
-            folders.push({ key: p.key, bytes: m.bytes, inDockerVolume: inDockerVolume(p.dir, info), ...(m.inside.length ? { inside: m.inside } : {}) });
+            const holder = nested.get(p.key);
+            folders.push({ key: p.key, bytes: m.bytes, inDockerVolume: inDockerVolume(p.dir, info), ...(holder ? { insideKey: holder } : {}), ...(m.inside.length ? { inside: m.inside } : {}) });
           } catch {
             // left out
           }

@@ -254,7 +254,7 @@ export const runners = pgTable("runners", {
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
   diskFolders: jsonb("disk_folders").$type<{
     totalBytes: number | null;
-    folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; inside?: { name: string; bytes: number }[] }[];
+    folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode"; inside?: { name: string; bytes: number }[] }[];
     /** BOS-3475: the runner's OpenCode databases as of its last clean-up pass (a type change only: the column is jsonb). */
     opencodeDatabases?: { databases: number; bytes: number; freeBytes: number; notIncremental: number; sessions: number; oldestDays: number | null; largestBytes: number };
   }>(),
