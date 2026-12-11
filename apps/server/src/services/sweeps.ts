@@ -1016,7 +1016,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
   const resumed = new Set<string>();
   async function resumeMergesOnPromotion(promotedAt: Date) {
     if (!opts.resumeLand) return { started: 0, waiting: 0 };
-    if (holdBlocksStarts(await getHold(db), now())) return { started: 0, waiting: 1 };
+    // A resumed merge runs a merge check, so it waits as checks do (BOS-3963).
+    if (holdBlocksStarts(await getHold(db), now(), "checks")) return { started: 0, waiting: 1 };
     if (resumedFor !== promotedAt.getTime()) {
       resumedFor = promotedAt.getTime();
       resumed.clear();
