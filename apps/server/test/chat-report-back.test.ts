@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
+import { decisions, notifications, runners, tickets, wakes, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { ceoAnswerRefusal } from "../src/services/card-check.js";
 
@@ -216,6 +216,26 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     expect(card.question).toContain("Write the recommendation");
     expect(card.question).toContain("is done");
     expect(card.question).toContain("reports/recommendation");
+  });
+
+  // BOS-3724: the report-ready card is one item in Notifications, keyed by the card, and answering it clears that row.
+  it("the card has exactly one Notifications row, and answering the card clears it", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.db.insert(wikiPages).values({ companyId: c.company.id, slug: "reports/recommendation", title: "The recommendation", body: "Buy the thing.", ticketId: t.id });
+    await c.closeTicket(t.id);
+    const card = (await openCards(c)).find((d) => (d.context as { type?: string }).type === "report_ready")!;
+    await c.notes.syncDecisions();
+    await c.notes.syncDecisions();
+    const rows = () => c.db.select().from(notifications).where(eq(notifications.decisionId, card.id));
+    expect(await rows()).toHaveLength(1);
+    expect((await rows())[0]!.readAt).toBeNull();
+    expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    // Answered: its row is read at once, and the answer added no second flag for the same event.
+    expect((await rows())[0]!.readAt).not.toBeNull();
+    expect(await c.db.select().from(notifications).where(eq(notifications.decisionId, card.id))).toHaveLength(1);
   });
 
   it("the CEO answering that card through the decisions tool is refused", async () => {
