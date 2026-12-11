@@ -347,6 +347,13 @@ grep -qxF "BOSSMAN_NETGUARD=enforce" "$D/images.env" || fail "systemd-detect-vir
 rm -rf "$D" "$T/key-made"
 ( unset BOSSMAN_INSTALL_HOST; FAKE_VIRT=docker run --host 127.0.0.1 ) || fail "a run on a host that reports docker failed"
 grep -q 'NETGUARD' "$D/images.env" && fail "a Docker container was taken for an LXC container"
+# BOS-4186: a normal user cannot open PID 1's environment; the script must say nothing about it. Whether it can be opened is asked by
+# opening it, not by test -r: here the file is owned by this user with mode 0400, so -r says yes and the open is still refused. As
+# root the open works and this line cannot fail; the gate and the runner run as a normal user.
+# test-lines-ok: this only asks "can the file be opened"; the refusal is the answer, not a failure of the test
+if ! { : </proc/1/environ; } 2>/dev/null; then
+  ! grep -qF 'Permission denied' "$T/out" || fail "a normal user saw 'Permission denied' for PID 1's environment"
+fi
 rm -f "$T/bin/systemd-detect-virt"
 # 12. TrueNAS (BOS-3691): no default folder (the home folder is on the boot disk), asked for like the address; the answer must be on a
 # pool; Docker not answering names the Apps pool setting; with no terminal and no --dir nothing is made. The pools folder is a test
