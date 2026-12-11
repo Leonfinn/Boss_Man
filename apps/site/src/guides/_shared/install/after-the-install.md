@@ -12,10 +12,9 @@ You do not run `docker compose pull` or `up -d` for a release any more. Do not r
 
 The built-in updater checks every minute that Boss Man is answering, stands aside during updates, and automatically restarts the server once (within safe limits) if it stops answering. If it cannot recover — or if the database is unhealthy — it sends one urgent alert to your phone (using your saved ntfy setup from Settings → Notifications, or `NTFY_ALERT_URL` / `WEBHOOK_URL` in `images.env`) and one more notice when Boss Man is back.
 
-**Known limit:** the updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Settings → Server and runner → Updates shows whether your outside heartbeat is set. To add one, put `HEARTBEAT_URL` in `images.env` and re-run the start command (not yet confirmed on a real host as of 2026-12-09):
+**Known limit:** the updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Settings → Server and runner → Updates shows whether your outside heartbeat is set. To turn one on, open `images.env` and add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you (the updater joins its own `egress` network so it can reach outside heartbeat and alert addresses), then re-run the start command (not yet confirmed on a real host as of 2026-12-09):
 
 ```sh Run in the folder with images.env
-printf '\nHEARTBEAT_URL=https://hc-ping.example.com/your-check-id\n' >> images.env
 docker compose --env-file images.env -f docker-compose.images.yml up -d
 ```
 

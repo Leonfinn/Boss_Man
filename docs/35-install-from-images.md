@@ -329,16 +329,15 @@ If Boss Man stops answering for 3 consecutive minutes (about 3 minutes):
 - Otherwise, it makes up to 2 automatic start or restart attempts per outage (at most 3 in any rolling 24-hour window), promoting a restarted server colour if it boots in standby.
 - If automatic recovery does not restore Boss Man, the updater sends **one** urgent alert to your phone (and **one** notice when Boss Man answers again). Once you configure ntfy in Settings → Notifications, Boss Man automatically shares that publish route with the updater; you can also set `NTFY_ALERT_URL` or `WEBHOOK_URL` in `images.env`.
 
-**Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set.
+**Known limit — stuck Docker daemon or dead host:** because the updater runs inside Docker, it cannot see or report a stuck Docker daemon or a dead host. An outside dead-man-switch heartbeat (`HEARTBEAT_URL` in `images.env`, pinged on every healthy minute) is the only cover for a stuck Docker daemon or a dead host on an images install. Settings → Server and runner → Updates shows whether your outside heartbeat is set. The `updater` container joins a dedicated `egress` network so it can reach outside heartbeat and alert addresses (even when `HEARTBEAT_URL` is not set).
 
-To turn on an outside heartbeat (for example from Healthchecks or Uptime Kuma), add `HEARTBEAT_URL` to `images.env` and re-run the start command so Compose attaches the updater's `egress` network:
+To turn on an outside heartbeat (for example from Healthchecks or Uptime Kuma), open `images.env` and add a line `HEARTBEAT_URL=` followed by the ping address your monitoring service gives you, then re-run the start command:
 
 ```
-printf '\nHEARTBEAT_URL=https://hc-ping.example.com/your-check-id\n' >> images.env
 docker compose --env-file images.env -f docker-compose.images.yml up -d
 ```
 
-To turn off the updater's watchman temporarily, set `WATCH_ENABLED=0` in `images.env` and run `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Not yet confirmed on a real host (9 Dec 2026).
+To turn off the updater's watchman temporarily, add `WATCH_ENABLED=0` to `images.env` and re-run the start command above. Not yet confirmed on a real host (9 Dec 2026).
 
 ### Penpot and the public portal (optional add-ons)
 
