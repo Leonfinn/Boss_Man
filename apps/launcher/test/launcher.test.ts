@@ -407,48 +407,49 @@ describe("the runner launcher (R55)", () => {
     it("a fresh install (no runners yet) follows the formula and keeps nothing", async () => {
       const cfg = { ...config(), requestedSlots: 1 };
       const api = launcher(cfg, fakeDocker().docker);
-      expect(await api.setChecks(1, 2)).toMatchObject({ agents: 2, memoryBytes: 7 * GIB, why: "7 GB: 2 agents at once and 1 check." });
+      // 2 GB + 1 GB per agent + 5 GB per check (BOS-4106: a check was planned at 3 GB).
+      expect(await api.setChecks(1, 2)).toMatchObject({ agents: 2, memoryBytes: 9 * GIB, why: "9 GB: 2 agents at once and 1 check." });
       expect(cfg.kept).toBeUndefined();
       expect(JSON.parse(readFileSync(path.join(cfg.dataRoot, "launcher-checks.json"), "utf8"))).toEqual({ slots: 1, agents: 2 });
       await api.put("app-co", TOKEN);
       // BOS-4032: each runner row also carries its planned size from the shared memory budget.
-      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 7 * GIB, plannedBytes: 7 * GIB, plannedSlots: 1, why: "7 GB: 2 agents at once and 1 check." }]);
+      expect((await api.checks()).runners).toEqual([{ slug: "app-co", slots: 1, memoryBytes: 9 * GIB, plannedBytes: 9 * GIB, plannedSlots: 1, why: "9 GB: 2 agents at once and 1 check." }]);
     });
 
     it("an upgraded install keeps its runners' memory until a setting is lowered, so nothing is recreated", async () => {
       const cfg = { ...config(), requestedSlots: 1 };
       const fake = fakeDocker();
       const api = launcher(cfg, fake.docker);
-      await api.put("app-co", TOKEN); // made on the old base: 16 GB
+      await api.put("app-co", TOKEN); // made on the old base: 16 GB (BOS-4106: 11 GB + one 5 GB check, the same 16 GB)
       expect((await api.checks()).runners[0]!.memoryBytes).toBe(16 * GIB);
       const first = await api.setChecks(1, 6);
       expect(first).toMatchObject({ memoryBytes: 16 * GIB });
-      expect(first.why).toMatch(/^16 GB: kept from before \(6 agents at once and 1 check need 11 GB\)/);
+      expect(first.why).toMatch(/^16 GB: kept from before \(6 agents at once and 1 check need 13 GB\)/);
       expect(cfg.kept).toEqual({ bytes: 16 * GIB, slots: 1, agents: 6 });
       const c = await api.checks();
       expect(c.runners.every((r) => r.memoryBytes === c.memoryBytes && r.slots === c.slots)).toBe(true);
       // Saved, so a launcher restart (main.ts reads the file) keeps it too.
       expect(JSON.parse(readFileSync(path.join(cfg.dataRoot, "launcher-checks.json"), "utf8"))).toEqual({ slots: 1, agents: 6, kept: { bytes: 16 * GIB, slots: 1, agents: 6 } });
       // Raising never goes below what was kept, and adds once the formula passes it.
-      expect(await api.setChecks(2, 6)).toMatchObject({ memoryBytes: 16 * GIB }); // 2 + 6 + 6 = 14
-      expect(await api.setChecks(2, 10)).toMatchObject({ memoryBytes: 18 * GIB, why: "18 GB: 10 agents at once and 2 checks." });
+      expect(await api.setChecks(1, 7)).toMatchObject({ memoryBytes: 16 * GIB }); // 2 + 7 + 5 = 14
+      expect(await api.setChecks(2, 6)).toMatchObject({ memoryBytes: 18 * GIB, why: "18 GB: 6 agents at once and 2 checks." });
       expect(await api.setChecks(1, 6)).toMatchObject({ memoryBytes: 16 * GIB });
       // A later push is not a "first" one: nothing is re-recorded.
       expect(cfg.kept).toEqual({ bytes: 16 * GIB, slots: 1, agents: 6 });
       // Lowering one setting moves to the formula, also when raised back.
-      expect(await api.setChecks(1, 4)).toMatchObject({ memoryBytes: 9 * GIB, why: "9 GB: 4 agents at once and 1 check." });
+      expect(await api.setChecks(1, 4)).toMatchObject({ memoryBytes: 11 * GIB, why: "11 GB: 4 agents at once and 1 check." });
       expect(cfg.kept).toBeUndefined();
-      expect(await api.setChecks(1, 6)).toMatchObject({ memoryBytes: 11 * GIB });
+      expect(await api.setChecks(1, 6)).toMatchObject({ memoryBytes: 13 * GIB });
     });
 
     it("PUT /checks takes { slots } (an older server) or { slots, agents }, and nothing else", async () => {
       const s = await serve();
       expect(await (await s.call("PUT", "/checks", { slots: 2 })).json()).toMatchObject({ requested: 2, agents: null });
-      expect(await (await s.call("PUT", "/checks", { slots: 1, agents: 3 })).json()).toMatchObject({ requested: 1, agents: 3, memoryBytes: 8 * GIB });
+      expect(await (await s.call("PUT", "/checks", { slots: 1, agents: 3 })).json()).toMatchObject({ requested: 1, agents: 3, memoryBytes: 10 * GIB });
       // An older server sending { slots } again leaves the agents number alone.
       expect(await (await s.call("PUT", "/checks", { slots: 1 })).json()).toMatchObject({ agents: 3 });
       for (const bad of [{ agents: 3 }, { slots: 1, agents: "3" }, { slots: 1, agents: -1 }, { slots: 1, agents: 2.5 }, { slots: 1, agents: 1, extra: 1 }]) expect((await s.call("PUT", "/checks", bad)).status, JSON.stringify(bad)).toBe(400);
-      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^8 GB: 3 agents at once and 1 check/) });
+      expect(await (await s.call("GET", "/checks")).json()).toMatchObject({ requested: 1, agents: 3, why: expect.stringMatching(/^10 GB: 3 agents at once and 1 check/) });
     });
 
     it("BOS-4032 (reviews): its own guards and Claude pack installers aren't other containers; a failed listing keeps the last list", async () => {
@@ -464,9 +465,12 @@ describe("the runner launcher (R55)", () => {
             ...[...fake.containers.entries()].map(([name, c]) => summary(c.id, name, c.labels)),
             summary("pack-1", "boss-man-claude-pack-app-co", { "boss-man.claude-pack": "1", "boss-man.company": "app-co" }),
             summary("tool-1", "some-tool", {}),
+            // BOS-4106: another stack's runner (staging), counted idle, not at its 4 GB limit.
+            summary("stage-1", "boss-man-staging-runner-stage-co", { "boss-man.launcher": "1", "boss-man.company": "stage-co", "boss-man.stack": "boss-man-staging" }),
           ];
         },
         async inspect(name: string) {
+          if (name === "stage-1") return { Id: "stage-1", Name: "/boss-man-staging-runner-stage-co", Config: { Labels: {} }, HostConfig: { Memory: 4 * GIB }, State: { Status: "running" } } as ContainerInfo;
           if (name === "tool-1") return { Id: "tool-1", Name: "/some-tool", Config: { Labels: {} }, HostConfig: { Memory: 6 * GIB }, State: { Status: "running" } } as ContainerInfo;
           if (name === "pack-1") return { Id: "pack-1", Name: "/boss-man-claude-pack-app-co", Config: { Labels: {} }, HostConfig: { Memory: 2 * GIB }, State: { Status: "running" } } as ContainerInfo;
           return fake.docker.inspect(name);
@@ -476,11 +480,18 @@ describe("the runner launcher (R55)", () => {
       await api.put("app-co", TOKEN);
       expect(fake.containers.has("boss-man-netguard-app-co")).toBe(true);
       const { budget } = await api.checks();
-      // Only the other app counts; this launcher's guard is counted once per runner (64 MB), the pack installer not at all.
-      expect(budget).toMatchObject({ others: [{ name: "some-tool", memoryBytes: 6 * GIB }], otherLimitedBytes: 6 * GIB, guardBytes: 64 * 1024 ** 2, over: false });
+      // Only the other app and the other stack's runner count; this launcher's guard is counted once per runner (64 MB), the pack
+      // installer not at all. The staging runner is marked, so it is counted at 1 GB idle (BOS-4106): 40 − 6 − 6 − 1 − 64 MB.
+      expect(budget).toMatchObject({
+        others: [{ name: "some-tool", memoryBytes: 6 * GIB }, { name: "boss-man-staging-runner-stage-co", memoryBytes: 4 * GIB, runner: true }],
+        otherLimitedBytes: 10 * GIB,
+        budgetBytes: 27 * GIB - 64 * 1024 ** 2,
+        guardBytes: 64 * 1024 ** 2,
+        over: false,
+      });
       // Docker times out (likely when memory is short): the last list stands, so the tool's limit is still counted.
       listFails = true;
-      expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 6 * GIB });
+      expect((await api.checks()).budget).toMatchObject({ otherLimitedBytes: 10 * GIB });
     });
 
     it("BOS-4032: PUT /checks also takes each company's need, checked entry by entry, and keeps it", async () => {
