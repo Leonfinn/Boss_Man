@@ -134,6 +134,11 @@ async function openFoldable(height: number): Promise<Page> {
 
 type TraceEvent = { name?: string; cat?: string; ph?: string; ts?: number; dur?: number; args?: Record<string, unknown> };
 
+// 50 ms on the owner's host and at the merge gate (fixed board frames measure 6-15 ms, max JS callback 1-7 ms).
+// GitHub's shared runners read 2.5-5x slower, so CI gets 150 ms: still well below the 400-566 ms Board re-render
+// on right-edge crossing (and 0 active-swipe Paints is an exact count, not a wall-clock limit).
+const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 150 : 50;
+
 const BOARD_WORK_EVENTS = new Set([
   "Paint",
   "Layout",
@@ -310,7 +315,7 @@ async function runTracedSwipe(
 
   const maxFrameWorkMs = perFrameWork.size ? Math.max(...perFrameWork.values()) : 0;
   const maxFrameWorkDuringSwipeMs = perFrameWorkDuringSwipe.size ? Math.max(...perFrameWorkDuringSwipe.values()) : 0;
-  const framesOver50DuringSwipe = [...perFrameWorkDuringSwipe.values()].filter((v) => v > 50);
+  const framesOverLimitDuringSwipe = [...perFrameWorkDuringSwipe.values()].filter((v) => v > LIMIT_MS);
   const paintStats = byName.get("Paint") ?? { count: 0, totalMs: 0, maxMs: 0 };
   const layerizeStats = byName.get("Layerize") ?? { count: 0, totalMs: 0, maxMs: 0 };
   const funcStats = byName.get("FunctionCall") ?? { count: 0, totalMs: 0, maxMs: 0 };
@@ -320,7 +325,7 @@ async function runTracedSwipe(
     maxDt: dts.length ? Math.max(...dts) : 0,
     maxFrameWorkMs: Number(maxFrameWorkMs.toFixed(1)),
     maxFrameWorkDuringSwipeMs: Number(maxFrameWorkDuringSwipeMs.toFixed(1)),
-    framesOver50DuringSwipe: framesOver50DuringSwipe.map((v) => Number(v.toFixed(1))),
+    framesOverLimitDuringSwipe: framesOverLimitDuringSwipe.map((v) => Number(v.toFixed(1))),
     paintsDuringSwipe,
     paintMsDuringSwipe: Number(paintMsDuringSwipe.toFixed(1)),
     maxFuncDuringSwipeMs: Number(maxFuncDuringSwipeMs.toFixed(1)),
@@ -373,20 +378,21 @@ describe.skipIf(!browser || !server)("BOS-4121: Board scroll performance at the 
         }
 
         await page.evaluate(() => window.scrollTo(0, 200));
-        await new Promise((r) => setTimeout(r, 150));
+        await page.waitForFunction(() => window.scrollY >= 190, undefined, { timeout: 5_000 });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
         // Sideways touch swipe across the columns (from left edge all the way to right edge).
         const horiz = await runTracedSwipe(page, cdp, { xDistance: -600, yDistance: 0, settleMs: 500 });
         process.stderr.write(
-          `[BOS-4121 1667x${height} HORIZ] finalLeft=${horiz.finalLeft}/${horiz.maxLeft}, finalBarLeft=${horiz.finalBarLeft}, boardScrolls=${horiz.boardScrolls.length}, barScrolls=${horiz.barScrolls.length}, swipePaints=${horiz.paintsDuringSwipe} (${horiz.paintMsDuringSwipe}ms), totalPaints=${horiz.paintStats.count} (${horiz.paintStats.totalMs.toFixed(1)}ms), layerize=${horiz.layerizeStats.totalMs.toFixed(1)}ms, maxFunc=${horiz.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${horiz.maxFrameWorkDuringSwipeMs}ms, swipeOver50=${JSON.stringify(horiz.framesOver50DuringSwipe)}\n`,
+          `[BOS-4121 1667x${height} HORIZ] finalLeft=${horiz.finalLeft}/${horiz.maxLeft}, finalBarLeft=${horiz.finalBarLeft}, boardScrolls=${horiz.boardScrolls.length}, barScrolls=${horiz.barScrolls.length}, swipePaints=${horiz.paintsDuringSwipe} (${horiz.paintMsDuringSwipe}ms), totalPaints=${horiz.paintStats.count} (${horiz.paintStats.totalMs.toFixed(1)}ms), layerize=${horiz.layerizeStats.totalMs.toFixed(1)}ms, maxFunc=${horiz.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${horiz.maxFrameWorkDuringSwipeMs}ms, swipeOverLimit=${JSON.stringify(horiz.framesOverLimitDuringSwipe)}\n`,
         );
 
         expect(horiz.finalLeft, "sideways swipe must move the columns").toBeGreaterThan(500);
         // On broken main: ~40 full-document Paints (376-958 ms) DURING the active swipe. With the fix: 0 during the swipe, at most 4 at scrollend.
         expect(horiz.paintsDuringSwipe, `sideways swipe must not repaint the document during the active swipe (got ${horiz.paintsDuringSwipe} paints, ${horiz.paintMsDuringSwipe} ms)`).toBe(0);
         expect(horiz.paintStats.count, `sideways swipe must not repaint more than once at scrollend (got ${horiz.paintStats.count} paints, ${horiz.paintStats.totalMs.toFixed(1)} ms)`).toBeLessThanOrEqual(4);
-        expect(horiz.framesOver50DuringSwipe, `sideways swipe had board-code frame(s) > 50 ms during scroll: ${JSON.stringify(horiz.framesOver50DuringSwipe)}`).toEqual([]);
-        expect(horiz.maxFuncDuringSwipeMs, `sideways swipe had a >50 ms JS callback during scroll (e.g. Board re-render on right-edge): ${horiz.maxFuncDuringSwipeMs} ms`).toBeLessThan(50);
+        expect(horiz.framesOverLimitDuringSwipe, `sideways swipe had board-code frame(s) > ${LIMIT_MS} ms during scroll: ${JSON.stringify(horiz.framesOverLimitDuringSwipe)}`).toEqual([]);
+        expect(horiz.maxFuncDuringSwipeMs, `sideways swipe had a >${LIMIT_MS} ms JS callback during scroll (e.g. Board re-render on right-edge): ${horiz.maxFuncDuringSwipeMs} ms`).toBeLessThan(LIMIT_MS);
 
         // Once the swipe settles, SidewaysBar catches up to the board's scroll position.
         await page.waitForFunction(
@@ -428,11 +434,11 @@ describe.skipIf(!browser || !server)("BOS-4121: Board scroll performance at the 
       try {
         const vert = await runTracedSwipe(vPage, vCdp, { xDistance: 0, yDistance: -350, settleMs: 400 });
         process.stderr.write(
-          `[BOS-4121 1667x${height} VERT ] finalY=${vert.finalY}, swipePaints=${vert.paintsDuringSwipe}, totalPaints=${vert.paintStats.count} (${vert.paintStats.totalMs.toFixed(1)}ms), maxFunc=${vert.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${vert.maxFrameWorkDuringSwipeMs}ms, swipeOver50=${JSON.stringify(vert.framesOver50DuringSwipe)}\n`,
+          `[BOS-4121 1667x${height} VERT ] finalY=${vert.finalY}, swipePaints=${vert.paintsDuringSwipe}, totalPaints=${vert.paintStats.count} (${vert.paintStats.totalMs.toFixed(1)}ms), maxFunc=${vert.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${vert.maxFrameWorkDuringSwipeMs}ms, swipeOverLimit=${JSON.stringify(vert.framesOverLimitDuringSwipe)}\n`,
         );
         expect(vert.finalY, "vertical swipe must scroll the page").toBeGreaterThan(200);
         expect(vert.paintsDuringSwipe, "vertical swipe must not repaint during scroll").toBe(0);
-        expect(vert.framesOver50DuringSwipe, `vertical swipe had board-code frame(s) > 50 ms: ${JSON.stringify(vert.framesOver50DuringSwipe)}`).toEqual([]);
+        expect(vert.framesOverLimitDuringSwipe, `vertical swipe had board-code frame(s) > ${LIMIT_MS} ms: ${JSON.stringify(vert.framesOverLimitDuringSwipe)}`).toEqual([]);
       } finally {
         await vCdp.detach().catch(() => undefined);
         await vPage.close();
