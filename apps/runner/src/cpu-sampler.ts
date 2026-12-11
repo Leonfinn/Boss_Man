@@ -6,11 +6,13 @@
 //   cpu-window: every 5 minutes, the container's CPU (from the cgroup) split into agent runs, checks and everything else
 //   cpu-run:    when a run's or check's group is gone, its CPU-seconds and the time the sampler saw it
 // Limits (said in the lines' wiki page): the CPU a group used between its last sample and its end is not counted (it
-// falls into "other"); a process that left its group (setsid) or was re-parented to init counts as "other"; a group
-// that ran under 30 s may never be seen. The container figure is the cgroup's own counter, so it is exact.
+// falls into "other"); a check's process that left its group (setsid) or was re-parented to init counts as "other" (a run's
+// counts in its run since BOS-4084, through the run's mark: run-procs.ts); a group that ran under 30 s may never be seen.
+// The container figure is the cgroup's own counter, so it is exact.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import { availableParallelism } from "node:os";
+import { parseStatRow, RunProcs, runProcs, type ProcRow, type RunRoot } from "./run-procs.js";
 
 export type ProcCpu = { pgrp: number; ticks: number };
 
@@ -45,6 +47,8 @@ type Tracked = { kind: Kind; label: string; firstSeen: number; cpuSeconds: numbe
 export type SamplerDeps = {
   /** Process groups of the agent runs live now: group id -> run id. */
   runGroups: () => Map<number, string>;
+  /** BOS-4084: the runs' marks by group id (SessionManager.runRoots), so commands in a session of their own count in their run. */
+  runRoots?: () => RunRoot[];
   /** Process groups of the checks live now: group id -> a short label. */
   checkGroups: () => Map<number, string>;
   emit: (message: string) => void;
@@ -66,22 +70,37 @@ const defaultReadFile = (f: string): string | null => {
   }
 };
 
-const defaultReadProcs = (): ProcCpu[] => {
-  const out: ProcCpu[] = [];
+/**
+ * Every live process's CPU ticks, under its process group, except that a process of one of the runs (BOS-4084: its group, its
+ * mark, their descendants; run-procs.ts) is put under its run's group id, so a shell command in a session of its own counts in
+ * its run's figure, not in "other".
+ */
+export function readProcCpu(
+  roots: RunRoot[],
+  readFile: (file: string) => string | null = defaultReadFile,
+  list: () => string[] = () => readdirSync("/proc"),
+  finder: RunProcs = readFile === defaultReadFile ? runProcs : new RunProcs(readFile, list),
+): ProcCpu[] {
   let names: string[];
   try {
-    names = readdirSync("/proc");
+    names = list();
   } catch {
-    return out;
+    return [];
   }
+  const rows: ProcRow[] = [];
+  const cpu: Array<ProcCpu & { pid: number }> = [];
   for (const name of names) {
     if (!/^\d+$/.test(name)) continue;
-    const text = defaultReadFile(`/proc/${name}/stat`);
+    const text = readFile(`/proc/${name}/stat`);
     const p = text ? parseProcStat(text) : null;
-    if (p) out.push(p);
+    const row = text ? parseStatRow(Number(name), text) : null;
+    if (!p || !row) continue;
+    rows.push(row);
+    cpu.push({ ...p, pid: row.pid });
   }
-  return out;
-};
+  const owners = finder.owners(roots, rows);
+  return cpu.map(({ pid, pgrp, ticks }) => ({ pgrp: owners.get(pid) ?? pgrp, ticks }));
+}
 
 const r1 = (x: number) => (Math.round(x * 10) / 10).toFixed(1);
 
@@ -107,11 +126,14 @@ export class CpuSampler {
     const now = (d.now ?? Date.now)();
     const read = d.readFile ?? defaultReadFile;
     const tps = d.ticksPerSecond ?? 100;
+    const runs = d.runGroups();
+    const marks = new Map((d.runRoots?.() ?? []).map((r) => [r.pid, r.mark]));
+    const procs = d.readProcs ? d.readProcs() : readProcCpu([...runs.keys()].map((pid) => ({ pid, mark: marks.get(pid) ?? null })));
     const perGroup = new Map<number, number>();
-    for (const p of (d.readProcs ?? defaultReadProcs)()) perGroup.set(p.pgrp, (perGroup.get(p.pgrp) ?? 0) + p.ticks / tps);
+    for (const p of procs) perGroup.set(p.pgrp, (perGroup.get(p.pgrp) ?? 0) + p.ticks / tps);
 
     const live = new Map<number, { kind: Kind; label: string }>();
-    for (const [g, id] of d.runGroups()) live.set(g, { kind: "run", label: id });
+    for (const [g, id] of runs) live.set(g, { kind: "run", label: id });
     for (const [g, id] of d.checkGroups()) live.set(g, { kind: "check", label: id });
 
     // Groups that were tracked and are gone: report them.

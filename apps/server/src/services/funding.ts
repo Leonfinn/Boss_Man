@@ -8,6 +8,10 @@ import {
   dateIn,
   currentReportSamples,
   forecastQuota,
+  applyWeeklyFirst,
+  applyWeeklyUsedUp,
+  weeklyUsedUntil,
+  windowCap,
   FORECAST_WINDOW_MS,
   formatDate,
   parseClaudeRateLimit,
@@ -665,7 +669,12 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     const quota = source.kind === "subscription" ? await latestQuota(source, now) : [];
     const since = new Date(now.getTime() - lookbackFor(quota, now));
     const recent = quota.length ? await db.select().from(quotaSamples).where(and(eq(quotaSamples.fundingSourceId, fundingSourceId), gte(quotaSamples.observedAt, since))) : [];
-    return { quota, forecasts: Object.fromEntries(quota.map((q) => [q.window, forecastQuota(recent.filter((r) => r.window === q.window), now)])) };
+    // Each limit runs out at its own cap (Fable's is 50%), and none outlasts the account's weekly limit (BOS-3633).
+    const usedUpUntil = weeklyUsedUntil(quota, source.quotaHoldAt ?? 0.95, source.quotaDisabledWindows ?? [], now);
+    return {
+      quota,
+      forecasts: applyWeeklyFirst(Object.fromEntries(quota.map((q) => [q.window, applyWeeklyUsedUp(forecastQuota(recent.filter((r) => r.window === q.window), now, windowCap(q.window)), usedUpUntil)]))),
+    };
   }
 
   return {
