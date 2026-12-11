@@ -67,17 +67,25 @@ Release step: adding to this file is part of every release (Release Manager, on 
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
    as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
-   matters is that the labels reach main before the weekly run. Record only a commit whose GitHub CI passed and whose
-   images are published (the release ships that commit's images; a commit with none yet stops at the publish step). A
+   matters is that the labels reach main before the weekly run. Record only a commit that Release can actually use: run
+   scripts/release-candidate.sh newest on an up-to-date main. It prints the newest commit that can be released now (a green
+   push CI run, every image published for both architectures, workflow files equal to main's), or the reason each of the
+   newest commits fails; record that commit's sha, or when it prints none, fix the reason it names (no green CI run, an
+   image missing, or workflow files that differ) before recording anything. A branch that moves this line to a commit
+   these three rules turn down is refused before it can merge, so a wrong line is caught where it is written. Write the
+   line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record <sha> writes the
+   line (replacing the old one, never adding a second) and refuses a commit Release cannot use, and the label command in
+   step 8 writes the labels; commit both together so a label cannot claim a version for work the released commit does not
+   hold. A
    pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
    commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
    before the weekly run, and again just before anyone is told to press Release, run
-   scripts/release-docs-gate.sh newest-covered on an up-to-date main. A sha means the release will take it; a refusal
-   means record the check again on a newer commit (it names the reason). The check is good however many other merges
-   come after it.
+   scripts/release-candidate.sh newest on an up-to-date main. A sha means the release will take it; a refusal means record
+   the check again on a commit the command says can be released (it names the reason for each). The check is good however
+   many other merges come after it.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next

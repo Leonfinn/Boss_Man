@@ -129,6 +129,13 @@ env_fault=0
 # Before review an author runs every guard at once with scripts/check-guards.sh all (BOS-3095): these list guards plus the
 # test-lines ratchet and the R43/R60 wording lints, which this script runs later (the ratchet, and the wording test among the tests).
 if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
+  # BOS-4158: a branch that moves the "Docs checked up to" line to a commit Release cannot use (no green push CI run, an
+  # image not published for both architectures, or workflow files that differ from main's) is refused before it can merge.
+  # It needs the network for GitHub and the registry; when they can't be read it says so and passes, so a flaky network
+  # never blocks a code branch. Run only when this branch changed that line, so an ordinary code branch costs nothing.
+  if has '^CHANGELOG\.md$' && scripts/docs-record-gate.sh record-line-changed "$base"; then
+    step "guard: docs-checked commit can be released" scripts/docs-record-gate.sh check "$base"
+  fi
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
   g_wake=0 g_owner=0 g_screen=0
   # The full check that runs next (BOSSMAN_FULL_CHECK_NEXT) starts with these guards itself (check-all.sh), after its own install.

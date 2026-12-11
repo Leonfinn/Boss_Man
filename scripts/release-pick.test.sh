@@ -197,7 +197,7 @@ git -C "$G9" update-ref refs/remotes/origin/main "$W10"
 good "$W10"
 out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
-case "$out" in refuse=*"workflow files changed"*"after the workflow change"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
+case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
 [ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
 # The Release Manager records a check of the workflow-change commit: it is picked.
 printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$W10" >"$G9/CHANGELOG.md"
@@ -299,5 +299,30 @@ grep -Eq '^      SITE_URL: \$\{\{ vars\.SITE_URL \}\}$' "$wf" \
   || fail "release.yml must pass SITE_URL from a variable (vars.SITE_URL) to the release step that writes the notes"
 awk '/^  [a-z][a-z-]*:$/{job=$1} job=="release:" && /^    environment:/{print; exit}' "$wf" | grep -qx '    environment: publish' \
   || fail "release.yml's release job should still run in the publish environment"
+
+# 13. BOS-4158: release run #11 (10 Dec 2026) refused because the "Docs checked up to" line named 19979be94 (its CI was
+# cancelled, it had no images, and a workflow file changed after it). The refusal used to say "no commit has a recorded docs
+# check", which hid the real reasons. Now it names the reason for each of the newest commits the walk turned down, from
+# release-candidate.sh explain, and never the misleading blanket line for this case. A fake release-candidate.sh prints the
+# reasons; every candidate in the walk is uncovered so the pick reaches the refusal.
+cat >"$S/bin/fake-candidate" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = explain ] || { echo "fake-candidate: only explain" >&2; exit 99; }
+shift
+first=1
+for sha in "$@"; do
+  if [ "$first" = 1 ]; then echo "${sha:0:12}: no green CI run that ended in success"; else echo "${sha:0:12}: images missing"; fi
+  first=0
+done
+exit 0
+EOF
+chmod +x "$S/bin/fake-candidate"
+reset; good "$C4"; touch "$S/fake/uncovered/$C4"
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" \
+  RELEASE_CANDIDATE_SH="$S/bin/fake-candidate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+case "$out" in refuse=*) ;; *) fail "run #11's shape should be a refusal, got: $out" ;; esac
+echo "$out" | grep -q "no commit has a recorded docs check" && fail "the refusal must not hide the real reason: $out"
+echo "$out" | grep -q "no green CI run" || fail "the refusal should name a real reason (no green CI run): $out"
 
 echo "release-pick.test.sh: ok"
