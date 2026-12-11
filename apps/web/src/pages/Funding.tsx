@@ -125,7 +125,7 @@ function PricesUsed({ s }: { s: FundingStatus }) {
       <p className="muted" style={{ fontSize: 13, margin: "8px 0" }}>
         Read from the provider's own price list, in dollars per million tokens{p.refreshedAt ? `; every price was last checked ${when(p.refreshedAt)}` : ""}. Boss Man reads them again once a day.
       </p>
-      <div className="table-wrap">
+      <div className="table-wrap" tabIndex={0} role="region" aria-label="Prices used">
         <table>
           <thead>
             <tr>
