@@ -264,7 +264,7 @@ export function BiggestScratch({ scratch }: { scratch: { ticketId: string; title
   if (!scratch?.length) return null;
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-scratch">
-      Tickets whose kept scratch is over the {healthGb(SCRATCH_TICKET_CEILING_BYTES)} ceiling (each ticket's agent is asked to clear what it no longer needs on its next run, and nothing is deleted for you):{" "}
+      Tickets whose working files on the runner are over the {healthGb(SCRATCH_TICKET_CEILING_BYTES)} size limit (each ticket's agent is asked to clear what it no longer needs on its next run, and nothing is deleted for you):{" "}
       {scratch.map((s) => `${s.title} ${healthGb(s.bytes)}`).join(", ")}.
     </p>
   );

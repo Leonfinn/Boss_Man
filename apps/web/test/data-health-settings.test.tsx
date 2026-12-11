@@ -96,7 +96,7 @@ describe("Server health", () => {
   it("names tickets whose kept scratch is over the ceiling, and says nothing when none is (BOS-4051)", () => {
     const { rerender } = render(<BiggestScratch scratch={[{ ticketId: "a", title: "OpenCode soak", bytes: 23 * GB }, { ticketId: "b", title: "Long proof run", bytes: 7 * GB }]} />);
     const line = screen.getByTestId("health-scratch").textContent ?? "";
-    expect(line).toContain("over the 5.0 GB ceiling");
+    expect(line).toContain("over the 5.0 GB size limit");
     expect(line).toContain("OpenCode soak 23.0 GB");
     expect(line).toContain("Long proof run 7.0 GB");
     expect(line).toContain("nothing is deleted for you");
