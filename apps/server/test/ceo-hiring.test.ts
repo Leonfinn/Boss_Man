@@ -349,6 +349,84 @@ describe("the CEO builds the team (R62)", () => {
     await client.close();
   });
 
+  describe("a model-change card follows the agent's live setup (BOS-3824)", () => {
+    // The Freddy case: the CEO asks to move an agent to one setup; before the owner answers, the owner moves it to another by hand.
+    async function raised(c: Awaited<ReturnType<typeof setup>>) {
+      const client = await c.mcp(c.ceo.id);
+      const claude2 = (await c.req("POST", "/api/funding-sources", { name: "Claude Max 2", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+      await c.db.update(agents).set({ agentKind: "claude", model: "claude-opus-4-5", fundingSourceId: c.funding.id }).where(eq(agents.id, c.worker.id));
+      expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", fundingSourceId: claude2.id, reason: "Move to the second account." } }))).toMatch(/waiting for the owner/);
+      const [card] = (await c.db.select().from(decisions)).filter((x) => (x.context as { type?: string }).type === "model_change" && x.status === "open");
+      await client.close();
+      return { card: card!, claude2 };
+    }
+    const cardRow = async (c: Awaited<ReturnType<typeof setup>>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
+    const workerRow = async (c: Awaited<ReturnType<typeof setup>>) => (await c.db.select().from(agents).where(eq(agents.id, c.worker.id)))[0]!;
+
+    it("closes the open card by system, with the reason and the closed notice, when the owner changes the agent's model", async () => {
+      const c = (ctx = await setup());
+      const { card } = await raised(c);
+      const saved = await c.req("PATCH", `/api/agents/${c.worker.id}`, { model: "claude-sonnet-4-5" });
+      expect(saved.statusCode).toBe(200);
+      const after = await cardRow(c, card.id);
+      expect(after.status).toBe("withdrawn");
+      expect(after.answer).toBeNull();
+      const ctxAfter = after.context as { withdrawn: { by: string; note: string }; closedNotice: { why: string; text: string } };
+      expect(ctxAfter.withdrawn.by).toBe("system");
+      expect(ctxAfter.withdrawn.note).toMatch(/^Engineer's setup was changed to Harness: Claude Code · Provider: .* · Model: claude-sonnet-4-5 · Paid from: .* on \d{1,2} \w{3}; this proposal no longer applies\.$/);
+      expect(ctxAfter.closedNotice).toMatchObject({ why: "closed" });
+      expect(ctxAfter.closedNotice.text).toContain("this proposal no longer applies");
+      // The CEO is no longer blocked from proposing afresh.
+      const client = await c.mcp(c.ceo.id);
+      expect(textOf(await client.callTool({ name: "propose_model_change", arguments: { agent: "Engineer", model: "claude-opus-4-5", reason: "Back up to Opus." } }))).toMatch(/waiting for the owner/);
+      await client.close();
+    });
+
+    it("closes it too when only paid-from changes, and leaves a card alone while the agent is still on its \"Current\"", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      // A change that doesn't touch the setup (starring) leaves the card open.
+      expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { starred: true })).statusCode).toBe(200);
+      expect((await cardRow(c, card.id)).status).toBe("open");
+      // Moving to the proposed source by hand also makes the card moot: it is closed, not left to be approved.
+      expect((await c.req("PATCH", `/api/agents/${c.worker.id}`, { fundingSourceId: claude2.id })).statusCode).toBe(200);
+      expect((await cardRow(c, card.id)).status).toBe("withdrawn");
+    });
+
+    it("refuses Approve after the owner changed the setup: the agent keeps the owner's change and the card closes", async () => {
+      const c = (ctx = await setup());
+      const { card } = await raised(c);
+      // The owner's change lands without the card being closed (a direct row write, the state before this fix), so only the Approve check stands.
+      await c.db.update(agents).set({ model: "claude-sonnet-4-5" }).where(eq(agents.id, c.worker.id));
+      const approved = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" });
+      expect(approved.statusCode).toBe(422);
+      expect(approved.json().message).toMatch(/Engineer's setup was changed to .*claude-sonnet-4-5.*this proposal no longer applies/);
+      expect(await workerRow(c)).toMatchObject({ model: "claude-sonnet-4-5", fundingSourceId: c.funding.id });
+      const after = await cardRow(c, card.id);
+      expect(after.status).toBe("withdrawn");
+      expect((after.context as { withdrawn: { by: string } }).withdrawn.by).toBe("system");
+    });
+
+    it("refuses Edit the same way", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      await c.db.update(agents).set({ model: "claude-sonnet-4-5" }).where(eq(agents.id, c.worker.id));
+      const edited = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Edit", modelConfig: { harness: "claude", provider: "anthropic", model: "claude-opus-4-5", fundingSourceId: claude2.id } });
+      expect(edited.statusCode).toBe(422);
+      expect(edited.json().message).toContain("this proposal no longer applies");
+      expect(await workerRow(c)).toMatchObject({ model: "claude-sonnet-4-5", fundingSourceId: c.funding.id });
+      expect((await cardRow(c, card.id)).status).toBe("withdrawn");
+    });
+
+    it("still applies Approve when the agent is on the setup the card shows", async () => {
+      const c = (ctx = await setup());
+      const { card, claude2 } = await raised(c);
+      expect((await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Approve" })).statusCode).toBeLessThan(300);
+      expect(await workerRow(c)).toMatchObject({ fundingSourceId: claude2.id });
+      expect((await cardRow(c, card.id)).status).toBe("answered");
+    });
+  });
+
   it("lists every live agent's current setup so a change across the team can be checked (BOS-477)", async () => {
     const c = (ctx = await setup());
     const synthetic = (await c.req("POST", "/api/funding-sources", { name: "Synthetic", kind: "subscription", provider: "synthetic" })).json() as { id: string };

@@ -17,6 +17,7 @@ import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js"
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
+import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
 import { addonList, checkAddons } from "./addons.js";
 import type { AgyMcpServer, Antigravity } from "./antigravity.js";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, claudeProjectSlug, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
@@ -87,6 +88,8 @@ export type SessionManagerOptions = {
   lockRetryMs?: number;
   /** The pause between those retries (default 5-10 seconds, random so queued runs don't move in step). */
   lockRetryDelayMs?: number;
+  /** BOS-4089: how many times the container's OOM killer has acted (run-mem-guard.ts oomKillCount); null or unset = unknown. */
+  oomKills?: () => number | null;
   /** The company's granted secrets outside a run, e.g. a GIT_TOKEN for pushing a merge. */
   resolveCompanyEnv?: (purpose: "merge" | "check" | "deploy_tag") => Promise<Record<string, string>>;
   /** Where each run's skills are written for the agent to load (R71). */
@@ -1643,6 +1646,8 @@ export class SessionManager {
       dropMcp();
     };
     state.end = (error) => finish(null, error);
+    // BOS-4089: the container's OOM kills so far, so a run whose agent dies by SIGKILL after it rose ends with a plain reason.
+    const oomAtStart = this.opts.oomKills?.() ?? null;
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
     // whole runner down. End just this run with the reason; finish() ignores a run already ended, so a following "close"
     // does not end it twice.
@@ -1651,7 +1656,15 @@ export class SessionManager {
       finish(null, `Couldn't start ${cmd.agentKind === "claude" ? "claude-code-acp" : cmd.agentKind}: ${why}${err.code && !["ENOENT", "EACCES"].includes(err.code) ? ` (${err.code})` : ""}.`);
     });
     // "close", not "exit": by then stderr is fully read, and it holds the reason the agent died.
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
+      // BOS-4089: killed by the container's own OOM killer (the memory guard's backstop): say so, not "exited (code null)".
+      if (code === null && signal === "SIGKILL" && oomAtStart !== null && this.runs.has(cmd.runId)) {
+        const now = this.opts.oomKills?.() ?? null;
+        if (now !== null && now > oomAtStart) {
+          finish(null, OOM_KILLED_MESSAGE);
+          return;
+        }
+      }
       // The no-core-dump shell wrapper (BOS-1059) turns a tool that can't be started into exit 127 / 126, not an "error".
       const noStart = (code === 127 && /exec: .*not found/.test(stderr)) || (code === 126 && /exec: .*(Permission denied|not executable)/i.test(stderr));
       if (noStart && this.runs.has(cmd.runId)) {
