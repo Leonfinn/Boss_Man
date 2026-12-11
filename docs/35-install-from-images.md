@@ -351,6 +351,8 @@ Every container on the packaged install keeps at most 3 files of 10 MB (30 MB) o
 
   The server's two colours and the runners already had the limit.
 
+*Not yet confirmed on a real host by hand.* Every GitHub run of `scripts/install-images.test.sh` runs the command in step 1 as written, on clean plain-Linux machines (amd64 and arm64). It first gives `db`, `backup` and `proxy` a different cap, then runs the command and checks they keep 3 files of 10 MB, the updater is not recreated and the server still answers.
+
 ## Claude Code is downloaded from Anthropic on first start
 
 The Boss Man runner image does not contain Claude Code. It is not ours to hand out, so the first time a runner starts, Boss Man downloads Claude Code from Anthropic (through the npm registry) and keeps it in a volume. Until that has finished, agents that use Claude Code wait, while OpenCode and Codex agents work as normal. This needs internet access from the machine. You still sign in with your own Claude subscription or API key, as in the first-time guide.
