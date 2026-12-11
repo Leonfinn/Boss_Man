@@ -157,7 +157,7 @@ grep -q "could not read" "$S/err" || fail "an unreadable API should say 'could n
 reset_fake; good "$C4"; touch "$S/fake/ci-error"
 out="$(run explain "$C4")" && fail "an error body must not pass as ready: $out"
 run docs-record "$C4" >/dev/null && fail "an error body must not let the docs line name the commit"
-why="$(run explain "$C4" 2>/dev/null || true)"
+why="$(run explain "$C4")" || : # explain exits 1 when nothing is ready, which is what we assert on below
 ! printf '%s' "$why" | grep -q "no green CI run" || fail "an error body must not be reported as 'no green CI run': $why"
 printf '%s' "$why" | grep -q "could not read the CI runs" || fail "an error body must be 'could not read the CI runs': $why"
 
