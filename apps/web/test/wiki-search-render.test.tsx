@@ -181,13 +181,35 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         await page.fill("#wiki-q", "Guide: list boss man in 3 places");
         await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
         // BOS-4198: read only when the list has settled, so the panel's width (whether it is still opening) or a frame
-        // mid-layout is never measured. Two reads one poll apart must agree; each read takes as long as the machine
-        // needs and the browser blocks it until its own layout is done, so there is no fixed sleep and no tuned limit.
+        // mid-layout is never measured. The width change is a CSS transition (260px -> 440px over 0.15s), so first wait
+        // for it to finish: two reads 25ms apart can agree on a wrapped title mid-transition and settle early (BOS-4211).
+        // Then two reads one poll apart must agree, with the panel's width in the compared read so a still-moving width
+        // is never taken as settled. Each read takes as long as the machine needs; no fixed sleep and no tuned limit.
         const settled = async () => {
+          for (let tries = 0; tries < 200; tries++) {
+            const running = await page.evaluate(() => {
+              const list = document.querySelector(".wiki-list") as HTMLElement;
+              return list.getAnimations().some((a) => a.playState === "running");
+            });
+            if (!running) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          // The exposed copy runs inside page.evaluate (the outer `read` is not in scope there) and takes the panel's
+          // width as an argument, so one call gives both the layout shapes and the width the settle compares.
+          const readWithWidth = (src: string) => {
+            const shapes = new Function(`return (${src})`)()() as Record<string, unknown>;
+            const list = document.querySelector(".wiki-list") as HTMLElement | null;
+            return { ...shapes, listWidth: list?.getBoundingClientRect().width ?? 0 };
+          };
           let last: string | null = null;
           for (let tries = 0; tries < 120; tries++) {
-            const now = JSON.stringify(await page.evaluate(read));
-            if (now === last) return JSON.parse(now) as ReturnType<typeof read>;
+            const now = JSON.stringify(await page.evaluate(readWithWidth, readSource));
+            if (now === last) {
+              const got = JSON.parse(now) as ReturnType<typeof read> & { listWidth: number };
+              expect(got.listWidth, `the page list did not widen for the search: ${JSON.stringify(got.listWidth)}`).toBeGreaterThan(300);
+              const { listWidth: _width, ...shapes } = got;
+              return shapes as ReturnType<typeof read>;
+            }
             last = now;
             await new Promise((r) => setTimeout(r, 25));
           }
