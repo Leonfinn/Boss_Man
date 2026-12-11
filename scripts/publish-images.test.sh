@@ -178,7 +178,7 @@ if wm "$WSAME" 2>/dev/null; then fail "a code-only commit is still behind main's
 git_w update-ref refs/remotes/origin/main "$WSAME"
 wm "$WOLD" || fail "an older commit whose workflow files match main's must pass"
 grep -qF "workflows-match \"\$SHA\"" .github/workflows/release.yml || fail "release.yml must check workflows-match on the commit it releases"
-awk '/workflows-match "\$SHA"/{w=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
+awk '/workflows-match "\$SHA"/{w=NR} /imagetools create .*-t "/{if(!c)c=NR} END{exit !(w && c && w < c)}' .github/workflows/release.yml || fail "release.yml must check workflows-match before it tags anything"
 # version-commit (BOS-2602): the commit whose images already carry a version, from their revision label.
 C1=$(printf 'c%.0s' {1..40}); C2=$(printf 'd%.0s' {1..40})
 vc() { run IMAGE_PREFIXES="ghcr.io/vc" $P version-commit "$@"; }
