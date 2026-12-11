@@ -1,6 +1,6 @@
 # Installing Boss Man on TrueNAS SCALE
 
-**To install from the ready-made images,** follow [docs/35](35-install-from-images.md) by hand in System → Shell, with the folder on a dataset (sections 1 to 3). A one-command route is there too, as a preview: [docs/35, "TrueNAS SCALE"](35-install-from-images.md#truenas-scale), with `--dir /mnt/<your pool>/boss-man` (BOS-3691; not yet confirmed on a real TrueNAS machine, so it is not the lead). The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
+**To install from the ready-made images,** follow [docs/35](35-install-from-images.md) by hand in System → Shell, with the folder on a dataset (sections 1 to 3). One-command install is coming with the next release (0.1.0-beta.5). It isn't available yet. The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
 
 The install itself is the same as on any Linux host: follow [docs/00-first-time-install.md](00-first-time-install.md). This page holds only what is different on TrueNAS SCALE: the dataset, the extra settings, backups and restore, and the optional extras (host deployer, blue/green, phone notifications, HTTPS and the feedback portal).
 

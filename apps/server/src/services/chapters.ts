@@ -149,7 +149,9 @@ export function chaptersService(db: Db, deps: { now?: () => Date } = {}) {
     },
 
     async onContext(runId: string, used: number, size: number) {
-      const [r] = await db.update(runs).set({ contextUsed: used, contextSize: size }).where(eq(runs.id, runId)).returning({ chapterId: runs.chapterId });
+      // BOS-3708: the first context figure a harness reports is the input size of that run's first
+      // model call; keep it once (coalesce) while later figures keep contextUsed fresh.
+      const [r] = await db.update(runs).set({ contextUsed: used, contextSize: size, firstCallInputTokens: sql`coalesce(${runs.firstCallInputTokens}, ${used})` }).where(eq(runs.id, runId)).returning({ chapterId: runs.chapterId });
       if (r?.chapterId) await db.update(ceoChapters).set({ contextUsed: used, contextSize: size }).where(and(eq(ceoChapters.id, r.chapterId), isNull(ceoChapters.endedAt)));
     },
 

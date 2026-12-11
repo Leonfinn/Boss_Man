@@ -1587,8 +1587,15 @@
     {
       "idx": 245,
       "version": "7",
-      "when": 1796986286531,
-      "tag": "0245_ticket_image_opens",
+      "when": 1796857799336,
+      "tag": "0245_first_call_input_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 246,
+      "version": "7",
+      "when": 1797005761608,
+      "tag": "0246_ticket_image_opens",
       "breakpoints": true
     }
   ]

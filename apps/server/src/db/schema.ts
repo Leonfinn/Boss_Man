@@ -924,6 +924,12 @@ export const runs = pgTable("runs", {
   /** How full the session's context was when last reported, in tokens. */
   contextUsed: integer("context_used"),
   contextSize: integer("context_size"),
+  /**
+   * BOS-3708: the input size of the run's first model call, as the harness reported it (the first
+   * usage_update's context "used", which is the prompt it sent). Null when the harness reported no
+   * context figure. Kept per run so the opening size can be compared by role, harness and model.
+   */
+  firstCallInputTokens: integer("first_call_input_tokens"),
   model: text("model"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
