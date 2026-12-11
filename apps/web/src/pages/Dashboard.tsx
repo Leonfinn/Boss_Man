@@ -62,6 +62,11 @@ export function ago(iso: string, now = Date.now()) {
   return raisedAgo(iso, now);
 }
 
+/** BOS-4169: an answer carries the dashboard only when it holds a stats object. A page's index.html parsed as an answer, or a half-built reply, has none, so it is treated as not loaded yet rather than read as figures. */
+export function hasStats(d: DashboardData | null | undefined): d is DashboardData {
+  return !!d && typeof d.stats === "object" && d.stats !== null && typeof d.stats.monthSubscriptionTokens === "object" && d.stats.monthSubscriptionTokens !== null;
+}
+
 /** BOS-2467: how long the longest real block has lasted, linking to that ticket. A sibling of the card's own link (links can't nest). Nothing when none is blocked. */
 export function OldestBlocked({ oldest, now = Date.now() }: { oldest?: { at: string; ticketId: string; ref: string | null } | null; now?: number }) {
   if (!oldest) return null;
@@ -249,7 +254,7 @@ export function Dashboard({ company, decisions = null, tally = null, onChanged }
   if (!company) return <NoCompany />;
   if (data.error && !away(data.error)) return <LoadError what="the dashboard" message={data.error.message} onRetry={data.reload} />;
   const d = data.data;
-  if (!d) return <Loader label="Loading the dashboard" />;
+  if (!hasStats(d)) return <Loader label="Loading the dashboard" />;
   const s = d.stats;
   const t = s.monthSubscriptionTokens;
   const tokens = tokenTotal(t);

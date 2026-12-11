@@ -178,6 +178,68 @@ export function toggleChanges(from: Partial<PurposeToggles>, to: Partial<Purpose
   return out;
 }
 
+/**
+ * BOS-3941: what each toggle really does for a company today, which is not always the stored value.
+ * - "stored": the company's own toggle value is what the behaviour reads.
+ * - "built-in": no purpose is set, so the behaviour uses its built-in setting (the stored table is not read).
+ * - "merge-train-setting": the behaviour is the server-wide merge train switch (Settings → Server and runner → Limits and checks).
+ * - "not-read": nothing in Boss Man reads this toggle yet; it is a recorded flag and changing it does nothing today.
+ */
+export type ToggleSource = "stored" | "built-in" | "merge-train-setting" | "not-read";
+export type ToggleState = { value: boolean | string[]; source: ToggleSource; where: string; editable: boolean };
+
+/** Toggles whose behaviour reads the stored value only once a purpose is set, and the built-in value used before that. */
+const READ_ONLY_WITH_PURPOSE: Partial<Record<PurposeToggle, boolean | string[]>> = {
+  setupCodeSteps: true,
+  hireRolesFirst: [],
+  documentsCloseWithoutRepo: false,
+  usabilityGateNoCode: false,
+};
+/** Toggles no part of Boss Man reads yet (checked in the server: nothing acts on them). */
+const NOT_READ_YET: readonly PurposeToggle[] = ["decisionRecords", "infraReviewOffered"];
+
+/**
+ * The state each toggle really has now. `mergeTrainOn` is the server-wide merge train switch, which is what the merge line reads;
+ * pass it when the server knows it. A toggle that is not editable here says where it is changed instead.
+ */
+export function effectiveToggles(input: { purpose: PurposeSetting | undefined; stored: Partial<PurposeToggles> | null | undefined; mergeTrainOn: boolean | null | undefined }): Record<PurposeToggle, ToggleState> {
+  const { purpose, stored, mergeTrainOn } = input;
+  const out = {} as Record<PurposeToggle, ToggleState>;
+  for (const k of PURPOSE_TOGGLES) {
+    const own = (stored?.[k] ?? DEFAULT_TOGGLES[k]) as boolean | string[];
+    if (k === "mergeTrain") {
+      out[k] = {
+        value: !!mergeTrainOn,
+        source: "merge-train-setting",
+        where: "This is one switch for the whole server, not a purpose setting. Change it under Settings → Server and runner → Limits and checks.",
+        editable: false,
+      };
+    } else if (NOT_READ_YET.includes(k)) {
+      out[k] = { value: own, source: "not-read", where: "Nothing in Boss Man acts on this yet, so changing it does nothing today.", editable: !!purpose };
+    } else if (k in READ_ONLY_WITH_PURPOSE && !purpose) {
+      out[k] = { value: READ_ONLY_WITH_PURPOSE[k]!, source: "built-in", where: "Purpose is not set, so Boss Man uses its built-in behaviour. Pick a purpose to change it.", editable: false };
+    } else {
+      out[k] = { value: own, source: "stored", where: purpose ? "Set from the purpose and changeable here." : own ? "Purpose is not set; this is the stored value. Pick a purpose to change it." : "Off until a purpose turns it on. Pick a purpose to change it.", editable: !!purpose };
+    }
+  }
+  return out;
+}
+
+/** The values only, for comparing with a preset. */
+export const effectiveValues = (states: Record<PurposeToggle, ToggleState>): PurposeToggles =>
+  Object.fromEntries(PURPOSE_TOGGLES.map((k) => [k, states[k].value])) as PurposeToggles;
+
+/**
+ * What picking a purpose would change from how the company really behaves now. A toggle the purpose does not drive (the
+ * merge train switch) is left out of `changes` and named in `kept`, so the list never promises a change it won't make.
+ */
+export function purposeChangesFrom(states: Record<PurposeToggle, ToggleState>, to: PurposeToggles): { changes: ReturnType<typeof toggleChanges>; kept: Array<{ toggle: PurposeToggle; value: boolean | string[]; where: string }> } {
+  const driven = PURPOSE_TOGGLES.filter((k) => states[k].source !== "merge-train-setting");
+  const changes = toggleChanges(effectiveValues(states), to).filter((c) => driven.includes(c.toggle));
+  const kept = PURPOSE_TOGGLES.filter((k) => !driven.includes(k)).map((k) => ({ toggle: k, value: states[k].value, where: states[k].where }));
+  return { changes, kept };
+}
+
 /** A toggle's value in plain words, for the list of changes and the Settings screen. */
 export function toggleWords(value: boolean | string[]): string {
   if (Array.isArray(value)) return value.length ? value.join(", ") : "None";
