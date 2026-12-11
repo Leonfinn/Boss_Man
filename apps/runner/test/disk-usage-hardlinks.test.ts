@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,6 +8,9 @@ import { diskUsage, Workspaces } from "../src/workspace.js";
 // BOS-4189: a file shared through hard links (pnpm's store) is disk used once, not once per name.
 const ids = { a: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", b: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", c: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
 const SHARED = 256 * 1024;
+// Random bytes, not a repeated byte: a compressing filesystem (the check machines') stores a constant fill in a few blocks,
+// and the report counts allocated blocks, so constant data would read near 0 there.
+const noise = (n: number) => randomBytes(n);
 const roots: string[] = [];
 const fresh = () => {
   const dir = mkdtempSync(path.join(tmpdir(), "bm-du-"));
@@ -21,12 +25,12 @@ afterEach(() => {
 function twoCopies(root: string) {
   const store = path.join(root, "store");
   mkdirSync(store);
-  writeFileSync(path.join(store, "pkg.bin"), Buffer.alloc(SHARED, 7));
+  writeFileSync(path.join(store, "pkg.bin"), noise(SHARED));
   const dirs = ["one", "two"].map((n) => {
     const d = path.join(root, n);
     mkdirSync(path.join(d, "node_modules"), { recursive: true });
     linkSync(path.join(store, "pkg.bin"), path.join(d, "node_modules", `pkg-${n}.bin`));
-    writeFileSync(path.join(d, "own.bin"), Buffer.alloc(64 * 1024, 1));
+    writeFileSync(path.join(d, "own.bin"), noise(64 * 1024));
     return d;
   });
   return { store, one: dirs[0]!, two: dirs[1]! };
@@ -35,10 +39,11 @@ function twoCopies(root: string) {
 describe("diskUsage counts a hard-linked file once (BOS-4189)", () => {
   it("counts a file linked twice inside one folder once", async () => {
     const root = fresh();
-    writeFileSync(path.join(root, "a.bin"), Buffer.alloc(SHARED, 1));
+    const bytes = noise(SHARED);
+    writeFileSync(path.join(root, "a.bin"), bytes);
     linkSync(path.join(root, "a.bin"), path.join(root, "b.bin"));
     const alone = fresh();
-    writeFileSync(path.join(alone, "a.bin"), Buffer.alloc(SHARED, 1));
+    writeFileSync(path.join(alone, "a.bin"), bytes);
     // One name or two, the same blocks: the folder with the extra link must not read a second 256 KB bigger.
     expect(await diskUsage(root)).toBe(await diskUsage(alone));
   });
@@ -67,8 +72,8 @@ describe("diskUsage counts a hard-linked file once (BOS-4189)", () => {
 
   it("counts files with one link, directories and symlinks as before", async () => {
     const root = fresh();
-    writeFileSync(path.join(root, "x.bin"), Buffer.alloc(64 * 1024, 2));
-    writeFileSync(path.join(root, "y.bin"), Buffer.alloc(64 * 1024, 3));
+    writeFileSync(path.join(root, "x.bin"), noise(64 * 1024));
+    writeFileSync(path.join(root, "y.bin"), noise(64 * 1024));
     mkdirSync(path.join(root, "sub"));
     symlinkSync(path.join(root, "x.bin"), path.join(root, "sub", "link"));
     const total = await diskUsage(root);
@@ -90,7 +95,7 @@ describe("the disk report counts a shared file once (BOS-4189)", () => {
     const c = ws.scratchDir(ids.c);
     for (const d of [a, b, c]) mkdirSync(d, { recursive: true });
     // The same 256 KB file under three names, one in each ticket's scratch.
-    writeFileSync(path.join(a, "pkg.bin"), Buffer.alloc(SHARED, 7));
+    writeFileSync(path.join(a, "pkg.bin"), noise(SHARED));
     linkSync(path.join(a, "pkg.bin"), path.join(b, "pkg.bin"));
     linkSync(path.join(a, "pkg.bin"), path.join(c, "pkg.bin"));
 
