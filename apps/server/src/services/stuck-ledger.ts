@@ -692,7 +692,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
         lineRaised = line.raised;
       } catch (err) {
         // One failing reader must not stop the deadlines already due (the blocker kind's included); the sweep guard counts it.
-        console.warn(`stuck ledger: merge line reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+        console.warn(`stuck ledger: merge queue reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       // The update waits first: a wake held by an update hold joins that wait's fault (wake-held-long joinKey), which has to be open by then.
       const waitFaults = await overdueWaits(t);

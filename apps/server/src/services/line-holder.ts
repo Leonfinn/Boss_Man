@@ -76,7 +76,7 @@ export function lineHolderNote(h: LineHolder, what: string, assignee: string | n
   const name = h.ref ? `${h.ref} "${h.title}"` : `"${h.title}"`;
   const marked = h.why === "fixes_merge_check" ? "it's marked as fixing the merge check" : "it's the fix for main's failing CI";
   const waits = h.waiting === 0 ? "no ticket waits on it yet" : `${h.waiting} ticket${h.waiting === 1 ? " waits" : "s wait"} on it`;
-  return `The merge gate sent ${name} back to ${assignee ?? "its assignee"} on merge attempt ${h.attempt}: ${what}. It holds the merge line (${marked}; ${waits}). If you told the owner you'd say when it failed, tell them now, and make sure ${assignee ?? "someone"} is on it.`;
+  return `The merge gate sent ${name} back to ${assignee ?? "its assignee"} on merge attempt ${h.attempt}: ${what}. It holds the merge queue (${marked}; ${waits}). If you told the owner you'd say when it failed, tell them now, and make sure ${assignee ?? "someone"} is on it.`;
 }
 
 /** Activity kinds (R40): one per send-back of a line holder, and the once-per-fix quarantine-or-revert wake. */
@@ -107,7 +107,7 @@ export async function quarantineOrRevert(db: Db, fix: { id: string; projectId: s
 async function claimEscalation(db: Db, t: { id: string; companyId: string }, why: string): Promise<boolean> {
   const won = await db.insert(settings).values({ key: ESCALATED_KEY(t.id), value: { at: new Date().toISOString(), why } }).onConflictDoNothing({ target: settings.key }).returning({ key: settings.key });
   if (!won.length) return false;
-  await record(db, { companyId: t.companyId, ticketId: t.id, kind: LINE_HOLDER_ESCALATED, summary: `This fix holds the merge line and ${why}, so Boss Man asked the CEO to quarantine the failing test or revert.` });
+  await record(db, { companyId: t.companyId, ticketId: t.id, kind: LINE_HOLDER_ESCALATED, summary: `This fix holds the merge queue and ${why}, so Boss Man asked the CEO to quarantine the failing test or revert.` });
   return true;
 }
 
@@ -136,7 +136,7 @@ export async function escalateStuckLineHolders(db: Db, now: Date, wake: (input: 
     const holder = await lineHolder(db, f.id);
     if (!holder || !(await claimEscalation(db, f, "has held merges for over 2 hours"))) continue;
     const name = holder.ref ? `${holder.ref} "${holder.title}"` : `"${holder.title}"`;
-    await wake({ agentId: ceo.id, reason: "line holder stuck", ticketId: f.id, priority: 2, note: `${name} has held the merge line for over 2 hours (${holder.waiting} ticket${holder.waiting === 1 ? " waits" : "s wait"} on it). ${await quarantineOrRevert(db, f)} You get this once for this fix.` });
+    await wake({ agentId: ceo.id, reason: "line holder stuck", ticketId: f.id, priority: 2, note: `${name} has held the merge queue for over 2 hours (${holder.waiting} ticket${holder.waiting === 1 ? " waits" : "s wait"} on it). ${await quarantineOrRevert(db, f)} You get this once for this fix.` });
     woken++;
   }
   return woken;
@@ -161,7 +161,7 @@ export async function tellCeoLineHolderSentBack(
     if (!ceo || ceo.id === t.assigneeAgentId) return false;
     const [who] = t.assigneeAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId)) : [];
     // R40: from the second send-back, the note ends with the quarantine-or-revert choice, once per fix (claimEscalation).
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: LINE_HOLDER_SENT_BACK, summary: `Sent back while it holds the merge line: ${what.slice(0, 200)}` });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: LINE_HOLDER_SENT_BACK, summary: `Sent back while it holds the merge queue: ${what.slice(0, 200)}` });
     const [n] = await db.select({ n: sql<number>`count(*)::int` }).from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, LINE_HOLDER_SENT_BACK)));
     const [fix] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, t.id));
     const choice = Number(n?.n ?? 0) >= 2 && fix && (await claimEscalation(db, t, "was sent back twice")) ? ` It has been sent back ${n!.n} times. ${await quarantineOrRevert(db, { id: t.id, projectId: fix.projectId })}` : "";

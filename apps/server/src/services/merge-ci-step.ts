@@ -399,7 +399,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     try {
       if ((await inReview()) && (await mergeHolds(db, ticketId)).length === 0) return;
       const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
-      for (const j of live) await deps.cancelCheck(j.id, "GitHub CI ended the merge attempt and the ticket left the merge line, so its merge check was stopped.").catch(() => undefined);
+      for (const j of live) await deps.cancelCheck(j.id, "GitHub CI ended the merge attempt and the ticket left the merge queue, so its merge check was stopped.").catch(() => undefined);
     } catch {
       // Best effort: a job left running still ends by itself, as before.
     }
@@ -569,7 +569,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI failed once in ${retried.join(", ")} on ${prep.commit.slice(0, 12)}; while its retry ran, GitHub CI passed on ${sha}, the merge of ${cover.byRef} stacked on this one, which holds this change: a one-off failure, so it lands. Boss Man told the CEO about the flaky test. Nothing to do.` });
       await reportFlaky(retried, undefined, prep.commit).catch(() => undefined);
     } else if (!failed) {
-      await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI passed on ${sha}, the merge of ${cover.byRef} stacked on this one in the merge train, so this change passed GitHub there and lands without waiting for its own run. Nothing to do.` });
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI passed on ${sha}, the merge of ${cover.byRef} stacked on this one in the merge queue, so this change passed GitHub there and lands without waiting for its own run. Nothing to do.` });
     } else {
       const found = await deps.gitHosts!.failures(ci!.cfg, ci!.token, failed.status.failed).catch(() => []);
       const named = namedTestFiles(failed.status.failed.map((run) => ({ job: run.name, paths: found.find((f) => f.run === run)?.paths ?? null })));

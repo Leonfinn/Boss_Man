@@ -54,11 +54,11 @@ export async function priorityReasons(db: Db, t: typeof tickets.$inferSelect): P
 }
 
 export function remergeYieldNote(a: Named, files: string[]): string {
-  return `Waits for ${nameOf(a)} to land first: it was sent back only to fix a clash with main and keeps its place in the merge line, and it changes the same files (${namedFiles(files)}). Your approvals are kept; this merges by itself once it has landed, or in at most 4 hours if it hasn't come back by then.`;
+  return `Waits for ${nameOf(a)} to land first: it was sent back only to fix a clash with main and keeps its place in the merge queue, and it changes the same files (${namedFiles(files)}). Your approvals are kept; this merges by itself once it has landed, or in at most 4 hours if it hasn't come back by then.`;
 }
 
 export function remergeEndedNote(a: Named, why: "expired" | "left"): string {
-  const lead = why === "expired" ? "has not come back to the merge line within 4 hours of being sent back for a clash" : "left without coming back to the merge line";
+  const lead = why === "expired" ? "has not come back to the merge queue within 4 hours of being sent back for a clash" : "left without coming back to the merge queue";
   return `${nameOf(a)} ${lead}, so it no longer keeps its place: the same-files tickets held behind it are let go.`;
 }
 
@@ -99,7 +99,7 @@ export async function markRemergePending(db: Db, ticketId: string, reason: strin
       yielded.push(b.ticketId);
     }
     const detail: PendingDetail = { reason, why, yielded };
-    await record(db, { companyId: t.companyId, ticketId: t.id, kind: REMERGE_PENDING_KIND, summary: `Sent back only for a clash with main (${reason}); keeps its place in the merge line for up to 4 hours (${why.join(", ")})`, detail, at });
+    await record(db, { companyId: t.companyId, ticketId: t.id, kind: REMERGE_PENDING_KIND, summary: `Sent back only for a clash with main (${reason}); keeps its place in the merge queue for up to 4 hours (${why.join(", ")})`, detail, at });
     return true;
   } catch (err) {
     console.warn(`re-merge pending not recorded for ticket ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -185,19 +185,19 @@ export async function endRemergePending(db: Db, tellCeo: (companyId: string, not
     if (state === "pending") continue;
     const [t] = await db.select({ companyId: tickets.companyId, number: tickets.number, title: tickets.title }).from(tickets).where(eq(tickets.id, r.ticketId));
     if (!t) continue;
-    await record(db, { companyId: t.companyId, ticketId: r.ticketId, kind: REMERGE_ENDED_KIND, summary: `No longer keeps its place in the merge line (${state})`, detail: { state }, at });
+    await record(db, { companyId: t.companyId, ticketId: r.ticketId, kind: REMERGE_ENDED_KIND, summary: `No longer keeps its place in the merge queue (${state})`, detail: { state }, at });
     ended++;
     if (state === "returned") continue;
     const [c] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, t.companyId));
     const a = { ref: ticketRef(c?.prefix, t.number), title: t.title };
-    await tellCeo(t.companyId, `Merge line: ${remergeEndedNote(a, state)} It was sent back for a clash with main (${p.detail.reason}) and kept its place since ${p.at.toISOString().slice(11, 16)} UTC. If it should still go first, add waits-on links by hand.`).catch(() => undefined);
+    await tellCeo(t.companyId, `Merge queue: ${remergeEndedNote(a, state)} It was sent back for a clash with main (${p.detail.reason}) and kept its place since ${p.at.toISOString().slice(11, 16)} UTC. If it should still go first, add waits-on links by hand.`).catch(() => undefined);
   }
   await releaseStrandedRemergeYields(db, at);
   return ended;
 }
 
 export function remergeYieldReleasedNote(a: Named): string {
-  return `No longer waits: ${nameOf(a)} no longer keeps its place in the merge line (it did not come back within 4 hours of being sent back for a clash, or it left the line without merging). Its merge starts again by itself; nothing to do.`;
+  return `No longer waits: ${nameOf(a)} no longer keeps its place in the merge queue (it did not come back within 4 hours of being sent back for a clash, or it left the queue without merging). Its merge starts again by itself; nothing to do.`;
 }
 
 /**

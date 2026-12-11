@@ -20,7 +20,7 @@ import { checkJobs, companies, projects, tickets } from "../db/schema.js";
 import { clashWords } from "./merge-line.js";
 import { TRAIN_RESTACK_BACKOFF_MAX_MS, trainFacts, trainProjects, type TrainFacts } from "./merge-train.js";
 
-export const MERGE_STALL_REASON = "merge line stalled";
+export const MERGE_STALL_REASON = "merge queue stalled";
 export const EMPTY_SEAT_MS = 3 * 60_000;
 export const NO_LANDING_MS = 45 * 60_000;
 
@@ -162,17 +162,17 @@ export function mergeStallService(
     if (cause === "empty_seat") {
       const blocking = f.heldAlone.filter((h) => h.holdsLine).map(heldText);
       const why = blocking.length ? blocking.join("; ") : "no reason known: likely a fault, check server_status mergeTrain";
-      return `Merge line stalled: a merge-train seat has been empty for ${ageWords(at - since)} while tickets wait (${facts}). Cause: ${why}.`;
+      return `Merge queue stalled: a merge slot has been empty for ${ageWords(at - since)} while tickets wait (${facts}). Cause: ${why}.`;
     }
     if (cause === "thrash") {
-      return `Merge line stalled: merge-train tickets have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the train's idea of main: check server_status mergeTrain and the merge-line records (restacked rows); turning the merge train off in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
+      return `Merge queue stalled: tickets in the merge queue have been restacking in a loop for ${ageWords(at - since)}, each going stale before its check could run (${facts}). Each now backs off up to ${Math.round(TRAIN_RESTACK_BACKOFF_MAX_MS / 60_000)} minutes between tries. Likely a fault in the queue's idea of main: check server_status mergeTrain and the merge-line records (restacked rows); turning the merge queue off in Settings → Server and runner → Limits and checks lands tickets one at a time meanwhile.`;
     }
     const running = f.seated.length
       ? await db.select({ ticketId: checkJobs.ticketId, startedAt: checkJobs.startedAt }).from(checkJobs).where(and(inArray(checkJobs.ticketId, f.seated), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "running")))
       : [];
     const checks = running.length ? `Running now: ${running.map((r) => `${label(n.get(r.ticketId!), r.ticketId!)}'s merge check, for ${r.startedAt ? ageWords(at - r.startedAt.getTime()) : "an unknown time"}`).join("; ")} (a long check, not a stall, if it is still working).` : "No merge check is running.";
     const why = held.length ? ` ${held.join("; ")}.` : "";
-    return `Merge line stalled: nothing has landed for ${ageWords(at - since)} while tickets are in the merge train (${facts}). ${checks}${why}`;
+    return `Merge queue stalled: nothing has landed for ${ageWords(at - since)} while tickets are in the merge queue (${facts}). ${checks}${why}`;
   }
 
   return {

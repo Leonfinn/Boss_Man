@@ -180,6 +180,19 @@ export const SETTLED_FACTS: SettledFact[] = [
       },
     ],
   },
+  {
+    id: "merge-queue-words",
+    fact: "Call the place approved work waits the merge queue and one merge that may run at once a merge slot; never the merge line, the merge train, a seat or a train seat.",
+    ownerWords: "It should say merge queue, British English remember - merge line makes no more sense than merge train",
+    ruledOn: "2026-12-10",
+    source: "owner, 10 Dec on BOS-4118; BOS-3642, BOS-3650 and BOS-3647 renamed merge train and train seat to merge line, which the owner also rejected",
+    banned: [/\bmerge line\b/i, /\bmerge trains?\b/i, /\btrain seats?\b/i],
+    bannedExample: { file: "apps/web/src/components/MergesStuckBanner.tsx", text: "The merge line has grown for an hour and new starts are not held." },
+    answeredBy: { file: "packages/shared/src/owner-figures.ts", name: "mergeQueueWords" },
+    scan: ["web", "server", "shared", "guides", "docs"],
+    cardLint: true,
+    allowed: [],
+  },
 ];
 
 /** The entry with this id; throws on a typo so a caller can't silently read nothing. */

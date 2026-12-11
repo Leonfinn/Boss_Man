@@ -177,43 +177,43 @@ export const FAIL_REASON_TEXT: Record<FailReason, string> = {
 };
 
 const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { event: K }>) => string } = {
-  approved: (e) => `Merge line: approved by ${e.by}`,
-  attempt: (e) => `Merge line: merge attempt started (${e.by})`,
-  check_queued: (e) => `Merge line: check waiting for a slot${e.reused ? " (reused an earlier result)" : ""}${e.train ? ` (merge train, place ${e.train.place})` : ""}`,
+  approved: (e) => `Merge queue: approved by ${e.by}`,
+  attempt: (e) => `Merge queue: merge attempt started (${e.by})`,
+  check_queued: (e) => `Merge queue: check waiting for a slot${e.reused ? " (reused an earlier result)" : ""}${e.train ? ` (merge queue, place ${e.train.place})` : ""}`,
   restacked: (e) =>
     e.why === "cap"
-      ? `Merge line: left the merge train after ${e.restacks} restacks; it tries again later`
-      : `Merge line: merge train restacked (${e.why === "main_moved" ? "main moved outside the train" : e.why === "ahead_left" ? "a ticket ahead left the train" : "a ticket ahead was prepared again"})`,
-  rerun: (e) => `Merge line: failed check run once more${e.passed === true ? ": passed (a flaky failure)" : e.passed === false ? ": failed again" : ""}`,
-  check_started: () => "Merge line: check started",
-  check_ended: (e) => `Merge line: check ${e.passed === true ? "passed" : e.passed === false ? "failed" : "did not finish"}`,
-  hold_started: (e) => (e.hold === "turn" ? `Merge line: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}` : `Merge line: held (${e.hold})${e.note ? `: ${e.note}` : ""}`),
-  hold_ended: (e) => `Merge line: hold (${e.hold}) ended after ${Math.round(e.heldMs / 60_000)} min`,
-  merged: (e) => `Merge line: merged${e.commit ? ` as ${e.commit.slice(0, 12)}` : ""}`,
-  attempt_failed: (e) => `Merge line: merge attempt failed (${e.reason})${e.note ? `: ${e.note}` : ""}`,
+      ? `Merge queue: left the merge queue after ${e.restacks} restacks; it tries again later`
+      : `Merge queue: merge queue restacked (${e.why === "main_moved" ? "main moved outside the queue" : e.why === "ahead_left" ? "a ticket ahead left the queue" : "a ticket ahead was prepared again"})`,
+  rerun: (e) => `Merge queue: failed check run once more${e.passed === true ? ": passed (a flaky failure)" : e.passed === false ? ": failed again" : ""}`,
+  check_started: () => "Merge queue: check started",
+  check_ended: (e) => `Merge queue: check ${e.passed === true ? "passed" : e.passed === false ? "failed" : "did not finish"}`,
+  hold_started: (e) => (e.hold === "turn" ? `Merge queue: waiting behind another ticket's landing turn${e.note ? `: ${e.note}` : ""}` : `Merge queue: held (${e.hold})${e.note ? `: ${e.note}` : ""}`),
+  hold_ended: (e) => `Merge queue: hold (${e.hold}) ended after ${Math.round(e.heldMs / 60_000)} min`,
+  merged: (e) => `Merge queue: merged${e.commit ? ` as ${e.commit.slice(0, 12)}` : ""}`,
+  attempt_failed: (e) => `Merge queue: merge attempt failed (${e.reason})${e.note ? `: ${e.note}` : ""}`,
   train_clash: (e) => {
     const names = e.with.map((w) => w.ref ?? `"${w.title}"`);
     const total = e.fileCount ?? e.files.length;
     return e.on === "ahead"
-      ? `Merge line: held to land alone: clashes with ${clashWords(names, e.files, total)}`
-      : `Merge line: sent back: clashes with ${clashWords(["main"], e.files, total)}${names.length ? `, after ${names.join(", ")} landed` : ""}`;
+      ? `Merge queue: held to land alone: clashes with ${clashWords(names, e.files, total)}`
+      : `Merge queue: sent back: clashes with ${clashWords(["main"], e.files, total)}${names.length ? `, after ${names.join(", ")} landed` : ""}`;
   },
-  left: (e) => (e.to === CANCELLED ? `Merge line: the merge attempt was stopped${e.by ? ` by ${e.by}` : ""}; it gave up its place in line` : `Merge line: left without merging (moved to ${e.to})`),
-  takeover: (e) => `Merge line: a server took charge (${e.by}${e.commit ? `, ${e.commit.slice(0, 12)}` : ""})`,
-  carried_across: (e) => `Merge line: main moved ${e.commits} commit${e.commits === 1 ? "" : "s"} since its tests passed, touching ${e.files} file${e.files === 1 ? "" : "s"}, none of this ticket's; landed without a new test`,
-  rebuilt: (e) => `Merge line: main moved after its checks passed, so it is built and tested again (${e.rebuilds} time${e.rebuilds === 1 ? "" : "s"})${e.why ? `; no carry, ${e.why}${e.files?.length ? ` (${e.files.slice(0, 3).join(", ")}${e.files.length > 3 ? ", …" : ""})` : ""}` : ""}`,
-  refreshed: (e) => `Merge line: main changed since this merge was built (${e.why}${e.files?.length ? `: ${e.files.slice(0, 3).join(", ")}${e.files.length > 3 ? ", …" : ""}` : ""}), so it was rebuilt before its check started, keeping its place`,
+  left: (e) => (e.to === CANCELLED ? `Merge queue: the merge attempt was stopped${e.by ? ` by ${e.by}` : ""}; it gave up its place in line` : `Merge queue: left without merging (moved to ${e.to})`),
+  takeover: (e) => `Merge queue: a server took charge (${e.by}${e.commit ? `, ${e.commit.slice(0, 12)}` : ""})`,
+  carried_across: (e) => `Merge queue: main moved ${e.commits} commit${e.commits === 1 ? "" : "s"} since its tests passed, touching ${e.files} file${e.files === 1 ? "" : "s"}, none of this ticket's; landed without a new test`,
+  rebuilt: (e) => `Merge queue: main moved after its checks passed, so it is built and tested again (${e.rebuilds} time${e.rebuilds === 1 ? "" : "s"})${e.why ? `; no carry, ${e.why}${e.files?.length ? ` (${e.files.slice(0, 3).join(", ")}${e.files.length > 3 ? ", …" : ""})` : ""}` : ""}`,
+  refreshed: (e) => `Merge queue: main changed since this merge was built (${e.why}${e.files?.length ? `: ${e.files.slice(0, 3).join(", ")}${e.files.length > 3 ? ", …" : ""}` : ""}), so it was rebuilt before its check started, keeping its place`,
   landing_turn: (e) =>
     e.action === "taken"
-      ? `Merge line: took the landing turn after ${e.rebuilds} rebuilds; other merges wait to push for up to ${e.capMin} min`
+      ? `Merge queue: took the landing turn after ${e.rebuilds} rebuilds; other merges wait to push for up to ${e.capMin} min`
       : e.action === "queued"
-      ? `Merge line: next in line for the landing turn after ${e.rebuilds} rebuilds`
+      ? `Merge queue: next in line for the landing turn after ${e.rebuilds} rebuilds`
       : e.action === "expired"
-      ? `Merge line: the landing turn ran out after ${e.capMin} min; other merges push again`
-      : "Merge line: the landing turn ended",
-  ci_wait_started: (e) => `Merge line: waiting for GitHub CI on the merge copy ${e.commit.slice(0, 12)}`,
-  ci_wait_ended: (e) => `Merge line: GitHub CI wait ended (${e.outcome}) after ${Math.round(e.waitedMs / 60_000)} min`,
-  ci_covered: (e) => `Merge line: GitHub CI passed on ${e.commit.slice(0, 12)}, a ticket behind it in the merge train that holds this change${e.failed ? " (its own run had failed once)" : ""}`,
+      ? `Merge queue: the landing turn ran out after ${e.capMin} min; other merges push again`
+      : "Merge queue: the landing turn ended",
+  ci_wait_started: (e) => `Merge queue: waiting for GitHub CI on the merge copy ${e.commit.slice(0, 12)}`,
+  ci_wait_ended: (e) => `Merge queue: GitHub CI wait ended (${e.outcome}) after ${Math.round(e.waitedMs / 60_000)} min`,
+  ci_covered: (e) => `Merge queue: GitHub CI passed on ${e.commit.slice(0, 12)}, a ticket behind it in the merge queue that holds this change${e.failed ? " (its own run had failed once)" : ""}`,
 };
 
 const summaryOf = (e: MergeLineEvent) => (SUMMARY[e.event] as (x: MergeLineEvent) => string)(e);

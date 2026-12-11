@@ -64,7 +64,7 @@ An in-progress limit stops agents starting more work than they can finish. Open 
 
 Leave a box empty for no limit.
 
-You can also hold new starts while the merge line or the quick-check queue is long: **Hold new starts while this many merges are waiting** and **Hold new starts while this many quick checks are queued**. Both are off by default. If the merge line grows for an hour with no merge limit set, the merge banner says "Start brake off" and suggests a number. The start brake is the limit that holds back new work while merges pile up. More in [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-banner).
+You can also hold new starts while the merge queue or the quick-check queue is long: **Hold new starts while this many merges are waiting** and **Hold new starts while this many quick checks are queued**. Both are off by default. If the merge queue grows for an hour with no merge limit set, the merge banner says "Start brake off" and suggests a number. The start brake is the limit that holds back new work while merges pile up. More in [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-banner).
 
 When an agent is at its limit, a new ticket for it waits in Ready. Its note says, for example, "Waiting: Soo is at the limit of 2 in-progress tickets; starts when one finishes." It starts by itself when one of that agent's tickets moves to In review, Done or Blocked.
 
@@ -95,7 +95,7 @@ If the ticket waits on cards from you, they are listed at the top under "Waiting
 
 On the ticket page you can also:
 
-- tick **Priority 1**. The ticket goes first in the check queue and the merge line, and keeps running when other work is paused because a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
+- tick **Priority 1**. The ticket goes first in the check queue and the merge queue, and keeps running when other work is paused because a plan is nearly used up (the quota hold). You get one alert when it is ready to go live.
 - tick **Doesn't need code changes** for research, wiki or docs work, so it can close with no change to the repository
 - under **After it goes live**, write what you must do once the change is live, one step per line. When the change is live, a card on Decisions brings these steps to you. It names the ticket that went live, says why the steps matter and what happens if you skip them, then lists the steps.
 

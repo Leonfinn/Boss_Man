@@ -282,7 +282,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // GitHub CI failed meanwhile (BOS-1070): the job runs on (a pass is reused next time), but this attempt is over.
           // BOS-3747: unless CI's verdict takes the ticket out of the line (sent back, held): then ciVerdict stops the job.
           if (o.stop?.stopped) {
-            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge line" });
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "GitHub CI failed first; the job carries on for a pass to reuse, unless the ticket left the merge queue" });
             return { status: "stopped" };
           }
           await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
@@ -720,7 +720,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
-            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
+            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge queue ahead" : "waiting for a place in the merge queue" });
           }
           await pause();
           await refreshSpare();
@@ -817,7 +817,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // the wait whenever this member restacks or its attempt ends without landing.
           const ownStop: CiStop = { stopped: false };
           const side = ci ? trainCi(prep, ownStop) : null;
-          let haltWhy = "the merge train prepared it again on a new base";
+          let haltWhy = "the merge queue prepared it again on a new base";
           /**
            * The member's own side ends the attempt: GitHub's wait stops first (as alongsideCi's `stop`). If GitHub's verdict
            * was decided meanwhile (it may already have sent the ticket back), that is the answer, so nobody is sent back twice.
@@ -933,7 +933,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           }
           if (fin.status === "main_moved") {
             // Something landed outside the train (a hand merge, a ticket on the old path): prepare again on main.
-            haltWhy = "the merge train prepared it again on a new base";
+            haltWhy = "the merge queue prepared it again on a new base";
             if (!(await restack("main_moved"))) return fin;
             continue;
           }

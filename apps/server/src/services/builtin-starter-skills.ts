@@ -54,7 +54,7 @@ Run it each time you write a ticket, assign or reassign one, nudge a colleague, 
 - Nudge once. If it matters, change the plan (reassign, or raise a card) instead of nudging again.
 
 ## Settling a review
-- Approved work stays in review until it merges. Moving it back to in progress or to blocked hides it from the merge line.
+- Approved work stays in review until it merges. Moving it back to in progress or to blocked hides it from the merge queue.
 - Send work back only for the ticket's own criteria. A new finding that is not a blocker becomes a follow-up ticket.
 - After three rounds the owner decides; say so instead of sending it round again.
 

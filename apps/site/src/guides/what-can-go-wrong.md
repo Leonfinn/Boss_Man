@@ -118,7 +118,7 @@ Each answer was checked against Boss Man's code on 6 December 2026. Boss Man is 
 
 - Each ticket has its own copy of the code and its own branch.
 - Every merge is tried in a throwaway copy before it lands, and the project's checks run first. See [the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
-- The sign-off card warns you when a branch clashes with one ahead of it in the merge line, so a sign-off now would likely be needed again.
+- The sign-off card warns you when a branch clashes with one ahead of it in the merge queue, so a sign-off now would likely be needed again.
 - Tickets can wait on other tickets, and **Hold new starts while this many merges are waiting** keeps new work back while merges pile up. It is off by default. See [in-progress limits](/guides/board-and-decisions#in-progress-limits).
 
 **Not covered yet.** Nothing checks, before work starts, whether several tickets should run in parallel at all. That is down to the CEO's planning and to you.

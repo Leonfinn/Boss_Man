@@ -160,7 +160,7 @@ export function mergeJamService(
         companyId,
         ticketId: first.ticketId,
         reason: BRAKE_OFF_REASON,
-        note: `${startBrakeText(warn)}. The merge line has grown for an hour and new starts are not held. The owner sets the limit in Settings → "Hold new starts while this many merges are waiting"; ask them to, with the suggested number. This is the one wake for this stretch.`,
+        note: `${startBrakeText(warn)}. The merge queue has grown for an hour and new starts are not held. The owner sets the limit in Settings → "Hold new starts while this many merges are waiting"; ask them to, with the suggested number. This is the one wake for this stretch.`,
       })
       .catch(() => undefined);
   }
@@ -211,7 +211,7 @@ export function mergeJamService(
           if (!episode) continue;
           if (episode.ownerTold !== false) {
             const link = `#/merge-queue/${companyId}`;
-            await deps.notify({ companyId, level: "note", title: "Merges are moving again", body: "The merge line is clear: nothing is stuck any more.", link });
+            await deps.notify({ companyId, level: "note", title: "Merges are moving again", body: "The merge queue is clear: nothing is stuck any more.", link });
             if (episode.notificationIds.length) {
               await db
                 .update(notifications)

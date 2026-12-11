@@ -144,6 +144,14 @@ export const OWNER_FIGURES = {
 
 export type OwnerFigureName = keyof typeof OWNER_FIGURES;
 
+/**
+ * BOS-4118: the owner's plain British English names for the place approved work waits and for one of the merges that may
+ * run at once. Never "merge line", "merge train", "seat" or "train seat".
+ */
+export function mergeQueueWords(): { queue: "merge queue"; slot: "merge slot" } {
+  return { queue: "merge queue", slot: "merge slot" };
+}
+
 /** The one way to write an owner-visible count: "31 in the merge queue". */
 export function figureText(name: OwnerFigureName, n: number): string {
   return OWNER_FIGURES[name].label(n);

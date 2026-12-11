@@ -31,11 +31,11 @@ export const urgentBackwards = (from: string, to: string): boolean => (from === 
 
 /** The refusal for Review -> Blocked when the only wait is another ticket's merge. */
 export const REVIEW_BLOCKED_REFUSAL =
-  "Leave it in review. A ticket that passed review and only waits for another ticket's merge waits there as \"Passed, held\" and merges by itself once that ticket merges. Moving it to Blocked would drop it out of the merge line.";
+  "Leave it in review. A ticket that passed review and only waits for another ticket's merge waits there as \"Passed, held\" and merges by itself once that ticket merges. Moving it to Blocked would drop it out of the merge queue.";
 
 /** The warning for In progress -> Blocked on a ticket that has been through review, when the wait is another ticket. */
 export const IN_PROGRESS_BLOCKED_WARNING =
-  "Heads up: this ticket has already been through review. If its work is finished and it only waits for another ticket's merge, move it back to review instead: it waits there as \"Passed, held\" and merges by itself once that ticket merges. In Blocked it is out of the merge line.";
+  "Heads up: this ticket has already been through review. If its work is finished and it only waits for another ticket's merge, move it back to review instead: it waits there as \"Passed, held\" and merges by itself once that ticket merges. In Blocked it is out of the merge queue.";
 
 /**
  * The mover's reply line, when they left an unexpired plan. Who acts on it comes from actionClaim (BOS-2737): the time

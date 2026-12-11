@@ -1116,9 +1116,9 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const others = holders.length - named.length;
     const otherWords = others ? `${named.length ? " and " : ""}${others} ${others === 1 ? "merge" : "merges"} in other companies` : "";
     const who = holders.length
-      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge-train seat and has no passed check since its restart.`
+      ? `The places were held by ${named.map((n) => `"${n.title}"`).join(", ")}${otherWords}: each was restarted, is still running, is not waiting for a merge slot and has no passed check since its restart.`
       : "No restarted merge was holding a place at that moment.";
-    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge line (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
+    const words = `"${ticket.title}" waited ${mins} minutes (since ${hhmm(heldSince)}) to restart after the server took charge, held by the limit of ${limits.resumeRestartsAtOnce} merges restarting at once. Boss Man is starting it now (${hhmm(t)}); nothing needs retrying. ${who} Their merge queue (merge_line_records) since ${hhmm(heldSince)} shows why none freed its place.`;
     await opts.lineFault?.("restart-cap-held", { companyId: ticket.companyId, subject: ticket.id, ticketId: ticket.id, ref: { words }, once: true }).catch(() => null);
   }
   // shortcut: lost on restart, harmless because a restarted server retrying a merge once more is safe: a merge already done is found and closes the ticket.
@@ -2049,7 +2049,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       for (const { ticket, prefix, owner } of heldRows) {
         const scope = (await agentWipHold(db, ticket)).hold?.scope;
         const [busyWake] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.ticketId, ticket.id), eq(wakes.status, "queued"), eq(wakes.statusReason, HELD_AGENT))).limit(1);
-        const why = busyWake && (!scope || scope === "next_up") ? `its wake waits behind ${owner}'s live run` : scope === "queue" ? "held while the merge line or check queue is long" : scope === "company" ? "held by the company limit" : scope === "agent" ? `held behind ${owner}'s own limit` : scope === "next_up" ? `next up behind ${owner}'s current run` : "held by a WIP limit";
+        const why = busyWake && (!scope || scope === "next_up") ? `its wake waits behind ${owner}'s live run` : scope === "queue" ? "held while the merge queue or check queue is long" : scope === "company" ? "held by the company limit" : scope === "agent" ? `held behind ${owner}'s own limit` : scope === "next_up" ? `next up behind ${owner}'s current run` : "held by a WIP limit";
         heldLines.push(`- ${ticketRef(prefix, ticket.number) ?? ticket.id} "${ticket.title}" (assigned to ${owner}, ${why}${ticket.urgent ? ", urgent" : ""}${ticket.risk ? `, ${ticket.risk} risk` : ""})`);
       }
       // The lists, without the slot count that changes every pass: the same lists already asked about aren't asked again.

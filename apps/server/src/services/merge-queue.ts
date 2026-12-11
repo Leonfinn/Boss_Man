@@ -246,7 +246,7 @@ export type LandingTurnView = {
 };
 
 /** The label of a merge waiting for a place in the merge line; the place count is added to this same text, so both use the one constant. */
-const PLACE_WAIT_LABEL = "waiting for a place in the merge line";
+const PLACE_WAIT_LABEL = "waiting for a place in the merge queue";
 
 /**
  * waiting_for_ci (BOS-1871): its landing is under way, its check holds no slot any more, and it waits only for GitHub CI on its merge copy.
@@ -1040,7 +1040,7 @@ export function mergeQueueService(
           waiting.push({
             ...base,
             state: "waiting_for_slot",
-            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge line or has passed its check, within an hour at most`,
+            label: `waiting to restart after the server update: only a few merges restart at once, and this one starts when one of them is waiting for its place in the merge queue or has passed its check, within an hour at most`,
             stuck: capStuck,
             next: capStuck ? "It has waited past the restart limit's hour and did not start by itself. Retry the merge on the ticket to start it now." : "Boss Man starts it by itself; nothing to do.",
             actor: "system",
@@ -1054,7 +1054,7 @@ export function mergeQueueService(
         if (alone) {
           // BOS-1515: held to land on main alone. Say who it clashed with and in which files, and what happens next.
           const clash = clashWords(alone.clashWith, alone.files);
-          blockerOf.set(r.id, "The tickets ahead of it in the merge line haven't merged yet.");
+          blockerOf.set(r.id, "The tickets ahead of it in the merge queue haven't merged yet.");
           waiting.push({
             ...base,
             state: "waiting_for_seat",
@@ -1070,7 +1070,7 @@ export function mergeQueueService(
           continue;
         }
         if (detail?.seatWait?.includes(r.id) || trainSeats.has(r.id)) {
-          blockerOf.set(r.id, "Every place in the merge line is taken.");
+          blockerOf.set(r.id, "Every merge slot is taken.");
           waiting.push({ ...base, state: "waiting_for_seat", label: `${PLACE_WAIT_LABEL}${why}`, stuck: overAnHour, next: "It gets a place as soon as one frees; its check then starts by itself.", actor: "system", decisionId: null });
           continue;
         }

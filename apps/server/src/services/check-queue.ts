@@ -382,7 +382,7 @@ export function checkQueue(db: Db) {
   }
 
   /** Why a queued job of a ticket waiting for its train seat is not in the serving order (BOS-1504). */
-  const TRAIN_HELD = "waiting for a place in the merge line";
+  const TRAIN_HELD = "waiting for a place in the merge queue";
 
   /** The serving order, and the queued jobs the merge train holds back (BOS-1504); the rest left out are a red main's. */
   async function serving(now = new Date(), trainFirst = true): Promise<{ order: CheckJob[]; trainHeld: Set<string> }> {
@@ -548,7 +548,7 @@ export function checkQueue(db: Db) {
   async function moveSeatWaiter(companyId: string, ticketId: string, by: string, reason?: string, now = new Date()): Promise<boolean> {
     const [t] = await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
     if (!t || !retierWaiting(t.projectId, ticketId, 0)) return false;
-    await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge line${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
+    await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge queue${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
     return true;
   }
 

@@ -101,7 +101,7 @@ export function conflictNote(conflicts: Array<{ ref: string | null; title: strin
   const list = names.length === 1 ? names[0] : names.length === 2 ? `${names[0]} and ${names[1]}` : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
   const it = names.length === 1 ? "it" : "they";
   const them = names.length === 1 ? names[0] : "them";
-  return `Conflicts with ${list}, which ${names.length === 1 ? "is" : "are"} ahead in the merge line. If you sign now, ${it}'ll likely need signing again after ${them} land${names.length === 1 ? "s" : ""}.`;
+  return `Conflicts with ${list}, which ${names.length === 1 ? "is" : "are"} ahead in the merge queue. If you sign now, ${it}'ll likely need signing again after ${them} land${names.length === 1 ? "s" : ""}.`;
 }
 
 /** The server's last row for the ticket: is it in the merge line (approved and not merged or left)? */

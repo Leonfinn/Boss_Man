@@ -420,8 +420,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if (m1.status === "early") return m1.result;
   // The ticket left review while its merge waited (in or for the train, on its check job: BOS-1757, BOS-1769, or for the
   // landing turn: BOS-1762); nothing was pushed.
-  if (m1.status === "left_review") return { outcome: "check_stuck", delivered: null, detail: { note: "The ticket left review while its merge check waited or ran, or while it waited in the merge train or for the landing turn, so nothing was merged." } };
-  if (m1.status === "handed_over") return { outcome: "check_stuck", delivered: null, detail: { note: "Handed over while the merge waited (in the merge train or on its check job); the server now in charge restarts it." } };
+  if (m1.status === "left_review") return { outcome: "check_stuck", delivered: null, detail: { note: "The ticket left review while its merge check waited or ran, or while it waited in the merge queue or for the landing turn, so nothing was merged." } };
+  if (m1.status === "handed_over") return { outcome: "check_stuck", delivered: null, detail: { note: "Handed over while the merge waited (in the merge queue or on its check job); the server now in charge restarts it." } };
   const m0 = m1;
   // BOS-1413: the branch got a commit the reviews never covered. Nothing was pushed; the queued check is dropped, the sign-off
   // card (if any) is withdrawn and the ticket goes back to its author, then to a new review round.

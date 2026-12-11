@@ -758,7 +758,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     if (!(await withinCap(c.id, "nudges", s))) return "tripped";
     const w = await deps.notify(boss.id, {
       reason: WATCHDOG_ESCALATE_REASON,
-      note: `Boss Man's watchdog: ${what}. Nothing needs doing on the tickets; the check line is backed up, so look at what holds it (Settings → Server and runner, or the merge line).\n${untrusted("board: the watchdog's problem list", lines.join("\n"))}\nYou are told once per ticket.`,
+      note: `Boss Man's watchdog: ${what}. Nothing needs doing on the tickets; the check line is backed up, so look at what holds it (Settings → Server and runner, or the merge queue).\n${untrusted("board: the watchdog's problem list", lines.join("\n"))}\nYou are told once per ticket.`,
     });
     if (w.status === "dropped") return "hand_off";
     // One note is one action against the cap, however many tickets it names: one row, every flag listed on it.

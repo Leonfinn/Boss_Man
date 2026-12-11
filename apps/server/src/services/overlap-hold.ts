@@ -42,8 +42,8 @@ export function overlapHoldNote(ahead: Array<Named & { pending?: boolean }>, fil
   const one = ahead.length === 1;
   // BOS-3889: a priority ticket sent back only to fix a clash with main keeps its place; say so instead of "approved".
   const where = ahead.some((a) => a.pending)
-    ? `${one ? "is" : "are"} ahead in the merge line (${one ? "it was" : "one or more were"} sent back only to fix a clash with main and ${one ? "keeps its" : "keep their"} place)`
-    : `${one ? "is" : "are"} approved and in the merge line`;
+    ? `${one ? "is" : "are"} ahead in the merge queue (${one ? "it was" : "one or more were"} sent back only to fix a clash with main and ${one ? "keeps its" : "keep their"} place)`
+    : `${one ? "is" : "are"} approved and in the merge queue`;
   return `Held before review: ${list(ahead.map(nameOf))} ${where}, and ${one ? "it changes" : "they change"} the same files as this branch: ${namedFiles(files)}. Reviewing now would be undone when ${one ? "it lands" : "they land"}, so this ticket waits on ${one ? "it" : "them"} (until merged) and its reviews don't open yet. You'll be woken once ${one ? "it is" : "they are"} on main: merge main if it clashes, then move this ticket to review.`;
 }
 
@@ -187,7 +187,7 @@ export async function overlapLinkBlockers(db: Db, ticketId: string): Promise<Set
  * tickets; `still` names what holds the ticket after that. "No longer held" is said only when `still` is empty.
  */
 export function overlapLeftNote(left: string[], still: string[]): string {
-  const gone = `${list(left)} left the merge line without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
+  const gone = `${list(left)} left the merge queue without merging, so ${left.length === 1 ? "it is" : "they are"} no longer ahead`;
   if (!still.length) return `No longer held before review: ${gone}. Move this ticket to review again when it's ready.`;
   return stillHeldNote(gone, still);
 }

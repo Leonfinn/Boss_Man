@@ -135,13 +135,13 @@ export function judge(f: Facts, now: Date): Verdict {
   const alarms: Verdict["alarms"] = [];
   const seen = (what: string) => `${what}; still on live state: ${under.length ? under.join("; ") : "nothing under way"}`;
   if (f.movedBack) alarms.push({ cause: "moved_back", key: `moved_back:${f.movedBack.id}`, text: seen(`moved backwards (${f.movedBack.text})`) });
-  if (f.left) alarms.push({ cause: "left_line", key: `left:${f.left.id}`, text: seen(`sent back from the merge line (left, moved to ${f.left.to})`) });
+  if (f.left) alarms.push({ cause: "left_line", key: `left:${f.left.id}`, text: seen(`sent back from the merge queue (left, moved to ${f.left.to})`) });
   const lr = f.lastRun;
   if (lr && lr.endedAt && lr.outcome && CUT_OFF.test(lr.outcome) && !f.liveRuns.length && now.getTime() - lr.endedAt.getTime() < EVENT_WINDOW_MS) {
     alarms.push({ cause: "cut_off", key: `cut_off:${lr.id}`, text: seen(`its last run was cut off (${lr.outcome}, ended ${ageWords(now.getTime() - lr.endedAt.getTime())} ago)`) });
   }
   if (waitingSeat && f.seatsFree && now.getTime() - lineEv!.at.getTime() >= QUIET_AFTER_MS) {
-    alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text: `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())} for a place in the merge line while a check slot is free` });
+    alarms.push({ cause: "seat_free", key: `seat_free:${lineEv!.at.toISOString()}`, text: `it has waited ${ageWords(now.getTime() - lineEv!.at.getTime())} for a place in the merge queue while a check slot is free` });
   }
   for (const c of ciRuns) {
     const ran = now.getTime() - c.since.getTime();

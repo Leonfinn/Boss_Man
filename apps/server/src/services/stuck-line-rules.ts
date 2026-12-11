@@ -179,7 +179,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .from(activity)
         .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, row.startedAt)))
         .limit(1);
-      return moved ? "the ticket moved in the merge line since" : null;
+      return moved ? "the ticket moved in the merge queue since" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
@@ -188,7 +188,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // BOS-3676: a check that ended before the row is named with its true outcome; "no merge check has started" only when none ran.
       const last = await lastMergeCheck(db, row.subject);
       const what = last && last.endedAt.getTime() <= row.startedAt.getTime() ? `no merge check is queued or running for it; ${lastCheckWords(last)}` : "no merge check has started for it";
-      return `${await ticketTitle(db, row.subject)} has held a merge-train seat since ${hhmm(row.startedAt)} and ${what} (a seat should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
+      return `${await ticketTitle(db, row.subject)} has held a merge slot since ${hhmm(row.startedAt)} and ${what} (a merge slot should have a check within ${SEAT_NO_CHECK_MIN} minutes).`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -224,7 +224,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .from(activity)
         .where(and(eq(activity.ticketId, t.id), eq(activity.kind, MERGE_LINE_KIND), gt(activity.at, row.startedAt), notInArray(sql`${activity.detail}->>'event'`, PASS_EVENTS)))
         .limit(1);
-      return moved ? "the ticket moved in the merge line since" : null;
+      return moved ? "the ticket moved in the merge queue since" : null;
     },
     fixer: async (db, row) => (await infraEngineer(db, row.companyId))?.id ?? null,
     blocksOwner: async () => false,
@@ -235,7 +235,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const lastPass = last ? Math.max(last.endedAt.getTime(), last.ci?.at.getTime() ?? 0) : row.startedAt.getTime();
       // The clock started later than the pass when it waited behind a check ahead: say when that check ended.
       const ahead = row.startedAt.getTime() > lastPass ? `, the merge check ahead of it ended at ${hhmm(row.startedAt)}` : "";
-      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed seat should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge line and server_status mergeTrain before anything is moved.`;
+      return `${await ticketTitle(db, row.subject)} ${passed}${ahead}, and has not landed (a passed merge slot should land within ${PASSED_NOT_LANDED_MIN} minutes). Look at the merge queue and server_status mergeTrain before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => row.subject,
@@ -286,7 +286,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
         .from(checkJobs)
         .where(and(eq(checkJobs.projectId, p.id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
         .limit(1);
-      if (!live) return "no ticket waits in the merge line";
+      if (!live) return "no ticket waits in the merge queue";
       const landed = await lastLandingAt(db, row.companyId, p.id, now);
       if (landed && landed.getTime() > row.startedAt.getTime()) return `a ticket landed at ${hhmm(landed)}`;
       const [merged] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.projectId, p.id), gte(tickets.mergedAt, new Date(row.startedAt.getTime() + 1)))).limit(1);
@@ -299,7 +299,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const [p] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, row.subject));
       const ref = refOf(row);
       const waiting = typeof ref.waiting === "number" ? ref.waiting : null;
-      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? "" : "s"} wait or run in its line` : "tickets wait in its line"} (${NO_LANDING_MIN} minutes). Look at server_status mergeTrain and the merge line before anything is moved.`;
+      return `Nothing has merged in ${p ? `"${p.name}"` : "a project"} since ${hhmm(row.startedAt)} while ${waiting ? `${waiting} merge check${waiting === 1 ? "" : "s"} wait or run in its queue` : "tickets wait in its queue"} (${NO_LANDING_MIN} minutes). Look at server_status mergeTrain and the merge queue before anything is moved.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
   },
@@ -370,7 +370,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     fixer: "ceo",
     key: (row) => `merge-stall:${row.subject}`,
     clearWhen: (row, ref) => ({ kind: "mergeStallGone", projectId: str(ref.projectId) ?? row.subject, cause: str(ref.cause) ?? "" }),
-    fallback: "The merge line has stalled.",
+    fallback: "The merge queue has stalled.",
   }),
   "landing-turn-late": eventRule({
     actByMin: 60,
@@ -391,7 +391,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     fixer: "ceo",
     key: (row) => `line-holder:${row.subject}`,
     clearWhen: (row) => ({ kind: "ticketMerged", ticketId: row.subject }),
-    fallback: "The ticket that holds the merge line was sent back.",
+    fallback: "The ticket that holds the merge queue was sent back.",
   }),
   // BOS-4010: after a server start the restart cap (sweeps.ts resumeMergesOnPromotion) held an approved merge for over
   // RESTART_CAP_MAX_HOLD_MIN. Boss Man has started it anyway by then, so the card reports a cap that did not free its places,
