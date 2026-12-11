@@ -10,15 +10,17 @@
  *    ledger's `found`, which keeps one card per key. Their `met` is only a stub for the closer: the card closes by its own
  *    `clearWhen`, so nothing reads `met` for them except the guard test, which expects a truthy answer on a stray row.
  */
-import { and, desc, eq, gt, gte, inArray, isNotNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, decisions, projects, reviewHolds, reviewHoldWaits, tickets } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
+import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { MERGE_LINE_KIND, lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
+import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 
 export const LINE_KINDS = [
   "seat-no-check",
@@ -327,13 +329,15 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     },
   },
 
-  // BOS-3743: a pre-review check has waited past QUICK_CEILING_MIN, the longest wait the line promises. One card per company,
-  // naming the oldest such check and its minutes; it closes when that check starts (a later overdue one raises the next card).
+  // BOS-3743 / BOS-4085: a pre-review check has waited past QUICK_CEILING_MIN, the longest wait the line promises. One card per
+  // company, naming the oldest such check and its minutes when raised; it clears only once no queued pre-review check for the
+  // company is still past QUICK_CEILING_MIN (respecting any update-hold floor), so a draining backlog does not close and re-wake
+  // on every job start.
   "quick-check-overdue": eventRule({
     actByMin: 30,
     fixer: "infra",
     key: (row) => `quick-check-overdue:${row.companyId}`,
-    clearWhen: (row) => ({ kind: "checkJobTaken", jobId: row.subject }),
+    clearWhen: (row) => ({ kind: "quickChecksWithinCeiling", companyId: row.companyId }),
     fallback: "A quick check has waited past the longest wait the check line promises.",
   }),
 
@@ -410,9 +414,9 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
 /** The checks a ClearWhen of the line kinds makes (alert-clearing.ts calls this for each of its new shapes). */
 export async function lineClearReason(
   db: Db,
-  c: Extract<ClearWhen, { kind: "checkFailureQuiet" | "mergeStallGone" | "checkJobTaken" | "mainGreen" | "queueGrowthOver" }>,
+  c: Extract<ClearWhen, { kind: "checkFailureQuiet" | "mergeStallGone" | "checkJobTaken" | "mainGreen" | "queueGrowthOver" | "quickChecksWithinCeiling" }>,
   now: Date,
-  deps: { mergeStallStanding?: (projectId: string, cause: string) => boolean },
+  deps: { mergeStallStanding?: (projectId: string, cause: string) => boolean; updateWaits?: () => Promise<ActiveWait[]> },
 ): Promise<string | null> {
   switch (c.kind) {
     case "checkFailureQuiet": {
@@ -447,5 +451,20 @@ export async function lineClearReason(
     }
     case "queueGrowthOver":
       return queueGrowthOverReason(db, c.companyId, now);
+    case "quickChecksWithinCeiling": {
+      const waits = await (deps.updateWaits ? deps.updateWaits() : activeWaits(db));
+      if (waits.some((w) => blocksClass(w.kind, "quick-check-runner"))) return "quick checks are held for an update";
+      const cutoff = new Date(now.getTime() - QUICK_CEILING_MIN * 60_000);
+      const quickFloor = await readUpdateHoldFloor(db, "quick-check-runner");
+      if (quickFloor && quickFloor.getTime() >= cutoff.getTime()) {
+        return `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes since the update hold ended`;
+      }
+      const [over] = await db
+        .select({ id: checkJobs.id })
+        .from(checkJobs)
+        .where(and(eq(checkJobs.companyId, c.companyId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, cutoff)))
+        .limit(1);
+      return over ? null : `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes`;
+    }
   }
 }
