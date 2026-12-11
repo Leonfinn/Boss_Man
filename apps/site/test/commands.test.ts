@@ -39,13 +39,18 @@ const INLINE = `curl -fsSL "${BASE}/$(curl -fsS ${RELEASE} | grep -m1 '"tag_name
 describe("placeholders in a copyable command", () => {
   it("names a <...>, YOUR_... or {{...}} the reader would have to fill in", () => {
     expect(placeholderIn("git clone <owner>/<repo> $B/src")).toBe("<owner>");
+    // The literal shape the owner pasted on 11 Dec, with a name the guides do not sanction: the gate fails it, so a new
+    // placeholder like it can never reach a publish.
+    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-port>")).toBe("<host-port>");
     expect(placeholderIn("docker login -u YOUR_USER")).toBe("YOUR_USER");
     expect(placeholderIn("BOSSMAN_REGISTRY=docker.io/{{namespace}}")).toBe("{{namespace}}");
     expect(placeholderIn('echo "$(curl -fsS https://x')).toBe("$(");
   });
 
   it("passes the placeholders the guides sanction (BOS-2735): a value only the reader knows, explained beside it", () => {
-    // The same list install-commands.test.ts enforces, so the gate agrees with the install guide instead of failing it.
+    // One list shared with install-commands.test.ts, so the gate agrees with the install guide instead of failing its
+    // commands. `<host-ip>` is on that list; BOS-4137 removes it from the install command itself (which this ticket must not
+    // change), so the gate leaves the sanctioned name to the guide policy rather than overriding it here.
     expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-ip>")).toBe("");
     expect(placeholderIn("mkdir -p <your pool>/boss-man")).toBe("");
     expect(placeholderIn("git clone <repo-https-url> $B/src")).toBe("");
@@ -134,10 +139,13 @@ describe("a page passes only when every command and link works", () => {
     expect(problem).toContain("<owner>");
   });
 
-  it("passes the sanctioned <host-ip> in the one-command line (BOS-2735)", async () => {
+  it("fails the 11 Dec one-command shape with an unsanctioned placeholder, naming page, command and placeholder", async () => {
     const { fetchImpl } = network({ [`${BASE}/v1.2.3/install-images.sh`]: 200 });
-    const block = INLINE.replace("/install-images.sh\"", "/install-images.sh\" | bash -s -- --host <host-ip>");
-    expect(await checkPage("/guides/install", { blocks: [{ label: "Run it", text: block }], fetchImpl, latestTag: async () => "v1.2.3" })).toEqual([]);
+    const block = INLINE.replace("/install-images.sh\"", "/install-images.sh\" | bash -s -- --host <host-port>");
+    const [problem] = await checkPage("/guides/install-on-linux", { blocks: [{ label: "Run on the machine", text: block }], fetchImpl, latestTag: async () => "v1.2.3" });
+    expect(problem).toContain("/guides/install-on-linux");
+    expect(problem).toContain('"Run on the machine"');
+    expect(problem).toContain("<host-port>");
   });
 
   it("fails a 404 download link, naming the page and the address", async () => {

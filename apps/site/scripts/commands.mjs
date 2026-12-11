@@ -38,6 +38,8 @@ export function badAnglePlaceholders(command) {
   return [...command.matchAll(ANGLE)].map((m) => m[1]).filter((name) => !ALLOWED_PLACEHOLDERS.some((p) => p.pattern.test(name)));
 }
 
+
+
 // A `YOUR_...` left for the reader, a bare `{{namespace}}` (a reader placeholder, not a Go template action that runs as
 // typed), or a `$(` with nothing closing it (the command breaks when pasted).
 const READER_PLACEHOLDERS = [

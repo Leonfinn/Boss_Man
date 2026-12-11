@@ -94,11 +94,26 @@ describe("the publish gate over a built site", () => {
     expect(problems.some((p) => p.startsWith("docs/35-install-from-images.md") && p.includes("<owner>"))).toBe(true);
   });
 
-  it("passes the sanctioned <host-ip> in the live install command (BOS-2735), so the gate agrees with the guides", async () => {
+  it("passes the one-command line whose <host-ip> the guides sanction (BOS-2735), so the gate agrees with the guide", async () => {
     const oneCommand = `${INSTALL} -s -- --host <host-ip>`;
     const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(oneCommand)) });
     const { fetchImpl } = network({ statuses: { [`${BASE}/v1.2.3/install-images.sh`]: 200 }, tags: { [RELEASE]: "v1.2.3" } });
     expect(await checkCommands({ dist, repoRoot: repo, fetchImpl })).toEqual([]);
+  });
+
+  it("fails the 11 Dec site in both ways: the install-images.sh 404 and an unsanctioned placeholder, each named with page, command and URL", async () => {
+    // The two shapes that broke the site: the newest release has no install-images.sh (the file was a 404), and a command
+    // carries a literal <...> bare. One page carries both, and the gate names both problems. (<host-ip> itself is on the
+    // BOS-2735 allowlist and is removed from the install command by BOS-4137; an unsanctioned name of the same shape shows
+    // the placeholder rule catches a new one before it can publish.)
+    const oneCommand = `${INSTALL} -s -- --host <host-port>`;
+    const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(oneCommand)) });
+    const { fetchImpl } = network({ tags: { [RELEASE]: "v1.2.3" } }); // the release lacks install-images.sh: 404
+    const problems = await checkCommands({ dist, repoRoot: repo, fetchImpl });
+    expect(problems).toHaveLength(2);
+    expect(problems.some((p) => p.includes("<host-port>"))).toBe(true);
+    expect(problems.some((p) => p.includes(`${BASE}/v1.2.3/install-images.sh`) && p.includes("does not carry this file"))).toBe(true);
+    for (const p of problems) expect(p).toContain('"Run on the machine"');
   });
 
   it("says so when the newest release cannot be found, rather than passing a file it could not resolve", async () => {
