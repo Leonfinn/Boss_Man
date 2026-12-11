@@ -174,7 +174,7 @@ function footer(vars) {
   <div class="wrap">
     <div>
       <a class="brand" href="/"><img src="/img/boss-mark-64.png" srcset="/img/boss-mark-64.png 1x, /img/boss-mark-256.png 4x" width="40" height="40" alt="">Boss Man</a>
-      <p>Boss Man is in beta. Its own agents build it, and some parts are still rough. Free and open source under the Apache 2.0 licence.</p>
+      <p>Boss Man is in beta. Its own agents build it, and some parts are still rough. Free to self-host and source-available, under the PolyForm Shield licence.</p>
     </div>
     <nav aria-label="Footer">
       <a href="/guides/">Guides</a><a href="/whats-new">What's new</a>${roadmap}<a href="/about">About</a><a href="/faq">FAQ</a><a href="${vars.repo}">GitHub</a><a href="${vars.issues}">Report a problem</a><a href="${vars.licence}">Licence</a>
@@ -193,7 +193,7 @@ function softwareApplication(config, meta, siteUrl) {
     applicationCategory: "DeveloperApplication",
     operatingSystem: "Linux, macOS, Windows (with Docker)",
     isAccessibleForFree: true,
-    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    license: "https://polyformproject.org/licenses/shield/1.0.0",
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
     ...(siteUrl && { url: siteUrl + "/", image: siteUrl + config.ogImage }),
     sameAs: [config.repo],
@@ -606,7 +606,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     g.meta.nav = "guides";
   }
   if (guides.length) {
-    const indexMeta = { title: "Boss Man guides: install, run and manage AI agents", description: "Install Boss Man, set up your first AI agent team, and learn the board, reviews, permissions and costs. Free and open source.", path: "/guides/", nav: "guides", body: "guide-page" };
+    const indexMeta = { title: "Boss Man guides: install, run and manage AI agents", description: "Install Boss Man, set up your first AI agent team, and learn the board, reviews, permissions and costs. Free to self-host.", path: "/guides/", nav: "guides", body: "guide-page" };
     write(indexMeta, guidesIndex(guides, { vars }), "guides/index.html", guides.map((g) => path.join(srcDir, "guides", g.file)));
     for (const g of guides) {
       // seoTitle (optional) is the exact <title> for search results; without it the H1 title gets the site suffix.
