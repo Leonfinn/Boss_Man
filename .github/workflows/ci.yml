@@ -428,6 +428,8 @@ jobs:
         run: |
           set -euo pipefail
           # The registry lives only on this runner for this step. Nothing leaves the machine (the runner image holds Claude Code, DR-050).
+          # Pulled first through the shared retry script (BOS-4213): one Docker Hub 500 on the manifest failed a bare docker run.
+          PULL_BUILDKIT_IMAGE=registry:2.8.3 scripts/pull-buildkit.sh
           docker run -d --name bm-local-registry -p 127.0.0.1:5000:5000 registry:2.8.3
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 1; done
           reg=localhost:5000/ci
