@@ -465,6 +465,7 @@ export function ServerPanel() {
   const { role, version, commit, startedAt } = h.data;
   const b = bg.data;
   const bl = dailyBackupLine(backup.data);
+  const movedAway = role === "standby" && !!h.data.standbyReason;
   return (
     <Section id="server-h" title="Server">
       <dl className="facts" data-testid="server-role">
@@ -481,36 +482,44 @@ export function ServerPanel() {
           {bl.warn && <span className="muted"> · over 36 hours ago: check that the backup service is running (an alert is on your list)</span>}
           {backup.data?.failed && <span className="muted"> · the last attempt failed: {backup.data.failed.message}</span>}
         </dd>
-        {b?.enabled && (
-          <>
-            <dt>Server copies</dt>
-            <dd>
-              Two server copies: on. This page comes from the live copy <span className={`tag ${b.self}`}>{b.self}</span>
-            </dd>
-            {b.colours.map((c) => (
-              <CopyRow key={c.colour} c={c} />
-            ))}
-            {b.colours.some((c) => !c.up) && (
-              <>
-                <dt>Note</dt>
-                <dd data-testid="copy-down-note">
-                  {b.colours.find((c) => c.colour === b.self)?.role === "leader"
-                    ? "One of the two server copies is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
-                    : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
-                </dd>
-              </>
-            )}
-          </>
-        )}
+        {b?.enabled && <ServerCopies b={b} movedAway={movedAway} />}
       </dl>
     </Section>
   );
 }
 
+/** The two-copies rows of the Server panel. `movedAway`: this copy is held back after a move (BOS-4041), and the rows say so rather than "spare copy". */
+export function ServerCopies({ b, movedAway }: { b: Extract<BlueGreen, { enabled: true }>; movedAway: boolean }) {
+  return (
+    <>
+      <dt>Server copies</dt>
+      <dd>
+        Two server copies: on. This page comes from the live copy <span className={`tag ${b.self}`}>{b.self}</span>
+      </dd>
+      {b.colours.map((c) => (
+        <CopyRow key={c.colour} c={c} movedAway={movedAway && c.colour === b.self} />
+      ))}
+      {b.colours.some((c) => !c.up) && (
+        <>
+          <dt>Note</dt>
+          <dd data-testid="copy-down-note">
+            {movedAway
+              ? "This copy was moved to another machine and is held back on purpose, so it is not in charge here. That is right when the live copy now runs on the new machine. To bring this copy back, follow \"Clearing the mark\" in the move guide."
+              : b.colours.find((c) => c.colour === b.self)?.role === "leader"
+                ? "One of the two server copies is not running, so there is nothing to switch back to. This is normal after a finished update (the old copy is stopped on purpose); if it is not, check the last update's result."
+                : "This copy is not in charge and the other copy is not running, so nothing is in charge. Start the live copy on the host; the update's alert lists the exact steps. If both copies are stopped this page cannot load at all, so use that alert."}
+          </dd>
+        </>
+      )}
+    </>
+  );
+}
+
 /** BOS-3981: a copy's row leads with plain words; the colour stays as a small tag after them, since the host commands use it. */
-function CopyRow({ c }: { c: Copy }) {
-  const who = c.role === "leader" ? "Live copy" : c.role === "standby" ? "Spare copy" : "Other copy";
-  const state = !c.up ? "not running" : c.role === "leader" ? "in use" : c.role === "standby" ? "ready for an update" : (c.role ?? "running");
+function CopyRow({ c, movedAway = false }: { c: Copy; movedAway?: boolean }) {
+  // BOS-4041: the copy this page comes from, held back after a move, is neither a spare nor ready for an update.
+  const who = movedAway ? "Moved-away copy" : c.role === "leader" ? "Live copy" : c.role === "standby" ? "Spare copy" : "Other copy";
+  const state = movedAway ? "held back on purpose" : !c.up ? "not running" : c.role === "leader" ? "in use" : c.role === "standby" ? "ready for an update" : (c.role ?? "running");
   return (
     <>
       <dt>

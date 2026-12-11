@@ -165,6 +165,23 @@ describe.skipIf(!URL)("leader lock (real Postgres)", () => {
       expect(a.standbyReason()).toBeNull();
     });
 
+    it("a standby colour (BOSSMAN_ROLE=standby) reads the mark at start and says why; promote does not get it past the mark", async () => {
+      const { s, refuse } = answers();
+      const logs: string[] = [];
+      const standby = mk({ refuse, role: "standby", log: (m) => logs.push(m) });
+      let promoted = 0;
+      standby.onPromote(() => void promoted++);
+      await standby.start();
+      await callsReach(s, 3);
+      expect([standby.role(), standby.standbyReason(), promoted]).toEqual(["standby", s.reason, 0]);
+      expect(logs.filter((m) => m.includes("stays STANDBY")).length).toBe(1);
+      await standby.promote();
+      await callsReach(s, s.calls + 3);
+      expect([standby.isLeader(), promoted]).toEqual([false, 0]);
+      s.reason = null;
+      await waitFor(() => standby.isLeader());
+    });
+
     it("another server leads while a moved-away copy of the same database stays out", async () => {
       const { s, refuse } = answers();
       const moved = mk({ refuse });

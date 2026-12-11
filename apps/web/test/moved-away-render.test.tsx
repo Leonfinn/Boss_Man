@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
-import { RoleFact } from "../src/pages/settings/ThisHost";
+import { RoleFact, ServerCopies } from "../src/pages/settings/ThisHost";
 
 // BOS-4041: Settings → Server shows when this copy is held back on purpose because it was moved to another machine,
 // and how to lift it. The real RoleFact is rendered with the real styles.css in a headless browser at the owner's two
@@ -88,6 +88,64 @@ describe.skipIf(!browser)("Settings → Server: a copy held back after a move, i
       }
     });
   }
+
+  // Two server copies (blue/green): the rows and the note must agree with the Role row, not call the held copy a spare.
+  const colours = (self: "blue" | "green") => [
+    { colour: "blue" as const, up: self === "blue", role: self === "blue" ? "standby" : null, commit: self === "blue" ? "abcdef0123" : null, startedAt: self === "blue" ? "2026-12-09T10:00:00Z" : null },
+    { colour: "green" as const, up: self === "green", role: self === "green" ? "standby" : null, commit: self === "green" ? "abcdef0123" : null, startedAt: self === "green" ? "2026-12-09T10:00:00Z" : null },
+  ];
+  const copies = (movedAway: boolean) => page(renderToStaticMarkup(<><RoleFact role="standby" standbyReason={movedAway ? reason : null} /><ServerCopies b={{ enabled: true, self: "green", colours: colours("green") }} movedAway={movedAway} /></>));
+  const readCopies = () => {
+    const dl = document.querySelector('[data-testid="server-role"]') as HTMLElement;
+    const note = document.querySelector('[data-testid="copy-down-note"]') as HTMLElement;
+    const r = (e: Element) => e.getBoundingClientRect();
+    return { text: dl.innerText, note: note.innerText, noteInside: r(note).right <= r(dl).right + 0.5 && r(note).height > 0, pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+  };
+
+  for (const dev of [
+    { name: "safari-1550", viewport: { width: 1550, height: 1611 } },
+    { name: "brave-1667", viewport: { width: 1667, height: 724 } },
+    { name: "phone-390", viewport: { width: 390, height: 844 } },
+  ]) {
+    it(`${dev.name}: with two copies, a held copy is not called a spare and the note agrees with the Role row`, async () => {
+      const p = await browser!.newPage({ viewport: dev.viewport, deviceScaleFactor: 2 });
+      try {
+        await p.setContent(copies(true), { waitUntil: "load" });
+        const got = await p.evaluate(readCopies);
+        expect(got.text).toContain("Held back on purpose: this copy was moved to another machine");
+        expect(got.text).toContain("Moved-away copy");
+        expect(got.text).not.toContain("Spare copy");
+        expect(got.text).not.toContain("ready for an update");
+        expect(got.note).toContain("held back on purpose");
+        expect(got.note).toContain('"Clearing the mark" in the move guide');
+        expect(got.note).not.toContain("Start the live copy on the host");
+        expect(got.noteInside).toBe(true);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) {
+          await p.screenshot({ path: `${scratch}/moved-away-two-copies-${dev.name}.png`, fullPage: true });
+          // "Before" for the ticket: the Role row held, the copy rows not told (what the panel showed without the movedAway prop).
+          const before = page(renderToStaticMarkup(<><RoleFact role="standby" standbyReason={reason} /><ServerCopies b={{ enabled: true, self: "green", colours: colours("green") }} movedAway={false} /></>));
+          await p.setContent(before, { waitUntil: "load" });
+          await p.screenshot({ path: `${scratch}/moved-away-two-copies-before-${dev.name}.png`, fullPage: true });
+        }
+      } finally {
+        await p.close();
+      }
+    });
+  }
+
+  it("with two copies, an ordinary standby copy keeps the spare-copy rows and the old note", async () => {
+    const p = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
+    try {
+      await p.setContent(copies(false), { waitUntil: "load" });
+      const got = await p.evaluate(readCopies);
+      expect(got.text).toContain("Spare copy");
+      expect(got.text).not.toContain("Moved-away copy");
+      expect(got.note).toContain("Start the live copy on the host");
+    } finally {
+      await p.close();
+    }
+  });
 
   it("an ordinary standby copy keeps the old wording and shows no note", async () => {
     const p = await browser!.newPage({ viewport: { width: 1550, height: 900 } });

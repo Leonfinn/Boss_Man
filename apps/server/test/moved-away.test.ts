@@ -85,10 +85,20 @@ describe("health and readiness show why a server is on standby", () => {
   it("/api/health and /api/ready carry standbyReason", async () => {
     const { db } = await pg();
     const reason = "this copy was moved away on 2026-11-05; it stays on standby";
-    const leader = { ...createLeader(), standbyReason: () => reason };
+    // A server that is on standby (not the "single" stand-in createLeader() gives without a database URL): what a refused copy reports.
+    const leader = { ...createLeader(), role: () => "standby" as const, isLeader: () => false, standbyReason: () => reason };
     const { app } = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, leader });
     closers.push(() => app.close());
-    expect((await app.inject({ method: "GET", url: "/api/health" })).json().standbyReason).toBe(reason);
-    expect((await app.inject({ method: "GET", url: "/api/ready" })).json().standbyReason).toBe(reason);
+    for (const url of ["/api/health", "/api/ready"]) {
+      const body = (await app.inject({ method: "GET", url })).json();
+      expect([url, body.role, body.standbyReason]).toEqual([url, "standby", reason]);
+    }
+  });
+
+  it("an ordinary leader reports no reason", async () => {
+    const { db } = await pg();
+    const { app } = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, leader: createLeader() });
+    closers.push(() => app.close());
+    expect((await app.inject({ method: "GET", url: "/api/ready" })).json().standbyReason ?? null).toBeNull();
   });
 });
