@@ -200,7 +200,7 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
             {watch.heartbeatConfigured
               ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat — your outside heartbeat is set."
-              : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. Set HEARTBEAT_URL in images.env to add one."}
+              : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. To add one, set HEARTBEAT_URL in images.env and re-run the start command (installs made before this release must download the newer docker-compose.images.yml from the release page first)."}
           </p>
         </div>
       )}

@@ -112,6 +112,9 @@ describe.skipIf(!browser)("updater watch block in Settings (BOS-4040)", () => {
           expect(metrics.overflow, variant.label).toBeLessThanOrEqual(1);
           expect(metrics.text).toContain(variant.watch.heartbeatConfigured ? "Outside heartbeat: Set" : "Outside heartbeat: Not set");
           expect(metrics.text).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+          if (!variant.watch.heartbeatConfigured) {
+            expect(metrics.text).toContain("download the newer docker-compose.images.yml from the release page first");
+          }
         }
       } finally {
         await p.close();

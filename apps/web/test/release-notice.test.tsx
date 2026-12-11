@@ -121,6 +121,7 @@ describe("ReleaseNotice", () => {
     expect(box.textContent).toContain("Phone alerts: Connected (bundled ntfy)");
     expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
     expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
     unmount();
 
     stubFetchByUrl({
