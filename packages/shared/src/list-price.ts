@@ -34,7 +34,8 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
 ];
 
 /**
- * Ollama Cloud's published prices (BOS-3377): ollama.com/pricing, "Model pricing", read 2 Dec 2026. Every cloud model
+ * Ollama Cloud's published prices (BOS-3377): ollama.com/pricing, "Model pricing", read 2 Dec 2026 and re-read
+ * 7 Dec 2026 for glm-5.4 (BOS-3970). Every cloud model
  * is pay-as-you-go per million tokens with no first-party Anthropic-style cache multipliers: cached input has its own
  * per-model price and there is no published cache-write price. The Ollama plan (Pro, $20 a month) only includes a
  * dollar allowance of usage credits ($60), so a run's real cost is its tokens at these prices. The last update is cited
@@ -42,13 +43,14 @@ const PRICES: Array<{ match: RegExp; price: ListPrice }> = [
  * rather than guessed (BOS-3208).
  */
 export const OLLAMA_PRICE_SOURCE =
-  "ollama.com/pricing, read 2 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
+  "ollama.com/pricing, read 7 Dec 2026 (off-peak not used: a run's time is not recorded per turn)";
 const OLLAMA_PRICES: Array<{ match: RegExp; price: ListPrice }> = [
   { match: /^beam$/, price: { input: p(0.125), output: p(0.4), cacheRead: p(0.015) } },
   { match: /^clef$/, price: { input: p(0.24), output: p(0.24) } },
   { match: /^deepseek-v4\.1-flash$/, price: { input: p(0.3), output: p(1.2), cacheRead: p(0.006) } },
   { match: /^deepseek-v4-pro$/, price: { input: p(1.32), output: p(3.96), cacheRead: p(0.044) } },
   { match: /^gemma4$/, price: { input: p(0.14), output: p(0.4), cacheRead: p(0.05) } },
+  { match: /^glm-5\.4$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },
   { match: /^glm-5\.3$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },
   { match: /^glm-5\.3-flash$/, price: { input: p(0.15), output: p(0.5), cacheRead: p(0.03) } },
   { match: /^glm-5\.2$/, price: { input: p(1.4), output: p(4.4), cacheRead: p(0.26) } },
@@ -247,6 +249,10 @@ export type CostCheck =
 
 /** Compares a run's recorded cost with its tokens at list price. Skips (never flags) what it cannot judge. */
 export function checkRunCost(model: string | null | undefined, t: RunTokens, recordedMicros: number, provider?: string | null): CostCheck {
+  // A run with no tokens costs nothing, so it is never "unpriced": this is asked first, before the price lookup, so a
+  // zero-token run on a model with no price is not stored as `no_list_price` and does not count as "no price" on a card
+  // (BOS-3970). Checked on the raw tokens, since with zero tokens no price is needed to know the cost is nothing.
+  if (t.input + t.output + t.cacheRead + t.cacheWrite <= 0) return { status: "skipped", reason: "no_tokens" };
   const expected = expectedCostMicros(model, t, provider);
   if (!expected) return { status: "skipped", reason: "no_list_price" };
   if (recordedMicros <= 0) return { status: "skipped", reason: "no_recorded_cost" };

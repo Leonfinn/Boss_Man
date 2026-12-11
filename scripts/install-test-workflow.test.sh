@@ -62,4 +62,52 @@ grep -q "Website: publishes from this release's commit once its install test fin
 grep -q 'NOT republished' "$t/log" && fail "a stale NOT republished line was kept"
 grep -q 'Install test passed' "$t/log" || fail "the other release notes were dropped"
 
+# 5. BOS-4006: a Release run that made no release (its `release` job skipped, a weekly run inside the 120-hour wait) must
+# not boot the install machines or fail red. The gate job reads the Release run's jobs; install and record wait on it.
+gate="$(job gate)"
+install="$(job install)"
+[ -n "$gate" ] || fail "no gate job found"
+printf '%s\n' "$gate" | grep -q 'actions: read' || fail "the gate job must have actions: read (private forks)"
+printf '%s\n' "$gate" | grep -q 'timeout-minutes:' || fail "the gate job must have a timeout"
+printf '%s\n' "$install" | grep -q '^    needs: gate$' || fail "install must wait on the gate job"
+printf '%s\n' "$install" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "install must skip when the release job was skipped"
+printf '%s\n' "$record" | grep -q "needs.gate.outputs.release_skipped != 'true'" || fail "record must skip when the release job was skipped"
+printf '%s\n' "$record" | grep -q '^    needs: \[gate, install\]$' || fail "record must wait on gate and install"
+# The red failure stays: a Release run whose release job succeeded but made no release still fails the version step.
+grep -q 'The Release run succeeded but no release made since' "$wf" || fail "the red failure for a successful Release run with no release is gone"
+
+gate_step="$(printf '%s\n' "$gate" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+[ -n "$gate_step" ] || fail "no gate script found"
+printf '%s\n' "$gate_step" > "$t/gate.sh"
+# A fake gh: answers the jobs query with a jobs list in which the job named release has the conclusion in FAKE_CONCLUSION
+# ("none" = no such job), and applies the workflow's own --jq filter to it with the real jq; fails when FAKE_FAIL is set.
+cat > "$t/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+[ -z "${FAKE_FAIL:-}" ] || exit 1
+filter=""
+while [ $# -gt 0 ]; do if [ "$1" = --jq ]; then filter="$2"; fi; shift; done
+jq -n -r --arg c "$FAKE_CONCLUSION" '{jobs: ([{name: "resolve", conclusion: "success"}, {name: "addons / publish", conclusion: "skipped"}]
+  + (if $c == "none" then [] else [{name: "release", conclusion: $c}] end))}' | jq -r "$filter"
+EOF
+chmod +x "$t/gh"
+run_gate() { # event conclusion [fail] -> prints the release_skipped value; the log holds the notices
+  : > "$t/log"; : > "$t/out"
+  env -i PATH="$t:$PATH" FAKE_LOG="$t/log" FAKE_CONCLUSION="$2" FAKE_FAIL="${3:-}" GATE_RETRY_SLEEP=0 \
+    GITHUB_REPOSITORY=o/r GITHUB_OUTPUT="$t/out" EVENT_NAME="$1" RELEASE_RUN_ID=12345 bash "$t/gate.sh" > "$t/stdout" \
+    || fail "the gate step failed (event $1, release job $2)"
+  sed -n 's/^release_skipped=//p' "$t/out"
+}
+[ "$(run_gate workflow_run skipped)" = true ] || fail "a skipped release job must set release_skipped=true"
+grep -q '::notice::.*made no release' "$t/stdout" || fail "a skipped release job must say so in a notice"
+grep -q 'repos/o/r/actions/runs/12345/jobs' "$t/log" || fail "the gate must read the Release run's jobs"
+[ "$(run_gate workflow_run success)" = false ] || fail "a release job that succeeded must still be tested"
+[ "$(run_gate workflow_run none)" = false ] || fail "no release job in the list must still be tested"
+[ "$(run_gate workflow_run failure)" = false ] || fail "a failed release job must still go on to the test"
+[ "$(run_gate workflow_run x fail)" = false ] || fail "an unreadable job list must fall through to the test, not hide a failure"
+grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
+[ "$(grep -c . "$t/log")" = 3 ] || fail "an unreadable job list must be tried 3 times"
+[ "$(run_gate workflow_dispatch skipped)" = false ] || fail "a hand-started run is always tested"
+[ ! -s "$t/log" ] || fail "a hand-started run must not read any Release run"
+
 echo "install-test-workflow: ok"

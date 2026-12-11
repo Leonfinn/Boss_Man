@@ -510,7 +510,34 @@ describe("where the used space goes (BOS-3455)", () => {
     const t = (await svc.read()).biggestTables;
     expect(t.length).toBeGreaterThan(0);
     expect(t.length).toBeLessThanOrEqual(5);
-    expect(t[0]).toEqual({ name: expect.any(String), bytes: expect.any(Number) });
+    expect(t[0]).toEqual({ name: expect.any(String), bytes: expect.any(Number), weekAgoBytes: null }); // no week-old reading yet: no change is guessed
     expect(t.map((x) => x.bytes)).toEqual([...t.map((x) => x.bytes)].sort((a, b) => b - a));
+  });
+
+  it("BOS-3476: keeps the day's ten biggest tables, and shows each one's size from the week-old row", async () => {
+    const { svc, db } = await setup();
+    const first = (await svc.read()).biggestTables;
+    const [today] = await db.select().from(serverSizeReadings).where(eq(serverSizeReadings.day, "2026-11-23"));
+    const kept = today!.tables!;
+    expect(Object.keys(kept).length).toBe(10); // ten kept, five shown
+    // jsonb does not keep key order, so the shown five are compared with the five biggest kept by size.
+    // Equal sizes can swap places, so the sizes are compared, and each shown table's size must be the kept one.
+    expect(first.map((x) => x.bytes)).toEqual(Object.values(kept).sort((a, b) => b - a).slice(0, 5));
+    expect(first.every((x) => kept[x.name] === x.bytes)).toBe(true);
+    expect(Object.values(kept).every((n) => typeof n === "number" && n > 0)).toBe(true);
+    // A week-old row that names the biggest table (but not the second): its change shows, the other stays unknown, never zero.
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, tables: { [first[0]!.name]: 1000 } });
+    const t = (await svc.read()).biggestTables;
+    expect(t.find((x) => x.name === first[0]!.name)).toMatchObject({ weekAgoBytes: 1000 });
+    expect(t.filter((x) => x.weekAgoBytes === null).length).toBe(t.length - 1);
+    // The first set of the day is kept: a later read the same day does not overwrite it.
+    const [again] = await db.select().from(serverSizeReadings).where(eq(serverSizeReadings.day, "2026-11-23"));
+    expect(again!.tables).toEqual(kept);
+  });
+
+  it("BOS-3476: a table the week-old row does not name has no change shown, even when the row exists", async () => {
+    const { svc, db } = await setup();
+    await db.insert(serverSizeReadings).values({ day: "2026-11-16", dbBytes: 50_000_000, tables: { some_old_table: 5 } });
+    expect((await svc.read()).biggestTables.every((x) => x.weekAgoBytes === null)).toBe(true);
   });
 });
