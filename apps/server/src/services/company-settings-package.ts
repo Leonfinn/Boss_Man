@@ -60,6 +60,8 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
+  "queue-growing": "a stuck-work ledger expectation key, not a setting",
+  "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
 };
 
 /**
