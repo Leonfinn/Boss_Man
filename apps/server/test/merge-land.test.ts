@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { openPglite, type Db } from "../src/db/client.js";
 import { activity, agents, checkJobs, companies, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
 import { registerDecisionTools } from "../src/mcp-decisions.js";
-import { checkQueue, MERGE_CANCELLED_CHECK_TEXT } from "../src/services/check-queue.js";
+import { checkQueue, MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/check-queue.js";
 import { cancelMerge, claimLanding, land, retryMerge, startLanding } from "../src/services/merge-land.js";
 import { LOCK_RETRY_ATTEMPTS, ReviewError, ReviewHeldError, setLockRetryBase } from "../src/services/review-common.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
@@ -206,15 +206,18 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     return { s, q, cancelled, enqueue };
   }
 
-  it("frees the stopped attempt's check slot at once, so the next check starts (BOS-4223)", async () => {
+  it.each([1, 3, 5])("frees the stopped attempt's check slot at once with %i slot(s), so the next check starts (BOS-4223)", async (slots) => {
     const { s, q, cancelled, enqueue } = await withQueue();
-    await q.setSlots(1);
+    await q.setSlots(slots);
     const stopped = await s.ticket("review");
     const other = await s.ticket("review");
     const { job: running } = await enqueue(stopped.id, "merge", "a");
-    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id)).toEqual([running.id]);
+    // The other slots are busy with other tickets' merge checks that keep running.
+    const fillers: string[] = [];
+    for (let i = 1; i < slots; i++) fillers.push((await enqueue((await s.ticket("review")).id, "merge", `f${i}`)).job.id);
+    expect((await q.claimNext(null, new Date(), s.co.id)).map((j) => j.id).sort()).toEqual([running.id, ...fillers].sort());
     const { job: waiting } = await enqueue(other.id, "pre_review", "b");
-    // The one slot is busy: the other ticket's check waits.
+    // Every slot is busy: the other ticket's check waits.
     expect(await q.claimNext(null, new Date(), s.co.id)).toEqual([]);
     s.landings.set(stopped.id, { state: "running", startedAt: "now" });
     await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the CEO (Ada)", byAgentId: s.worker.id, companyId: s.co.id });
@@ -234,6 +237,25 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     s.landings.set(stopped.id, { state: "running", startedAt: "now" });
     await cancelMerge.call(s.self, s.ctx, stopped.id, { by: "the owner (Cy)", companyId: s.co.id });
     expect(cancelled.map((c) => c.id)).toEqual([mine.id]);
+  });
+
+  // BOS-1328/BOS-3983 boundary: a stop is deliberate, so the stopped job lends no place in the merge queue to a later
+  // retry_merge, unlike SUPERSEDED_TEXT (main moved), which keeps it. The control half shows the place is lent there.
+  it.each([
+    ["a stop (cancel_merge)", MERGE_CANCELLED_CHECK_TEXT, false],
+    ["a newer commit (control)", SUPERSEDED_TEXT, true],
+  ] as const)("after %s, a retry's merge check borrows the stopped job's place only when it may (BOS-4223)",async (_label, reason, keeps) => {
+    const { s, q, enqueue } = await withQueue();
+    const stopped = await s.ticket("review");
+    const later = await s.ticket("review");
+    const { job: first } = await enqueue(stopped.id, "merge", "a");
+    await s.db.update(checkJobs).set({ queuedAt: new Date(Date.now() - 60_000) }).where(eq(checkJobs.id, first.id));
+    await q.cancel(first.id, reason);
+    const { job: behind } = await enqueue(later.id, "merge", "b");
+    const { job: retry } = await enqueue(stopped.id, "merge", "c");
+    const [old] = await s.db.select().from(checkJobs).where(eq(checkJobs.id, first.id));
+    if (keeps) expect(retry.queuedAt.getTime()).toBe(old!.queuedAt.getTime());
+    else expect(retry.queuedAt.getTime()).toBeGreaterThanOrEqual(behind.queuedAt.getTime());
   });
 
   it("refuses a stop by a manager, at the tool that exposes cancel_merge", async () => {

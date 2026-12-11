@@ -12,6 +12,7 @@ import { MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/che
 import { activity, checkJobs, projects, reviewRequests, checkResults, decisions, runs, tickets, ticketDependencies, wakes } from "../src/db/schema.js";
 import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, INFRA_RETRY_ATTEMPTS, LOCK_RETRY_ATTEMPTS, setInfraRetryBase, setLockRetryBase, landingText } from "../src/services/review.js";
 import { supersedeSignoffs } from "../src/services/decisions.js";
+import { recordCancelled } from "../src/services/merge-line.js";
 import { MERGE_CHECK_LIMIT_KEY } from "../src/services/check-gate.js";
 import { settings } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
@@ -95,7 +96,8 @@ async function setup(opts: { online?: boolean; answers?: Answers; hold?: boolean
       if (c.type === "workspace.merge") {
         const prepare = opts.queue && typeof answers.merge !== "function" && (c as { phase?: string }).phase === "prepare";
         const data = prepare ? QUEUE_PREPARED : typeof answers.merge === "function" ? (answers.merge as (c: unknown) => unknown)(c) : answers.merge;
-        queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
+        // A promise answer (BOS-4223) is awaited first, so a test can act in the middle of a step before it is answered.
+        void Promise.resolve(data).then((d) => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: d }));
       }
       if (c.type === "workspace.carried") {
         const a = answers.carried as { error?: string } | undefined;
@@ -452,6 +454,39 @@ describe("server-owned check queue (BOS-316)", () => {
       expect((await res).json()).toMatchObject({ outcome: "check_stuck" });
       expect(await cards(c)).toHaveLength(0);
       expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
+
+    // BOS-4223 review: a stop that lands while the merge is still being prepared finds no job for cancelMerge to stop. The ticket
+    // stays in review, so the old left-review cancel left the job queued after it with nobody waiting for it.
+    it("queues no merge check when the merge was stopped while it was being prepared (BOS-4223)", async () => {
+      let c!: Awaited<ReturnType<typeof setup>>;
+      const answers = (m: { phase?: string }) => (m.phase === "prepare" ? state(c).then((row) => recordCancelled(c.db, row, "the CEO (Ada)")).then(() => prepared) : { status: "merged", commit: prepared.commit });
+      c = ctx = await setup({ answers: { merge: answers } });
+      await on(c);
+      await approve(c);
+      const live = (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, c.ticket.id), eq(checkJobs.kind, "merge")))).filter((j) => j.state === "queued" || j.state === "running");
+      expect(live).toEqual([]);
+      expect(await cards(c)).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
+
+    it("stops the merge check of an attempt stopped after its job was queued, though the ticket is still in review (BOS-4223)", async () => {
+      const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
+      await on(c);
+      const res = approve(c);
+      let job: typeof checkJobs.$inferSelect | undefined;
+      for (let i = 0; i < 40 && !job; i++) {
+        [job] = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id));
+        if (!job) await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(job).toBeDefined();
+      // Only the stored "left" row, as when cancelMerge's own job lookup ran just before the job was queued.
+      await recordCancelled(c.db, await state(c), "the owner (Cy)");
+      await res;
+      const [after] = await c.db.select().from(checkJobs).where(eq(checkJobs.id, job!.id));
+      expect(after).toMatchObject({ state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT });
+      expect(await cards(c)).toHaveLength(0);
       expect((await state(c)).systemState).toBe("review");
     });
 
