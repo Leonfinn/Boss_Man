@@ -1039,6 +1039,11 @@ export const costEvents = pgTable(
   ],
 );
 
+/**
+ * Subscription quota readings per (funding source, window). Pruned daily after 30 days (BOS-4164),
+ * keeping the newest row per (funding_source_id, window) for quiet accounts; long-term weekly peaks
+ * live in `funding_window_summaries`.
+ */
 export const quotaSamples = pgTable(
   "quota_samples",
   {
