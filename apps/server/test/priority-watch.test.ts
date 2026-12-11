@@ -28,6 +28,8 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
   bookedUntil: null,
   line: null,
   seatsFree: false,
+  taken: null,
+  capacity: null,
   lastRun: null,
   movedBack: null,
   left: null,
@@ -77,13 +79,31 @@ describe("priority watch: what counts as a next step", () => {
     expect(causes(facts({ state: "in_progress", queuedWakes: 1, left: { id: "a2", to: "in_progress" } }))).toEqual(["left_line"]);
   });
 
-  it("waiting for a place in the merge line while a seat is free alarms; with the seats full it does not", () => {
+  it("with no train facts, a place free while the ticket waits falls back to the older words", () => {
+    // BOS-3879: this server has no train for the project (taken/capacity null), so the check-slot reading and older words stand.
     const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
     expect(causes(facts({ state: "review", line, seatsFree: true }))).toEqual(["seat_free"]);
     // BOS-3642: the alarm's own words say "a place in the merge line", never "merge-train seat".
     const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
     expect(alarm!.text).toMatch(/for a place in the merge line while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
+  });
+
+  // BOS-3879 (Rex's review): the seat alert reads the train's real seated count against its capacity, so a full line alarms
+  // and says how many places it has, a partly full one still alarms and says how many are taken, and neither says "check slot".
+  it("a full line alarms and says every place is taken, from the train's seated count and capacity", () => {
+    const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: false, taken: 4, capacity: 4 }), NOW).alarms;
+    expect(alarm!.cause).toBe("seat_free");
+    expect(alarm!.text).toMatch(/for a place in the merge line \(all 4 places taken\)/);
+    expect(alarm!.text).not.toMatch(/check slot/);
+  });
+
+  it("a partly full line still alarms and says how many places are taken", () => {
+    const line = { event: "hold_started", hold: "train", at: ago(8 * MIN) };
+    const [alarm] = judge(facts({ state: "review", line, seatsFree: true, taken: 2, capacity: 4 }), NOW).alarms;
+    expect(alarm!.cause).toBe("seat_free");
+    expect(alarm!.text).toMatch(/\(2 of 4 places taken\)/);
   });
 
   it("registers its wake as one that is never dropped", () => {
