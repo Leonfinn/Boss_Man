@@ -15,6 +15,7 @@ set -euo pipefail
 
 LOCK=${CHECK_ALL_LOCK:-/tmp/bossman-check-all}
 PRIVATE=""  # the private lock folder for the command (see above), made by run_command
+OTHER_BUSY=0
 cmd_pid=""
 # run_command: run "$@" with the private lock and wait for it; a signal stops it and exits 143.
 # mktemp -d gives the folder a random name and mode 0700, so no other user of a shared /tmp can create it in advance
@@ -22,7 +23,7 @@ cmd_pid=""
 run_command() {
   mkdir -p "$(dirname "$LOCK")" 2>/dev/null || true
   PRIVATE=$(mktemp -d "$LOCK.held.XXXXXX" 2>/dev/null) || { echo "check-all: cannot create a private lock folder beside $LOCK (set CHECK_ALL_LOCK to a writable path)" >&2; exit 2; }
-  CHECK_ALL_LOCK="$PRIVATE/check-all" BOSSMAN_CHECK_SLOT_HELD="$PRIVATE/check-all" "$@" &
+  CHECK_ALL_LOCK="$PRIVATE/check-all" BOSSMAN_CHECK_SLOT_HELD="$PRIVATE/check-all" BOSSMAN_CHECK_SLOTS_BUSY="$OTHER_BUSY" "$@" &
   cmd_pid=$!
   trap 'kill -TERM "$cmd_pid" 2>/dev/null || true; wait "$cmd_pid" 2>/dev/null || true; exit 143' TERM INT HUP
   local rc=0
@@ -275,6 +276,19 @@ slot_log() { printf '%s %s pid=%s kind=%s slot=%s check=%s tree=%s folder=%s\n' 
 if [ -f "$SLOTLOG" ] && [ "$(wc -l <"$SLOTLOG" 2>/dev/null || echo 0)" -gt 5000 ]; then
   { tail -n 2000 "$SLOTLOG" >"$SLOTLOG.tmp.$$" && mv "$SLOTLOG.tmp.$$" "$SLOTLOG"; } 2>/dev/null || rm -f "$SLOTLOG.tmp.$$"
 fi
+# BOS-4114: count other slots already held so scripts/check-threads.mjs does not double-count running checks in free memory.
+other_slots_busy() {
+  local k n=0
+  for ((k = 1; k <= SLOTS; k++)); do
+    [ "$k" != "$SLOT_K" ] || continue
+    { exec 8>"$LOCK.slot.$k"; } 2>/dev/null || continue
+    if flock -n 8; then exec 8>&-; continue; fi
+    exec 8>&-
+    n=$((n + 1))
+  done
+  echo "$n"
+}
+OTHER_BUSY=$(other_slots_busy)
 slot_log start; trap 'slot_log end; rm -rf "$PRIVATE"' EXIT
 echo "check-all: slot taken, running the checks"
 run_command "$@"
