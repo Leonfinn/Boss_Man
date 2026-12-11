@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, it } from "vitest";
 import {
+  checkChangedCommands,
   checkPage,
   codeBlocksFromHtml,
   codeBlocksFromMarkdown,
@@ -224,5 +229,30 @@ describe("a page passes only when every command and link works", () => {
     await checkPage("/a", { links: [{ url: "https://example.test/a.tar.gz", text: "" }], fetchImpl, urlResults });
     await checkPage("/b", { links: [{ url: "https://example.test/a.tar.gz", text: "" }], fetchImpl, urlResults });
     expect(asked.filter((u) => u === "https://example.test/a.tar.gz")).toHaveLength(1);
+  });
+});
+
+describe("the changed-files gate check-quick runs", () => {
+  // check-quick hands the branch's `git diff --name-status` lines; only the changed files are built and read. Built into a
+  // temp folder and kept, so this tests the checker itself (check-quick passes no dist and cleans it up).
+  const here = fileURLToPath(import.meta.url);
+  const dist = path.join(path.dirname(here), "..", "test-dist");
+  const check = checkChangedCommands;
+  afterAll(() => rmSync(dist, { recursive: true, force: true }));
+  it("checks a changed install doc (not the site) and names its placeholder", async () => {
+    const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist });
+    expect(problems.some((p) => p.startsWith("docs/35-install-from-images.md") && p.includes("<your pool>"))).toBe(true);
+  });
+
+  it("refuses a command block the changed guide page carries in a site change", async () => {
+    const problems = await check({ changed: "M\tapps/site/src/guides/install-on-truenas.md", dist });
+    expect(problems.some((p) => p.startsWith("/guides/install-on-truenas") && p.includes("<your pool>"))).toBe(true);
+    // A page it does not feed is not named.
+    expect(problems.some((p) => p.startsWith("/guides/install-on-linux"))).toBe(false);
+  });
+
+  it("says nothing when no tracked command file changed", async () => {
+    expect(await check({ changed: "M\tscripts/check-quick.sh", dist })).toEqual([]);
+    expect(typeof execFileSync).toBe("function");
   });
 });
