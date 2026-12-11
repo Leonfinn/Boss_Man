@@ -2,12 +2,12 @@
 
 This page is for owners who want to run Boss Man on a Proxmox VE server.
 
-**A VM is the better choice; an LXC container works with two Proxmox settings and a guard rule.** Make a Linux VM, install Docker in it, then follow [docs/35-install-from-images.md](35-install-from-images.md) inside the VM as on any Linux host. An LXC container takes the same by-hand steps, with the network-guard line added yourself (BOS-3691, BOS-4140): see "If you use an LXC container" below. To build from source instead, follow [docs/00-first-time-install.md](00-first-time-install.md).
+**A VM is the better choice; an LXC container works with two Proxmox settings and a guard rule.** Make a Linux VM, install Docker in it, then follow [docs/35-install-from-images.md](35-install-from-images.md) inside the VM as on any Linux host. An LXC container takes the same one command (BOS-3691): see "If you use an LXC container" below. To build from source instead, follow [docs/00-first-time-install.md](00-first-time-install.md).
 
 ## Why a VM
 
 Boss Man mounts the Docker socket and starts runner containers that run agent code. In a VM:
-- **The network guard works.** It stops runners reaching your home network. It needs nftables in the kernel, which a VM has. Most LXC containers have no nftables, so there the guard is "unavailable" and, with the default setting, runners run **without that protection** (in an LXC container, add `BOSSMAN_NETGUARD=enforce` to `images.env` yourself so they do not run at all instead; see [docs/27-netguard.md](27-netguard.md)). Settings → Server and runner → Runner shows a warning when that happens.
+- **The network guard works.** It stops runners reaching your home network. It needs nftables in the kernel, which a VM has. Most LXC containers have no nftables, so there the guard is "unavailable" and, with the default setting, runners run **without that protection** (the one command sets `enforce` in an LXC container, so they do not run at all instead; see [docs/27-netguard.md](27-netguard.md)). Settings → Server and runner → Runner shows a warning when that happens.
 - **Docker works as normal.** A VM has its own kernel, so Docker uses its normal storage, and nothing depends on LXC nesting, AppArmor or user ID mapping.
 - **Agent code stays behind a hardware boundary,** not just a shared kernel.
 
@@ -26,12 +26,11 @@ A Proxmox backup of the VM is a useful extra safety net. It does not replace Bos
 
 ## If you use an LXC container
 
-Not yet confirmed on a real Proxmox host (5 Dec 2026). In a Debian or Ubuntu container with Docker installed, follow the by-hand steps in [docs/35-install-from-images.md](35-install-from-images.md) (sections 1 to 3) inside it. Two things differ:
+Not yet confirmed on a real Proxmox host (5 Dec 2026): the one command is tested against a fake Docker only. In a Debian or Ubuntu container with Docker installed, paste the one command from [docs/35-install-from-images.md](35-install-from-images.md). It notices the LXC container (`systemd-detect-virt --container` says `lxc`) and:
+- **Docker needs two Proxmox settings.** Select the container, open Options → Features, tick **Nesting** and **keyctl**, then stop and start the container. The command tries one throwaway container (`hello-world`) before it asks or makes anything; if Docker cannot start it, the command stops with one sentence naming those settings and has written nothing: run it again after the change. It says so only when Docker's own message is a refusal to start, not a failed download.
+- **No agent runs without the network guard.** A new install gets `BOSSMAN_NETGUARD=enforce` in `images.env`. If the container cannot load nftables rules, runners then do not start, and the launcher says why (Settings → Server and runner → Runner). The alternative, `BOSSMAN_NETGUARD=auto`, starts runners even when the guard cannot load; the server still holds agent runs until you press "Run agents without the network guard", and after that they can reach your home network. Change the line only if you accept that, then remove the launcher (`docker rm -f boss-man-launcher`: compose does not own it, so the start command alone leaves it on the old setting) and run the start command again; the updater makes a new launcher with the new setting. Use an unprivileged container (the Proxmox default), not a privileged one. Whether nftables works inside a nested container depends on the Proxmox host's kernel modules: not yet confirmed either way.
 
-- **Docker needs two Proxmox settings.** Select the container, open Options → Features, tick **Nesting** and **keyctl**, then stop and start the container. Without them Docker cannot start a container.
-- **No agent runs without the network guard.** The by-hand steps do not set the guard themselves, so add `BOSSMAN_NETGUARD=enforce` to `images.env` after you make the keys (section 3, step 1). If the container cannot load nftables rules, runners then do not start, and the launcher says why (Settings → Server and runner → Runner). The alternative, `BOSSMAN_NETGUARD=auto` (the default if you add no line), starts runners even when the guard cannot load; the server still holds agent runs until you press "Run agents without the network guard", and after that they can reach your home network. Change the line only if you accept that, then remove the launcher (`docker rm -f boss-man-launcher`: compose does not own it, so the start command alone leaves it on the old setting) and run the start command again; the updater makes a new launcher with the new setting. Use an unprivileged container (the Proxmox default), not a privileged one. Whether nftables works inside a nested container depends on the Proxmox host's kernel modules: not yet confirmed either way.
-
-Also prove these before you rely on it (the by-hand steps do not check them):
+Also prove these before you rely on it (the command does not check them):
 - `docker run --rm hello-world` works inside the container;
 - a working Docker storage driver on the backing store;
 - user ID mapping that lets bind mounts owned by user ID 1000 work;

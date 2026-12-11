@@ -22,6 +22,7 @@ needed_path() {
     .dockerignore) return 0 ;; # scripts/host-deployer.test.sh checks it IS a hand-apply path and excludes .env
     package.json | pnpm-lock.yaml | pnpm-workspace.yaml) return 0 ;;
     docs/35-install-from-images.md) return 0 ;; # scripts/install-images.test.sh checks the guide exists
+    docs/00-first-time-install.md) return 0 ;; # scripts/install-images-script.test.sh checks it has no placeholder on an install-images.sh line (BOS-4137)
     docs/32-proxmox.md) return 0 ;; # scripts/install-images-script.test.sh checks it names the Nesting setting (BOS-3691)
     apps/site/src/guides/install-on-*.md) return 0 ;; # scripts/install-images-script.test.sh checks the Linux, Proxmox and TrueNAS guides (BOS-3691)
     apps/site/src/guides/_shared/install/*) return 0 ;; # scripts/install-images.test.sh checks their compose commands and removal steps (BOS-3067)

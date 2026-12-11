@@ -9,7 +9,7 @@ lead: This page takes you from TrueNAS SCALE to the Boss Man web page in your br
 
 Not yet confirmed on a real TrueNAS machine for this install. Choosing another machine? Go back to [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on).
 
-**Why this page leads with the steps, not a one command.** One-command install is coming with the next release (0.1.0-beta.5). It isn't available yet, so the steps below are the whole install. They run in System → Shell and do not use the Apps screen, which is only where you choose the storage pool that Docker uses.
+**Why this page leads with the steps, not the one command.** The one command that installs Boss Man on plain Linux can also run in the TrueNAS shell, but it has so far run only against a pretend Docker and a pretend pool folder, never on a real TrueNAS machine. So the steps below stay the lead, and the one command comes after them as a [preview](#preview-the-one-command) you can try. Both routes run in System → Shell, and neither uses the Apps screen, which is only where you choose the storage pool that Docker uses.
 
 ## Install from ready-made images
 
@@ -43,10 +43,10 @@ Put Boss Man's folder on one of your storage pools. This lists them:
 cd /mnt && ls
 ```
 
-Then make the folder in one of them. Put the pool's name where it says `<your pool>`:
+Go into one of them: type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`. Then make the folder there:
 
 ```sh Run in the TrueNAS shell
-mkdir -p <your pool>/boss-man && cd <your pool>/boss-man
+mkdir -p boss-man && cd boss-man
 ```
 
 Run every later command in this folder. If you open a new shell, go back into it first with the same `cd`.
@@ -88,10 +88,36 @@ In your browser, open the same address you use for the TrueNAS web page, with `:
 
 {{> install/no-port-forward}}
 
-## One command: not yet
+## Preview: the one command
 
-One-command install is coming with the next release (0.1.0-beta.5). It isn't available yet, so use the steps above.
+Preview, not yet confirmed on a real TrueNAS machine: this command has run only against a pretend Docker and a pretend pool folder. If you try it and it fails, nothing is lost: it stops before it makes anything when the folder is wrong or Docker is not running, and the steps above still work.
 
-Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. The steps above take you through that, and the folder holds only the two release files and Boss Man's settings: the database and the keys live in Docker's own storage on your apps pool.
+It does steps 3 to 8 above for you: it downloads the newest release's two files, makes the keys, starts Boss Man and waits until it answers. Do steps 1 and 2 first (open the shell, check Docker works). Then find this machine's address on your network, which the command asks for so that a browser on your laptop can open the page:
+
+```sh Run in the TrueNAS shell
+hostname -I
+```
+
+It prints one or more addresses. Use the first, usually starting `192.168.` or `10.`. Ignore any starting `172.`, which belong to Docker.
+
+Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. List your pools, then go into one:
+
+```sh Run in the TrueNAS shell
+cd /mnt && ls
+```
+
+Type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`.
+
+Now paste the command. It makes the folder `boss-man` inside the pool you are in:
+
+```sh Run in the TrueNAS shell
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+```
+
+It asks one question: the address the web page should listen on. Type the address from above, or press Enter to open Boss Man only in a browser on this machine. The command notices it is on TrueNAS. If the folder is not inside a pool that exists (or is TrueNAS's own `.ix-apps` folder), or Docker is not running, it stops with one sentence saying what to change, before it makes anything. The first start downloads the images, so it takes a few minutes. When it ends, it prints the link to open: carry on with step 9, "Make the owner account".
+
+The folder holds only the two release files and Boss Man's settings. The database and the keys live in Docker's own storage on your apps pool. The command is safe to run again, from the same pool folder. It keeps the two files, the keys and all your data, and never installs a newer release over a running one: do that with the **Install** button in Settings. Every time it ends well it prints a command that copies the two keys into one file. Run it once and move that file off this machine: without the master key, Boss Man cannot read your stored secrets again.
+
+If the command stops with `curl: (22)` straight away, GitHub did not name the newest release (it answers each address only 60 times an hour, and a release made before this command existed has no script). Wait a few minutes and paste it again, or use the steps above. If you have [cosign](https://docs.sigstore.dev/cosign/installation/) installed, the command also checks the signature of the two files. Without it, it says so and carries on.
 
 For snapshots of the folder's dataset, see [`docs/06-install-truenas.md`](@repo/blob/main/docs/06-install-truenas.md).
