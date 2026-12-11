@@ -19,7 +19,7 @@ import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
-import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
+import { agedTier, frontWaiting, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
@@ -542,12 +542,14 @@ export function checkQueue(db: Db) {
   /**
    * BOS-1516: "Move to front" for a ticket still waiting for a merge train seat. It has no check job to mark yet, so the move is
    * made on the train: the ticket is seated ahead of every other waiting ticket (below a merge-line fix). True when it moved,
-   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in tier). Nothing is skipped: it
+   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in line). Nothing is skipped: it
    * still runs its whole check once seated.
+   * BOS-3879: the move is made with the train's `front` (not `retier(0)`), because an urgent ticket is already tier 0 and the
+   * old tier-only raise found nothing to change, so the CEO's prioritise_merge said "nothing to move" for it (BOS-3859, BOS-3873).
    */
   async function moveSeatWaiter(companyId: string, ticketId: string, by: string, reason?: string, now = new Date()): Promise<boolean> {
     const [t] = await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
-    if (!t || !retierWaiting(t.projectId, ticketId, 0)) return false;
+    if (!t || !frontWaiting(ticketId)) return false;
     await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge line${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
     return true;
   }
