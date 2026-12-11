@@ -274,7 +274,8 @@ export const RUNNER_BASE_BYTES = 11 * GIB;
 /**
  * What one full check is planned at. BOS-4106: a full check of Boss Man's own code peaks at 4 to 4.7 GB (BOS-2215, BOS-4095),
  * so BOS-993's 3 GB left no room for it beside the agents; 5 GB is that peak rounded up, the check worker's figure too.
- * BOS-4104 moves this, the check worker's and the guides' figures to one shared value.
+ * BOS-4104: a copy of CHECK_PEAK_MB (packages/shared/src/check-memory.ts), Boss Man's one figure for a check, because this
+ * image builds only its own code (R55); test/check-figure.test.ts fails when the two differ.
  */
 export const RUNNER_PER_SLOT_BYTES = 5 * GIB;
 /**

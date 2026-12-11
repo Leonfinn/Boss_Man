@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import type { Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -1014,7 +1014,7 @@ export function RunLimits({ updatesHref }: { updatesHref?: string } = {}) {
         </p>
       ) : null}
       <p className="muted" style={{ fontSize: 14 }}>
-        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus 5 GB for each check; a change reaches each runner the next time it restarts.
+        Each agent always does one piece of work at a time (it has one working folder), plus one chat with you. Your chats are never held by these limits. A company's runner is given memory to match: 2 GB, plus 1 GB for each agent it can run at once (one company's number plus the background number), plus {CHECK_PEAK_GB} GB for each check; a change reaches each runner the next time it restarts.
       </p>
       <div>
         <SaveButton
