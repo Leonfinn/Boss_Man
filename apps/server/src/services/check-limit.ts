@@ -229,6 +229,42 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
 }
 
 /**
+ * BOS-4103: the server and database have a memory limit (compose: 3g and 2g), and the host reserve covers them. This warns before
+ * either reaches it: at RESERVED_NEAR_SHARE of its limit (the highest readings are 0.55 GB and about 1.0 GB, so 2.4 and 1.6 GB are
+ * well above anything seen), and it closes once every one is under RESERVED_CALM_SHARE. The server's own memory also has the earlier
+ * 60% card of server-health.ts (BOS-640); this one is the only warning for the database, whose memory only the launcher can read.
+ */
+export const RESERVED_NEAR_SHARE = 0.8;
+export const RESERVED_CALM_SHARE = 0.7;
+export const RESERVED_MEMORY_ALERT_KEY = "alert:reserved-memory-near";
+export const RESERVED_USE_KEY = "reserved_memory_use";
+type SavedReserved = { at: string; near: string[]; calm: boolean };
+
+type Reading = { name: string; memoryBytes: number; usedBytes?: number };
+const share = (r: Reading) => (r.usedBytes !== undefined && r.memoryBytes > 0 ? r.usedBytes / r.memoryBytes : null);
+
+/** The card's text: which container, how much of its limit, and what to do. Never names a path or a host. */
+export function reservedMemoryText(reads: Reading[]): string {
+  const near = reads.filter((r) => (share(r) ?? 0) >= RESERVED_NEAR_SHARE);
+  const list = near.map((r) => `${r.name} is using ${gb(r.usedBytes!)} of its ${gb(r.memoryBytes)} limit (${Math.round(share(r)! * 100)}%)`).join("; ");
+  return (
+    `Before it reaches its memory limit: ${list}. At the limit Docker restarts the container, so pages stop for a minute or two and running work is picked up again afterwards. ` +
+    `The usual readings are under 1 GB for the server and about 1 GB for the database, so this is far above normal.\n\n` +
+    `What to do: if the server is the one, restart it (Settings → Server and runner → Updates → Restart the server); if the database is, ask the CEO to look at what is running long queries. ` +
+    `To give a container more room, raise BOSSMAN_SERVER_MEMORY or BOSSMAN_DB_MEMORY (the guide "Tune and troubleshoot" lists them; 0 lifts the limit). ` +
+    `This card closes itself once every one has been under ${Math.round(RESERVED_CALM_SHARE * 100)}% of its limit.`
+  );
+}
+
+/** For the closer: the last reading (from the launcher, in the last 10 minutes) has every limited container under RESERVED_CALM_SHARE. */
+export async function reservedMemoryOkReason(db: Db, now: Date): Promise<string | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RESERVED_USE_KEY));
+  const v = row?.value as Partial<SavedReserved> | undefined;
+  if (!v || v.calm !== true || typeof v.at !== "string" || now.getTime() - Date.parse(v.at) > 10 * 60_000) return null;
+  return `the server and database are under ${Math.round(RESERVED_CALM_SHARE * 100)}% of their memory limits again`;
+}
+
+/**
  * BOS-4032: after each reconciler pass, keeps the launcher's budget and raises one card while runners and other containers are
  * promised more memory than the machine has. It starts with the CEO (who can hand it to the owner) and closes itself
  * (runnerMemoryFits) once the sums fit. An older launcher sends no budget: nothing is kept or raised.
@@ -236,8 +272,31 @@ export function runnerMemoryOverText(b: LauncherBudget): string {
 export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean> }) {
   const now = deps.now ?? (() => new Date());
   const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
+  /** BOS-4103: keeps the last reading of the server's and database's memory, and raises one card while any is near its limit. */
+  async function reservedUse(b: LauncherBudget): Promise<void> {
+    const reads = (b.reserved ?? []).filter((r) => share(r) !== null);
+    if (!reads.length) return; // an older launcher, or the readings failed: nothing is kept, so a card already open isn't closed on no news
+    const near = reads.filter((r) => share(r)! >= RESERVED_NEAR_SHARE);
+    const calm = reads.every((r) => share(r)! < RESERVED_CALM_SHARE);
+    const value: SavedReserved = { at: now().toISOString(), near: near.map((r) => r.name), calm };
+    await db.insert(settings).values({ key: RESERVED_USE_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    if (!near.length || (await isOpen(RESERVED_MEMORY_ALERT_KEY))) return;
+    const companyId = await deps.homeCompany();
+    if (!companyId) return;
+    await deps.raise({
+      companyId,
+      kind: "reserved_memory_near",
+      from: "ceo",
+      why: "only the CEO or the owner can restart the server or change the host's .env",
+      question: reservedMemoryText(reads),
+      dedupeKey: RESERVED_MEMORY_ALERT_KEY,
+      clearWhen: [{ kind: "reservedMemoryOk" }],
+      context: { reservedMemory: { containers: reads.map((r) => ({ name: r.name, usedBytes: r.usedBytes, limitBytes: r.memoryBytes })) } },
+    });
+  }
   return async (b: LauncherBudget | null | undefined): Promise<"none" | "fits" | "open" | "raised"> => {
     if (!b) return "none";
+    await reservedUse(b).catch(() => undefined);
     const value: SavedBudget = {
       over: b.over,
       runnersBytes: b.runnersBytes,

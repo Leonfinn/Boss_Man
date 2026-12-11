@@ -31,6 +31,8 @@ export type ClearWhen =
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
   /** BOS-4032: the runners' and other containers' memory limits fit the machine again (the launcher's last budget). */
   | { kind: "runnerMemoryFits" }
+  /** BOS-4103: the server's and database's memory is under 70% of their limits again (the launcher's last reading). */
+  | { kind: "reservedMemoryOk" }
   /** The cost sanity check's card (BOS-1866): the company's latest checked runs are all in band. */
   | { kind: "costBackInBand"; companyId: string }
   /** The idle-slots alert (BOS-1881): free slots no longer outnumber the startable Ready tickets, or nobody is idle. */
@@ -313,6 +315,12 @@ export const ALERT_KINDS = {
   runner_memory_over: {
     topRung: "owner",
     clearWhen: () => [{ kind: "runnerMemoryFits" }],
+  },
+  // check-limit.ts runnerBudgetWatch (BOS-4103): this install's server or database has used 80% of its memory limit. Starts with the
+  // CEO, who can hand it on; only the owner can change the host's .env. Closes once every one is under 70% (reservedMemoryOk).
+  reserved_memory_near: {
+    topRung: "owner",
+    clearWhen: () => [{ kind: "reservedMemoryOk" }],
   },
   // merge-failures.ts (BOS-1461): three failed merge attempts with the same reason in 30 minutes. Stops at the CEO;
   // closes by itself (mergeFailuresCalm) after 30 minutes without another of that reason.

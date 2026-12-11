@@ -222,6 +222,18 @@ describe("test 6: the colour spec", () => {
     expect(colourNetworks(bare, "blue", false).map((n) => n.network)).not.toContain("test_updater");
   });
 
+  // BOS-4103: the compose file hands the updater 3 GiB (UPDATER_SERVER_MEMORY). Each colour gets that as its limit and as its
+  // memory-plus-swap figure, so it can't swap on top; with no limit (0) Docker's default swap is left alone.
+  test("a server colour with a memory limit gets the same figure for swap; with none, no swap setting", () => {
+    const limited = { ...cfg, swap: { ...cfg.swap, serverMemory: 3 * 1024 ** 3 } } as SwapReady;
+    const spec = colourSpec(limited, { colour: "blue", image, version: "0.2.0", digest: D_SERVER, role: "standby" });
+    expect(spec.HostConfig.Memory).toBe(3 * 1024 ** 3);
+    expect(spec.HostConfig.MemorySwap).toBe(3 * 1024 ** 3);
+    const none = colourSpec({ ...cfg, swap: { ...cfg.swap, serverMemory: 0 } } as SwapReady, { colour: "blue", image, version: "0.2.0", digest: D_SERVER, role: "standby" });
+    expect(none.HostConfig.Memory).toBe(0);
+    expect(none.HostConfig).not.toHaveProperty("MemorySwap");
+  });
+
   test("the new colour is created with only its own alias; `server-live` is added at the flip", () => {
     const n = both().networks;
     expect(n.green.find((x) => x.network === "test_front")!.aliases).toEqual(["server-green-front"]);

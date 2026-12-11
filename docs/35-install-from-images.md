@@ -332,6 +332,7 @@ Add any of these to `images.env`, then run the start command again (section 3, s
 | `BOSSMAN_DOCKER_SOCK` | The Docker socket on this machine. Default `/var/run/docker.sock`. Set it if your Docker's socket is somewhere else (for example Docker Desktop on macOS keeps one in your home folder). |
 | `BOSSMAN_BIND`, `BOSSMAN_HOST_PORT` | Which address and port the web page uses. |
 | `BOSSMAN_RUNNER_MEMORY` and the other `BOSSMAN_RUNNER_*` | Runner limits; see "Memory limits" in [docs/00-first-time-install.md](00-first-time-install.md). |
+| `BOSSMAN_SERVER_MEMORY_BYTES`, `BOSSMAN_DB_MEMORY` | The server's and the database's memory limits (BOS-4103): 3 GiB as a number of bytes (`3221225472`) and `2g` by default, with no swap on top. `0` for either lifts the cap. The runners' sizes do not change with them: the reserve kept for the server and database already covers them. See "Memory limits" in [docs/29](29-tune-and-troubleshoot.md#memory-limits). |
 
 ## Claude Code is downloaded from Anthropic on first start
 

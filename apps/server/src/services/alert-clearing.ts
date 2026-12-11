@@ -21,7 +21,7 @@ import { idleSlotsGoneReason } from "./idle-slots-alert.js";
 import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
-import { runnerMemoryFitsReason } from "./check-limit.js";
+import { reservedMemoryOkReason, runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { lineClearReason } from "./stuck-line-rules.js";
@@ -80,6 +80,8 @@ export type ClearWhen =
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
   /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
   | { kind: "runnerMemoryFits" }
+  /** BOS-4103: the reserved-memory-near card: the server's and database's memory is under 70% of their limits. */
+  | { kind: "reservedMemoryOk" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -205,6 +207,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "runnerMemoryFits":
         out.push({ kind: "runnerMemoryFits" });
+        break;
+      case "reservedMemoryOk":
+        out.push({ kind: "reservedMemoryOk" });
         break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
@@ -459,6 +464,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "runnerMemoryFits":
         return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
+      case "reservedMemoryOk":
+        return reservedMemoryOkReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":

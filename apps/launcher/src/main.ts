@@ -124,6 +124,10 @@ const cfg: LauncherConfig = {
 cfg.release = releaseReader(env.BOSSMAN_RELEASE_FILE?.trim() || undefined, { runner: cfg.runnerImage, netguard: cfg.netguardImage }, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg })));
 const socketPath = env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const docker = dockerClient(socketPath);
+// BOS-4103: which compose project this launcher runs in, so its own server and database (covered by the host reserve) aren't counted as
+// other containers beside the runners. Not readable = unknown: they are then counted, which can only make runners smaller.
+cfg.composeProject = (await docker.inspect(os.hostname()).catch(() => null))?.Config.Labels?.["com.docker.compose.project"] || undefined;
+if (!cfg.composeProject) console.error(JSON.stringify({ at: new Date().toISOString(), msg: "couldn't read this launcher's compose project; the server's and database's memory limits are counted beside the runners" }));
 // BOSSMAN_DATA_HOST=auto: the data folder is a named volume; ask Docker where it is on the host (BOS-974). A path = use that. Empty = BOSSMAN_DATA is a host path too.
 if (env.BOSSMAN_DATA_HOST?.trim()) {
   cfg.hostDataRoot = env.BOSSMAN_DATA_HOST.trim() === "auto" ? hostPathOfMount(await docker.inspect(os.hostname()), dataRoot) : env.BOSSMAN_DATA_HOST.trim();

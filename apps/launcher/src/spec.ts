@@ -59,6 +59,8 @@ export type LauncherConfig = {
   packVolume?: string;
   /** BOSSMAN_INSTALL_LABEL (BOS-2803): "key=value" stamped on runners, guards, the pack installer and the pack volume. Unset = no label. */
   installLabel?: string;
+  /** BOS-4103: the compose project this launcher itself runs in (read from its own container at start); its server and database are covered by the host reserve. Unset = unknown. */
+  composeProject?: string;
   /** The compose network the server is on, e.g. boss-man_default. Never host. */
   network: string;
   /** Where runners dial the server. */
@@ -338,7 +340,37 @@ export type CompanyNeed = { agents: number; checks: boolean };
  * BOS-4032: a running container on the host that isn't one of this launcher's runners, with its memory limit (0 = none).
  * `runner` (BOS-4106): it is another stack's Boss Man runner, counted at PEER_IDLE_BYTES, not its limit.
  */
-export type HostContainer = { name: string; memoryBytes: number; runner?: boolean };
+export type HostContainer = {
+  name: string;
+  memoryBytes: number;
+  runner?: boolean;
+  reserved?: boolean;
+  /** BOS-4103: what a reserved container uses now (its cgroup memory without reclaimable file cache, as `docker stats` shows it); read only for GET /checks. */
+  usedBytes?: number;
+};
+
+/**
+ * BOS-4103: the compose services that are this install's own server (single, or either blue/green colour) and database. The host
+ * reserve (HOST_RESERVE_SHARE) is kept for them, so the limit compose gives them is not taken off the runners' room a second time.
+ */
+export const RESERVED_SERVICES: ReadonlySet<string> = new Set(["db", "server", "server-blue", "server-green"]);
+/** The Docker labels compose and the updater put on the containers this install's server and database run in. */
+export const COMPOSE_PROJECT_LABEL = "com.docker.compose.project";
+export const COMPOSE_SERVICE_LABEL = "com.docker.compose.service";
+export const COLOUR_LABEL = "com.bossman.colour";
+/**
+ * BOS-4103: true for this install's own server and database: in this launcher's compose project and one of RESERVED_SERVICES (a
+ * source install, and the database of an image install), or an image install's server colour (the updater makes those, not compose,
+ * with this install's label and a colour label). Another stack's server and database (staging) are in another project, so they are
+ * still counted as other containers. A launcher that doesn't know its own project (`composeProject` unset) leaves nothing out:
+ * the limits are then counted, which can only make runners smaller, never larger.
+ */
+export function ownServerOrDb(labels: Record<string, string> | null | undefined, cfg: { composeProject?: string; installLabel?: string }): boolean {
+  if (!labels) return false;
+  if (cfg.composeProject && labels[COMPOSE_PROJECT_LABEL] === cfg.composeProject && RESERVED_SERVICES.has(labels[COMPOSE_SERVICE_LABEL] ?? "")) return true;
+  const [k, ...rest] = (cfg.installLabel ?? "").split("=");
+  return !!k && rest.length > 0 && labels[k] === rest.join("=") && labels[COLOUR_LABEL] !== undefined;
+}
 /** BOS-4032: one company's runner size from the shared budget. `neededBytes` (BOS-4106): what its settings need, when it got less. */
 export type RunnerSize = { memoryBytes: number; slots: number; why: string; neededBytes?: number };
 /** BOS-4032: how the host's memory is shared out (GET /checks `budget`). */
@@ -351,8 +383,13 @@ export type MemoryBudget = {
   /** This launcher's own network guards, one per runner (NETGUARD_MEMORY_BYTES each; 0 with BOSSMAN_NETGUARD=off). */
   guardBytes: number;
   others: HostContainer[];
-  /** Running containers with no memory limit (the server and database among them): covered by the reserve, named for the owner. */
+  /** Running containers with no memory limit: covered by the reserve, named for the owner. */
   unlimited: string[];
+  /**
+   * BOS-4103: this install's own server and database with the limit compose gives them (0 = none). Not counted in `others`: the
+   * reserve is kept for them, so a limit on them leaves every runner's size where it was.
+   */
+  reserved: HostContainer[];
   /**
    * BOS-4106: what this launcher's runners share: host − reserve − guards − other containers' limits, with another stack's runners
    * counted at PEER_IDLE_BYTES. One runner may grow to this less PEER_IDLE_BYTES for each of this launcher's other runners.
@@ -501,9 +538,12 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const host = cfg.hostMemoryBytes;
   if (!host || cfg.requestedSlots === undefined || cfg.requestedAgents === undefined) return { budget: null, sizes };
   const reserveBytes = hostReserveBytes(cfg);
-  const limited = others.filter((o) => o.memoryBytes > 0);
+  // BOS-4103: this install's server and database are what the reserve is kept for: listed, never taken off the runners' room.
+  const reserved = others.filter((o) => o.reserved);
+  const counted = others.filter((o) => !o.reserved);
+  const limited = counted.filter((o) => o.memoryBytes > 0);
   const otherLimitedBytes = limited.reduce((t, o) => t + o.memoryBytes, 0);
-  const unlimited = others.filter((o) => o.memoryBytes <= 0).map((o) => o.name).sort();
+  const unlimited = counted.filter((o) => o.memoryBytes <= 0).map((o) => o.name).sort();
   const fixed = limited.filter((o) => !o.runner);
   const fixedBytes = fixed.reduce((t, o) => t + o.memoryBytes, 0);
   const peerBytes = limited.filter((o) => o.runner).reduce((t, o) => t + idle(o.memoryBytes), 0);
@@ -542,7 +582,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, reserved, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };
 }
 
 /**

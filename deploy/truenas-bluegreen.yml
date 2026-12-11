@@ -37,9 +37,11 @@ x-server: &server
   secrets:
     - master_key
   # Same limits and priority as the single server in docker-compose.yml.
-  # 0 = no cap (the server uses 10-13 GiB today, see BOS-405). Set BOSSMAN_SERVER_MEMORY to cap it.
+  # BOS-4103: 3g each by default (the server uses 0.15 to 0.55 GB, with its heap capped at 1536 MiB; the reasons are beside
+  # mem_limit in docker-compose.yml). Both colours run together during an update, so 6g can be reserved for a short while. 0 = no cap.
   # CPU weight left at Docker's default 1024 (BOS-412); runners get 512.
-  mem_limit: ${BOSSMAN_SERVER_MEMORY:-0}
+  mem_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
+  memswap_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
   mem_reservation: ${BOSSMAN_SERVER_MEMORY_RESERVED:-512m}
   oom_score_adj: -500
   networks: [default, launcher]

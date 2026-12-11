@@ -6,7 +6,7 @@ import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
 import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, ownServerOrDb, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
 
 /** The Claude pack installer's label (claude-pack.ts packInstallerSpec). */
 const PACK_LABEL = "boss-man.claude-pack";
@@ -270,7 +270,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   // Infra review: this launcher's own guards (counted per runner in planMemory) and Claude pack installers (one-shot, gone within
   // minutes) are left out, so making a runner doesn't move every runner's planned size and start another drain.
   const ownHelper = (c: ContainerSummary) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels?.[COMPANY_LABEL] ?? "") && (c.Labels?.[NETGUARD_LABEL] === "1" || c.Labels?.[PACK_LABEL] === "1") && (cfg.stack ? c.Labels?.[STACK_LABEL] === cfg.stack : !c.Labels?.[STACK_LABEL]);
-  async function hostContainers(): Promise<HostContainer[]> {
+  /** `withUse` (BOS-4103): also read what this install's server and database use now, for GET /checks (not for making a runner). */
+  async function hostContainers(withUse = false): Promise<HostContainer[]> {
     if (!docker.listRunning) return [];
     const own = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Id));
     const out: HostContainer[] = [];
@@ -281,13 +282,18 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       // BOS-4106: another stack's (or another install's) Boss Man runner is counted idle, not at its limit (planMemory).
       const l = c.Labels ?? {};
       const runner = l[LABEL] === "1" && SLUG.test(l[COMPANY_LABEL] ?? "") && l[NETGUARD_LABEL] !== "1" && l[PACK_LABEL] !== "1";
-      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0, ...(runner ? { runner: true } : {}) });
+      // BOS-4103: this install's own server and database are what the host reserve is kept for (planMemory lists, never subtracts them).
+      const reserved = !runner && ownServerOrDb(l, cfg);
+      const limit = info.HostConfig?.Memory ?? 0;
+      // A reading that fails or takes over 5 s is left out: the warning then waits for the next one, and nothing else is held up.
+      const use = withUse && reserved && limit > 0 && docker.memoryUse ? await Promise.race([docker.memoryUse(c.Id), new Promise<null>((r) => setTimeout(() => r(null), 5000).unref())]).catch(() => null) : null;
+      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: limit, ...(runner ? { runner: true } : {}), ...(reserved ? { reserved: true } : {}), ...(use ? { usedBytes: use.usedBytes } : {}) });
     }
     return out;
   }
 
   /** BOS-4032: every company this launcher keeps a runner for (plus `extra`, one being made now), sized together against the host. */
-  async function sizing(extra?: string) {
+  async function sizing(extra?: string, withUse = false) {
     // The same companies as wanted(): a runner of ours exists, or a token file is left (the self-heal makes it again).
     const slugs = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Labels[COMPANY_LABEL]!));
     try {
@@ -298,7 +304,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (extra) slugs.add(extra);
     // Adversarial review: a failed listing (a Docker timeout, most likely when memory is short) keeps the last list that worked,
     // so runners aren't sized as if nothing else had a limit and the over-the-machine card can still fire.
-    const others = await hostContainers().then(
+    const others = await hostContainers(withUse).then(
       (list) => (lastOthers = list),
       (err: unknown) => {
         console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't list the host's other containers; runners are sized with ${lastOthers ? "the last list read" : "no other limits"}`, error: String((err as Error)?.message ?? err) }));
@@ -395,7 +401,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     // host's memory is shared out. With no per-company list from the server (an older one) every runner has the same plan, and the
     // top-level size is that plan's, so an older server's "every runner on lc.memoryBytes" comparison still settles.
     async checks() {
-      const { budget, sizes } = await sizing();
+      const { budget, sizes } = await sizing(undefined, true);
       let plan = planChecks(cfg);
       const common = Object.values(sizes)[0];
       if (!cfg.companies && common) plan = { ...plan, memoryBytes: common.memoryBytes, slots: common.slots, why: common.why };

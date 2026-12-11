@@ -147,9 +147,13 @@ services:
     volumes:
       - db-data:/var/lib/postgresql/data
     # Memory limits (docs/00-first-time-install.md, "Memory limits"): the database is among the last things the kernel kills.
-    # 0 = no cap: the db row of the owner's docker stats reading (BOS-405) was cut off, so 1g is unverified. Set BOSSMAN_DB_MEMORY to cap it.
+    # BOS-4103: 2g by default, twice the most the database has been read using (about 1.0 GB while agents work; host readings of 29 Nov
+    # and 5 Dec 2026), so a leak stops at a ceiling instead of taking the machine. The same value as memswap_limit means no swap on top:
+    # a database over its limit is restarted by Docker (it recovers from its log), not left swapping the host's disk. 0 = no cap.
+    # The launcher leaves it out of the runners' room (the host reserve is kept for it), so this limit shrinks no runner.
     # CPU weight is left at Docker's default 1024 (BOS-412): runners get 512, so the database wins on a busy host. Not set here on purpose: it would change the db config for nothing.
-    mem_limit: ${BOSSMAN_DB_MEMORY:-0}
+    mem_limit: ${BOSSMAN_DB_MEMORY:-2g}
+    memswap_limit: ${BOSSMAN_DB_MEMORY:-2g}
     mem_reservation: ${BOSSMAN_DB_MEMORY_RESERVED:-256m}
     oom_score_adj: -500
     healthcheck:
@@ -239,9 +243,13 @@ services:
       BOSSMAN_DB_STATEMENT_TIMEOUT_MS: ${BOSSMAN_DB_STATEMENT_TIMEOUT_MS:-}
     secrets:
       - master_key
-    # 0 = no cap (the server uses 10-13 GiB today, see BOS-405). Set BOSSMAN_SERVER_MEMORY to cap it.
+    # BOS-4103: 3g by default. The server used 10-13 GiB before BOS-410 capped its heap (Nov 2026); it now uses 0.15 to 0.55 GB (host
+    # readings of 29 Nov and 5 Dec 2026), and its JavaScript heap is capped at 1536 MiB (BOSSMAN_SERVER_HEAP_MB), so 3g is the heap plus
+    # room for what is outside it, and about five times the highest reading. The server warns at 60% of this limit (server-health.ts).
+    # The same value as memswap_limit means no swap on top. 0 = no cap. The launcher leaves it out of the runners' room.
     # CPU weight is left at Docker's default 1024 (BOS-412): runners get 512, so the server wins on a busy host.
-    mem_limit: ${BOSSMAN_SERVER_MEMORY:-0}
+    mem_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
+    memswap_limit: ${BOSSMAN_SERVER_MEMORY:-3g}
     mem_reservation: ${BOSSMAN_SERVER_MEMORY_RESERVED:-512m}
     oom_score_adj: -500
     volumes:

@@ -74,6 +74,9 @@ export function colourSpec(cfg: SwapReady, p: ColourParams) {
       Devices: [],
       RestartPolicy: { Name: "unless-stopped" },
       Memory: cfg.swap.serverMemory,
+      // BOS-4103: with a limit, the same figure for memory plus swap: no swap on top, so a colour over its limit is restarted, not left
+      // swapping the host's disk. Left out (Docker's default) with no limit.
+      ...(cfg.swap.serverMemory > 0 ? { MemorySwap: cfg.swap.serverMemory } : {}),
       MemoryReservation: cfg.swap.serverMemoryReserved,
       OomScoreAdj: -500,
       LogConfig: { Type: "json-file", Config: { "max-size": "10m", "max-file": "3" } },

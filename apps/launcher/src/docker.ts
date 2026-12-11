@@ -60,6 +60,17 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call<ContainerSummary[]>("GET", `/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running", "paused", "restarting"] }))}`);
       return r.status === 200 && r.json ? r.json : fail(r, "Listing containers failed");
     },
+    /**
+     * BOS-4103: what a container uses now, the way `docker stats` counts it: the cgroup's memory less the file cache the kernel can hand
+     * back (inactive_file on cgroup v2, total_inactive_file on v1). One reading, no stream. Null when Docker gives no figure.
+     */
+    async memoryUse(nameOrId: string): Promise<{ usedBytes: number; limitBytes: number } | null> {
+      const r = await call<{ memory_stats?: { usage?: number; limit?: number; stats?: Record<string, number> } }>("GET", `/containers/${encodeURIComponent(nameOrId)}/stats?stream=false&one-shot=true`);
+      const m = r.status === 200 ? r.json?.memory_stats : undefined;
+      if (!m || typeof m.usage !== "number") return null;
+      const cache = m.stats?.inactive_file ?? m.stats?.total_inactive_file ?? 0;
+      return { usedBytes: Math.max(0, m.usage - cache), limitBytes: m.limit ?? 0 };
+    },
     async inspect(nameOrId: string): Promise<ContainerInfo | null> {
       const r = await call<ContainerInfo>("GET", `/containers/${encodeURIComponent(nameOrId)}/json`);
       if (r.status === 404) return null;
@@ -265,4 +276,4 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
 
 type Client = ReturnType<typeof dockerClient>;
 /** listRunning (BOS-4032) is optional so a stand-in Docker without it still fits: the launcher then sizes runners without other containers' limits. */
-export type Docker = Omit<Client, "listRunning"> & Partial<Pick<Client, "listRunning">>;
+export type Docker = Omit<Client, "listRunning" | "memoryUse"> & Partial<Pick<Client, "listRunning" | "memoryUse">>;

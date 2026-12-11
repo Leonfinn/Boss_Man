@@ -58,6 +58,11 @@ export type LauncherBudget = {
   /** `runner` (BOS-4106): another stack's Boss Man runner, counted at peerIdleBytes, not its limit. */
   others: { name: string; memoryBytes: number; runner?: boolean }[];
   unlimited: string[];
+  /**
+   * BOS-4103: this install's own server and database with their limits (0 = none). The host reserve is kept for them, so they are
+   * in neither `others` nor `unlimited` and take nothing off the runners' room. Absent from an older launcher.
+   */
+  reserved?: { name: string; memoryBytes: number; usedBytes?: number }[];
   budgetBytes: number;
   /**
    * BOS-4106: what each other Boss Man runner is counted at while one is busy; its presence means a runner's limit is a ceiling

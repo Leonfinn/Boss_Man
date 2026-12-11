@@ -252,3 +252,39 @@ describe("docker wait for the Claude pack installer (BOS-972)", () => {
     expect(f.polls()).toBe(3);
   });
 });
+
+// BOS-4103: what the server and database use, counted the way `docker stats` does: the cgroup's memory less the reclaimable file cache.
+describe("docker memoryUse", () => {
+  function statsSocket(body: unknown, status = 200) {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-"));
+    const sock = path.join(dir, "d.sock");
+    const seen: string[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.statusCode = status;
+      res.end(JSON.stringify(body));
+    });
+    server.listen(sock);
+    cleanup.push(() => {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    return { sock, seen };
+  }
+
+  it("takes the file cache off the usage (cgroup v2 inactive_file) and asks for one reading, not a stream", async () => {
+    const f = statsSocket({ memory_stats: { usage: 1_500_000_000, limit: 2_147_483_648, stats: { inactive_file: 500_000_000 } } });
+    expect(await dockerClient(f.sock).memoryUse("boss-man-db-1")).toEqual({ usedBytes: 1_000_000_000, limitBytes: 2_147_483_648 });
+    expect(f.seen).toEqual(["GET /containers/boss-man-db-1/stats?stream=false&one-shot=true"]);
+  });
+
+  it("reads the cgroup v1 name for the cache, and counts none when neither is there", async () => {
+    expect(await dockerClient(statsSocket({ memory_stats: { usage: 900, limit: 1000, stats: { total_inactive_file: 100 } } }).sock).memoryUse("a")).toEqual({ usedBytes: 800, limitBytes: 1000 });
+    expect(await dockerClient(statsSocket({ memory_stats: { usage: 900, limit: 1000 } }).sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 1000 });
+  });
+
+  it("gives null, not a guess, when Docker has no figure or the container is gone", async () => {
+    expect(await dockerClient(statsSocket({ memory_stats: {} }).sock).memoryUse("a")).toBeNull();
+    expect(await dockerClient(statsSocket({ message: "no such container" }, 404).sock).memoryUse("a")).toBeNull();
+  });
+});

@@ -37,11 +37,31 @@ describe("compose memory limits", () => {
     expect(runner.oom_score_adj).toBeGreaterThan(0);
   });
 
-  it("server and database are uncapped unless the owner sets a limit (the server uses 10-13 GiB, BOS-405)", () => {
+  // BOS-4103: the server and database have a default limit, chosen from the highest readings (server 0.55 GB, database about 1.0 GB;
+  // host readings of 29 Nov and 5 Dec 2026): 3g and 2g. The same figure is the swap limit, so nothing swaps on top. 0 still means no cap.
+  it("server and database have a default limit and no swap on top, and the owner can change or lift it (BOS-4103)", () => {
     const bg = services("deploy/truenas-bluegreen.yml");
     const main = services("docker-compose.yml");
     for (const [n, s] of [["db", main.db], ["server", main.server], ["server-blue", bg["server-blue"]], ["server-green", bg["server-green"]]] as const) {
-      expect(String(s!.mem_limit), n).toMatch(/^\$\{BOSSMAN_(SERVER|DB)_MEMORY:-0\}$/);
+      const want = n === "db" ? "${BOSSMAN_DB_MEMORY:-2g}" : "${BOSSMAN_SERVER_MEMORY:-3g}";
+      expect(String(s!.mem_limit), n).toBe(want);
+      expect(String((s as { memswap_limit?: string }).memswap_limit), `${n} swap`).toBe(want);
+    }
+  });
+
+  it("an image install gives its database and each server colour the same default limits (BOS-4103)", () => {
+    const images = parse(readFileSync(path.join(root, "docker-compose.images.yml"), "utf8"));
+    const db = images.services.db as Service & { memswap_limit?: string };
+    expect(String(db.mem_limit)).toBe("${BOSSMAN_DB_MEMORY:-2g}");
+    expect(String(db.memswap_limit)).toBe("${BOSSMAN_DB_MEMORY:-2g}");
+    // The updater, not compose, makes the server colours: its figure is in bytes, 3 GiB.
+    expect(images.services.updater.environment.UPDATER_SERVER_MEMORY).toBe("${BOSSMAN_SERVER_MEMORY_BYTES:-3221225472}");
+    expect(3221225472).toBe(3 * 1024 ** 3);
+  });
+
+  it("the comment beside the server's limit no longer says it uses 10-13 GiB today (BOS-4103)", () => {
+    for (const file of ["docker-compose.yml", "deploy/truenas-bluegreen.yml"]) {
+      expect(readFileSync(path.join(root, file), "utf8"), file).not.toMatch(/uses 10-13 GiB today/);
     }
   });
 

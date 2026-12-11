@@ -131,6 +131,23 @@ describe("memory rule: 60% of the memory the server may use, or 1 GiB an hour fo
     expect(f.raised[0]!.question).toMatch(/closes itself once memory has stayed under 60%.*for 30 minutes/);
   });
 
+  // BOS-4103: the compose files give the server a 3 GiB limit. The warning is measured against whatever limit the container has, so it
+  // now fires at 60% of that, 1.8 GiB, well before the cap: the highest reading is 0.55 GB, and the JS heap is capped at 1.5 GiB.
+  it("warns the CEO at 60% of the server's default 3 GiB limit (1.8 GiB), long before the limit", async () => {
+    const f = fake({ limit: { mb: 3 * GiB, source: "container limit" } });
+    f.set({ rss: Math.round(0.55 * GiB) });
+    await f.run(5);
+    expect(f.raised).toHaveLength(0);
+    f.set({ rss: Math.round(1.7 * GiB) });
+    await f.run(5);
+    expect(f.raised).toHaveLength(0);
+    f.set({ rss: Math.round(1.9 * GiB) });
+    await f.run(3);
+    expect(f.raised).toHaveLength(1);
+    expect(f.raised[0]!.question).toContain("of the 3.0 GB it may use (container limit)");
+    expect(f.raised[0]!.question).toContain("The alert level is 60%");
+  });
+
   it("raises on more than 1 GiB an hour for 2 hours, not on 1 hour or a slower climb", async () => {
     // Far below 60% of a large host, so only the rise can trip it. Samples every minute.
     const steep = fake({ limit: { mb: 1024 * GiB, source: "host memory" } });
