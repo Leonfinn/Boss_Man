@@ -1,5 +1,5 @@
 {
-  "id": "240e8071-458d-41c4-99da-1e2b63b61aca",
+  "id": "dcab2b06-cdaa-40ea-bdac-804a3fc5fb3d",
   "prevId": "f5a262ba-7661-4d93-a795-e934070497b8",
   "version": "7",
   "dialect": "postgresql",
@@ -6048,56 +6048,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.job_heartbeats": {
-      "name": "job_heartbeats",
-      "schema": "",
-      "columns": {
-        "name": {
-          "name": "name",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "finished_at": {
-          "name": "finished_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "ok_at": {
-          "name": "ok_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "result": {
-          "name": "result",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "''"
-        },
-        "interval_ms": {
-          "name": "interval_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "due_ms": {
-          "name": "due_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.key_result_readings": {
       "name": "key_result_readings",
       "schema": "",
@@ -11143,6 +11093,12 @@
         },
         "parts": {
           "name": "parts",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tables": {
+          "name": "tables",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
