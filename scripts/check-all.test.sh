@@ -572,6 +572,16 @@ OLD
   [ -z "$(ls "$t/lock.queue" 2>/dev/null)" ] || fail "BOS-614: queue entries left behind: $(ls "$t/lock.queue")"
   compgen -G "$t/lock.held.*" >/dev/null && fail "BOS-614: private lock folder left behind"
   grep -q " end pid=.*kind=merge slot=1 " "$t/lock.slotlog" || fail "BOS-614: no slot-log end line for the wrapped check: $(cat "$t/lock.slotlog")"
+  # BOS-4101: markers a killed check left behind (age, replaced, a private lock folder) are removed once older than a day, when the next
+  # check enters the line; a fresh one stays. On the old code nothing ever removed them.
+  : >"$t/lock.age.4001"; : >"$t/lock.replaced.4002"; mkdir "$t/lock.held.oldold"; : >"$t/lock.held.oldold/check-all.slot.1"
+  : >"$t/lock.age.4003"; : >"$t/lock.replaced.4004"; mkdir "$t/lock.held.newnew"
+  touch -d '2 days ago' "$t/lock.age.4001" "$t/lock.replaced.4002" "$t/lock.held.oldold"
+  touch -d '23 hours ago' "$t/lock.age.4003"
+  slot env bash ./scripts/check-slot.sh true >/dev/null || fail "BOS-4101: the marker sweep probe run failed"
+  for gone in lock.age.4001 lock.replaced.4002 lock.held.oldold; do [ ! -e "$t/$gone" ] || fail "BOS-4101: $gone, two days old, was not removed"; done
+  for kept in lock.age.4003 lock.replaced.4004 lock.held.newnew; do [ -e "$t/$kept" ] || fail "BOS-4101: $kept, under a day old, was removed"; done
+  rm -rf "$t/lock.age.4003" "$t/lock.replaced.4004" "$t/lock.held.newnew"
   # check-slot.sh passes the command's exit status on.
   rc=0; slot env bash ./scripts/check-slot.sh sh -c 'exit 7' >/dev/null || rc=$?
   [ "$rc" = 7 ] || fail "BOS-614: check-slot.sh lost the command's exit status, got $rc"
