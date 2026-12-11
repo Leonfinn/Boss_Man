@@ -120,7 +120,9 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
         }
         for (const name of c.names) {
           try {
-            await page.waitForSelector(`.table-wrap[aria-label="${name}"]`, { timeout: 15_000 });
+            // 40 s, not 15: a merge check runs this beside a whole suite on a machine with ~25 tasks per core, and the
+            // Runs page failed there once at 15 s (it passes alone in 19 s). It still catches a wrapper that never draws.
+            await page.waitForSelector(`.table-wrap[aria-label="${name}"]`, { timeout: 40_000 });
           } catch (e) {
             // Say what the page did show, so a failure is not just "timed out".
             const shown = await page.evaluate(() => document.body.innerText.slice(0, 600));
@@ -174,6 +176,6 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
       } finally {
         await page.close();
       }
-    }, 60_000);
+    }, 150_000);
   }
 });
