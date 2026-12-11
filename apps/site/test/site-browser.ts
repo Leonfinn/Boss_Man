@@ -1,0 +1,133 @@
+// The shared site browser harness (BOS-4146). Before this each site browser test launched its own Chromium, so a page
+// that draws wrongly only in Safari's engine (WebKit) passed. Every site browser test now runs each case in both
+// Chromium and WebKit through `describeInBrowsers`, launching each engine once per file.
+//
+// The engines are Playwright's own. This machine's Chromium is tried first, as before, because the runner image and
+// GitHub's runner ship one; Playwright's WebKit is its own build, pinned with the playwright package. A missing browser
+// skips on a developer's machine and fails at the merge gate and on GitHub CI (BOSSMAN_REQUIRE_BROWSER), as before, so
+// a green run there always drove a real page.
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeEach, describe, it } from "vitest";
+
+export type Box = { x: number; y: number; width: number; height: number };
+export type Page = {
+  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
+  evaluate: <T>(fn: () => T) => Promise<T>;
+  keyboard: { press: (key: string) => Promise<void> };
+  viewportSize: () => { width: number; height: number } | null;
+  emulateMedia: (opts: { forcedColors?: "active" | "none"; reducedMotion?: "reduce" | "no-preference" }) => Promise<void>;
+  addInitScript: (opts: { content: string }) => Promise<unknown>;
+  close: () => Promise<void>;
+};
+export type Context = {
+  newPage: () => Promise<Page>;
+  close: () => Promise<void>;
+};
+export type Browser = {
+  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
+  newContext: (opts?: { reducedMotion?: "reduce" | "no-preference"; viewport?: { width: number; height: number } }) => Promise<Context>;
+  close: () => Promise<void>;
+};
+
+// Chromium wants these (the runner's /dev/shm is small, and its crashpad handler dies in the fenced check job without a
+// crash folder it can use, BOS-3068); WebKit ignores flags it does not know, so one list serves both.
+const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
+// This machine's own Chromium first (an explicit path skips Playwright's version check), then Playwright's own, which
+// only its registry knows where to find. WebKit has no system build Playwright can drive, so only its own is tried.
+const CHROMIUM_PATHS: (string | undefined)[] = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined];
+
+// A missing browser: skip on a developer's machine, but never at the merge gate, on GitHub CI, or when
+// BOSSMAN_REQUIRE_BROWSER is set — there a missing browser fails the check, so a green run always measured the pages.
+export const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
+
+type Launcher = { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
+
+function engine(name: "chromium" | "webkit"): Launcher | null {
+  try {
+    return (createRequire(import.meta.url)("playwright") as Record<string, Launcher>)[name];
+  } catch {
+    try {
+      return (createRequire(path.join(process.cwd(), "package.json"))("playwright") as Record<string, Launcher>)[name];
+    } catch {
+      return null;
+    }
+  }
+}
+
+export type Engine = { name: "chromium" | "webkit"; browser: Browser | null; reason: string };
+
+async function launchOne(name: "chromium" | "webkit"): Promise<Engine> {
+  const launcher = engine(name);
+  if (!launcher) return { name, browser: null, reason: "the playwright module is not installed (the site package has it; a check runner image may need it from the global install)" };
+  let reason = "";
+  for (const executablePath of name === "chromium" ? CHROMIUM_PATHS : [undefined]) {
+    try {
+      const browser = await launcher.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
+      return { name, browser, reason: "" };
+    } catch (error) {
+      reason = `no ${name === "webkit" ? "WebKit" : "Chromium"} could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
+    }
+  }
+  return { name, browser: null, reason };
+}
+
+// One launch per engine, shared by every `describeInBrowsers` in the file that imports this. A case that never asks for
+// a page costs one browser start per engine. The browsers close when the file's tests end.
+const engines = new Map<string, Promise<Engine>>();
+function engineOnce(name: "chromium" | "webkit"): Promise<Engine> {
+  let started = engines.get(name);
+  if (!started) {
+    started = launchOne(name);
+    engines.set(name, started);
+  }
+  return started;
+}
+afterAll(async () => {
+  for (const started of engines.values()) {
+    const { browser } = await started;
+    await browser?.close();
+  }
+});
+
+const label = (name: "chromium" | "webkit") => (name === "webkit" ? "WebKit" : "Chromium");
+
+export type BrowserTestBody = (browser: Browser, engineName: "chromium" | "webkit") => unknown | Promise<unknown>;
+export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number) => void;
+
+/**
+ * Declares a describe whose every case runs in Chromium and then in WebKit: `describeInBrowsers("…", (browserTest) =>
+ * browserTest("…", async (browser) => { … }))`. The case's name is prefixed with the engine ("Chromium: …"), so the
+ * test report names the engine that failed. Each case first makes sure its engine can start: a missing browser skips on
+ * a developer's machine and fails at the merge gate and on GitHub CI, and the first case in the group fails with the
+ * reason, so a green run always drove the engine's real pages.
+ */
+export function describeInBrowsers(name: string, body: (browserTest: BrowserTest) => void) {
+  for (const engineName of ["chromium", "webkit"] as const) {
+    describe(`${label(engineName)}: ${name}`, () => {
+      // Cases start beforeAll hooks first, so the launch starts at the group rather than at the first case.
+      const warm = engineOnce(engineName);
+      let firstCase = true;
+      const browserTest: BrowserTest = (caseName, fn, timeout) =>
+        it(
+          `${label(engineName)}: ${caseName}`,
+          async () => {
+            const started = await warm;
+            // The group's first case is the one that says a browser is missing: one clear failure naming why, not one
+            // per case. After it, the rest of the group skips only on a developer's machine (strict makes them fail).
+            if (!started.browser && firstCase && !strict) {
+              firstCase = false;
+              console.warn(`site-browser: rendering in ${label(engineName)} skips on this machine: ${started.reason}`);
+              return;
+            }
+            firstCase = false;
+            if (!started.browser) throw new Error(`rendering in ${label(engineName)} needs a browser: ${started.reason}`);
+            await fn(started.browser, engineName);
+          },
+          timeout,
+        );
+      body(browserTest);
+    });
+  }
+}

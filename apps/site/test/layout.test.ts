@@ -1,10 +1,10 @@
 import { createReadStream, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInBrowsers } from "./site-browser.js";
 
 declare global {
   interface Window {
@@ -23,75 +23,15 @@ declare global {
 //
 // The pages link their stylesheet and images from the site root ("/styles.css"), so the build is served over a
 // local HTTP server, exactly as a browser would see it; opening the files directly would load no stylesheet at all.
-// Needs Chromium and the playwright module, and this package declares playwright itself (apps/site/package.json), so
-// the test resolves it from the package on every machine: the check runner, GitHub's runner for a site change, and a
-// developer's laptop. Before review the CI run uses main's workflow files, so nothing may depend on a change to
-// ci.yml here (that was the BOS-3068 failure: "the playwright module is not installed" before Chromium was tried).
-// The runner image has /usr/bin/chromium, and GitHub's ubuntu runner ships Chrome, so no browser download is needed.
-// Where they are missing the test fails rather than skipping at the merge gate or on GitHub CI, so a green run there
-// always means the pages were really measured.
-
-// Where there is no browser: skip on a developer's machine, but never at the merge gate, on GitHub CI, or when
-// BOSSMAN_REQUIRE_BROWSER is set — there a missing browser fails the check, so a green run always measured the pages.
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
+// Every case runs in Chromium and in WebKit (BOS-4146): the shared harness in ./site-browser.ts launches each engine's
+// own real browser and reads each page's drawn boxes, so a fault Safari's engine draws (and Chromium does not) fails
+// here. The runner image's webkit add-on (apps/runner/Dockerfile) and GitHub's chromium job both provide them.
 const WIDTHS = [390, 760, 1440];
 // Anything closer than this is rounding, not a spill (fractional CSS pixels at a non-integer device pixel ratio).
 const TOLERANCE = 1;
-// Every page at one width: about 30 pages × a page load each, on a loaded merge-gate machine. The rule itself is
-// instant; this only stops a hung page. A real layout fault fails at once, well inside it.
+// Every page at one width, in one engine: about 30 pages × a page load each, on a loaded merge-gate machine. The rule
+// itself is instant; this only stops a hung page. A real layout fault fails at once, well inside it.
 const TIMEOUT = 120_000;
-
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  close: () => Promise<void>;
-};
-
-// The same launch flags as apps/web's harness (apps/web/test/real-page.ts): /dev/shm on the runner is small so keep
-// Chromium off it, and in the fenced check job its crashpad handler dies without a crash folder it can use, taking the
-// browser with it, so say so (that is what turned the launch into a null browser and "newPage" on null, BOS-3068).
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
-  try {
-    // The package's own playwright first: the browser CI installs is the one this copy finds. The runner's global
-    // install (reachable through NODE_PATH) is the fallback where the package has none, as on a pre-BOS-3068 runner.
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    try {
-      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
-    } catch {
-      reason = "the playwright module is not installed (the site package has it; a check runner image may need it from the global install)";
-      return null;
-    }
-  }
-  // This machine's own Chromium first (an explicit path skips Playwright's version check), then Playwright's own,
-  // which only its registry knows where to find.
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
-    } catch (error) {
-      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-
-// Where there is no browser: skip on a developer's machine, fail at the merge gate and on GitHub (BOSSMAN_REQUIRE_BROWSER).
-// The "has a browser" test comes first, so a missing browser there is one clear failure naming why; the width tests then
-// skip only on a developer's machine and fail everywhere else.
-const needsBrowser = strict ? it : it.skipIf(!browser);
 
 let tmp = "";
 let out = "";
@@ -179,21 +119,13 @@ function setup(tolerance: number) {
 // Each page gets window.layoutCheck in every new document: addInitScript with code (not a function, whose arguments
 // Playwright would fill in) and the rule as it was set up.
 const RULE = `(${setup.toString()})(${TOLERANCE});`;
-const newPage = async (width: number) => {
-  const page = await browser!.newPage({ viewport: { width, height: 900 } });
-  await page.addInitScript({ content: RULE });
-  return page;
-};
 
-describe("Every site page fits its window and its boxes (BOS-3068)", () => {
-  needsBrowser("has a browser to measure the pages", () => {
-    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
-  });
-
+describeInBrowsers("Every site page fits its window and its boxes (BOS-3068)", (browserTest) => {
   for (const width of WIDTHS) {
-    needsBrowser(`${width}px: no page scrolls sideways, no element sticks out of its box`, async () => {
-      if (!pages.length) throw new Error(`the build wrote no pages: rendering needs a browser (${reason})`);
-      const page = await newPage(width);
+    browserTest(`${width}px: no page scrolls sideways, no element sticks out of its box`, async (browser) => {
+      if (!pages.length) throw new Error("the build wrote no pages");
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      await page.addInitScript({ content: RULE });
       try {
         for (const file of pages) {
           await page.goto(`${base}/${file.split(path.sep).join("/")}`, { waitUntil: "load" });
@@ -202,7 +134,7 @@ describe("Every site page fits its window and its boxes (BOS-3068)", () => {
         }
         // On the gate and on CI this line says how many pages were really measured, so a green run shows the test
         // did its work rather than passing on nothing (a stray empty build, or a skipped page).
-        if (strict) console.log(`site layout: ${pages.length} pages fit the ${width}px window and their boxes`);
+        console.log(`site layout: ${pages.length} pages fit the ${width}px window and their boxes`);
       } finally {
         await page.close();
       }
