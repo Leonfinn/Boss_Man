@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PlainGitError } from "../src/git-config-guard.js";
-import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, sessionError, SessionManager, withDetails, writeSkills } from "../src/session-manager.js";
+import { couldNotStartAgent, defaultBin, opencodeEnv, secretsLoadError, sessionError, SessionManager, skillsSetupError, withDetails, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 /** Words the sweep found in owner-facing runner reasons; none may come before a plain sentence (criterion 2). */
@@ -88,6 +88,35 @@ describe("R9: the agent's skills", () => {
     const text = thrown(() => writeSkills(mkdtempSync(path.join(tmpdir(), "bm-plain-skills-")), [{ name: "evil", files: [{ path: "../../x.txt", content: "eA==" }] }] as never));
     expect(text).toBe('The skill "evil" has a file outside its own folder, so it was refused. Details: ../../x.txt');
     expect(text).not.toMatch(/^skill evil has a file outside its folder/);
+  });
+
+  it("a refused skill keeps its own plain words as the run's reason", () => {
+    let err: unknown;
+    try {
+      writeSkills(mkdtempSync(path.join(tmpdir(), "bm-plain-skills-")), [{ name: "evil", files: [{ path: "../../x.txt", content: "eA==" }] }] as never);
+    } catch (e) {
+      err = e;
+    }
+    expect(skillsSetupError(err)).toBe('This run didn\'t start because the agent\'s skills couldn\'t be set up. The skill "evil" has a file outside its own folder, so it was refused. Details: ../../x.txt');
+  });
+
+  // Review round 3 (Freddy): any other fault (a full disk, a read-only folder; here a file where the folder goes) put the
+  // raw errno and the runner's host path right after the plain sentence.
+  it("a folder the runner can't write: plain sentence first, raw reason only under Details, no host path", () => {
+    const blocked = path.join(mkdtempSync(path.join(tmpdir(), "bm-plain-skills-")), "not-a-folder");
+    writeFileSync(blocked, "x");
+    let err: unknown;
+    try {
+      writeSkills(path.join(blocked, "run"), [{ name: "ok", files: [{ path: "SKILL.md", content: "eA==" }] }] as never);
+    } catch (e) {
+      err = e;
+    }
+    const text = skillsSetupError(err);
+    expect(plainPart(text)).toBe("This run didn't start because the runner couldn't write the agent's skills to its disk. Restart the runner and run again; if it happens again, the runner's disk may be full.");
+    expect(text.split(" Details: ")[1]).toMatch(/^ENOTDIR: not a directory, [a-z]+$/);
+    expect(text).not.toContain(blocked);
+    expect(plainPart(text)).not.toMatch(JARGON);
+    expect(text).not.toMatch(/skills couldn't be set up\. ENOTDIR/);
   });
 });
 

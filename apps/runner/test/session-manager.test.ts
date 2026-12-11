@@ -240,6 +240,22 @@ describe.skipIf(!claude)("SessionManager with Claude Code over ACP (stub model)"
     expect(error).not.toContain("Couldn't set up the agent's skills");
   }, 30_000);
 
+  // BOS-3771 review round 3 (Freddy): any other fault writing the skills (here the skills folder is a file, ENOTDIR;
+  // a full disk or a read-only folder is the same branch) gave the raw errno and the runner's host path straight after
+  // the plain sentence. Now: a plain sentence, the raw reason only under Details, and no host path.
+  it("a skills folder the runner can't write gives a plain reason, the raw one under Details without the path", async () => {
+    const blocked = path.join(mkdtempSync(path.join(tmpdir(), "bm-skills-blocked-")), "not-a-folder");
+    writeFileSync(blocked, "x");
+    const h = harness(null, { expectError: true, skillsRoot: blocked, skills: [{ name: "ok", files: [{ path: "SKILL.md", content: "eA==" }] }] });
+    await h.ended;
+    const error = (h.events.find((e) => e.type === "run.ended") as { error: string }).error;
+    const [plain, raw] = error.split(" Details: ");
+    expect(plain).toBe("This run didn't start because the runner couldn't write the agent's skills to its disk. Restart the runner and run again; if it happens again, the runner's disk may be full.");
+    expect(raw).toMatch(/^ENOTDIR: not a directory/);
+    expect(error).not.toContain(blocked);
+    expect(error).not.toContain("skills couldn't be set up. ENOTDIR");
+  }, 30_000);
+
   it("pins an unlisted model at launch (spike S2 finding)", async () => {
     const h = harness("claude-future-model-x");
     await h.ended;

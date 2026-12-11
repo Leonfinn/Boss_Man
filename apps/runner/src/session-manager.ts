@@ -226,6 +226,20 @@ export function secretsLoadError(err: unknown): string {
   );
 }
 
+/** A skill writeSkills refused (a file outside its own folder): its message is already in plain words. */
+export class RefusedSkillError extends Error {}
+
+/**
+ * Why a run's skills couldn't be set up, as the run's reason. A refused skill says so itself; any other fault (a full
+ * disk, a read-only or blocked folder) gets a plain sentence, and its raw reason goes under Details with the folder
+ * paths left out: they are the runner's own host paths, which mean nothing on the Runs page.
+ */
+export function skillsSetupError(err: unknown): string {
+  if (err instanceof RefusedSkillError) return `This run didn't start because the agent's skills couldn't be set up. ${err.message}`;
+  const raw = String((err as Error)?.message ?? err).replace(/\s*'[^']*'/g, "").replace(/,\s*$/, "");
+  return withDetails("This run didn't start because the runner couldn't write the agent's skills to its disk. Restart the runner and run again; if it happens again, the runner's disk may be full.", raw);
+}
+
 /**
  * Writes skills as <dir>/.claude/skills/<name>/<files> and returns dir. Paths are checked
  * to stay inside each skill's folder.
@@ -237,7 +251,7 @@ export function writeSkills(dir: string, list: NonNullable<StartCommand["skills"
     const base = path.join(root, skill.name);
     for (const f of skill.files) {
       const target = path.resolve(base, f.path);
-      if (!target.startsWith(base + path.sep)) throw new Error(`The skill "${skill.name}" has a file outside its own folder, so it was refused. Details: ${f.path}`);
+      if (!target.startsWith(base + path.sep)) throw new RefusedSkillError(`The skill "${skill.name}" has a file outside its own folder, so it was refused. Details: ${f.path}`);
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, Buffer.from(f.content, "base64"));
     }
@@ -1325,7 +1339,7 @@ export class SessionManager {
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
         if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills")));
       } catch (err) {
-        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `This run didn't start because the agent's skills couldn't be set up. ${String((err as Error)?.message ?? err)}` });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: skillsSetupError(err) });
         return;
       }
     }
