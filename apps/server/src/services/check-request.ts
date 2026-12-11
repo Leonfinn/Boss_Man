@@ -9,6 +9,7 @@ import { checkQueue, type CheckScope } from "./check-queue.js";
 import { checkPriority } from "./check-gate.js";
 import { checkPlace } from "./check-wording.js";
 import { record } from "./activity.js";
+import { fixFirstOnEnqueue } from "./fix-first.js";
 import type { CiPreflight } from "./ci-preflight.js";
 
 export class CheckRequestError extends Error {}
@@ -124,6 +125,8 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
         command,
         priority: checkPriority(t),
         requestedBy: input.agentId,
+        // BOS-3569 rule D: the branch's files are recorded first, so a fresh fix for a red main is marked as it is queued.
+        ...((await fixFirstOnEnqueue(db, t, d)) ? { fixesMain: true } : {}),
       });
       if (reused) {
         // A reused request makes no check_jobs row, so this is the only trace of it for the check-line export (BOS-1309).
@@ -178,6 +181,8 @@ export function checkRequestService(db: Db, deps: CheckRequestDeps) {
           command,
           priority: checkPriority(t),
           requestedBy: null,
+          // BOS-3569 rule D: recorded and marked before the place below is worked out, not after the move's unawaited recordFiles.
+          ...((await fixFirstOnEnqueue(db, t, d)) ? { fixesMain: true } : {}),
         });
         // BOS-2880: a branch that changes CI or image files is held for GitHub's CI before review too, also when its quick check
         // already passed. The run starts now (or when the live quick check passes) and the hold waits for it.
