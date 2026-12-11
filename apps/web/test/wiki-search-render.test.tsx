@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { build } from "vite";
 
 // A rendering check of the Wiki page's ranked search (BOS-3998), in headless Chromium: the real Wiki
@@ -133,24 +133,27 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
       await page.evaluate((src) => {
         (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch = new Function(`return (${src})`)() as () => unknown;
       }, readSource);
-      let after: ReturnType<typeof read> | null = null;
-      let m: { listWidth: number } | null = null;
       let last: string | null = null;
-      for (let tries = 0; tries < 200; tries++) {
-        const now = JSON.stringify(await page.evaluate(() => ({
-          read: (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch(),
-          listWidth: (document.querySelector(".wiki-list") as HTMLElement).getBoundingClientRect().width,
-        })));
-        if (now === last) {
-          const got = JSON.parse(now) as { read: ReturnType<typeof read>; listWidth: number };
-          after = got.read;
-          m = { listWidth: got.listWidth };
-          break;
-        }
-        last = now;
-        await new Promise((r) => setTimeout(r, 25)); // test-lines-ok: one poll of a settle loop, capped at 200 tries; not a fixed wait
-      }
-      if (!after || !m) throw new Error("the results list never settled");
+      const box: { settled: { read: ReturnType<typeof read>; listWidth: number } | null } = { settled: null };
+      // BOS-4198: settle the list before measuring with an event wait (vi.waitFor polls the browser's own layout), not
+      // a fixed sleep. Two reads one poll apart must agree; a read taken mid-transition fails to agree and is retried.
+      await vi.waitFor(
+        async () => {
+          const now = JSON.stringify(await page.evaluate(() => ({
+            read: (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch(),
+            listWidth: (document.querySelector(".wiki-list") as HTMLElement).getBoundingClientRect().width,
+          })));
+          if (now !== last) {
+            last = now;
+            throw new Error("the results list is still moving");
+          }
+          box.settled = JSON.parse(now) as { read: ReturnType<typeof read>; listWidth: number };
+        },
+        { timeout: 15_000, interval: 25 },
+      );
+      if (!box.settled) throw new Error("the results list never settled");
+      const after = box.settled.read;
+      const m = { listWidth: box.settled.listWidth };
       expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
       // The panel is widened for the results (not the folder tree's 260 px), and the title fits on one line.
       expect(m.listWidth, JSON.stringify(m)).toBeGreaterThan(300);
@@ -188,14 +191,17 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         // is never taken as settled. Each read takes as long as the machine needs; no fixed sleep and no tuned limit.
         // Named as a poll helper, so the test-lines guard reads these waits as part of the poll, not bare sleeps.
         const pollWikiSearchSettled = async () => {
-          for (let tries = 0; tries < 200; tries++) {
-            const running = await page.evaluate(() => {
-              const list = document.querySelector(".wiki-list") as HTMLElement;
-              return list.getAnimations().some((a) => a.playState === "running");
-            });
-            if (!running) break;
-            await new Promise((r) => setTimeout(r, 25));
-          }
+          // Wait for the panel's own width transition to finish (the browser's animation state is the signal).
+          await vi.waitFor(
+            async () => {
+              const running = await page.evaluate(() => {
+                const list = document.querySelector(".wiki-list") as HTMLElement;
+                return list.getAnimations().some((a) => a.playState === "running");
+              });
+              expect(running, "the page list's width transition is still running").toBe(false);
+            },
+            { timeout: 15_000, interval: 25 },
+          );
           // The exposed copy runs inside page.evaluate (the outer `read` is not in scope there) and takes the panel's
           // width as an argument, so one call gives both the layout shapes and the width the settle compares.
           const readWithWidth = (src: string) => {
@@ -204,18 +210,24 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
             return { ...shapes, listWidth: list?.getBoundingClientRect().width ?? 0 };
           };
           let last: string | null = null;
-          for (let tries = 0; tries < 120; tries++) {
-            const now = JSON.stringify(await page.evaluate(readWithWidth, readSource));
-            if (now === last) {
-              const got = JSON.parse(now) as ReturnType<typeof read> & { listWidth: number };
-              expect(got.listWidth, `the page list did not widen for the search: ${JSON.stringify(got.listWidth)}`).toBeGreaterThan(300);
-              const { listWidth: _width, ...shapes } = got;
-              return shapes as ReturnType<typeof read>;
-            }
-            last = now;
-            await new Promise((r) => setTimeout(r, 25)); // test-lines-ok: one poll of a settle loop, capped at 120 tries; not a fixed wait
-          }
-          throw new Error(`the results list never settled: ${last}`);
+          const box: { got: (ReturnType<typeof read> & { listWidth: number }) | null } = { got: null };
+          // Two whole-layout reads one poll apart must agree before measuring; a still-moving width never agrees.
+          await vi.waitFor(
+            async () => {
+              const now = JSON.stringify(await page.evaluate(readWithWidth, readSource));
+              if (now !== last) {
+                last = now;
+                throw new Error("the results list is still moving");
+              }
+              box.got = JSON.parse(now) as ReturnType<typeof read> & { listWidth: number };
+            },
+            { timeout: 15_000, interval: 25 },
+          );
+          const got = box.got;
+          if (!got) throw new Error(`the results list never settled: ${last}`);
+          expect(got.listWidth, `the page list did not widen for the search: ${JSON.stringify(got.listWidth)}`).toBeGreaterThan(300);
+          const { listWidth: _width, ...shapes } = got;
+          return shapes as ReturnType<typeof read>;
         };
         const after = await pollWikiSearchSettled();
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-after.png` }).catch(() => null);
