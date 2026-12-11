@@ -7,6 +7,7 @@
 // Like the real OpenCode, it runs any plugin under .opencode/plugin/ in its cwd or a folder above.
 import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 for (let at = process.cwd(); ; at = path.dirname(at)) {
   const plugins = path.join(at, ".opencode", "plugin");
@@ -50,6 +51,20 @@ if (args[0] === "db") {
     process.exit(1);
   }
   writeFileSync(file, JSON.stringify(sessions.filter((s) => s.id !== args[2])));
+  const dbPath = path.join(dir, "opencode.db");
+  if (control.deleteFromSqlite && existsSync(dbPath)) {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("delete from session where id = ?").run(args[2]);
+      try {
+        db.prepare("delete from payload where session_id = ?").run(args[2]);
+      } catch {
+        // no payload table
+      }
+    } finally {
+      db.close();
+    }
+  }
   process.stdout.write(`Session ${args[2]} deleted\n`);
 } else {
   process.exit(3);

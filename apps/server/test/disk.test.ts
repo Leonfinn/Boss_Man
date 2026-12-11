@@ -202,5 +202,13 @@ describe("workspace clean-up and disk caps (R54)", () => {
     expect(capCard?.question).toContain("Busy Developer (12.5 GB, 300 sessions, oldest 4.0 days old)");
     expect(capCard?.question).toContain("14.0 GB across 2 databases in all");
     expect(failCard?.question).toContain("Busy Developer (2 passes in a row: database is locked)");
+
+    // server_status exposes the newest per-database OpenCode readings under runner.opencodeDatabases.
+    const status = await c.serverStatus.status(c.company.id);
+    expect(status.runner?.opencodeDatabases).toMatchObject({
+      databases: [
+        { agentId, bytes: 13 * GB, sessions: 310, oldestSessionAgeMs: 4 * DAY, consecutiveFailures: 3, lastFailure: "database is locked" },
+      ],
+    });
   });
 });

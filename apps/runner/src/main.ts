@@ -264,13 +264,26 @@ const opencodeKeepDays = keepDaysFrom(env.BOSSMAN_OPENCODE_SESSION_DAYS, log);
 const opencodeMaxDbBytes = maxDbBytesFrom(env.BOSSMAN_OPENCODE_MAX_DB_GB, log);
 const opencodeFailures: OpencodePruneFailureState = new Map();
 let pruning = false;
+let vacuumRetryTimer: ReturnType<typeof setTimeout> | null = null;
+const scheduleOpencodeVacuumRetry = (delayMs: number) => {
+  if (vacuumRetryTimer) return;
+  vacuumRetryTimer = setTimeout(() => {
+    vacuumRetryTimer = null;
+    void pruneOpencode();
+  }, delayMs);
+  vacuumRetryTimer.unref();
+};
 const pruneOpencode = async () => {
   if (pruning) return;
   pruning = true;
+  if (vacuumRetryTimer) {
+    clearTimeout(vacuumRetryTimer);
+    vacuumRetryTimer = null;
+  }
   try {
     const agentsRoot = path.join(dataDir, "agents");
     const dataHomes = opencodeDataHomes(env, agentsRoot);
-    if (opencodeKeepDays > 0) {
+    if (opencodeKeepDays > 0 || opencodeMaxDbBytes > 0) {
       const r = await pruneOpencodeSessions({
         keepDays: opencodeKeepDays,
         maxDbBytes: opencodeMaxDbBytes,
@@ -282,10 +295,11 @@ const pruneOpencode = async () => {
         whileOpencodeIdle: (fn) => sessions.whileOpencodeIdle(fn, DEFAULT_VACUUM_TIMEOUT_MS + 5 * 60_000),
         onVacuumCut: (cut) => connection.emit({ type: "runner.opencode_vacuum_cut", heldSeconds: Math.round(cut.heldMs / 1000), bytes: cut.bytes, agentHome: cut.agentHome }),
         failureCounts: opencodeFailures,
+        scheduleVacuumRetry: scheduleOpencodeVacuumRetry,
         log,
       });
       if (r.deleted || r.failed || r.reclaimedBytes > 0)
-        log(`OpenCode sessions older than ${opencodeKeepDays} days: ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
+        log(`OpenCode session prune (keep ${opencodeKeepDays}d, cap ${Math.round(opencodeMaxDbBytes / 1024 ** 3)} GB): ${r.deleted} deleted, ${r.failed} failed, ${Math.round(r.reclaimedBytes / 1024 ** 2)} MB given back`);
     }
     lastOpencodeDatabases = await inspectOpencodeDatabases({ dataHomes, agentsRoot, failureCounts: opencodeFailures });
     if (lastDiskReport) connection.emit({ type: "runner.disk", ...withFreeSpace(lastDiskReport) });
