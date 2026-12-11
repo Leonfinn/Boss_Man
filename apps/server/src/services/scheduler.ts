@@ -17,6 +17,7 @@ import { checkJobsByCompany, updateWaitCountsRun } from "./runner-busy.js";
 import { pickAccount } from "./claude-accounts.js";
 import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisions, engagements, fundingQuotaHolds, fundingSources, mcpServers, projects, nudges, quotaSamples, runners, runs, secretGrantAgents, secretGrants, settings, skillProposals, reviewRequests, ticketArtifacts, ticketDependencies, ticketMessages, tickets, wakes, wikiPages, workflowColumns } from "../db/schema.js";
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
+import { wakeProfile } from "../mcp-audience.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
 import { settledCardView, settledCardWake } from "./settled-card-wakes.js";
@@ -860,7 +861,8 @@ export function schedulerService(
   async function prompt(w: typeof wakes.$inferSelect, agent: typeof agents.$inferSelect, companyName: string, briefAt: Date, notStarted?: string | null) {
     const me = agentIdentity(agent, companyName);
     // BOS-3713: the wake text is built per role: a review wake tells the reviewer to give a verdict, not to commit or open tickets.
-    const reviewing = w.reason === REVIEW_REASON;
+    // BOS-3722: which role lines this wake carries (commit, record state, who it reports back as) come from the same table as the tools (mcp-audience.ts).
+    const profile = wakeProfile(w.reason === REVIEW_REASON);
     // The CEO's notes and waiting note requests (BOS-85) go in this wake prompt, which every run gets,
     // rather than the chapter's frozen directive, so a note saved mid-chapter shows on the next run.
     const notes = agent.role === "ceo" ? await ceoNotesLines(db, agent.companyId, agent.id) : [];
@@ -912,7 +914,7 @@ export function schedulerService(
         );
         // BOS-3713: a reviewer doesn't commit to the ticket's branch: its folder is a copy, and its work is the verdict.
         if (t.repoUrl) {
-          if (!reviewing) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
+          if (profile.commitsWork) lines.push("", "Commit your work on the ticket's branch but never git push: Boss Man merges or pushes it once it passes review.");
         } else lines.push("", NO_REPO_RESULT_LINE);
         if ((agent.role === "ceo" || agent.role === "manager") && t.t.assigneeAgentId === agent.id) {
           const team = await db
@@ -926,7 +928,7 @@ export function schedulerService(
         }
         // BOS-3713: how to wait is HOW_TO_WAIT, once: it is one of the starter rules every prompt carries (builtInRulesFor), not repeated here.
         lines.push("", PLAIN_SUMMARY_RULE);
-        if (!reviewing) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
+        if (profile.recordsState) lines.push("", "Before you end your run, record the ticket's current state in its note: call set_ticket_state with the ticket's current state and a summary (what's done, what's next, anything blocking), so colleagues read it from the ticket and not from your session." + (t.t.systemState === "review" ? " This ticket is already in review: a set_ticket_state to review only updates the note and does not re-request reviews (ticket_reply also works)." : ""));
         if (t.t.planFirst && !t.t.planApprovedAt) lines.push("", planFirstText(agent.agentKind));
         else if (t.t.plan && t.t.planApprovedAt) lines.push("", "The approved plan for this ticket:", cut(t.t.plan, 8000, () => "read the full ticket with tickets read"));
         // BOS-3000: the first run since the owner approved the plan says so, so a "Starts when ... has a free slot" note isn't read as "wait".
@@ -972,7 +974,7 @@ export function schedulerService(
     lines.push(
       "",
       "Look things up before saying you can't: tickets finds and reads any ticket in your company (what it produced, and files from its branch), and wiki reads the company's pages. If you can resolve something with your tools, do it rather than leaving a follow-up note.",
-      reviewing ? REVIEWER_REPORT_BACK : WORKER_REPORT_BACK,
+      profile.reportsBackAs === "reviewer" ? REVIEWER_REPORT_BACK : WORKER_REPORT_BACK,
       "Changes to the runner image (new tools in apps/runner/Dockerfile) go live when the owner clicks Settings → Server and runner → Updates → Build and update runners; ask them for that, not for commands on the host.",
       "Ending your turn does not move the ticket.",
       "Before you tell the owner they must do something, check the live state (their recent answers, what's deployed, and whether the linked tickets are done), not just your own earlier note. Don't repeat an old \"waiting on you\" note as fact. When it's done, withdraw the card with withdraw_decision and update the ticket's state note in the same run.",

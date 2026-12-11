@@ -443,8 +443,9 @@ describe("owner chat", () => {
     // Its chat doesn't claim the CEO's run tools.
     expect(start.prompt).not.toContain("same tools here as in your ticket runs");
     const client = await c.mcp(start.runId, c.worker.id);
+    // BOS-3722: the tools every call to which a non-CEO is refused (agent_instructions, model_options, notes, propose_*, rename_agent,
+    // roadmap, set_agent_picture, update_instructions) are no longer in this list; they used to be offered and then refused.
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([
-      "agent_instructions",
       "board",
       "create_feature",
       "create_ticket",
@@ -452,24 +453,14 @@ describe("owner chat", () => {
       "link_tickets",
       "list_my_work",
       "log_feedback",
-      "model_options",
-      "notes",
       "nudge",
       "open_attachment",
       "owner_answers",
-      "propose_hire",
-      "propose_model_change",
-      "propose_rule",
-      "propose_team",
-      "rename_agent",
       "request_note",
-      "roadmap",
-      "set_agent_picture",
       "set_milestone",
       "set_ticket_state",
       "skills",
       "tickets",
-      "update_instructions",
       "update_ticket",
       "whats_new",
       "wiki",

@@ -13,6 +13,7 @@ import { WorkError } from "./services/work.js";
 import { ageText, describeNote, MIN_QUOTE, NOTE_LIMITS, NoteError, notesService, originOf, REQUEST_LIMITS, requestLines } from "./services/agent-notes.js";
 import { DateStr } from "./routes/roadmap.js";
 import { fail, planningIn, refsOf, text, withNote, type Scope } from "./mcp-common.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import type { McpHooks, Services } from "./mcp.js";
 
 /** The roadmap tool, in ticket runs and the owner chat alike. */
@@ -37,7 +38,7 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
       },
     },
     async ({ action, title, priority, project, objectiveId, targetDate, horizon, ticketId, milestoneId, plan, reason }) => {
-      if (!(await planningIn(db, scope))) return fail("Only your company's CEO, a manager or a product manager can change the roadmap.");
+      if (!(await planningIn(db, scope))) return fail(TOOL_AUDIENCE.roadmap!.refusal);
       if (action === "list") {
         const tree = await work.objectivesTree(scope.companyId);
         // BOS-2627: the same status and plan the owner's Roadmap shows, so the CEO can see which managed milestones need a plan.
@@ -125,7 +126,7 @@ export function registerNotes(server: Pick<McpServer, "registerTool">, db: Db, s
       },
     },
     async (input) => {
-      if (!(await isCeo()) || !scope.agentId) return fail("Notes are only for your company's CEO for now. To suggest one, use request_note.");
+      if (!(await isCeo()) || !scope.agentId) return fail(TOOL_AUDIENCE.notes!.refusal);
       const agentId = scope.agentId;
       const tell = (t: string) => notes.tellOwner(scope.companyId, agentId, scope.runId, `${t} You can see, change or delete your CEO's notes on the Agents page.`);
       try {

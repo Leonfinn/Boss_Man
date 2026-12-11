@@ -8,6 +8,7 @@ import type { Db } from "./db/client.js";
 import { agents } from "./db/schema.js";
 import { PERMISSION_REPORT_DEFAULT_HOURS, PERMISSION_REPORT_MAX_HOURS, formatPermissionReport, permissionReport } from "./services/permission-report.js";
 import { fail, text, type Scope } from "./mcp-common.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 
 export function registerPermissionReport(server: Pick<McpServer, "registerTool">, db: Db, scope: Scope) {
   server.registerTool(
@@ -18,7 +19,7 @@ export function registerPermissionReport(server: Pick<McpServer, "registerTool">
     },
     async ({ hours, format }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only the CEO reads the permission report.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.permission_report!.refusal);
       const r = await permissionReport(db, { hours });
       return text(format === "json" ? JSON.stringify(r) : formatPermissionReport(r));
     },

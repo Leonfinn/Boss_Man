@@ -85,6 +85,7 @@ import { buildPaServer } from "./mcp-pa.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
 import { traceCalls } from "./mcp-trace.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
+import { offerByAudience, PROFILE_TOOLS, TOOL_AUDIENCE, type ToolCaller } from "./mcp-audience.js";
 import { registerBoard, registerListMyWork, registerNotes, registerRequestNote, registerRoadmap } from "./mcp-board.js";
 import { registerDecisionTools } from "./mcp-decisions.js";
 import { registerMergeLineExport } from "./mcp-merge-line.js";
@@ -222,7 +223,7 @@ export type Services = {
  * actions. Nothing that changes a ticket's state, risk, priority or work is ever registered, so
  * the Scrum Master can't close, cancel or re-rate a ticket however it is asked to.
  */
-const SCRUM_MASTER_TOOLS: ReadonlySet<string> = new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog"]);
+const SCRUM_MASTER_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.scrumMaster;
 
 /** Registers only the named tools on this server; the wiki among them is read-only. */
 const FEATURE_PAGE = 60;
@@ -252,9 +253,10 @@ function restrictTo(server: McpServer, only: ReadonlySet<string>) {
   }) as never;
 }
 
-function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true) {
+function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, only?: ReadonlySet<string>, retroAgent = false, withServerStatus = true, who: ToolCaller = null) {
   // BOS-2731: an agent's text for the wiki, tickets, replies and cards is refused if it holds a secret. Wrapped first so every registrar below is covered.
-  const server = guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" }));
+  // BOS-3722: then the caller's tool table (mcp-audience.ts): what it may not use is not listed, and a call to it gets the table's refusal.
+  const server = offerByAudience(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), who);
   if (only) restrictTo(server, only);
   if (only === SCRUM_MASTER_TOOLS) {
     registerBoard(server, db, scope);
@@ -1049,7 +1051,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ action, text: body }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role, name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO can change the standing rules.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.standing_rules!.refusal);
       if (action === "read") {
         const r = await getStandingRules(db, scope.companyId);
         return text(r.text ? `Standing rules (last changed by ${r.by ?? "someone"}):\n\n${r.text}` : "No standing rules are set.");
@@ -1333,7 +1335,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ summary }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo" || !scope.agentId) return fail("Only your company's CEO writes chapter handoffs.");
+      if (me?.role !== "ceo" || !scope.agentId) return fail(TOOL_AUDIENCE.handoff!.refusal);
       const c = await chapters.writeHandoff(scope.agentId, summary);
       if (!c) return fail("You have no open chapter to hand off from.");
       return text(`Handoff saved for chapter ${c.number + 1}.`);
@@ -1351,7 +1353,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     },
     async ({ answerId, verdict, note }) => {
       const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
-      if (me?.role !== "ceo") return fail("Only your company's CEO marks the PA's answers.");
+      if (me?.role !== "ceo") return fail(TOOL_AUDIENCE.pa_verdict!.refusal);
       return (await pa.verdict(scope.companyId, answerId, verdict, note)) ? text(`Marked ${verdict}.`) : fail("No PA answer with that id in your company.");
     },
   );
@@ -1762,16 +1764,16 @@ const NUDGE_INPUT = { agent: z.string().min(1), ticketId: z.string().uuid().opti
 /** Run tools the owner chat replaces with its own version (BOS-224). */
 const CHAT_SKIP: ReadonlySet<string> = new Set(["create_ticket", "nudge"]);
 /** The run tools a non-CEO agent's owner chat adds (BOS-1300): replying on a ticket, booking and clearing its own checks, and attaching a picture. */
-const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image"]);
+const CHAT_WORKER_RUN_TOOLS: ReadonlySet<string> = PROFILE_TOOLS.chatWorker;
 
 /**
  * The owner chat's tools (v1.1): the board, plus the CEO's own run tools (BOS-224). Tickets it
  * makes are the owner's, not an agent's, and go through the same checks as the board's own forms.
  */
-function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false) {
+function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, withRunTools: boolean, workerTools = false, who: ToolCaller = null) {
   const { work, planning, feedback, notes, wiki, skills, skillProposals, review, agents: team, images, ticketChat } = services;
-  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758).
-  const server = traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId);
+  // Wrapped before any tool registers, or the registrars below keep the plain one (BOS-758). BOS-3722: the caller's tool table last, so it is the outer wrapper.
+  const server = offerByAudience(traceCalls(guardSecrets(new McpServer({ name: "bossman", version: "0.1.0" })), db, scope.runId, scope.companyId), who);
   // BOS-1300: an ordinary agent's chat also gets the ticket tools its runs have for its own tickets: reply, and book or clear a check.
   // Each of those already limits itself to the caller's company and (checks, moves) to the caller's own tickets.
   if (workerTools) {
@@ -1952,7 +1954,9 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     // Stateless: a fresh server and transport per request.
     const [run] = await db.select({ purpose: runsTable.purpose }).from(runsTable).where(eq(runsTable.id, scope.runId));
     // A PA gets its read-only server whatever woke it (R87).
-    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    const [me] = scope.agentId ? await db.select({ duty: agents.duty, role: agents.role, template: agents.template, companyId: agents.companyId }).from(agents).where(eq(agents.id, scope.agentId)) : [];
+    // BOS-3722: who is calling, for the tool table (an agent id from another company is no CEO here).
+    const who: ToolCaller = me && me.companyId === scope.companyId ? { role: me.role, template: me.template ?? null } : null;
     // The Scrum Master gets its restricted server for its own runs (BOS-58); the owner's chat with it keeps the chat tools.
     const retroAgent = !!scope.agentId && run?.purpose !== "chat" && me?.duty !== "assistant" && (await services.retro.isRetroAgent(scope.companyId, scope.agentId));
     // The server view is the CEO's alone (BOS-224). In chat, only the CEO also gets its run tools:
@@ -1962,10 +1966,10 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
       me?.duty === "assistant"
         ? buildPaServer(db, services, scope, { registerSharedTools, registerViewImage, registerBoard, registerListMyWork })
         : run?.purpose === "chat"
-          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false)
+          ? buildChatServer(db, services, scope, hooks, ceo, me ? runCapabilities(me, true).chatTools === "worker" : false, who)
           : me?.duty === SCRUM_MASTER_DUTY
-            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false)
-            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo);
+            ? buildServer(db, services, scope, hooks, SCRUM_MASTER_TOOLS, retroAgent, false, who)
+            : buildServer(db, services, scope, hooks, undefined, retroAgent, ceo, who);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {

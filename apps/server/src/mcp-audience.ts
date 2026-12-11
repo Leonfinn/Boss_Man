@@ -1,0 +1,105 @@
+// BOS-3722: the one table that says which Boss Man tools a run is offered, and what a call to one it may not use gets back.
+//
+// Before this, every caller was offered every tool (a ticket run: 53 tools, about 74,000 characters of tool text) and a
+// tool the caller may not use was refused only when called: a CEO's run was spent on a tool refused for its role (BOS-3696,
+// finding C7). Now three things read this file:
+//   1. TOOL_AUDIENCE: the tools that EVERY action of is refused to some callers. `offerByAudience` leaves them out of the list
+//      a run is shown, and answers a call to one with the table's own refusal, before the handler runs. The handlers keep
+//      their per-action checks (a tool open to all callers with a few CEO-only actions is not in the table: it is "everyone").
+//   2. PROFILE_TOOLS: the fixed lists of the Scrum Master's, the personal assistant's and a worker's chat servers.
+//   3. wakeProfile: which role-specific lines a wake prompt carries (commit, record state, who it reports back to).
+// Nothing here changes what a caller is allowed to do: each entry is a refusal the handlers already gave.
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+/** Who is calling: the agent's role and the template it was hired from; null when the call is not from an agent (owner chat). */
+export type ToolCaller = { role: string; template: string | null } | null;
+
+/** Who may use a tool: any caller whose role is listed, or whose template is listed. `refusal` is what everyone else is told. */
+export type Audience = { roles: readonly string[]; templates?: readonly string[]; refusal: string };
+
+const CEO = ["ceo"] as const;
+const CEO_OR_MANAGER = ["ceo", "manager"] as const;
+
+/** Every tool that is refused, for every action, to the callers not named. A tool not listed here is offered to all. */
+export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
+  company_settings: { roles: CEO, refusal: "Only the CEO reads the company's saved Settings." },
+  permission_report: { roles: CEO, refusal: "Only the CEO reads the permission report." },
+  model_options: { roles: CEO, refusal: "Only your company's CEO can read the model choices." },
+  propose_hire: { roles: CEO, refusal: "Only your company's CEO can hire." },
+  propose_team: { roles: CEO, refusal: "Only your company's CEO can propose a team." },
+  propose_model_change: { roles: CEO, refusal: "Only your company's CEO can propose a model change." },
+  propose_rule: { roles: CEO, refusal: "Only your company's CEO can propose rules." },
+  agent_instructions: { roles: CEO, refusal: "Only your company's CEO can read other agents' instructions." },
+  update_instructions: { roles: CEO, refusal: "Only your company's CEO can change instructions." },
+  rename_agent: { roles: CEO, refusal: "Only your company's CEO can rename an agent." },
+  set_agent_picture: { roles: CEO, refusal: "Only your company's CEO can set an agent's picture." },
+  handoff: { roles: CEO, refusal: "Only your company's CEO writes chapter handoffs." },
+  pa_verdict: { roles: CEO, refusal: "Only your company's CEO marks the PA's answers." },
+  standing_rules: { roles: CEO, refusal: "Only your company's CEO can change the standing rules." },
+  notes: { roles: CEO, refusal: "Notes are only for your company's CEO for now. To suggest one, use request_note." },
+  set_ticket_risk: { roles: CEO_OR_MANAGER, refusal: "Only your company's CEO or a manager can rate a ticket's risk." },
+  roadmap: { roles: CEO_OR_MANAGER, templates: ["product-manager"], refusal: "Only your company's CEO, a manager or a product manager can change the roadmap." },
+};
+
+/** Whether this caller is offered the tool, and may call it. Tools not in the table are for everyone. */
+export function mayUseTool(tool: string, who: ToolCaller): boolean {
+  const a = TOOL_AUDIENCE[tool];
+  if (!a) return true;
+  return !!who && (a.roles.includes(who.role) || (!!who.template && !!a.templates?.includes(who.template)));
+}
+
+/** The refusal for a caller who may not use the tool, or null when they may. */
+export function toolRefusal(tool: string, who: ToolCaller): string | null {
+  return mayUseTool(tool, who) ? null : (TOOL_AUDIENCE[tool]?.refusal ?? null);
+}
+
+/** The tools a caller is offered out of a list of registered names. */
+export const offeredTools = (names: readonly string[], who: ToolCaller): string[] => names.filter((n) => mayUseTool(n, who));
+
+/** The fixed tool lists of the servers that are not offered by who is calling. */
+export const PROFILE_TOOLS = {
+  /** The Scrum Master's tools (BOS-58): reads, ticket_reply, and the watchdog tool with its few actions. Nothing that changes a ticket's state, risk, priority or work. */
+  scrumMaster: new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog"]) as ReadonlySet<string>,
+  /** The personal assistant's tools (R87): all reads. Anything else is never registered for it. */
+  assistant: new Set(["tickets", "decisions", "list_my_work", "wiki", "whats_new", "board"]) as ReadonlySet<string>,
+  /** An ordinary agent's owner chat: the ticket tools its runs have for its own tickets (BOS-1300). */
+  chatWorker: new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image"]) as ReadonlySet<string>,
+};
+
+/**
+ * What a wake prompt tells a run to do, by the kind of run it is (BOS-3713 made the review wake differ; this is the one place
+ * it is decided): a reviewer's folder is a copy of the branch, so it commits nothing, records no ticket state and opens no tickets.
+ */
+export type WakeProfile = { commitsWork: boolean; recordsState: boolean; reportsBackAs: "worker" | "reviewer" };
+export const wakeProfile = (reviewing: boolean): WakeProfile =>
+  reviewing ? { commitsWork: false, recordsState: false, reportsBackAs: "reviewer" } : { commitsWork: true, recordsState: true, reportsBackAs: "worker" };
+
+type ListHandler = (request: unknown, extra: unknown) => Promise<{ tools: Array<{ name: string }> }>;
+
+/**
+ * Wraps `registerTool` on a server before any tool is registered: a call to a tool in TOOL_AUDIENCE the caller may not use is
+ * answered with the table's refusal (the handler never runs), and the tool is left out of the list the run is shown. Every
+ * tool not in the table registers and lists exactly as before.
+ */
+export function offerByAudience<S extends McpServer>(server: S, who: ToolCaller): S {
+  const register = server.registerTool.bind(server);
+  let listed = false;
+  server.registerTool = ((name: string, config: never, cb: (...a: unknown[]) => unknown) => {
+    const refusal = toolRefusal(name, who);
+    const tool = register(name, config, (refusal ? async () => ({ content: [{ type: "text" as const, text: refusal }], isError: true }) : cb) as never);
+    // The SDK builds its tools/list handler on the first registration; replace it once with one that leaves out what this caller can't use.
+    if (!listed) {
+      const handlers = (server.server as unknown as { _requestHandlers?: Map<string, ListHandler> })._requestHandlers;
+      const original = handlers?.get("tools/list");
+      if (original) {
+        listed = true;
+        handlers!.set("tools/list", async (request, extra) => {
+          const r = await original(request, extra);
+          return { ...r, tools: r.tools.filter((t) => mayUseTool(t.name, who)) };
+        });
+      }
+    }
+    return tool;
+  }) as never;
+  return server;
+}
