@@ -794,12 +794,13 @@ export async function vetOwnerTodoSteps(db: Db, t: { companyId: string; key: str
   let checked: string[] = t.steps;
   try {
     const base = await ownerTodoBaseFacts(t.facts);
-    const [company, images, mismatchedSites] = await Promise.all([
+    const [company, images, mismatchedSites, projects] = await Promise.all([
       base.company ?? loadCompanyFacts(db, t.companyId, t.steps),
       seenImageDates(db, t.companyId, t.steps),
       screenMismatchSites(db, t.companyId, t.steps, base.serverHost),
+      base.projects ?? projectNames(db, t.companyId),
     ]);
-    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}) }, "raise");
+    const check = checkOwnerSetup(t.steps, { ...base, ...(company ? { company } : {}), options: t.options, todo: true, ...(images ? { images } : {}), ...(mismatchedSites ? { mismatchedSites } : {}), ...(projects.length ? { projects } : {}) }, "raise");
     findings = [...check.hard, ...check.soft];
     checked = check.steps;
   } catch (err) {
