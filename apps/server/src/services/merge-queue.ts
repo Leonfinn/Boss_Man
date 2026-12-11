@@ -14,7 +14,7 @@ import { softHold, softHoldReason } from "./deploy-wait-hold.js";
 import { GITHUB_WAIT_LABEL, holdView, mergeHolds } from "./review-holds.js";
 import { holdsMergeSql } from "./ticket-links.js";
 import { clashWords } from "./merge-line.js";
-import { ciWaitRestartsFor, type CiRestart } from "./ci-wait-restarts.js";
+import { ciWaitRestartsFor, type CiRestart, type CiRestartHistory } from "./ci-wait-restarts.js";
 import { mergeLineHealth, startBrakeOff, type StartBrakeOff, type HeldBehindFix, type HeldFix, type MergeLineHealth } from "./merge-line-health.js";
 import { openLineFaults } from "./line-faults.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
@@ -806,7 +806,13 @@ export function mergeQueueService(
       const ciSeats = new Map<string, Date>();
       for (const l of live) if (l.ci) ciSeats.set(l.ticketId, new Date(l.ci.since));
       for (const [id, c] of ciWait) ciSeats.set(id, new Date(c.since));
-      const ciHistory = ciSeats.size ? await ciWaitRestartsFor(db, companyId, [...ciSeats].map(([ticketId, since]) => ({ ticketId, since })), t).catch(() => new Map()) : new Map();
+      const ciHistory = ciSeats.size
+        ? await ciWaitRestartsFor(db, companyId, [...ciSeats].map(([ticketId, since]) => ({ ticketId, since })), t).catch((err: unknown) => {
+            // A failed read shows no restarts, so say so rather than hide it: a wrong query would otherwise look like "never restarted".
+            console.warn(`merge queue: reading GitHub CI restarts failed: ${err instanceof Error ? err.message : String(err)}`);
+            return new Map<string, CiRestartHistory>();
+          })
+        : new Map<string, CiRestartHistory>();
       /** The total wait since the seat began, only when the run restarted (nothing extra to show otherwise). */
       const seatMinutesOf = (ticketId: string): number | null => {
         const h = ciHistory.get(ticketId);
