@@ -10,6 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, decisions, detectorTallies, projects, reviewRequests, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { stuckLedger } from "../src/services/stuck-ledger.js";
 import { QUICK_CEILING_MIN } from "../src/services/check-queue.js";
+import { OLDEST_WAIT_MIN, QUEUE_READINGS_KEY, oldestMinFrom, queueNow } from "../src/services/queue-growth.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND } from "../src/services/fair-share.js";
 import { HOLD_REASON, MAINTENANCE_KEY } from "../src/services/maintenance.js";
@@ -331,5 +332,49 @@ describe("update holds and stuck-work findings (BOS-3937)", () => {
     for (const kind of ["run-ended-nothing-next", "blocker-done-not-moved", "regular-job-not-started", "blocked-until-passed", "owner-answer-no-result"]) {
       expect(await ctx.faultCards(kind), kind).toHaveLength(0);
     }
+  });
+
+  it("BOS-3992 criterion 3: queue-growing opens no card during an update hold and excludes held time from oldestMin once it lifts", async () => {
+    // The oldest check has waited 90 minutes (well past the 60-minute limit) before any growth is seen.
+    const oldest = await ctx.ticket("Old waiting check");
+    await ctx.quickJob(oldest.id, new Date(clock.getTime() - 90 * MIN));
+    // Build 6 readings of a queue that grows on every pass (one new check per pass), so lengthGrowing() holds.
+    for (let i = 0; i < 6; i++) {
+      await ctx.built.ledger.pass();
+      const t = await ctx.ticket(`Waiting check ${i}`);
+      await ctx.quickJob(t.id);
+      ctx.advance(5);
+    }
+    // The queue has grown on 3 passes in a row and the oldest has waited over 60 minutes: without a hold it would raise.
+    await ctx.built.ledger.pass();
+    // Reset: lift any card this run raised, then turn on a runner update hold and re-seed the growth readings.
+    await ctx.db.delete(settings).where(eq(settings.key, QUEUE_READINGS_KEY(ctx.companyId)));
+    await ctx.db.delete(decisions).where(and(eq(decisions.companyId, ctx.companyId), sql`${decisions.context}->'fault'->>'kind' = 'queue-growing'`));
+    await runnerHold();
+    for (let i = 0; i < 6; i++) {
+      await ctx.built.ledger.pass();
+      const t = await ctx.ticket(`Held waiting check ${i}`);
+      await ctx.quickJob(t.id);
+      ctx.advance(5);
+    }
+    // Deep in the hold the queue is still growing and the oldest check is long past 60 minutes: no card (the hold, not a fault).
+    for (let i = 0; i < 3; i++) {
+      ctx.advance(10);
+      await ctx.built.ledger.pass();
+    }
+    expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
+    // The hold lifts. Held time does not count: the oldest check is measured from the hold's end, so 2 minutes later it is not over the limit.
+    const liftedAt = new Date(clock.getTime());
+    await ctx.db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
+    await ctx.built.ledger.pass();
+    ctx.advance(2);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
+    // Measured from the hold's end (the pause floor), the oldest check's wait is only the minutes since the lift, not its
+    // original 90+-minute wait, so it is not over the limit; measured from its own queued time it would be far over.
+    const now = await queueNow(ctx.db, ctx.companyId);
+    expect(now.oldestQueuedAt).not.toBeNull();
+    expect(oldestMinFrom(now.oldestQueuedAt, clock)).toBeGreaterThan(OLDEST_WAIT_MIN);
+    expect(oldestMinFrom(now.oldestQueuedAt, clock, liftedAt)).toBeLessThanOrEqual(OLDEST_WAIT_MIN);
   });
 });
