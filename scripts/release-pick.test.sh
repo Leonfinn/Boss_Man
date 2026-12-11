@@ -199,6 +199,21 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
 [ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
+# 10b. BOS-4158: the probe (release-candidate.sh) can read GitHub here and reports a per-commit reason. The workflow-change
+# cause is the specific, actionable one and must still be named first, not replaced by a probe line (this is what failed
+# GitHub's CI: an unauthenticated read gave a garbled reason that hid "workflow files changed after it").
+cat >"$S/bin/fake-candidate-10b" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = explain ] || exit 99; shift
+for sha in "$@"; do echo "${sha:0:12}: images missing (no boss-man-server image)"; done
+exit 0
+EOF
+chmod +x "$S/bin/fake-candidate-10b"
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_CANDIDATE_SH="$S/bin/fake-candidate-10b" \
+  GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme PUBLISH_IMAGES="boss-man-server boss-man-launcher" \
+  "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
+case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "the workflow-change cause must lead even with a probe reason, got: $out" ;; esac
+echo "$out" | grep -q "images missing" || fail "the probe's per-commit reason should still be shown as detail: $out"
 # The Release Manager records a check of the workflow-change commit: it is picked.
 printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$W10" >"$G9/CHANGELOG.md"
 L10="$(c9 "docs checked up to the workflow change")"

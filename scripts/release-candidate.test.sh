@@ -21,6 +21,8 @@ url="${*: -1}"
 case "$url" in
   https://api.github.com/repos/acme/boss-man/actions/workflows/*/runs\?head_sha=*)
     sha="${url#*head_sha=}"; sha="${sha%%&*}"
+    # An error body (a private repository the token cannot see, a rate limit) has a `message`, no `workflow_runs`.
+    [ -e "$FAKE/ci-error" ] && { echo '{"message":"Not Found","documentation_url":"https://docs.github.com"}'; exit 0; }
     [ -e "$FAKE/ci/$sha" ] || { echo '{"workflow_runs":[]}'; exit 0; }
     echo '{"workflow_runs":[{"conclusion":"success"}]}' ;;
   https://api.github.com/repos/acme/boss-man/*)
@@ -65,7 +67,7 @@ tag_of() { printf 'sha-%s' "$(printf '%s' "$1" | cut -c1-12)"; }
 # The digest the fake registry answers for an image name at a commit's tag (a hash of "name:tag", as the fake makes it).
 dig_of() { printf 'sha256:%s' "$(printf '%s:%s' "$1" "$(tag_of "$2")" | sha256sum | cut -c1-64)"; }
 reset_fake() {
-  rm -rf "$S/fake/ci" "$S/fake/single"; mkdir -p "$S/fake/ci" "$S/fake/single"
+  rm -rf "$S/fake/ci" "$S/fake/single" "$S/fake/ci-error"; mkdir -p "$S/fake/ci" "$S/fake/single"
 }
 # Every image present for a commit, both architectures (a multi-arch index, the default in the fake curl).
 all_images() { :; }
@@ -149,6 +151,15 @@ reset_fake; good "$C4"
 out="$(cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man \
   GITHUB_API_URL=https://api.example.invalid PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$CAND" newest 2>"$S/err")" && fail "an unreadable API must not pass: $out"
 grep -q "could not read" "$S/err" || fail "an unreadable API should say 'could not read': $(cat "$S/err")"
+
+# --- 7b. an API error body (a private repository the token cannot see) is "could not read", not a guessed "no green CI run"
+# (BOS-4158: this wrong-but-plausible reason is what the real Release run printed when it could reach GitHub unauthenticated).
+reset_fake; good "$C4"; touch "$S/fake/ci-error"
+out="$(run explain "$C4")" && fail "an error body must not pass as ready: $out"
+run docs-record "$C4" >/dev/null && fail "an error body must not let the docs line name the commit"
+why="$(run explain "$C4" 2>/dev/null || true)"
+! printf '%s' "$why" | grep -q "no green CI run" || fail "an error body must not be reported as 'no green CI run': $why"
+printf '%s' "$why" | grep -q "could not read the CI runs" || fail "an error body must be 'could not read the CI runs': $why"
 
 # --- 8. no Docker or cosign is used; gh is only a fallback for a developer's logged-in copy -----------------------
 # The PATH here holds only the fake curl and the git the test itself runs with: if the script reached for docker or cosign

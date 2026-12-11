@@ -88,7 +88,9 @@ ci_reason() {
     echo "could not read the CI runs"
     return 1
   fi
-  if ! n="$(printf '%s' "$body" | jq '[.workflow_runs[]? | select(.conclusion == "success")] | length' 2>/dev/null)"; then
+  # An error body ({"message":"Not Found"} for a repository the token cannot see, a rate-limit note) has no workflow_runs
+  # list: that is "could not read", never a guess of "no green run" (a wrong, plausible reason; BOS-4158).
+  if ! n="$(printf '%s' "$body" | jq -er 'if type == "object" and (has("workflow_runs")) then [.workflow_runs[]? | select(.conclusion == "success")] | length else error("no workflow_runs") end' 2>/dev/null)"; then
     echo "could not read the CI runs"
     return 1
   fi

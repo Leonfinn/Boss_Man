@@ -146,10 +146,16 @@ cmd_pick() {
       local since="${tag:-the start}"
       local fallback="no commit since $since has a recorded docs check"
       if [ -n "$wf_old" ]; then
+        # BOS-4158: the workflow-change case is the specific cause and must be named first, whatever the probe could read
+        # (a repository the probe cannot see gives only "could not read ..."; a blank probe must not hide the real cause).
         fallback="docs were last checked up to ${wf_old:0:12}, but main's workflow files changed after it"
+        if [ -n "$real" ]; then real="$fallback ($real)"; else real="$fallback"; fi
+      elif [ -z "$real" ] || ! printf '%s' "$real" | grep -qvE 'could not read'; then
+        # A probe that could read nothing ("could not read the CI runs", "could not read the images") is not a reason for
+        # people: say plainly that no candidate since the last check has a recorded docs check.
+        real="$fallback"
       fi
       local tail=" The Release Manager must record a docs check (the \"Docs checked up to\" line in CHANGELOG.md) for a main commit that scripts/release-candidate.sh newest says can be released (a green push CI run, every image for amd64 and arm64, workflow files equal to main's), then land it on main."
-      if [ -z "$real" ]; then real="$fallback"; fi
       echo "refuse=Weekly release refused: $real.$tail"
       return 0
     fi
