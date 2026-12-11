@@ -105,6 +105,17 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 6747b33eafebdddd9e2ccb223d31c9549f3b8f75 -->
 
+## 11 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Website: the silent video that loops on the home page now has a **Pause** button, so you can stop it. The button changes to **Play** while the video is paused. Under the video, "Read what the video shows" opens a text version of it. You can now reach the sideways-scrolling roadmap picture with the keyboard. With reduced motion switched on, the video does not play by itself: you see a still picture with a **Play** button, and after you press it the keyboard focus moves to the **Pause** button.
+- Website: the home page's promo video is re-recorded, so its merge queue scene and its "Docs" tab match the app as it is today.
+- Merge queue: on the Merges tab, tickets that are already merging, being checked or waiting on GitHub are now at the top, most active first. Before, they could sit at the bottom below tickets that were only waiting. On the Quick checks tab, running checks are listed above queued ones.
+- Settings → Projects: click **Edit settings** on the first project to see a new **Cost correction** panel. It shows the one-time correction of past costs, month by month: the cost as recorded, as priced from tokens, and as corrected. It also says what the correction changed (or would change), anything it held back, and a count of old cost rows that looked wrong. **Refresh** reloads the figures.
+- Settings → Server and runner → Updates → Server health: in the disk card's "Where the … used goes" list, a line that is part of another line is now marked "of which". For example, OpenCode run history is part of Runner working data. The lines without "of which" now add up to the space used.
+- Funding page: when a Claude account has used up its weekly limit (or reached the level where you hold it), the page now says so and that work on it is held until the weekly limit resets. No other limit on that account shows a "runs out" time later than that. A limit with its own lower cap, such as Fable (up to 50% of the weekly limit), now forecasts when it reaches that cap at its own rate.
+
 ## 10 December 2026
 
 **In image 0.1.0-beta.5**
