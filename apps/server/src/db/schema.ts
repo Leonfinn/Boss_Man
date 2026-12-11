@@ -203,6 +203,21 @@ export const agents = pgTable(
     retiredAt: timestamp("retired_at", { withTimezone: true }),
     /** How far this agent's brief has been delivered (R83): advances when a run is launched, not when the brief is built. */
     briefSeenAt: timestamp("brief_seen_at", { withTimezone: true }),
+    /**
+     * BOS-4168: per-agent model quota hold (e.g. Antigravity's third-party quota for Claude models on a Google
+     * subscription while Gemini models still have room). New wakes for this agent wait until this time (the reset the
+     * provider gave, or the next 30-minute probe when none was given), reviews move to the next reviewer or the CEO,
+     * and changing the agent's model or finishing a clean run ends the hold.
+     */
+    modelLimitUntil: timestamp("model_limit_until", { withTimezone: true }),
+    /** When the current model-limit period began: one CEO alert per agent per period. Null once the hold has ended. */
+    modelLimitSince: timestamp("model_limit_since", { withTimezone: true }),
+    /** Whether modelLimitUntil is the provider's own reset time (true) or the next probe time (false). */
+    modelLimitResetKnown: boolean("model_limit_reset_known").notNull().default(false),
+    /** The model id that hit the limit; if the agent's model changes, the hold no longer applies. */
+    modelLimitModel: text("model_limit_model"),
+    /** Short summary of the provider quota refusal (e.g. "Third-party quota reached"). */
+    modelLimitReason: text("model_limit_reason"),
     createdAt: createdAt(),
   },
   (t) => [

@@ -286,7 +286,7 @@ export async function wakeReviewers(db: Db, t: Ticket, rows: ReviewRow[], notify
  * A ticket entered review: opens a round with one review per required kind and returns the ones to
  * wake now. A round still open from before (nobody answered it) is dropped.
  */
-export async function requestReviews(db: Db, t: Ticket): Promise<ReviewRow[]> {
+export async function requestReviews(db: Db, t: Ticket, at: Date = new Date()): Promise<ReviewRow[]> {
   const open = await latestRows(db, t.id);
   if (open.some((r) => r.status === "pending")) await skipPending(db, open);
   // A new round makes the old pass moot, and with it any hold that rode on it (BOS-808).
@@ -296,7 +296,7 @@ export async function requestReviews(db: Db, t: Ticket): Promise<ReviewRow[]> {
   const round = (open[0]?.round ?? 0) + 1;
   const rows: ReviewRow[] = [];
   for (const [kind, ref] of wanted) {
-    const { agent, note } = await resolveKindReviewer(db, t, kind, ref);
+    const { agent, note } = await resolveKindReviewer(db, t, kind, ref, at);
     if (note) await record(db, { companyId: t.companyId, kind: "review_fallback", summary: note, ticketId: t.id });
     const [row] = await db.insert(reviewRequests).values({ ticketId: t.id, kind, reviewerAgentId: agent?.id ?? null, round, seq: seqOf(t.reviewOrder, kind) }).returning();
     rows.push(row!);

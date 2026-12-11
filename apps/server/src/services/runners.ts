@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, isProviderQuotaMessage, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -14,6 +14,7 @@ import { redact } from "./error-buffer.js";
 import { costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, recordUsedUp } from "./account-used-up.js";
+import { endAgentModelLimitOnCleanRun, isModelLimitOutcome, recordAgentModelLimit } from "./agent-model-limit.js";
 import { lastRealReset, limitWindowKey } from "./limit-requeue.js";
 
 /** How many times one event may fail with an unexplained (uncoded) error before it is stored, marked and acked (BOS-606). */
@@ -89,6 +90,29 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       const [r] = await tx.select({ stopReason: runs.stopReason }).from(runs).where(eq(runs.id, runId));
       if (r?.stopReason) outcome = `stopped: ${r.stopReason}`;
     }
+    // BOS-4168: Antigravity (and any harness) may finish with stopReason "end_turn", 0 tokens and a standalone
+    // provider quota message as its only agent_message output. Classify that as a limit-hit error, never a normal end.
+    let fromZeroTokenMessage = false;
+    const totalTokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cachedReadTokens ?? 0) + (usage?.cachedWriteTokens ?? 0);
+    if (outcome && !outcome.startsWith("error:") && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome) && totalTokens === 0) {
+      const updates = await tx
+        .select({ payload: runnerEvents.payload })
+        .from(runnerEvents)
+        .where(and(eq(runnerEvents.type, "run.update"), sql`(${runnerEvents.payload}->>'runId') = ${runId}`));
+      let sawToolCall = false;
+      const texts: string[] = [];
+      for (const row of updates) {
+        const u = (row.payload as { update?: { kind?: unknown; text?: unknown } } | null)?.update;
+        if (!u) continue;
+        if (u.kind === "tool_call" || u.kind === "tool_call_update") sawToolCall = true;
+        else if (u.kind === "agent_message" && typeof u.text === "string" && u.text.trim()) texts.push(u.text.trim());
+      }
+      const joined = texts.join("\n").trim();
+      if (!sawToolCall && isProviderQuotaMessage(joined)) {
+        outcome = `error: ${joined.slice(0, 500)}`;
+        fromZeroTokenMessage = true;
+      }
+    }
     const [ended] = await tx
       .update(runs)
       .set({
@@ -97,15 +121,21 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedReadTokens: usage.cachedReadTokens, cachedWriteTokens: usage.cachedWriteTokens } : {}),
       })
       .where(eq(runs.id, runId))
-      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt });
-    // BOS-3701: a refusal for a usage limit marks the account used up until the reset the provider gave (else the next
-    // 30-minute probe), so the scheduler holds its agents' wakes instead of starting runs that fail at once; a clean run
-    // on it ends the hold. Any funding source kind.
-    if (ended?.fundingSourceId && outcome?.startsWith("error:")) {
-      const sourceId = ended.fundingSourceId;
-      await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
-    } else if (ended?.fundingSourceId && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
-      await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+      .returning({ fundingSourceId: runs.fundingSourceId, companyId: runs.companyId, agentId: runs.agentId, ticketId: runs.ticketId, purpose: runs.purpose, outcome: runs.outcome, startedAt: runs.startedAt, model: runs.model });
+    // BOS-3701 & BOS-4168: a refusal for a usage limit marks either the agent's model (for 0-token quota messages,
+    // third-party/model-specific quotas, Google/Antigravity runs, or runs without a funding source) or the funding
+    // source as used up until the reset; a clean run ends either hold.
+    if (ended && outcome?.startsWith("error:")) {
+      const [src] = ended.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, ended.fundingSourceId)) : [];
+      if (ended.agentId && isModelLimitOutcome({ text: outcome, sourceProvider: src?.provider ?? null, fromZeroTokenMessage, hasFundingSource: !!ended.fundingSourceId })) {
+        await recordAgentModelLimit(tx as unknown as Db, { agentId: ended.agentId, model: ended.model ?? null, text: outcome, at });
+      } else if (ended.fundingSourceId) {
+        const sourceId = ended.fundingSourceId;
+        await recordUsedUp(tx as unknown as Db, { fundingSourceId: sourceId, text: outcome, at }, (window) => lastRealReset(tx as unknown as Db, sourceId, limitWindowKey(window.replace(/^the /, "")), at));
+      }
+    } else if (ended && !/^(lost|interrupted|cancelled|stopped)/i.test(outcome ?? "")) {
+      if (ended.fundingSourceId) await endUsedUpOnCleanRun(tx as unknown as Db, { fundingSourceId: ended.fundingSourceId, startedAt: ended.startedAt }, at);
+      if (ended.agentId) await endAgentModelLimitOnCleanRun(tx as unknown as Db, { agentId: ended.agentId, startedAt: ended.startedAt }, at);
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A

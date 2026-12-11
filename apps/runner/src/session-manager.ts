@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, isProviderQuotaMessage, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -1503,12 +1503,14 @@ export class SessionManager {
 
     // session/load replays the old conversation as updates; that history isn't this run's work.
     let replaying = false;
+    let sawToolCall = false;
     const onUpdate = (n: SessionNotification) => {
       if (replaying) return;
       const u = n.update as Record<string, unknown> & { sessionUpdate: string };
       switch (u.sessionUpdate) {
         case "tool_call":
         case "tool_call_update": {
+          sawToolCall = true;
           // Remembered for a permission request about the same call; bounded per run.
           const id = u.toolCallId as string | undefined;
           // BOS-3731: a call is open from its first update until one says completed or failed (ACP's default status is pending).
@@ -1637,8 +1639,15 @@ export class SessionManager {
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
       for (const settle of state.pendingPermissions.values()) settle("deny");
-      if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
-      emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      // BOS-4168: if the harness returned 0 tokens, no tool calls and a standalone provider quota message as its only
+      // output, treat it as a run error rather than posting the quota text as an agent_message on the ticket.
+      const totalTokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cachedReadTokens ?? 0) + (usage?.cachedWriteTokens ?? 0);
+      if (!error && !sawToolCall && totalTokens === 0 && isProviderQuotaMessage(messageText)) {
+        emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: messageText.trim().slice(0, 500), ...(usage ? { usage } : {}) });
+      } else {
+        if (messageText) emit({ type: "run.update", runId: cmd.runId, update: { kind: "agent_message", text: messageText.slice(0, 20_000) } });
+        emit({ type: "run.ended", runId: cmd.runId, stopReason, error, ...(usage ? { usage } : {}) });
+      }
       connection.close();
       killGroup(child, 5000, mark);
       dropSkills();

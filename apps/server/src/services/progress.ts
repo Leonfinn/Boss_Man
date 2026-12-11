@@ -10,7 +10,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, reviewRequests, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { USAGE_OR_AUTH_OUTCOME, type AlertInput } from "./alert-ladder.js";
-import { accountUsedUp, heldWords } from "./account-used-up.js";
+import { accountUsedUp, heldWords, isAgentModelLimitHit } from "./account-used-up.js";
 import { activeRows, endedNormallySql, latestRows, REVIEW_REASON, reviewAskPattern, roundStartedAt, wakeReviewers, type Notify } from "./review-kinds.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 
@@ -119,8 +119,12 @@ export async function progressSweep(db: Db, t: Date, deps: ProgressDeps) {
     const roundStart = (await roundStartedAt(db, ticket.id)) ?? ticket.createdAt;
     for (const r of activeRows(await latestRows(db, ticket.id))) {
       if (!r.reviewerAgentId) continue;
-      // BOS-3701: a reviewer whose account is used up isn't withholding a verdict. The review waits for the reset, and
-      // its line goes on the account's card, naming the account, not the reviewer.
+      // BOS-3701 & BOS-4168: a reviewer whose account or model is limit-hit isn't withholding a verdict.
+      const [revAgent] = await db
+        .select({ model: agents.model, modelLimitUntil: agents.modelLimitUntil, modelLimitSince: agents.modelLimitSince, modelLimitResetKnown: agents.modelLimitResetKnown, modelLimitModel: agents.modelLimitModel, modelLimitReason: agents.modelLimitReason })
+        .from(agents)
+        .where(eq(agents.id, r.reviewerAgentId));
+      if (revAgent && isAgentModelLimitHit(revAgent, t)) continue;
       const hold = await usedUp.holdFor(r.reviewerAgentId, t);
       if (hold) {
         await usedUp.noteHeld(ticket.companyId, hold, `"${ticket.title}": its ${r.kind} review waits because ${heldWords(hold)}.`);

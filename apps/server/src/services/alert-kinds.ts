@@ -236,6 +236,14 @@ export const ALERT_KINDS = {
     groupBy: (c) => (c.companyId && c.account ? `used-up-owner:${c.companyId}:${c.account.fundingSourceId}` : null),
     clearWhen: (c) => (c.account ? [{ kind: "accountRanOk", fundingSourceId: c.account.fundingSourceId }] : []),
   },
+  // agent-model-limit.ts afterRun (BOS-4168): an agent hit a provider quota on its current model (e.g. Antigravity's
+  // third-party quota for Claude models while Gemini still has room). One CEO card per agent and period naming the
+  // agent, model, reset time and moved reviews so the CEO can propose a model change; closes once the agent runs cleanly.
+  agent_model_limit: {
+    topRung: "ceo",
+    groupBy: (c) => (c.companyId && c.agents?.[0] ? `model-limit:${c.companyId}:${c.agents[0]}` : null),
+    clearWhen: (c) => (c.agents?.[0] ? [{ kind: "agentRanOk", agentId: c.agents[0] }] : []),
+  },
   // loop-guards.ts reviewRound(): a review round that keeps coming back.
   review_loop: {
     topRung: "ceo",

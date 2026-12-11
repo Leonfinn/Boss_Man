@@ -18,7 +18,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, decisions, engagementMessages, engagements, keyResults, milestones, notifications, objectives, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
 import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LET_CEO_DECIDE, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
 import type { AlertInput } from "./alert-ladder.js";
-import { accountUsedUp, heldWords } from "./account-used-up.js";
+import { accountUsedUp, heldWords, isAgentModelLimitHit } from "./account-used-up.js";
 import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
@@ -857,8 +857,26 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         // the CEO almost always is, and nothing else would ever ask again (BOS-1526).
         const standIn = await fallbackReason(db, ticket, r);
         if (busy.has(agentId) && !standIn) continue;
-        const [reviewer] = await db.select({ name: agents.name, paused: agents.paused, retiredAt: agents.retiredAt }).from(agents).where(eq(agents.id, agentId));
+        const [reviewer] = await db
+          .select({
+            name: agents.name,
+            paused: agents.paused,
+            retiredAt: agents.retiredAt,
+            model: agents.model,
+            modelLimitUntil: agents.modelLimitUntil,
+            modelLimitSince: agents.modelLimitSince,
+            modelLimitResetKnown: agents.modelLimitResetKnown,
+            modelLimitModel: agents.modelLimitModel,
+            modelLimitReason: agents.modelLimitReason,
+          })
+          .from(agents)
+          .where(eq(agents.id, agentId));
         if (!reviewer || reviewer.paused || reviewer.retiredAt) continue;
+        // BOS-4168: a reviewer whose current model hit a provider quota isn't chased or blamed by review_stall.
+        if (isAgentModelLimitHit(reviewer, t)) {
+          done.add(agentId);
+          continue;
+        }
         // BOS-3701: checked first. A reviewer whose account is used up can't review until the reset: no chase wake (it
         // would only be held), and the stall goes on the account's card naming the account, never the reviewer.
         const usedUpHold = await usedUp.holdFor(agentId, t);

@@ -99,6 +99,7 @@ import { openSignoffCard, signoffState } from "./services/signoff.js";
 import { loopGuards, type LoopLimits } from "./services/loop-guards.js";
 import { limitRequeue } from "./services/limit-requeue.js";
 import { accountUsedUp } from "./services/account-used-up.js";
+import { agentModelLimit } from "./services/agent-model-limit.js";
 import { runErrorRetry } from "./services/run-error-retry.js";
 import { record } from "./services/activity.js";
 import { branchOverlapView } from "./services/branch-overlaps.js";
@@ -984,11 +985,17 @@ export async function buildApp(opts: AppOptions) {
         .then(() => (event.interrupted ? recovery.onInterrupted(event.runId) : null))
         .then(async () => {
           // The same run error again and again means the agent is going round in circles (R50).
-          if (!event.error || event.interrupted) return;
-          // BOS-3379: agy signed out is not the agent going round in circles; its own card and hold cover it.
-          if (event.error.includes(AGY_SIGNIN_NEEDED)) return;
+          if (event.interrupted) return;
           const [run] = await db.select().from(runsTable).where(eq(runsTable.id, event.runId));
-          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: event.error, what: "An agent run" });
+          // BOS-4168: a 0-token run whose only agent_message was a provider quota notice has error: ... stored on
+          // runs.outcome even when event.error was null on the wire. Read it so model-limit handling always runs.
+          const errText = event.error ?? (run?.outcome?.startsWith("error:") ? run.outcome.replace(/^error:\s*/i, "") : null);
+          if (!errText) return;
+          // BOS-3379: agy signed out is not the agent going round in circles; its own card and hold cover it.
+          if (errText.includes(AGY_SIGNIN_NEEDED)) return;
+          // BOS-4168: per-agent model quota hit moves reviews, defers non-review wakes, and raises one CEO alert.
+          if (await modelLimits.afterRun(event.runId)) return;
+          if (run) await loops.failure({ companyId: run.companyId, ticketId: run.ticketId, agentId: run.agentId, runId: run.id, text: errText, what: "An agent run" });
           // A run the account refused for a usage limit goes back in the queue, held to the real reset, once per window (BOS-1438).
           // A second refusal in the same window was a per-run account card here until BOS-3701; the account's used-up
           // hold now stops the next runs, and its one card per period (below) says so.
@@ -1229,6 +1236,8 @@ export async function buildApp(opts: AppOptions) {
   const limitRequeues = limitRequeue(db, { now: opts.now ?? (() => new Date()) });
   // BOS-3701: one card per used-up account and period; `alerts` is built below, and this runs per run end, after it exists.
   const usedUp = accountUsedUp(db, { now: opts.now ?? (() => new Date()), alert: (input) => alerts.raise(input), ceoCanRun: (companyId) => scheduler.ceoCanRun(companyId) });
+  // BOS-4168: per-agent model quota hold, review handover, and one CEO alert per agent and period.
+  const modelLimits = agentModelLimit(db, { now: opts.now ?? (() => new Date()), alert: (input) => alerts.raise(input), notify: (agentId, input) => scheduler.notify(agentId, input) });
   const runErrorRetries = runErrorRetry(db, { now: opts.now ?? (() => new Date()), resume: (runId) => recovery.onInterrupted(runId), alert: (input) => alerts.raise(input) });
   const loops = loopGuards(db, {
     limits: opts.loopLimits,
@@ -3510,5 +3519,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, modelLimits, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

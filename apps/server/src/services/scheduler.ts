@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
+import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, isProviderQuotaMessage, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
 import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
@@ -49,7 +49,8 @@ import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.
 import { briefSlug, findBrief, findWikiKeeper } from "./project-brief.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
-import { accountsFor, claimProbe, holdOf, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
+import { accountsFor, agentModelLimitView, claimProbe, holdOf, isAgentModelLimitHit, modelLimitReason, PROBE_MS, USED_UP_LIKE, usedUpLimit, usedUpReason, usedUpView } from "./account-used-up.js";
+import { claimAgentModelLimitProbe } from "./agent-model-limit.js";
 import type { ClearWhen } from "./alert-clearing.js";
 import { AGE_RANK_CAP, agedRank, ceoBatchable, duringUpdate, passesForTicket, reasonsOfClass, wakeClass, type HoldTicketFacts, type WakeClass, type WakeOutcome } from "./wake-classes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_WAIT_WHY, ceoBatchMinutes, renderBatch, type BatchItem } from "./ceo-batch.js";
@@ -1671,8 +1672,23 @@ export function schedulerService(
      * waits instead of landing on the owner.
      */
     async ceoCanRun(companyId: string): Promise<boolean> {
-      const [ceo] = await db.select({ id: agents.id, fundingSourceId: agents.fundingSourceId, paused: agents.paused, model: agents.model }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      const [ceo] = await db
+        .select({
+          id: agents.id,
+          fundingSourceId: agents.fundingSourceId,
+          paused: agents.paused,
+          model: agents.model,
+          modelLimitUntil: agents.modelLimitUntil,
+          modelLimitSince: agents.modelLimitSince,
+          modelLimitResetKnown: agents.modelLimitResetKnown,
+          modelLimitModel: agents.modelLimitModel,
+          modelLimitReason: agents.modelLimitReason,
+        })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       if (!ceo) return true;
+      // BOS-4168: a CEO whose current model hit a provider quota cannot run until the reset or a model change.
+      if (isAgentModelLimitHit(ceo, now())) return false;
       // A clean run since the last usage/auth failure says the account has room again.
       const since = new Date(now().getTime() - 24 * 3_600_000);
       const recent = await db
@@ -2044,6 +2060,8 @@ export function schedulerService(
       const [run] = await db.select().from(runs).where(eq(runs.id, runId));
       if (run?.origin !== REVIEW_REASON || !run.agentId) return [];
       if (!endedNormally(run.outcome)) return [];
+      // BOS-4168: a review run that ended on a provider quota or usage limit must never re-wake the limit-hit reviewer.
+      if (run.outcome?.startsWith("error:") && (usedUpLimit(run.outcome) || isProviderQuotaMessage(run.outcome))) return [];
       const [w] = await db.select({ note: wakes.note }).from(wakes).where(eq(wakes.runId, runId));
       const listed = reviewTicketsOf(w?.note);
       if (listed.length < 2) return [];
@@ -2673,6 +2691,18 @@ export function schedulerService(
         // account. Only a wake someone is waiting on (chats, reviews, owner answers, alerts) skips it.
         const holdApplies = w.priority < limits.highPriority || (w.priority < OWNER_OVERRIDE_PRIORITY && wakeClassOf(w) !== "waiting") || !!urgentTicket?.urgent;
         let onSource: string | undefined;
+        // BOS-4168: per-agent model quota hold (e.g. Antigravity third-party quota on a Google subscription while
+        // Gemini models still have room). Holds every non-chat wake for this agent until the reset (or one 30-minute
+        // probe when no reset time was given), just like BOS-3701.
+        let modelLimitProbe: typeof agents.$inferSelect | null = null;
+        if (agent && !isChat && !isInfiniteModel(agent.model)) {
+          const mv = agentModelLimitView(agent, t, w);
+          if (mv.state === "held") {
+            await defer(modelLimitReason(mv.model, mv.resetAt, mv.known), mv.until);
+            continue;
+          }
+          if (mv.state === "probe") modelLimitProbe = agent;
+        }
         // BOS-3701: an account the provider refused for a usage limit holds every wake but a chat with the owner, whatever
         // its class or priority: a run there fails at once (721 did on 4-5 Dec, most of them reviews and alerts that skip the
         // quota hold above). An agent with an account in its list that has room runs there; otherwise the wake waits for
@@ -2779,6 +2809,12 @@ export function schedulerService(
           }
           onSource = usedUpProbe.id;
         }
+        if (modelLimitProbe) {
+          if (!(await claimAgentModelLimitProbe(db, modelLimitProbe, t))) {
+            await defer(modelLimitReason(modelLimitProbe.modelLimitModel ?? modelLimitProbe.model, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
+            continue;
+          }
+        }
         const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.
         if (!("early" in launched)) {
@@ -2846,7 +2882,7 @@ export function schedulerService(
       if ((await overlapHold(db, ticketId, { recordFiles: deps.recordFiles, now })).held) return;
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return;
-      const rows = await requestReviews(db, t);
+      const rows = await requestReviews(db, t, now());
       await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId], causedByRunId);
     },
 
