@@ -187,6 +187,29 @@ describe("knownRedOnly (R40, BOS-1685): the gate takes a branch's GitHub failure
 });
 
 describe("the main-CI watcher", () => {
+  it("BOS-4148: a red Release rehearsal opens a ticket of its own, and a green real Release run does not say it is green again", async () => {
+    ctx = await setup();
+    const c = ctx;
+    const wf = { path: ".github/workflows/release.yml" };
+    // The rehearsal and the real Release are one file; git-hosts names a run "Release rehearsal" from its run-name.
+    c.gh.runs = [run(81, "failure", sha("d"), { ...wf, name: "Release rehearsal", event: "push" })];
+    c.gh.jobs[81] = [job("release", [["Check every image in every registry (identical digest, signature, SBOM, provenance)", "failure"]])];
+    c.gh.log = "publish-images: ghcr.io/o/boss-man-server@sha256:x: the signature is missing or not from this repository's workflow";
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.title).toContain("Release rehearsal / release / ");
+    expect(made[0]!.body).toContain("Workflow: Release rehearsal");
+    // A later green run of the real Release (a skipped week, say) is another workflow: the rehearsal is still red.
+    c.gh.runs.unshift(run(82, "success", sha("e"), { ...wf, name: "Release", event: "schedule" }));
+    await c.service.run();
+    expect((await c.notesOn(made[0]!.id)).join("\n")).not.toContain("green again");
+    // Its own next green run says so.
+    c.gh.runs.unshift(run(83, "success", sha("f"), { ...wf, name: "Release rehearsal", event: "schedule" }));
+    await c.service.run();
+    expect((await c.notesOn(made[0]!.id)).join("\n")).toContain("green again");
+  });
+
   it("BOS-2299: a failed run that follows main's CI (Publish images) opens a ticket", async () => {
     ctx = await setup();
     const c = ctx;

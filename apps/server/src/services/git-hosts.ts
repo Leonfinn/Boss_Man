@@ -221,12 +221,20 @@ const MAX_LOG_DOWNLOAD = 32_000_000;
 /** The most workflows read one by one by quietWorkflowRuns (BOS-2664): bounds the request count. */
 const MAX_WORKFLOWS = 30;
 
+/**
+ * BOS-4148: release.yml also holds the Release rehearsal (a run that releases nothing), and names such a run "Release rehearsal"
+ * with its run-name (GitHub's display_title). The main-CI watcher keys everything by the workflow name, so a green rehearsal
+ * must not read as "Release is green again" over a red real press, nor the other way round: a rehearsal is its own workflow here.
+ */
+export const REHEARSAL_RUN_NAME = "Release rehearsal";
+
 const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   const head = (r.head_commit ?? {}) as Record<string, unknown>;
+  const rehearsal = typeof r.display_title === "string" && r.display_title.startsWith(REHEARSAL_RUN_NAME);
   return {
     id: Number(r.id),
     attempt: Number(r.run_attempt ?? 1),
-    name: String(r.name ?? r.workflow_name ?? "CI"),
+    name: rehearsal ? REHEARSAL_RUN_NAME : String(r.name ?? r.workflow_name ?? "CI"),
     event: String(r.event ?? ""),
     status: String(r.status ?? ""),
     conclusion: typeof r.conclusion === "string" ? r.conclusion : null,

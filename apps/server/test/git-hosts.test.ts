@@ -602,6 +602,19 @@ describe("reading a branch's Actions runs (BOS-1072)", () => {
     expect(await h.workflowRuns(cfg("gitea"), "t", "main")).toEqual([]);
   });
 
+  it("BOS-4148: a run of release.yml whose run name is 'Release rehearsal' is its own workflow, the real Release keeps its name", async () => {
+    const h = host(() =>
+      json(200, {
+        workflow_runs: [
+          { id: 7, name: "Release", display_title: "Release rehearsal", event: "push", status: "completed", conclusion: "failure", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 6, name: "Release", display_title: "Release", event: "schedule", status: "completed", conclusion: "success", head_sha: "a".repeat(40), path: ".github/workflows/release.yml@refs/heads/main" },
+          { id: 5, name: "CI", display_title: "Merge something", event: "push", status: "completed", conclusion: "success", head_sha: "a".repeat(40) },
+        ],
+      }),
+    );
+    expect((await h.workflowRuns(cfg("github"), "t", "main")).map((r) => `${r.id}:${r.name}`)).toEqual(["7:Release rehearsal", "6:Release", "5:CI"]);
+  });
+
   it("reads the workflow file of a run, and a compare's commits with parents and every changed file (BOS-1688)", async () => {
     const h = host((p) =>
       p.startsWith("/actions/runs?")

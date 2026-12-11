@@ -30,6 +30,30 @@ on:
     # 120 hours). The pick step prints which line started the run.
     - cron: "23 10 * * 2"
     - cron: "41 3 * * 3,4,5"
+    # THE DAILY REHEARSAL (BOS-4148): this line starts a rehearsal, not a release. A schedule line releases only when the
+    # REHEARSAL expression below lists its exact text (the two weekly lines above), so a line added here without being listed
+    # there can only rehearse. If you change a weekly line, change that list too: a test fails when they differ.
+    - cron: "17 5 * * *"
+  # A rehearsal also runs on every push to main that changes the Release workflow, the scripts and files it uses, or the
+  # CHANGELOG (the docs check is recorded there, and it decides which commit a release takes).
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/publish.yml"
+      - "scripts/release-*.sh"
+      - "scripts/publish-images.sh"
+      - "scripts/changelog-label*.sh"
+      - "scripts/install-images.sh"
+      - "scripts/install-cosign.sh"
+      - "scripts/pull-buildkit.sh"
+      - "scripts/docker-login.sh"
+      - "scripts/render-image-env.sh"
+      - "docker-compose.images.yml"
+      - "docker-compose.ntfy.images.yml"
+      - "docker-compose.cloudflared.images.yml"
+      - "deploy/penpot.yml"
+      - "CHANGELOG.md"
   workflow_dispatch:
     inputs:
       version:
@@ -41,15 +65,35 @@ on:
         required: false
         default: ""
         type: string
+      rehearsal:
+        description: "Leave unticked to release. Tick it for a rehearsal: every step but publishing, with the version and commit above (nothing public is made)"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
+
+# BOS-4148, THE REHEARSAL: the same workflow, the same steps, with the writes switched off, started by a push to main that
+# touches the release files (the paths above), by the daily line above, or by pressing Run workflow with "rehearsal" ticked.
+# It picks the commit and the version, runs the docs and label gates, checks every image's signature, SBOM and provenance in
+# every registry, signs release.json and the install files and checks the signatures, builds the install files (install-images.sh
+# too), writes the release notes and, in place of the public release, makes a throwaway DRAFT release with all the files and
+# deletes it again (scripts/release-publish.sh). It adds no tag, no image tag and no public release. The steps are one list for
+# both: a step is skipped in a rehearsal only where this file says so (REHEARSAL), and a test (apps/server/test/release-rehearsal.test.ts)
+# fails when a step is skipped there that is not on its short list. The one thing it cannot do is a real publish, which the
+# first press proves. A run is a rehearsal unless it is a weekly line or a Run workflow press without the tick, so a
+# mistake in the condition can only ever rehearse, never release. Boss Man's main-CI watcher reads a red rehearsal as the
+# workflow "Release rehearsal" (the run name below) and opens a ticket for the CEO, like any red main run.
+run-name: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && 'Release' || 'Release rehearsal' }}
 
 # Its own group (BOS-2302): it used to share publish-images, where GitHub cancels a waiting run when a third arrives,
 # so a main publish could silently drop the owner's Release press. It needs no publish to be running: the check step
 # below fails loudly, saying what to wait for, when the commit's images are not there yet.
+# BOS-4148: a rehearsal has its own group, so it can never push out a waiting press; a newer push replaces a rehearsal that
+# is still running (cancel-in-progress is true only for a push).
 concurrency:
-  group: release-images
-  cancel-in-progress: false
+  group: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && 'release-images' || 'release-rehearsal' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 # BOS-2935: three jobs. `resolve` picks and checks the commit (everything that can refuse a release, before any build time is
 # spent). `addons` builds the runner image with the browser add-ons for that commit, on both architectures (publish.yml, called
@@ -67,6 +111,7 @@ jobs:
       version: ${{ steps.out.outputs.version }}
       prev_sha: ${{ steps.out.outputs.prev_sha }}
       held: ${{ steps.out.outputs.held }}
+      rehearsal: ${{ steps.out.outputs.rehearsal }}
     # BOS-2097: no green run yet to time. It builds nothing, only re-tags, signs and uploads (publish.yml's similar
     # "publish" job: longest 1.3 min), so 15 minutes; a hung step would otherwise hold the release-images group for 6 hours.
     timeout-minutes: 15
@@ -77,6 +122,9 @@ jobs:
       packages: write
       id-token: write
     env:
+      # BOS-4148: 1 = a rehearsal (the writes below are off), 0 = a real release. Anything but the two real ways of starting
+      # one (a weekly line, or Run workflow without the tick) is a rehearsal. The same expression is in run-name and concurrency.
+      REHEARSAL: ${{ ((github.event_name == 'schedule' && contains(fromJSON('["23 10 * * 2","41 3 * * 3,4,5"]'), github.event.schedule)) || (github.event_name == 'workflow_dispatch' && !inputs.rehearsal)) && '0' || '1' }}
       IMAGE_PREFIXES: ${{ vars.IMAGE_PREFIXES }}
       PUBLISH_IMAGES: ${{ vars.PUBLISH_IMAGES }}
       DOCKERHUB_PUBLISH: ${{ vars.DOCKERHUB_PUBLISH }}
@@ -117,8 +165,9 @@ jobs:
             echo "ghcr=$(if echo "$prefixes" | grep -q '^ghcr.io/'; then echo true; else echo false; fi)"
             echo "hub=$(if echo "$prefixes" | grep -q '^docker.io/'; then echo true; else echo false; fi)"
           } >> "$GITHUB_OUTPUT"
-          # A scheduled run has no typed version: "Pick the commit and the version" below decides it.
-          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+          # Only a pressed run has a typed version. A scheduled run, and a rehearsal started by a push or the daily line,
+          # have none: "Pick the commit and the version" below decides it.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             # The typed version goes into $GITHUB_ENV: a newline in it would add env lines (RELEASE_SHA, BASH_ENV), so
             # refuse anything but a plain one-line version first.
             if [ "$(printf '%s' "$VERSION_INPUT" | grep -cE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$')" != 1 ] || [ "$(printf '%s' "$VERSION_INPUT" | wc -l)" != 0 ]; then
@@ -141,14 +190,14 @@ jobs:
           DOCKER_LOGIN_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_LOGIN_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: scripts/docker-login.sh
-      - name: Pick the commit and the version (scheduled runs only; a skip ends the run green with its reason)
-        if: ${{ github.event_name == 'schedule' }}
+      - name: Pick the commit and the version (weekly runs and rehearsals started by a push or the daily line; a weekly skip ends the run green with its reason)
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           SCHEDULE_LINE: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
-          echo "Started by schedule line: $SCHEDULE_LINE (BOS-4006: which of the week's lines got through)"
+          echo "Started by $GITHUB_EVENT_NAME, schedule line: ${SCHEDULE_LINE:-none} (BOS-4006: which of the week's lines got through; rehearsal: $REHEARSAL)"
           out="$(scripts/release-pick.sh pick)"
           echo "$out"
           # BOS-2666: green commits but no recorded docs check is a refusal, not a quiet skip: the run fails, so Boss Man's
@@ -166,6 +215,11 @@ jobs:
               skip="Commit $sha can't be released by this workflow: $(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-300)"
             fi
           fi
+          # BOS-4148: a rehearsal that finds nothing to release is not a pass: a press would stop at the same place.
+          if [ -n "$skip" ] && [ "$REHEARSAL" = 1 ]; then
+            echo "::error title=Release rehearsal: nothing can be released::$(printf '%s' "$skip" | tr '\n' ' ' | cut -c1-400)"
+            exit 1
+          fi
           if [ -n "$skip" ]; then
             echo "::notice title=Weekly release skipped::$skip"
             echo "RELEASE_SKIP=$skip" | tr -d '\r' | head -n 1 >> "$GITHUB_ENV"
@@ -179,7 +233,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Pick the commit to release (a half-finished release of this version resumes on its own commit)
         id: c
-        if: ${{ github.event_name != 'schedule' }}
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           COMMIT_INPUT: ${{ inputs.commit }}
         run: |
@@ -233,8 +287,8 @@ jobs:
           SHA: ${{ env.RELEASE_SHA }}
         run: |
           set -euo pipefail
-          # A pressed run has not looked up the previous release yet (a scheduled one did, in "Pick the commit").
-          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+          # A pressed run has not looked up the previous release yet (a scheduled one, or a rehearsal that picked, did).
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             RELEASE_PREV_SHA="$(scripts/release-docs-gate.sh prev)"; export RELEASE_PREV_SHA
             echo "RELEASE_PREV_SHA=$RELEASE_PREV_SHA" >> "$GITHUB_ENV"
           fi
@@ -304,15 +358,18 @@ jobs:
             printf 'version=%s\n' "${VERSION:-}"
             printf 'prev_sha=%s\n' "${RELEASE_PREV_SHA:-}"
             printf 'held=%s\n' "${HELD:-}"
+            printf 'rehearsal=%s\n' "$REHEARSAL"
           } >> "$GITHUB_OUTPUT"
         env:
           HELD: ${{ steps.c.outputs.held }}
 
   # BOS-2935: the runner image with the browser add-ons, built for the commit being released (never on a merge: it is large). The
   # same build, merge, signing and checks as publish.yml's other images; it only builds boss-man-runner-addons here.
+  # BOS-4148: not in a rehearsal. It is a large build with its own checks in publish.yml (which runs on every merge for the other
+  # images), and it may fail without stopping a release; a rehearsal then rehearses the release as it is without it.
   addons:
     needs: resolve
-    if: ${{ needs.resolve.outputs.skip == '' }}
+    if: ${{ needs.resolve.outputs.skip == '' && needs.resolve.outputs.rehearsal != '1' }}
     uses: ./.github/workflows/publish.yml
     with:
       sha: ${{ needs.resolve.outputs.sha }}
@@ -346,6 +403,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       # 1 only when the add-ons build and every check in it passed: scripts/publish-images.sh then lists the image in release.json.
       RELEASE_ADDONS: ${{ needs.addons.result == 'success' && '1' || '0' }}
+      # BOS-4148: 1 in a rehearsal (see the top of this file).
+      REHEARSAL: ${{ needs.resolve.outputs.rehearsal }}
       # What `resolve` decided, put in the environment the steps below were written against.
       VERSION: ${{ needs.resolve.outputs.version }}
       RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
@@ -398,7 +457,7 @@ jobs:
             echo "::error title=Main's workflow files changed during this run::$(tr '\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged. The release must be of a commit from after that change: once the Release Manager has recorded its docs check, run Release again with the same version and the commit box blank."; exit 1
           fi
       - name: Say plainly when the release has no add-ons runner image
-        if: ${{ needs.addons.result != 'success' }}
+        if: ${{ needs.addons.result != 'success' && needs.resolve.outputs.rehearsal != '1' }}
         run: echo "::warning title=No add-ons runner image in this release::The add-ons runner image build ended '${{ needs.addons.result }}', so release.json does not list it. Installs with runner add-ons on keep the plain runner and are told so."
       - name: Check every image in every registry (identical digest, signature, SBOM, provenance)
         env:
@@ -410,7 +469,9 @@ jobs:
           : > "$RUNNER_TEMP/verified-digests"
           for name in $(scripts/publish-images.sh release-images "$TAG"); do
             digest="$(docker buildx imagetools inspect "$first/$name:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
-            scripts/publish-images.sh copy "$name" "$TAG" "$digest"
+            # BOS-4148: a rehearsal writes nothing to a registry. The copy is the only write here; the image is already in every
+            # registry from its merge (publish.yml copies it), and `verify` below fails, naming the registry, when it is not.
+            [ "$REHEARSAL" = 1 ] || scripts/publish-images.sh copy "$name" "$TAG" "$digest"
             scripts/publish-images.sh verify "$name" "$digest"
             # Keep the digest that was verified; the tagging step reuses it, it never looks it up again.
             echo "$name $digest" >> "$RUNNER_TEMP/verified-digests"
@@ -424,9 +485,12 @@ jobs:
           # The moving tag is the stage word (beta, rc, ...) from the one helper that knows it; a stable release moves "latest".
           stage="$(scripts/release-docs-gate.sh stage-of "$VERSION")"
           moving="$stage"; [ "$stage" != stable ] || moving=latest
+          # BOS-4148: in a rehearsal the same command runs with --dry-run (buildx builds the final image and prints it instead of
+          # pushing), so the tags are worked out and the sources read but no tag is written to any registry.
+          dry=(); [ "$REHEARSAL" != 1 ] || dry=(--dry-run)
           for p in $(scripts/publish-images.sh prefixes); do
             while read -r name digest; do
-              docker buildx imagetools create -t "$p/$name:$VERSION" -t "$p/$name:$moving" "$p/$name@$digest"
+              docker buildx imagetools create "${dry[@]}" -t "$p/$name:$VERSION" -t "$p/$name:$moving" "$p/$name@$digest"
             done < "$RUNNER_TEMP/verified-digests"
           done
       - name: Write release.json from what the registries now hold, and sign it
@@ -490,31 +554,33 @@ jobs:
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
               "$f"
           done
-      - name: Publish release.json as a pre-release (beta)
+      # BOS-4148: the last three steps are one script (scripts/release-publish.sh, tested by release-publish.test.sh). `prepare` is
+      # the same in both: the release notes (the CHANGELOG lines added since the last release, as the website's "What's new" page
+      # shows them) and the list of files to upload, each one checked to exist (BOS-2601). Then a real run makes the public
+      # release, and a rehearsal makes a throwaway draft with the same notes and files, deletes it and proves that no tag or
+      # release of ours is left.
+      - name: Write the release notes and list the files to upload
         if: ${{ env.RELEASE_SKIP == '' }}
         env:
-          SHA: ${{ env.RELEASE_SHA }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: scripts/release-publish.sh prepare
+      - name: Publish release.json as a pre-release (beta)
+        if: ${{ env.RELEASE_SKIP == '' && env.REHEARSAL != '1' }}
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: scripts/release-publish.sh public
+      - name: Rehearse the publication (a throwaway draft release with the same files, deleted again; no tag, no public release)
+        if: ${{ env.RELEASE_SKIP == '' && env.REHEARSAL == '1' }}
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: scripts/release-publish.sh rehearse
+      - name: Say what the rehearsal proved
+        if: ${{ env.REHEARSAL == '1' }}
         run: |
           set -euo pipefail
-          # The body is the CHANGELOG lines added since the last release (scripts/release-notes.sh), the same lines the
-          # website's "What's new" page shows, for a pressed run as well since BOS-2666 (the docs gate above refused an
-          # empty list).
-          RELEASE_VERSION="$VERSION" scripts/release-notes.sh "${RELEASE_PREV_SHA:-}" "$SHA" > "$RUNNER_TEMP/notes.md"
-          flags=(--prerelease)
-          [ "$(scripts/release-docs-gate.sh stage-of "$VERSION")" != stable ] || flags=()
-          assets=(release.json release.json.sigstore.json)
-          if [ -f images.env ]; then assets+=(images.env images.env.sigstore.json docker-compose.images.yml docker-compose.images.yml.sigstore.json docker-compose.ntfy.images.yml docker-compose.ntfy.images.yml.sigstore.json docker-compose.cloudflared.images.yml docker-compose.cloudflared.images.yml.sigstore.json penpot.yml penpot.yml.sigstore.json); fi
-          # BOS-3669: only a release whose commit has the script carries it (the step above makes install-images.sh then).
-          if [ -f install-images.sh ]; then assets+=(install-images.sh install-images.sh.sigstore.json); fi
-          # BOS-2601: this step failed in 1 s on release #3 and the job log is not readable by agents. Name any missing
-          # file, and put GitHub's own error text in an annotation (annotations are readable without the log).
-          for f in "${assets[@]}"; do
-            [ -s "$f" ] || { echo "::error title=Release file missing::$f is missing or empty, nothing was published. Files here: $(ls | tr '\n' ' ')"; exit 1; }
-          done
-          if ! out="$(gh release create "v$VERSION" "${assets[@]}" "${flags[@]}" --target "$SHA" \
-            --title "Boss Man $VERSION" --notes-file "$RUNNER_TEMP/notes.md" 2>&1)"; then
-            echo "$out"
-            echo "::error title=gh release create failed::$(echo "$out" | tr '\n' ' ' | cut -c1-400)"
-            exit 1
-          fi
-          echo "$out"
+          # The line a person quotes before a Release card is raised (docs/25-published-images.md): the run's address, the
+          # commit and the version it rehearsed. It is the last step, so it is there only when everything above passed.
+          line="Release rehearsal PASSED: version $VERSION, commit $RELEASE_SHA, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"
+          echo "$line"
+          echo "::notice title=Release rehearsal passed::$line"
+          { echo "### Release rehearsal passed"; echo; echo "$line"; } >> "$GITHUB_STEP_SUMMARY"
