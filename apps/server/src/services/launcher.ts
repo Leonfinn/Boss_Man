@@ -33,7 +33,7 @@ export type LauncherChecks = {
   memoryBytes: number;
   reason: string | null;
   /** plannedBytes, plannedSlots and why (BOS-4032): what this runner would be made with now, its share of the host. */
-  runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string }[];
+  runners: { slug: string; slots: number; memoryBytes: number; plannedBytes?: number; plannedSlots?: number; why?: string; neededBytes?: number }[];
   /** BOS-4032: how the host's memory is shared between runners; null before the launcher knows the host or the settings. Absent from an older launcher. */
   budget?: LauncherBudget | null;
   /** BOS-4032: the per-company list the launcher was last sent. */
@@ -55,9 +55,17 @@ export type LauncherBudget = {
   guardBytes?: number;
   /** What the running runners were really made with, together. */
   actualRunnersBytes?: number;
-  others: { name: string; memoryBytes: number }[];
+  /** `runner` (BOS-4106): another stack's Boss Man runner, counted at peerIdleBytes, not its limit. */
+  others: { name: string; memoryBytes: number; runner?: boolean }[];
   unlimited: string[];
   budgetBytes: number;
+  /**
+   * BOS-4106: what each other Boss Man runner is counted at while one is busy; its presence means a runner's limit is a ceiling
+   * (one busy runner beside idle others fits), not a share that adds up to the budget. Absent from an older launcher.
+   */
+  peerIdleBytes?: number;
+  /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent). Absent from an older launcher. */
+  short?: string[];
   needBytes: number;
   runnersBytes: number;
   scaled: boolean;
