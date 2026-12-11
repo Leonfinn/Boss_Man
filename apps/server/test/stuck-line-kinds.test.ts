@@ -1164,7 +1164,10 @@ describe("the ledger stays quiet when the line is healthy", () => {
     // And the tallies show the line's checks did run.
     const tallies = await ctx.db.select().from(detectorTallies).where(eq(detectorTallies.kind, "queue-growing"));
     expect(tallies.reduce((n, r) => n + r.checked, 0)).toBeGreaterThan(100);
-  });
+    // BOS-3990: this is a deterministic 24-hour simulation (144 ledger passes) whose wall-clock cost follows the machine, not the
+    // data: it takes ~8 s here and 39 s on the squeeze harness's slowed CPU. Give it room so a busy runner fails it on its result,
+    // not on the default 30 s timeout.
+  }, 120_000);
 });
 
 describe("main red: a failed check of main's own tip sets it, a branch failure never does (criterion 4)", () => {
