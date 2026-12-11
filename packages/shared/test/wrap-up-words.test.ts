@@ -172,4 +172,17 @@ describe("Boss Man's own wrap-up (BOS-2786, row J)", () => {
   it("the owner's own wrap-up keeps its words when checks are counted", () => {
     expect(wrapUpWords({ since }, 0, at, 2).say).toBe("No update was waiting when you asked at 11:29. Every agent has finished; 2 checks still running.");
   });
+
+  // BOS-4091: on 10 Dec only a merge check held the swap, and the banner named a run that had ended.
+  it("names the tickets of the checks still running, runs and checks counted apart", () => {
+    const w = wrapUpWords({ since }, 1, at, 1, Date.now(), ["BOS-4073"]);
+    expect(w.banner).toContain("Waiting for 1 run and 1 check (BOS-4073) to finish.");
+    expect(w.say).toContain("1 check (BOS-4073) still running.");
+    const only = wrapUpWords({ since }, 0, at, 2, Date.now(), ["BOS-1", "BOS-2", null]);
+    expect(only.banner).toContain("Waiting for 2 checks (BOS-1, BOS-2) to finish.");
+    expect(only.banner).not.toMatch(/\d+ runs? /);
+    expect(wrapUpWords({ since }, 0, at, 5, Date.now(), ["BOS-1", "BOS-2", "BOS-3", "BOS-4", "BOS-5"]).banner).toContain("5 checks (BOS-1, BOS-2, BOS-3 and 2 more) to finish.");
+    // Without tickets the words stay as they were.
+    expect(wrapUpWords({ since }, 0, at, 1).banner).toContain("Waiting for 1 check to finish.");
+  });
 });

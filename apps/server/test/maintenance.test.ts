@@ -1436,6 +1436,33 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     expect(after.length).toBeGreaterThanOrEqual(2);
   });
 
+  // BOS-4091: on 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 although the last agent run had
+  // ended and only a merge check on the runner held the swap: the banner's words were worked out with a check count of 0.
+  it("BOS-4091: the record names the checks the swap waits on, and drops them when they end", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    await c.wake(a);
+    await c.scheduler.tick();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "quick", commit: "c1", tree: "t1", state: "running", startedAt: new Date(), lastOutputAt: new Date() })
+      .returning();
+    await c.req("POST", "/api/maintenance/start", {});
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text)).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 run and 1 check \(\w+-1\) to finish\./);
+    await c.finish(a);
+    await c.maintenance.step();
+    // Only the check is left: the last line says so, and never "1 run".
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 check \(\w+-1\) to finish\./);
+    expect((await banners()).at(-1)).not.toContain("1 run");
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
+    await c.maintenance.step();
+    expect((await banners()).at(-1)).not.toContain("Waiting for");
+  });
+
   it("BOS-2933: a wrap-up pressed during a runner drain records the runner update as its tie", async () => {
     const c = (ctx = await setup());
     await c.req("POST", "/api/maintenance/start", {});
