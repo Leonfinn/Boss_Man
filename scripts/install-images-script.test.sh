@@ -351,7 +351,7 @@ grep -q 'NETGUARD' "$D/images.env" && fail "a Docker container was taken for an 
 # opening it, not by test -r: here the file is owned by this user with mode 0400, so -r says yes and the open is still refused. As
 # root the open works and this line cannot fail; the gate and the runner run as a normal user.
 # test-lines-ok: this only asks "can the file be opened"; the refusal is the answer, not a failure of the test
-if ! { : </proc/1/environ; } 2>/dev/null; then
+if { : </proc/1/environ; } 2>/dev/null; then :; else
   ! grep -qF 'Permission denied' "$T/out" || fail "a normal user saw 'Permission denied' for PID 1's environment"
 fi
 rm -f "$T/bin/systemd-detect-virt"
