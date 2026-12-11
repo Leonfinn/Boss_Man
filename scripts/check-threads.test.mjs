@@ -69,6 +69,17 @@ test("free cgroup memory caps the workers (about 1.2 GB each, shared across slot
   assert.equal(checkThreads({ env, cpus: 12, readFile: fs() }), 4);
 });
 
+test("BOS-4114: BOSSMAN_CHECK_SLOTS_BUSY excludes already-running checks from the free-memory split", () => {
+  // 16 GB limit, 9.5 GB active used -> 6.5 GB free across 3 slots:
+  // with 0 busy: floor(6.5 / 3 / 1.2) = 1; with 1 busy: floor(6.5 / 2 / 1.2) = 2; with 2 busy: floor(6.5 / 1 / 1.2) = 5 -> CPU cap 4.
+  const free65 = mem(16 * GB, 11.5 * GB, 2 * GB);
+  assert.equal(checkThreads({ env: { BOSSMAN_CHECK_SLOTS: "3" }, cpus: 12, readFile: free65 }), 1);
+  assert.equal(checkThreads({ env: { BOSSMAN_CHECK_SLOTS: "3", BOSSMAN_CHECK_SLOTS_BUSY: "1" }, cpus: 12, readFile: free65 }), 2);
+  assert.equal(checkThreads({ env: { BOSSMAN_CHECK_SLOTS: "3", BOSSMAN_CHECK_SLOTS_BUSY: "2" }, cpus: 12, readFile: free65 }), 4);
+  // Busy >= slots still divides by at least 1 and respects genuine low memory.
+  assert.equal(checkThreads({ env: { BOSSMAN_CHECK_SLOTS: "3", BOSSMAN_CHECK_SLOTS_BUSY: "5" }, cpus: 12, readFile: mem(16 * GB, 14 * GB) }), 1);
+});
+
 test("run as a script it prints the number", () => {
   const out = execFileSync(process.execPath, [join(root, "scripts/check-threads.mjs")], { env: { ...process.env, BOSSMAN_CHECK_THREADS: "3" } });
   assert.equal(out.toString().trim(), "3");
