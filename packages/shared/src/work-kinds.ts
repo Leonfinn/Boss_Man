@@ -128,6 +128,7 @@ export const WAKE_REASON_KIND: Readonly<Record<string, WorkKind>> = {
   "line holder sent back": "merge_line",
   "line holder stuck": "merge_line",
   "merge start brake off": "merge_line",
+  "fix first picked": "merge_line",
   "update alert": "update_alerts",
   "update fault": "update_alerts",
   "failed update": "update_alerts",
