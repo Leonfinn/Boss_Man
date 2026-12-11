@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { ownerTerm } from "@boss-man/shared";
 import type { Company, Decision } from "../src/api";
 import { Decisions } from "../src/pages/Decisions";
 
@@ -113,6 +114,8 @@ describe.skipIf(!browser)("the lesson card's scope choice in a real browser (BOS
         const g = got!;
         expect(g.label).toContain("Where should it apply");
         expect(g.label).toContain("Every project in this company");
+        // The word's plain meaning from the owner terms list is shown on the card (BOS-3462).
+        expect(g.label.replace(/\s+/g, " ")).toContain(ownerTerm("every-project")!.meaning);
         // A real target: a tick box big enough to press.
         expect(g.box!.width).toBeGreaterThanOrEqual(13);
         expect(g.box!.height).toBeGreaterThanOrEqual(13);

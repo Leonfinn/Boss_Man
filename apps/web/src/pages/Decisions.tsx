@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
+import { actsNext, ASK_A_QUESTION, ATTACH_FIRST, figureText, fitsFundingSources, fundingPickLine, HARNESSES, harnessLabel, isAskAQuestion, modelFitProblem, movesToPayAsYouGo, NOTE_FIRST, noteBoxKind, type NoteBoxKind, optionNeeds, ownerTerm, parseStep, providerLabel, splitStepSource, unpricedModelWarning, type AlwaysTtl, type FundingFit, type StepPiece, type StepSource } from "@boss-man/shared";
 import { api, ApiError, type AdvisedDecision, type ClosedNoticeCard, type Company, type Decision, type DecisionTally, type DeployUpdate, type FundingSource, type ModelConfigView, type StallEvidence, type TeamAlert } from "../api";
 /** The company's model lists (R60): what each runner kind offers and what an API key can use, so a source is judged by what it serves. */
 type ModelLists = { runner: Record<string, { models: Array<{ value: string; name: string }> }>; api: Array<{ fundingSourceId: string; models: Array<{ value: string; name: string }> }> };
@@ -1767,7 +1767,7 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                                     <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                                       <input type="checkbox" id={`lesson-scope-${d.id}`} checked={companyLesson[d.id] ?? false} onChange={(e) => setCompanyLesson((s) => ({ ...s, [d.id]: e.target.checked }))} /> Every project in this company
                                     </label>
-                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{companyLesson[d.id] ? "Kept once for the company, so every project's runs see it." : "This project only (tick the box to apply it to every project in this company)."}</p>
+                                    <p className="muted" style={{ fontSize: 13, margin: 0 }}>{ownerTerm("every-project")?.meaning} {companyLesson[d.id] ? "Tick on: it is kept once for the company." : "Tick off: today's choice, it is kept for this project only."}</p>
                                   </div>
                                 )}
                                 {!modelEdits[d.id] && <p className="answer-label" id={`answer-label-${d.id}`}>Your answer</p>}
