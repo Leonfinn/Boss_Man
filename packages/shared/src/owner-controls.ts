@@ -299,7 +299,7 @@ export type OwnerScreen = keyof typeof OWNER_CONTROLS;
  */
 export const OWNER_FIELDS = {
   "Any screen": ["New company name"],
-  "Log in": ["Username", "Password", "Type the password again"],
+  "Log in": ["Username", "Password", "Type the password again", "Setup code"],
   // The Engagements list's status filter (BOS-2260).
   Engagements: ["Show", "Search engagements"],
   // The Runs page's search box (BOS-2317).
