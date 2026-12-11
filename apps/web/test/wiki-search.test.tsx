@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Wiki } from "../src/pages/Wiki";
+import { stubFetchByUrl } from "./stub-fetch";
 
 const company: Company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, agents: [] };
 const now = new Date("2026-12-08T09:00:00.000Z").toISOString();
@@ -16,18 +17,16 @@ const tree = [
 
 beforeEach(() => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, media: "", addEventListener: () => {}, removeEventListener: () => {} }));
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url: string) => {
-      if (url.includes("/wiki-semantic")) return new Response(JSON.stringify({ enabled: false, baseUrl: "", model: "", dims: 768, secretId: null }), { status: 200 });
-      if (url.includes("/api/secrets")) return new Response("[]", { status: 200 });
-      if (/\/wiki\?q=guide$/.test(url)) return new Response(JSON.stringify([exact]), { status: 200 });
-      if (/\/wiki\?q=/.test(url)) return new Response(JSON.stringify([exact, other]), { status: 200 });
-      if (/\/wiki\/[^?]+$/.test(url)) return new Response(JSON.stringify({ ...tree[0], body: "The boss man runs the company.", revisions: [], tickets: [] }), { status: 200 });
-      if (url.includes("/wiki")) return new Response(JSON.stringify(tree), { status: 200 });
-      return new Response("[]", { status: 200 });
-    }),
-  );
+  // Routed by URL, so a request the page makes that this test did not plan for fails it by name
+  // ("no stub for GET …") rather than getting a wrong-shaped answer that only breaks on GitHub (BOS-2451, BOS-3998 review).
+  stubFetchByUrl({
+    "/api/companies/c1/wiki-semantic": { enabled: false, baseUrl: "", model: "", dims: 768, secretId: null },
+    "/api/secrets": [],
+    "/api/companies/c1/wiki?q=guide": [exact],
+    "/api/companies/c1/wiki?q=*": [exact, other],
+    "/api/companies/c1/wiki": tree,
+    "/api/companies/c1/wiki/*": () => ({ ...tree[0], body: "The boss man runs the company.", revisions: [], tickets: [] }),
+  });
 });
 afterEach(() => {
   cleanup();

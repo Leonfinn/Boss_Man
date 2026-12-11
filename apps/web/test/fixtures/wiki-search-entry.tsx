@@ -43,16 +43,34 @@ const exact = {
 };
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
-const isSearch = (url: string) => /\/wiki\?q=/.test(url);
-window.fetch = (async (url: string) => {
-  const u = String(url);
-  if (u.includes("/wiki-semantic")) return json({ enabled: false, baseUrl: "", model: "", dims: 768, secretId: null });
-  if (u.includes("/api/secrets")) return json([]);
-  if (isSearch(u)) return json([exact, ...noiseRows]);
-  if (/\/wiki\/[^?]+$/.test(u)) return json({ ...exact, body: "The three places.", revisions: [], tickets: [] });
-  if (u.includes("/wiki")) return json([exact, ...noiseRows]);
-  return json([]);
-}) as typeof fetch;
+// Routed by path (and query), longest key wins, so a request this fixture did not plan for fails by name
+// ("no stub for GET …") instead of getting a wrong-shaped answer that only breaks on a slower machine
+// (BOS-2451). This mirrors stub-fetch.ts; urlStub itself imports vitest, which can't run inside this bundle.
+const routes: Record<string, () => Response> = {
+  "/api/companies/c1/wiki-semantic": () => json({ enabled: false, baseUrl: "", model: "", dims: 768, secretId: null }),
+  "/api/secrets": () => json([]),
+  "/api/companies/c1/wiki?q=*": () => json([exact, ...noiseRows]),
+  "/api/companies/c1/wiki": () => json([exact, ...noiseRows]),
+  "/api/companies/c1/wiki/*": () => json({ ...exact, body: "The three places.", revisions: [], tickets: [] }),
+};
+const misses: string[] = [];
+const answer = (url: string): Response => {
+  const u = new URL(url, "http://stub.invalid");
+  const target = u.pathname + u.search;
+  let best: string | undefined;
+  for (const key of Object.keys(routes)) {
+    const hit = key.endsWith("*") ? target.startsWith(key.slice(0, -1)) : key.includes("?") ? target === key : u.pathname === key;
+    if (hit && (best === undefined || key.length > best.length)) best = key;
+  }
+  if (best === undefined) {
+    misses.push(`GET ${target}`);
+    throw new Error(`no stub for GET ${target}`);
+  }
+  return routes[best]!();
+};
+window.fetch = (async (url: string) => answer(String(url))) as typeof fetch;
+// Exposed so the render test can report any request this fixture did not answer.
+(window as unknown as { __wikiStubMisses: () => string[] }).__wikiStubMisses = () => misses.splice(0);
 
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, agents: [] };
 createRoot(document.getElementById("root")!).render(<Wiki companies={[company]} companyId="c1" slug={undefined} go={() => {}} />);

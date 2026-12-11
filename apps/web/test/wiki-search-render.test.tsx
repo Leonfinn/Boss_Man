@@ -144,6 +144,9 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         await page.waitForFunction(() => document.querySelector(".wiki-results") === null, { timeout: 15_000 });
         const cleared = (await page.evaluate(read)) as ReturnType<typeof read>;
         expect(cleared.firstTitle).toBeNull();
+        // No request went unanswered: the fixture fails one by name rather than answering it with the wrong shape.
+        const misses = (await page.evaluate(() => (window as unknown as { __wikiStubMisses: () => string[] }).__wikiStubMisses())) as string[];
+        expect(misses).toEqual([]);
       } finally {
         await page.close();
       }

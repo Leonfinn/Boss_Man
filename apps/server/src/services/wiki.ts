@@ -605,8 +605,10 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     /**
      * Pages, most recently changed first. With q they come back as a flat list ranked best first
      * (BOS-3998): an exact title, then a title with every word, then a page made or changed for the
-     * BOS-n typed, then a title with some words, then a body match, then meaning matches when
-     * semantic search is on. Each search row carries a short `snippet`; the folder tree is for no q.
+     * BOS-n typed, then a title with some words, then a body match. Each search row carries a short
+     * `snippet`; the folder tree is for no q. Meaning matches are not here: the box has no debounce, so
+     * calling semantic.similar on every keystroke would be a paid embedding call per key; the section
+     * search (`search`) keeps them for the tools that ask it (BOS-3998 review).
      */
     async list(companyId: string, q?: string) {
       const term = q?.trim();
@@ -661,22 +663,6 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
         .sort((a, b) => a.t - b.t || (ftsRank.get(a.r.id) ?? Infinity) - (ftsRank.get(b.r.id) ?? Infinity) || b.r.updatedAt.getTime() - a.r.updatedAt.getTime());
       type SearchRow = (typeof rows)[number] & { snippet: string };
       const order: SearchRow[] = ranked.map(({ r }) => ({ ...r, snippet: bodySnippet(r.body, words) }));
-      // Meaning matches (semantic search) come after the word matches, without repeating a page already listed.
-      if (semantic) {
-        const seen = new Set(order.map((r) => r.slug));
-        const hits = (await semantic.similar(companyId, term).catch(() => null)) ?? [];
-        const extra = [...new Set(hits.map((h) => h.slug).filter((s) => !seen.has(s)))];
-        if (extra.length) {
-          const more = await db
-            .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
-            .from(wikiPages)
-            .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
-            .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, inArray(wikiPages.slug, extra)));
-          const snippetOf = new Map(hits.map((h) => [h.slug, h.snippet]));
-          const rankOf = new Map(extra.map((s, i) => [s, i]));
-          for (const r of more.sort((a, b) => (rankOf.get(a.slug) ?? 0) - (rankOf.get(b.slug) ?? 0))) order.push({ ...r, snippet: snippetOf.get(r.slug) ?? bodySnippet(r.body, words) });
-        }
-      }
       return order.map(({ body: _body, ...r }) => r);
     },
 
