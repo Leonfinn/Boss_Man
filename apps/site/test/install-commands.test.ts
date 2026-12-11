@@ -176,6 +176,26 @@ describe("no known value is left as a placeholder, and no command is changed by 
     expect(badPlaceholders(before).length).toBeGreaterThan(0);
   });
 
+  // BOS-4137: `--host <host-ip>` pasted as shown is a shell redirect ("syntax error near unexpected token newline"), and a release
+  // lookup cut off by `grep -m1` printed "curl: (23)". The one-command install line must paste as it stands.
+  const installLines = (text: string) => text.split("\n").filter((l) => l.includes("install-images.sh") && l.includes("| bash"));
+  for (const { file, text } of files) {
+    it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
+      const bad = installLines(text).flatMap((l) => [
+        ...(/--host\s+<|--host\s+\$\{?[A-Za-z_]/.test(l) ? [`${file}: "--host" is followed by a placeholder or a variable the reader has not set: ${l}`] : []),
+        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so grep -m1 cuts curl off and it prints "curl: (23)": ${l}`]),
+      ]);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("install line rule: a pasted placeholder fails, the machine's own address passes", () => {
+    const lookup = 'curl -fsSL "https://x/$(curl -fsS "https://api.github.com/repos/o/r/releases?per_page=1" | grep -m1 tag)/install-images.sh" | bash -s -- --host';
+    expect(/--host\s+</.test(`${lookup} <host-ip>`)).toBe(true);
+    expect(/--host\s+</.test(`${lookup} "$(hostname -I | cut -d ' ' -f 1)"`)).toBe(false);
+    expect(/--host\s+<|--host\s+\$\{?[A-Za-z_]/.test(`${lookup} "$(hostname -I | cut -d ' ' -f 1)"`)).toBe(false);
+  });
+
   it("repeat rule: 'repeat with' after a Run block fails, a plain sentence passes", () => {
     const fails = "```sh Run on the host\ncurl -sS http://x/api/health\n```\n\nRepeat with `curl -sS http://y/api/health` when the port is 3100.\n";
     expect(repeatProse(fails).map((r) => r.line)).toEqual([5]);
