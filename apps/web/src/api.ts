@@ -457,7 +457,7 @@ export type FundingStatus = {
   } | null;
   /** The last 7 days, oldest first, cut in `timeZone`; counts the runs this account served (BOS-3385). `tokens` is all four kinds (BOS-3425). */
   daily: Array<{ day: string; runs: number; tokens: TokenBreakdown; inputTokens: number; outputTokens: number; costMicros: number }>;
-  /** BOS-3540: when the first OpenCode run before the step-usage fix started, in the last 7 days; null when every run is after it (or none is OpenCode). A day covering one reads incomplete. */
+  /** BOS-3540: when this source's OpenCode runs started reading low (the earliest OpenCode run in the last 7 days) while the runner is on OpenCode 1.x, which counts only the last model call; null when the runner is on 2.x (every call counted) or no run is OpenCode. The card says those runs read low and can't be corrected. */
   incompleteSince?: string | null;
   /** The zone the days are cut in: the server's own. */
   timeZone?: string;

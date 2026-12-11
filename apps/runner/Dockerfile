@@ -9,9 +9,7 @@
 # starts, and the runner mounts that volume read-only. Without a ready pack the runner reports
 # Claude Code absent and Claude agents aren't routed to it; Codex (codex-acp) and OpenCode keep
 # working. See apps/runner/claude-pack/README.md and apps/runner/src/claude-pack.ts.
-# OpenCode (MIT) is the official @opencode/cli npm package, unmodified, run as `opencode acp`. Its 2.x line reports
-# every model call's tokens in the ACP prompt reply (1.x carried only the last step, BOS-3540); the runner also sums
-# OpenCode's per-step usage notifications, so a 1.x runner that lags a rebuild still counts every call.
+# OpenCode (MIT) is the official opencode-ai npm package, unmodified, run as `opencode acp`.
 # Updates inside the container are off: new versions arrive by rebuilding (R9), e.g. weekly,
 # with scripts/update-runner.sh, which promotes a build only once its canary passes (R52):
 #   docker run --rm --network none boss-man-runner:candidate node_modules/.bin/tsx src/canary-main.ts
@@ -116,9 +114,7 @@ ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \
 # number here, rebuild with Settings > Server and runner > Updates > Build and update runners,
 # and confirm it in server_status (runners show their harness versions).
 # Claude Code's version lives in apps/runner/claude-pack/package.json, not here (DR-050).
-# 2.4.4 (BOS-3540): the 2.x line reports every model call's tokens in the ACP prompt reply; the 1.x line the runner
-# used before carried only the last step, so a run's token count (and any cost worked out from it) read far too low.
-ARG OPENCODE_VERSION=2.4.4
+ARG OPENCODE_VERSION=1.19.3
 # Check worker image (DR-060): build with --build-arg WITH_HARNESS=0 to leave out Claude Code and OpenCode. A worker only
 # runs checks, never an agent, so it needs neither, and the image then holds no Anthropic code (it can be published, DR-050).
 # The default (1) builds the runner exactly as before. The CLAUDE_CODE_EXECUTABLE path below then points at nothing, which is harmless: no agent run starts on a worker.
@@ -127,40 +123,10 @@ USER node
 ENV HOME=/home/node \
     NPM_CONFIG_PREFIX=/home/node/.npm-global \
     PATH=/home/node/.npm-global/bin:$PATH
-# @opencode/cli 2.x is a thin launcher; the real ~255 MB binary ships in a per-OS/CPU/libc platform
-# package (@opencode/cli-linux-x64, -linux-arm64, ...). Install the ONE platform package this Debian
-# (glibc) image needs with --ignore-scripts, and DON'T run @opencode/cli's own postinstall (BOS-3540).
-# That postinstall is what kept failing the images job, for two reasons the direct install avoids:
-#   - It copies/installs into a fixed bin/opencode.exe name, but the platform package ships bin/opencode
-#     (no .exe on Linux). Its bundled-copy path therefore looks for a file that isn't there, and its
-#     fallback runs a nested `npm install`, which under the runner sandbox is slow and unreliable.
-#   - On arm64 it guesses arch from os.arch(), and the x64 Node GitHub runs the arm64 image build with
-#     resolves the x64 package first, whose side of the nested install then fails and the whole build
-#     exits 1 (that failed both arches, BOS-3540).
-# Installing the platform package directly puts bin/opencode on disk unchanged. The build's own arch comes
-# from dpkg (amd64/arm64), not from os.arch(): CI builds each image natively on its own runner, and the real
-# binary then always matches the image it goes in, with no guessing.
-# The prefix's bin folder is made explicitly before linking: nothing else runs a global `npm install`
-# under NPM_CONFIG_PREFIX, so `.npm-global/bin` does not exist and `ln -sf` into it would exit 1. The echo
-# lines name each step, so a future failure is readable rather than a bare "exit 1".
 RUN --mount=type=secret,id=extra_ca,uid=1000,required=false \
     if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca npm_config_cafile=/run/secrets/extra_ca; fi \
  && if [ "$WITH_HARNESS" = 1 ]; then \
-      case "$(dpkg --print-architecture)" in \
-        amd64) OPENCODE_PLATFORM=linux-x64 ;; \
-        arm64) OPENCODE_PLATFORM=linux-arm64 ;; \
-        *) echo "unsupported runner architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
-      esac \
-   && mkdir -p /home/node/opencode-cli /home/node/.npm-global/bin \
-   && cd /home/node/opencode-cli \
-   && npm init -y >/dev/null \
-   && echo "installing @opencode/cli-${OPENCODE_PLATFORM}@${OPENCODE_VERSION}" \
-   && npm install --no-audit --no-fund --ignore-scripts "@opencode/cli-${OPENCODE_PLATFORM}@${OPENCODE_VERSION}" \
-   && echo "checking the fetched binary" \
-   && test -x "/home/node/opencode-cli/node_modules/@opencode/cli-${OPENCODE_PLATFORM}/bin/opencode" \
-   && echo "linking opencode onto PATH" \
-   && ln -sf "/home/node/opencode-cli/node_modules/@opencode/cli-${OPENCODE_PLATFORM}/bin/opencode" /home/node/.npm-global/bin/opencode \
-   && echo "running opencode --version" \
+      npm install -g --no-audit --no-fund "opencode-ai@${OPENCODE_VERSION}" \
    && opencode --version; \
     else ! command -v claude && ! command -v opencode; fi
 # Claude Code keeps its session transcripts here; it's a volume so a recovery run can reopen

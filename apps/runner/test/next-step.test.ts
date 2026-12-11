@@ -24,9 +24,6 @@ async function run(env: Env, texts: string[], nextStep?: { waitMs?: number; poll
     mcpUrl: "http://127.0.0.1:9/mcp",
     baseEnv: { PATH: process.env.PATH },
     adapterBins: { opencode: fake },
-    // The fake is modelled on OpenCode 2.x; say so rather than making the runner launch it for `--version`, which
-    // would wait on the fake's stdin (BOS-3540).
-    opencodeMajor: 2,
     resolveEnv: async () => ({ DUMP: dump, ...env }),
     atNextStep: { pollMs: 25, ...nextStep },
     emit: (e) => {

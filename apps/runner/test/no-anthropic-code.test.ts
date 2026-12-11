@@ -34,34 +34,7 @@ describe("the runner image holds no Anthropic code (DR-050)", () => {
   });
 
   it("still installs OpenCode, which is not Anthropic code", () => {
-    // BOS-3540: the 2.x line is the @opencode/cli package and its per-arch platform binary.
-    expect(instructions.some((l) => /@opencode\/cli(@|-)/.test(l))).toBe(true);
-  });
-
-  it("installs the platform binary directly, with the real bin/opencode name, per the build arch (BOS-3540)", () => {
-    // BOS-3540: @opencode/cli's postinstall looks for bin/opencode.exe, but the platform package ships
-    // bin/opencode, so the images job failed on both arches. The image must install the platform package
-    // itself (no postinstall), by the build machine's own arch, and test the name that actually exists.
-    const install = instructions.find((l) => /npm install .*@opencode\/cli-\$\{OPENCODE_PLATFORM\}/.test(l));
-    expect(install, "the Dockerfile must install the @opencode/cli-${OPENCODE_PLATFORM} platform package").toBeTruthy();
-    expect(install, "the platform install must skip the postinstall").toMatch(/--ignore-scripts/);
-    expect(install, "the platform install must not use --omit=optional (it is the only package)").not.toMatch(/--omit=optional/);
-    // The binary the platform package ships is bin/opencode on Linux; a check for bin/opencode.exe would fail the build.
-    expect(instructions.some((l) => /test -x .*\/bin\/opencode"/.test(l))).toBe(true);
-    expect(instructions.some((l) => /test -x .*\/bin\/opencode\.exe/.test(l))).toBe(false);
-    // amd64 and arm64 map to the glibc platform packages, read from the build's own arch (not os.arch()).
-    expect(dockerfile).toMatch(/dpkg --print-architecture/);
-    expect(dockerfile).toMatch(/amd64\)\s*OPENCODE_PLATFORM=linux-x64/);
-    expect(dockerfile).toMatch(/arm64\)\s*OPENCODE_PLATFORM=linux-arm64/);
-  });
-
-  it("pins OpenCode to the 2.x line, whose ACP reply carries every model call's tokens (BOS-3540)", () => {
-    // 1.x's prompt reply carried only the last step's tokens, so a run's token count (and any cost priced from it,
-    // e.g. Ollama) read far too low. The 2.x line reports the sum of every step. A pin back to 1.x must fail here.
-    const pin = /ARG\s+OPENCODE_VERSION=(\d+)\.(\d+)\.(\d+)/.exec(dockerfile);
-    expect(pin, "the Dockerfile must set OPENCODE_VERSION").not.toBeNull();
-    const [major, minor] = [Number(pin![1]), Number(pin![2])];
-    expect(major > 2 || (major === 2 && minor >= 0), `OpenCode ${pin![0]} is 1.x: its ACP reply keeps only the last model call's tokens`).toBe(true);
+    expect(instructions.some((l) => /opencode-ai@/.test(l))).toBe(true);
   });
 
   it("copies the pinned Claude pack source for the installer to read", () => {

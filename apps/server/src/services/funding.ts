@@ -19,7 +19,6 @@ import {
   parseOpenRouterCredits,
   parseOpenRouterKeyUsage,
   parseSyntheticQuota,
-  OPENCODE_STEP_USAGE_FIX,
   PROVIDER_USAGE_ENV,
   type ProviderUsage,
   windowBounds,
@@ -773,10 +772,9 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         whoUsedIt: await this.whoUsedIt(id, now, 7, 5, timeZone),
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**
-         * BOS-3540: OpenCode runs before the step-usage fix recorded only the last model call's tokens (and, for a
-         * tokens-priced source, too little cost). Their per-call usage was never saved apart from that reply, so they
-         * cannot be re-costed; a day that includes one reads incomplete. This is the first such run's time in the
-         * last 7 days, or null when every run is after the fix.
+         * BOS-3540: on OpenCode 1.x an OpenCode run records only its last model call's tokens (and, for a tokens-priced
+         * source, too little cost), and that can't be re-costed. This is the earliest such run in the last 7 days, or
+         * null when the runner is on OpenCode 2.x (every call counted) or no run is OpenCode; see `incompleteSince`.
          */
         incompleteSince: await this.incompleteSince(id, now),
         totalSpentMicros: spend.total,
@@ -810,18 +808,38 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
     },
 
     /**
-     * The first OpenCode run this source served in the last `days` that started before the step-usage fix (BOS-3540),
-     * or null when every run is after it. Such a run's tokens (and its cost, when priced from tokens) are too low and
-     * cannot be re-costed, so the card says a day covering one reads incomplete. A Claude or Codex run is unaffected:
-     * their prompt reply already adds up every step, so only OpenCode runs count here.
+     * BOS-3540: on OpenCode 1.x a run records only its last model call's tokens (the ACP prompt reply carries one
+     * step, and 1.x sends no per-call token figure the runner could sum), so an OpenCode run's tokens — and, for a
+     * source priced from tokens (Ollama Cloud), its money — read low by about the number of calls in the turn. Those
+     * figures were never stored apart from the low reply and cannot be re-costed. The real fix is the runner moving to
+     * OpenCode 2.x, whose reply carries the whole turn (its own ticket, after BOS-4046); this ticket makes the card
+     * say so instead of quietly claiming the low days are complete.
+     *
+     * "Before the fix" is read from the company's runner, not a hard-coded date (Rex and Dougal: a date aged out of
+     * the 7-day window and the card then claimed old low days were complete). While the runner reports OpenCode 1.x
+     * (or none yet) every OpenCode run in the window reads low, and the earliest one is returned so the note stands as
+     * long as those runs do. Once a rebuilt runner reports 2.x the whole of each run is counted, so this returns null
+     * and the note goes. A Claude or Codex run is unaffected (their reply already adds up every step).
      */
     async incompleteSince(id: string, now = new Date(), days = 7): Promise<Date | null> {
       const since = new Date(now.getTime() - days * 86_400_000);
+      // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
+      // runner of the company it ran for: low only when that company's runner is on OpenCode 1.x (or reports none yet).
       const [first] = await db
         .select({ startedAt: runs.startedAt })
         .from(runs)
         .innerJoin(agents, eq(agents.id, runs.agentId))
-        .where(and(gte(runs.startedAt, since), lt(runs.startedAt, now), lt(runs.startedAt, OPENCODE_STEP_USAGE_FIX), eq(agents.agentKind, "opencode"), servedBy(id)))
+        .leftJoin(runners, eq(runners.companyId, runs.companyId))
+        .where(
+          and(
+            gte(runs.startedAt, since),
+            lt(runs.startedAt, now),
+            eq(agents.agentKind, "opencode"),
+            servedBy(id),
+            // 2.x (or later) counts every call: keep only runs whose company runner is not 2.x.
+            sql`coalesce(substring(${runners.harnessVersions}->>'opencode' from '^v?([0-9]+)'), '0')::int < 2`,
+          ),
+        )
         .orderBy(runs.startedAt)
         .limit(1);
       return first?.startedAt ?? null;

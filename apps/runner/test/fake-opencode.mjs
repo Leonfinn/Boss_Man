@@ -3,11 +3,6 @@
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-// The runner asks `opencode --version` to pick the permission shape (BOS-3540): answer as the pinned 2.x would.
-if (process.argv.slice(2).includes("--version")) {
-  process.stdout.write("v2.4.4\n");
-  process.exit(0);
-}
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const dump = { argv: process.argv.slice(2), config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? "null"), autoupdateOff: process.env.OPENCODE_DISABLE_AUTOUPDATE, browserArgs: process.env.AGENT_BROWSER_ARGS ?? null, runnerOnly: process.env.SOME_RUNNER_ONLY_SETTING ?? null, model: null, effort: null, mcpServers: null, skillText: null };
 // BOS-4044: whether OpenCode's config folder could be written when this program started (null: no such folder yet).
@@ -35,13 +30,6 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (msg.method === "initialize") send({ id: msg.id, result: { protocolVersion: 1, authMethods: [{ id: "opencode-login" }], agentCapabilities: { mcpCapabilities: JSON.parse(process.env.MCP_CAPS ?? "{}") } } });
   else if (msg.method === "session/new") (dump.mcpServers = msg.params.mcpServers), send({ id: msg.id, result: { sessionId: "s1", configOptions: options } });
   else if (msg.method === "session/set_config_option") (dump[msg.params.configId === "effort" ? "effort" : "model"] = msg.params.value), save(), send({ id: msg.id, result: { configOptions: options } });
-  else if (msg.method === "session/prompt") {
-    save();
-    // BOS-3540: a 2.x OpenCode answers each prompt with the WHOLE turn's tokens (every model call summed), the shape
-    // the runner must record. The test sets FAKE_PROMPT_USAGES to one entry per prompt; with none set it answers bare.
-    const scripted = process.env.FAKE_PROMPT_USAGES ? JSON.parse(process.env.FAKE_PROMPT_USAGES) : null;
-    const turn = scripted ? (scripted.shift() ?? null) : null;
-    send({ id: msg.id, result: { stopReason: "end_turn", ...(turn ? { usage: turn } : {}) } });
-  }
+  else if (msg.method === "session/prompt") save(), send({ id: msg.id, result: { stopReason: "end_turn" } });
   else if (msg.id !== undefined) send({ id: msg.id, result: {} });
 });

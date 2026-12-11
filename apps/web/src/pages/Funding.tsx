@@ -836,8 +836,9 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       )}
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
-          A day that includes a run before {when(s.incompleteSince)} reads low: those runs were counted from only part
-          of what they used, and that can't be corrected. From this point on the whole of each run is counted.
+          OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for
+          those runs read low (from {when(s.incompleteSince)}) and can't be corrected after the fact. A runner built with
+          a newer OpenCode counts every call; once it runs that work, the low readings stop and this note goes.
         </span>
       )}
     </section>

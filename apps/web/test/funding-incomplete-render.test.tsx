@@ -5,12 +5,13 @@ import { afterAll, describe, expect, it } from "vitest";
 import { SourceCard } from "../src/pages/Funding";
 import type { FundingStatus } from "../src/api";
 
-// BOS-3540: a rendering check of the small print the funding card adds when a day's figure reads low. OpenCode 1.x's
-// session reply carried only the last model call's tokens, so every run before the runner upgrade was counted from
-// part of what it used. The card now says, once, which day that starts on, and that those runs can't be corrected. This
-// renders the real SourceCard with the real styles.css in a headless browser at the owner's two devices (Safari 1550
-// wide, the Brave foldable 1667x724) and a 390 px phone, and checks geometry, not class names: the line sits inside the
-// card, wraps rather than running off it, and the card never scrolls sideways. With no pre-fix run the line is absent.
+// BOS-3540: a rendering check of the small print the funding card adds when OpenCode runs read low. OpenCode 1.x records
+// only the last model call's tokens, so those runs (tokens and, for a tokens-priced source, cost) were counted from part of
+// what they used. The card says so, once, from the first such run, and that those runs can't be corrected; when the runner
+// moves to OpenCode 2.x the readings stop and the line goes. This renders the real SourceCard with the real styles.css in a
+// headless browser at the owner's two devices (Safari 1550 wide, the Brave foldable 1667x724) and a 390 px phone, and
+// checks geometry, not class names: the line sits inside the card, wraps rather than running off it, and the card never
+// scrolls sideways. With no low run the line is absent.
 //
 // Skipped, not failed, where no browser is installed (CI's web-browser job fails on a skip).
 
@@ -75,14 +76,14 @@ const base = {
   byCompany: [],
 } as const;
 
-// The live shape: a 7-day Ollama card whose runs before 1 Dec 08:00 were counted from part of what they used.
+// The live shape: a 7-day Ollama card whose OpenCode runs on this 1.x runner started reading low on 1 Dec.
 const incomplete: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
   incompleteSince: "2026-12-01T08:00:00.000Z",
 } as unknown as FundingStatus;
 
-// Every run after the fix: no line at all.
+// A 2.x runner counts every call: no line at all.
 const complete: FundingStatus = {
   ...base,
   source: { id: "s1", name: "Ollama", kind: "subscription", provider: "ollama" },
@@ -96,7 +97,7 @@ const page = (s: FundingStatus) =>
 const read = () => {
   const card = document.querySelector("[data-card] section.source-card") as HTMLElement;
   const cardBox = card.getBoundingClientRect();
-  const line = [...card.querySelectorAll("span")].find((s) => (s.textContent ?? "").includes("reads low")) as HTMLElement | null;
+  const line = [...card.querySelectorAll("span")].find((s) => (s.textContent ?? "").includes("read low")) as HTMLElement | null;
   const r = line?.getBoundingClientRect();
   return {
     text: card.innerText,
@@ -116,13 +117,13 @@ const devices = [
 
 describe.skipIf(!browser)("funding card's low-run small print, in a real browser (BOS-3540)", () => {
   for (const d of devices) {
-    it(`${d.name}: a day before the fix date says it reads low, inside the card, never off its edge`, async () => {
+    it(`${d.name}: OpenCode runs on a 1.x runner say they read low, inside the card, never off its edge`, async () => {
       const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await p.setContent(page(incomplete), { waitUntil: "load" });
         const got = await p.evaluate(read);
-        expect(got.lineText).toContain("reads low");
-        expect(got.lineText).toMatch(/runs were counted from only part of what they used, and that can't be corrected/);
+        expect(got.lineText).toContain("read low");
+        expect(got.lineText).toMatch(/can't be corrected/);
         expect(got.lineVisible).toBe(true);
         expect(got.inside).toBe(true);
         expect(got.height).toBeGreaterThan(0);
@@ -134,13 +135,13 @@ describe.skipIf(!browser)("funding card's low-run small print, in a real browser
       }
     });
 
-    it(`${d.name}: with no run before the fix date the card says nothing about reading low`, async () => {
+    it(`${d.name}: on a 2.x runner the card says nothing about reading low`, async () => {
       const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await p.setContent(page(complete), { waitUntil: "load" });
         const got = await p.evaluate(read);
         expect(got.lineText).toBeNull();
-        expect(got.text).not.toContain("reads low");
+        expect(got.text).not.toContain("read low");
         expect(got.overflow).toBeLessThanOrEqual(1);
       } finally {
         await p.close();

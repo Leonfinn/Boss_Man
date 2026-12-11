@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { windowHasReset } from "@boss-man/shared";
-import { engagements, costEvents, fundingSources, quotaSamples, runs, tickets } from "../src/db/schema.js";
+import { engagements, costEvents, fundingSources, quotaSamples, runners, runs, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
 let t: TestApp;
@@ -197,19 +197,25 @@ describe("unpriced runs on a funding card", () => {
   });
 });
 
-describe("funding card says a day before the OpenCode step fix reads incomplete (BOS-3540)", () => {
-  it("reports the first OpenCode run before the fix as the day that reads incomplete", async () => {
+describe("funding card says OpenCode runs read low on a 1.x runner (BOS-3540)", () => {
+  // The note's moment comes from the company's runner, not a hard-coded date (Rex and Dougal: a fixed date aged out of
+  // the 7-day window, so the card claimed old low days were complete). A 1.x runner makes every OpenCode run in the
+  // window read low; a 2.x runner counts every call, so the note goes.
+  const seedRunner = (companyId: string, opencode: string | undefined) =>
+    t.db.insert(runners).values({ companyId, tokenHash: `h${Math.random()}`, harnessVersions: opencode ? { opencode } : {} } as never);
+
+  it("on a 1.x runner, reports the earliest OpenCode run in the last 7 days as the moment the low readings start", async () => {
     const appCo = await company("App Co");
+    await seedRunner(appCo, "1.19.3");
     const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
     const opencode = (await post(`/api/companies/${appCo}/agents`, { name: "Freddy", agentKind: "opencode" })).json();
     await t.app.inject({ method: "PATCH", url: `/api/agents/${opencode.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
-    // A run on 1 Dec (before the fix) and one after it. The first is the source of the note.
-    const before = new Date("2026-12-01T10:00:00Z");
-    for (const startedAt of [before, new Date("2026-12-03T10:00:00Z")]) {
+    const earliest = new Date("2026-12-01T10:00:00Z");
+    for (const startedAt of [new Date("2026-12-03T10:00:00Z"), earliest]) {
       const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: opencode.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt }).returning();
       await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
     }
-    // Pin "now" a day after the fix, so both runs sit inside the card's 7-day window however the real clock moves.
+    // Pin "now" so both runs sit inside the 7-day window however the real clock moves.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-05T12:00:00Z"));
     let status: { incompleteSince?: string | null };
@@ -218,11 +224,24 @@ describe("funding card says a day before the OpenCode step fix reads incomplete 
     } finally {
       vi.useRealTimers();
     }
-    expect(status.incompleteSince).toBe(before.toISOString());
+    expect(status.incompleteSince).toBe(earliest.toISOString());
   });
 
-  it("says nothing extra when every OpenCode run is after the fix, or the agent is not OpenCode", async () => {
+  it("on a 2.x runner, says nothing: every model call is counted", async () => {
     const appCo = await company("App Co");
+    await seedRunner(appCo, "2.4.4");
+    const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
+    const opencode = (await post(`/api/companies/${appCo}/agents`, { name: "Freddy", agentKind: "opencode" })).json();
+    await t.app.inject({ method: "PATCH", url: `/api/agents/${opencode.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });
+    const [run] = await t.db.insert(runs).values({ companyId: appCo, agentId: opencode.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, outputTokens: 10, startedAt: new Date("2026-12-01T10:00:00Z") }).returning();
+    await t.db.insert(costEvents).values({ fundingSourceId: ollama.id, companyId: appCo, runId: run!.id, model: "ollama/kimi-k3.1-pro", inputTokens: 1000, costMicros: 0 });
+    const status = (await get(`/api/funding-sources/${ollama.id}/status`)).json() as { incompleteSince?: string | null };
+    expect(status.incompleteSince ?? null).toBeNull();
+  });
+
+  it("says nothing when the only runs are not OpenCode", async () => {
+    const appCo = await company("App Co");
+    await seedRunner(appCo, "1.19.3");
     const ollama = (await post("/api/funding-sources", { name: "Ollama", kind: "subscription", provider: "ollama" })).json();
     const claude = (await post(`/api/companies/${appCo}/agents`, { name: "Ada", agentKind: "claude" })).json();
     await t.app.inject({ method: "PATCH", url: `/api/agents/${claude.id}`, headers: { cookie }, payload: { fundingSourceId: ollama.id } });

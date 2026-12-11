@@ -55,9 +55,7 @@ describe("opencode agent kind", () => {
     const { events, dump } = await run({ model: "b/two", secrets: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { x: {} }, permission: { read: "allow" } }) } });
     expect(dump.argv).toEqual(["acp"]);
     expect(dump.autoupdateOff).toBe("1");
-    expect(dump.config).toMatchObject({ autoupdate: false, provider: { x: {} }, permissions: expect.arrayContaining([{ action: "read", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "ask" }]), disabled_providers: ["opencode"] });
-    // The 1.x `permission` object isn't sent to a 2.x binary: its rules are carried into the array above.
-    expect(dump.config.permission).toBeUndefined();
+    expect(dump.config).toMatchObject({ autoupdate: false, provider: { x: {} }, permission: { read: "allow", edit: "ask", bash: "ask", webfetch: "ask", external_directory: "ask" }, disabled_providers: ["opencode"] });
     expect(dump.model).toBe("b/two");
     expect(events.find((e) => e.type === "run.started")).toMatchObject({ model: "b/two" });
     expect(events.find((e) => e.type === "run.ended")).toMatchObject({ stopReason: "end_turn", error: null });
@@ -70,8 +68,7 @@ describe("opencode agent kind", () => {
     expect(kept.dump.config.experimental).toEqual({ foo: 1, continue_loop_on_deny: true });
     const chat = await run({ model: "b/two", boardToolsOnly: true });
     expect(chat.dump.config.experimental.continue_loop_on_deny).toBe(true);
-    expect(chat.dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
-    expect(chat.dump.config.permissions.filter((p: { effect: string }) => p.effect === "deny")).toHaveLength(4);
+    expect(chat.dump.config.permission).toMatchObject({ edit: "deny", bash: "deny", webfetch: "deny", external_directory: "deny" });
   });
 
   it("ends the run without quoting a malformed config secret", async () => {
@@ -87,30 +84,9 @@ describe("opencode agent kind", () => {
     expect(end.error).not.toContain("sk-secret-value");
   });
 
-  it("records the whole turn's tokens the harness reports, cache fields included (BOS-3540)", async () => {
-    // A 2.x OpenCode answers each prompt with the whole turn summed over every model call; the runner must record
-    // that figure whole, not a fraction of it. If a change ever truncates or re-derives it, this fails.
-    const wholeTurn = { inputTokens: 81_000, outputTokens: 4_800, cachedReadTokens: 1_700_000, cachedWriteTokens: 0 };
-    const dump = path.join(mkdtempSync(path.join(tmpdir(), "bm-oc-")), "dump.json");
-    const events: RunnerEvent[] = [];
-    let done!: () => void;
-    const ended = new Promise<void>((r) => (done = r));
-    const manager = new SessionManager({
-      mcpUrl: "http://127.0.0.1:9/mcp",
-      baseEnv: { PATH: process.env.PATH },
-      adapterBins: { opencode: fake },
-      resolveEnv: async () => ({ DUMP: dump, FAKE_PROMPT_USAGES: JSON.stringify([wholeTurn]) }),
-      emit: (e) => (events.push(e), e.type === "run.ended" && done()),
-    });
-    manager.handle({ type: "run.start", runId: "r5", agentId: "a1", agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(tmpdir(), "bm-oc-ws-")), prompt: "hi", mcpToken: "t" } as never);
-    await ended;
-    manager.shutdown();
-    expect((events.find((e) => e.type === "run.ended") as { usage?: unknown }).usage).toEqual(wholeTurn);
-  });
-
   it("denies edits and commands in board-tools-only chats, and leaves the model alone when it is already selected", async () => {
     const { dump } = await run({ model: "a/one", boardToolsOnly: true });
-    expect(dump.config.permissions).toContainEqual({ action: "shell", resource: "*", effect: "deny" });
+    expect(dump.config.permission).toMatchObject({ edit: "deny", bash: "deny", webfetch: "deny" });
     expect(dump.model).toBeNull();
   });
 
