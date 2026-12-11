@@ -518,3 +518,26 @@ jobs:
             exit 1
           fi
           echo "$out"
+
+  # BOS-4154: when any job above failed, leave the failing step and its last log lines as a comment on the commit. A run
+  # can be deleted (Release #12 was, before anyone read it); a commit comment cannot go with it. The main-CI watcher reads
+  # these comments and opens the ticket. A separate job, because a step cannot read its own job's log. The same script is
+  # used by publish.yml. GitHub-hosted, no secret of ours: only this run's own token, limited to what this job needs.
+  report-failure:
+    needs: [resolve, addons, release]
+    if: ${{ failure() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the failed jobs and their logs
+      contents: write # a comment on the commit
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci-failure-report.mjs
+          persist-credentials: false
+      - name: Post the failing step and its last log lines on the commit (secrets redacted; BOS-4154)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-failure-report.mjs

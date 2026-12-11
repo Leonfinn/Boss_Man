@@ -239,6 +239,17 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   };
 };
 
+/** BOS-4154: one commit comment, as the failure reports are read. `author` is the login that wrote it. */
+export type CommitComment = { id: number; sha: string; author: string; body: string; url: string; createdAt: string };
+const toCommitComment = (r: Record<string, unknown>): CommitComment => ({
+  id: Number(r.id),
+  sha: String(r.commit_id ?? ""),
+  author: String((r.user as Record<string, unknown> | null)?.login ?? ""),
+  body: typeof r.body === "string" ? r.body : "",
+  url: String(r.html_url ?? ""),
+  createdAt: String(r.created_at ?? ""),
+});
+
 export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
   const http = opts.fetch ?? fetch;
 
@@ -611,6 +622,39 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         out.push(...rows.map(toWorkflowRun));
       }
       return out;
+    },
+
+    /**
+     * BOS-4154: the commit comments of a repo with an id above `afterId`, oldest first, read from the newest end (GitHub lists
+     * them oldest first, so the last page is found from the Link header; at most `maxPages` pages of 100 are read back). The
+     * release and publish workflows leave their failure report as a comment (scripts/ci-failure-report.mjs), which outlives
+     * a deleted run. GitHub only: [] elsewhere.
+     */
+    async recentCommitComments(cfg: GitHostConfig, token: string, afterId: number, maxPages = 3): Promise<CommitComment[]> {
+      if (cfg.kind !== "github") return [];
+      const base = `${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/comments?per_page=100`;
+      const get = async (page: number) => {
+        const res = await http(`${base}&page=${page}`, { headers: authHeaders(cfg, token), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        const text = await res.text();
+        let json: unknown = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          json = null;
+        }
+        if (!res.ok || !Array.isArray(json)) throw new GitHostError(res.status, `Couldn't read the commit comments: ${messageOf(json, res.status)}`);
+        const last = /<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"/.exec(res.headers.get("link") ?? "");
+        return { rows: json as Array<Record<string, unknown>>, last: last ? Number(last[1]) : 1 };
+      };
+      const first = await get(1);
+      // not state: locals of one call.
+      let out: CommitComment[] = [];
+      for (let page = first.last, n = 0; page >= 1 && n < maxPages; page--, n++) {
+        const { rows } = page === 1 ? first : await get(page);
+        out = [...rows.map(toCommitComment), ...out];
+        if (rows.length && Number(rows[0]!.id) <= afterId) break;
+      }
+      return out.filter((c) => c.id > afterId);
     },
 
     /**

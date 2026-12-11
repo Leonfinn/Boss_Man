@@ -4,8 +4,8 @@ import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, agents, projects, settings, ticketMessages, tickets } from "../src/db/schema.js";
-import { areaOf, errorLines, knownRedOnly, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
-import { GitHostError, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
+import { areaOf, errorLines, knownRedOnly, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, parseFailureReport, redScope, REPORT_AUTHOR, type OpenFailure } from "../src/services/main-ci.js";
+import { GitHostError, type CommitComment, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
 
 const sha = (c: string) => c.repeat(40);
 const run = (id: number, conclusion: string | null, head: string, extra: Partial<WorkflowRun> = {}): WorkflowRun => ({
@@ -68,6 +68,10 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     reruns: [] as Array<{ id: number; token: string }>,
     rerunOk: true as boolean | ((id: number, token: string) => boolean),
     jobAnnotations: {} as Record<number, unknown[]>,
+    // BOS-4154: the repo's commit comments, oldest first; the failure reports the workflows leave.
+    comments: [] as CommitComment[],
+    commentsError: null as Error | null,
+    commentReads: [] as number[],
   };
   const gitHosts = {
     // Keyed "from...to"; an unset pair answers like a token without Contents read.
@@ -94,6 +98,11 @@ async function setup(opts: { token?: string | undefined; ciToken?: string | unde
     rerunRun: async (_c: unknown, token: string, id: number) => {
       gh.reruns.push({ id, token });
       return typeof gh.rerunOk === "function" ? gh.rerunOk(id, token) : gh.rerunOk;
+    },
+    recentCommitComments: async (_c: unknown, _t: unknown, afterId: number) => {
+      gh.commentReads.push(afterId);
+      if (gh.commentsError) throw gh.commentsError;
+      return gh.comments.filter((x) => x.id > afterId);
     },
     // R40: main's file list; null answers like a failed read.
     treePaths: async () => {
@@ -844,5 +853,118 @@ describe("the main-CI watcher", () => {
       const [statusAfter] = await c.service.statuses();
       expect(statusAfter!.status.state).toBe("failing");
     });
+  });
+});
+
+// BOS-4154: a failed Release or Publish run leaves its failing step and last lines as a commit comment
+// (scripts/ci-failure-report.mjs), so the cause survives a deleted run. The comment bodies below have the shape that
+// script writes; the secret is built at run time so the source holds no token-shaped string.
+describe("failure reports left on the commit (BOS-4154)", () => {
+  const fakeToken = ["ghp", "_", "abcdefghijklmnopqrstuvwxyz", "0123456789ABCD"].join("");
+  const body = (meta: Record<string, unknown>, lines: string[]) =>
+    [`<!-- bossman-ci-failure ${JSON.stringify(meta)} -->`, "**Release** failed at **release** → **Sign release.json** (run 12, attempt 1).", "", "- Run: https://github.com/leon/site/actions/runs/12", "", "Last lines:", "```", ...lines, "```"].join("\n");
+  const releaseMeta = { workflow: "Release", job: "release", step: "Sign release.json", runId: 12, attempt: 1 };
+  const comment = (id: number, over: Partial<CommitComment> = {}): CommitComment => ({
+    id,
+    sha: sha("c"),
+    author: REPORT_AUTHOR,
+    body: body(releaseMeta, ["cosign: error during command execution", "error: Process completed with exit code 1."]),
+    url: `https://github.com/leon/site/commit/${sha("c")}#commitcomment-${id}`,
+    createdAt: new Date().toISOString(),
+    ...over,
+  });
+  const green = () => [run(50, "success", sha("a"))];
+
+  it("parseFailureReport reads the marker and the lines, and ignores anyone but the workflow's own token", () => {
+    const c = comment(1, { body: body(releaseMeta, ["line one", `used ${fakeToken} here`]) });
+    const r = parseFailureReport(c)!;
+    expect(r).toMatchObject({ workflow: "Release", job: "release", step: "Sign release.json", runId: 12, attempt: 1 });
+    expect(r.lines).toEqual(["line one", expect.stringContaining("here")]);
+    expect(r.lines.join("\n")).not.toContain(fakeToken);
+    expect(parseFailureReport({ ...c, author: "mallory" })).toBeNull();
+    expect(parseFailureReport({ ...c, body: "just a comment" })).toBeNull();
+    expect(parseFailureReport({ ...c, body: "<!-- bossman-ci-failure {nope} -->\n```\nx\n```" })).toBeNull();
+    expect(parseFailureReport({ ...c, body: body({ ...releaseMeta, runId: "x" }, ["a"]) })).toBeNull();
+    expect(parseFailureReport({ ...c, body: body({ ...releaseMeta, step: "" }, ["a"]) })).toBeNull();
+  });
+
+  it("a run deleted before the watcher read it still gets a ticket, with the failing step and its lines", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = green();
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.title).toBe("Main's CI is failing: Release / release / Sign release.json");
+    expect(made[0]!.body).toContain("cosign: error during command execution");
+    expect(made[0]!.body).toContain("error: Process completed with exit code 1.");
+    expect(made[0]!.body).toContain("https://github.com/leon/site/actions/runs/12");
+    expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+    expect(c.woken.some((w) => w.ticketId === made[0]!.id)).toBe(true);
+    // The next pass reads only what is newer, and opens nothing more.
+    await c.service.run();
+    expect(c.gh.commentReads.at(-1)).toBe(7);
+    expect(await c.failingTickets()).toHaveLength(1);
+  });
+
+  it("the same step failing again in a later deleted run is added to the open ticket, not a second ticket", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = green();
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    c.gh.comments.push(comment(8, { body: body({ ...releaseMeta, runId: 13 }, ["again"]) }));
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect((await c.notesOn(made[0]!.id)).some((n) => n.includes("actions/runs/13") && n.includes("Sign release.json"))).toBe(true);
+  });
+
+  it("a comment from someone else, or an old one, opens nothing", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = green();
+    c.gh.comments = [comment(7, { author: "mallory" }), comment(8, { createdAt: new Date(Date.now() - 3 * 24 * 3_600_000).toISOString() })];
+    await c.service.run();
+    expect(await c.failingTickets()).toHaveLength(0);
+    await c.service.run();
+    expect(c.gh.commentReads.at(-1)).toBe(8);
+  });
+
+  it("a run the watcher can read itself gets one ticket, from the run, not a second from its comment", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = [run(12, "failure", sha("c"), { event: "workflow_dispatch", name: "Release" }), ...green()];
+    c.gh.jobs[12] = [job("release", [["Set up", "success"], ["Sign release.json", "failure"]])];
+    c.gh.log = "cosign: error during command execution";
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    const made = await c.failingTickets();
+    expect(made).toHaveLength(1);
+    expect(made[0]!.body).toContain("Main was at");
+  });
+
+  it("a report whose run is still going waits for the run, then is read again", async () => {
+    ctx = await setup();
+    const c = ctx;
+    c.gh.runs = [run(12, null, sha("c"), { event: "workflow_dispatch", name: "Release" }), ...green()];
+    c.gh.comments = [comment(7)];
+    await c.service.run();
+    expect(await c.failingTickets()).toHaveLength(0);
+    // The run is deleted before it is ever read: the next pass uses the comment, which the mark held back.
+    c.gh.runs = green();
+    await c.service.run();
+    expect(c.gh.commentReads.at(-1)).toBe(6);
+    expect(await c.failingTickets()).toHaveLength(1);
+  });
+
+  it("a comment that can't be read doesn't stop the runs being read", async () => {
+    ctx = await setup();
+    const c = ctx;
+    failedRun(c, 60, sha("d"));
+    c.gh.commentsError = new GitHostError(403, "Resource not accessible by personal access token");
+    await c.service.run();
+    expect(await c.failingTickets()).toHaveLength(1);
   });
 });
