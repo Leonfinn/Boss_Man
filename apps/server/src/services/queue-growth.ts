@@ -1,28 +1,57 @@
 /**
  * The check queue's growth reading for the stuck-work ledger's `queue-growing` kind (BOS-3247, design section 10 row 1).
  * The queue length is stored once per ledger pass (a settings row, the last 6 readings), so a restart or a takeover keeps the
- * history. "Growing" is: on 3 passes in a row the length is higher than it was 3 passes before, and the oldest waiting check
- * has waited over 60 minutes. Whatever the slots are doing: on 17 Nov every slot was busy and the queue still reached 50.
+ * history. "Growing" is: on 3 passes in a row the length is higher than it was 3 passes before, the latest 3-pass window
+ * shows net growth at or above MIN_GROWING_LEN (BOS-4116), and the oldest non-yielding waiting check has waited over 60
+ * minutes. Whatever the slots are doing: on 17 Nov every slot was busy and the queue still reached 50.
  */
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { checkJobs, projects, settings } from "../db/schema.js";
-import { checkQueue } from "./check-queue.js";
+import { agents, checkJobs, projects, settings, tickets } from "../db/schema.js";
+import { checkPriority, isBackgroundLaneTitle, laneAgeMinutes } from "./check-gate.js";
+import { QUICK_STARVE_MS, checkQueue } from "./check-queue.js";
 import { trainView } from "./merge-train.js";
 
 export const QUEUE_READINGS_KEY = (companyId: string) => `queue_readings:${companyId}`;
 export const QUEUE_READINGS_KEPT = 6;
 export const QUEUE_PASSES = 3;
+export const MIN_GROWING_LEN = 3;
 export const OLDEST_WAIT_MIN = 60;
 
 export type QueueReading = { at: string; len: number };
 
-/** Pure: each of the last 3 readings is higher than the one 3 passes before it. Needs 6 readings. */
+/**
+ * Pure: genuine sustained queue growth over the last 3 passes (needs 6 readings).
+ * Requires each of the last 3 readings to exceed the one 3 passes earlier, net growth across the last 3 readings
+ * (`r[5] > r[3]`) so a single +1/+k step held flat (e.g. [1, 1, 1, 2, 2, 2]) or a draining burst does not fire,
+ * and a latest depth of at least MIN_GROWING_LEN so tiny 0→1→2 blips do not fire (BOS-4116).
+ */
 export function lengthGrowing(readings: QueueReading[]): boolean {
   if (readings.length < QUEUE_READINGS_KEPT) return false;
   const r = readings.slice(-QUEUE_READINGS_KEPT).map((x) => x.len);
   for (let i = QUEUE_PASSES; i < QUEUE_READINGS_KEPT; i++) if (!(r[i]! > r[i - QUEUE_PASSES]!)) return false;
-  return true;
+  const latest = r[QUEUE_READINGS_KEPT - 1]!;
+  return latest >= MIN_GROWING_LEN && latest > r[QUEUE_PASSES]!;
+}
+
+/**
+ * Pure: when a servable queued check's non-yielding wait begins, or null if it yields indefinitely (BOS-4116).
+ * Ordinary, urgent, fixesMain, and moved-to-front checks count from `queuedAt`.
+ * A tier-2 background-lane check intentionally yields to newer ordinary work (BOS-1403 / BOS-1803):
+ * - pre_review stops yielding at the earlier of `laneAgeMs` (when > 0) and `QUICK_STARVE_MS`;
+ * - merge stops yielding at `laneAgeMs` (when > 0), or yields indefinitely when `laneAgeMs <= 0`.
+ */
+export function effectiveWaitStart(
+  job: { kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null },
+  laneAgeMs: number,
+): Date | null {
+  if (job.fixesMain || job.frontAt || job.priority !== 2) return job.queuedAt;
+  if (job.kind === "pre_review") {
+    const deferMs = laneAgeMs > 0 ? Math.min(laneAgeMs, QUICK_STARVE_MS) : QUICK_STARVE_MS;
+    return new Date(job.queuedAt.getTime() + deferMs);
+  }
+  if (laneAgeMs <= 0) return null;
+  return new Date(job.queuedAt.getTime() + laneAgeMs);
 }
 
 export async function readings(db: Db, companyId: string): Promise<QueueReading[]> {
@@ -32,26 +61,36 @@ export async function readings(db: Db, companyId: string): Promise<QueueReading[
 }
 
 /**
- * How many servable checks of the company wait in the queue (state queued) and since when the oldest has waited.
+ * How many servable checks of the company wait in the queue (state queued) and since when the oldest non-yielding check has waited.
  * Excludes merge jobs that no check machine can currently claim, matching checkQueue.serving(): non-fixesMain merges held by a
- * red main, and (while the merge train is on) non-fixesMain merges withheld while waiting for a merge-train seat (BOS-1504, BOS-4088).
+ * red main, and (while the merge queue is on) non-fixesMain merges withheld while waiting for a merge slot (BOS-1504, BOS-4088).
+ * Tier-2 background-lane checks still count in `len`, but their intentional deferral window is excluded from `oldestQueuedAt` (BOS-4116).
  */
-export async function queueNow(db: Db, companyId: string): Promise<{ len: number; oldestQueuedAt: Date | null }> {
+export async function queueNow(db: Db, companyId: string, at?: Date): Promise<{ len: number; oldestQueuedAt: Date | null }> {
   const queued = await db
     .select({
       projectId: checkJobs.projectId,
       ticketId: checkJobs.ticketId,
       kind: checkJobs.kind,
+      priority: checkJobs.priority,
       fixesMain: checkJobs.fixesMain,
+      frontAt: checkJobs.frontAt,
       queuedAt: checkJobs.queuedAt,
       mainState: projects.mainState,
+      hasTicket: tickets.id,
+      urgent: tickets.urgent,
+      fixesMergeCheck: tickets.fixesMergeCheck,
+      ticketTitle: tickets.title,
+      agentTitle: agents.title,
     })
     .from(checkJobs)
     .leftJoin(projects, eq(projects.id, checkJobs.projectId))
+    .leftJoin(tickets, eq(tickets.id, checkJobs.ticketId))
+    .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
     .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "queued")));
 
   const mayBeTrainHeld = queued.some((j) => j.kind === "merge" && !j.fixesMain && j.mainState !== "red");
-  // not state: per-call cache of project train views for this queue snapshot.
+  // not state: per-call cache of project merge-queue views for this queue snapshot.
   const views = new Map<string, ReturnType<typeof trainView>>();
   if (mayBeTrainHeld && (await checkQueue(db).train())) {
     for (const j of queued) {
@@ -61,33 +100,51 @@ export async function queueNow(db: Db, companyId: string): Promise<{ len: number
     }
   }
 
-  let len = 0;
-  let oldestQueuedAt: Date | null = null;
+  const servable: Array<{ kind: string; queuedAt: Date; priority: number; fixesMain: boolean; frontAt: Date | null }> = [];
   for (const j of queued) {
     if (j.kind === "merge" && !j.fixesMain) {
       if (j.mainState === "red") continue;
       if (views.get(j.projectId)?.withheld(j.ticketId)) continue;
     }
-    len++;
-    const at = j.queuedAt instanceof Date ? j.queuedAt : new Date(j.queuedAt);
-    if (!oldestQueuedAt || at.getTime() < oldestQueuedAt.getTime()) oldestQueuedAt = at;
+    const priority = j.hasTicket
+      ? checkPriority({
+          urgent: j.urgent,
+          fixesMergeCheck: j.fixesMergeCheck,
+          title: j.ticketTitle,
+          background: isBackgroundLaneTitle(j.agentTitle),
+        })
+      : j.priority;
+    const queuedAt = j.queuedAt instanceof Date ? j.queuedAt : new Date(j.queuedAt);
+    const frontAt = j.frontAt ? (j.frontAt instanceof Date ? j.frontAt : new Date(j.frontAt)) : null;
+    servable.push({ kind: j.kind, queuedAt, priority, fixesMain: j.fixesMain, frontAt });
   }
-  return { len, oldestQueuedAt };
+
+  const hasYieldingTier2 = servable.some((j) => !j.fixesMain && !j.frontAt && j.priority === 2);
+  const laneAgeMs = hasYieldingTier2 ? (await laneAgeMinutes(db)) * 60_000 : 0;
+
+  let oldestQueuedAt: Date | null = null;
+  for (const j of servable) {
+    const waitStart = effectiveWaitStart(j, laneAgeMs);
+    if (!waitStart) continue;
+    if (at && waitStart.getTime() > at.getTime()) continue;
+    if (!oldestQueuedAt || waitStart.getTime() < oldestQueuedAt.getTime()) oldestQueuedAt = waitStart;
+  }
+  return { len: servable.length, oldestQueuedAt };
 }
 
 /** One ledger pass's reading: appended and kept (last 6). Returns the readings now stored and the live facts. */
 export async function recordQueueReading(db: Db, companyId: string, at: Date): Promise<{ readings: QueueReading[]; len: number; oldestMin: number }> {
-  const now = await queueNow(db, companyId);
+  const now = await queueNow(db, companyId, at);
   const next = [...(await readings(db, companyId)), { at: at.toISOString(), len: now.len }].slice(-QUEUE_READINGS_KEPT);
   await db.insert(settings).values({ key: QUEUE_READINGS_KEY(companyId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
-  return { readings: next, len: now.len, oldestMin: now.oldestQueuedAt ? Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000) : 0 };
+  return { readings: next, len: now.len, oldestMin: now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0 };
 }
 
 /** The condition the kind fires on, from the stored readings and the live queue. */
 export async function queueGrowing(db: Db, companyId: string, at: Date): Promise<{ growing: boolean; len: number; oldestMin: number; before: number | null }> {
   const stored = await readings(db, companyId);
-  const now = await queueNow(db, companyId);
-  const oldestMin = now.oldestQueuedAt ? Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000) : 0;
+  const now = await queueNow(db, companyId, at);
+  const oldestMin = now.oldestQueuedAt ? Math.max(0, Math.floor((at.getTime() - now.oldestQueuedAt.getTime()) / 60_000)) : 0;
   return { growing: lengthGrowing(stored) && oldestMin > OLDEST_WAIT_MIN, len: now.len, oldestMin, before: stored.length >= QUEUE_READINGS_KEPT ? stored[stored.length - 1 - QUEUE_PASSES]!.len : null };
 }
 
