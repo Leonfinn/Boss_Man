@@ -122,7 +122,8 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
 
     // 6. The purpose's toggles that differ from its preset.
     if (c.purpose) {
-      const diffs = toggleChanges(togglesOf(c.toggles), presetToggles(c.purpose));
+      // BOS-3941: the merge train is a server-wide switch a purpose doesn't drive, so it is never offered here as a row.
+      const diffs = toggleChanges(togglesOf(c.toggles), presetToggles(c.purpose)).filter((d) => d.toggle !== "mergeTrain");
       for (const d of diffs) {
         push({ key: `toggle:${d.toggle}`, kind: "toggle", title: `${TOGGLE_INFO[d.toggle].label}: recommended ${toggleWords(d.to)}`, what: `Now ${toggleWords(d.from)}. ${TOGGLE_INFO[d.toggle].help} Apply sets it to ${toggleWords(d.to)}.`, lines: [], status: "todo", canApply: true });
       }

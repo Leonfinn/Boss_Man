@@ -105,6 +105,15 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 7ca006ecc2eb6c49d3df0923bdc3c04cdf2e5447 -->
 
+## 10 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: in the Blocked lane, a ticket waiting on another ticket now says where that ticket really is: "approved, waiting to merge", "being checked" or "in review". Before, it always said "(in review)". The "Waits on" line on the ticket page uses the same words.
+- Ticket page: the "Waits on" rows in the side panel no longer squash their label into one letter per line, on a phone or a desktop. A row that waits until the other ticket merges shows that when you hover it. A row that waits until the other ticket is done shows "until done" on one line.
+- Merge queue: a new search box at the top of the page filters the Merges and Quick checks tabs as you type. Search by ticket number, title or agent name. While you search, each tab shows how many rows match, for example "2 of 9". If nothing matches, "Clear it" empties the box.
+- Website: the home page, FAQ, code words, what can go wrong and Claude Code team pages are clearer. Old claims are corrected (for example, the install on Linux or Proxmox is now one pasted command), and terms such as kanban board and tailnet are explained where they first appear.
+
 ## 8 December 2026
 
 **In image 0.1.0-beta.5**
