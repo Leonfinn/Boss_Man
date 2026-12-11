@@ -13,8 +13,8 @@ import { afterAll, describe, expect, it } from "vitest";
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 // Where a browser is promised, a missing one must fail rather than skip: the merge gate (BOSSMAN_MERGE_CHECK, whose
-// worker image installs WebKit and a Chromium) and the CI web-browser job (BOSSMAN_REQUIRE_BROWSER=1, whose install
-// step now runs `playwright install --with-deps webkit` alongside its Chromium, BOS-3843) run it strictly. On a bare
+// worker image installs WebKit and a Chromium) and the CI web-browser job (BOSSMAN_REQUIRE_BROWSER=1, whose "Playwright,
+// a Chromium and WebKit" step installs both from the pinned PLAYWRIGHT_VERSION, BOS-3843) run it strictly. On a bare
 // dev machine a missing browser skips instead. CI never installs Firefox, so a Firefox test registered there would
 // skip and the job's "none skipped" step would fail (BOS-3843): Firefox is only registered where it launches.
 const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER);
