@@ -3,7 +3,7 @@
 // ticket shows on that ticket as something it produced, next to repo files and links an
 // agent attaches, so "see the evidence" opens the work itself.
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
-import { STARTER_LESSONS, slugify, ticketRef } from "@boss-man/shared";
+import { STARTER_LESSONS, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, ticketArtifacts, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -71,9 +71,22 @@ export class WikiError extends Error {
   }
 }
 
-// slugify is the one rule shared with the web app that links to a page by its title (BOS-4167):
-// see packages/shared/src/slug.ts.
-export { slugify };
+/**
+ * "2026 agent landscape!" → "2026-agent-landscape". The ends are trimmed after the cut to 80, so a
+ * long title cut just after a word never leaves a slug ending in "-" (BOS-1324: DR-058 got two pages).
+ */
+export function slugify(title: string) {
+  return (
+    title
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[^\w\s-]/g, "")
+      .replace(/[\s_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80)
+      .replace(/-+$/, "") || "page"
+  );
+}
 
 /** A given address in its stored form: each part through slugify (" Research/Agent-landscape- " → "research/agent-landscape"). */
 export const normalSlug = (slug: string) => slug.trim().split("/").map(slugify).join("/");

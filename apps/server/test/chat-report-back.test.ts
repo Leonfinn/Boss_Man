@@ -215,7 +215,8 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     expect(card.question).toContain("APP-1");
     expect(card.question).toContain("Write the recommendation");
     expect(card.question).toContain("is done");
-    expect(card.question).toContain("reports/recommendation");
+    // BOS-4167: the page is named as a wiki link with its stored slug (folder and all), so the card can open it.
+    expect(card.question).toContain("(page [[reports/recommendation]])");
   });
 
   it("the CEO answering that card through the decisions tool is refused", async () => {

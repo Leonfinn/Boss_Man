@@ -9,7 +9,7 @@
 // The wake is an ordinary owner_chat wake (same class, same merge into a waiting wake, same recovery after a restart),
 // so a wake queued across a runner swap still fires; the due list is on the ticket row, not in memory.
 import { and, asc, eq, gt, inArray, isNotNull, lte } from "drizzle-orm";
-import { ASK_A_QUESTION, slugify, ticketRef } from "@boss-man/shared";
+import { ASK_A_QUESTION, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
@@ -18,10 +18,10 @@ const clock = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
 const REPORTS_MAX = 5;
 
 // BOS-4167: a card that names a wiki page says so as a page link the screen can make clickable, so the owner
-// opens the report in one click. The page is named by title, and its address is built from that title with the
-// one rule the wiki itself stores pages by (packages/shared/src/slug.ts). Cards raised before this still carry
-// the old plain "(page <slug>)" text; the card renderer links that too, so old cards work as well.
-const pageLink = (p: { title: string; slug: string }) => `"${p.title}" (page [[${slugify(p.title)}]])`;
+// opens the report in one click. The address is the page's stored slug, folder and all (engineering/bos-3455-…),
+// not one rebuilt from its title: a page kept in a folder would otherwise point at a page that is not there.
+// Cards raised before this still carry the old plain "(page <slug>)" text, which the card renderer leaves plain.
+const pageLink = (p: { title: string; slug: string }) => `"${p.title}" (page [[${p.slug}]])`;
 
 /** A chat run changed this ticket: it is to be reported back in that run's agent's chat. The first chat run to touch it keeps the mark. */
 export async function markReportInChat(db: Db, runId: string, ticketId: string, now: Date = new Date()): Promise<void> {
