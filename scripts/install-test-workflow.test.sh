@@ -165,6 +165,29 @@ EOF
   printf '%s\n' "$guide_step" | grep -q "env.LEGACY_PRE_SCRIPT != 'yes'" || fail "built-guide-command step must skip only on LEGACY_PRE_SCRIPT=yes"
   printf '%s\n' "$guide_step" | grep -q 'node apps/site/scripts/build.mjs' || fail "built-guide-command step must build the site"
   printf '%s\n' "$guide_step" | grep -q 'scripts/release-install-script.sh run-guide-command' || fail "built-guide-command step must run the extracted guide command"
+  guide_body="$(printf '%s\n' "$guide_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  [ -n "$guide_body" ] || fail "no built-guide-command step script found in install-test.yml"
+  printf '%s\n' "$guide_body" > "$t/guide.sh"
+  mkdir -p "$t/guide-repo/scripts" "$t/guide-bin"
+  cat > "$t/guide-bin/node" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$t/guide-repo/scripts/release-install-script.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'EXPECT_VERSION=%s ARGS=%s\n' "${EXPECT_VERSION:-}" "$*" > "$FAKE_GUIDE_OUT"
+EOF
+  chmod +x "$t/guide-bin/node" "$t/guide-repo/scripts/release-install-script.sh"
+  (cd "$t/guide-repo" && env -i PATH="$t/guide-bin:$PATH" RUNNER_TEMP="$t/grt" \
+    GITHUB_EVENT_NAME=workflow_run VERSION=0.1.0-beta.5 FAKE_GUIDE_OUT="$t/guide-wr.out" bash "$t/guide.sh") \
+    || fail "built-guide-command step failed on workflow_run"
+  grep -q '^EXPECT_VERSION=0.1.0-beta.5 ' "$t/guide-wr.out" \
+    || fail "workflow_run must pass EXPECT_VERSION=\$VERSION to run-guide-command (got: $(cat "$t/guide-wr.out"))"
+  (cd "$t/guide-repo" && env -i PATH="$t/guide-bin:$PATH" RUNNER_TEMP="$t/grt" \
+    GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 FAKE_GUIDE_OUT="$t/guide-wd.out" bash "$t/guide.sh") \
+    || fail "built-guide-command step failed on workflow_dispatch"
+  grep -q '^EXPECT_VERSION= ' "$t/guide-wd.out" \
+    || fail "workflow_dispatch must leave EXPECT_VERSION empty (got: $(cat "$t/guide-wd.out"))"
 fi
 
 echo "install-test-workflow: ok"

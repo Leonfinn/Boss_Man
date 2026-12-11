@@ -144,7 +144,7 @@ if "$S" extract-guide-command "$T/ambiguous.html" >"$T/out" 2>"$T/err"; then fai
 mkdir -p "$T/bin" "$T/web/v0.1.0-beta.5" "$T/web/v0.1.0-beta.4"
 cp "$repo_root/scripts/install-images.sh" "$T/web/v0.1.0-beta.5/install-images.sh"
 echo "services: {}" > "$T/web/v0.1.0-beta.5/docker-compose.images.yml"
-printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' > "$T/web/v0.1.0-beta.5/images.env"
+printf 'BOSSMAN_VERSION=0.1.0-beta.5\nBOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' > "$T/web/v0.1.0-beta.5/images.env"
 echo "sig" > "$T/web/v0.1.0-beta.5/docker-compose.images.yml.sigstore.json"
 echo "sig" > "$T/web/v0.1.0-beta.5/images.env.sigstore.json"
 echo "services: {}" > "$T/web/v0.1.0-beta.4/docker-compose.images.yml"
@@ -153,7 +153,7 @@ printf 'BOSSMAN_REGISTRY=registry.invalid/me\n' > "$T/web/v0.1.0-beta.4/images.e
 
 cat > "$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
-echo "docker $*" >> "$FAKE_LOG"
+echo "docker $* (COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-})" >> "$FAKE_LOG"
 case "$*" in
   *"run --rm setup"*)
     echo "Created master.key"
@@ -168,6 +168,10 @@ FAKE
 cat > "$T/bin/cosign" <<'FAKE'
 #!/usr/bin/env bash
 echo "cosign $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_COSIGN_FAIL:-}" ]; then
+  echo "cosign: simulated verification failure" >&2
+  exit 1
+fi
 exit 0
 FAKE
 cat > "$T/bin/curl" <<'FAKE'
@@ -203,21 +207,22 @@ esac
 FAKE
 chmod +x "$T/bin/docker" "$T/bin/cosign" "$T/bin/curl"
 
-# 5a. Passing run against v0.1.0-beta.5 (upstream repo matches guide verbatim).
+# 5a. Passing run against v0.1.0-beta.5 (upstream repo matches guide verbatim, EXPECT_VERSION matches, teardown sets COMPOSE_PROJECT_NAME).
 : > "$T/fake.log"
 rm -f "$T/secs"
 env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
   GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
-  INSTALL_SECONDS_FILE="$T/secs" \
+  EXPECT_VERSION="0.1.0-beta.5" INSTALL_SECONDS_FILE="$T/secs" \
   "$S" run-guide-command "$FIXTURE_HTML" >"$T/run.out" 2>&1 \
   || fail "run-guide-command failed on valid beta.5 release: $(cat "$T/run.out")"
 grep -q 'https://api.github.com/repos/example/boss-man/releases?per_page=1' "$T/fake.log" || fail "guide command did not query releases API"
 grep -q 'https://github.com/example/boss-man/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "guide command did not download install-images.sh"
 grep -q 'cosign verify-blob' "$T/fake.log" || fail "install-images.sh did not verify release files with cosign"
-grep -q 'docker compose .*down -v --remove-orphans' "$T/fake.log" || fail "run-guide-command did not clean up containers/volumes"
+grep -Eq 'docker compose -p (bmguide[0-9]+) .*down -v --remove-orphans \(COMPOSE_PROJECT_NAME=\1\)' "$T/fake.log" \
+  || fail "run-guide-command teardown did not pass matching COMPOSE_PROJECT_NAME to docker compose down: $(cat "$T/fake.log")"
 [ -s "$T/secs" ] || fail "INSTALL_SECONDS_FILE was not written"
 
-# 5b. Passing run on a fork repo (GITHUB_REPOSITORY != guide repo): works for any install whose repo is on GitHub.
+# 5b. Passing run on a fork repo (GITHUB_REPOSITORY != guide repo, EXPECT_VERSION unset as on workflow_dispatch): works for any install whose repo is on GitHub.
 : > "$T/fake.log"
 env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
   GITHUB_REPOSITORY="fork-owner/custom-boss" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
@@ -235,6 +240,48 @@ if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0
   fail "run-guide-command must fail when install-images.sh returns 404 (beta.4)"
 fi
 grep -q '404' "$T/fail404.out" || fail "404 output missing from failed run: $(cat "$T/fail404.out")"
+
+# 5d. Failing run when EXPECT_VERSION does not match BOSSMAN_VERSION in images.env (workflow_run API lag / stale release).
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  EXPECT_VERSION="0.1.0-beta.6" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/wrongver.out" 2>&1; then
+  fail "run-guide-command must fail when EXPECT_VERSION=0.1.0-beta.6 does not match installed BOSSMAN_VERSION=0.1.0-beta.5"
+fi
+grep -q '::error title=Built guide install command installed wrong version::.*0\.1\.0-beta\.6.*0\.1\.0-beta\.5' "$T/wrongver.out" \
+  || fail "wrong-version error annotation missing expected versions: $(cat "$T/wrongver.out")"
+
+# 5e. Non-zero exit from real install-images.sh (cosign failure) must emit the true exit code, never "exited 0".
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  FAKE_COSIGN_FAIL=1 \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/cosignfail.out" 2>&1; then
+  fail "run-guide-command must fail when install-images.sh exits non-zero (cosign failure)"
+fi
+grep -q '::error title=Built guide install command failed::.*exited 1\.' "$T/cosignfail.out" \
+  || fail "non-zero install-images.sh exit must emit 'exited 1.' annotation: $(cat "$T/cosignfail.out")"
+
+# 5f. Non-zero exit AFTER writing files and printing "Boss Man is running" must still fail with the exact exit code.
+mkdir -p "$T/web/v0.1.0-beta.9"
+cat > "$T/web/v0.1.0-beta.9/install-images.sh" <<'BADSCRIPT'
+#!/usr/bin/env bash
+mkdir -p "$HOME/boss-man"
+echo "services: {}" > "$HOME/boss-man/docker-compose.images.yml"
+echo "BOSSMAN_VERSION=0.1.0-beta.9" > "$HOME/boss-man/images.env"
+echo "install-images: Boss Man is running."
+exit 7
+BADSCRIPT
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.9" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  EXPECT_VERSION="0.1.0-beta.9" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/latefail.out" 2>&1; then
+  fail "run-guide-command must fail when install-images.sh exits 7 even after printing 'Boss Man is running'"
+fi
+grep -q '::error title=Built guide install command failed::.*exited 7\.' "$T/latefail.out" \
+  || fail "late non-zero exit must emit 'exited 7.' annotation: $(cat "$T/latefail.out")"
 
 # 6. Workflow wiring checks (skipped only when BOS-2300 pre-review CI swapped .github/workflows to main's copy).
 head_subj=""

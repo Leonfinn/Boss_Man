@@ -12,7 +12,7 @@
 #   check-release-assets <event_name> <version> <dir>  prints "has-script" or "legacy-missing"; exits 1 with ::error:: if required and absent
 #   extract-guide-command <built-guide-html>           prints the exact primary one-command install extracted from the built guide page
 #   run-guide-command <built-guide-html>               extracts and executes the built guide command in an isolated home/project, checks
-#                                                      downloaded files + /api/health, records INSTALL_SECONDS_FILE, and cleans up
+#                                                      downloaded files, EXPECT_VERSION (if set) + /api/health, records INSTALL_SECONDS_FILE, and cleans up
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -162,7 +162,7 @@ cmd_run_guide_command() {
         docker ps -aq --filter "label=com.bossman.install=$GUIDE_PROJ" | xargs -r docker rm -f
         docker ps -aq --filter "label=com.bossman.install=$GUIDE_PROJ" | xargs -r docker rm -f
         if [ -s "$dir/images.env" ] && [ -s "$dir/docker-compose.images.yml" ]; then
-          docker compose -p "$GUIDE_PROJ" --env-file "$dir/images.env" -f "$dir/docker-compose.images.yml" down -v --remove-orphans
+          COMPOSE_PROJECT_NAME="$GUIDE_PROJ" docker compose -p "$GUIDE_PROJ" --env-file "$dir/images.env" -f "$dir/docker-compose.images.yml" down -v --remove-orphans
         fi
         docker volume ls -q --filter "label=com.bossman.install=$GUIDE_PROJ" | xargs -r docker volume rm
         docker volume ls -q --filter "name=^${GUIDE_PROJ}_" | xargs -r docker volume rm
@@ -178,16 +178,15 @@ cmd_run_guide_command() {
   # Run with `bash -e -c` (not pipefail): a user's interactive shell does not set pipefail, and an inner `curl | grep -m1`
   # without ?per_page=1 can exit 23 when grep closes the pipe early. A failed outer `curl | bash` (404) is caught by the
   # post-run checks below (downloaded files, "Boss Man is running" output, and /api/health).
-  if ! (
+  rc=0
+  (
     export HOME="$GUIDE_HOME"
     export COMPOSE_PROJECT_NAME="$GUIDE_PROJ"
     export BOSSMAN_INSTALL_TTY="$tty_file"
     export BOSSMAN_INSTALL_WAIT="${INSTALL_WAIT_SECONDS:-300}"
     if [ -n "${GITHUB_REPOSITORY:-}" ]; then export BOSSMAN_INSTALL_REPO="$GITHUB_REPOSITORY"; fi
     bash -e -c "$cmd"
-  ) >"$log" 2>&1 </dev/null; then
-    rc=$?
-  fi
+  ) >"$log" 2>&1 </dev/null || rc=$?
   cat "$log"
   if [ "$rc" -ne 0 ]; then
     echo "::error title=Built guide install command failed::The command extracted from $html exited $rc." >&2
@@ -197,6 +196,15 @@ cmd_run_guide_command() {
   if [ ! -s "$dir/docker-compose.images.yml" ] || [ ! -s "$dir/images.env" ]; then
     echo "::error title=Built guide install command produced no install::The command extracted from $html exited 0 but did not download docker-compose.images.yml and images.env (for example, curl returned 404 before piping to bash)." >&2
     return 1
+  fi
+  if [ -n "${EXPECT_VERSION:-}" ]; then
+    local want_ver="${EXPECT_VERSION#v}"
+    local got_ver
+    got_ver="$(grep -s '^BOSSMAN_VERSION=' "$dir/images.env" | tail -n 1 | cut -d= -f2- || true)"
+    if [ "$got_ver" != "$want_ver" ]; then
+      echo "::error title=Built guide install command installed wrong version::Expected BOSSMAN_VERSION=$want_ver in $dir/images.env, got '${got_ver:-<missing>}' (the releases API may not have returned v$want_ver first)." >&2
+      return 1
+    fi
   fi
   if ! grep -q 'Boss Man is running' "$log"; then
     echo "::error title=Built guide install command did not finish::The command extracted from $html did not print 'Boss Man is running'." >&2

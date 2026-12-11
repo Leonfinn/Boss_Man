@@ -172,7 +172,10 @@ jobs:
         run: |
           set -euo pipefail
           SITE_OUT="$RUNNER_TEMP/site" node apps/site/scripts/build.mjs
-          INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
+          expect_version=""
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then expect_version="$VERSION"; fi
+          EXPECT_VERSION="$expect_version" \
+            INSTALL_SECONDS_FILE="$RUNNER_TEMP/install-seconds" \
             scripts/release-install-script.sh run-guide-command "$RUNNER_TEMP/site/guides/install-on-linux.html"
       - name: Install from the images (real Docker, ${{ matrix.arch }})
         if: ${{ env.INSTALLABLE == 'yes' }}
