@@ -1496,6 +1496,8 @@ export const checkJobs = pgTable(
     busyAtStart: integer("busy_at_start"),
     /** BOS-1923: each step's seconds as JSON [{name, seconds}], read from the output on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
     stages: text("stages"),
+    /** BOS-4026: each squeezed test file's outcome as JSON [{file, result}], read from SQUEEZE lines on the machine; emptied after FULL_LOG_RETENTION_DAYS. */
+    squeeze: text("squeeze"),
     /** BOS-1923: true once the full check (check-all) ran after the quick one; null when the machine didn't say. */
     ranFull: boolean("ran_full"),
     /** BOS-2218: the machine an out-of-memory retry must not start on while another machine is up: "runner" or a check worker's id. Null for every other job. */

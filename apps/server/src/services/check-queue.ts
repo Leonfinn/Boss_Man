@@ -17,7 +17,7 @@ import type { Db } from "../db/client.js";
 import { agents, checkJobLogs, checkJobs, checkWorkers, companies, projects, settings, tickets } from "../db/schema.js";
 import { BACKGROUND_LANE_AGE_KEY, checkPriority, isBackgroundLaneTitle, laneAgeMinutes, laneWords, readLaneAgeMinutes } from "./check-gate.js";
 import { record } from "./activity.js";
-import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, prepareFullLog, ticketRef } from "@boss-man/shared";
+import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_DAYS, MAX_CHECK_SQUEEZE, prepareFullLog, ticketRef, type CheckSqueeze } from "@boss-man/shared";
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
@@ -735,7 +735,7 @@ export function checkQueue(db: Db) {
    * The runner's answer. Accepted only for a job that is still running and only for the commit that was checked,
    * so a late answer for a job that was re-queued or replaced is ignored. Returns the finished job, or null if ignored.
    */
-  async function complete(jobId: string, result: { runnerId: Machine; commit: string; exitCode: number | null; logTail: string; timedOut?: boolean; fullLog?: string; stages?: Array<{ name: string; seconds: number }>; ranFull?: boolean }, now = new Date()): Promise<CheckJob | null> {
+  async function complete(jobId: string, result: { runnerId: Machine; commit: string; exitCode: number | null; logTail: string; timedOut?: boolean; fullLog?: string; stages?: Array<{ name: string; seconds: number }>; ranFull?: boolean; squeeze?: CheckSqueeze[] }, now = new Date()): Promise<CheckJob | null> {
     const ok = result.exitCode === 0 && !result.timedOut;
     const facts = ok ? "" : checkFailureFacts(result.logTail);
     const [row] = await db
@@ -745,6 +745,7 @@ export function checkQueue(db: Db) {
         exitCode: result.exitCode,
         logTail: result.logTail.slice(-8192),
         ...(result.stages ? { stages: JSON.stringify(result.stages.slice(0, 60).map((s) => ({ name: s.name.slice(0, 60), seconds: s.seconds }))), ranFull: result.ranFull ?? null } : {}),
+        ...(result.squeeze?.length ? { squeeze: JSON.stringify(result.squeeze.slice(0, MAX_CHECK_SQUEEZE).map((s) => ({ file: s.file.slice(0, 200), result: s.result }))) } : {}),
         reason: ok ? null : result.timedOut ? "The check ran past its time limit and was stopped." : typeof result.exitCode === "number" ? `The check failed with exit code ${result.exitCode}${facts ? ` (${facts})` : ""}.` : `The check was stopped before it reported${facts ? ` (${facts})` : ""}.`,
         endedAt: now,
       })
@@ -856,8 +857,11 @@ export function checkQueue(db: Db) {
   /** Kept logs older than the retention period are deleted. Returns how many. */
   async function pruneLogs(now = new Date(), days = FULL_LOG_RETENTION_DAYS): Promise<number> {
     const gone = await db.delete(checkJobLogs).where(lt(checkJobLogs.createdAt, new Date(now.getTime() - days * 86_400_000))).returning({ id: checkJobLogs.jobId });
-    // BOS-1923: the step times are kept as long as a failed log.
-    await db.update(checkJobs).set({ stages: null }).where(and(isNotNull(checkJobs.stages), lt(checkJobs.endedAt, new Date(now.getTime() - days * 86_400_000))));
+    // BOS-1923, BOS-4026: the step times and per-file squeeze results are kept as long as a failed log.
+    await db
+      .update(checkJobs)
+      .set({ stages: null, squeeze: null })
+      .where(and(or(isNotNull(checkJobs.stages), isNotNull(checkJobs.squeeze)), lt(checkJobs.endedAt, new Date(now.getTime() - days * 86_400_000))));
     return gone.length;
   }
 

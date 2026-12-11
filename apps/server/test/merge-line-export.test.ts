@@ -123,7 +123,7 @@ describe("merge_line_records", () => {
   it('what: "check_jobs" returns every check job and reused request by queue time, with only the named fields, own company only (BOS-1309)', async () => {
     const job = (co: typeof ctx.mine, over: Record<string, unknown>) =>
       ctx.db.insert(checkJobs).values({ companyId: co.company.id, projectId: co.ticket.projectId, ticketId: co.ticket.id, commit: "secretcommit", tree: "tree0001", command: "secret-cmd", logTail: "secret log", ...over } as never);
-    await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", tree: "tree0001", queuedAt: new Date("2026-11-09T00:00:00Z"), startedAt: new Date("2026-11-09T00:04:00Z"), endedAt: new Date("2026-11-09T00:07:00Z"), busyAtStart: 3, ranFull: true, stages: JSON.stringify([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]) });
+    await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", tree: "tree0001", queuedAt: new Date("2026-11-09T00:00:00Z"), startedAt: new Date("2026-11-09T00:04:00Z"), endedAt: new Date("2026-11-09T00:07:00Z"), busyAtStart: 3, ranFull: true, stages: JSON.stringify([{ name: "typecheck", seconds: 90 }, { name: "related tests", seconds: 120 }]), squeeze: JSON.stringify([{ file: "apps/server/test/ok.test.ts", result: "pass" }, { file: "apps/server/test/flaky.test.ts", result: "failed" }]) });
     await job(ctx.mine, { kind: "merge", scope: "full", state: "queued", tree: "tree0001", queuedAt: new Date("2026-11-09T00:02:00Z") });
     await job(ctx.mine, { kind: "pre_review", scope: "quick", state: "passed", tree: "tree0002", queuedAt: new Date("2026-11-01T00:00:00Z") });
     await job(ctx.other, { kind: "pre_review", scope: "quick", state: "passed", queuedAt: new Date("2026-11-09T00:01:00Z") });
@@ -137,15 +137,15 @@ describe("merge_line_records", () => {
       // tree (BOS-3750): the git tree hash a job checked; empty on a reused request, which makes no job row.
       // repeats (BOS-3710): how many earlier passes of the same ticket this job came after; the first is 0. reason: why a
       // cancelled or stuck job ended, empty otherwise. A reused request is a repeat whose reason says it never ran.
-      { ticket_id: t, kind: "pre_review", scope: "quick", tree: "tree0001", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null, ran_on: "company runner", busy_at_start: 3, ran: "quick+full", steps: "typecheck=90 related_tests=120", repeats: 0, reason: null },
-      { ticket_id: t, kind: "merge", scope: "full", tree: "tree0001", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null, ran_on: null, busy_at_start: null, ran: null, steps: null, repeats: 0, reason: null },
-      { ticket_id: t, kind: "pre_review", scope: "quick", tree: null, queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed", ran_on: null, busy_at_start: null, ran: null, steps: null, repeats: 1, reason: "Answered by an earlier pass on the same code, so it never ran." },
+      { ticket_id: t, kind: "pre_review", scope: "quick", tree: "tree0001", queued: "2026-11-09T00:00:00.000Z", started: "2026-11-09T00:04:00.000Z", finished: "2026-11-09T00:07:00.000Z", outcome: "passed", reused: null, ran_on: "company runner", busy_at_start: 3, ran: "quick+full", steps: "typecheck=90 related_tests=120", squeeze: "apps/server/test/ok.test.ts=pass apps/server/test/flaky.test.ts=failed", repeats: 0, reason: null },
+      { ticket_id: t, kind: "merge", scope: "full", tree: "tree0001", queued: "2026-11-09T00:02:00.000Z", started: null, finished: null, outcome: "queued", reused: null, ran_on: null, busy_at_start: null, ran: null, steps: null, squeeze: null, repeats: 0, reason: null },
+      { ticket_id: t, kind: "pre_review", scope: "quick", tree: null, queued: "2026-11-09T00:03:00.000Z", started: null, finished: null, outcome: "passed", reused: "passed", ran_on: null, busy_at_start: null, ran: null, steps: null, squeeze: null, repeats: 1, reason: "Answered by an earlier pass on the same code, so it never ran." },
     ]);
     const cut = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs", limit: 2 }))) as { note: string; rows: unknown[] };
     expect(cut.rows).toHaveLength(2);
     expect(cut.note).toContain("since=2026-11-09T00:02:00.000Z");
     const all = textOf(await call(c, { since: "2026-11-01T00:00:00Z", until: "2026-11-09T00:01:00Z", what: "check_jobs", format: "csv" }));
-    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,tree,queued,started,finished,outcome,reused,ran_on,busy_at_start,ran,steps,repeats,reason");
+    expect(all.split("\n")[0]).toBe("ticket_id,kind,scope,tree,queued,started,finished,outcome,reused,ran_on,busy_at_start,ran,steps,squeeze,repeats,reason");
     expect(all.split("\n")).toHaveLength(4);
     for (const leak of ["secret", "Other Co"]) expect(all).not.toContain(leak);
     // BOS-3750: a job row keeps its tree hash; a reused request's tree is empty because it never ran a job.
@@ -154,6 +154,11 @@ describe("merge_line_records", () => {
     // BOS-3710: repeats count a job after the ticket's earlier pass, and a reused request's reason says it never ran.
     const exportRun = JSON.parse(textOf(await call(c, { since: "2026-11-08T00:00:00Z", what: "check_jobs" }))) as { rows: Array<Record<string, unknown>> };
     expect(exportRun.rows.map((r) => [r.repeats, r.reason])).toEqual([[0, null], [0, null], [1, "Answered by an earlier pass on the same code, so it never ran."]]);
+    // BOS-4026: each squeezed file and its result are listed on the job row so FAILED files per files squeezed can be counted.
+    expect(exportRun.rows.map((r) => r.squeeze)).toEqual(["apps/server/test/ok.test.ts=pass apps/server/test/flaky.test.ts=failed", null, null]);
+    const squeezed = exportRun.rows.flatMap((r) => (typeof r.squeeze === "string" ? r.squeeze.split(" ") : []));
+    expect(squeezed).toHaveLength(2);
+    expect(squeezed.filter((entry) => entry.endsWith("=failed"))).toEqual(["apps/server/test/flaky.test.ts=failed"]);
     await c.close();
   });
 

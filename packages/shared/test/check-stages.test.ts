@@ -8,7 +8,7 @@ describe("createStageTracker (BOS-1923)", () => {
     t.feed("ck\ncheck-all: slot taken, running the checks\n", 20_000);
     t.feed("FAIL  typecheck (exit 2)\n      FAIL  test/a.test.ts\n", 50_000);
     t.feed("\u001b[32mPASS\u001b[0m  related tests\ncheck-all: step in-memory-state took 7s (exit 0, at 10:00:00 UTC)\n", 110_000);
-    expect(t.result()).toEqual({ full: true, stages: [{ name: "merge check", seconds: 20 }, { name: "runner slot wait", seconds: 0 }, { name: "typecheck", seconds: 30 }, { name: "related tests", seconds: 60 }, { name: "in-memory-state", seconds: 7 }] });
+    expect(t.result()).toEqual({ full: true, stages: [{ name: "merge check", seconds: 20 }, { name: "runner slot wait", seconds: 0 }, { name: "typecheck", seconds: 30 }, { name: "related tests", seconds: 60 }, { name: "in-memory-state", seconds: 7 }], squeeze: [] });
   });
 
   // BOS-3814: a queued job is wrapped in check-slot.sh, so its wait comes first; that time and the squeeze were in no stage.
@@ -40,5 +40,32 @@ describe("createStageTracker (BOS-1923)", () => {
     for (let i = 0; i < 100; i++) t.feed(`PASS  step ${i}\n`, i * 1000);
     expect(t.result().full).toBe(false);
     expect(t.result().stages).toHaveLength(60);
+  });
+
+  // BOS-4026: record each per-file SQUEEZE line (pass, FAILED, no answer, could not run) without disturbing stage times.
+  it("records each SQUEEZE file and result, ignores summary lines, and caps at 20", () => {
+    const t = createStageTracker(0);
+    t.feed("PASS  related tests\n", 40_000);
+    t.feed("SQUEEZE  pass: apps/server/test/ok.test.ts\n", 90_000);
+    t.feed("SQUEEZE  FAILED on a slow, busy CPU (report only, does not fail this check): apps/server/test/flaky.test.ts\n", 150_000);
+    t.feed("SQUEEZE  no answer (stopped before it finished; neither pass nor fail): apps/web/src/hangs.te", 200_000);
+    t.feed("st.ts\nSQUEEZE  could not run (exit 2; not a finding): apps/web/src/errors.test.ts\n", 210_000);
+    t.feed("SQUEEZE  skipped: 2 files, not enough time left (120s)\n", 215_000);
+    t.feed("SQUEEZE  4 more changed test file(s) were not squeezed (at most 3 a check)\n", 215_000);
+    t.feed("check-quick: squeeze (report only): 4 of 6 test files run on a slow CPU, 1 failed\n", 220_000);
+    expect(t.result().squeeze).toEqual([
+      { file: "apps/server/test/ok.test.ts", result: "pass" },
+      { file: "apps/server/test/flaky.test.ts", result: "failed" },
+      { file: "apps/web/src/hangs.test.ts", result: "no_answer" },
+      { file: "apps/web/src/errors.test.ts", result: "error" },
+    ]);
+    expect(t.result().stages).toEqual([
+      { name: "related tests", seconds: 40 },
+      { name: "squeeze report", seconds: 180 },
+    ]);
+
+    const capped = createStageTracker(0);
+    for (let i = 0; i < 30; i++) capped.feed(`SQUEEZE  pass: apps/server/test/f${i}.test.ts\n`, i * 1000);
+    expect(capped.result().squeeze).toHaveLength(20);
   });
 });
