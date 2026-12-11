@@ -51,7 +51,7 @@ describe("templates", () => {
 
   it("no role tells an agent to delete its throwaway files, which the built-in rule says to leave in scratch (BOS-4035)", () => {
     // A delete beside a script or in scratch is an owner card; the built-in rules tell every agent to leave probes in $BOSSMAN_SCRATCH.
-    for (const t of ALL) expect(t.instructions, t.id).not.toMatch(/\bdelete (your )?(throwaway|temp(orary)?|probe|scratch) /i);
+    for (const t of ALL) expect(t.instructions, t.id).not.toMatch(/\b(delete|remove|clean up)\b[^.\n]{0,30}\b(throwaway|temp(orary)?|probe|scratch)\b/i);
   });
 
   it("names only tools that exist", () => {

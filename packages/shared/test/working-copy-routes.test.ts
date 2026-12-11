@@ -39,7 +39,7 @@ describe("a delete beside other commands stays with the owner (BOS-4035)", () =>
   });
 
   it("a cd, even to the checkout itself, beside the delete (rows 51 and 64)", () => {
-    owner("cd /home/node/workspaces/tickets/abc && rm -f x");
+    owner("cd /srv/example/checkout && rm -f x");
     owner("cd workspace && rm -f x");
   });
 
