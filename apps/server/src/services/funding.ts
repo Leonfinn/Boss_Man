@@ -30,6 +30,7 @@ import {
 import type { Db } from "../db/client.js";
 import { isUnpricedCheck, NO_LIST_PRICE_CHECK, pricedCoverage } from "./cost-check.js";
 import { notRecorded, servedBy } from "./served-account.js";
+import { majorAt, opencodeTransitions, type OpencodeTransition } from "./opencode-version.js";
 import { endUsedUpOnReading } from "./account-used-up.js";
 import { agents, budgetPolicies, companies, costEvents, engagements, fundingQuotaHolds, fundingSources, fundingWindowSummaries, projects, providerQuotaReadings, providerQuotaWarnings, providerUsageReadings, quotaSamples, runners, runs, secretGrants, settings, tickets } from "../db/schema.js";
 
@@ -773,10 +774,11 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
         unpricedRuns: await this.unpricedRuns(id, now, 7, timeZone),
         /**
          * BOS-3540: on OpenCode 1.x an OpenCode run records only its last model call's tokens (and, for a tokens-priced
-         * source, too little cost), and that can't be re-costed. This is the earliest such run in the last 7 days, or
-         * null when the runner is on OpenCode 2.x (every call counted) or no run is OpenCode; see `incompleteSince`.
+         * source, too little cost), and that can't be re-costed. This is the earliest such run in the chart's window, or
+         * null when every OpenCode run in it was served by OpenCode 2.x (every call counted) or none is OpenCode; see
+         * `incompleteSince`.
          */
-        incompleteSince: await this.incompleteSince(id, now),
+        incompleteSince: await this.incompleteSince(id, now, 7, timeZone),
         totalSpentMicros: spend.total,
         // Boss Man only sees its own runs (spike S3: no Admin API on individual accounts).
         coverage: "boss_man_runs_only" as const,
@@ -815,34 +817,35 @@ export function fundingService(db: Db, deps: FundingDeps = {}) {
      * OpenCode 2.x, whose reply carries the whole turn (its own ticket, after BOS-4046); this ticket makes the card
      * say so instead of quietly claiming the low days are complete.
      *
-     * "Before the fix" is read from the company's runner, not a hard-coded date (Rex and Dougal: a date aged out of
-     * the 7-day window and the card then claimed old low days were complete). While the runner reports OpenCode 1.x
-     * (or none yet) every OpenCode run in the window reads low, and the earliest one is returned so the note stands as
-     * long as those runs do. Once a rebuilt runner reports 2.x the whole of each run is counted, so this returns null
-     * and the note goes. A Claude or Codex run is unaffected (their reply already adds up every step).
+     * Each run is judged by the OpenCode version that actually served it, from the runner's version history
+     * (`opencode-version.ts`), not by what the runner reports now (Rex and Dougal: judging by the current runner hid
+     * the note the moment a 2.x runner replaced a 1.x one, while up to a week of 1.x runs still read low, and a rollback
+     * falsely flagged 2.x runs). A run whose version is unknown reads low. The window is the same `usageWindow` the
+     * day bars and totals use (BOS-3593). A Claude or Codex run is unaffected (their reply already adds up every step).
      */
-    async incompleteSince(id: string, now = new Date(), days = 7): Promise<Date | null> {
-      const since = new Date(now.getTime() - days * 86_400_000);
+    async incompleteSince(id: string, now = new Date(), days = 7, timeZone = "Europe/London"): Promise<Date | null> {
+      const since = usageWindow(now, timeZone, days).start; // the chart's window (BOS-3593)
       // A funding source is shared across companies and a runner is per company, so each OpenCode run is judged by the
-      // runner of the company it ran for: low only when that company's runner is on OpenCode 1.x (or reports none yet).
-      const [first] = await db
-        .select({ startedAt: runs.startedAt })
+      // version history of the runner of the company it ran for. `runners.company_id` is unique, so the join is one row.
+      const rows = await db
+        .select({ startedAt: runs.startedAt, runnerId: runners.id })
         .from(runs)
         .innerJoin(agents, eq(agents.id, runs.agentId))
         .leftJoin(runners, eq(runners.companyId, runs.companyId))
-        .where(
-          and(
-            gte(runs.startedAt, since),
-            lt(runs.startedAt, now),
-            eq(agents.agentKind, "opencode"),
-            servedBy(id),
-            // 2.x (or later) counts every call: keep only runs whose company runner is not 2.x.
-            sql`coalesce(substring(${runners.harnessVersions}->>'opencode' from '^v?([0-9]+)'), '0')::int < 2`,
-          ),
-        )
-        .orderBy(runs.startedAt)
-        .limit(1);
-      return first?.startedAt ?? null;
+        .where(and(gte(runs.startedAt, since), lte(runs.startedAt, now), eq(agents.agentKind, "opencode"), servedBy(id)))
+        .orderBy(runs.startedAt);
+      const histories = new Map<string, OpencodeTransition[]>();
+      const historyOf = async (runnerId: string | null) => {
+        if (!runnerId) return []; // no runner row for that company: its version is unknown, so the run reads low
+        let h = histories.get(runnerId);
+        if (!h) {
+          h = await opencodeTransitions(db, runnerId);
+          histories.set(runnerId, h);
+        }
+        return h;
+      };
+      for (const r of rows) if (majorAt(await historyOf(r.runnerId), r.startedAt) < 2) return r.startedAt;
+      return null;
     },
 
     /**

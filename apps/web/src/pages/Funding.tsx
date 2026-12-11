@@ -827,7 +827,8 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       {s.source.provider === "ollama" && (
         <span className="muted" style={{ fontSize: 12 }}>
           Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
-          bill. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
+          bill. Ollama bills every token as pay-as-you-go, with cached input at its own per-model price and no separate
+          cache-write price. Spend outside Boss Man, and Ollama's off-peak rates, aren't included; see the usage page at{" "}
           <a href="https://ollama.com/settings" target="_blank" rel="noreferrer">
             ollama.com
           </a>
@@ -837,8 +838,9 @@ export function SourceCard({ s }: { s: FundingStatus }) {
       {s.incompleteSince && (
         <span className="muted" style={{ fontSize: 12 }}>
           OpenCode counts only the last model call of each run, not every call in it, so this card's tokens and cost for
-          those runs read low (from {when(s.incompleteSince)}) and can't be corrected after the fact. A runner built with
-          a newer OpenCode counts every call; once it runs that work, the low readings stop and this note goes.
+          runs from {when(s.incompleteSince)} read low and can't be corrected after the fact. A runner built with a newer
+          OpenCode counts every call; runs it serves read in full, and this note stays only while some low runs remain in
+          the week shown.
         </span>
       )}
     </section>

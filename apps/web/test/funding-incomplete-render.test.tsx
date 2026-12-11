@@ -28,16 +28,27 @@ type Browser = {
   close: () => Promise<void>;
 };
 
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+/**
+ * A Chromium browser, or a WebKit one for `engine: "webkit"`. WebKit is the engine Safari runs the page in (the website
+ * rules ask for both at laptop and phone size). Both are skipped, not failed, where the engine isn't installed.
+ */
+async function launch(engine: "chromium" | "webkit" = "chromium"): Promise<Browser | null> {
+  let pw: { chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> }; webkit: { launch: () => Promise<Browser> } };
   try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
+    pw = createRequire(import.meta.url)("playwright");
   } catch {
     return null;
   }
+  if (engine === "webkit") {
+    try {
+      return await pw.webkit.launch();
+    } catch {
+      return null;
+    }
+  }
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
     try {
-      return await chromium.launch(executablePath ? { executablePath } : {});
+      return await pw.chromium.launch(executablePath ? { executablePath } : {});
     } catch {
       // try the next one
     }
@@ -45,9 +56,11 @@ async function launch(): Promise<Browser | null> {
   return null;
 }
 
-const browser = await launch();
+const browser = await launch("chromium");
+const webkit = await launch("webkit");
 afterAll(async () => {
   await browser?.close();
+  await webkit?.close();
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
@@ -115,37 +128,46 @@ const devices = [
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-describe.skipIf(!browser)("funding card's low-run small print, in a real browser (BOS-3540)", () => {
-  for (const d of devices) {
-    it(`${d.name}: OpenCode runs on a 1.x runner say they read low, inside the card, never off its edge`, async () => {
-      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
-      try {
-        await p.setContent(page(incomplete), { waitUntil: "load" });
-        const got = await p.evaluate(read);
-        expect(got.lineText).toContain("read low");
-        expect(got.lineText).toMatch(/can't be corrected/);
-        expect(got.lineVisible).toBe(true);
-        expect(got.inside).toBe(true);
-        expect(got.height).toBeGreaterThan(0);
-        expect(got.overflow).toBeLessThanOrEqual(1);
-        const path = await shotPath(d.name);
-        if (path) await p.screenshot({ path, fullPage: true });
-      } finally {
-        await p.close();
-      }
-    });
+// Chrome and Safari's engine (WebKit), each at the owner's laptop widths and a 390 px phone. Screenshots are named by
+// engine, so the before/after shots attached to the ticket are told apart.
+const engines: Array<{ name: "chrome" | "webkit"; browser: Browser | null }> = [
+  { name: "chrome", browser },
+  { name: "webkit", browser: webkit },
+];
 
-    it(`${d.name}: on a 2.x runner the card says nothing about reading low`, async () => {
-      const p = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
-      try {
-        await p.setContent(page(complete), { waitUntil: "load" });
-        const got = await p.evaluate(read);
-        expect(got.lineText).toBeNull();
-        expect(got.text).not.toContain("read low");
-        expect(got.overflow).toBeLessThanOrEqual(1);
-      } finally {
-        await p.close();
-      }
-    });
-  }
-});
+for (const { name: engine, browser: b } of engines) {
+  describe.skipIf(!b)(`funding card's low-run small print in ${engine} (BOS-3540)`, () => {
+    for (const d of devices) {
+      it(`${d.name}: OpenCode runs on a 1.x runner say they read low, inside the card, never off its edge`, async () => {
+        const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await p.setContent(page(incomplete), { waitUntil: "load" });
+          const got = await p.evaluate(read);
+          expect(got.lineText).toContain("read low");
+          expect(got.lineText).toMatch(/can't be corrected/);
+          expect(got.lineVisible).toBe(true);
+          expect(got.inside).toBe(true);
+          expect(got.height).toBeGreaterThan(0);
+          expect(got.overflow).toBeLessThanOrEqual(1);
+          const path = await shotPath(`${engine}-${d.name}`);
+          if (path) await p.screenshot({ path, fullPage: true });
+        } finally {
+          await p.close();
+        }
+      });
+
+      it(`${d.name}: on a 2.x runner the card says nothing about reading low`, async () => {
+        const p = await b!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await p.setContent(page(complete), { waitUntil: "load" });
+          const got = await p.evaluate(read);
+          expect(got.lineText).toBeNull();
+          expect(got.text).not.toContain("read low");
+          expect(got.overflow).toBeLessThanOrEqual(1);
+        } finally {
+          await p.close();
+        }
+      });
+    }
+  });
+}
