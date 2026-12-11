@@ -141,7 +141,7 @@ function StateWaitsSection({ w }: { w: StateWaits }) {
       <details>
         <summary>What the rows mean</summary>
         <p className="muted" style={{ fontSize: 14 }}>
-          <strong>Being checked</strong> is time in Review before its reviews opened (waiting for or running the quick check, or a check that failed). <strong>In review</strong> runs until the last reviewer approved. <strong>Merging</strong> is from then until the ticket was done (the merge line and its checks). <strong>Middle</strong> and <strong>slow (1 in 10)</strong> times count only the tickets that spent time in that state. <strong>Share</strong> is that state's part of all the time. Time parked in Ready or Backlog after the start is not counted.
+          <strong>Being checked</strong> is time in Review before its reviews opened (waiting for or running the quick check, or a check that failed). <strong>In review</strong> runs until the last reviewer approved. <strong>Merging</strong> is from then until the ticket was done (the merge queue and its checks). <strong>Middle</strong> and <strong>slow (1 in 10)</strong> times count only the tickets that spent time in that state. <strong>Share</strong> is that state's part of all the time. Time parked in Ready or Backlog after the start is not counted.
         </p>
       </details>
       {w.timed ? (

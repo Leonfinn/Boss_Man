@@ -754,7 +754,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
         )}
         {t.outcome === "cancelled" && <span className="tag">Cancelled</span>}
         {t.urgent && t.systemState !== "done" && (
-          <span className={`tag ${t.urgentByOwner ? "red" : "blue"}`} data-testid="board-priority" title={t.urgentByOwner ? "The owner marked this Priority 1: it goes first everywhere, including the merge line." : "Marked urgent."}>
+          <span className={`tag ${t.urgentByOwner ? "red" : "blue"}`} data-testid="board-priority" title={t.urgentByOwner ? "The owner marked this Priority 1: it goes first everywhere, including the merge queue." : "Marked urgent."}>
             {t.urgentByOwner ? "Priority 1" : "Urgent"}
           </span>
         )}
