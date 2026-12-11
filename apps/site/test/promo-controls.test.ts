@@ -146,13 +146,24 @@ describeInBrowsers("Home page promo video and roadmap picture, drawn and driven 
       const state = () =>
         page.evaluate(() => {
           const loop = document.querySelector(".promo-loop") as HTMLVideoElement;
+          const still = document.querySelector(".promo-still") as HTMLImageElement | null;
           const pause = document.querySelector(".promo-pause") as HTMLButtonElement;
           const text = pause.querySelector(".promo-pause-text") as HTMLElement | null;
           const rect = pause.getBoundingClientRect();
           const cs = getComputedStyle(pause);
+          // Drawn boxes, not the hidden attribute: the ticket's bug was a poster that was never hidden yet still
+          // passed because the test read .hidden. What matters is what is painted — the loop shows, the still does not.
+          const drawn = (el: Element | null) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            const s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+          };
           return {
             hidden: loop.hidden,
             role: loop.getAttribute("role"),
+            loopDrawn: drawn(loop),
+            stillDrawn: drawn(still),
             pauseHidden: pause.hidden,
             buttonHiddenAttr: pause.hasAttribute("hidden"),
             // Drawn: the control is really on screen (a real box, not hidden or collapsed), so it can be seen and pressed.
@@ -174,6 +185,11 @@ describeInBrowsers("Home page promo video and roadmap picture, drawn and driven 
       expect(s.pauseHidden).toBe(false);
       expect(s.buttonHiddenAttr).toBe(false);
       expect(s.pauseDrawn, "the Pause/Play control draws a box").toBe(true);
+      // What is painted: the loop draws a box and the still poster underneath it does not. A poster that was never
+      // hidden would draw over the loop here — the fault attribute-only tests missed (BOS-4146; the [hidden] fix is
+      // BOS-4135's, not this ticket's).
+      expect(s.loopDrawn, "the loop draws a box").toBe(true);
+      expect(s.stillDrawn, "the still poster is not drawn over the loop").toBe(false);
       expect(s.pressed).toBeNull();
       const expectAgrees = (st: typeof s) => {
         if (st.loopPaused) {
