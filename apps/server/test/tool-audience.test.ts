@@ -110,10 +110,23 @@ async function setup() {
     clients.push(c);
     return c;
   };
-  return { db, ceo, dev, pm, boss, mcp };
+  return { db, ceo, dev, pm, boss, mcp, hire };
 }
 
-const RETRO_TOOLS = ["save_retro", "propose_workflow_change", "workflow_scorecard"];
+type JsonSchema = { type?: string; enum?: unknown[]; properties?: Record<string, JsonSchema>; required?: string[]; items?: JsonSchema; anyOf?: JsonSchema[]; format?: string };
+function sampleValue(s: JsonSchema | undefined): unknown {
+  if (!s) return "x";
+  if (s.enum?.length) return s.enum[0];
+  if (s.anyOf?.length) return sampleValue(s.anyOf[0]);
+  if (s.type === "number" || s.type === "integer") return 1;
+  if (s.type === "boolean") return false;
+  if (s.type === "array") return [];
+  if (s.type === "object") return minimalArgs(s);
+  return s.format === "uuid" ? randomUUID() : "x";
+}
+const minimalArgs = (s: JsonSchema | undefined): Record<string, unknown> => Object.fromEntries((s?.required ?? []).map((k) => [k, sampleValue(s?.properties?.[k])]));
+
+const RETRO_TOOLS =["save_retro", "propose_workflow_change", "workflow_scorecard"];
 const chars = (tools: Array<{ name: string; description?: string; inputSchema: unknown }>) => JSON.stringify(tools).length;
 
 describe("the real server offers each caller its own list (a ticket run)", () => {
@@ -137,6 +150,39 @@ describe("the real server offers each caller its own list (a ticket run)", () =>
     const dev = (await (await c.mcp(c.dev.id)).listTools()).tools;
     expect(chars(ceo) - chars(dev)).toBeGreaterThanOrEqual(chars(ceo.filter((t) => TOOL_AUDIENCE[t.name])));
     expect(dev.length).toBe(ceo.length - Object.keys(TOOL_AUDIENCE).length - 1);
+  });
+
+  it("offers each role (CEO, manager, product manager, developer, reviewer, researcher, writer) exactly the tools the table gives it, and no handler refuses one it is offered", async () => {
+    const c = await setup();
+    const reviewer = await c.hire("Jane", "security-reviewer");
+    const researcher = await c.hire("Rhea", "researcher");
+    const writer = await c.hire("Wren", "writer");
+    const roles: Array<[string, string, ToolCaller]> = [
+      ["CEO", c.ceo.id, { role: "ceo", template: null }],
+      ["manager", c.boss.id, { role: "manager", template: "engineer" }],
+      ["product manager", c.pm.id, { role: "worker", template: "product-manager" }],
+      ["developer", c.dev.id, { role: "worker", template: "engineer" }],
+      ["reviewer", reviewer.id, { role: "worker", template: "security-reviewer" }],
+      ["researcher", researcher.id, { role: "worker", template: "researcher" }],
+      ["writer", writer.id, { role: "worker", template: "writer" }],
+    ];
+    // Arguments that pass each tool's own input check (its required fields, filled by type), so the call reaches the handler's role check.
+    const schemas = new Map((await (await c.mcp(c.ceo.id)).listTools()).tools.map((t) => [t.name, t.inputSchema as JsonSchema]));
+    for (const [label, id, who] of roles) {
+      const client = await c.mcp(id);
+      const listed = (await client.listTools()).tools.map((t) => t.name);
+      for (const name of Object.keys(TOOL_AUDIENCE)) {
+        // The list: offered exactly when the table says so.
+        expect(listed.includes(name), `${name} in the ${label}'s list`).toBe(mayUseTool(name, who));
+        // The call: a tool it is offered is never answered with a role refusal (no handler refuses what the table offers); one it is not offered
+        // gets the table's refusal. The empty arguments may fail the tool's own input check, which is neither.
+        const r = (await client.callTool({ name, arguments: minimalArgs(schemas.get(name)) })) as { content: Array<{ text: string }> };
+        const said = r.content.map((x) => x.text).join("\n");
+        if (mayUseTool(name, who)) expect(said, `${name} called by the ${label}`).not.toContain(TOOL_AUDIENCE[name]!.refusal);
+        // The SDK checks a call's arguments before the handler, so a tool not offered answers the table's refusal, or an input error when the arguments are bad.
+        else expect(said === TOOL_AUDIENCE[name]!.refusal || said.includes("Input validation error"), `${name} called by the ${label}: ${said}`).toBe(true);
+      }
+    }
   });
 
   it("answers a developer's call to a tool it isn't offered with the table's words", async () => {
