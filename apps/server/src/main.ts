@@ -16,7 +16,7 @@ import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
 import { runCostRepairOnce } from "./services/cost-repair.js";
-import { repriceUnpricedRunsOnce } from "./services/cost-check.js";
+import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { linkUnpaidDefaultAgentsOnce } from "./services/agents.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
@@ -235,6 +235,12 @@ leader.onPromote(async () => {
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
   void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+  // BOS-3970: every start, cost any run still marked unpriced whose booked source now prices its model (a run BOS-3609/
+  // BOS-3920 moved to the Ollama account), with no once-guard so moved rows keep being priced. Cheap: it reads only runs
+  // still marked unpriced. Runs after the one-time source repair so a run it moves is costed on the same start.
+  void repriceRunsOnSourceChange(db)
+    .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
+    .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

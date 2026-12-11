@@ -4,9 +4,11 @@
  * history. "Growing" is: on 3 passes in a row the length is higher than it was 3 passes before, and the oldest waiting check
  * has waited over 60 minutes. Whatever the slots are doing: on 17 Nov every slot was busy and the queue still reached 50.
  */
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { checkJobs, settings } from "../db/schema.js";
+import { checkJobs, projects, settings } from "../db/schema.js";
+import { checkQueue } from "./check-queue.js";
+import { trainView } from "./merge-train.js";
 
 export const QUEUE_READINGS_KEY = (companyId: string) => `queue_readings:${companyId}`;
 export const QUEUE_READINGS_KEPT = 6;
@@ -29,13 +31,48 @@ export async function readings(db: Db, companyId: string): Promise<QueueReading[
   return Array.isArray(v) ? (v as QueueReading[]).filter((x) => x && typeof x.at === "string" && typeof x.len === "number") : [];
 }
 
-/** How many checks of the company wait in the queue (state queued) and since when the oldest has waited. */
+/**
+ * How many servable checks of the company wait in the queue (state queued) and since when the oldest has waited.
+ * Excludes merge jobs that no check machine can currently claim, matching checkQueue.serving(): non-fixesMain merges held by a
+ * red main, and (while the merge train is on) non-fixesMain merges withheld while waiting for a merge-train seat (BOS-1504, BOS-4088).
+ */
 export async function queueNow(db: Db, companyId: string): Promise<{ len: number; oldestQueuedAt: Date | null }> {
-  const [r] = await db
-    .select({ n: sql<number>`count(*)::int`, oldest: sql<Date | string | null>`min(${checkJobs.queuedAt})` })
+  const queued = await db
+    .select({
+      projectId: checkJobs.projectId,
+      ticketId: checkJobs.ticketId,
+      kind: checkJobs.kind,
+      fixesMain: checkJobs.fixesMain,
+      queuedAt: checkJobs.queuedAt,
+      mainState: projects.mainState,
+    })
     .from(checkJobs)
+    .leftJoin(projects, eq(projects.id, checkJobs.projectId))
     .where(and(eq(checkJobs.companyId, companyId), eq(checkJobs.state, "queued")));
-  return { len: Number(r?.n ?? 0), oldestQueuedAt: r?.oldest ? new Date(r.oldest) : null };
+
+  const mayBeTrainHeld = queued.some((j) => j.kind === "merge" && !j.fixesMain && j.mainState !== "red");
+  // not state: per-call cache of project train views for this queue snapshot.
+  const views = new Map<string, ReturnType<typeof trainView>>();
+  if (mayBeTrainHeld && (await checkQueue(db).train())) {
+    for (const j of queued) {
+      if (j.kind === "merge" && !j.fixesMain && j.mainState !== "red" && !views.has(j.projectId)) {
+        views.set(j.projectId, trainView(j.projectId));
+      }
+    }
+  }
+
+  let len = 0;
+  let oldestQueuedAt: Date | null = null;
+  for (const j of queued) {
+    if (j.kind === "merge" && !j.fixesMain) {
+      if (j.mainState === "red") continue;
+      if (views.get(j.projectId)?.withheld(j.ticketId)) continue;
+    }
+    len++;
+    const at = j.queuedAt instanceof Date ? j.queuedAt : new Date(j.queuedAt);
+    if (!oldestQueuedAt || at.getTime() < oldestQueuedAt.getTime()) oldestQueuedAt = at;
+  }
+  return { len, oldestQueuedAt };
 }
 
 /** One ledger pass's reading: appended and kept (last 6). Returns the readings now stored and the live facts. */
