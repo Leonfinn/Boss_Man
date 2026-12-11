@@ -9,6 +9,7 @@ import { activity, agents, decisions, projects, settings, ticketMessages, ticket
 import { issueRunToken } from "../src/mcp.js";
 import { areaOf, errorLines, knownRedOnly, latestPublishFailure, mainCiFailures, mainCiService, namedFiles, NEVER_WEAKEN, redScope, type OpenFailure } from "../src/services/main-ci.js";
 import { GitHostError, stepLogSlice, type CompareDetail, type WorkflowJob, type WorkflowRun } from "../src/services/git-hosts.js";
+import { daysFromToday } from "./helpers/today.js";
 
 const sha = (c: string) => c.repeat(40);
 const run = (id: number, conclusion: string | null, head: string, extra: Partial<WorkflowRun> = {}): WorkflowRun => ({
@@ -850,24 +851,26 @@ describe("the main-CI watcher", () => {
   });
 
   describe("BOS-4159: Release and Publish images routing, waiting-ticket alerts, step-only logs, cancelled Release record, and Publish preflight", () => {
+    const day = daysFromToday(0);
+    const earlierDay = daysFromToday(-15);
     const run12Log = [
-      "2026-12-11T10:15:01.1000000Z ##[group]Run check-workflows",
-      '2026-12-11T10:15:01.1010000Z echo "::error title=Main\'s workflow files changed during this run::$(tr \'\\n\' \' \' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged."',
-      "2026-12-11T10:15:01.1020000Z shell: /usr/bin/bash -e {0}",
-      "2026-12-11T10:15:01.1030000Z ##[endgroup]",
-      "2026-12-11T10:15:02.0000000Z workflows match",
-      "2026-12-11T10:25:10.0500000Z ##[group]Run cosign sign-blob",
-      "2026-12-11T10:25:10.0510000Z cosign sign-blob --yes release.json",
-      "2026-12-11T10:25:10.0520000Z shell: /usr/bin/bash -e {0}",
-      "2026-12-11T10:25:10.0530000Z ##[endgroup]",
-      "2026-12-11T10:25:11.1234567Z Generating ephemeral keys...",
-      '2026-12-11T10:29:00.5000000Z Error: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)',
-      '2026-12-11T10:29:00.5010000Z main.go:74: error during command execution: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)',
-      "2026-12-11T10:29:00.5050000Z ##[error]Process completed with exit code 1.",
-      "2026-12-11T10:29:01.1000000Z Post job cleanup.",
-      "2026-12-11T10:29:01.2000000Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path",
-      "2026-12-11T10:29:02.0000000Z Cleaning up orphan processes",
-      "2026-12-11T10:29:02.1000000Z warning: Node.js 20 is deprecated.",
+      `${day}T10:15:01.1000000Z ##[group]Run check-workflows`,
+      `${day}T10:15:01.1010000Z echo "::error title=Main's workflow files changed during this run::$(tr '\\n' ' ' < "$RUNNER_TEMP/err" | cut -c1-600) Nothing was tagged."`,
+      `${day}T10:15:01.1020000Z shell: /usr/bin/bash -e {0}`,
+      `${day}T10:15:01.1030000Z ##[endgroup]`,
+      `${day}T10:15:02.0000000Z workflows match`,
+      `${day}T10:25:10.0500000Z ##[group]Run cosign sign-blob`,
+      `${day}T10:25:10.0510000Z cosign sign-blob --yes release.json`,
+      `${day}T10:25:10.0520000Z shell: /usr/bin/bash -e {0}`,
+      `${day}T10:25:10.0530000Z ##[endgroup]`,
+      `${day}T10:25:11.1234567Z Generating ephemeral keys...`,
+      `${day}T10:29:00.5000000Z Error: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)`,
+      `${day}T10:29:00.5010000Z main.go:74: error during command execution: signing release.json: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)`,
+      `${day}T10:29:00.5050000Z ##[error]Process completed with exit code 1.`,
+      `${day}T10:29:01.1000000Z Post job cleanup.`,
+      `${day}T10:29:01.2000000Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path`,
+      `${day}T10:29:02.0000000Z Cleaning up orphan processes`,
+      `${day}T10:29:02.1000000Z warning: Node.js 20 is deprecated.`,
     ].join("\n");
 
     it("routes a failed Release or Publish images run (run #12 shape) to the Release Manager (or CEO when none), not main's newest merger", async () => {
@@ -897,16 +900,16 @@ describe("the main-CI watcher", () => {
           name: "Release",
           event: "workflow_dispatch",
           path: ".github/workflows/release.yml",
-          createdAt: "2026-12-11T10:10:15Z",
-          updatedAt: "2026-12-11T10:29:05Z",
+          createdAt: `${day}T10:10:15Z`,
+          updatedAt: `${day}T10:29:05Z`,
         }),
         run(48750000001, "failure", head, {
           runNumber: 88,
           name: "Publish images",
           event: "workflow_run",
           path: ".github/workflows/publish.yml",
-          createdAt: "2026-12-11T07:58:00Z",
-          updatedAt: "2026-12-11T08:05:00Z",
+          createdAt: `${day}T07:58:00Z`,
+          updatedAt: `${day}T08:05:00Z`,
         }),
       ];
       c.gh.jobs[48761067105] = [{
@@ -916,8 +919,8 @@ describe("the main-CI watcher", () => {
         conclusion: "failure",
         url: "https://github.com/leon/site/actions/runs/48761067105/job/149905521957",
         steps: [
-          { number: 1, name: "Check workflow files", status: "completed", conclusion: "success", startedAt: "2026-12-11T10:15:01Z", completedAt: "2026-12-11T10:15:02Z" },
-          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: "2026-12-11T10:25:10Z", completedAt: "2026-12-11T10:29:00Z" },
+          { number: 1, name: "Check workflow files", status: "completed", conclusion: "success", startedAt: `${day}T10:15:01Z`, completedAt: `${day}T10:15:02Z` },
+          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` },
         ],
       }];
       c.gh.jobs[48750000001] = [job("build-and-push", [["Sign image", "failure"]])];
@@ -1008,8 +1011,8 @@ describe("the main-CI watcher", () => {
           name: "Release",
           event: "workflow_dispatch",
           path: ".github/workflows/release.yml",
-          createdAt: "2026-12-11T10:10:15Z",
-          updatedAt: "2026-12-11T10:29:05Z",
+          createdAt: `${day}T10:10:15Z`,
+          updatedAt: `${day}T10:29:05Z`,
         }),
       ];
       c.gh.jobs[48761067105] = [{
@@ -1019,7 +1022,7 @@ describe("the main-CI watcher", () => {
         conclusion: "failure",
         url: "https://github.com/leon/site/actions/runs/48761067105/job/149905521957",
         steps: [
-          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: "2026-12-11T10:25:10Z", completedAt: "2026-12-11T10:29:00Z" },
+          { number: 13, name: "Write release.json from what the registries now hold, and sign it", status: "completed", conclusion: "failure", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` },
         ],
       }];
       c.gh.log = run12Log;
@@ -1048,8 +1051,8 @@ describe("the main-CI watcher", () => {
       // Case 1: no press ticket open -> lands on the Release Manager's queue (even if superseded by a newer run).
       const commit5 = sha("a");
       c.gh.runs = [
-        run(506, "success", sha("b"), { runNumber: 6, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: "2026-11-26T12:00:00Z", updatedAt: "2026-11-26T12:10:00Z" }),
-        run(505, "cancelled", commit5, { runNumber: 5, displayTitle: "Release 0.1.0-beta.3", name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: "2026-11-26T11:00:00Z", updatedAt: "2026-11-26T11:05:00Z" }),
+        run(506, "success", sha("b"), { runNumber: 6, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${earlierDay}T12:00:00Z`, updatedAt: `${earlierDay}T12:10:00Z` }),
+        run(505, "cancelled", commit5, { runNumber: 5, displayTitle: "Release 0.1.0-beta.3", name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${earlierDay}T11:00:00Z`, updatedAt: `${earlierDay}T11:05:00Z` }),
       ];
       c.gh.jobs[505] = [{ ...job("release", [["Prepare", "cancelled"]]), conclusion: "cancelled" }];
       c.gh.jobs[506] = [job("release", [["Publish", "success"]])];
@@ -1061,7 +1064,7 @@ describe("the main-CI watcher", () => {
       expect(cancelTickets).toHaveLength(1);
       expect(cancelTickets[0]!.assigneeAgentId).toBe(rm!.id);
       expect(cancelTickets[0]!.body).toContain("run #5");
-      expect(cancelTickets[0]!.body).toContain("2026-11-26T11:00:00Z");
+      expect(cancelTickets[0]!.body).toContain(`${earlierDay}T11:00:00Z`);
       expect(cancelTickets[0]!.body).toContain("version 0.1.0-beta.3");
       expect(cancelTickets[0]!.body).toContain(`commit ${commit5.slice(0, 8)}`);
 
@@ -1084,12 +1087,12 @@ describe("the main-CI watcher", () => {
         ownerMustDo: true,
       });
       const commit7 = sha("c");
-      c.gh.runs.unshift(run(507, "cancelled", commit7, { runNumber: 7, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: "2026-12-11T09:00:00Z", updatedAt: "2026-12-11T09:02:00Z" }));
+      c.gh.runs.unshift(run(507, "cancelled", commit7, { runNumber: 7, name: "Release", event: "workflow_dispatch", path: ".github/workflows/release.yml", createdAt: `${day}T09:00:00Z`, updatedAt: `${day}T09:02:00Z` }));
       c.gh.jobs[507] = [{ ...job("release", [["Prepare", "cancelled"]]), conclusion: "cancelled" }];
 
       await c.service.run();
       const notes = await c.notesOn(pressTicket!.id);
-      expect(notes.some((n) => n.includes("run #7") && n.includes("2026-12-11T09:00:00Z") && n.includes("version 0.1.0-beta.5") && n.includes(`commit ${commit7.slice(0, 8)}`))).toBe(true);
+      expect(notes.some((n) => n.includes("run #7") && n.includes(`${day}T09:00:00Z`) && n.includes("version 0.1.0-beta.5") && n.includes(`commit ${commit7.slice(0, 8)}`))).toBe(true);
     });
 
     it("shows the 11 Dec 07:58 Publish images failure and its failing step before a Release card is raised via raise_decision", async () => {
@@ -1109,8 +1112,8 @@ describe("the main-CI watcher", () => {
           name: "Publish images",
           event: "workflow_run",
           path: ".github/workflows/publish.yml",
-          createdAt: "2026-12-11T07:58:00Z",
-          updatedAt: "2026-12-11T08:05:00Z",
+          createdAt: `${day}T07:58:00Z`,
+          updatedAt: `${day}T08:05:00Z`,
         }),
       ];
       c.gh.jobs[48750000001] = [job("build-and-push", [["Sign image", "failure"]])];
@@ -1119,7 +1122,7 @@ describe("the main-CI watcher", () => {
       await c.service.run();
       const pubFail = await latestPublishFailure(c.db, c.company.id, c.project.id);
       expect(pubFail).not.toBeNull();
-      expect(pubFail!.createdAt).toBe("2026-12-11T07:58:00Z");
+      expect(pubFail!.createdAt).toBe(`${day}T07:58:00Z`);
       expect(pubFail!.failedSteps).toEqual([{ job: "build-and-push", step: "Sign image" }]);
 
       const base = `127.0.0.1:${(c.app.server.address() as { port: number }).port}`;
@@ -1138,7 +1141,7 @@ describe("the main-CI watcher", () => {
           minutes: 2,
           ownerMustDo: true,
           steps: [
-            'Open https://github.com/leon/site/actions/workflows/release.yml — you should see "leon/site" listed; start the workflow on branch main with version 0.1.0-beta.5 (not yet confirmed; not seen: https://docs.github.com/en/actions/managing-workflow-runs/manually-running-a-workflow, 2026-12-11)',
+            `Open https://github.com/leon/site/actions/workflows/release.yml — you should see "leon/site" listed; start the workflow on branch main with version 0.1.0-beta.5 (not yet confirmed; not seen: https://docs.github.com/en/actions/managing-workflow-runs/manually-running-a-workflow, ${daysFromToday(0)})`,
           ],
         };
         // First call without stillNeeded is refused and shows the 07:58 Publish images failure and its failing step.
@@ -1146,7 +1149,7 @@ describe("the main-CI watcher", () => {
         const refusedText = ((refused as { content: Array<{ text: string }> }).content[0]?.text ?? "");
         expect((refused as { isError?: boolean }).isError).toBe(true);
         expect(refusedText).toContain("Publish images");
-        expect(refusedText).toContain("2026-12-11T07:58:00Z");
+        expect(refusedText).toContain(`${day}T07:58:00Z`);
         expect(refusedText).toContain("build-and-push → Sign image");
         expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toHaveLength(0);
 
@@ -1164,8 +1167,8 @@ describe("the main-CI watcher", () => {
           name: "Publish images",
           event: "workflow_run",
           path: ".github/workflows/publish.yml",
-          createdAt: "2026-12-11T09:15:00Z",
-          updatedAt: "2026-12-11T09:20:00Z",
+          createdAt: `${day}T09:15:00Z`,
+          updatedAt: `${day}T09:20:00Z`,
         }));
         await c.service.run();
         expect(await latestPublishFailure(c.db, c.company.id, c.project.id)).toBeNull();
@@ -1180,7 +1183,7 @@ describe("the main-CI watcher", () => {
     });
 
     it("stepLogSlice strips earlier step script echoes and post-job cleanup lines", () => {
-      const sliced = stepLogSlice(run12Log, { name: "Write release.json from what the registries now hold, and sign it", startedAt: "2026-12-11T10:25:10Z", completedAt: "2026-12-11T10:29:00Z" });
+      const sliced = stepLogSlice(run12Log, { name: "Write release.json from what the registries now hold, and sign it", startedAt: `${day}T10:25:10Z`, completedAt: `${day}T10:29:00Z` });
       expect(sliced.isolated).toBe(true);
       expect(sliced.text).toContain("giving up after 4 attempt(s)");
       expect(sliced.text).not.toContain("Main's workflow files changed");
