@@ -140,9 +140,9 @@ export type WakeKindRow = {
   choice: WakeModelChoice | null;
   /** Ended runs of this kind in the last 7 days. */
   runs: number;
-  /** Runs whose only change was a note (a ticket reply, a chat answer, a state note): they only looked. */
+  /** Runs that changed nothing or only posted a note (a ticket reply or a chat answer): they only looked (BOS-3705). */
   lookOnly: number;
-  /** lookOnly over the runs with a reading; null when none has one. */
+  /** lookOnly over the runs with a reading; null when none has one. The record's own look-only share, so the panel and BOS-3705 agree. */
   lookOnlyShare: number | null;
   /** Cost of this kind's runs in the last 7 days, in millionths of a dollar. */
   costMicros: number;
@@ -161,7 +161,9 @@ export async function wakeModelOverview(db: Db, companyId: string, from: Date, t
   for (const line of summary) {
     const a = agg.get(line.reason) ?? { runs: 0, lookOnly: 0, read: 0, costMicros: 0 };
     a.runs += line.runs;
-    a.lookOnly += line.lookOnly;
+    // The record's look-only runs are those that changed nothing or only posted a note (changedNothing); lookOnly (only a
+    // note) is a subset. Use changedNothing so the panel's share is the same number BOS-3705 reports and rules on.
+    a.lookOnly += line.changedNothing;
     a.read += line.changed + line.changedNothing;
     a.costMicros += line.costMicros;
     agg.set(line.reason, a);

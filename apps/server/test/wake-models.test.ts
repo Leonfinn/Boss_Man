@@ -125,18 +125,24 @@ describe("a model per wake kind (BOS-3726)", () => {
 
   it("the setting lists each wake kind with its look-only share and cost over 7 days", async () => {
     ctx = await setup();
-    // Two ended runs of one kind: one only posted a note (look-only), one moved the ticket (work).
+    // Two ended runs of one kind: one only looked (changed nothing or only a note), one did real work (a commit). The
+    // share is the record's own look-only share (changedNothing over read), so it must read 50% here.
     const t = await readyTicket(ctx);
     for (let i = 0; i < 2; i++) {
       await ctx.scheduler.wake({ agentId: ctx.worker.id, ticketId: t.id, reason: "check due" });
       await ctx.tick();
+      // Run 0 only posted a note (look-only); run 1 committed on the ticket's branch (real work).
+      if (i === 1) await ctx.db.update(tickets).set({ progressHead: "abc123", progressAt: new Date() }).where(eq(tickets.id, t.id));
       await ctx.endRun(ctx.commands[i]!.runId);
     }
-    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; runs: number; lookOnly: number; lookOnlyShare: number | null; costMicros: number }> };
+    const view = (await ctx.req("GET", `/api/companies/${ctx.company.id}/wake-models`)).json() as { kinds: Array<{ reason: string; runs: number; lookOnly: number; lookOnlyShare: number | null; costMicros: number; looksLikeLookOnly: boolean }> };
     const due = view.kinds.find((k) => k.reason === "check due")!;
     expect(due.runs).toBe(2);
     expect(due.costMicros).toBeGreaterThanOrEqual(0);
-    expect(due.lookOnly).toBeGreaterThanOrEqual(0);
+    // One of the two only looked: the record's share is 0.5, and two runs are far too few to call it a look-only kind.
+    expect(due.lookOnly).toBe(1);
+    expect(due.lookOnlyShare).toBe(0.5);
+    expect(due.looksLikeLookOnly).toBe(false);
     // A kind with no runs is still listed (so it can be set before it has history).
     expect(view.kinds.some((k) => k.runs === 0)).toBe(true);
   });
