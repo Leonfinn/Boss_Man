@@ -657,6 +657,26 @@ describe("seat-no-check: a back seat whose own check/CI ended while a seat ahead
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
 
+  it("after a restart, the clock applies again when the stored seat ahead's wait ends partway through", async () => {
+    const head = await ctx.ticket("Head change");
+    const back = await ctx.ticket("Back change");
+    await waitStarted(back, 40);
+    await waitEnded(back, 2); // the back seat's own GitHub CI ended before the row starts, so the row is not met by it
+    const ledger = ledgerWithSeats([head, back]);
+    await ledger.pass(); // 14:00: a row starts for the back seat, with the seat ahead stored on it
+    expect((await rows()).filter((r) => r.subject === back.id)).toHaveLength(1);
+    // The seat ahead takes up its own GitHub wait after the row started, and the server restarts before the next pass.
+    await lineEvent(ctx.db, { id: head.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, new Date(clock.getTime() + 1 * MIN));
+    await ctx.restart();
+    ctx.advance(2); // 14:02
+    // Its wait ends with no new check and no landing, so nothing ahead works now and the stored row's clock applies again.
+    await waitEnded(head, 0); // 14:02
+    ctx.advance(2); // 14:04, past the row's 3-minute deadline (14:03)
+    await ledgerWithSeats([]).pass(); // the train's memory is empty after the restart; the row and its stored seat ahead are all it has
+    const cards = (await ctx.faultCards("seat-no-check")).filter((c) => (c.context as { fault: { key: string } }).fault.key === `seat-no-check:${back.id}`);
+    expect(cards).toHaveLength(1);
+  });
+
   it("still fires within 3 minutes once no seat ahead waits or runs: the wait has nothing ahead to explain it", async () => {
     const head = await ctx.ticket("Head change");
     await waitStarted(head, 40);

@@ -174,7 +174,8 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "its check passed and it waits to land behind a running check";
       // BOS-3990: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own check or
       // GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row when its
-      // clock started, so a restart keeps them; an old row has none, and then nothing ahead explains it.
+      // clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through to the
+      // fault exactly as it did before this change, so an in-flight row from the old code is never quietly excused.
       const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
       if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // Between checks (prepare, a restack) the merge line writes its own rows: a seated member that moved since the seat was
