@@ -72,7 +72,7 @@ hostname -I
 It prints one or more addresses; use the first (usually `192.168.…` or `10.…`; the `172.…` ones belong to Docker). Then paste this one command. It finds the newest release (pre-releases included) and runs the `install-images.sh` file that release published:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash
 ```
 
 It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo` or source code. It makes `~/boss-man`, downloads `docker-compose.images.yml` and `images.env` from the release (and checks their signatures when `cosign` is installed; it says so when it is not), asks one question (the address the web page listens on: the address from above, or Enter for `127.0.0.1`, this machine only), writes `BOSSMAN_BIND` into `images.env` (with `BOSSMAN_INSECURE_COOKIES=1` when it is not `127.0.0.1`: login over plain `http://` on your own network; keep the port off the internet), makes the keys (section 3, step 1), starts the stack (step 3) and waits until `/api/health` answers, up to 15 minutes. It ends by printing the link to open and the command that copies the two keys to a file (see "Back up two volumes").
@@ -80,7 +80,7 @@ It needs only Docker with Compose, `curl` and `bash`: no `openssl`, `git`, `sudo
 For an unattended run, give the address after `bash -s --`; the command below fills in this machine's own address (the first one `hostname -I` prints), so it can be pasted as it is (BOS-4137: it used to show a `<host-ip>` placeholder, which a shell reads as a redirect). A machine without `hostname -I` uses the plain command above, or types an address after `--host`. With no `--host` and no terminal to ask on, the command stops at once with a sentence saying how to give it, before it makes the folder or downloads anything, so nothing is left half-installed. Use `127.0.0.1` for this machine only, or `0.0.0.0` for every address:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
 ```
 
 The other options are `--port <port>` (default 3100), `--dir <folder>` (default `~/boss-man`), `--version <x.y.z>` (a release other than the newest) and `--yes` (ask nothing and, with no `--host`, listen on `127.0.0.1`). `BOSSMAN_DOCKER_SOCK=<path>` in front of `bash` is for a Docker whose socket is not `/var/run/docker.sock`; it is written into `images.env`.
@@ -359,7 +359,7 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir /mnt/<your pool>/boss-man
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir /mnt/<your pool>/boss-man
 ```
 
 The website's guide gives the same command with the folder named from where you stand, so it never needs the path typed out: `cd /mnt && ls` lists your pools; go into one:
@@ -371,7 +371,7 @@ cd <your pool>
 Then:
 
 ```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
 ```
 
 `/mnt` holds your pools. The command notices a TrueNAS shell, has **no default folder** (the home folder is on the boot disk), and refuses a folder that is not inside a pool that exists (a pool's top, a typo in the pool's name, a folder made straight in `/mnt`, a hidden folder) or is TrueNAS's own `.ix-apps` folder, before it makes anything. With no `--dir` it asks on a terminal, or stops and says how to give it (`--yes` never asks, so with it `--dir` is required). Add `--host <address>` after `--dir` to skip the address question. If Docker does not answer, it says to choose the apps pool. The compose file does not assume TrueNAS: it uses Docker volumes, which TrueNAS's Docker keeps in its own storage pool (the folder holds only the two release files and `images.env`). For backups, snapshots and the self-update helper, the fuller worked example is [docs/06-install-truenas.md](06-install-truenas.md), which builds on the NAS. This route has not been run on a real TrueNAS machine (5 Dec 2026): the script is tested with a fake Docker and a pretend pool folder only. If TrueNAS's shell turns out not to run it, "Do it by hand" (section 1, "On TrueNAS, make it on a dataset instead") is the fallback.

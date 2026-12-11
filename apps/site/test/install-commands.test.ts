@@ -183,7 +183,9 @@ describe("no known value is left as a placeholder, and no command is changed by 
     it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
       const bad = installLines(text).flatMap((l) => [
         ...(/--host\s+<|--host\s+\$\{?[A-Za-z_]/.test(l) ? [`${file}: "--host" is followed by a placeholder or a variable the reader has not set: ${l}`] : []),
-        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so grep -m1 cuts curl off and it prints "curl: (23)": ${l}`]),
+        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so it reads the whole release list: ${l}`]),
+        // BOS-4137: grep -m1 quits on the first match and curl, still writing the 53 KB answer, prints "curl: (23)". Let grep read it all.
+        ...(/grep -m1/.test(l) ? [`${file}: the release lookup uses grep -m1, which cuts curl off and prints "curl: (23)": ${l}`] : []),
       ]);
       expect(bad, bad.join("\n")).toEqual([]);
     });

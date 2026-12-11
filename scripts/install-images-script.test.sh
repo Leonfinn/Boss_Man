@@ -234,7 +234,8 @@ grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-te
 # The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
   grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  grep -qF 'curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1' "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  # BOS-4137: "?per_page=1" so the list is one release long, and grep reads all of it (no -m1) so it cannot cut curl off ("curl: (23)").
+  grep -qF "curl -fsS \"https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1\" | grep '\"tag_name\"' | cut -d '\"' -f 4 | head -n 1)" "$repo_root/$g" || fail "$g's command does not find the newest release first"
 done
 for p in install-on-linux install-on-proxmox; do
   grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"

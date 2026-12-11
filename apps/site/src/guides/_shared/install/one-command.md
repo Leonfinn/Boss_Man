@@ -11,7 +11,7 @@ It prints one or more addresses. Use the first, usually starting `192.168.` or `
 Now paste the command:
 
 ```sh Run on the machine
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash
 ```
 
 It asks one question: the address the web page should listen on. Type the address from above, or press Enter to open Boss Man only in a browser on this machine. The first start downloads the images, so it takes a few minutes. When it ends, it prints the link to open.
@@ -19,7 +19,7 @@ It asks one question: the address the web page should listen on. Type the addres
 To skip the question, use this instead: it fills in this machine's own address for you, so there is nothing to edit. This is also how to run it where there is no terminal to ask on: with no address and no terminal it stops at once, says how to give the address, and has made nothing:
 
 ```sh Run on the machine
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --host "$(hostname -I | cut -d ' ' -f 1)"
 ```
 
 That second command uses the first address `hostname -I` prints. If your machine has no `hostname -I`, or you want another address, use the first command and type the address when it asks. To listen on this machine only, or on every address, change `"$(hostname -I | cut -d ' ' -f 1)"` at the end to `127.0.0.1` or `0.0.0.0`.

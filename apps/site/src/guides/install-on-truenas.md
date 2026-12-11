@@ -113,7 +113,7 @@ cd <your pool>
 Now paste the command. It makes the folder `boss-man` inside the pool you are in:
 
 ```sh Run in the TrueNAS shell
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
+curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"
 ```
 
 It asks one question: the address the web page should listen on. Type the address from above, or press Enter to open Boss Man only in a browser on this machine. The command notices it is on TrueNAS. If the folder is not inside a pool that exists (or is TrueNAS's own `.ix-apps` folder), or Docker is not running, it stops with one sentence saying what to change, before it makes anything. The first start downloads the images, so it takes a few minutes. When it ends, it prints the link to open: carry on with step 9, "Make the owner account".
