@@ -698,7 +698,15 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
     return n ? ticketRef(prefix, n) : null;
   };
-  const waitsFull = blockers.map((b) => `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${b.until ? ` (until ${b.until})` : ""}`).join("; ");
+  // BOS-3636: name the lane the blocker is shown in, in the same words as the Blocked lane's group heading, so a card's
+  // "Waits on BOS-3609 (approved, waiting to merge)" can never read "(in review)" for work that is approved and merging.
+  const blockerLane = (b: (typeof blockers)[number]) =>
+    b.ticketState ? boardLane({ systemState: b.ticketState, reviewStage: b.ticketReviewStage ?? null, waitingOnOwner: b.ticketWaitingOnOwner ?? null }).words : "";
+  const waitsLine = (b: (typeof blockers)[number]) => {
+    const lane = blockerLane(b);
+    return `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${lane ? ` (${lane})` : ""}${b.until ? ` (until ${b.until})` : ""}`;
+  };
+  const waitsFull = blockers.map(waitsLine).join("; ");
   const titleCut = useCut(titleRef, t.title, open);
   const noteCut = useCut(noteRef, noteText, open);
   const waitsCut = useCut(waitsRef, waitsFull, open);
@@ -817,6 +825,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             {blockers.map((b) => (
               <span key={b.ticketId} className="waits-line">
                 <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ? `${refOf(b)} · ` : ""}{b.ticketTitle ?? "a task"}</a>
+                {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 {b.until ? ` (until ${b.until})` : ""}
               </span>
             ))}
@@ -825,12 +834,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span ref={waitsRef} className="note clamp1" title={hover(waitsCut, waitsFull)}>
             Waits on{" "}
             {blockers.length === 1 ? (
-              <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+              <>
+                <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+                {blockerLane(blockers[0]!) ? ` (${blockerLane(blockers[0]!)})` : ""}
+              </>
             ) : (
               blockers.map((b, i) => (
                 <span key={b.ticketId}>
                   {i > 0 && ", "}
                   <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ?? b.ticketTitle ?? "a task"}</a>
+                  {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 </span>
               ))
             )}
