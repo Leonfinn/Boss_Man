@@ -20,7 +20,7 @@ export type WaitLineTicket = {
 };
 
 /** What the ticket still waits on, from the page's links request (only the open ones count, as on the Board). */
-export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; /** BOS-3636: a blocking ticket's Board lane, so the line names it ("approved, waiting to merge"), not its stored state. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string };
+export type WaitLineBlocker = { kind: "ticket" | "engagement" | "decision"; id: string; number?: number | null; ref: string | null; state: string; /** BOS-3636: a blocking ticket's Board lane, so the line names it ("approved, waiting to merge"), not its stored state. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string };
 
 /**
  * BOS-3162: the words for a ticket in Blocked with a date. A repeating job whose date is still ahead is "Parked until 5 Dec"

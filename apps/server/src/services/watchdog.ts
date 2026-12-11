@@ -532,7 +532,8 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     // BOS-3143: a ticket held before review by the same-file hold is held for the tickets whose merge it waits on, not stalled.
     const heldBehind = new Map<string, string[]>();
     for (const r of rows) {
-      if (r.systemState !== "ready" && r.systemState !== "blocked") continue;
+      // BOS-3884: held finished work waits in Review (reviewHeldAt), so no review is open and "no movement in review" is false news too.
+      if (r.systemState !== "ready" && r.systemState !== "blocked" && !(r.systemState === "review" && r.reviewHeldAt)) continue;
       const mine = depRows.filter((d) => d.dep.blockedTicketId === r.id && d.dep.blockerTicketId && !ticketBlockerFinished({ ticketState: d.holderState, mergeCommit: d.holderMergeCommit, until: d.dep.until }));
       if (!mine.length) continue;
       const overlap = await overlapHoldBlockers(db, r.id);

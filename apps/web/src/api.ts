@@ -309,7 +309,7 @@ export type Ticket = {
   nextUp?: boolean;
   /** BOS-2911: in Ready, the tickets that fill the assignee's in-progress limit ("BOS-4"); null when it is not queued behind any. */
   queuedBehind?: string[] | null;
-  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
+  blockedBy: Array<{ ticketId: string | null; until?: "merged" | "done" | null;ticketTitle?: string | null; ticketNumber?: number | null; /** BOS-3106: the blocker's state, for the Blocked lane's "wait on BOS-N (in review)". */ ticketState?: string | null; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the label names the lane ("approved, waiting to merge"), not its stored state. */ ticketReviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; ticketWaitingOnOwner?: boolean | null; engagementId: string | null; decisionId: string | null }>;
   /** BOS-3106: when a blocked ticket may start again (ISO); sent only when set. */
   blockedUntil?: string | null;
   /** BOS-3106: the event a blocked ticket waits for (a WATCH_TRIGGERS name); sent only when set. */
@@ -371,7 +371,9 @@ export type Ticket = {
   /** The merge commit, set once merged; with systemState "blocked" or "in_progress" it puts the card in the "Merged" lane (BOS-1636, BOS-1907, BOS-2965). */
   mergeCommit?: string | null;
   /** In review and not the owner's to act on: still with its reviewers, or approved by all of them and only merging (BOS-667). */
-  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null;
+  reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null;
+  /** BOS-3884: with reviewStage "held_before_review", what it waits on ("waits on BOS-12 (same files)"); its reviews open after that merges. */
+  heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */
@@ -678,7 +680,7 @@ export type PlanNode = {
 };
 export type Plan = { nodes: PlanNode[]; edges: Array<{ id: string; from: string; to: string }>; columns: string[][]; startHold?: { reason: string; tickets: Array<{ id: string; title: string; link: string }> } | null };
 export type TicketLinks = {
-  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
+  waitsOn: Array<{ dependencyId: string; kind: "ticket" | "engagement" | "decision"; id: string; /** A blocking ticket's number (BOS-3163); absent for cards and engagements and from an older server. */ number?: number | null; title: string; state: string; /** BOS-3636: the blocker's Board review sub-lane and whether it waits on the owner, so the line names its lane ("approved, waiting to merge"), not its stored state. Absent from an older server. */ reviewStage?: "awaiting_review" | "merging" | "held" | "checking" | "held_before_review" | null; waitingOnOwner?: boolean; open: boolean; until?: "merged" | "done"; link: string }>;
   blocks: Array<{ dependencyId: string; id: string; title: string; state: string; link: string }>;
 };
 

@@ -125,6 +125,7 @@ export const HANDOVER_RULES: Record<HandoverKind, ExpectRule> = {
       if (s) return s;
       if (t!.systemState !== "review") return `the ticket is in ${t!.systemState.replace("_", " ")}, not in review`;
       if (t!.checkHoldAt) return "the ticket is still being checked, so no review is open";
+      if (t!.reviewHeldAt) return "the ticket is held before review (same files), so no review is open";
       const ordered = Array.isArray(t!.reviewOrder) && t!.reviewOrder.length > 0;
       if ((await askedAt(db, req, ordered)).getTime() > row.startedAt.getTime()) return "the review was asked again later (a newer deadline covers it)";
       if (ref.round !== undefined && ref.round !== req.round) return "a newer review round replaced it";
