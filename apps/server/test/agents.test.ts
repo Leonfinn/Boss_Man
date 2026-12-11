@@ -333,6 +333,20 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
   });
 
+  it("drops a stale source when a direct save changes the harness and clears the model (BOS-3586 review)", async () => {
+    // Rod's optional note: a direct PATCH that changes agentKind and sets model: null with no source named used to
+    // leave the old, now-incompatible source attached. It must re-pick a source that can run the new harness, or drop
+    // the stale one, so the row never names an account that can't run the agent.
+    const c = (ctx = await setup());
+    const eng = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Engineer", template: "engineer" })).json() as { id: string };
+    const [openai] = await c.db.insert(fundingSources).values({ name: "OpenAI", kind: "subscription", provider: "openai" }).returning();
+    await c.db.update(agents).set({ agentKind: "codex", model: "gpt-5", fundingSourceId: openai!.id }).where(eq(agents.id, eng.id));
+    // Move to Claude on Default with no Claude plan connected: the OpenAI source can't run it, so it is dropped.
+    const r = await c.req("PATCH", `/api/agents/${eng.id}`, { agentKind: "claude", model: null });
+    expect(r.statusCode).toBe(200);
+    expect((await c.db.select().from(agents).where(eq(agents.id, eng.id)))[0]).toMatchObject({ agentKind: "claude", model: null, fundingSourceId: null });
+  });
+
   it("records a default-model run against the account that paid for it (BOS-3586)", async () => {
     // Criterion 5: a run by a default-model agent is booked to its account, so its tokens show on that account's
     // Funding card. The scheduler reads the agent's funding source when a run starts.

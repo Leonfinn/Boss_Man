@@ -1023,16 +1023,23 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // stored source that can't pay for the new model is never left behind. A company with no sources to pick
       // from (never set up, or a choice made without one) leaves it as it is. BOS-3586: a blank model (the
       // harness's default) also picks the account that can run the harness, so a Default save is never left unpaid.
-      if (opts2.deriveFunding && patch.model !== undefined && patch.model !== before.model && patch.fundingSourceId === undefined) {
+      // BOS-3586 review: a save that changes the harness and sets the model to Default must re-pick too, so a stale
+      // source that can't run the new harness is never left attached (the Edit form blocks it, but direct callers can't).
+      const toDefault = patch.model === null && patch.model !== before.model;
+      const harnessChanged = patch.agentKind !== undefined && patch.agentKind !== before.agentKind;
+      const modelChanged = patch.model !== undefined && patch.model !== before.model;
+      if ((opts2.deriveFunding && modelChanged && patch.fundingSourceId === undefined) || (toDefault && patch.fundingSourceId === undefined) || (harnessChanged && patch.fundingSourceId === undefined)) {
         const harness = patch.agentKind ?? before.agentKind;
         const fits = await fittingSources(before.companyId, harness, patch.model ?? "", before.fundingSourceId);
-        const stillFits = !!before.fundingSourceId && fits[0]?.id === before.fundingSourceId;
+        const stillFits = !!before.fundingSourceId && fits.some((f) => f.id === before.fundingSourceId);
         if (!stillFits) {
           const pick = fits[0];
           if (before.fundingSourceId) {
             // The agent had an account that can't pay for the new model: pick one that can, or refuse plainly.
             if (!pick && patch.model?.trim()) throw noSourceForModel(patch.model, harness);
-            if (pick) patch = { ...patch, fundingSourceId: pick.id };
+            // A Default (blank) model whose stored source can't run the new harness has nothing that fits: drop the
+            // stale source rather than leave it attached, so the row says there is no account instead of the wrong one.
+            patch = { ...patch, fundingSourceId: pick ? pick.id : !patch.model?.trim() ? null : patch.fundingSourceId };
           } else if (!patch.model?.trim() && pick) {
             // A blank model with no account yet: link the account that can run the harness.
             patch = { ...patch, fundingSourceId: pick.id };
