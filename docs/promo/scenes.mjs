@@ -50,11 +50,11 @@ export const scenes = [
     async run(d) {
       const { page } = d;
       await d.goto("merge-queue", "text=Waiting to merge");
-      await d.hold(1800);
-      await d.moveTo(page.getByText("Keyboard focus on the menu").first());
       await d.hold(1500);
+      await d.moveTo(page.getByText("Keyboard focus on the menu").first());
+      await d.hold(1200);
       await d.moveTo(page.getByText("Favicon and app icon").first());
-      await d.hold(2200);
+      await d.hold(1500);
     },
   },
   {

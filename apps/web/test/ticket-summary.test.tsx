@@ -179,6 +179,8 @@ describe("unrated task", () => {
       }),
     );
     vi.stubGlobal("innerWidth", 1440);
+    // A tall screen: at 724px tall or less the Work panel (holding Risk) starts folded (BOS-3845).
+    vi.stubGlobal("innerHeight", 1200);
     render(<Ticket id="t1" companies={[{ id: "c1", name: "App Co", mission: null, paused: false, agents: [] }]} />);
     expect(await screen.findByText("Not rated yet (counts as medium).")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "About Risk" }));

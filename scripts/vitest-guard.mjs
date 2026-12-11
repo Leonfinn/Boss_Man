@@ -8,9 +8,10 @@
 //    so it queues behind gate runs; it first says why and how to run now. BOSSMAN_VITEST_NO_SLOT=1 skips every limit.
 // The merge gate (BOSSMAN_MERGE_CHECK), check-all.sh / check-quick.sh's own runs (BOSSMAN_CHECK_CHILD), CHECK_ALL_FORCE=1 and humans are unaffected.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { freemem, totalmem } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cgroupFreeMemory } from "./check-threads.mjs";
 
@@ -49,6 +50,24 @@ const VALUE_FLAGS = new Set([
   "--minWorkers", "--testTimeout", "--hookTimeout", "-t", "--testNamePattern", "--environment", "--shard", "--mode",
   "--browser", "--exclude", "--retry", "--sequence", "--logHeapUsage",
 ]);
+// Flags that select which tests run: two waiting runs differing in any of these must not replace each other
+// (e.g. scripts/check-guards.sh runs owner-figures and claim-wording on the same file with different -t filters).
+const SELECT_VALUE_FLAGS = new Map([
+  ["-t", "-t"],
+  ["--testNamePattern", "-t"],
+  ["-c", "-c"],
+  ["--config", "-c"],
+  ["-r", "-r"],
+  ["--root", "-r"],
+  ["--dir", "--dir"],
+  ["--project", "--project"],
+  ["--shard", "--shard"],
+  ["--exclude", "--exclude"],
+  ["--mode", "--mode"],
+  ["--environment", "--environment"],
+  ["--browser", "--browser"],
+]);
+const SLOT_KEY_MAX = 160;
 
 export function isAgentSession(env = process.env) {
   return !env.BOSSMAN_CHECK_CHILD && !env.BOSSMAN_MERGE_CHECK && !env.CHECK_ALL_FORCE && !!(env.CLAUDECODE || env.BOSSMAN_AGENT_SESSION);
@@ -92,6 +111,53 @@ const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
 export function slotCommand(cwd, nodePath, script, args) {
   return `cd ${q(cwd)} && ${q(nodePath)} ${q(script)} ${args.map(q).join(" ")}`;
+}
+
+function physicalPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const cleanPart = (s) => String(s).replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+
+// Queue dedupe key (CHECK_ALL_FOLDER) for a vitest run in `cwd` (BOS-4057).
+// check-all.sh changes to the repo root before calling check-slot.sh, so without a per-command CHECK_ALL_FOLDER every
+// waiting vitest or check-guards.sh run from the same checkout shared the repo root and replaced each other.
+// Keep the value single-line with no leading/trailing whitespace: check-slot.sh reads line 1 with `read -r` (which strips
+// outer IFS whitespace) and writes `folder=$FOLDER` as one line in slotlog.
+export function slotFolder(cwd, args) {
+  const base = physicalPath(cwd);
+  const { command, files } = parseArgs(args);
+  const cmd = command ?? (args.includes("--run") ? "run" : "vitest");
+  const normFiles = [...new Set(files.map((f) => (f ? relative(base, resolve(base, f)) || "." : "")))].sort();
+  const selects = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--changed" || a.startsWith("--changed=")) {
+      selects.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const flag = eq === -1 ? a : a.slice(0, eq);
+    const canon = SELECT_VALUE_FLAGS.get(flag);
+    if (canon) {
+      const val = eq === -1 ? (i + 1 < args.length ? args[++i] : "") : a.slice(eq + 1);
+      selects.push(`${canon}=${val}`);
+      continue;
+    }
+    if (eq === -1 && VALUE_FLAGS.has(a)) i++;
+  }
+  const normSelects = [...new Set(selects)].sort();
+  const safeBase = cleanPart(base);
+  const rawParts = [cmd, ...normFiles, ...normSelects];
+  const label = rawParts.map(cleanPart).filter(Boolean).join(" ");
+  const hash = createHash("sha256").update(JSON.stringify([base, cmd, normFiles, normSelects])).digest("hex").slice(0, 12);
+  const lossy = safeBase !== base || rawParts.some((p) => p === "" || cleanPart(p) !== p || p.includes(" "));
+  if (label.length > SLOT_KEY_MAX) return `${safeBase}::${label.slice(0, 120).trimEnd()}...#${hash}`;
+  return lossy ? `${safeBase}::${label}#${hash}` : `${safeBase}::${label}`;
 }
 
 // Why a "slot" run can't take the quick lane, or "" when it can. isFile is injectable for the tests.
@@ -201,7 +267,7 @@ function runLight(argv, args, env, say) {
 export const lineBanner = (why) =>
   `vitest-guard: this run waits in the merge gate's check line because ${why}. ` +
   "Merge checks go first and take 30 to 50 min each; a progress line (\"check-all: waiting for a free check slot (place N of M)\") follows every 30 s. " +
-  "A second waiting run from this folder replaces this one. " +
+  "A second waiting run of the same command in this folder replaces this one. " +
   `To run now instead: name at most ${LIGHT_MAX_FILES} test files by path, e.g. \`npx vitest run test/foo.test.ts\` from the package folder (CLAUDE.md, "Running one test file").`;
 
 export function guardVitest(argv = process.argv, env = process.env) {
@@ -223,9 +289,15 @@ export function guardVitest(argv = process.argv, env = process.env) {
     }
     say(lineBanner(why));
     const checkAll = join(dirname(fileURLToPath(import.meta.url)), "check-all.sh");
+    const cwd = process.cwd();
     const r = spawnSync("bash", [checkAll], {
       stdio: "inherit",
-      env: { ...env, BOSSMAN_CHECK_CHILD: "1", CHECK_ALL_SLOT_COMMAND: slotCommand(process.cwd(), process.execPath, argv[1], args) },
+      env: {
+        ...env,
+        BOSSMAN_CHECK_CHILD: "1",
+        CHECK_ALL_FOLDER: env.CHECK_ALL_FOLDER || slotFolder(cwd, args),
+        CHECK_ALL_SLOT_COMMAND: slotCommand(cwd, process.execPath, argv[1], args),
+      },
     });
     process.exit(r.status ?? 1);
   }

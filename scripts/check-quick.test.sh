@@ -986,4 +986,22 @@ commit scripts/other.sh
 run 0 "no root-only skip line" env
 ! grep -q "root-only cases" "$t/out" || fail "root-only SKIP line for an unrelated change: $(cat "$t/out")"
 
+# BOS-4007: a package with test files but no helper file in its test folder left whole_repo_tests with an empty list, and grep
+# with no file reads stdin. A CI run has /dev/null there and returns; a terminal (PTY) never gives end of file, so the check hung.
+# Here stdin is a pipe that stays open and never ends, so a hang shows as exit 124 at the 120 s deadline (the run itself takes seconds).
+# The call that hung is the light phase's look at every package when only a file outside the packages changed (a script, a doc):
+# the heavy phase runs as a background job, whose stdin is /dev/null, so only the light phase can reach a terminal.
+g checkout -q main
+wr apps/launcher/test/reads-own.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL(".", import.meta.url));'
+g add -A; g commit -q -m "launcher test, no helper"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B nohelpers origin/main; commit docs/no-helper-note.md
+[ -z "$(find "$repo/apps/launcher/test" -type f ! -name '*.test.*')" ] || fail "the case needs a package with no helper file"
+mkfifo "$t/open-stdin"; exec 8<>"$t/open-stdin"
+: >"$LOG"; rc=0
+(cd "$repo" && env BOSSMAN_MERGE_CHECK=1 timeout 120 ./scripts/check-quick.sh <&8 >"$t/out" 2>&1) || rc=$?
+exec 8<&-
+[ "$rc" -ne 124 ] || fail "no helper file: the check hung on an open stdin: $(cat "$t/out")"
+[ "$rc" -eq 0 ] || fail "no helper file: rc $rc: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "no helper file: no pass line: $(cat "$t/out")"
+
 echo "check-quick.test.sh: ok"

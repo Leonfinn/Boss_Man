@@ -2780,6 +2780,9 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-3455: the other parts of the used figure that day, by key (runner folders and the daily backups, in bytes), so the card can show
    * each one's 7-day change. Null on rows from before, or when none was measured that day. */
   parts: jsonb("parts").$type<Record<string, number>>(),
+  /** BOS-3476: the database's ten biggest tables that day (name to bytes, data and indexes), so the card can show which table grew in 7 days
+   * and nobody has to read the live database or a screenshot for it. One row a day, ten numbers: under 1 MB a year. Null on rows from before. */
+  tables: jsonb("tables").$type<Record<string, number>>(),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
