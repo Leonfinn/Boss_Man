@@ -18,6 +18,12 @@ export type BreakdownPart = {
    * Never added to anything: it is for display and for the server's watch.
    */
   ceiling?: number | null;
+  /**
+   * BOS-3603: the key of another part in `parts` that already holds this one (OpenCode's history inside the runner's working data).
+   * The card shows it under that part as "of which" and `breakdown()` does not add it, so the lines on screen still add up to the total.
+   * Set only when that part is itself in `parts` (see `markInside`); otherwise this part is a line of its own and is added.
+   */
+  insideKey?: string | null;
 };
 
 export type Breakdown = {
@@ -40,8 +46,11 @@ export type Breakdown = {
 
 export const NOT_ITEMISED = "Not itemised";
 
+/** The parts a card adds: every part that is not marked as inside another one of the list. A mark naming a part that is absent is ignored (the part is then added). */
+export const isInsidePart = (p: BreakdownPart, parts: BreakdownPart[]): boolean => !!p.insideKey && p.insideKey !== p.key && parts.some((o) => o.key === p.insideKey);
+
 export function breakdown(total: number, parts: BreakdownPart[], opts: { apart?: BreakdownPart[]; remainderLabel?: string; mostlyShare?: number } = {}): Breakdown {
-  const sum = parts.reduce((a, p) => a + p.value, 0);
+  const sum = parts.reduce((a, p) => a + (isInsidePart(p, parts) ? 0 : p.value), 0);
   const remainder = total - sum;
   const mostlyShare = opts.mostlyShare ?? 0.25;
   return {

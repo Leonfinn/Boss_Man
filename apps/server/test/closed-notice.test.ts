@@ -56,7 +56,10 @@ describe("closed notice text (BOS-739)", () => {
     const n = liveNotice({ commit: B, liveAt: new Date("2026-11-08T13:47:44Z"), steps, now: new Date("2026-11-08T14:00:00Z") });
     expect(n.why).toBe("live");
     expect(n.commit).toBe(B);
-    expect(n.text).toContain(`This update is already live (commit ${B.slice(0, 8)}, at 8 Nov, 13:47 UTC).`);
+    expect(n.text).toContain(`This update is already live (live since 8 Nov, 13:47 UTC, ${B.slice(0, 8)}).`);
+    expect(n.text).not.toContain(`(commit ${B.slice(0, 8)}`);
+    const named = liveNotice({ commit: B, liveAt: new Date("2026-11-08T13:47:44Z"), label: "2 changes", steps, now: new Date("2026-11-08T14:00:00Z") });
+    expect(named.text).toContain(`This update is already live (2 changes, live since 8 Nov, 13:47 UTC, ${B.slice(0, 8)}).`);
     expect(n.text).toContain("You don't need to finish these steps.");
     expect(n.text).toContain("Anything you already ran is safe.");
     expect(n.text).toContain("/srv/bm/src/db-backup-before-restart.sql.gz");

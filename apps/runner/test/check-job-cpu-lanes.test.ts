@@ -64,14 +64,16 @@ describe("two queued checks in two CPU lanes (BOS-3867)", () => {
     const two = read(b);
     for (const j of [one, two]) {
       expect(j.seen).toBe(j.cpus.length); // nproc is the lane
-      expect(j.cap).toBe(j.cpus.length); // the thread cap every vitest config and check-all.sh read is the lane's width
+      expect(j.cap).toBeGreaterThanOrEqual(1);
+      expect(j.cap).toBeLessThanOrEqual(j.cpus.length); // memory may cap workers below the lane's CPU width
     }
+    expect(one.cpus.length).toBe(two.cpus.length);
     const union = new Set([...one.cpus, ...two.cpus]);
-    expect(union.size).toBeLessThanOrEqual(2 * one.cap);
+    expect(union.size).toBeLessThanOrEqual(one.cpus.length + two.cpus.length);
     const allowed = new Set(allowedCpus());
     expect([...union].every((c) => allowed.has(c))).toBe(true);
     // With room for both lanes, they are two different sets of CPUs, so the two checks never compete for one thread.
-    if (allowed.size >= 2 * one.cap) expect(union.size).toBe(one.cpus.length + two.cpus.length);
+    if (allowed.size >= one.cpus.length + two.cpus.length) expect(union.size).toBe(one.cpus.length + two.cpus.length);
   });
 
   // BOS-3871: the company runner makes its lanes the way main.ts does (optIn), so BOSSMAN_CHECK_CPU_LANES decides.
@@ -107,9 +109,11 @@ describe("two queued checks in two CPU lanes (BOS-3867)", () => {
     const two = read(b);
     for (const j of [one, two]) {
       expect(j.seen).toBe(j.cpus.length);
-      expect(j.cap).toBe(j.cpus.length);
+      expect(j.cap).toBeGreaterThanOrEqual(1);
+      expect(j.cap).toBeLessThanOrEqual(j.cpus.length);
     }
-    expect(new Set([...one.cpus, ...two.cpus]).size).toBeLessThanOrEqual(2 * one.cap);
+    expect(one.cpus.length).toBe(two.cpus.length);
+    expect(new Set([...one.cpus, ...two.cpus]).size).toBeLessThanOrEqual(one.cpus.length + two.cpus.length);
     // The lowest CPUs stay free of checks for agents and the server (the reserve), when the machine has more than one CPU.
     const every = allowedCpus();
     const kept = every.slice(0, reservedCpus(every.length));

@@ -53,7 +53,11 @@ export const WRAP_CANCEL_WORDS = "Settings → Server and runner → Updates";
 export const wrapTextWords = (t: WrapText): string => (typeof t === "string" ? t : t.text);
 
 const runsWord = (n: number) => `${n} ${n === 1 ? "run" : "runs"}`;
-const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
+/** BOS-4091: "1 check (BOS-4073)": the tickets of the checks still running, when they are known (at most 3 named). */
+const checksWord = (n: number, tickets: readonly (string | null)[] = []) => {
+  const named = [...new Set(tickets.filter((t): t is string => !!t))];
+  return `${n} ${n === 1 ? "check" : "checks"}${named.length ? ` (${named.slice(0, 3).join(", ")}${named.length > 3 ? ` and ${named.length - 3} more` : ""})` : ""}`;
+};
 
 /**
  * The words for a wrap-up that is on, in every state (RCA-011 table rows A–I, and BOS-2786's row J). `runs` is how many
@@ -61,12 +65,13 @@ const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
  * instant as a clock time; `now` (ms) says whether Boss Man's ask to agents is still to come. "No update was waiting"
  * appears only when nothing is tied.
  */
-export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now()): WrapWordsView {
+export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now(), checkTickets: readonly (string | null)[] = []): WrapWordsView {
   const s = v.server ?? null;
   const r = v.runner ?? null;
   const server = s ? `the server update${s.approvedAt ? ` you approved at ${at(s.approvedAt)}` : ""}` : "";
-  const left = [...(runs > 0 ? [runsWord(runs)] : []), ...(checks > 0 ? [checksWord(checks)] : [])].join(" and ");
-  const finishing = runs > 0 ? `${runs} ${runs === 1 ? "agent is" : "agents are"} still finishing the step ${runs === 1 ? "it is" : "they are"} on.${checks > 0 ? ` ${checksWord(checks)} still running.` : ""}` : checks > 0 ? `Every agent has finished; ${checksWord(checks)} still running.` : "Every agent has finished.";
+  const checksNamed = checks > 0 ? checksWord(checks, checkTickets) : "";
+  const left = [...(runs > 0 ? [runsWord(runs)] : []), ...(checks > 0 ? [checksNamed] : [])].join(" and ");
+  const finishing = runs > 0 ? `${runs} ${runs === 1 ? "agent is" : "agents are"} still finishing the step ${runs === 1 ? "it is" : "they are"} on.${checks > 0 ? ` ${checksNamed} still running.` : ""}` : checks > 0 ? `Every agent has finished; ${checksNamed} still running.` : "Every agent has finished.";
   const waitingRuns = left ? ` Waiting for ${left} to finish.` : "";
   const out = (lead: string, lift: string): WrapWordsView => ({ banner: `${lead} ${lift}${waitingRuns}`, say: `${lead} ${finishing}`, more: lift });
 

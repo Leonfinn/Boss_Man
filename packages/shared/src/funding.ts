@@ -149,6 +149,16 @@ export function modelFitProblem(harness: string, provider: string, model: string
 }
 
 /**
+ * Whether this funding source can serve this model at all (BOS-3609): the same rule the Agents page and
+ * `modelFitProblem` use. A Claude/Anthropic source serves Claude models only, so a run on any other model
+ * must never be booked to it (or switched onto another Claude account). Judged by provider and model only;
+ * a source with a reported model list is left to that list at the call site.
+ */
+export function sourceServesModel(harness: string, source: { provider: string }, model: string): boolean {
+  return modelFitProblem(harness, source.provider, model) === null;
+}
+
+/**
  * The ways to connect a first agent, as the setup wizard lists them (BOS-2815): fixed by provider, a plan
  * and its API key next to each other, and nothing favoured. Each row opens its own short steps.
  * `from` names the funding.ts entry it is (the provider, plus the plan kind), so the list follows the

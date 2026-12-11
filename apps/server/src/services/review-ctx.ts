@@ -93,7 +93,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   };
   // shortcut: in memory, so a server restart mid-landing forgets the status (the ticket itself is unaffected); upgrade to a column if owners need it to survive restarts.
   const landings = new Map<string, LandingStatus>();
-  // At most N merge checks at once, quick or full (BOS-446); the rest wait in order, urgent and arch fixes first.
+  // At most N merge checks at once, quick or full (BOS-446); the rest wait in order, urgent tickets first.
   const gate = checkGate(db);
   const queue = checkQueue(db);
   // A set list that can't be read says so; an unset one reads as null, silently.
