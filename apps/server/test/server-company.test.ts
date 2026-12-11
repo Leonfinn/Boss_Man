@@ -221,7 +221,7 @@ const scenarios: Scenario[] = [
       await status(c, { id: randomUUID(), target: "runner", result: "failed", message: "The runner image build failed: no space left on device.", from_commit: B, to_commit: B });
       await available(c, { deployed: B, tip: B });
       await c.selfDeploy.sync();
-      const made = (await c.db.select().from(tickets)).filter((t) => t.title.startsWith("Diagnose the failed"));
+      const made = (await c.db.select().from(tickets)).filter((t) => t.title.startsWith("Find out why the "));
       expect(made).toHaveLength(1);
       return made[0]!.companyId;
     },

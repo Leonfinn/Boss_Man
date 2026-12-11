@@ -55,12 +55,14 @@ const READ_ONLY = "Its steps are kept below to read; there is nothing left to pr
  * outside the server, or that nothing is, from the host's evidence; it replaces "You don't need to finish these steps",
  * and `stepsLeft` marks that some are, so the feed doesn't say "You can stop".
  */
-export function liveNotice(a: { commit: string; liveAt: Date; steps?: string[]; now: Date; left?: { text: string; stepsLeft: boolean } }): ClosedNotice {
+export function liveNotice(a: { commit: string; liveAt: Date; label?: string; steps?: string[]; now: Date; left?: { text: string; stepsLeft: boolean } }): ClosedNotice {
   const rest = a.left ? a.left.text : "You don't need to finish these steps.";
+  const what = a.label?.trim() ? `${a.label.trim()}, live since ${atWords(a.liveAt)}` : `live since ${atWords(a.liveAt)}`;
+  const code = a.commit ? `, ${short(a.commit)}` : "";
   return {
     why: "live",
     commit: a.commit,
-    text: `This update is already live (commit ${short(a.commit)}, at ${atWords(a.liveAt)}). ${rest} Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
+    text: `This update is already live (${what}${code}). ${rest} Anything you already ran is safe. ${leftBehind(a.steps)} ${READ_ONLY}`,
     at: a.now.toISOString(),
     until: new Date(a.now.getTime() + NOTICE_MS).toISOString(),
     ...(a.left?.stepsLeft ? { stepsLeft: true } : {}),
