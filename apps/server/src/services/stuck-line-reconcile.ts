@@ -13,6 +13,7 @@ import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand } from "./merg
 import { blocksClass, trackUpdateHoldFloor, WAIT_RULES, type ActiveWait } from "./update-waits.js";
 import { OVER_LIMIT_GRACE_MIN, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lineIsPaused, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
+import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 
 export type LineApi = {
   start: (e: { companyId: string; kind: LineKind; subject: string; ref: unknown; startedAt: Date; dueAt?: Date }) => Promise<void>;
@@ -91,8 +92,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     started++;
   }
 
-  // check-over-limit: every running check, due at its start plus its limit plus the grace. The start is the job's own stored
-  // `startedAt`, so the same job is the same row on every pass.
+  // check-over-limit: every running check, due at its start plus twice its scope's limit (the runner's hard cap, BOS-2877) plus
+  // the grace. The start is the job's own stored `startedAt`, so the same job is the same row on every pass.
   const running = await db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
   for (const j of running) {
     if (!j.startedAt) continue;
@@ -103,7 +104,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
       subject: j.id,
       ref: { jobId: j.id, ticketId: j.ticketId, scope: j.scope, kind: j.kind, limitMin },
       startedAt: j.startedAt,
-      dueAt: new Date(j.startedAt.getTime() + (limitMin + OVER_LIMIT_GRACE_MIN) * 60_000),
+      dueAt: new Date(j.startedAt.getTime() + (limitMin * CHECK_CAP_FACTOR + OVER_LIMIT_GRACE_MIN) * 60_000),
     });
     started++;
   }

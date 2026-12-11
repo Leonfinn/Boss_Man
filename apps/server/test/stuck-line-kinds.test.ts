@@ -594,14 +594,14 @@ describe("seat-no-check: a passed check waiting to land behind a running one (BO
   });
 });
 
-describe("check-over-limit: a check running past its scope's limit plus 10 minutes", () => {
-  it("a full or merge check is due at 100 minutes, a quick one at 40; each raises one fault to the infra engineer", async () => {
+describe("check-over-limit: a check running past twice its scope's limit (the runner's hard cap) plus 10 minutes", () => {
+  it("a full or merge check is due at 190 minutes, a quick one at 70; each raises one fault to the infra engineer", async () => {
     const a = await ctx.ticket("Merging change");
     const b = await ctx.ticket("Quick-checked change", { systemState: "in_progress" });
     const full = await ctx.job(a.id, { state: "running", startedAt: clock });
     const quick = await ctx.job(b.id, { kind: "pre_review", scope: "quick", state: "running", startedAt: clock });
     await ctx.built.ledger.pass();
-    ctx.advance(39);
+    ctx.advance(69);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("check-over-limit")).toHaveLength(0);
     ctx.advance(1);
@@ -610,8 +610,8 @@ describe("check-over-limit: a check running past its scope's limit plus 10 minut
     expect(cards).toHaveLength(1);
     expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`check-over-limit:${quick.id}`);
     expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id });
-    expect(cards[0]!.question).toContain("past its 30-minute limit by more than 10 minutes");
-    ctx.advance(59);
+    expect(cards[0]!.question).toContain("after the 60-minute hard cap at which the runner should have stopped it (twice its 30-minute limit)");
+    ctx.advance(119);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("check-over-limit")).toHaveLength(1);
     ctx.advance(1);
@@ -646,14 +646,15 @@ describe("check-over-limit: a check running past its scope's limit plus 10 minut
     const restartedAt = clock;
     await ctx.db.update(checkJobs).set({ state: "running", startedAt: restartedAt }).where(eq(checkJobs.id, j.id));
     await ctx.built.ledger.pass();
-    // 40 minutes after the FIRST start (19 into the new run): the old deadline passes and nothing is raised.
-    ctx.advance(19);
+    // 70 minutes after the FIRST start (49 into the new run): the old deadline passes and nothing is raised.
+    ctx.advance(49);
     await ctx.built.ledger.pass();
-    expect(clock.getTime() - restartedAt.getTime()).toBe(19 * MIN);
+    expect(clock.getTime() - restartedAt.getTime()).toBe(49 * MIN);
     expect(await ctx.faultCards("check-over-limit")).toHaveLength(0);
-    // 40 minutes after the NEW start the check is still running: now it is a real fault, worded from the new start.
+    // 70 minutes after the NEW start the check is still running: now it is a real fault, worded from the new start.
     ctx.advance(21);
     await ctx.built.ledger.pass();
+    expect(clock.getTime() - restartedAt.getTime()).toBe(70 * MIN);
     const cards = await ctx.faultCards("check-over-limit");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain(`running since ${restartedAt.toISOString().slice(11, 16)}`);
