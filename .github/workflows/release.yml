@@ -439,7 +439,8 @@ jobs:
           # Reading the version tag back proves it landed, with the same digest, in every registry.
           scripts/publish-images.sh release-json "$VERSION" "$SHA" "$VERSION" > release.json
           jq . release.json
-          cosign sign-blob --yes --bundle release.json.sigstore.json release.json
+          # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh (same helper as publish.yml, BOS-4128).
+          scripts/cosign-sign.sh sign-blob --yes --bundle release.json.sigstore.json release.json
           cosign verify-blob --bundle release.json.sigstore.json \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
@@ -484,7 +485,8 @@ jobs:
           sign_files=(images.env docker-compose.images.yml docker-compose.ntfy.images.yml docker-compose.cloudflared.images.yml penpot.yml)
           if [ -n "$install_script" ]; then cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh); fi
           for f in "${sign_files[@]}"; do
-            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            # BOS-4129: retried on a transient Sigstore/Rekor fault via scripts/cosign-sign.sh.
+            scripts/cosign-sign.sh sign-blob --yes --bundle "$f.sigstore.json" "$f"
             cosign verify-blob --bundle "$f.sigstore.json" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" \
