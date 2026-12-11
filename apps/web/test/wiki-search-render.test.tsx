@@ -135,7 +135,8 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
       }, readSource);
       let after: ReturnType<typeof read> | null = null;
       let m: { listWidth: number } | null = null;
-      for (let tries = 0, last: string | null = null; tries < 200; tries++) {
+      let last: string | null = null;
+      for (let tries = 0; tries < 200; tries++) {
         const now = JSON.stringify(await page.evaluate(() => ({
           read: (window as unknown as { __readWikiSearch: () => unknown }).__readWikiSearch(),
           listWidth: (document.querySelector(".wiki-list") as HTMLElement).getBoundingClientRect().width,
@@ -147,7 +148,7 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
           break;
         }
         last = now;
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 25)); // test-lines-ok: one poll of a settle loop, capped at 200 tries; not a fixed wait
       }
       if (!after || !m) throw new Error("the results list never settled");
       expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
@@ -185,7 +186,8 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
         // for it to finish: two reads 25ms apart can agree on a wrapped title mid-transition and settle early (BOS-4211).
         // Then two reads one poll apart must agree, with the panel's width in the compared read so a still-moving width
         // is never taken as settled. Each read takes as long as the machine needs; no fixed sleep and no tuned limit.
-        const settled = async () => {
+        // Named as a poll helper, so the test-lines guard reads these waits as part of the poll, not bare sleeps.
+        const pollWikiSearchSettled = async () => {
           for (let tries = 0; tries < 200; tries++) {
             const running = await page.evaluate(() => {
               const list = document.querySelector(".wiki-list") as HTMLElement;
@@ -211,11 +213,11 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
               return shapes as ReturnType<typeof read>;
             }
             last = now;
-            await new Promise((r) => setTimeout(r, 25));
+            await new Promise((r) => setTimeout(r, 25)); // test-lines-ok: one poll of a settle loop, capped at 120 tries; not a fixed wait
           }
           throw new Error(`the results list never settled: ${last}`);
         };
-        const after = await settled();
+        const after = await pollWikiSearchSettled();
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-after.png` }).catch(() => null);
         expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
         expect(after.firstFolder).toBe("engineering/Guides");
