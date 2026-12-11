@@ -2,14 +2,26 @@ import { randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { diskUsage, Workspaces } from "../src/workspace.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// The check machines' filesystem reports almost no allocated blocks for a file just written (delayed allocation or
+// compression), so what `blocks` says there is not the file's size. These tests are about which names are counted, not
+// about the host's block accounting: lstat reports blocks as the size rounded up to 4 KB, as a plain filesystem does.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const lstat = (async (p: Parameters<typeof real.lstat>[0], o?: { bigint: true }) => {
+    const st = await real.lstat(p, o as never);
+    const size = BigInt(st.size);
+    return Object.create(st, { blocks: { value: ((size + 4095n) / 4096n) * 8n } });
+  }) as typeof real.lstat;
+  return { ...real, lstat };
+});
+
+const { diskUsage, Workspaces } = await import("../src/workspace.js");
 
 // BOS-4189: a file shared through hard links (pnpm's store) is disk used once, not once per name.
 const ids = { a: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", b: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", c: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
 const SHARED = 256 * 1024;
-// Random bytes, not a repeated byte: a compressing filesystem (the check machines') stores a constant fill in a few blocks,
-// and the report counts allocated blocks, so constant data would read near 0 there.
 const noise = (n: number) => randomBytes(n);
 const roots: string[] = [];
 const fresh = () => {
