@@ -1583,6 +1583,13 @@
       "when": 1796770704093,
       "tag": "0244_db_table_readings",
       "breakpoints": true
+    },
+    {
+      "idx": 245,
+      "version": "7",
+      "when": 1796857799336,
+      "tag": "0245_first_call_input_tokens",
+      "breakpoints": true
     }
   ]
 }

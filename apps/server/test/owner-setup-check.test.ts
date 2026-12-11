@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { composeCommand, flattenHostRecord, type HostRecord } from "../src/services/host-facts.js";
 import { checkOwnerSetup, fillOwnerSetup, ownerSetupWriteCheck } from "../src/services/owner-setup-check.js";
-import { lintOwnerSteps, placeMissingText } from "../src/services/steps.js";
+import { lintOwnerSteps } from "../src/services/steps.js";
 import { checkAsk } from "../src/services/card-check.js";
 
 const r17 = (step: string) => lintOwnerSteps([step]).refuse.filter((f) => f.rule === "R17");
@@ -129,7 +129,10 @@ describe("the setup-step check (fill, then the whole card lint)", () => {
       const c = checkOwnerSetup(umami, {}, mode);
       expect([...c.hard, ...c.soft].map((f) => f.rule)).toEqual(expect.arrayContaining(["R21", "R1"]));
     }
-    expect(ownerSetupWriteCheck(umami, {}, { byCeo: true, lintOverride: "The owner knows where." }).error).toMatch(/Step 1: doesn't say where it happens/);
+    expect(ownerSetupWriteCheck(umami, {}, { byCeo: false }).error).toMatch(/Step 1: doesn't say where it happens/);
+    // R35 + BOS-4093: overriding only R1 leaves R21 refused; covering step 1's R21 too lets the CEO override it.
+    expect(ownerSetupWriteCheck(umami, {}, { byCeo: true, lintOverride: [{ steps: [1], rules: ["R1"], reason: "The owner knows where." }] }).error).toMatch(/step 1 \(R21\) isn't covered/);
+    expect(ownerSetupWriteCheck(umami, {}, { byCeo: true, lintOverride: "The owner knows where." })).toMatchObject({ error: null, override: expect.stringContaining("R21") });
     const ok = checkOwnerSetup(["Open Settings → Secrets and add the key.", "Open http://192.168.1.50/admin and save."], {}, "raise");
     expect([...ok.hard, ...ok.soft]).toEqual([]);
     expect(ok.where).toEqual(["Step 1: Boss Man, in Settings", "Step 2: Boss Man, in your browser"]);
@@ -187,6 +190,7 @@ describe("the setup-step check (fill, then the whole card lint)", () => {
 describe("one place check for cards and setup steps (BOS-1880)", () => {
   const rows: { name: string; steps: string[]; missing: number[]; pointer?: true }[] = [
     { name: "a Settings path", steps: ["Settings → Funding → Add funding source"], missing: [] },
+    { name: "a Board screen without an arrow", steps: ["On your live Board, open the Blocked lane and check the group heading"], missing: [] },
     { name: "a website", steps: ["Open https://analytics.example.com/settings and paste the website id into the Website ID box"], missing: [] },
     { name: "a place, then a step with none", steps: ["Settings → Funding → Add funding source", "Paste the second value into the box and save it"], missing: [2] },
     { name: "two steps with no place", steps: ["Paste the first value into the box and save it", "Paste the second value into the box and save it"], missing: [1, 2] },
@@ -206,7 +210,7 @@ describe("one place check for cards and setup steps (BOS-1880)", () => {
         expect(refused.map((f) => f.rule)).toContain("R1");
         expect(card.error).toMatch(/sends the owner to another card/);
       } else if (row.missing.length) {
-        expect(card.error).toBe(placeMissingText(row.missing));
+        for (const step of row.missing) expect(card.error).toContain(`Step ${step}: doesn't say where it happens`);
       }
     });
   }
