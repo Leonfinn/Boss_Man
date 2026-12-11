@@ -135,7 +135,7 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ -n "${BOSSMAN_FULL_CHECK_NEXT:-}" ] || {
   has '^apps/server/src/|^apps/server/test/wake-classes\.test\.ts$|^scripts/check-guards\.sh$' && g_wake=1
   has '^apps/web/src/pages/|^apps/web/src/components/|^packages/shared/src/owner-controls\.ts$|^apps/server/test/owner-control-list\.test\.ts$|^scripts/check-guards\.sh$' && g_owner=1
-  has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^scripts/check-guards\.sh$' && g_screen=1
+  has '^apps/web/src/|^apps/web/test/screen-(inventory|scan)|^apps/web/test/live-signal-guard\.test\.ts$|^scripts/check-guards\.sh$' && g_screen=1
   }
   if [ $((g_wake + g_owner + g_screen)) -gt 0 ] && [ ! -d node_modules ]; then
     # A fresh tree (the queued check job) has no packages yet; install them here, as the later install step would.
@@ -157,6 +157,8 @@ if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
   [ "$g_wake" -eq 0 ] || step "guard: served account (usage reads the run's account)" scripts/check-guards.sh served-account
   [ "$g_owner" -eq 0 ] || step "guard: owner controls (every button and field is listed)" scripts/check-guards.sh owner-controls
   [ "$g_screen" -eq 0 ] || step "guard: screen inventory (screen-inventory.txt is current)" scripts/check-guards.sh screen-inventory
+  # BOS-3534 (DR-089): same trigger (any web source): pulse and working-now live marks stay inside LiveWorkMark and the CSS allowlist.
+  [ "$g_screen" -eq 0 ] || step "guard: live signal (working-now pulse stays in LiveWorkMark)" scripts/check-guards.sh live-signal
 fi
 
 # Tests that find their source files by path (readFileSync, readdirSync) instead of importing them: vitest related can't

@@ -303,6 +303,7 @@ const beat = setInterval(() => {
 const cpuLog = path.join(checkQueueDirs(coordDir).gate, "cpu-samples.log");
 const cpuSampler = new CpuSampler({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   checkGroups,
   emit: (message) => appendCpuLogLine(cpuLog, message),
 });
@@ -317,6 +318,7 @@ if (agentCeilingFault) log(agentCeilingFault);
 const mb = (b: number) => Math.round(b / 1024 ** 2);
 const memGuard = new RunMemGuard({
   runGroups: () => sessions.runGroups(),
+  runRoots: () => sessions.runRoots(),
   ceilingBytes: agentCeiling,
   onOver: (runId, used, ceiling) => {
     const message = overMessage(used, ceiling);

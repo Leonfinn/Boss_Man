@@ -11,6 +11,7 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import { BASE_ENV_KEYS, adapterArgs, defaultBin, killGroup, modelChoices, opencodeEnv, stderrTail, withoutGitCredentials } from "./session-manager.js";
 import { INFINITE_MODEL_CHOICE, isInfiniteModel } from "@boss-man/shared";
 import { prepareOpencodeConfigHome, reopenOpencodeConfigHome } from "./opencode-config-home.js";
+import { newRunMark, RUN_MARK_ENV } from "./run-procs.js";
 
 export type ProbedModels = Array<{ value: string; name: string; description: string | null }>;
 
@@ -65,6 +66,9 @@ export async function probeModels(
       throw new Error(`OpenCode's config folder couldn't be closed against its first-start install: ${String((err as Error)?.message ?? err)}`);
     }
   }
+  // BOS-4084: a mark of its own, like a run's, so the stop below also ends what the adapter started in a session of its own.
+  const mark = newRunMark();
+  env[RUN_MARK_ENV] = mark;
   const child = spawn(opts.adapterBin ?? defaultBin(agentKind), adapterArgs(agentKind), { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let stderr = "";
   child.stderr?.on("data", (d) => (stderr = (stderr + String(d)).slice(-2000)));
@@ -100,7 +104,7 @@ export async function probeModels(
     child.removeAllListeners("close");
     child.on("error", () => {});
     connection.close();
-    killGroup(child);
+    killGroup(child, 5000, mark);
     try {
       if (agentKind === "opencode") reopenOpencodeConfigHome(probeXdg);
       rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

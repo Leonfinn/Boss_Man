@@ -40,7 +40,14 @@ in 4 starts, still climbing at 5.0, 5.0 and 8.0 GB in 3 more).
   refuses to start without an explicit `--ceiling-mb`. Never run it on a runner with a small memory limit: on the 9 GB
   runner one such start can fill it and take everything else down with it. The numbers in this how-to are already measured; do not repeat them.
 - `--minutes` (default 30) is a time limit.
-- The exit code is 0 even when a stop fired. Read `stopped` in the summary.
+- A stop ends the run within a few seconds at any point, the idle and settle waits included (BOS-4078): the script stops
+  the program, gives up on any open request, writes the summary with `stopped` naming the reason, prints
+  `soak: STOPPED: <reason>` on stderr and exits **4**. Any other error exits 1, a finished run 0, a run that was not
+  started 2 or 3. The summary is written in every case.
+- **Counting memory.** OpenCode 2.x hands its work to a background service (`opencode serve --stdio`). The BOS-4046 runs show
+  it is a child of the started program, in its own process group and session. It does not leave the process tree; it
+  leaves the program's process group, so a signal sent to the group misses it. The soak counts every process whose
+  environment names the run's data folder, whatever its place in the tree, and kills them all when it stops.
 
 ## Other things to know
 

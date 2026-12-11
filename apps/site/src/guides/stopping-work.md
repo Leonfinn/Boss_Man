@@ -16,9 +16,9 @@ This guide is for you if you want to stop an agent, or every agent, for example 
 | Situation | Use | What happens to work already running | How to undo it |
 |---|---|---|---|
 | One agent should not start anything new | **Pause** on the **Agents** page | Finishes by itself | **Start** on the same row |
-| One company should not start anything new | **Pause company** in **Settings > Team and CEO** | Finishes by itself | **Resume company** |
-| Nothing should start anywhere, for as long as you say | **Stop all work** in **Settings > Server and runner > Updates** | Finishes by itself | **Resume** on the banner at the top of every page |
-| You want agents to save their work and stop soon, for example before an update | **Ask agents to wrap up** in **Settings > Server and runner > Updates** (build-from-source install with the host deployer only) | Each agent is asked to save and stop | **Cancel wrap-up**, or wait: it lifts by itself |
+| One company should not start anything new | **Pause company** in **Settings → Team and CEO** | Finishes by itself | **Resume company** |
+| Nothing should start anywhere, for as long as you say | **Stop all work** in **Settings → Server and runner → Updates** | Finishes by itself | **Resume** on the banner at the top of every page |
+| You want agents to save their work and stop soon, for example before an update | **Ask agents to wrap up** in **Settings → Server and runner → Updates** (build-from-source install with the host deployer only) | Each agent is asked to save and stop | **Cancel wrap-up**, or wait: it lifts by itself |
 | One run is doing the wrong thing now | **Stop** on the ticket page, or **Stop run** on the run's page, then confirm | That run ends now. Unsaved work is lost | Nothing to undo. The ticket waits where it stopped |
 | Everything must stop now | **End all running runs** on the **Runs** page | Every run ends now. Unsaved work is lost | Nothing to undo |
 
@@ -36,7 +36,7 @@ To undo it, choose **Start** on the same row. Its waiting work starts straight a
 
 ## Pause one company
 
-Open **Settings > Team and CEO** and find **Pause this company**. Choose **Pause company**.
+Open **Settings → Team and CEO** and find **Pause this company**. Choose **Pause company**.
 
 No agent in that company starts a new run. Runs already going finish by themselves. Other companies keep working.
 
@@ -46,7 +46,7 @@ To undo it, choose **Resume company** in the same place.
 
 ## Stop all work
 
-Open **Settings > Server and runner > Updates** and find **Stop all work**. Choose **Stop all work**, then confirm.
+Open **Settings → Server and runner → Updates** and find **Stop all work**. Choose **Stop all work**, then confirm.
 
 No new agent run starts in any company until you resume. Runs already going are not cut off: they finish by themselves. Scheduled starts and messages wait in line, and start when you resume. The hold stays on after a server restart or an update.
 
@@ -56,7 +56,7 @@ To undo it, choose **Resume** on the banner at the top of any page.
 
 ## Ask agents to wrap up
 
-Open **Settings > Server and runner > Updates**. Under **Other actions**, choose **Ask agents to wrap up**.
+Open **Settings → Server and runner → Updates**. Under **Other actions**, choose **Ask agents to wrap up**.
 
 Every running agent gets a message asking it to finish the step it is on, save its work on its ticket, write down the next step, and stop. Nothing new starts while the wrap-up is on.
 
@@ -87,7 +87,7 @@ Stopping a run does not pause the agent. If something wakes it again, it starts 
 
 ## End all running runs
 
-Open **Activity > Runs** in the sidebar. Under **Running now**, choose **End all running runs**, then confirm. Only you, the owner, see this button, and only while something is running.
+Open **Activity → Runs** in the sidebar. Under **Running now**, choose **End all running runs**, then confirm. Only you, the owner, see this button, and only while something is running.
 
 Every run going now, in every company, ends at once. Work the agents have not saved is lost. Commits they already made are kept. If one run cannot be ended, Boss Man carries on with the rest.
 
@@ -99,20 +99,20 @@ It does not stop new runs from starting. Use **Stop all work** first if you want
 
 You want to update Boss Man, and three agents are working.
 
-**On an image install** there is nothing to stop first. Choose **Install** in **Settings > Server and runner > Updates**, as [How updates work](/guides/how-updates-work#on-an-image-install) shows. Running agents are not cut off while the new version goes in. If you would still rather have no agents running, use **Stop all work** first, wait for **Runs** to say "No agents are running", install, then choose **Resume** on the banner.
+**On an image install** there is nothing to stop first. Choose **Install** in **Settings → Server and runner → Updates**, as [How updates work](/guides/how-updates-work#on-an-image-install) shows. Running agents are not cut off while the new version goes in. If you would still rather have no agents running, use **Stop all work** first, wait for **Runs** to say "No agents are running", install, then choose **Resume** on the banner.
 
 The two cases below are for a build-from-source install.
 
 **With the host deployer** (you update from the web page):
 
-1. Open **Settings > Server and runner > Updates** and choose **Review and deploy**, then **Deploy** on the card that opens in **Decisions**. Back in **Updates**, the status box shows **Approved, waiting**: "Your update is approved and waiting for a quiet machine."
+1. Open **Settings → Server and runner → Updates** and choose **Review and deploy**, then **Deploy** on the card that opens in **Decisions**. Back in **Updates**, the status box shows **Approved, waiting**: "Your update is approved and waiting for a quiet machine."
 2. Choose **Ask agents to wrap up**. The banner says agents were asked to wrap up.
 3. Wait for the list of running agents to empty. If an agent shows **Still going after 30 min**, choose **Stop this run** on its row and confirm.
 4. The update goes in by itself once the machine is quiet. The wrap-up then lifts by itself and new work starts again. There is nothing to press.
 
 **With `scripts/deploy.sh`** (no host deployer):
 
-1. Open **Settings > Server and runner > Updates** and choose **Stop all work**.
+1. Open **Settings → Server and runner → Updates** and choose **Stop all work**.
 2. Open **Runs** and wait until **Running now** says "No agents are running". To end a run sooner, open it, choose **Stop run** and confirm.
 3. Run `scripts/deploy.sh` on the machine, as [Updating and backups](/guides/updates-and-backups#update-the-server) explains, and wait for it to report healthy.
 4. Choose **Resume** on the banner at the top of the page.
@@ -137,7 +137,7 @@ That is expected. **Stop all work** lets running agents finish. To end a run now
 Check, in this order:
 
 1. The top of the page: a banner shows if all work is stopped, agents were asked to wrap up, or an update is pending.
-2. **Settings > Team and CEO**: the company may be paused.
+2. **Settings → Team and CEO**: the company may be paused.
 3. **Agents**: the agent may be paused.
 
 Related: [Updating and backups](/guides/updates-and-backups), [Troubleshooting](/guides/troubleshooting).
