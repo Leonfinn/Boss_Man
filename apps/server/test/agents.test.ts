@@ -297,16 +297,40 @@ describe("the Agents tab (R62)", () => {
     expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
   });
 
-  it("links a later company's default-model agent on a restart, when the plan is already in place (BOS-3586)", async () => {
-    // A company created after the first start (a later Wiki Maintainer) is linked the next time the server starts,
-    // with the plan already connected. The pass is guarded and idempotent; here the guard is cleared to stand for
-    // that restart.
+  it("links a later company's default-model agent when the plan is already connected at creation (BOS-3586)", async () => {
+    // Rod's must-fix (Criterion 4): a company created while a Claude plan is already connected gets its Wiki
+    // Maintainer linked at creation, without waiting for a restart and without touching the one-time guard. This is
+    // the real POST /api/companies path, and the guard is set first, so it can only pass if creation links it itself.
     const c = (ctx = await setup());
-    const [claude] = await c.db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();
+    // The plan is connected before the company is created, through the real route.
+    await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" });
+    // Set the one-time guard, as a long-running server has after its first start: the backfill will not run again.
+    await c.db.insert(settings).values({ key: UNPAID_AGENT_BACKFILL_DONE, value: { at: new Date().toISOString(), linked: 0 } }).onConflictDoNothing();
+    const made = (await c.req("POST", "/api/companies", { name: "Later Co" })).json() as { company: { id: string } };
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, made.company.id), eq(agents.duty, "wiki")));
+    // The row names the plan, so no warning shows.
+    const row = ((await c.req("GET", `/api/companies/${made.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === wiki!.id)!;
+    expect(row.funding).toBe("Claude Max");
+  });
+
+  it("links an existing company's default-model agent when a plan is connected after it exists (BOS-3586)", async () => {
+    // Rod's must-fix, second half: a company made before its plan was connected is fixed the moment the plan is
+    // added, on the real POST /api/funding-sources path, without waiting for a restart.
+    const c = (ctx = await setup());
     const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
-    await c.db.delete(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
-    await linkUnpaidDefaultAgentsOnce(c.db);
-    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]).toMatchObject({ fundingSourceId: claude!.id });
+    expect(wiki!.fundingSourceId).toBeNull();
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]).toMatchObject({ fundingSourceId: claude.id });
+    const row = ((await c.req("GET", `/api/companies/${c.company.id}/agents`)).json() as Array<{ id: string; funding: string | null }>).find((a) => a.id === wiki!.id)!;
+    expect(row.funding).toBe("Claude Max");
+  });
+
+  it("never links a default-model agent to a pay-as-you-go account added after the company exists (BOS-3586)", async () => {
+    // Connecting an API key must not move a Default agent onto it: only a plan is linked automatically.
+    const c = (ctx = await setup());
+    const [wiki] = await c.db.select().from(agents).where(and(eq(agents.companyId, c.company.id), eq(agents.duty, "wiki")));
+    await c.req("POST", "/api/funding-sources", { name: "Anthropic API", kind: "api_credit", provider: "anthropic" });
+    expect((await c.db.select().from(agents).where(eq(agents.id, wiki!.id)))[0]!.fundingSourceId).toBeNull();
   });
 
   it("records a default-model run against the account that paid for it (BOS-3586)", async () => {

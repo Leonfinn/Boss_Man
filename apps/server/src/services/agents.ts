@@ -47,37 +47,69 @@ export const currentAgents = (): SQL => isNull(agents.retiredAt);
 export const UNPAID_AGENT_BACKFILL_DONE = "agent_unpaid_backfill:bos-3586";
 
 /**
- * BOS-3586, one-time pass at start (like repairRunSourcesOnce): links the agents hired or set up before this fix
- * with no account AND no model (the built-in Wiki Maintainer on a new company, an older Default hire) to a
- * subscription account that can run their harness, so their row names the plan instead of "No account to run on yet".
- *
- * It is deliberately narrow. Only a blank model is linked: a blank model is the harness's default, so any
- * subscription that can run the harness pays for it at no extra cost. An agent with a named model is left as it is
- * (the owner chose no saved source could pay it), so a real model is never moved onto an account nobody chose - least
- * of all a pay-as-you-go one (BOS-3335's confirm). It runs once at start rather than on a read, so the Agents page GET
- * never writes, and a company created later gets it on the next start. A failure leaves the guard unset and is retried.
- * Never throws.
+ * BOS-3586: the harness for a built-in agent that starts with no model and no account (the Wiki Maintainer). A blank
+ * model is that harness's default, so any subscription that can run it pays for it at no extra cost.
+ */
+export const WIKI_MAINTAINER_HARNESS = "claude";
+
+/** A funding-source row as the automatic Default-model pick needs it: a subscription pays for any model of its provider. */
+export type FundingSourceRow = Pick<typeof fundingSources.$inferSelect, "id" | "name" | "kind" | "provider" | "fallbackRank">;
+
+/**
+ * The subscription that pays for a blank-model (Default) agent on `harness`, in the owner's pick order, or null when no
+ * subscription can run it. A blank model is the harness's default, so any subscription whose provider serves the
+ * harness can pay for it (BOS-3586). Deliberately narrow: only a subscription is picked automatically, never a
+ * pay-as-you-go account nobody chose (BOS-3335's confirm).
+ */
+export function fittingSubscriptionFor(harness: string, rows: readonly FundingSourceRow[]): FundingSourceRow | null {
+  const fits: FundingFit[] = rows.filter((s) => s.kind === "subscription").map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
+  const pick = fitsFundingSources(harness, "", fits, null)[0];
+  return pick ? rows.find((s) => s.id === pick.id) ?? null : null;
+}
+
+/**
+ * BOS-3586: links every current agent with no account AND no model (the built-in Wiki Maintainer on a new company, an
+ * older Default hire) to a subscription that can run their harness, so their row names the plan instead of "No account
+ * to run on yet". It is deliberately narrow. Only a blank model is linked: a blank model is the harness's default, so
+ * any subscription that can run the harness pays for it at no extra cost. An agent with a named model is left as it is
+ * (the owner chose no saved source could pay it), so a real model is never moved onto an account nobody chose - least of
+ * all a pay-as-you-go one (BOS-3335's confirm). `onlyCompanyId` narrows it to one company (a new company, or the
+ * company whose plan was just connected). Returns how many agents it linked. Never throws.
+ */
+export async function linkUnpaidDefaultAgents(db: Db, onlyCompanyId?: string, log: (message: string) => void = (m) => console.warn(m)): Promise<number> {
+  try {
+    const sources = await db.select().from(fundingSources);
+    if (!sources.some((s) => s.kind === "subscription")) return 0;
+    const where = and(isNull(agents.retiredAt), isNull(agents.fundingSourceId), sql`coalesce(${agents.model}, '') = ''`, ...(onlyCompanyId ? [eq(agents.companyId, onlyCompanyId)] : []));
+    const unpaid = await db.select({ id: agents.id, agentKind: agents.agentKind }).from(agents).where(where);
+    let linked = 0;
+    for (const a of unpaid) {
+      const pick = fittingSubscriptionFor(a.agentKind, sources);
+      if (!pick) continue;
+      await db.update(agents).set({ fundingSourceId: pick.id }).where(eq(agents.id, a.id));
+      linked += 1;
+    }
+    if (linked) log(`unpaid-agent link (BOS-3586): linked ${linked} default-model agent${linked === 1 ? "" : "s"} with no account to a subscription that can run them.`);
+    return linked;
+  } catch (err) {
+    log(`unpaid-agent link (BOS-3586) failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
+  }
+}
+
+/**
+ * BOS-3586, one-time pass at start (like repairRunSourcesOnce): links the agents hired or set up before this fix to a
+ * plan that can run them, using linkUnpaidDefaultAgents. Later companies are linked when they are created, and when a
+ * new plan is connected (so a company made before its plan was connected is fixed straight away, without a restart).
+ * The pass runs once at start rather than on a read, so the Agents page GET never writes. A failure leaves the guard
+ * unset and is retried. Never throws.
  */
 export async function linkUnpaidDefaultAgentsOnce(db: Db, log: (message: string) => void = (m) => console.warn(m)): Promise<{ applied: boolean; linked: number }> {
   try {
     const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UNPAID_AGENT_BACKFILL_DONE));
     if (done) return { applied: false, linked: 0 };
-    const sources = await db.select().from(fundingSources);
-    // A subscription is the "no extra cost" account a Default agent runs on; nothing else is linked automatically.
-    const plans = sources.filter((s) => s.kind === "subscription");
-    let linked = 0;
-    if (plans.length) {
-      const unpaid = await db.select({ id: agents.id, agentKind: agents.agentKind }).from(agents).where(and(isNull(agents.retiredAt), isNull(agents.fundingSourceId), sql`coalesce(${agents.model}, '') = ''`));
-      const fits: FundingFit[] = plans.map((s) => ({ id: s.id, name: s.name, kind: s.kind, provider: s.provider, fallbackRank: s.fallbackRank, accountsForModels: true }));
-      for (const a of unpaid) {
-        const pick = fitsFundingSources(a.agentKind, "", fits, null)[0];
-        if (!pick) continue;
-        await db.update(agents).set({ fundingSourceId: pick.id }).where(eq(agents.id, a.id));
-        linked += 1;
-      }
-    }
+    const linked = await linkUnpaidDefaultAgents(db, undefined, log);
     await db.insert(settings).values({ key: UNPAID_AGENT_BACKFILL_DONE, value: { at: new Date().toISOString(), linked } }).onConflictDoNothing();
-    if (linked) log(`unpaid-agent backfill (BOS-3586): linked ${linked} default-model agent${linked === 1 ? "" : "s"} with no account to a subscription that can run them.`);
     return { applied: true, linked };
   } catch (err) {
     log(`unpaid-agent backfill (BOS-3586) failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`);

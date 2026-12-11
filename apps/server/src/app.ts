@@ -18,7 +18,7 @@ import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
-import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
+import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, fittingSubscriptionFor, linkUnpaidDefaultAgents } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
@@ -2031,8 +2031,11 @@ export async function buildApp(opts: AppOptions) {
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, instructions: CEO_TEMPLATE.instructions })
           .returning();
-        // The wiki maintainer starts paused: the owner gives it a model and starts it (R73).
-        await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: "claude", paused: true, duty: "wiki" });
+        // The wiki maintainer starts paused: the owner gives it a model and starts it (R73). It has no model (a blank
+        // model is the harness's default), so link it now to a plan that can run it, when one is already connected
+        // (BOS-3586 Criterion 4). Without one it stays unpaid until the owner connects a plan, which links it then.
+        const wikiFunding = fittingSubscriptionFor(WIKI_MAINTAINER_HARNESS, await tx.select().from(fundingSources))?.id ?? null;
+        await tx.insert(agents).values({ companyId: company!.id, name: "Wiki Maintainer", role: "worker", agentKind: WIKI_MAINTAINER_HARNESS, paused: true, duty: "wiki", fundingSourceId: wikiFunding });
         return { company: company!, ceo: ceo! };
       });
       // With the launcher, a new company's runner starts by itself (R55); a failure is the owner's to see.
@@ -2408,10 +2411,17 @@ export async function buildApp(opts: AppOptions) {
         quotaOverage: b.quotaOverage ?? defaultQuotaOverage(b.kind, b.provider) ?? "pause",
         quotaDisabledWindows: b.quotaDisabledWindows ?? [],
       };
-      if (b.provider !== "google") return reply.code(201).send(await funding.create(input));
+      if (b.provider !== "google") {
+        const row = await funding.create(input);
+        // BOS-3586: a plan connected after a company exists links its unpaid default-model agents (the built-in Wiki
+        // Maintainer) straight away, without waiting for a restart. Only a subscription is linked; a key never is.
+        if (row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
+        return reply.code(201).send(row);
+      }
       // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
       const saved = await funding.saveGoogle({ create: input });
       if ("other" in saved) return reply.code(409).send({ error: "already_exists", message: googleTaken(saved.other) });
+      if (saved.row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
       return reply.code(201).send(saved.row);
     });
 
