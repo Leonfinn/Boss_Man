@@ -433,11 +433,20 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
  * quietly skipped.
  */
 export async function checkChangedCommands({ changed, dist, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
-  const files = (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => (l.split("\t")[1] ?? "").trim()).filter(Boolean);
-  if (!files.length) return [];
-  const problems = [];
+  if (!fileList(changed).length) return [];
+  return changedProblems({ files: fileList(changed), dist, fetchImpl, latestTag });
+}
+
+// The changed paths from `git diff --name-status` lines ("A\tpath", "M\tpath"), in order.
+const fileList = (changed) => (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => (l.split("\t")[1] ?? "").trim()).filter(Boolean);
+
+// The work checkChangedCommands does, kept apart from its signature: that lets the pre-review check call it OUTSIDE the
+// module's top-level await, so Node does not warn "unsettled top-level await" when the process exits straight after the
+// verdict (the build it runs loads this module again for its own CLI guard, and that second load keeps the pending await).
+async function changedProblems({ files, dist, fetchImpl, latestTag }) {
   // Built into a folder of this run's own (TMPDIR is set on a check), so two checks never share a build.
   const distDir = dist ?? path.join(process.env.TMPDIR || tmpdir(), `bossman-commands-${process.pid}`);
+  const problems = [];
   try {
     let sources;
     if (files.some((f) => f.startsWith("apps/site/"))) {
@@ -498,21 +507,30 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const repoOnly = args.includes("--repo-only");
   const changedArg = args.find((a) => a.startsWith("--changed="));
   const dist = args.find((a) => !a.startsWith("--")) ?? path.join(root, "apps/site/dist");
-  const problems = changedArg
-    ? await checkChangedCommands({ changed: changedArg.slice("--changed=".length) })
-    : repoOnly
-      ? checkCommandPlaceholders({ dist: "", repoRoot: root })
-      : placeholdersOnly
-        ? checkCommandPlaceholders({ dist })
-        : await checkCommands({ dist });
-  if (problems.length) {
-    console.error(problems.map((p) => "- " + p).join("\n"));
-    console.error(`\nCommand check failed: ${problems.length} problem(s). A copyable command or download link on the site does not work as pasted, so the publish is refused.`);
-    process.exit(1);
+  const report = (problems) => {
+    if (problems.length) {
+      console.error(problems.map((p) => "- " + p).join("\n"));
+      console.error(`\nCommand check failed: ${problems.length} problem(s). A copyable command or download link on the site does not work as pasted, so the publish is refused.`);
+      process.exit(1);
+    }
+    console.log(
+      repoOnly || placeholdersOnly || changedArg
+        ? "Command check passed: no copyable command has a placeholder the reader must fill in"
+        : "Command check passed: every copyable command and download link works as pasted",
+    );
+  };
+  if (changedArg) {
+    // Run OUTSIDE this module's top-level await: the build it calls loads this file again for its own CLI guard, and a
+    // second load while the first is still awaiting makes Node print "unsettled top-level await" as the process exits.
+    const changed = changedArg.slice("--changed=".length);
+    changedProblems({ files: fileList(changed), dist, fetchImpl: fetch, latestTag: githubLatestTag }).then(report);
+  } else {
+    report(
+      repoOnly
+        ? checkCommandPlaceholders({ dist: "", repoRoot: root })
+        : placeholdersOnly
+          ? checkCommandPlaceholders({ dist })
+          : await checkCommands({ dist }),
+    );
   }
-  console.log(
-    repoOnly || placeholdersOnly || changedArg
-      ? "Command check passed: no copyable command has a placeholder the reader must fill in"
-      : "Command check passed: every copyable command and download link works as pasted",
-  );
 }
