@@ -217,12 +217,15 @@ async function setup(opts: { secondAccount?: boolean } = {}) {
   const rex = await hire("Rex");
   const rod = await hire("Rod");
   for (const a of [ceo, rex, rod]) await db.update(agents).set({ fundingSourceId: source.id }).where(eq(agents.id, a.id));
+  // The built-in Wiki Maintainer is paid from the plan too (BOS-3586): the company's POST /api/companies ran before the
+  // source existed, so POST /api/funding-sources linked it when Claude Max was added.
+  const [wiki] = await db.select().from(agents).where(and(eq(agents.companyId, company.id), eq(agents.duty, "wiki")));
   const tick = async () => {
     await built.scheduler.slow();
     return built.scheduler.tick();
   };
   const accountCards = () => db.select().from(decisions).where(and(eq(decisions.companyId, company.id), like(decisions.question, "%Claude Max%")));
-  return { ...built, db, close, req, company, ceo, rex, rod, source, second, commands, endRun, tick, clock, release, accountCards };
+  return { ...built, db, close, req, company, ceo, rex, rod, wiki: wiki!, source, second, commands, endRun, tick, clock, release, accountCards };
 }
 
 /** Polls until `check` returns true, with a deadline (no fixed sleep: GitHub's runners are several times slower). */
@@ -280,7 +283,9 @@ describe("a used-up account (BOS-3701)", () => {
     // Exactly one alert names the account, and it says when it resets and how many agents wait.
     const cards = await c.accountCards();
     expect(cards).toHaveLength(1);
-    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 3 agents are waiting.");
+    // Four agents are paid from Claude Max: the CEO, Rex, Rod, and the built-in Wiki Maintainer (BOS-3586 links it to the plan).
+    expect(c.wiki.fundingSourceId).toBe(c.source.id);
+    expect(cards[0]!.question).toContain("Claude Max is used up until Mon 16 Nov 15:00 UTC. 4 agents are waiting.");
     // The CEO is paid from the same account with nothing to fall back on, so no source has room for it: the owner gets it.
     expect((cards[0]!.context as { decisionsKind?: string }).decisionsKind).toBe("alert:account_used_up_owner");
     expect(cards[0]!.tier).toBe("owner");
