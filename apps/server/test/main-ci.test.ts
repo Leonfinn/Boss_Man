@@ -415,6 +415,33 @@ describe("the main-CI watcher", () => {
     expect(made!.urgent).toBe(true);
   });
 
+  it("BOS-4139: a failed daily install test goes to the CEO whoever merged last, as one ticket for both machines, with no suspect commits", async () => {
+    ctx = await setup();
+    const c = ctx;
+    // Dana, a foreground agent, merged the commit main is at: an ordinary red would be hers. This one is about the live website.
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, title: "Tidy the guides", systemState: "done", columnId: (await c.work.board(c.project.id)).columns.at(-1)!.id, assigneeAgentId: c.dev.id, mergeCommit: sha("f") });
+    c.gh.runs = [run(71, "failure", sha("f"), { event: "schedule", name: "Daily install test" })];
+    const step = "Run the install commands from the live website, unchanged";
+    // Both machines run the same job name, so their failures are one key.
+    c.gh.jobs[71] = [job("live install", [["Set up job", "success"], [step, "failure"]]), { ...job("live install", [["Set up job", "success"], [step, "failure"]]), id: 7101 }];
+    c.gh.log = "FAIL: the live page shows no install command (no code box runs install-images.sh)";
+    await c.service.run();
+    const made = (await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("The website's install command fails its daily test"));
+    expect(made).toHaveLength(1);
+    expect(made[0]!.assigneeAgentId).toBe(c.ceo.id);
+    expect(made[0]!.urgent).toBe(true);
+    expect(made[0]!.title).toContain(step);
+    expect(made[0]!.body).toContain("https://github.com/leon/site/actions/runs/71");
+    expect(made[0]!.body).toContain("shows no install command");
+    expect(made[0]!.body).not.toContain("Suspects");
+    expect(made[0]!.body).not.toContain("Tidy the guides");
+    expect(c.woken.filter((w) => w.agentId === c.ceo.id && w.ticketId === made[0]!.id)).toHaveLength(1);
+    expect(c.woken.some((w) => w.agentId === c.dev.id)).toBe(false);
+    // The next pass opens nothing new.
+    await c.service.run();
+    expect((await c.db.select().from(tickets).where(eq(tickets.projectId, c.project.id))).filter((t) => t.title.startsWith("The website's install command fails its daily test"))).toHaveLength(1);
+  });
+
   it("gives the ticket to the CEO, not a background-lane agent, and names them as a lead (BOS-1635)", async () => {
     ctx = await setup();
     const c = ctx;

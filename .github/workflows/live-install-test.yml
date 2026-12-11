@@ -1,0 +1,72 @@
+name: Daily install test
+
+# BOS-4139: the website's install command was broken from the day it was published until the owner tried it (BOS-4137). This
+# workflow is the check that does not need a person: every day, and straight after each run of the Install test workflow (which
+# follows every release), it reads the LIVE website's install guide, takes the install commands exactly as the page shows them, and
+# runs them unchanged on a clean, throwaway machine (x86 and arm64, real Docker, no Boss Man files, no cached images). A pass means
+# each command ended well and Boss Man answers /api/health. Nothing about the commands is kept in this repository: a page that shows a
+# command that cannot work (a 404 download, a placeholder that breaks the shell) fails here, which is the point.
+#
+# A red run is reported like any failed workflow on main: Boss Man's main CI watcher opens a ticket for the CEO (see
+# apps/server/src/services/main-ci.ts, DAILY_INSTALL_WORKFLOW) and the run's output is kept as an artifact for 14 days
+# (scripts/live-install-test.sh writes result.json and one output log per command).
+#
+# It reads a public web page and a public GitHub release; it needs no secret and changes nothing in the repository or the registries.
+# Its token can only read this repository's contents. Settings (all optional, Settings > Secrets and variables > Actions > Variables):
+#   LIVE_INSTALL_SITE_URL   the site's https origin to test (default: SITE_URL if set there, else the project's own site)
+#   LIVE_INSTALL_PAGES      guide pages to read, space separated, with no leading slash (default guides/install-on-linux)
+# A website publish that Boss Man itself makes (scripts/publish-site.sh, run by the Release Manager) cannot start a GitHub run, so it
+# is tested by the next daily run, at most a day later. Disk: the machine is thrown away after the run; what stays is the run's output
+# folder, under 5 MB per machine (the script fails the run when it is bigger), kept 14 days.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_run:
+    workflows: ["Install test"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: "Guide pages to read, space separated (default: the repository variable, else guides/install-on-linux)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  live-install:
+    # The same job name on both machines on purpose: the main CI watcher opens one ticket per failing job and step, so a failure on both
+    # machines is one ticket for the CEO, not two. The machine is printed in the output and in the artifact's name.
+    name: live install
+    # A cancelled Install test run says nothing about the website; every other end (green, red, skipped) is worth a look.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the install commands from the live website, unchanged
+        env:
+          LIVE_INSTALL_SITE_URL: ${{ vars.LIVE_INSTALL_SITE_URL || vars.SITE_URL || 'https://bossman.website' }}
+          LIVE_INSTALL_PAGES: ${{ inputs.pages || vars.LIVE_INSTALL_PAGES || 'guides/install-on-linux' }}
+          LIVE_INSTALL_OUT: ${{ runner.temp }}/live-install-out
+        run: scripts/live-install-test.sh
+      - name: Keep the output (runs even when the test failed)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-install-${{ matrix.arch }}
+          path: ${{ runner.temp }}/live-install-out
+          retention-days: 14
+          if-no-files-found: warn

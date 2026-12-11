@@ -36,6 +36,12 @@ const MAX_HICCUP_RERUNS = 1;
 /** BOS-2795: the website republish (BOS-2787) is this job of this workflow (.github/workflows/install-test.yml). */
 const SITE_WORKFLOW = "Install test";
 const SITE_JOB = "site";
+/**
+ * BOS-4139: the daily install test (.github/workflows/live-install-test.yml) runs the install commands the LIVE website shows. A red
+ * run is about the website and the release, not about the commit main happened to be at, so its ticket always goes to the CEO (never
+ * to whoever merged last) and carries no list of suspect commits.
+ */
+export const DAILY_INSTALL_WORKFLOW = "Daily install test";
 /** How many older runs are read to find the first one that broke. */
 const LOOK_BACK = 10;
 /** Runs per page, and the most pages read back to the last pass's mark (BOS-2468): 500 runs, many hours of a busy main. */
@@ -267,7 +273,11 @@ export function mainCiService(
   }
 
   /** The ticket whose merge produced `sha`: its assignee takes the failure; otherwise the CEO. */
-  async function breaker(projectId: string, companyId: string, sha: string): Promise<{ agentId: string | null; ticketTitle: string | null; byCeo: boolean; lead: string | null }> {
+  async function breaker(projectId: string, companyId: string, sha: string, workflow = ""): Promise<{ agentId: string | null; ticketTitle: string | null; byCeo: boolean; lead: string | null }> {
+    if (workflow === DAILY_INSTALL_WORKFLOW) {
+      const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+      return { agentId: ceo?.id ?? null, ticketTitle: null, byCeo: true, lead: null };
+    }
     const [t] = await db.select({ assignee: tickets.assigneeAgentId, title: tickets.title }).from(tickets).where(and(eq(tickets.projectId, projectId), eq(tickets.mergeCommit, sha)));
     let lead: string | null = null;
     if (t?.assignee) {
@@ -633,7 +643,9 @@ export function mainCiService(
           }
           continue;
         }
-        const title = `Main's CI is failing: ${f.workflow} / ${f.job} / ${f.step}`.slice(0, 200);
+        // BOS-4139: the daily install test is about the live website, so it is named for what a visitor loses.
+        const daily = f.workflow === DAILY_INSTALL_WORKFLOW;
+        const title = (daily ? `The website's install command fails its daily test: ${f.job} / ${f.step}` : `Main's CI is failing: ${f.workflow} / ${f.job} / ${f.step}`).slice(0, 200);
         // A ticket opened by hand for this same failure counts: don't open a second one (BOS-1703).
         // (Tickets this watcher opened carry its closing line in the body; one it called green earlier is not "by hand", so a second break opens a fresh one.)
         const [byHand] = (await db.select({ id: tickets.id, title: tickets.title, body: tickets.body }).from(tickets).where(and(eq(tickets.projectId, p.id), ne(tickets.systemState, "done"))))
@@ -645,16 +657,37 @@ export function mainCiService(
         // BOS-1688: where main was is not what broke it (a scheduled run fails wherever main happens to be). The
         // ticket names both ends of the range and only calls a commit a suspect if it changed the failing job's files.
         const { first, green } = streak(runs, run);
-        const blame = await suspectsOf(cfg, token, f, first, green);
+        // BOS-4139: no suspect commits for the daily install test: it fails when the page, a release or GitHub changes, wherever main is.
+        const blame = daily ? { suspects: [], others: [], note: null } : await suspectsOf(cfg, token, f, first, green);
         const top = blame.suspects[0];
-        const who = await breaker(p.id, p.companyId, top?.sha ?? first.headSha);
+        const who = await breaker(p.id, p.companyId, top?.sha ?? first.headSha, f.workflow);
         const suspectLines = await Promise.all(
           blame.suspects.map(async (s, i) => {
             const from = await ticketOfCommit(p.id, s.sha);
             return `  ${i + 1}. ${short(s.sha, s.message)}: ${s.reason}${from ? ` (ticket "${from}")` : ""}`;
           }),
         );
-        const body = [
+        const body = daily
+          ? [
+              `The daily install test failed in ${p.name}: a visitor who pastes the install command from the live website would not end up with a running Boss Man.`,
+              "",
+              `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
+              `- Job: ${f.job}${f.jobUrl ? ` (${f.jobUrl})` : ""}`,
+              `- Step: ${f.step}`,
+              `- What it does: it reads the live install guide, runs each install command exactly as the page shows it on a clean machine and checks that Boss Man answers /api/health. This is about the live website and the newest release, not about the commit main was at (${short(run.headSha, run.headMessage)}).`,
+              `- Where to look: the run's artifacts (live-install-amd64 and live-install-arm64): result.json says why, output-N.log is the full output of command N.`,
+              "- Likely causes: the page shows a command that cannot work (a download that is a 404, a placeholder), the newest release lacks a file the command needs, GitHub changed, or an image or dependency moved.",
+              "",
+              "Error lines (secrets redacted):",
+              "```",
+              ...f.lines,
+              "```",
+              "",
+              NEVER_WEAKEN,
+              "",
+              "Boss Man opens one ticket for each failing step and adds later failed runs here. It says here when the test passes again.",
+            ].join("\n")
+          : [
           `GitHub CI is failing on ${p.defaultBranch} in ${p.name}.`,
           "",
           `- Run: ${run.url} (${run.event}, ${run.createdAt})`,
