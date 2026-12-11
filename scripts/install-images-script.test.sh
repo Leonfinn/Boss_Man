@@ -231,25 +231,26 @@ grep -q 'git checkout "\$RELEASE_SHA" -- docker-compose.images.yml .*deploy/penp
 grep -q 'cp scripts/install-images.sh install-images.sh; sign_files+=(install-images.sh)' "$rel" || fail "release.yml does not publish and sign scripts/install-images.sh as install-images.sh"
 grep -q 'install-images.sh install-images.sh.sigstore.json' "$rel" || fail "release.yml does not attach install-images.sh and its signature to the release"
 grep -q "pattern 'install-images.sh\*'" "$repo_root/.github/workflows/install-test.yml" || fail "install-test.yml does not download the release's install-images.sh"
-# The command in every guide: the newest release's install-images.sh, the file name release.yml publishes.
+# BOS-4140: the newest release (0.1.0-beta.4) has no install-images.sh asset, so the pasted command 404s and the --host <host-ip>
+# form is a shell syntax error. Until BOS-4137 ships a working release, no public guide may show the copyable command: both say it is
+# coming with 0.1.0-beta.5 instead. When BOS-4137 puts the command back, restore the positive checks here.
 for g in docs/35-install-from-images.md apps/site/src/guides/_shared/install/one-command.md; do
-  grep -qF '/install-images.sh" | bash' "$repo_root/$g" || fail "$g does not show the one pasted command"
-  grep -qF 'curl -fsS https://api.github.com/repos/Leonfinn/Boss_Man/releases | grep -m1' "$repo_root/$g" || fail "$g's command does not find the newest release first"
+  grep -qF '/install-images.sh" | bash' "$repo_root/$g" && fail "$g still shows the pasted command (BOS-4140: it 404s until BOS-4137)"
+  grep -qF -- '--host <host-ip>' "$repo_root/$g" && fail "$g still shows the --host <host-ip> placeholder (BOS-4140: it is a shell syntax error)"
+  grep -qF 'is coming with the next release (0.1.0-beta.5)' "$repo_root/$g" || fail "$g does not say the one command is coming with 0.1.0-beta.5"
 done
 for p in install-on-linux install-on-proxmox; do
-  grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not lead with the one command"
-  [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one command"
+  grep -q '{{> install/one-command}}' "$repo_root/apps/site/src/guides/$p.md" || fail "$p.md does not include the one-command note"
+  [ "$(grep -n 'install/one-command' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" -lt "$(grep -n '^## Do it by hand' "$repo_root/apps/site/src/guides/$p.md" | cut -d: -f1)" ] || fail "$p.md shows the manual steps before the one-command note"
 done
-# BOS-3691: the one command has never run on a real TrueNAS machine, so the TrueNAS guide leads with the by-hand steps, says why, and shows
-# the command after them as a preview with the folder on a pool (the script has no default folder there). When a real run shows it
-# working, swap the order and change this check (BOS-3735).
+# BOS-3691: the one command has never run on a real TrueNAS machine, so the TrueNAS guide leads with the by-hand steps and says why. Until
+# BOS-4137 it shows no command at all. When a real run shows it working, restore the command and the positive checks (BOS-3735).
 tn="$repo_root/apps/site/src/guides/install-on-truenas.md"
-# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
-grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail "the TrueNAS guide does not show the one command with --dir on a pool"
-[ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
-grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
+grep -qF '/install-images.sh" | bash' "$tn" && fail "the TrueNAS guide still shows the pasted command (BOS-4140)"
+grep -qF -- '--dir /mnt/<your pool>/boss-man' "$tn" && fail "the TrueNAS guide still shows the --dir placeholder command (BOS-4140)"
+grep -qF 'is coming with the next release (0.1.0-beta.5)' "$tn" || fail "the TrueNAS guide does not say the one command is coming with 0.1.0-beta.5"
 grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
-grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" && fail "docs/35 still shows the TrueNAS --dir placeholder command (BOS-4140)"
 # The guides name the same two Proxmox settings the script's sentence names.
 grep -qF 'Options → Features, tick Nesting and keyctl' "$S" || fail "the script's LXC sentence changed: update the guides"
 for g in docs/35-install-from-images.md docs/32-proxmox.md; do grep -q 'Nesting' "$repo_root/$g" || fail "$g does not name the Nesting setting"; done
