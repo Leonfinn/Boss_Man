@@ -12,7 +12,7 @@ import { checkJobs,checkWorkers, companies, decisions, notifications, projects, 
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
-import { activeWaits, WAIT_RULES } from "../src/services/update-waits.js";
+import { activeWaits, AUTO_WRAPUP_TELL_LEAD_MIN, WAIT_RULES } from "../src/services/update-waits.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -1397,6 +1397,72 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
     expect(all.endedAt).not.toBeNull();
   });
 
+  // BOS-4043: on 9 Dec the hold's record kept "Waiting for 3 runs to finish" from 13:27 to 14:00, though the last run ended at
+  // 13:31: the banner's words were written once, when the wrap-up started, and never again.
+  it("BOS-4043: the hold's record follows the banner's run count down to the run's end", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds).where(eq(updateHolds.kind, "wrapup")))[0]!.events.map((e) => e.text).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toContain("Waiting for 1 run to finish.");
+    await c.maintenance.step();
+    expect(await banners()).toHaveLength(1); // nothing changed: nothing new is written
+    await c.finish(a);
+    await c.maintenance.step();
+    const after = await banners();
+    expect(after).toHaveLength(2);
+    expect(after.at(-1)).not.toContain("Waiting for");
+  });
+
+  // BOS-4043 (Rod's review): the drain's own pass (a runner update under way with a wrap-up pressed during it) writes the
+  // banner's words too, not only the wrap-up branch.
+  it("BOS-4043: a wrap-up pressed during a runner drain records the run count falling too", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const b = await c.company("Other Co", "other-co");
+    await c.wake(a);
+    await c.wake(b);
+    await c.scheduler.tick();
+    await c.req("POST", "/api/maintenance/start", {});
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text)).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toContain("Waiting for 2 runs to finish.");
+    await c.finish(a);
+    await c.maintenance.step();
+    const after = await banners();
+    expect(after.at(-1)).toContain("Waiting for 1 run to finish.");
+    expect(after.length).toBeGreaterThanOrEqual(2);
+  });
+
+  // BOS-4091: on 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 although the last agent run had
+  // ended and only a merge check on the runner held the swap: the banner's words were worked out with a check count of 0.
+  it("BOS-4091: the record names the checks the swap waits on, and drops them when they end", async () => {
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    await c.wake(a);
+    await c.scheduler.tick();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "quick", commit: "c1", tree: "t1", state: "running", startedAt: new Date(), lastOutputAt: new Date() })
+      .returning();
+    await c.req("POST", "/api/maintenance/start", {});
+    await c.req("POST", "/api/maintenance/wrapup", {});
+    const banners = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text)).filter((t) => t.startsWith("Wrap-up banner said: "));
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 run and 1 check \(\w+-1\) to finish\./);
+    await c.finish(a);
+    await c.maintenance.step();
+    // Only the check is left: the last line says so, and never "1 run".
+    expect((await banners()).at(-1)).toMatch(/Waiting for 1 check \(\w+-1\) to finish\./);
+    expect((await banners()).at(-1)).not.toContain("1 run");
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
+    await c.maintenance.step();
+    expect((await banners()).at(-1)).not.toContain("Waiting for");
+  });
+
   it("BOS-2933: a wrap-up pressed during a runner drain records the runner update as its tie", async () => {
     const c = (ctx = await setup());
     await c.req("POST", "/api/maintenance/start", {});
@@ -2052,7 +2118,7 @@ describe("a wrap-up is tied to the whole update chain it was pressed for (BOS-26
   const ID = "11111111-2222-4333-8444-555555555555";
   const putWait = (c: { db: Awaited<ReturnType<typeof setup>>["db"] }, value: object) => c.db.insert(settings).values({ key: "deploy_wait", value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 
-  it("replay of 26 Nov: pressed while the server update was going in, it holds through the trial for the queued runner update, names both, and ends with the swap", async () => {
+  it("replay of 26 Nov: pressed while the server update was going in, it stays on for the queued runner update (agents back at work until near the trial's end, BOS-3963), names both, and ends with the swap", async () => {
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     const a = await c.company("App Co", "app-co");
     await putWait(c, serverWait(c, "sent"));
@@ -2069,12 +2135,22 @@ describe("a wrap-up is tied to the whole update chain it was pressed for (BOS-26
     await putWait(c, serverWait(c, "window", { windowUntil: trialEnd }));
     await c.maintenance.step();
     const m = (await c.maint()) as { kind: string; wrapTie: { server?: { stage: string; liveAt: string }; runner?: { stage: string } } };
-    expect(m).toMatchObject({ kind: "wrapup", wrapForUpdate: "runner", wrapTie: { server: { stage: "live-trial", liveAt: expect.any(String) }, runner: { stage: "queued" } } });
-    // Work is held through the trial as "wrap-up pending".
+    expect(m).toMatchObject({ kind: "wrapup", wrapForUpdate: "runner", wrapTie: { by: "boss-man", server: { stage: "live-trial", liveAt: expect.any(String) }, runner: { stage: "queued" } } });
+    // BOS-3963: the owner's ask got the server update in, so it became Boss Man's own wrap-up for the runner update. Work
+    // starts again in the trial (it was held through all of it before), until the lead time before the trial's end.
+    await c.wake(a);
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+    const h = await getHold(c.db);
+    expect(h).toMatchObject({ handedOverAt: expect.any(String), auto: { startsAt: trialEnd } });
+    c.advance(Date.parse(h!.auto!.tellAt) - c.now().getTime());
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(1); // the run that started in the trial is asked to finish
+    await c.finish(a);
+    // From then on new work is held as "wrap-up pending".
     await c.wake(a);
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
     // The trial ends; the runner request goes to the host and builds.
-    c.advance(15 * MIN);
+    c.advance(AUTO_WRAPUP_TELL_LEAD_MIN * MIN);
     await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
     await c.db.delete(settings).where(eq(settings.key, "self_deploy_runner_due"));
     await report(c.dir, { id: "runner-1", target: "runner", result: "running" }, c.now());

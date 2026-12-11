@@ -12,7 +12,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions } from "../src/db/schema.js";
 import { alertClearing } from "../src/services/alert-clearing.js";
-import { diskBreakdown, folderLabel } from "../src/services/disk-breakdown.js";
+import { diskBreakdown, folderLabel, foldersOnThisDisk, type Folder } from "../src/services/disk-breakdown.js";
 import { flagOf, growthRun, nextWatch, readRaised, trackFolders, type DayParts, type FolderWatch } from "../src/services/folder-ceilings.js";
 
 const GB = 1024 ** 3;
@@ -70,6 +70,47 @@ describe("the disk card carries each folder's ceiling", () => {
     expect(part("backups").ceiling).toBeUndefined();
     // A folder this host keeps in a Docker volume is listed apart, and still carries its ceiling.
     expect(b.apart.find((p) => p.key === "claude")!.ceiling).toBe(ceilingFor("claude"));
+  });
+});
+
+// BOS-3603: a folder the runner says sits inside another one is "of which" on the card and not added to the sum.
+describe("the disk card marks a folder that sits inside another (BOS-3603)", () => {
+  const input = (folders: Folder[]) => ({
+    usedBytes: 300 * GB,
+    docker: [],
+    folders,
+    elsewhereBytes: 0,
+    reservedBytes: 0,
+    backupsBytes: null,
+    databaseBytes: null,
+    weekAgoParts: null,
+  });
+  const nested = { key: "opencode" as const, bytes: 75 * GB, inDockerVolume: false, insideKey: "runnerData" as const };
+  const holder = { key: "runnerData" as const, bytes: 87 * GB, inDockerVolume: false };
+
+  it("OpenCode history inside the working data is marked, kept in the list, and left out of the sum", () => {
+    const b = diskBreakdown(input([holder, nested]));
+    expect(b.parts.map((p) => [p.key, p.insideKey ?? null])).toEqual([["runnerData", null], ["opencode", "runnerData"]]);
+    expect(b.sum).toBe(87 * GB);
+    expect(b.overlap).toBe(0);
+    expect(b.parts[1]!.note).toContain("already counted in Runner working data");
+  });
+  it("a holder that is not on the card as an added line leaves the nested folder as a line of its own", () => {
+    const missing = diskBreakdown(input([nested]));
+    expect(missing.parts[0]!.insideKey).toBeUndefined();
+    expect(missing.sum).toBe(75 * GB);
+    const inVolume = diskBreakdown(input([{ ...holder, inDockerVolume: true }, nested]));
+    expect(inVolume.parts.find((p) => p.key === "opencode")!.insideKey).toBeUndefined();
+    expect(inVolume.sum).toBe(75 * GB);
+  });
+  it("two runners add up, and the folder stays inside only when every runner says so", () => {
+    const rep = (f: Folder[]) => ({ totalBytes: 100 * GB, folders: f });
+    const both = foldersOnThisDisk([rep([holder, nested]), rep([holder, nested])], 100 * GB).here;
+    expect(both.find((f) => f.key === "opencode")).toEqual({ key: "opencode", bytes: 150 * GB, inDockerVolume: false, insideKey: "runnerData" });
+    const oneSilent = foldersOnThisDisk([rep([holder, nested]), rep([holder, { ...nested, insideKey: undefined }])], 100 * GB).here;
+    expect(oneSilent.find((f) => f.key === "opencode")!.insideKey).toBeUndefined();
+    const older = foldersOnThisDisk([rep([holder, { key: "opencode", bytes: 1 * GB, inDockerVolume: false }])], 100 * GB).here;
+    expect("insideKey" in older[1]!).toBe(false);
   });
 });
 

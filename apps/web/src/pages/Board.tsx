@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { FilterPanel, useIsPhone } from "../components/FilterPanel";
 import { buildCsv, download } from "../csv";
 import { api, today, FEATURE_STATUSES, FEATURE_STATUS_LABEL, RISKS, type Board as BoardData, type Company, type Feature, type FeatureStatus, type Project, type Risk, type ScoredFeatures } from "../api";
-import { blockBucket, blockedHeading, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
+import { blockBucket, blockedHeading, boardLane, groupBlocked, isParkedByDate, BULK_TICKET_MAX, GO_LIVE_EXPLAINED, POINTS_EXPLAINED, mergedLaneCounts, watchGroup, ticketRef, type Criterion } from "@boss-man/shared";
 import { ImagePreviews, useImageAttach, withAttachments } from "../components/ImageAttach";
 import { OwnerAsksLaneHead, OwnerAsksStrip, SameQuestionLine, sameQuestionAs, sameQuestionText } from "../components/OwnerAsks";
 import { OwnerMessageBox, tooLongToSend } from "../components/OwnerMessageBox";
@@ -32,6 +32,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { LiveWorkMark } from "../components/LiveWorkMark";
 import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
@@ -698,7 +699,15 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
     return n ? ticketRef(prefix, n) : null;
   };
-  const waitsFull = blockers.map((b) => `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${b.until ? ` (until ${b.until})` : ""}`).join("; ");
+  // BOS-3636: name the lane the blocker is shown in, in the same words as the Blocked lane's group heading, so a card's
+  // "Waits on BOS-3609 (approved, waiting to merge)" can never read "(in review)" for work that is approved and merging.
+  const blockerLane = (b: (typeof blockers)[number]) =>
+    b.ticketState ? boardLane({ systemState: b.ticketState, reviewStage: b.ticketReviewStage ?? null, waitingOnOwner: b.ticketWaitingOnOwner ?? null }).words : "";
+  const waitsLine = (b: (typeof blockers)[number]) => {
+    const lane = blockerLane(b);
+    return `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${lane ? ` (${lane})` : ""}${b.until ? ` (until ${b.until})` : ""}`;
+  };
+  const waitsFull = blockers.map(waitsLine).join("; ");
   const titleCut = useCut(titleRef, t.title, open);
   const noteCut = useCut(noteRef, noteText, open);
   const waitsCut = useCut(waitsRef, waitsFull, open);
@@ -817,6 +826,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             {blockers.map((b) => (
               <span key={b.ticketId} className="waits-line">
                 <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ? `${refOf(b)} · ` : ""}{b.ticketTitle ?? "a task"}</a>
+                {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 {b.until ? ` (until ${b.until})` : ""}
               </span>
             ))}
@@ -825,12 +835,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span ref={waitsRef} className="note clamp1" title={hover(waitsCut, waitsFull)}>
             Waits on{" "}
             {blockers.length === 1 ? (
-              <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+              <>
+                <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+                {blockerLane(blockers[0]!) ? ` (${blockerLane(blockers[0]!)})` : ""}
+              </>
             ) : (
               blockers.map((b, i) => (
                 <span key={b.ticketId}>
                   {i > 0 && ", "}
                   <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ?? b.ticketTitle ?? "a task"}</a>
+                  {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 </span>
               ))
             )}
@@ -881,12 +895,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         </span>
       )}
-      {!!t.working?.length && (
-        <span className="working" role="status">
-          <span className="pulse-dot" aria-hidden="true" />
-          {t.working.join(" and ")}
-        </span>
-      )}
+      <LiveWorkMark variant="card" liveCount={t.working?.length ?? 0} label={t.working?.join(" and ") ?? ""} />
       <div className="row">
         <span className="who" title={who ? `${who.name} (${who.agentKind})` : undefined}>
           {who && <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />}
@@ -1066,14 +1075,18 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
     // BOS-1909: in Ready the "Next up" tickets (an agent's one waiting start) sit on top.
     if (col.systemState === "ready") return [{ col, tickets: [...open].sort((a, b) => Number(!!b.nextUp) - Number(!!a.nextUp)), mine: false }];
     if (col.systemState !== "review") return [{ col, tickets: open, mine: false }];
+    // BOS-3636: the review sub-lanes come from the shared boardLane function, so a blocker's label ("approved, waiting to
+    // merge") and the lane its own card shows can't disagree. The column's state is authoritative here (we are splitting
+    // the review column), so pass it rather than each card's own state.
+    const lane = (t: (typeof open)[number]) => boardLane({ systemState: col.systemState, reviewStage: t.reviewStage, waitingOnOwner: t.waitingOnOwner }).key;
     // A reviewer's hold (BOS-808): passed, kept from merging on purpose. Its own lane, shown only when something is held.
-    const held = open.filter((t) => t.reviewStage === "held");
+    const held = open.filter((t) => lane(t) === "held");
     // BOS-1906: handed in, its quick check is queued or running, no reviewer is asked yet. Its own lane at the top, shown only when there is one.
-    const checking = open.filter((t) => t.reviewStage === "checking");
+    const checking = open.filter((t) => lane(t) === "checking");
     return [
       ...(checking.length ? [{ col, tickets: checking, mine: false, checking: true }] : []),
-      { col, tickets: open.filter((t) => t.reviewStage !== "merging" && t.reviewStage !== "held" && t.reviewStage !== "checking"), mine: false },
-      { col, tickets: open.filter((t) => t.reviewStage === "merging"), mine: false, merging: true },
+      { col, tickets: open.filter((t) => lane(t) === "in_review"), mine: false },
+      { col, tickets: open.filter((t) => lane(t) === "merging"), mine: false, merging: true },
       ...(held.length ? [{ col, tickets: held, mine: false, held: true }] : []),
       { col, tickets: waiting, mine: true },
     ];

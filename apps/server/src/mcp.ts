@@ -686,7 +686,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
       const settle = blocksTicketId ? await afterMergeCardNote(db, blocksTicketId, question, options, criterionIndexes) : "";
       const recordNote = recordAnswer?.kind === "stale" ? recordAnswer.message : recordAnswer ? `Raised with stillNeeded, though Boss Man's record answers it: ${recordAnswer.line}. The card carries that line at its head.` : "";
       const extra = `${skipped.length ? `\n\n${skipped.join("\n")}` : ""}${settle ? `\n\n${settle}` : ""}${links ? `\n\n${links}` : ""}${unmarkedGoLive ? `\n\n${unmarkedGoLive}` : ""}${askNotes ? `\n\n${askNotes}` : ""}${recordNote ? `\n\n${recordNote}` : ""}`;
-      if (d.withCeo) return text(`Decision ${d.id} went to the CEO first, because it needs none of the owner's hands, money, secrets or sign-off. If the CEO doesn't settle it within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it reaches the owner. ${OWNER_HANDS_HINT} You'll be woken with the answer; don't wait in this turn.${extra}`);
+      if (d.withCeo) return text(`Decision ${d.id} went to the CEO first, because it needs none of the owner's hands, money, secrets or sign-off. If the CEO doesn't settle it within ${CEO_QUESTION_HANDOVER_MINUTES} minutes it reaches the owner. ${OWNER_HANDS_HINT}${criterionIndexes?.length ? " The CEO's answer is a reading and records no verdict on the criterion: you report it yourself once you are woken. Only the owner's own answer records one." : ""} You'll be woken with the answer; don't wait in this turn.${extra}`);
       return text(`Decision ${d.id} is in the owner's queue. You'll be woken with the answer; don't wait in this turn.${extra}`);
     },
   );
@@ -1012,7 +1012,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
           }));
         }
         const rows = await db
-          .select({ id: runsTable.id, agent: agents.name, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, batchSize: batchSizeOfRun(), model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, costCheck: runsTable.costCheck })
+          .select({ id: runsTable.id, agent: agents.name, role: agents.role, harness: agents.agentKind, number: tickets.number, origin: runsTable.origin, wakeReason: wakeReasonOf(), changedAnything: runsTable.changedAnything, batchSize: batchSizeOfRun(), model: runsTable.model, startedAt: runsTable.startedAt, endedAt: runsTable.endedAt, outcome: runsTable.outcome, stopReason: runsTable.stopReason, account: runOriginQuery("runs").account, inputTokens: runsTable.inputTokens, outputTokens: runsTable.outputTokens, cachedReadTokens: runsTable.cachedReadTokens, cachedWriteTokens: runsTable.cachedWriteTokens, firstCallInputTokens: runsTable.firstCallInputTokens, costCheck: runsTable.costCheck })
           .from(runsTable)
           .leftJoin(agents, eq(agents.id, runsTable.agentId))
           .leftJoin(tickets, eq(tickets.id, runsTable.ticketId))
@@ -2033,8 +2033,8 @@ export async function mcpRoutes(app: FastifyInstance, db: Db, services: Services
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     reply.hijack();
     reply.raw.on("close", () => {
-      void transport.close();
-      void server.close();
+      void transport.close().catch(() => undefined); // BOS-4031: a closing session never ends the process
+      void server.close().catch(() => undefined);
     });
     await server.connect(transport);
     await transport.handleRequest(req.raw, reply.raw, req.body);

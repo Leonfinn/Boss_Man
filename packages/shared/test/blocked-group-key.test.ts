@@ -54,6 +54,26 @@ describe("blockGroupKey", () => {
     expect(blockGroupKey(blocked({ blockedBy: [ticket(5, "done")] }), NOW, ref).what).toBe("BOS-5 (done)");
   });
 
+  // BOS-3636: the label names the Board lane the blocker's card is in, not its stored state.
+  it("BOS-3636: a blocker approved and held says 'approved, waiting to merge', never 'in review'", () => {
+    const heldApproved = by({ ticketId: "t3246", ticketNumber: 3246, ticketState: "review", ticketReviewStage: "held", ticketWaitingOnOwner: false });
+    expect(blockGroupKey(blocked({ blockedBy: [heldApproved] }), NOW, ref).what).toBe("BOS-3246 (approved, waiting to merge)");
+    const merging = by({ ticketId: "t1", ticketNumber: 1, ticketState: "review", ticketReviewStage: "merging" });
+    expect(blockGroupKey(blocked({ blockedBy: [merging] }), NOW, ref).what).toBe("BOS-1 (approved, waiting to merge)");
+  });
+
+  it("BOS-3636: an awaiting-review blocker keeps 'in review'; a being-checked blocker says 'being checked'", () => {
+    const awaiting = by({ ticketId: "t2", ticketNumber: 2, ticketState: "review", ticketReviewStage: "awaiting_review" });
+    expect(blockGroupKey(blocked({ blockedBy: [awaiting] }), NOW, ref).what).toBe("BOS-2 (in review)");
+    const checking = by({ ticketId: "t3", ticketNumber: 3, ticketState: "review", ticketReviewStage: "checking" });
+    expect(blockGroupKey(blocked({ blockedBy: [checking] }), NOW, ref).what).toBe("BOS-3 (being checked)");
+  });
+
+  it("BOS-3636: a blocker waiting for the owner says so, not 'in review'", () => {
+    const onOwner = by({ ticketId: "t4", ticketNumber: 4, ticketState: "review", ticketReviewStage: null, ticketWaitingOnOwner: true });
+    expect(blockGroupKey(blocked({ blockedBy: [onOwner] }), NOW, ref).what).toBe("BOS-4 (waiting for you)");
+  });
+
   it("waits on an answer on a card when a decision is listed", () => {
     expect(blockGroupKey(blocked({ blockedBy: [by({ decisionId: "d1" })] }), NOW, ref)).toEqual({
       kind: "decision",
