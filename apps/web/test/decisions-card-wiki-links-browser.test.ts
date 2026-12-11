@@ -79,14 +79,14 @@ describe.skipIf(!browser || !server)("BOS-4167 wiki page links on decision cards
         await page.goto(`${server!.resolvedUrls.local[0]}#/decisions`, { waitUntil: "domcontentloaded", timeout: 60_000 });
         await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
         await page.waitForSelector("a[href^='#/wiki/']", { timeout: 30_000 });
-        const hrefs = await page.evaluate(() => [...document.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? ""));
+        const hrefs = await page.evaluate(() => [...document.querySelectorAll("a")].map((a) => (a as HTMLAnchorElement).getAttribute("href") ?? ""));
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) await page.screenshot({ path: `${dir}/bos-4167-${s.name}.png`, fullPage: true });
         // The report card and the agent card each link to a page, the report page by its stored folder slug.
         expect(hrefs).toContain(`#/wiki/${COMPANY}/${SLUG}`);
         expect(hrefs).toContain(`#/wiki/${COMPANY}/engineering/architecture/plans`);
         // The only ticket link is the real BOS-3455 reference; nothing links "bos-3455" read out of the slug.
-        const ticketHrefs = hrefs.filter((h) => h.startsWith("#/tickets/"));
+        const ticketHrefs = (hrefs as string[]).filter((h) => h.startsWith("#/tickets/"));
         expect(new Set(ticketHrefs)).toEqual(new Set(["#/tickets/t3455"]));
         // A page link never lands on a ticket address built from its slug.
         expect(hrefs).not.toContain(`#/wiki/${COMPANY}/engineering/t3455`);
