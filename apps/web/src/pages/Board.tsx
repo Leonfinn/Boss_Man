@@ -909,9 +909,19 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   );
 }
 
+type BoardElSource = {
+  current: HTMLElement | null;
+  subscribe: (fn: (el: HTMLElement | null) => void) => () => void;
+};
+
 /** BOS-2828 / BOS-4121: "More columns to the right" hint, isolated from Board state so scrolling to
  * the right edge never re-renders the whole Kanban board or shifts layout mid-swipe. */
-function BoardMoreHint({ boardEl }: { boardEl: HTMLElement | null }) {
+function BoardMoreHint({ source }: { source: BoardElSource }) {
+  const [boardEl, setBoardEl] = useState<HTMLElement | null>(() => source.current);
+  useEffect(() => {
+    setBoardEl(source.current);
+    return source.subscribe(setBoardEl);
+  }, [source]);
   const [state, setState] = useState({ overflows: false, more: false });
   useEffect(() => {
     if (!boardEl) {
@@ -960,9 +970,26 @@ function BoardMoreHint({ boardEl }: { boardEl: HTMLElement | null }) {
 export function Board({ companies, projectId, subpage, go, onCompaniesChanged, decisionsOpen }: { companies: Company[]; projectId: string | undefined; subpage?: string; go: (to: string) => void; onCompaniesChanged: () => void; /** The Decisions badge's figure, so the board can say how many open questions hold no task. */ decisionsOpen?: number | null }) {
   // The wheel over the sideways board must scroll the page even when the hand adds a little sideways movement (BOS-1915).
   const wheelToPageRef = useWheelToPage();
-  const [boardEl, setBoardEl] = useState<HTMLElement | null>(null);
+  // Subscribable ref so BoardMoreHint sees .board-scroll mount/unmount without causing extra Board re-renders.
+  const boardElSource = useRef<(BoardElSource & { set: (el: HTMLElement | null) => void }) | null>(null);
+  if (!boardElSource.current) {
+    const listeners = new Set<(el: HTMLElement | null) => void>();
+    const src = {
+      current: null as HTMLElement | null,
+      subscribe(fn: (el: HTMLElement | null) => void) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      set(el: HTMLElement | null) {
+        if (src.current === el) return;
+        src.current = el;
+        for (const fn of listeners) fn(el);
+      },
+    };
+    boardElSource.current = src;
+  }
   const boardScrollRef = useCallback((el: HTMLElement | null) => {
-    setBoardEl(el);
+    boardElSource.current!.set(el);
     wheelToPageRef(el);
   }, [wheelToPageRef]);
   const hasCode = useHasCode();
@@ -1525,7 +1552,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       )}
       {view === "features" && featureList.length > 0 && !visibleFeatures.length && <p className="muted">No features in the states you have switched on. Switch more states on above.</p>}
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
-      {view !== "features" && <BoardMoreHint boardEl={boardEl} />}
+      {view !== "features" && <BoardMoreHint source={boardElSource.current} />}
       {view !== "features" && (
       <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>
