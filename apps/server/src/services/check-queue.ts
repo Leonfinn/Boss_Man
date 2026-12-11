@@ -19,7 +19,7 @@ import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
-import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
+import { agedTier, frontWaiting, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
@@ -213,7 +213,7 @@ export function readPolicy(v: unknown): SlotPolicy {
 }
 
 /** R46 (BOS-1814): why a machine with a free slot did not take a queued job it could take. `expected`: the owner already sees this reason elsewhere (a server-update pause, their own machine setting), so no alarm. */
-export type CheckDecline = { jobId: string; ticketId: string; kind: CheckJob["kind"]; scope: CheckJob["scope"]; code: "update_hold" | "machine_policy" | "reserve" | "slot_rules" | "no_code"; text: string; expected: boolean };
+export type CheckDecline = { jobId: string; ticketId: string; kind: CheckJob["kind"]; scope: CheckJob["scope"]; code: "update_hold" | "machine_policy" | "reserve" | "slot_rules" | "no_code" | "not_ready"; text: string; expected: boolean };
 export type ClaimResult = { jobs: CheckJob[]; declined: CheckDecline | null };
 const declineOf = (j: CheckJob, code: CheckDecline["code"], text: string, expected: boolean): CheckDecline => ({ jobId: j.id, ticketId: j.ticketId, kind: j.kind, scope: j.scope, code, text, expected });
 
@@ -542,12 +542,14 @@ export function checkQueue(db: Db) {
   /**
    * BOS-1516: "Move to front" for a ticket still waiting for a merge train seat. It has no check job to mark yet, so the move is
    * made on the train: the ticket is seated ahead of every other waiting ticket (below a merge-line fix). True when it moved,
-   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in tier). Nothing is skipped: it
+   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in line). Nothing is skipped: it
    * still runs its whole check once seated.
+   * BOS-3879: the move is made with the train's `front` (not `retier(0)`), because an urgent ticket is already tier 0 and the
+   * old tier-only raise found nothing to change, so the CEO's prioritise_merge said "nothing to move" for it (BOS-3859, BOS-3873).
    */
   async function moveSeatWaiter(companyId: string, ticketId: string, by: string, reason?: string, now = new Date()): Promise<boolean> {
     const [t] = await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
-    if (!t || !retierWaiting(t.projectId, ticketId, 0)) return false;
+    if (!t || !frontWaiting(ticketId)) return false;
     await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge line${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
     return true;
   }
@@ -1072,5 +1074,24 @@ export function checkQueue(db: Db) {
 
   const place = (ticketId: string) => mergePlace(db, ticketId);
 
-  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
+  /**
+   * BOS-4073: the next queued job a check worker could take right now (not held by a red main, a train seat, or a server/runner
+   * update hold, and matching the worker's `takes` setting), or null when nothing is waiting for it. Used so an online worker
+   * that is not ready (e.g. out-of-date tools) is still surfaced in idleSlots and raises the idle-check-slot alarm instead of
+   * going silently unused.
+   */
+  async function nextForWorker(companyId: string, now = new Date(), quickOnly = false, takes: MachineTakes = "both"): Promise<CheckJob | null> {
+    const soft = await softHold(db, now);
+    if (soft.on && blocksClass("server-quiet", "quick-check-worker")) return null;
+    const longHeld = soft.on || quickOnly;
+    const order = (await servable(now, true)).filter(
+      (j) =>
+        j.companyId === companyId &&
+        (!longHeld || !isLong(j)) &&
+        (takes === "both" || (takes === "merge" ? j.kind === "merge" : j.kind !== "merge")),
+    );
+    return order[0] ?? null;
+  }
+
+  return { list, slots, setSlots, runnerPolicy, setRunnerPolicy, train, setTrain, trainUnprovenCap, spareSlots, laneAge, setLaneAge, place, liveMergeOrder, liveMergeSince, enqueue, retarget, moveToFront, moveSeatWaiter, claimNext, claimNextWhy, claimOn, claimOnWhy, nextForWorker, progress, complete, readLog, failedJobs, logChars, pruneLogs, cancel, markStuck, requeue, requeueRunning, requeueWorker, sweepStuck, setMainState, status };
 }
