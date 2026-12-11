@@ -5,7 +5,7 @@
 // These tests cover each way a skill enters a library: the stub is read from its pinned source or left out by name,
 // every other import refuses a SKILL.md with no instructions, and the owner is told what a skill leans on outside it.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
@@ -150,21 +150,31 @@ const fakeFetch = (async (input: string | URL) => {
   return new Response("not found", { status: 404 });
 }) as typeof fetch;
 
-let ctx: { close: () => Promise<void> } | undefined;
-afterEach(async () => {
-  await ctx?.close();
-  ctx = undefined;
-  asked.length = 0;
-});
+let activeFetch: typeof fetch = fakeFetch;
+const dispatchFetch = ((input: string | URL | Request, init?: RequestInit) => activeFetch(input, init)) as typeof fetch;
 
-async function setup(fetchImpl: typeof fetch = fakeFetch) {
+let shared: Awaited<ReturnType<typeof createShared>>;
+async function createShared() {
   const { db, close } = await openPglite(undefined, { fresh: true });
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, fetch: fetchImpl });
-  ctx = { close: async () => (await built.app.close(), await close()) };
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, fetch: dispatchFetch });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
-  return { db, req, built };
+  return { db, req, built, close: async () => (await built.app.close(), await close()) };
+}
+
+beforeAll(async () => {
+  shared = await createShared();
+});
+afterAll(async () => shared?.close());
+afterEach(() => {
+  activeFetch = fakeFetch;
+  asked.length = 0;
+});
+
+function useFetch(fetchImpl: typeof fetch = fakeFetch) {
+  activeFetch = fetchImpl;
+  return shared;
 }
 
 describe("company import of a Paperclip export (the HolidayHours path)", () => {
@@ -176,7 +186,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
   });
 
   it("previews which skills will be read from their source without claiming scripts: []", async () => {
-    const { db } = await setup();
+    const { db } = useFetch();
     const pre = await previewPackage(db, readPackage(paperclipZip()));
     expect(pre.counts.skills).toBe(3);
     const wp = pre.skills.find((s) => s.name === "writing-plans");
@@ -187,7 +197,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
 
   it("reads each pointer at its pinned commit into fetchedSkills (never directly into pkg.skills), one tree per repository", async () => {
     const pkg = readPackage(paperclipZip());
-    const { built } = await setup();
+    const { built } = useFetch();
     await fetchPointedSkills(pkg, built.skills);
     expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
     const wp = pkg.fetchedSkills.find((s) => s.name === "writing-plans")!;
@@ -202,7 +212,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
 
   it("leaves out a pointer it can't read, naming the link, and imports the rest", async () => {
     const pkg = readPackage(paperclipZip());
-    const { built } = await setup((async () => new Response("down", { status: 404 })) as typeof fetch);
+    const { built } = useFetch((async () => new Response("down", { status: 404 })) as typeof fetch);
     await fetchPointedSkills(pkg, built.skills);
     expect(pkg.skills.map((s) => s.name)).toEqual(["ai-seo"]);
     expect(pkg.fetchedSkills).toEqual([]);
@@ -211,7 +221,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
 
   it("leaves out a fetched skill that would take its holder over the skills allowance", async () => {
     const pkg = readPackage(paperclipZip());
-    const { built } = await setup();
+    const { built } = useFetch();
     const was = LIMITS.perAgentBytes;
     // ai-seo (vendored) is under 100 bytes; writing-plans read from its source is more, so with a 100-byte allowance it can't fit.
     LIMITS.perAgentBytes = 100;
@@ -226,7 +236,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
   });
 
   it("imports through the route: pointed skills wait for approval and no agent holds them until approved", async () => {
-    const { db, req, built } = await setup();
+    const { db, req, built } = useFetch();
     const res = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64") });
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
@@ -269,7 +279,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
         }).map(([p, t]) => [p, strToU8(t)]),
       ),
     );
-    const { db, req, built } = await setup();
+    const { db, req, built } = useFetch();
     const res = await req("POST", "/api/companies/import", { zip: Buffer.from(zip).toString("base64") });
     expect(res.statusCode).toBe(201);
     const { companyId, checklist } = res.json() as { companyId: string; checklist: string[] };
@@ -290,10 +300,10 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
   });
 
   it("checks cheap import preconditions (duplicate name, bad funding source) before making external GitHub fetches", async () => {
-    const { req } = await setup();
-    await req("POST", "/api/companies", { name: "Holiday Test" });
+    const { req } = useFetch();
+    await req("POST", "/api/companies", { name: "Dup Precheck Co" });
     asked.length = 0;
-    const dup = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64") });
+    const dup = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64"), name: "Dup Precheck Co" });
     expect(dup.statusCode).toBe(409);
     expect(asked).toEqual([]);
     const badFund = await req("POST", "/api/companies/import", { zip: Buffer.from(paperclipZip()).toString("base64"), name: "Fresh Co", fundingSourceId: "00000000-0000-4000-8000-000000000001" });
@@ -301,32 +311,33 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
     expect(asked).toEqual([]);
   });
 
-  it("short-circuits remaining GitHub pointers on 429 rate limit, survives malformed JSON, and respects overall time budget", async () => {
-    // 1. 429 short-circuit: second GitHub repo is never requested.
+  it("short-circuits remaining GitHub pointers on 429 rate limit", async () => {
     let ghCalls = 0;
-    const { built: b429 } = await setup((async () => {
+    const { built } = useFetch((async () => {
       ghCalls++;
       return new Response("rate limited", { status: 429 });
     }) as typeof fetch);
     const pkg429 = readPackage(paperclipZip());
-    await fetchPointedSkills(pkg429, b429.skills, { concurrency: 1 });
+    await fetchPointedSkills(pkg429, built.skills, { concurrency: 1 });
     expect(ghCalls).toBe(1);
     expect(pkg429.skillsLeftOut.filter((l) => l.includes("rate-limiting"))).toHaveLength(2);
+  });
 
-    // 2. Malformed JSON (would throw SyntaxError) is caught per pointer instead of failing the whole import.
-    const { built: bBadJson } = await setup((async () => new Response("not-json{{{", { status: 200 })) as typeof fetch);
+  it("survives malformed JSON per pointer instead of failing the whole import", async () => {
+    const { built } = useFetch((async () => new Response("not-json{{{", { status: 200 })) as typeof fetch);
     const pkgBad = readPackage(paperclipZip());
-    await fetchPointedSkills(pkgBad, bBadJson.skills);
+    await fetchPointedSkills(pkgBad, built.skills);
     expect(pkgBad.fetchedSkills).toEqual([]);
     expect(pkgBad.skillsLeftOut.filter((l) => l.includes("couldn't read"))).toHaveLength(2);
+  });
 
-    // 3. Overall time budget moves leftover pointers into skillsLeftOut cleanly.
-    const { built: bSlow } = await setup((async (_url: string | URL, init?: RequestInit) =>
+  it("respects the overall time budget and moves leftover pointers into skillsLeftOut cleanly", async () => {
+    const { built } = useFetch((async (_url: string | URL, init?: RequestInit) =>
       new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
       })) as typeof fetch);
     const pkgSlow = readPackage(paperclipZip());
-    await fetchPointedSkills(pkgSlow, bSlow.skills, { budgetMs: 30, concurrency: 2 });
+    await fetchPointedSkills(pkgSlow, built.skills, { budgetMs: 30, concurrency: 2 });
     expect(pkgSlow.fetchedSkills).toEqual([]);
     expect(pkgSlow.skillsLeftOut.filter((l) => l.includes("timed out"))).toHaveLength(2);
   });
@@ -344,7 +355,7 @@ describe("company import of a Paperclip export (the HolidayHours path)", () => {
           }).map(([p, t]) => [p, strToU8(t)]),
         ),
       );
-      const { built } = await setup();
+      const { built } = useFetch();
       const pkg = readPackage(zip);
       await fetchPointedSkills(pkg, built.skills);
       expect(pkg.fetchedSkills).toHaveLength(1);
@@ -360,8 +371,8 @@ describe("the other ways in refuse a SKILL.md with no instructions", () => {
   const empty = "---\nname: blank\ndescription: Nothing here.\n---\n";
 
   it("Settings upload: a file, a folder or a zip's folder is refused, naming the file", async () => {
-    const { req } = await setup();
-    const { company } = (await req("POST", "/api/companies", { name: "Up Co" })).json() as { company: { id: string } };
+    const { req } = useFetch();
+    const { company } = (await req("POST", "/api/companies", { name: "Up Empty Co" })).json() as { company: { id: string } };
     const one = await req("POST", `/api/companies/${company.id}/skills`, { from: "upload", files: [{ path: "SKILL.md", content: b64(empty) }] });
     expect(one.statusCode).toBe(400);
     expect(one.json().message).toBe("SKILL.md has a name and description but no instructions after them, so the skill would do nothing when loaded.");
@@ -372,18 +383,18 @@ describe("the other ways in refuse a SKILL.md with no instructions", () => {
   });
 
   it("Settings upload: a full skill is stored with its body and files, and its outside needs come back", async () => {
-    const { req, db } = await setup();
-    const { company } = (await req("POST", "/api/companies", { name: "Up Co" })).json() as { company: { id: string } };
+    const { req, db } = useFetch();
+    const { company } = (await req("POST", "/api/companies", { name: "Up Full Co" })).json() as { company: { id: string } };
     const res = await req("POST", `/api/companies/${company.id}/skills`, { from: "upload", files: [{ path: "geo/SKILL.md", content: b64(SHAPES.quoted!) }, { path: "geo/references/a.md", content: b64("ref") }] });
     expect(res.statusCode).toBe(201);
     expect(res.json()[0].notes).toEqual(["Check seo-geo before agents use it: its steps use files that aren't in its folder (scripts/geo_check.py), so those steps will fail."]);
-    const [row] = await db.select().from(skills).where(eq(skills.name, "seo-geo"));
+    const [row] = await db.select().from(skills).where(and(eq(skills.companyId, company.id), eq(skills.name, "seo-geo")));
     expect(skillInstructions(row!.files).body).toContain("Run `scripts/geo_check.py`.");
     expect(row!.files.map((f) => f.path)).toEqual(["SKILL.md", "references/a.md"]);
   });
 
   it("the Write form still saves an empty body (its own confirm guards it)", async () => {
-    const { req } = await setup();
+    const { req } = useFetch();
     const { company } = (await req("POST", "/api/companies", { name: "W Co" })).json() as { company: { id: string } };
     expect((await req("POST", `/api/companies/${company.id}/skills`, { from: "written", name: "draft", description: "A draft.", body: "" })).statusCode).toBe(201);
   });
@@ -395,7 +406,7 @@ describe("the other ways in refuse a SKILL.md with no instructions", () => {
       if (url === "https://api.github.com/repos/example-org/pack/commits/main") return new Response(JSON.stringify({ sha: PIN }));
       return fakeFetch(input);
     }) as typeof fetch;
-    const { req, db } = await setup(packFetch);
+    const { req, db } = useFetch(packFetch);
     const { company } = (await req("POST", "/api/companies", { name: "Link Co" })).json() as { company: { id: string } };
     const only = await req("POST", `/api/companies/${company.id}/skills`, { from: "link", url: "https://github.com/example-org/pack/tree/main/skills/blank" });
     expect(only.statusCode).toBe(400);
@@ -404,18 +415,18 @@ describe("the other ways in refuse a SKILL.md with no instructions", () => {
     expect(pack.statusCode).toBe(201);
     expect(pack.json().map((s: { name: string }) => s.name).sort()).toEqual(["again", "full"]);
     expect(pack.json()[0].notes).toEqual([expect.stringMatching(/^Left out: blank\/SKILL\.md has a name and description but no instructions/)]);
-    expect((await db.select().from(skills).where(eq(skills.name, "blank"))).length).toBe(0);
+    expect((await db.select().from(skills).where(and(eq(skills.companyId, company.id), eq(skills.name, "blank")))).length).toBe(0);
     delete repos["example-org/pack"];
   });
 
   it("an agent's proposal of an empty skill is refused before any review", async () => {
-    const { req, built } = await setup();
+    const { req, built } = useFetch();
     const { company, ceo } = (await req("POST", "/api/companies", { name: "P Co" })).json() as { company: { id: string }; ceo: { id: string } };
     await expect(built.skillProposals.propose({ companyId: company.id, byAgentId: ceo.id, source: "draft", files: [file("SKILL.md", empty)], why: "x", agentIds: [ceo.id] })).rejects.toThrow(SkillError);
   });
 
   it("copying a body-less skill from another company is refused, and copying a valid skill returns outside-needs notes", async () => {
-    const { req, db } = await setup();
+    const { req, db } = useFetch();
     const { company: srcCo } = (await req("POST", "/api/companies", { name: "Src Co" })).json() as { company: { id: string } };
     const { company: dstCo } = (await req("POST", "/api/companies", { name: "Dst Co" })).json() as { company: { id: string } };
     // Simulate a legacy frontmatter-only row already in Postgres (e.g. HolidayHours).
