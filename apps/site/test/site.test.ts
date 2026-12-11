@@ -82,8 +82,9 @@ describe("build", () => {
     expect(hero).toContain('<script src="/promo.js" defer></script>');
     expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
     // "Watch the full video" is a real control on the site, not a link to GitHub, and it does not claim sound: the
-    // promo video has no audio track.
-    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 3 seconds)</button>');
+    // promo video has no audio track. The length is measured from docs/promo/facts.json (BOS-3694), not typed by hand.
+    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    expect(hero).toContain('aria-label="The full Boss Man promo video, 1 minute 4 seconds long."');
     expect(hero).not.toMatch(/with sound/i);
     expect(hero).not.toMatch(/github\.com/);
     for (const f of ["img/promo-loop.mp4", "img/promo-full.mp4", "img/promo-poster.jpg", "promo.js"]) expect(existsSync(path.join(dist, f)), f).toBe(true);

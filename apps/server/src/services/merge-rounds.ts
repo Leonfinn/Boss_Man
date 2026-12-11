@@ -15,6 +15,7 @@ import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
+import { fixFirstReason } from "./fix-first.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -248,11 +249,16 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   /**
    * BOS-3983: main is red and this ticket is marked as its fix (fixesMergeCheck), both read now. The train reads it on every poll
    * while the ticket waits for a seat or for the members ahead, so a red or a mark that comes after it joined still puts it
-   * first; runRound reads it for each merge job it queues, so that job is one the red main doesn't hold back.
+   * first; runRound reads the mark (markedFix) for each merge job it queues, so that job is one the red main doesn't hold back.
    */
   const fixesRedMain = async (): Promise<boolean> => {
     const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
     return !!r?.fix && r.s === "red";
+  };
+  /** The ticket's fixesMergeCheck mark as it is now (false when it can't be read). */
+  const markedFix = async (): Promise<boolean> => {
+    const [r] = await db.select({ fix: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
+    return !!r?.fix;
   };
   const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
@@ -261,9 +267,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         let prep = ref.prep;
         // BOS-3247: while the project's main is red, the ticket marked as fixing the merge check is the one merge job the queue still
         // serves (check-queue serving(): a red main holds every other merge job). Without this mark the red the writer now sets
-        // would hold the very fix for it. BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set
-        // after it joined lets claimFix seat it alone, and a job queued without the mark would then be held by the red for good.
-        const fixesMain = await fixesRedMain().catch(() => false);
+        // would hold the very fix for it. BOS-3569 rule D: a ticket whose branch changes one of main's red files is main's fix too.
+        // BOS-3983: read the mark now, not from `t` (read when the landing started): a mark set after it joined lets claimFix seat
+        // it alone, and a job queued without the mark would then be held by the red for good.
+        const fixesMain = !!(await fixFirstReason(db, { ...t, fixesMergeCheck: await markedFix() }).catch(() => null));
         const { job, reused } = await queue.enqueue({ companyId: t.companyId, projectId: t.projectId, ticketId, kind: "merge", scope: "full", commit: prep.commit, tree: prep.tree, command, priority: checkPrio, ...(fixesMain ? { fixesMain: true } : {}), ...(o.oom ? { avoidMachine: o.oom.avoid, placeAt: o.oom.placeAt } : {}) });
         // BOS-1289: a merge that starts again after a restart has no waiter on the old process's job. It was adopted above when
         // the tree is the same; a job for another tree (main moved) is left over and would hold a slot beside this one.

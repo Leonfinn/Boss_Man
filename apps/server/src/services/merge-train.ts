@@ -106,6 +106,11 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
 };
 
 export class MergeTrain {
@@ -257,6 +262,28 @@ export class MergeTrain {
     return true;
   }
 
+  /**
+   * BOS-3879: "Move to front" for a ticket waiting for a seat. `retier` only lowers a tier, so an urgent ticket (already tier 0)
+   * kept its join order and the move did nothing (BOS-3859, BOS-3873 on 6 Dec). This makes it the very next ticket seated:
+   * the head of the waiting queue's tier (so it goes ahead of it among equal tiers) and a place before every other waiter. A
+   * seated member keeps its seat, and the ticket already first in line (and already at the head's tier) is left as it is.
+   * True when the order changed.
+   */
+  front(ticketId: string): boolean {
+    const w = this.waiting.get(ticketId);
+    if (!w) return false;
+    const order = this.queue();
+    const head = order[0];
+    const headW = head && head !== ticketId ? this.waiting.get(head) : undefined;
+    const tier = headW ? Math.min(w.priority, headW.priority) : w.priority;
+    const place = [...this.waiting.values()].reduce((min, x) => Math.min(min, x.place), w.place) - 1;
+    if (head === ticketId && w.priority <= tier) return false;
+    w.priority = tier;
+    w.place = place;
+    this.track();
+    return true;
+  }
+
   /** Seats waiting tickets while seats are free; true when this ticket has a seat. Members are never pushed out by a later arrival. */
   seated(ticketId: string): boolean {
     this.admit();
@@ -316,6 +343,7 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
     };
   }
 
@@ -686,6 +714,16 @@ export function trainFor(projectId: string, seats: number, laneAgeMs?: number, u
  */
 export function retierWaiting(projectId: string, ticketId: string, priority: number): boolean {
   return trains.get(projectId)?.retier(ticketId, priority) ?? false;
+}
+
+/**
+ * BOS-3879: make a ticket waiting for a seat (in any project's train on this server) the very next one seated, whatever its
+ * tier. The CEO's prioritise_merge and the owner's Move to front use it for a ticket with no check job yet. False when this
+ * server has no train or the ticket isn't waiting for a seat (it hasn't joined, is already seated, or is already first).
+ */
+export function frontWaiting(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.front(ticketId)) return true;
+  return false;
 }
 
 /**

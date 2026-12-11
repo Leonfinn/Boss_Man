@@ -427,12 +427,10 @@ p { margin: 0; }
 /* The "Where work stands" strip (BOS-1909): counted work first, then a lighter dashed group for what moves by itself. */
 .standing { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .standing-item { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px; font-size: 13px; color: var(--head); text-decoration: none; }
-.standing-item.inProgress { background: var(--green-soft); color: var(--green-ink); }
+.standing-item.inProgress { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
 .standing-item.stuck { background: var(--amber-soft); color: var(--amber-ink); }
 .stuck-line { color: var(--amber-ink); }
-.standing-item.inProgress .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) { .standing-item.inProgress .standing-icon { animation: none; } }
-/* BOS-2879: the dashed box takes its own full row, so its label and items sit on one grid (same left indent, even gaps, no empty band). */
+/* BOS-2879, BOS-3534 (DR-089): the dashed box takes its own full row; green and pulse live only on LiveWorkMark (.standing-item.working). */
 .standing-item.working { background: var(--green-soft); color: var(--green-ink); }
 .standing-item.working .standing-icon { animation: pulse 1.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .standing-item.working .standing-icon { animation: none; } }
@@ -443,7 +441,6 @@ p { margin: 0; }
 .standing-idle { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 @media (max-width: 640px) { .standing { gap: 8px 6px; } .standing-item.inProgress.plain { padding: 0 8px; font-size: 12px; } }
 .standing-idle-list { margin: 0; padding: 0 0 0 18px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-.standing-item.inProgress:not(:has(.standing-icon)) { background: var(--panel-soft, rgba(127, 127, 127, 0.12)); color: var(--head); }
 .standing-quiet { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; padding: 0 12px; border: 1px dashed var(--line-strong); border-radius: 20px; }
 .standing-quiet-title { font-size: 12px; color: var(--muted); margin-right: 8px; }
 .standing-quiet .standing-item { color: var(--muted); padding: 0 8px; }.standing-item:hover { text-decoration: underline; }
@@ -807,6 +804,28 @@ code { font-family: var(--mono); font-size: 0.92em; }
 @media (max-width: 900px) and (pointer: coarse), (max-height: 800px) and (pointer: coarse) {
   .plan-page .pl-refresh { min-height: 32px; padding: 4px 12px; }
   .plan-page .pl-causes-toggle { min-height: 40px; }
+}
+/* A short screen (BOS-3845): one line per part, so the title gets a single line and the reply box and approve
+   controls keep their place above the fold. It goes by height alone (a mouse screen can be short too), so the
+   only touch-sized target here, the title's link, keeps its 44px. */
+@media (max-height: 900px) {
+  .app > main:has(> .page-head.ticket-head) { padding-top: 16px; padding-bottom: 32px; gap: 16px; }
+  .ticket-head { gap: 2px 12px; align-items: flex-start; }
+  .ticket-head > div { width: 100%; }
+  .ticket-head .label { font-size: 13px; margin: 0; }
+  .ticket-head h1 { font-size: 24px; }
+  .ticket-head .ticket-head-more { margin-top: 2px; }
+  .ticket-head .ticket-head-more > summary { min-height: 32px; display: flex; align-items: center; }
+}
+/* On a short screen the owner's first jobs come first, as on a phone: the approval, any pending decision box
+   and the reply box sit above the description, details and record cards, so replying or approving never needs a
+   scroll (BOS-3845). It goes by height alone, so a short mouse screen gets the same order. A tall screen keeps
+   the source order. `.ticket-main` is a flex column at this width, so `order` moves the cards; an empty Scrum
+   Master log has no height and stays put. */
+@media (min-width: 641px) and (max-height: 800px) {
+  .ticket-main > .review-card { order: -3; }
+  .ticket-main > [data-testid="ticket-open-cards"] { order: -2; }
+  .ticket-main > .activity { order: -1; }
 }
 
 /* ---------- CEO chapters ---------- */
@@ -1513,6 +1532,9 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .ticket-layout.props-collapsed { grid-template-columns: minmax(0, 1fr) auto; }
 .ticket-layout.props-collapsed > .ticket-main { grid-column: 1; grid-row: 1; }
 .ticket-layout.props-collapsed > .ticket-props { grid-column: 2; grid-row: 1; min-width: 0; }
+/* Folded, the panel is a one-line card on every screen (BOS-3845, BOS-245): the heading says the status and
+   assignee, so a short laptop that starts it folded loses nothing, and Show brings the full panel back. */
+.props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ticket-props small { font-size: 12px; }
 /* Settings → This host (BOS-924): the reported facts fold away behind a one-line header. Long values
    (compose files, IP lists) wrap inside their column instead of running past the panel; the label column
@@ -1630,7 +1652,6 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
   .ticket-main > .activity { order: -1; }
   .activity-feed { max-height: none; overflow-y: visible; }
   .props-head { flex-wrap: wrap; }
-  .props-glance { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The description's fold and its Edit button need a thumb-sized target too. */
   .card > h2 > .link, .card > div > .btn { min-height: 44px; }
 }
@@ -1793,6 +1814,7 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 .related-row a strong { flex: none; }
 .related-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .related-row .tag { flex: none; }
+.related-until { flex: none; white-space: nowrap; font-size: 12px; color: var(--muted); }
 .related-more { align-self: flex-start; background: none; border: 0; padding: 2px 0; font-size: 13px; color: var(--link, inherit); text-decoration: underline; cursor: pointer; min-height: 0; }
 
 /* Decisions: "Write my own answer" ghost suggestion; the link stands in for Tab on touch screens */

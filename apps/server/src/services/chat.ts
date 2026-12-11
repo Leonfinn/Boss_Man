@@ -11,6 +11,7 @@ import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, ownerChatTraces, projects, runs, tickets, wakes } from "../db/schema.js";
 import { ceoNotesLines, NOTE_LIMITS } from "./agent-notes.js";
+import { currentAgents } from "./agents.js";
 import { forgetRunTrace, runTrace } from "../mcp-trace.js";
 import { missingPageNote } from "./wiki.js";
 import { ownerSetupFacts, ownerSetupLines, workerSetupLines } from "./owner-record.js";
@@ -273,7 +274,7 @@ export function chatService(
 
     /** Everyone the owner can message, CEO first, each with their last message and what they're doing. */
     async threads(companyId: string) {
-      const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, duty: agents.duty, paused: agents.paused, retired: agents.retiredAt }).from(agents).where(eq(agents.companyId, companyId));
+      const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, duty: agents.duty, paused: agents.paused, retired: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
       const last = team.length
         ? await db
             .selectDistinctOn([ownerChatMessages.agentId], { agentId: ownerChatMessages.agentId, role: ownerChatMessages.role, text: ownerChatMessages.text, createdAt: ownerChatMessages.createdAt })

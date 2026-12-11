@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A stand-in ACP adapter: answers initialize and session/new with a model option, and records nothing else.
 // With FAKE_PERMISSION_OPTIONS (a JSON list of permission options) a prompt asks for one permission with
-// those options, writes the answer it got to DUMP and ends the turn; without it a prompt is an error.
+// those options, writes the answer it got to DUMP (if set), emits FAKE_TOOL_UPDATE (if set), and ends the turn;
+// without it a prompt is an error.
 import { writeFileSync } from "node:fs";
 import readline from "node:readline";
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
@@ -17,7 +18,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const options = JSON.parse(process.env.FAKE_PERMISSION_OPTIONS);
     send({ id: "perm-1", method: "session/request_permission", params: { sessionId: "s1", toolCall: { toolCallId: "tc-1", title: "touch /tmp/x", kind: "execute", rawInput: { command: "touch /tmp/x" } }, options } });
   } else if (msg.id === "perm-1" && !msg.method) {
-    writeFileSync(process.env.DUMP, JSON.stringify(msg.result ?? msg.error));
+    if (process.env.DUMP) writeFileSync(process.env.DUMP, JSON.stringify(msg.result ?? msg.error));
+    if (process.env.FAKE_TOOL_UPDATE) {
+      const updates = JSON.parse(process.env.FAKE_TOOL_UPDATE);
+      for (const update of Array.isArray(updates) ? updates : [updates]) {
+        send({ method: "session/update", params: { sessionId: "s1", update } });
+      }
+    }
     send({ id: promptId, result: { stopReason: "end_turn" } });
   } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
 });

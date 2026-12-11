@@ -36,6 +36,7 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/scheduler.ts", kind: "ticketless_limit", why: "too many runs with no ticket" },
   { file: "services/scheduler.ts", kind: "nudge_loop", why: "two agents nudging each other" },
   { file: "services/scheduler.ts", kind: "could_not_start", why: "a run that couldn't start" },
+  { file: "services/scheduler.ts", kind: "no_serving_source", why: "an agent's model fits none of the funding sources (BOS-3609)" },
   { file: "services/scheduler.ts", kind: "alert", why: "the add-on notice" },
   { file: "services/watchdog.ts", kind: "quota_held", why: "work held by the usage limit" },
   { file: "services/deploys.ts", kind: "deploy_tag", why: "a deploy tag that couldn't be moved (DR-033)" },

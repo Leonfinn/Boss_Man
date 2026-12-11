@@ -3,16 +3,17 @@
 // and wakes the agent that asked for a check when the job ends, for whatever reason.
 // BOS-1435 (DR-060): check workers on other machines take jobs the company runner has no free slot for. The runner is
 // always filled first; each ready worker then claims with its own limit. With no ready worker every path is as before.
-import { and, eq, inArray, isNotNull, lt, ne } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, type RunnerCommand, type WorkerCommand, type WorkerRepos } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { checkJobs, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
 import type { CheckBundleStore } from "./check-bundles.js";
 import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type OtherMachine } from "./check-queue.js";
 
 /** R46: one machine with a free check slot that is not taking a queued job it could take. */
 export type IdleSlot = CheckDecline & { companyId: string; machineKey: string; machine: string; since: Date; minutes: number };
-import type { Eligible } from "./check-workers.js";
+import type { Eligible, IneligibleWorker } from "./check-workers.js";
 import { scanListReader, type ScanListWarning } from "./scan-list.js";
 import { blocksClass, type WaitKind } from "./update-waits.js";
 import { tellOnce } from "./tell-once.js";
@@ -42,6 +43,8 @@ export type CheckDispatcherDeps = {
   /** BOS-1435: check workers. Absent (as in older tests) means none. */
   workers?: {
     eligible: (companyId: string) => Promise<Eligible[]>;
+    /** BOS-4073: enabled, connected workers set up for this company that cannot take jobs right now (e.g. out-of-date tools). */
+    ineligible?: (companyId: string) => Promise<IneligibleWorker[]>;
     send: (workerId: string, command: WorkerCommand) => boolean;
     isConnected: (workerId: string) => boolean;
   };
@@ -171,6 +174,19 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
     }
   }
 
+  /**
+   * BOS-3569: the CEO's notice that a ticket was picked as the fix for a red main (fix-first.ts). True when it got through or
+   * there is no one to tell (no wake, no CEO): syncFixFirst then records the pick. False (the wake failed or was dropped): the
+   * pick stays unrecorded and the next pump tells again; tellOnce logs each failure.
+   */
+  async function tellCeoFixFirst(p: FixFirstPick): Promise<boolean> {
+    const wake = deps.wake;
+    if (!wake) return true;
+    const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, p.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+    if (!ceo) return true;
+    return !!(await tellOnce(`fix first ${p.ticketId}`, async () => wake(ceo.id, { ticketId: p.ticketId, reason: FIX_FIRST_WAKE, note: fixFirstNote(p), priority: 2 }), deps.log));
+  }
+
   async function ended(job: CheckJob) {
     if (job.requestedBy && deps.wake) {
       const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
@@ -223,6 +239,9 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
 
   /** Start whatever the free slots allow. Safe to call any time: a job is never claimed twice. */
   async function pump(): Promise<void> {
+    // BOS-3569 rule D: while main is red, the queued quick and merge checks of its fix are marked to start first; the CEO is
+    // told once per ticket and red spell which ticket was picked and why, before the pick is recorded (a restart repeats it, never loses it).
+    await syncFixFirst(db, new Date(), tellCeoFixFirst);
     // The runner is about to be swapped: a job started now would be killed by it, so the runner takes nothing new.
     // BOS-2108: a check worker follows the drain's row in WAIT_RULES, which does not block "quick-check-worker". The swap
     // does not touch the worker's container, and the drain does not wait for worker jobs (runner-busy counts runner jobs
@@ -246,7 +265,10 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
         for (const [k, d] of declined) {
           if (!d.why) continue;
           const before = prior.get(k);
-          idle.set(k, { companyId, machineKey: k, machine: d.machine, ...d.why, since: before && before.jobId === d.why.jobId && before.code === d.why.code ? before.since : t });
+          // BOS-4073: a not_ready worker refuses every queued job for the same machine reason, so keep its idle clock
+          // across passes even if the oldest queued job shifts to the next one in line.
+          const same = before && before.code === d.why.code && (before.jobId === d.why.jobId || d.why.code === "not_ready");
+          idle.set(k, { companyId, machineKey: k, machine: d.machine, ...d.why, since: same ? before.since : t });
         }
       };
       const prior = new Map([...idle].filter(([, v]) => v.companyId === companyId));
@@ -256,7 +278,22 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       // BOS-1436: a worker gets the code only through the company runner, so with no runner able to pack it, no worker is used.
       const packer = runner && deps.bundles && deps.isConnected(runner.id) && deps.bundles.canPack(runner.id) ? runner.id : null;
       const workers = packer ? ((await deps.workers?.eligible(companyId)) ?? []) : [];
+      const notReady = packer ? ((await deps.workers?.ineligible?.(companyId)) ?? []) : [];
+      const noteNotReady = async () => {
+        if (!notReady.length) return;
+        const now = new Date();
+        for (const w of notReady) {
+          const waiting = await queue.nextForWorker(companyId, now, workerQuickOnly, w.takes);
+          if (!waiting) continue;
+          const text = w.reason.replace(/^Out of date:/, "it is out of date:").replace(/^(It|Its|The) /, (m) => m.toLowerCase());
+          declined.set(`worker:${w.id}`, {
+            machine: `check worker "${w.name}"`,
+            why: { jobId: waiting.id, ticketId: waiting.ticketId, kind: waiting.kind, scope: waiting.scope, code: "not_ready", text, expected: false },
+          });
+        }
+      };
       if (!runnerUp && !workers.length) {
+        await noteNotReady();
         settle();
         continue;
       }
@@ -305,6 +342,7 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
       }
       // A job another machine took in this same pass is no longer waiting: only a job still queued counts as declined.
       for (const [k, d] of declined) if (d.why && !(await stillQueued(d.why.jobId))) declined.set(k, { ...d, why: null });
+      await noteNotReady();
       settle();
     }
   }

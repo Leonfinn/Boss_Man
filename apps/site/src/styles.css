@@ -130,9 +130,29 @@ a { color: inherit; text-underline-offset: 3px; }
 .promo-watch { font: inherit; color: var(--chalk); background: none; border: 0; padding: 0; text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); text-underline-offset: 3px; cursor: pointer; }
 .promo-watch:hover { color: #fff; }
 .promo-play { display: none; }
-/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks. */
+/* The pause control (WCAG 2.2.2, BOS-3783): a named button that stops the silent loop, its state announced. It sits
+   beside the video on the dark hero, never under it, so it is never covered by the loop. */
+.promo-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin-top: 12px; }
+.promo-pause { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 18px; font: inherit; font-weight: 700; font-size: 16px; color: var(--chalk); background: var(--night-2); border: 2px solid var(--line-dark); border-radius: 10px; cursor: pointer; }
+.promo-pause:hover { border-color: var(--amber); color: #fff; }
+.promo-pause-glow { display: inline-grid; grid-auto-flow: column; gap: 4px; width: 14px; height: 14px; }
+.promo-pause-glow i { display: block; width: 5px; height: 14px; border-radius: 1px; background: var(--amber); }
+.promo-pause[data-paused="true"] .promo-pause-glow i { width: 0; height: 0; background: none; border-style: solid; }
+.promo-pause[data-paused="true"] .promo-pause-glow i:first-child { border-width: 7px 0 7px 11px; border-color: transparent transparent transparent var(--amber); }
+.promo-pause[data-paused="true"] .promo-pause-glow i:last-child { display: none; }
+/* The bar stays out of the layout until promo.js reveals the pause button (with no JS there is no loop moving, so
+   there is nothing for it to stop). */
+.promo-bar:has(.promo-pause[hidden]) { display: none; }
+.promo-bar-note { font-size: 15px; color: var(--chalk-2); }
+/* The text version of the video (WCAG 1.2.1, BOS-3783): a details block, the site's usual folding pattern. */
+.promo-transcript { margin-top: 16px; max-width: 780px; color: var(--chalk-2); }
+.promo-transcript summary { cursor: pointer; font-weight: 700; color: var(--chalk); text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--amber); text-underline-offset: 3px; }
+.promo-transcript summary:hover { color: #fff; }
+.promo-transcript p { margin: 12px 0 0; font-size: 16px; }
+/* Reduced motion: no autoplay. The still stays and a play button waits on it; the loop starts only if the person asks.
+   The loop is hidden by its [hidden] attribute (promo.js), not by CSS, so asking for it can actually reveal it. */
 @media (prefers-reduced-motion: reduce) {
-  .promo-loop { display: none; }
+  .promo-loop[hidden] { display: none; }
   .promo-play { display: grid; place-items: center; position: absolute; inset: 0; margin: auto; width: 96px; height: 96px; border: 0; border-radius: 50%; background: var(--amber); cursor: pointer; }
   .promo-play::before { content: ""; width: 0; height: 0; margin-left: 8px; border-style: solid; border-width: 18px 0 18px 28px; border-color: transparent transparent transparent var(--ink); }
   .promo-play:hover { background: #f5c97f; }
