@@ -15,27 +15,23 @@
 //
 // Nothing here is tied to one host: the repository is read from the site's own config, the network is a plain fetch, and
 // every address comes from the text being checked.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
-// A `<...>` in a copyable command is a placeholder the reader would have to fill in, EXCEPT the kind the guides sanction
-// (BOS-2735, the same list install-commands.test.ts enforces): a value only the reader knows, explained in the prose beside
-// the command. Keeping the one list means the gate agrees with the install guide's own rule instead of failing its commands.
-export const ALLOWED_PLACEHOLDERS = [
-  { pattern: /^host-ip$/i, reason: "the machine's address on the reader's own network" },
-  { pattern: /^your\b/i, reason: "a value the reader picks (port, account) and the text explains" },
-  { pattern: /^namespace$/, reason: "the reader's own Docker Hub namespace, only when they move the images there" },
-  { pattern: /^repo-https-url$|^repo-ssh-url$/, reason: "the reader's own copy of the repo (private or mirrored)" },
-];
+// A `<...>` in a copyable command is a placeholder the reader would have to fill in, and it breaks the paste: `<host-ip>`
+// is redirection, `<your pool>` is a syntax error. The gate refuses every one, with NO sanctions: the install guide's own
+// convention (BOS-2735) is narrower and lives in install-commands.test.ts, but the publish gate must not share it, because
+// that is how the 11 Dec `--host <host-ip>` command was let through. A worked example the guide wants to show goes in
+// prose, or as a value the command reads (`NAS_IP=192.168.1.50; ... "$NAS_IP"`), never inside a command the reader copies.
 const ANGLE = /<([^<>]+)>/g;
 
-/** The `<...>` names inside `command` that are not on the allowlist (a value the reader fills in that breaks the paste). */
+/** The `<...>` names inside `command` (each one a value the reader would have to fill in, which breaks the paste). */
 export function badAnglePlaceholders(command) {
-  return [...command.matchAll(ANGLE)].map((m) => m[1]).filter((name) => !ALLOWED_PLACEHOLDERS.some((p) => p.pattern.test(name)));
+  return [...command.matchAll(ANGLE)].map((m) => m[1]);
 }
 
 
@@ -119,51 +115,65 @@ export function placeholderIn(command) {
   return "";
 }
 
-// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names.
-const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?=$|[?\s"'`|])/;
+// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, ending
+// there (then `?`, a quote, a space, a pipe). It is not the `/releases/download/...` file: that addresses github.com, not
+// api.github.com. The trailing /-check is a last guard against a longer path such as `/releases/123`.
+const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![?\w/-])/;
 
 /** The GitHub API address a "latest release tag" lookup in `command` reads, or "". */
 export function releaseLookupIn(command) {
   return RELEASE_API.exec(command)?.[0] ?? "";
 }
 
-// The argument of a `curl` call on `line`: the first word after it that is not a flag. It may be wrapped in a single layer
-// of quotes, and a `$(...)` inside it is kept together (its own quotes do not end it, as the shell does). `curl -fsSL
-// -o file "$URL"` gives "$URL".
+// The options whose value is the next word: `-o FILE`, `--output FILE`, `-H header`, `--max-time 20`. Anything else is the
+// address's own flag (`-fsSL`, `-O`), so the next word is still the address.
+const TAKES_VALUE = new Set(["o", "output", "w", "write-out", "H", "header", "m", "max-time", "d", "data", "u", "user", "e", "referer", "x", "proxy", "A", "user-agent", "b", "cookie", "c", "cookie-jar", "T", "upload-file", "K", "config", "E", "cert", "r", "range"]);
+
+// The argument of the FIRST `curl` call on `line`: the first word after it that is not a flag. `curl -fsSL -o file
+// "$URL"` gives "$URL".
 export function curlTarget(line) {
   const i = line.search(/\bcurl\b/);
   if (i < 0) return "";
   let rest = line.slice(i + 4).replace(/^\s+/, "");
-  // Step over the options, then take the first word left: the address. A long option may take a value (`--output f`); a
-  // short group takes a value when it holds `o` (`-fsSLo f`); every other flag is the address's own (`-fsSL`).
+  // Step over the options, then take the first word left: the address. Each option is stepped over with its value, when it
+  // takes one: `-o FILE` and `--output FILE` name the file (never the address), `-O`/`--remote-name` name nothing (they take
+  // no value, so the next word is still the address), and `-w`/`-H`/`-m`/`--max-time`/... take a value.
   for (let guard = 0; guard < 100 && rest.startsWith("-"); guard++) {
-    const long = /^--([A-Za-z][\w-]*)(?:=\S*)?\s+/.exec(rest);
-    if (long) { rest = rest.slice(long[0].length); continue; }
-    const short = /^-([A-Za-z]+)(?=\s)/.exec(rest);
+    const long = /^--([A-Za-z][\w-]*)(=[^\s]+)?(?=\s|$)/.exec(rest);
+    if (long) {
+      rest = rest.slice(long[0].length).replace(/^\s+/, "");
+      if (!long[2] && TAKES_VALUE.has(long[1])) rest = skipWord(rest);
+      continue;
+    }
+    const short = /^-([A-Za-z]+)(?=\s|$)/.exec(rest);
     if (!short) break;
     rest = rest.slice(short[0].length).replace(/^\s+/, "");
-    // `-o FILE`/`--output FILE` take the next word as the file name, never the address: step over it too.
-    if (/[oO]/.test(short[1])) rest = rest.replace(/^\S+\s+/, "");
+    // The last letter of the group takes the value (`-fsSLo FILE`, `-H h`): step over it too, unless there is nothing left.
+    if (TAKES_VALUE.has(short[1][short[1].length - 1])) rest = skipWord(rest);
   }
-  if (!rest) return "";
-  const q = rest[0] === '"' || rest[0] === "'" ? rest[0] : "";
+  return shellWord(rest);
+}
+
+// The first word of `text` as the shell splits it: a `"..."`/`'...'` value is one word (its own spaces and quotes are
+// inside it), and a `$(...)` in it is kept whole (its `)` is the one that closes it, not an inner `grep ... ")"`).
+const shellWord = (text) => {
+  if (!text) return "";
+  const q = text[0] === '"' || text[0] === "'" ? text[0] : "";
   let out = "";
-  // Start after the opening quote, so the first `"`/`'` is the opener, not a closer.
-  for (let k = q ? 1 : 0; k < rest.length; k++) {
-    const ch = rest[k];
+  for (let k = q ? 1 : 0; k < text.length; k++) {
+    const ch = text[k];
     if (q && ch === q) break;
     if (!q && /\s/.test(ch)) break;
-    if (ch === "$" && rest[k + 1] === "(") {
-      // Keep a $(...) together: its own quotes and spaces are inside it.
+    if (ch === "$" && text[k + 1] === "(") {
       let depth = 1;
       out += "$(";
-      for (k += 2; k < rest.length && depth > 0; k++) {
-        if (rest[k] === "(") depth++;
-        else if (rest[k] === ")") {
+      for (k += 2; k < text.length && depth > 0; k++) {
+        if (text[k] === "(") depth++;
+        else if (text[k] === ")") {
           depth--;
           if (depth === 0) break;
         }
-        out += rest[k];
+        out += text[k];
       }
       out += ")";
       continue;
@@ -171,7 +181,13 @@ export function curlTarget(line) {
     out += ch;
   }
   return out.trim();
-}
+};
+
+// `text` with its first word removed: a quoted value goes whole, so `'accept: text/plain'` is one word, not `'accept:`.
+const skipWord = (text) => {
+  const m = /^(?:'[^']*'|"(?:[^"\\]|\\.)*"|\S+)\s*/.exec(text);
+  return m ? text.slice(m[0].length) : "";
+};
 
 // The `$( ... )` part of a curl argument, matched by its braces so a lookup nested inside another (the guide's
 // `"$(curl ... | grep ... | cut ...)"` holds a `grep ... "tag_name"`, whose `(...)` is not the one that closes it) ends
@@ -211,35 +227,42 @@ function tagLookupAt(text) {
 /**
  * The addresses a whole code block fetches, with the "latest release tag" lookup resolved to the tag it finds now.
  * `latestTag(apiUrl)` returns the tag (or "" when the lookup fails). Returns [{ url, tag, file, unresolved }].
+ * `tagVar` is the tag variable set by an earlier block on the same page (`{ name: "V", lookup }`), so a later block like
+ * the signature download (`curl -fsSLO .../$V/images.env.sigstore.json`) is the same release, not a name to skip.
  */
-export async function fetchedUrls(command, { latestTag = async () => "" } = {}) {
+export async function fetchedUrls(command, { latestTag = async () => "", tagVar = null } = {}) {
   // `$V` (or `$v`, `$TAG`) set from the tag lookup on an earlier line, as `V=$(curl ... /releases ...)` does: the guide's
   // own pattern, so a later line naming `$V` is the same release, not a variable the reader fills in. Only the block's
-  // first assignment is the release tag; the API it reads is that assignment's lookup, never the address itself.
-  const varName = /\b([A-Za-z_]\w*)=\$\([^)]*\/releases\b/.exec(command)?.[1];
-  const lookup = releaseLookupIn(command);
+  // first assignment is the release tag; the API it reads is that assignment's lookup, never the address itself. A block
+  // without one of its own (the signature downloads) inherits the page's earlier one.
+  const ownVar = /\b([A-Za-z_]\w*)=\$\([^)]*\/releases\b/.exec(command)?.[1];
+  const varName = ownVar ?? tagVar?.name ?? "";
+  const ownLookup = releaseLookupIn(command);
+  const lookup = ownLookup || tagVar?.lookup || "";
   const tag = lookup ? await latestTag(lookup) : "";
   const out = [];
   for (const line of command.split("\n")) {
     const target = curlTarget(line).replace(/[.,;]+$/, "");
     if (!target) continue;
-    // The tag inside the address may be a `$(...)` lookup or the `$V` set from one on an earlier line of the same block.
-    // Anything left with a `$(...)`, a `$VAR` or `<...>` in it is a placeholder the reader would have to fill in (named by
-    // the placeholder rule), so it is not checked as an address here. A lookup that does not feed a `/` (the API list a
-    // `$V` line reads) is never the file a reader opens, so it is left out rather than resolved into a download.
+    // The tag inside the address may be a `$(...)` lookup or the `$V` set from one on an earlier line of the same block or
+    // an earlier block of the page. Anything left with a `$(...)`, a `$VAR` or `<...>` in it is a placeholder the reader
+    // would have to fill in (named by the placeholder rule), so it is not checked as an address here. A lookup that does
+    // not feed a `/` (the API list a `$V` line reads) is never the file a reader opens, so it is left out rather than
+    // resolved into a download.
     // Whether this address is built from the tag lookup: when the lookup finds no tag, its release file is unresolved, not
     // a URL to fetch with an empty tag in it.
     let usedLookup = false;
     let built = target;
     const sub = tagLookupAt(built);
     if (sub) { built = built.slice(0, sub.start) + tag + built.slice(sub.start + 2 + sub.body.length + 1); usedLookup = true; }
-    if (varName && new RegExp(`\\$${varName}\\b|\\$\\{${varName}\\}`).test(built)) {
+    if (!sub && varName && new RegExp(`\\$${varName}\\b|\\$\\{${varName}\\}`).test(built)) {
       built = built.replace(new RegExp(`\\$${varName}\\b|\\$\\{${varName}\\}`), tag);
       usedLookup = true;
     }
     built = built.replace(/[.,;]+$/, "");
-    // The release list the tag lookup reads is not a file the reader opens: it is the lookup itself.
-    if (lookup && built.replace(/[?].*$/, "") === lookup) continue;
+    // The release list the tag lookup reads is not a file the reader opens: it is the lookup itself. (A `$(...)` inline in
+    // the download address is replaced above, so this only catches a block whose curl fetches the list by itself.)
+    if (lookup && built.replace(/[?].*$/, "") === lookup && !sub) continue;
     if (usedLookup && !tag) {
       // The tag slot is empty: keep the tag as a marker so the release file is named, and report it unresolved.
       const file = /^(https?:\/\/[^/]+\/[^/]+\/[^/]+\/releases\/download)\/\/(.+)$/.exec(built);
@@ -255,15 +278,20 @@ export async function fetchedUrls(command, { latestTag = async () => "" } = {}) 
 }
 
 // A name that is not a delivery address the reader opens: an empty name in a `docker ps --format` output, or a name only a
-// worked example uses (a make-believe pool or folder, or a key that would print a secret in a log).
+// worked example uses (a make-believe folder `xxx`, a key that would print a secret in a log). The path part is matched
+// whole (`x`, `xxx`, `your-pool`), never a real name that merely contains those letters (`mix`, `myour`).
 const SKIP_TARGET = [
   /^\d+$/, // a docker ps --format "{{.Names}}  {{.Status}}" read by awk: the number is a container's index, not an address
-  /(^|\/)(x+|your[-_ ]?\w*)(\/|$)/i, // a documented stand-in (xxx) or a name the reader fills in
+  /^(?:x+|your[-_ ]?\w*)$/i,
 ];
 
 // Fetches to a private address (this machine, or the reader's home network) are how the guide checks its own install; they
 // are described in prose, never opened by the reader's browser, so they are not the site's broken links.
 const isPrivate = (url) => /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
+
+// A slow host must not hang the publish (publish-site.sh waits at most 20 s for each call) or the Install test workflow.
+const NETWORK_TIMEOUT_MS = 20_000; // matching publish-site.sh's --max-time 20
+const timeout = () => AbortSignal.timeout(NETWORK_TIMEOUT_MS);
 
 /**
  * Default latest-release lookup: the first (newest) release the GitHub API answers, skipping drafts, as the guide's curl finds
@@ -271,7 +299,7 @@ const isPrivate = (url) => /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.
  */
 export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
   try {
-    const res = await fetchImpl(`${apiUrl}?per_page=10`, { headers: { accept: "application/vnd.github+json" } });
+    const res = await fetchImpl(`${apiUrl}?per_page=10`, { headers: { accept: "application/vnd.github+json" }, signal: timeout() });
     if (!res.ok) return "";
     const list = await res.json();
     const release = (Array.isArray(list) ? list : []).find((r) => r && !r.draft);
@@ -284,7 +312,9 @@ export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
 /** Checks one URL answers 200 now. Returns "" when it does, or a short reason. */
 export async function urlProblem(url, { fetchImpl = fetch } = {}) {
   try {
-    const res = await fetchImpl(url, { method: "GET", redirect: "follow" });
+    const res = await fetchImpl(url, { method: "GET", redirect: "follow", signal: timeout() });
+    // Only the status is wanted: drop the body at once, so a large release file or tarball is not downloaded in full.
+    await res.body?.cancel?.();
     if (res.status === 200) return "";
     if (res.status === 404 && /\/releases\/download\//.test(url)) return "HTTP 404: the release does not carry this file";
     return `HTTP ${res.status}`;
@@ -309,11 +339,16 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
     if (!urlResults.has(url)) urlResults.set(url, await urlProblem(url, { fetchImpl }));
     return urlResults.get(url);
   };
+  // The tag variable of an earlier block on this page (`V=$(curl ... /releases ...)`), so a later block's `$V` download
+  // is the same release. It is the claim the page makes; whether that release has the file is what the check decides.
+  let tagVar = null;
   for (const block of blocks ?? []) {
     const where = block.label ? `the command labelled "${block.label}"` : "a copyable command";
     const placeholder = placeholderIn(block.text);
     if (placeholder) problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
-    for (const { url, tag, file, unresolved } of await fetchedUrls(block.text, { latestTag: tagFor })) {
+    const name = /\b([A-Za-z_]\w*)=\$\([^)]*\/releases\b/.exec(block.text)?.[1];
+    const lookup = name ? releaseLookupIn(block.text) : "";
+    for (const { url, tag, file, unresolved } of await fetchedUrls(block.text, { latestTag: tagFor, tagVar })) {
       if (unresolved) {
         problems.push(`${page}: ${where} downloads "${file}" from the newest release, but the release list did not name one now, so "${url}" has no release to come from (GitHub may be rate-limiting; run the check again)`);
         continue;
@@ -321,6 +356,7 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
       const problem = await asking(url);
       if (problem) problems.push(`${page}: ${where} fetches "${url}"${tag ? ` (the release the command picks, ${tag})` : ""}, which ${problem}`);
     }
+    if (name) tagVar = { name, lookup };
   }
   for (const link of links) {
     const problem = await asking(link.url);
@@ -329,10 +365,25 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
   return problems;
 }
 
+/** The built HTML files of the pages a changed file feeds, from the build's own record of each page's sources
+ *  (`build().sources`): the page's own `src/guides/x.md`, or a `_shared/` block it pulls in. `null` when a changed file
+ *  feeds no page (the build script, a template), and the caller then checks every page. */
+function pagesFeeding({ changed, sources }) {
+  if (!changed?.length || !sources) return null;
+  const out = new Set();
+  for (const file of changed) {
+    const abs = path.resolve(root, file);
+    const hits = Object.entries(sources).filter(([, from]) => from.some((f) => path.resolve(root, f) === abs));
+    if (!hits.length) return null;
+    for (const [address] of hits) out.add(address === "/" ? "index.html" : `${address.replace(/^\//, "")}.html`);
+  }
+  return out.size ? out : null;
+}
+
 /** Every page the site builds, from the built HTML files: { page, blocks, links }. The page's address is its own path. */
 export function pagesFromBuiltSite(dist) {
   const pages = [];
-  if (!existsSync(dist)) return pages;
+  if (!dist || !existsSync(dist)) return pages;
   for (const rel of readdirSync(dist, { recursive: true }).map(String).filter((f) => f.endsWith(".html")).sort()) {
     const html = readFileSync(path.join(dist, rel), "utf8");
     const page = rel === "index.html" ? "/" : `/${rel.replace(/\.html$/, "")}`;
@@ -375,6 +426,50 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
 }
 
 /**
+ * The offline check of the pages a branch CHANGED, for check-quick (BOS-4138): build the site, then check the built guide
+ * pages a changed file feeds (its own guide, or a shared block it pulls in), plus README and the install docs when the
+ * branch changed theirs. `changed` is "A\tpath|M\tpath" lines (git diff --name-status). Every built page is checked when a
+ * changed file feeds a page the build does not record (the build script, a template), so a new kind of change is never
+ * quietly skipped.
+ */
+export async function checkChangedCommands({ changed, dist, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
+  const files = (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => (l.split("\t")[1] ?? "").trim()).filter(Boolean);
+  if (!files.length) return [];
+  const problems = [];
+  // Built into a folder of this run's own (TMPDIR is set on a check), so two checks never share a build.
+  const distDir = dist ?? path.join(process.env.TMPDIR || tmpdir(), `bossman-commands-${process.pid}`);
+  try {
+    let sources;
+    if (files.some((f) => f.startsWith("apps/site/"))) {
+      try { sources = (await import("./build.mjs")).build({ outDir: distDir, siteUrl: "", portalUrl: "" }).sources; }
+      catch (err) { return [`the site build failed while checking command placeholders: ${err instanceof Error ? err.message : String(err)}`]; }
+      const wanted = pagesFeeding({ changed: files.filter((f) => f.startsWith("apps/site/")), sources });
+      for (const { page, blocks } of pagesFromBuiltSite(distDir)) {
+        const file = page === "/" ? "index.html" : `${page.replace(/^\//, "")}.html`;
+        if (wanted && !wanted.has(file)) continue;
+        for (const block of blocks) {
+          const placeholder = placeholderIn(block.text);
+          if (!placeholder) continue;
+          const where = block.label ? `the command labelled "${block.label}"` : "a copyable command";
+          problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
+        }
+      }
+    }
+    // README and the install docs only when the branch changed them (their web addresses are checked live by publish-site.sh).
+    const docsFiles = new Set(files.filter((f) => f === "README.md" || /^docs\/.*install.*\.md$/i.test(f)));
+    const urlResults = new Map();
+    for (const { page, file } of commandFilesFromRepo()) {
+      const rel = path.relative(root, file).replace(/\\/g, "/");
+      if (!docsFiles.has(rel)) continue;
+      problems.push(...(await checkPage(page, { blocks: codeBlocksFromMarkdown(readFileSync(file, "utf8")), links: [], fetchImpl, latestTag, urlResults })));
+    }
+  } finally {
+    if (!dist) rmSync(distDir, { recursive: true, force: true });
+  }
+  return [...new Set(problems)];
+}
+
+/**
  * Checks the whole site: every built page, README.md and the install guides. Returns the problems (empty when all pass).
  * `dist` defaults to apps/site/dist; `repoRoot` to the repo this module lives in.
  */
@@ -395,24 +490,28 @@ export async function checkCommands({ dist = path.join(root, "apps/site/dist"), 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // BOS-4138: the pre-publish gate. `--placeholders-only` is the offline part, run by the build; `--repo-only` checks only
   // the repo's README and install guides (offline, no build), so a branch that changes only those still runs the rule;
-  // the default runs the full check (every URL and release file) and is run by publish-site.sh before it deploys. Each
-  // exits 1 on any problem.
+  // `--changed=<git diff --name-status lines>` is check-quick's pre-review part: it builds the site and checks the built
+  // pages the changed files feed, plus a changed README or install doc (offline); the default runs the full check (every URL
+  // and release file) and is run by publish-site.sh before it deploys. Each exits 1 on any problem.
   const args = process.argv.slice(2);
   const placeholdersOnly = args.includes("--placeholders-only");
   const repoOnly = args.includes("--repo-only");
+  const changedArg = args.find((a) => a.startsWith("--changed="));
   const dist = args.find((a) => !a.startsWith("--")) ?? path.join(root, "apps/site/dist");
-  const problems = repoOnly
-    ? checkCommandPlaceholders({ dist: path.join(tmpdir(), "no-built-site"), repoRoot: root })
-    : placeholdersOnly
-      ? checkCommandPlaceholders({ dist })
-      : await checkCommands({ dist });
+  const problems = changedArg
+    ? await checkChangedCommands({ changed: changedArg.slice("--changed=".length) })
+    : repoOnly
+      ? checkCommandPlaceholders({ dist: "", repoRoot: root })
+      : placeholdersOnly
+        ? checkCommandPlaceholders({ dist })
+        : await checkCommands({ dist });
   if (problems.length) {
     console.error(problems.map((p) => "- " + p).join("\n"));
     console.error(`\nCommand check failed: ${problems.length} problem(s). A copyable command or download link on the site does not work as pasted, so the publish is refused.`);
     process.exit(1);
   }
   console.log(
-    repoOnly || placeholdersOnly
+    repoOnly || placeholdersOnly || changedArg
       ? "Command check passed: no copyable command has a placeholder the reader must fill in"
       : "Command check passed: every copyable command and download link works as pasted",
   );

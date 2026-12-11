@@ -39,22 +39,20 @@ const INLINE = `curl -fsSL "${BASE}/$(curl -fsS ${RELEASE} | grep -m1 '"tag_name
 describe("placeholders in a copyable command", () => {
   it("names a <...>, YOUR_... or {{...}} the reader would have to fill in", () => {
     expect(placeholderIn("git clone <owner>/<repo> $B/src")).toBe("<owner>");
-    // The literal shape the owner pasted on 11 Dec, with a name the guides do not sanction: the gate fails it, so a new
-    // placeholder like it can never reach a publish.
-    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-port>")).toBe("<host-port>");
+    // The literal shapes the owner pasted on 11 Dec (BOS-4138): a command must work exactly as pasted, and `<host-ip>` is
+    // redirection in the shell while `<your pool>` is a syntax error, so both fail the gate (no sanctioned `<...>` at all).
+    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-ip>")).toBe("<host-ip>");
+    expect(placeholderIn("mkdir -p <your pool>/boss-man && cd <your pool>/boss-man")).toBe("<your pool>");
+    expect(placeholderIn("BOSSMAN_REGISTRY=docker.io/<namespace>")).toBe("<namespace>");
     expect(placeholderIn("docker login -u YOUR_USER")).toBe("YOUR_USER");
     expect(placeholderIn("BOSSMAN_REGISTRY=docker.io/{{namespace}}")).toBe("{{namespace}}");
     expect(placeholderIn('echo "$(curl -fsS https://x')).toBe("$(");
   });
 
-  it("passes the placeholders the guides sanction (BOS-2735): a value only the reader knows, explained beside it", () => {
-    // One list shared with install-commands.test.ts, so the gate agrees with the install guide instead of failing its
-    // commands. `<host-ip>` is on that list; BOS-4137 removes it from the install command itself (which this ticket must not
-    // change), so the gate leaves the sanctioned name to the guide policy rather than overriding it here.
-    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-ip>")).toBe("");
-    expect(placeholderIn("mkdir -p <your pool>/boss-man")).toBe("");
-    expect(placeholderIn("git clone <repo-https-url> $B/src")).toBe("");
-    expect(placeholderIn("git clone <repo-ssh-url> $B/src")).toBe("");
+  it("passes the worked example a guide may show when the command reads it from a variable, not a <...>", () => {
+    // The 11 Dec shape fixed the way the guides do it now (see docs/06): the address is set as a value and named as `$NAS_IP`.
+    expect(placeholderIn(`NAS_IP=192.168.1.50   # put this NAS's LAN address here\nsetenv BOSSMAN_PORTAL_BIND "$NAS_IP"`)).toBe("");
+    expect(placeholderIn("git clone https://github.com/Leonfinn/Boss_Man $B/src")).toBe("");
   });
 
   it("passes a command that runs as typed: a Go template, a $(...) lookup, a plain variable", () => {
@@ -85,6 +83,32 @@ describe("reading copyable blocks and download links", () => {
     const html = '<a href="https://example.test/x.tar.gz">the file</a> <a href="https://example.test/guides">a page</a> <a href="/local.md">local</a>';
     expect(downloadLinksFromHtml(html)).toEqual([{ url: "https://example.test/x.tar.gz", text: "the file" }]);
     expect(downloadLinksFromMarkdown("[the file](https://example.test/a.zip) [page](https://example.test/p)")).toEqual([{ url: "https://example.test/a.zip", text: "the file" }]);
+  });
+});
+
+describe("reading the address a curl call fetches", () => {
+  it("keeps the address when -O (no file name) is followed by more of the line", () => {
+    // The bug Rod and Dougal found: `-O` takes no argument, so `curl -fsSLO <url> && ...` must still name the address.
+    expect(curlTarget("curl -fsSLO https://example.test/a.sh && bash a.sh")).toBe("https://example.test/a.sh");
+    expect(curlTarget("curl -fsSLO https://example.test/a.sh | bash")).toBe("https://example.test/a.sh");
+    expect(curlTarget("curl -fsSLO https://example.test/a.sh")).toBe("https://example.test/a.sh");
+  });
+
+  it("steps over the file name a -o or --output option takes, never the address", () => {
+    expect(curlTarget("curl -fsSL -o file https://example.test/a.sh")).toBe("https://example.test/a.sh");
+    expect(curlTarget("curl --output out.sh https://example.test/a.sh")).toBe("https://example.test/a.sh");
+    expect(curlTarget("curl --output=out.sh https://example.test/a.sh")).toBe("https://example.test/a.sh");
+  });
+
+  it("steps over a value-taking flag (-H, --max-time) and keeps the address", () => {
+    expect(curlTarget("curl -fsSL -H 'accept: text/plain' --max-time 20 https://example.test/a.sh")).toBe("https://example.test/a.sh");
+  });
+
+  it("keeps a $(...) lookup inside the address together", () => {
+    // A `$(...)` holds its own words and even a `$(` of its own (the inline list lookup): it is one word, the address.
+    expect(curlTarget('curl -fsSL "https://example.test/$(curl -fsS https://api.example.test/x)/i.sh" | bash')).toBe("https://example.test/$(curl -fsS https://api.example.test/x)/i.sh");
+    expect(curlTarget(INLINE.split("\n")[0])).toBe(INLINE.split("\n")[0].replace(/^curl -fsSL "/, "").replace(/" \| bash$/, ""));
+    expect(curlTarget("curl -sS http://127.0.0.1:3100/api/health")).toBe("http://127.0.0.1:3100/api/health");
   });
 });
 
@@ -139,13 +163,30 @@ describe("a page passes only when every command and link works", () => {
     expect(problem).toContain("<owner>");
   });
 
-  it("fails the 11 Dec one-command shape with an unsanctioned placeholder, naming page, command and placeholder", async () => {
+  it("fails the literal 11 Dec one-command shape, naming page, command and the <host-ip> placeholder", async () => {
     const { fetchImpl } = network({ [`${BASE}/v1.2.3/install-images.sh`]: 200 });
-    const block = INLINE.replace("/install-images.sh\"", "/install-images.sh\" | bash -s -- --host <host-port>");
+    const block = INLINE.replace("/install-images.sh\"", "/install-images.sh\" | bash -s -- --host <host-ip>");
     const [problem] = await checkPage("/guides/install-on-linux", { blocks: [{ label: "Run on the machine", text: block }], fetchImpl, latestTag: async () => "v1.2.3" });
     expect(problem).toContain("/guides/install-on-linux");
     expect(problem).toContain('"Run on the machine"');
-    expect(problem).toContain("<host-port>");
+    expect(problem).toContain("<host-ip>");
+  });
+
+  it("checks a download in a later block that uses the tag variable an earlier block set", async () => {
+    // The guide's own shape: block 1 sets V from the release lookup, block 2 downloads that release's signature file. The
+    // tag has to carry across the blocks, or a missing .sigstore.json would publish.
+    const download = "curl -fsSLO https://github.com/o/r/releases/download/$V/images.env.sigstore.json";
+    const { fetchImpl, asked } = network({ [`${BASE}/v1.2.3/images.env`]: 200 });
+    const problems = await checkPage("/guides/get-the-files", {
+      blocks: [{ label: "Run it", text: BY_VAR }, { label: "Optional: the signature", text: download }],
+      fetchImpl,
+      latestTag: async () => "v1.2.3",
+    });
+    expect(asked).toContain(`${BASE}/v1.2.3/images.env.sigstore.json`);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('"Optional: the signature"');
+    expect(problems[0]).toContain(`${BASE}/v1.2.3/images.env.sigstore.json`);
+    expect(problems[0]).toContain("does not carry this file");
   });
 
   it("fails a 404 download link, naming the page and the address", async () => {

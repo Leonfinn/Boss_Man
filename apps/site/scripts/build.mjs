@@ -636,7 +636,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     const file = path.join(outDir, "_headers");
     writeFileSync(file, allowUmamiInHeaders(readFileSync(file, "utf8"), umami.origin));
   }
-  return { outDir, pages: paths };
+  return { outDir, pages: paths, sources };
 }
 
 // Cloudflare Pages sets CF_PAGES; a deploy build without SITE_URL would ship with no canonical links, og:image URL or sitemap.
