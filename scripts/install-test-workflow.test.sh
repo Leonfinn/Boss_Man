@@ -113,7 +113,9 @@ grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
 # 6. BOS-4145: Install test fails when a beta.5+ (or automatic) release lacks install-images.sh, runs the command text
 # extracted from the built guide page, and keeps the legacy path only for manual runs of 0.1.0-beta.4 and older.
 # BOS-2300: skip reading the edited install-test.yml only when GitHub pre-review CI swapped in main's workflow files.
-if [ "$(git -C "$here/.." log -1 --format=%s 2>/dev/null || true)" != "GitHub CI before review (workflows from main)" ]; then
+head_subj=""
+if [ -e "$here/../.git" ]; then head_subj="$(git -C "$here/.." log -1 --format=%s)"; fi
+if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   dl_step="$(printf '%s\n' "$install" | awk '/^      - name: Download the release files and check their signature/ {on=1; next} on && /^      - / {exit} on {print}')"
   dl_body="$(printf '%s\n' "$dl_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
   [ -n "$dl_body" ] || fail "no download step script found in install-test.yml"

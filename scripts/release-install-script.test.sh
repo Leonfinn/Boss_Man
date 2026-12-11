@@ -25,7 +25,8 @@ for v in 0.0.9 0.1.0-alpha.1 0.1.0-alpha.99 0.1.0-beta 0.1.0-beta.1 0.1.0-beta.4
   if "$S" is-legacy-manual schedule "$v"; then fail "is-legacy-manual must be false for schedule on $v"; fi
   if "$S" is-legacy-manual workflow_run "$v"; then fail "is-legacy-manual must be false for workflow_run on $v"; fi
 done
-if "$S" requires-script "not-a-version" 2>/dev/null; then fail "requires-script must fail on invalid version"; fi
+if "$S" requires-script "not-a-version" >"$T/out" 2>"$T/err"; then fail "requires-script must fail on invalid version"; fi
+grep -q "not like" "$T/err" || fail "invalid version error must explain expected format: $(cat "$T/err")"
 
 # 2. check-commit on a real git repo: checkout at head WITH scripts/install-images.sh, testing an older commit WITHOUT it.
 G="$T/git-repo"; mkdir -p "$G/scripts"
@@ -236,7 +237,8 @@ fi
 grep -q '404' "$T/fail404.out" || fail "404 output missing from failed run: $(cat "$T/fail404.out")"
 
 # 6. Workflow wiring checks (skipped only when BOS-2300 pre-review CI swapped .github/workflows to main's copy).
-head_subj="$(git -C "$repo_root" log -1 --format=%s 2>/dev/null || true)"
+head_subj=""
+if [ -e "$repo_root/.git" ]; then head_subj="$(git -C "$repo_root" log -1 --format=%s)"; fi
 if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   # release.yml checks check-commit both in resolve (before tagging) and in release, and states the manual beta.4 legacy path.
   [ "$(grep -c 'scripts/release-install-script.sh check-commit' "$REL_WF")" -ge 2 ] \

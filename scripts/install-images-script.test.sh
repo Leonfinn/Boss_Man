@@ -262,7 +262,9 @@ for g in docs/35-install-from-images.md docs/32-proxmox.md apps/site/src/guides/
 # the legacy path without the script. The snippet is cut out of release.yml itself so this tests what the workflow runs.
 # BOS-2300: during GitHub's pre-review CI ("workflows from main"), release.yml is main's pre-edit copy; skip only the
 # release.yml snippet cut there (scripts/release-install-script.test.sh still tests the helper directly).
-if [ "$(git -C "$repo_root" log -1 --format=%s 2>/dev/null || true)" != "GitHub CI before review (workflows from main)" ]; then
+head_subj=""
+if [ -e "$repo_root/.git" ]; then head_subj="$(git -C "$repo_root" log -1 --format=%s)"; fi
+if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
   snippet="$T/release-snippet.sh"
   { echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
   grep -q 'release-install-script.sh check-commit' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
