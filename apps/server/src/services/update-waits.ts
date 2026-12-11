@@ -298,3 +298,11 @@ export async function trackUpdateHoldFloor(db: Db, cls: WorkClass, heldNow: bool
   const ms = prev?.at ? Date.parse(prev.at) : NaN;
   return { floor: Number.isFinite(ms) ? new Date(ms) : null, justEnded: false };
 }
+
+/** Read-only counterpart to trackUpdateHoldFloor: returns the stored floor (or null) without mutating settings. */
+export async function readUpdateHoldFloor(db: Db, cls: WorkClass): Promise<Date | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, UPDATE_HOLD_FLOOR_KEY(cls)));
+  const prev = row?.value as { held?: boolean; at?: string } | undefined;
+  const ms = prev?.at ? Date.parse(prev.at) : NaN;
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}

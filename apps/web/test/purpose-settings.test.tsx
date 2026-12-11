@@ -79,6 +79,33 @@ describe("Settings → Company → Purpose and toggles", () => {
     expect(patchBodies(bodies)).toEqual([{ purposeToggles: { hireRolesFirst: ["Senior Developer", "QA"] } }]);
   });
 
+  it("BOS-3941: with Purpose not set, the merge train box is ticked when the server runs one, and says where that comes from", () => {
+    stub();
+    const running: Company = { ...base, mergeTrainOn: true };
+    render(<PurposeSetting company={running} onChanged={() => {}} />);
+    const train = screen.getByRole("checkbox", { name: /Merge approved work in order and wait for GitHub CI/ }) as HTMLInputElement;
+    expect(train.checked).toBe(true);
+    expect(train.disabled).toBe(true);
+    expect(screen.getByTestId("toggle-source-mergeTrain").textContent).toContain("Settings → Server and runner → Limits and checks");
+    // The decision-records box is a recorded flag nothing reads yet, and says so.
+    expect(screen.getByTestId("toggle-source-decisionRecords").textContent).toContain("does nothing today");
+    // The usability gate really is off for a company with no purpose, so its box is not ticked.
+    expect((screen.getByRole("checkbox", { name: /Usability gate on tickets with no code/ }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole("checkbox", { name: /Setup guide: the git, repo and checks steps/ }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("BOS-3941: picking Code on a company with no purpose lists the real changes, keeps the running merge train, and sends nothing until confirmed", async () => {
+    const bodies = stub();
+    render(<PurposeSetting company={{ ...base, mergeTrainOn: true }} onChanged={() => {}} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Code on git/ }));
+    const list = await screen.findByRole("list", { name: "What picking this purpose changes" });
+    expect(list.textContent).toContain("Usability gate on tickets with no code: Off → On");
+    // The Code preset's merge train Off is never offered: that switch is server-wide and stays On.
+    expect(list.textContent).not.toContain("Merge approved work");
+    expect(screen.getByText(/Merge approved work in order and wait for GitHub CI stays On/)).toBeTruthy();
+    expect(patchBodies(bodies)).toHaveLength(0);
+  });
+
   it("returns the purpose's hire roles only for a company that has one", () => {
     expect(rolesFirstOf(base)).toEqual([]);
     expect(rolesFirstOf({ ...base, purpose: "media", purposeToggles: { hireRolesFirst: ["Designer", "Writer"] } })).toEqual(["Designer", "Writer"]);
