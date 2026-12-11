@@ -152,7 +152,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     systemState: target,
     columnId,
     outcome: target === "done" ? (opts.outcome ?? (t.systemState === "done" ? t.outcome : null) ?? "completed") : null,
-    ...(target === "done" ? { monitorAt: null } : {}),
+    ...(target === "done" ? { monitorAt: null, monitorOutside: null } : {}),
     // BOS-2997: Backlog takes the re-check date too (the sweep wakes the assignee when it passes). A date left over from a
     // Blocked stay is dropped on the way into Backlog, so it can never fire a wake nobody asked for.
     ...((target === "blocked" || target === "backlog") && opts.blockedUntil !== undefined
