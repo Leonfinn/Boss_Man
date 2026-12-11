@@ -2,14 +2,14 @@
 // limits" (hostContainers reads the limit Docker shows now). Two real launchers share one stand-in Docker and plan their
 // runners in turn, pass after pass, as the server's once-a-minute push makes them. Each pass recreates every runner at the
 // size its launcher plans, so the next pass sees the other install's new limits. The sizes must settle at the same values and
-// never ratchet down, and the two installs together must stay within host − reserve. Made-up names and sizes only.
+// never ratchet down, and one runner at its limit beside every other runner idle (BOS-4106) must stay within host − reserve. Made-up names and sizes only.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ContainerInfo, ContainerSummary, Docker } from "../src/docker.js";
 import { launcher } from "../src/launcher.js";
-import { hostReserveBytes, type LauncherConfig } from "../src/spec.js";
+import { hostReserveBytes, PEER_IDLE_BYTES, RUNNER_FLOOR_BYTES, type LauncherConfig } from "../src/spec.js";
 
 const GIB = 1024 ** 3;
 const TOKEN = `bmr_${"t".repeat(43)}`;
@@ -120,7 +120,7 @@ const cases: Case[] = [
 
 describe("two installs on one host plan their runners in turn (BOS-4038, from BOS-4032)", () => {
   for (const c of cases) {
-    it(`${c.name}: the sizes settle, the total never falls pass to pass, and fits in host − reserve`, async () => {
+    it(`${c.name}: the sizes settle, the total never falls pass to pass, and one runner beside idle ones fits in host − reserve`, async () => {
       const h = host();
       h.addFixed("boss-man-server-1", c.prodServerDb[0]!);
       h.addFixed("boss-man-db-1", c.prodServerDb[1]!);
@@ -147,8 +147,16 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
       for (let i = passes.length - 3; i < passes.length; i++) expect(passes[i], `pass ${i + 1} against the last pass`).toEqual(last);
       // No ratchet down: from the second pass on, the runners together never fall from one pass to the next.
       for (let i = 2; i < passes.length; i++) expect(total(passes[i]!), `all runners on pass ${i + 1} against pass ${i}`).toBeGreaterThanOrEqual(total(passes[i - 1]!));
-      // Settled, both installs together with their servers and databases are within the machine less its reserve.
-      expect(total(last) + fixed, "settled sizes and the servers' and databases' limits").toBeLessThanOrEqual(c.hostGib * GIB - reserve);
+      // Settled, BOS-4106's rule holds for both installs together: a runner's limit is a ceiling, not a booking, so ONE runner at
+      // its limit, with every other Boss Man runner (either install's) idle at PEER_IDLE_BYTES and every server and database full,
+      // is within the machine less its reserve. (The runners' limits together may pass it; two busy at once can use the reserve.)
+      // The 1 GB floor is allowed on a host too small for it, as planMemory's `over` says.
+      const runnerLimits = Object.entries(last);
+      for (const [name, bytes] of runnerLimits) {
+        const peersIdle = runnerLimits.filter(([other]) => other !== name).reduce((t, [, b]) => t + Math.min(b, PEER_IDLE_BYTES), 0);
+        const room = c.hostGib * GIB - reserve - fixed - peersIdle;
+        expect(bytes, `${name} at its limit beside idle runners and the servers' and databases' limits`).toBeLessThanOrEqual(Math.max(RUNNER_FLOOR_BYTES, room));
+      }
       // Staging's server and database are counted in production's host total, by name, so the server's over-the-machine card
       // (runnerMemoryOverText lists every entry of `others`) names them when staging takes the host over.
       const seen = (await prod.checks()).budget?.others.map((o) => `${o.name} ${o.memoryBytes / GIB}`) ?? [];
