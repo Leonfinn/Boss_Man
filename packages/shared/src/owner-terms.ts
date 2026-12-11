@@ -210,6 +210,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A change's turn to go into the code while the other approved changes wait, so two changes rebuilt after main moved don't keep pushing past each other.",
     pattern: /\blanding turn\b/i,
   },
+  {
+    // BOS-3462: the lesson card's scope choice, shown as "Every project in this company" on Decisions.
+    id: "every-project",
+    term: "Every project in this company",
+    meaning: "A lesson you keep for the whole company, not one project: every project's agents read it from then on, including projects you start later.",
+    pattern: /\bevery project in this company\b/i,
+  },
 ];
 
 /** BOS-2934: the meaning of "waiting for go-live", for the screens that show the words. */
