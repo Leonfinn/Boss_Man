@@ -18,10 +18,12 @@ import { build } from "../scripts/build.mjs";
 // box at all, which is the site-wide rule the fix adds.
 //
 // Needs WebKit and the playwright module (apps/site/package.json). On a laptop without the browser it skips; at the
-// merge gate, on GitHub CI or when BOSSMAN_REQUIRE_BROWSER is set, a missing browser fails the check, so a green run
-// there always measured the real page.
+// merge gate or when BOSSMAN_REQUIRE_BROWSER is set, a missing browser fails the check, so a green run there always
+// measured the real page. GitHub CI's `CI / check` job runs every package's suite on ubuntu-latest, which does not
+// install Playwright WebKit, so `CI` alone must not be strict here or this file fails there (BOS-4146 is adding WebKit
+// to GitHub's `check` job for all site browser tests).
 
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
+const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER);
 type Page = {
   goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
   evaluate: <T>(fn: () => T) => Promise<T>;
