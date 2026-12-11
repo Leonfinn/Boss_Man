@@ -1,7 +1,7 @@
 // BOS-3703: colleagues' notes for the CEO wait in one batch and start one CEO run; the owner's messages, urgent tickets and
 // the cards a run waits on still start a run at once; the batch never starts beside another CEO run.
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { untrusted, type RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
@@ -11,7 +11,13 @@ import { batchSizeOfRun } from "../src/services/run-wakes.js";
 import { CEO_BATCH_BUSY_WHY, CEO_BATCH_REASON, CEO_BATCH_SETTING, renderBatch, type BatchItem } from "../src/services/ceo-batch.js";
 
 // Every other server test runs with the batch window off (test/live-run-tokens.ts); this file is about the window and its default.
-(globalThis as { __bossmanCeoBatchDefaultOn?: boolean }).__bossmanCeoBatchDefaultOn = true;
+// Set in beforeAll and cleared in afterAll (not at module top), so the flag never leaks to files that share this process.
+beforeAll(() => {
+  (globalThis as { __bossmanCeoBatchDefaultOn?: boolean }).__bossmanCeoBatchDefaultOn = true;
+});
+afterAll(() => {
+  (globalThis as { __bossmanCeoBatchDefaultOn?: boolean }).__bossmanCeoBatchDefaultOn = false;
+});
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {

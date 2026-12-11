@@ -195,6 +195,8 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
     ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
   );
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
+  // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted (merge-train-landing.test.ts tests the real one).
+  await db.insert(settings).values({ key: "merge_train_unproven_cap", value: 20 });
   await db.insert(settings).values({ key: "merge_train", value: true });
   const ticket = async (name: string) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: `Ticket ${name}`, assigneeAgentId: worker.id, state: "review" })).json() as { id: string };

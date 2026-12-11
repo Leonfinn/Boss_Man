@@ -1,0 +1,20 @@
+{
+  "/api/decisions": [
+    { "id": "d-dark", "companyId": "c1", "kind": "question", "question": "Dark mode has the most votes on the feedback portal. Move it to Next on the roadmap?", "options": ["Move it to Next", "Keep it in Later"], "recommendedOption": "Move it to Next", "tier": "owner", "createdAt": "2026-12-07T21:30:00.000Z", "companyName": "Boss Man Co", "agentName": "Rosalie - Background Developer", "blocks": [{ "ticketId": "t1", "ref": "BOS-1234", "title": "Feedback portal" }], "about": [{ "ticketId": "t1", "ref": "BOS-1234", "title": "Feedback portal" }], "projects": [], "score": 10, "parts": { "blocking": 1, "urgency": 1, "age": 1, "liveRun": 0 }, "reasons": [], "ageReason": "", "dueDate": null, "context": { "type": "question" } },
+    { "id": "d-host", "companyId": "c1", "kind": "signoff", "question": "Moving the site to the new host is high risk. Sign it off before it merges?", "options": ["Sign off", "Wait"], "recommendedOption": "Sign off", "tier": "owner", "createdAt": "2026-12-07T21:00:00.000Z", "companyName": "Boss Man Co", "agentName": "Dylan - Background Developer", "blocks": [{ "ticketId": "t2", "ref": "BOS-1240", "title": "Move the site" }], "about": [{ "ticketId": "t2", "ref": "BOS-1240", "title": "Move the site" }], "projects": [], "score": 8, "parts": { "blocking": 1, "urgency": 0, "age": 1, "liveRun": 0 }, "reasons": [], "ageReason": "", "dueDate": null, "context": { "type": "risk_review" } },
+    { "id": "d-plan", "companyId": "c1", "kind": "plan", "question": "Approve plan", "options": ["Approve plan", "Keep planning"], "recommendedOption": "Approve plan", "tier": "owner", "createdAt": "2026-12-07T20:00:00.000Z", "companyName": "Boss Man Co", "agentName": "Geoffrey - Senior Developer", "blocks": [{ "ticketId": "t3", "ref": "BOS-1250", "title": "Main-CI watcher" }], "about": [{ "ticketId": "t3", "ref": "BOS-1250", "title": "Main-CI watcher" }], "projects": [], "score": 4, "parts": { "blocking": 1, "urgency": 0, "age": 0, "liveRun": 0 }, "reasons": [], "ageReason": "", "dueDate": null, "context": { "type": "plan" } },
+    { "id": "d-release", "companyId": "c1", "kind": "question", "question": "Publish the release notes for this week's build to the portal now, or wait until the new host is live?", "options": ["Publish now", "Wait"], "recommendedOption": "Wait", "tier": "owner", "createdAt": "2026-12-07T19:00:00.000Z", "companyName": "Boss Man Co", "agentName": "Penfold - Permissions Developer", "blocks": [{ "ticketId": "t4", "ref": "BOS-1260", "title": "Release notes" }], "about": [{ "ticketId": "t4", "ref": "BOS-1260", "title": "Release notes" }], "projects": [], "score": 3, "parts": { "blocking": 0, "urgency": 1, "age": 1, "liveRun": 0 }, "reasons": [], "ageReason": "", "dueDate": null, "context": { "type": "question" } }
+  ],
+  "/api/decisions/tally": { "open": 4, "waiting": 0 },
+  "/api/companies/c1/start-block": { "items": [], "noFunding": [] },
+  "/api/companies/c1/dashboard": {
+    "agents": [
+      { "id": "a1", "name": "Bungle - Web Developer", "role": "worker", "paused": false, "duty": null, "model": "Kimi K3", "agentKind": "opencode", "provider": "ollama", "funding": "Ollama Cloud", "run": null }
+    ],
+    "stats": { "agents": 1, "running": 0, "paused": 0, "inProgress": 2, "inProgressCounted": 2, "inReview": 1, "open": 4, "blocked": 0, "decisionsWaiting": 0, "monthCostMicros": 0, "monthSubscriptionTokens": { "input": 0, "output": 0 }, "monthSubscriptionRuns": 0, "monthSubscriptionUnrecorded": 0 },
+    "runsByDay": [],
+    "ticketsByDay": [],
+    "recentTickets": [],
+    "health": {}
+  }
+}

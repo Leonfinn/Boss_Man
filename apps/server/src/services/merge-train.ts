@@ -73,6 +73,15 @@ export const TRAIN_RESTACK_BACKOFF_MAX_MS = 2 * 60_000;
 export const TRAIN_THRASH_QUICK = 3;
 /** After a server start, how long admissions wait for the tickets that had live merge jobs to re-join in their old order. */
 export const TRAIN_SEED_WAIT_MS = 3 * 60_000;
+/**
+ * BOS-3859: at most this many seated members may still be unproven (own check not passed yet, or GitHub's run still pending or
+ * failed); the next ticket waits for a seat until one of them proves itself. A member that leaves without landing makes every
+ * member behind it restack and drop its running check (about 72% of the check time lost to cancelled merge checks on 6 Dec,
+ * 630 of 877 slot-minutes, in cascades of 2 to 4 checks 15 to 45 minutes in). With two unproven at most, a leave costs one
+ * stacked check, not four, and the seats left free serve the checks finished work waits on. A member that has passed doesn't
+ * count, so the line keeps moving. Raise it to the check slot count to get the old behaviour back.
+ */
+export const TRAIN_UNPROVEN_CAP = 2;
 
 /** BOS-1515: why a head-only ticket waits to land alone: the members it clashed with (ticket ids) and the files, and when. */
 export type TrainClash = { with: string[]; files: string[]; at: number };
@@ -96,6 +105,11 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
 };
 
 export class MergeTrain {
@@ -116,7 +130,7 @@ export class MergeTrain {
   private seed: { order: string[]; until: number } | null = null;
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
-  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number }) {}
+  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number; spare?: () => number }) {}
 
   private now() {
     return (this.opts.now ?? Date.now)();
@@ -181,6 +195,28 @@ export class MergeTrain {
     return true;
   }
 
+  /**
+   * BOS-3879: "Move to front" for a ticket waiting for a seat. `retier` only lowers a tier, so an urgent ticket (already tier 0)
+   * kept its join order and the move did nothing (BOS-3859, BOS-3873 on 6 Dec). This makes it the very next ticket seated:
+   * the head of the waiting queue's tier (so it goes ahead of it among equal tiers) and a place before every other waiter. A
+   * seated member keeps its seat, and the ticket already first in line (and already at the head's tier) is left as it is.
+   * True when the order changed.
+   */
+  front(ticketId: string): boolean {
+    const w = this.waiting.get(ticketId);
+    if (!w) return false;
+    const order = this.queue();
+    const head = order[0];
+    const headW = head && head !== ticketId ? this.waiting.get(head) : undefined;
+    const tier = headW ? Math.min(w.priority, headW.priority) : w.priority;
+    const place = [...this.waiting.values()].reduce((min, x) => Math.min(min, x.place), w.place) - 1;
+    if (head === ticketId && w.priority <= tier) return false;
+    w.priority = tier;
+    w.place = place;
+    this.track();
+    return true;
+  }
+
   /** Seats waiting tickets while seats are free; true when this ticket has a seat. Members are never pushed out by a later arrival. */
   seated(ticketId: string): boolean {
     this.admit();
@@ -201,7 +237,7 @@ export class MergeTrain {
     const t = this.now();
     const seats = Math.max(1, this.opts.seats());
     const blocked = [...this.waiting.values()].some((w) => !w.headOnly);
-    const empty = this.members.length < seats && blocked && !this.seeding();
+    const empty = this.members.length < seats && blocked && !this.seeding() && !this.capHolds();
     if (!empty) this.emptySince = null;
     else this.emptySince ??= t;
     if (!this.size) this.busySince = this.thrashSince = null;
@@ -239,12 +275,39 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
     };
+  }
+
+  /** BOS-3859: seated members that haven't proven themselves: their own check hasn't passed, or GitHub's run is pending or failed. */
+  private unproven(): number {
+    return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed")).length;
+  }
+
+  /**
+   * BOS-3859: true while the unproven cap keeps the next ticket out of a free seat, so the stall clock doesn't read it as an
+   * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
+   */
+  private capHolds(): boolean {
+    // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
+    // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
+    // reads it again on every poll.
+    // BOS-4013: the spare count already leaves out every running and queued check, members' own included, so it is not added to
+    // the unproven count (which holds those same members: 4 unproven with 3 running was 4 < 2 + 2, a held seat beside an idle
+    // slot, 8 times over 5 minutes on 7-8 Dec). Past the cap, a ticket is seated while an idle slot is left unclaimed: a member
+    // still preparing has no check job yet, so the spare count doesn't know it, but it will take one of those slots. That also
+    // stops one admit pass, which reads spare once, from seating more tickets than there are idle slots.
+    if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
+    const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
+    const claimed = this.members.filter((m) => m.status === "preparing").length;
+    if (spare > claimed) return false;
+    return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
   }
 
   private admit() {
     const seats = Math.max(1, this.opts.seats());
     while (this.members.length < seats && this.waiting.size) {
+      if (this.capHolds()) return;
       if (this.seed && (this.now() >= this.seed.until || this.seed.order.every((id) => !this.wanted(id)))) this.seed = null;
       let next: string | undefined;
       const order = this.queue();
@@ -495,6 +558,11 @@ export class MergeTrain {
     return this.members.length + this.waiting.size;
   }
 
+  /** BOS-4010: true while this ticket has joined and waits for a seat (not seated, not left). */
+  isWaiting(ticketId: string): boolean {
+    return this.waiting.has(ticketId);
+  }
+
   /** Seated tickets, head first (BOS-1504: the check queue serves their merge jobs in this order). */
   seatedIds(): string[] {
     return this.members.map((m) => m.ticketId);
@@ -519,6 +587,17 @@ const trains = new Map<string, MergeTrain>();
 // lost on restart, harmless because every trainFor() call sets it again from the check_slots setting.
 const seatCounts = new Map<string, number>();
 
+// lost on restart, harmless because every landing's trainFor() call sets it again from the merge_train_unproven_cap setting (BOS-3859).
+const unprovenCaps = new Map<string, number>();
+
+// lost on restart, harmless because a landing waiting for a seat sets it again on every poll (BOS-3940), and without it the cap holds as before.
+const spares = new Map<string, number>();
+
+/** BOS-3940: free check slots with nothing queued to use them, for the project's train (see MergeTrain's `spare`). */
+export function setTrainSpare(projectId: string, n: number) {
+  spares.set(projectId, Math.max(0, n));
+}
+
 /**
  * BOS-1803: the tier a wait ranks at: background lane (2) once it has waited `ageMs` ranks as ordinary (1); `ageMs` <= 0 never
  * ages. Here (pure) so the train and the check queue rank the same way; the setting lives beside checkPriority in check-gate.ts.
@@ -536,12 +615,13 @@ export function setTrainLaneAge(ms: number) {
 }
 
 /** The project's train; `seats` (check_slots, read by the caller) and `laneAgeMs` (BOS-1803) apply from now on. `created`: first use since the server started. */
-export function trainFor(projectId: string, seats: number, laneAgeMs?: number): { train: MergeTrain; created: boolean } {
+export function trainFor(projectId: string, seats: number, laneAgeMs?: number, unprovenCap?: number): { train: MergeTrain; created: boolean } {
   seatCounts.set(projectId, seats);
+  if (unprovenCap !== undefined) unprovenCaps.set(projectId, unprovenCap);
   if (laneAgeMs !== undefined) setTrainLaneAge(laneAgeMs);
   const had = trains.get(projectId);
   if (had) return { train: had, created: false };
-  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge });
+  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge, unprovenCap: () => unprovenCaps.get(projectId) ?? TRAIN_UNPROVEN_CAP, spare: () => spares.get(projectId) ?? 0 });
   trains.set(projectId, train);
   return { train, created: true };
 }
@@ -556,6 +636,16 @@ export function retierWaiting(projectId: string, ticketId: string, priority: num
 }
 
 /**
+ * BOS-3879: make a ticket waiting for a seat (in any project's train on this server) the very next one seated, whatever its
+ * tier. The CEO's prioritise_merge and the owner's Move to front use it for a ticket with no check job yet. False when this
+ * server has no train or the ticket isn't waiting for a seat (it hasn't joined, is already seated, or is already first).
+ */
+export function frontWaiting(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.front(ticketId)) return true;
+  return false;
+}
+
+/**
  * BOS-1504: what the check queue needs from a project's train: the seated tickets (head first) and which tickets' merge jobs to
  * hold back. Null when this server has no train for the project (a standby copy, or no landing since it started): then the
  * queue serves as it did before. Runners connect only to the server in charge, so the queue's pump runs beside the trains.
@@ -563,6 +653,16 @@ export function retierWaiting(projectId: string, ticketId: string, priority: num
 export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean } | null {
   const train = trains.get(projectId);
   return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id) } : null;
+}
+
+/**
+ * BOS-4010: true while the ticket's landing waits for a seat in any project's train on this server. Such a merge holds no check
+ * slot (its check starts once it is seated), so the restart cap after a server start must not count it: on 8 Dec restarted
+ * merges sat 2 to 2.5 hours in this wait, each holding one of the 4 restart places, while later approvals passed the held ones.
+ */
+export function waitingForSeat(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.isWaiting(ticketId)) return true;
+  return false;
 }
 
 /** BOS-1515: the train's facts (seats, who waits, held-alone clashes, stall clocks); null when this server has no train for it. */
@@ -594,6 +694,8 @@ export function mainGen(projectId: string): number {
 export function resetTrains() {
   trains.clear();
   seatCounts.clear();
+  unprovenCaps.clear();
+  spares.clear();
   mainGens.clear();
   laneAge = 0;
 }

@@ -252,12 +252,19 @@ export const runners = pgTable("runners", {
   diskCheckedAt: timestamp("disk_checked_at", { withTimezone: true }),
   /** BOS-3455: the whole size of each folder the runner keeps on the host's disk, from its last report that had them (null until then),
    * with the total size of the disk those folders are on, so the server counts them only when that is the server's own data disk. */
-  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean }[] }>(),
+  diskFolders: jsonb("disk_folders").$type<{ totalBytes: number | null; folders: { key: "workspaces" | "runnerData" | "claude" | "opencode"; bytes: number; inDockerVolume: boolean; insideKey?: "workspaces" | "runnerData" | "claude" | "opencode" }[] }>(),
   /** The runner's last report on its add-ons (docs/12); null until it reports one. */
   addons: jsonb("addons").$type<AddonReport[]>(),
   /** What the runner can fence agents with, from its start-up self-test (BOS-321); null until it reports. */
   sandbox: jsonb("sandbox").$type<SandboxReport>(),
   sandboxCheckedAt: timestamp("sandbox_checked_at", { withTimezone: true }),
+  /**
+   * BOS-3379: whether Google's agy on this runner last said it was signed in ("signed_in", "signed_out" or "unknown"),
+   * and when; null until its first reading. The sign-in lives in this runner's own volume, so a company's Google work
+   * waits on its own runner's state, not on another company's.
+   */
+  agySigninState: text("agy_signin_state"),
+  agySigninCheckedAt: timestamp("agy_signin_checked_at", { withTimezone: true }),
   createdAt: createdAt(),
 });
 
@@ -363,6 +370,8 @@ export const projects = pgTable("projects", {
   reviewPolicy: jsonb("review_policy").$type<ReviewPolicy>(),
   /** An archived project is hidden from menus and agents and takes no new tickets; its tickets and history stay. */
   archivedAt: timestamp("archived_at", { withTimezone: true }),
+  /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
+  briefAuto: boolean("brief_auto").notNull().default(true),
   createdAt: createdAt(),
 });
 
@@ -915,6 +924,12 @@ export const runs = pgTable("runs", {
   /** How full the session's context was when last reported, in tokens. */
   contextUsed: integer("context_used"),
   contextSize: integer("context_size"),
+  /**
+   * BOS-3708: the input size of the run's first model call, as the harness reported it (the first
+   * usage_update's context "used", which is the prompt it sent). Null when the harness reported no
+   * context figure. Kept per run so the opening size can be compared by role, harness and model.
+   */
+  firstCallInputTokens: integer("first_call_input_tokens"),
   model: text("model"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
@@ -940,7 +955,7 @@ export const runs = pgTable("runs", {
 );
 
 export const fundingKind = pgEnum("funding_kind", ["api_credit", "subscription", "usage_credits", "api_payg"]);
-export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic"]);
+export const provider = pgEnum("provider", ["anthropic", "openai", "bedrock", "foundry", "gateway", "openrouter", "ollama", "synthetic", "google"]);
 /** What routine work does when a subscription window passes its hold threshold (BOS-227). */
 export const quotaOverageMode = pgEnum("quota_overage_mode", ["pause", "urgent", "all"]);
 
@@ -968,6 +983,13 @@ export const fundingSources = pgTable("funding_sources", {
   /** The owner was told credits are in use; cleared when overage stops. */
   quotaOverageNotified: boolean("quota_overage_notified").notNull().default(false),
   /**
+   * BOS-3379, a Google subscription only: whether Google's agy tool on the runner last said it was signed in
+   * ("signed_in", "signed_out" or "unknown"), and when. Null on every other source and before the first reading.
+   * The sign-in itself stays in agy's own file on the runner; nothing of it is stored here.
+   */
+  signinState: text("signin_state"),
+  signinCheckedAt: timestamp("signin_checked_at", { withTimezone: true }),
+  /**
    * BOS-3701: the provider refused a run on this source for a usage limit. New wakes for its agents wait until this
    * time (the reset the provider gave), or, when it gave none, until the next 30-minute probe. After it passes, the
    * held wakes start spread out. Null: never used up, or a clean run since ended the hold.
@@ -980,6 +1002,8 @@ export const fundingSources = pgTable("funding_sources", {
   /** The limit the refusal named, in words ("the weekly limit"). */
   usedUpWindow: text("used_up_window"),
   createdAt: createdAt(),
+  // BOS-3379: at most one Google source (Antigravity terms 6(c)). Not a partial unique index: the 'google' enum value can't be
+  // named in the release that adds it (docs/10-migrations.md rule 5), so saves take funding.saveGoogle's lock instead.
 });
 
 export const costBasis = pgEnum("cost_basis", ["list_estimate", "billed"]);
@@ -2210,6 +2234,12 @@ export const wikiRevisions = pgTable(
     body: text("body").notNull(),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
+    /**
+     * BOS-3684: the ticket this version was written for: the ticketId the writer passed, else the ticket of the run it
+     * was written in. Null for a version written outside a ticket (owner, chat) and for old versions whose run had none.
+     * The page view reads "Created by" and "Updated by" from it, so a page names its ticket without the writer typing it.
+     */
+    ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -2351,6 +2381,10 @@ export const activity = pgTable(
     index("activity_merge_line").on(t.ticketId, t.at).where(sql`${t.kind} = 'merge_line'`),
     // A run's cost read asks whether a cost event was lost (BOS-3313), by the run id inside the detail.
     index("activity_run_cost_lost").on(t.companyId, sql`(${t.detail}->>'runId')`).where(sql`${t.kind} = 'run_cost_lost'`),
+    // BOS-3889: the re-merge pending marks and their ends, read by every sweep pass (endRemergePending) with no time cutoff.
+    index("activity_remerge_pending").on(t.ticketId, t.kind, t.at).where(sql`${t.kind} in ('remerge_pending', 'remerge_pending_ended')`),
+    // BOS-3889: the yield links a clash send-back made, checked by every sweep pass (releaseStrandedRemergeYields).
+    index("activity_remerge_yield").on(t.ticketId).where(sql`${t.kind} = 'overlap_hold' and ${t.detail}->>'remerge' = 'true'`),
   ],
 );
 
@@ -2752,6 +2786,9 @@ export const serverSizeReadings = pgTable("server_size_readings", {
   /** BOS-3455: the other parts of the used figure that day, by key (runner folders and the daily backups, in bytes), so the card can show
    * each one's 7-day change. Null on rows from before, or when none was measured that day. */
   parts: jsonb("parts").$type<Record<string, number>>(),
+  /** BOS-3476: the database's ten biggest tables that day (name to bytes, data and indexes), so the card can show which table grew in 7 days
+   * and nobody has to read the live database or a screenshot for it. One row a day, ten numbers: under 1 MB a year. Null on rows from before. */
+  tables: jsonb("tables").$type<Record<string, number>>(),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

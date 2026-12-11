@@ -9,11 +9,13 @@ import {
   MERGE_LINE_COLUMNS,
   MERGE_LINE_EXPORT_DEFAULT,
   MERGE_LINE_EXPORT_MAX,
+  SUPPLY_CARD_COLUMNS,
   cardRow,
   exportRow,
   jobRow,
   repeatsFor,
   reusedRow,
+  supplyCardRow,
 } from "../src/mcp-merge-line.js";
 
 const at = new Date("2026-11-09T00:00:00.000Z");
@@ -130,5 +132,32 @@ describe("CARD_COLUMNS", () => {
   it("cardRow emits exactly those keys, in that order", () => {
     const row = cardRow({ id: "d-1", createdAt: at, status: "open", answer: null, answeredAt: null, context: { ticketId: "t-1" } });
     expect(Object.keys(row)).toEqual([...CARD_COLUMNS]);
+  });
+});
+
+describe("SUPPLY_CARD_COLUMNS (BOS-3957)", () => {
+  it("names every exported supply-card field once, in order", () => {
+    expect(SUPPLY_CARD_COLUMNS).toEqual([
+      "card_id",
+      "company_id",
+      "raised",
+      "closed",
+      "card_closed",
+      "outcome",
+      "demand_count",
+      "supply",
+      "in_review",
+      "builders",
+    ]);
+    expect(new Set(SUPPLY_CARD_COLUMNS).size).toBe(SUPPLY_CARD_COLUMNS.length);
+  });
+
+  it("supplyCardRow emits exactly those keys, in that order, and reads each builder", () => {
+    const row = supplyCardRow({ id: "e-1", companyId: "c-1", startedAt: at, metAt: null, subjectRef: { demand: ["Ann", "Bob"], supply: 0, inReview: 3, builders: [{ name: "Ann", idleSince: at.toISOString(), ownInReview: 2 }, { name: "Bob", idleSince: at.toISOString(), ownInReview: 1 }] }, cardStatus: "open", cardAnsweredAt: null });
+    expect(Object.keys(row)).toEqual([...SUPPLY_CARD_COLUMNS]);
+    expect(row.builders).toBe(`Ann = ${at.toISOString()} (own 2 in Review); Bob = ${at.toISOString()} (own 1 in Review)`);
+    expect(row.outcome).toBe("open");
+    expect(row.demand_count).toBe(2);
+    expect(row.in_review).toBe(3);
   });
 });

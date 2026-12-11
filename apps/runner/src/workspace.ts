@@ -30,10 +30,11 @@ import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { finishesStep, stepLimitMs } from "./check-clock.js";
 import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
-import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, type FenceLevel } from "./fence.js";
+import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import type { SecretScanResult } from "@boss-man/shared";
 import { GitConfigGuard } from "./git-config-guard.js";
 import { withoutCoreDumps } from "./no-core.js";
+import { CpuLanes, withCpuLane } from "./cpu-lanes.js";
 import { checkMigrations, journalAt, journalProblems, rebaseMigrations } from "./migrations.js";
 import { carryVerdict, nameList } from "./merge-carry.js";
 import { trackCheckGroup, untrackCheckGroup } from "./cpu-sampler.js";
@@ -341,6 +342,8 @@ export class Workspaces {
    * dangerous when the agent itself ran unfenced. Off (no Landlock), it's SAFE_GIT_ENV only, as before.
    */
   fenceCloneGit = Workspaces.fenceCloneGitByDefault;
+  /** BOS-3867: set on a check worker; each queued check job then runs in its own lane of CPUs (cpu-lanes.ts). */
+  cpuLanes: CpuLanes | null = null;
 
   /** How long the run-start refresh's upstream fetch may take (BOS-853); see RUN_START_FETCH_TIMEOUT_MS. */
   runStartFetchTimeoutMs = RUN_START_FETCH_TIMEOUT_MS;
@@ -1765,6 +1768,8 @@ export class Workspaces {
       readWrite.push(grant.readWrite);
       readOnly.push(grant.readOnly);
     }
+    // WebKit's media temp folder (BOS-3846): a web test that plays video in WebKit needs it.
+    readWrite.push(...webkitMediaGrant());
     const rules = fenceProfile({ cwd: dir, home, tmp, repo: repoGrant(repo), readOnly, readWrite });
     return { env, wrap: (bin, args) => fencedCommand(rules, bin, args) };
   }
@@ -1815,6 +1820,13 @@ export class Workspaces {
       // the shared one: the fenced check may write its store, and the unfenced gate must never install from one it could write.
       if (fence && !job && this.checkFence) ({ env, launch, tmp } = this.fenceCheck(fenceProject, dir, env, launch));
       const fenced = fence ? { fenced: tmp !== null } : {};
+      // BOS-3867: a server-queued job runs in its own lane of CPUs (check workers), so it and every process it starts can
+      // use no more than that lane, and BOSSMAN_CHECK_THREADS (what vitest, tsc and the web build size themselves to) is the lane's width.
+      const lane = job && this.cpuLanes ? this.cpuLanes.acquire(path.basename(dir), Number(env.BOSSMAN_CHECK_THREADS) || undefined) : null;
+      if (lane) {
+        env = { ...env, BOSSMAN_CHECK_THREADS: String(lane.threads) };
+        launch = withCpuLane(launch, lane.cpus);
+      }
       const noCore = withoutCoreDumps(launch);
       const child = spawn(noCore.bin, noCore.args, {
         cwd: dir,
@@ -1889,6 +1901,7 @@ export class Workspaces {
       const finish = (exitCode: number | null) => {
         if (finished) return;
         finished = true;
+        lane?.release();
         untrackCheckGroup(child.pid);
         clearTimeout(timer);
         clearTimeout(hardKill);
@@ -1951,6 +1964,7 @@ export class Workspaces {
     }
     // The check's copy is thrown away at the end: auto-gc there is wasted work.
     addGitConfig(out, "gc.auto", "0");
+    readWrite.push(...webkitMediaGrant()); // WebKit's media temp folder (BOS-3846)
     const rules = fenceProfile({ cwd: dir, home: checkHome, tmp, repo: repoGrant(this.repoDir(projectId)), readOnly, readWrite });
     return { env: out, launch: fencedCommand(rules, launch.bin, launch.args), tmp };
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider } from "../src/funding.js";
+import { CONNECT_OPTIONS, FUNDING_PROVIDERS, connectValueProblem, connectSetsUpElsewhere, connectSaves, HARNESSES, harnessLoadsSkills, isClaudeModel, modelFitProblem, modelProvider, sourceServesModel } from "../src/funding.js";
 
 describe("the connect step's list of ways to pay (BOS-2815)", () => {
   it("covers every provider an agent can run on, with a plan and a key by each other where both exist", () => {
@@ -9,7 +9,7 @@ describe("the connect step's list of ways to pay (BOS-2815)", () => {
     expect(CONNECT_OPTIONS.filter((o) => o.id === "other").map((o) => o.provider)).toEqual(["gateway"]);
     // Each provider's plan comes straight before its API key, so neither is set apart.
     const ids = CONNECT_OPTIONS.map((o) => o.id);
-    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "other"]);
+    expect(ids).toEqual(["claude-plan", "anthropic-key", "chatgpt-plan", "openai-key", "ollama-plan", "ollama-key", "synthetic", "openrouter", "google-plan", "other"]);
   });
 
   it("every plan that needs a command has steps with a link, and the plans with no value say how to sign in", () => {
@@ -145,6 +145,28 @@ describe("modelFitProblem (BOS-477)", () => {
   });
 });
 
+describe("sourceServesModel (BOS-3609)", () => {
+  it("a Claude subscription never serves a non-Claude model, so it is never booked to or switched onto", () => {
+    const claudeMax = { provider: "anthropic" };
+    expect(sourceServesModel("opencode", claudeMax, "ollama-cloud/kimi-k3.1-pro")).toBe(false);
+    expect(sourceServesModel("opencode", claudeMax, "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(false);
+    expect(sourceServesModel("opencode", claudeMax, "gpt-5")).toBe(false);
+    // A Claude model is served, in any harness.
+    expect(sourceServesModel("opencode", claudeMax, "claude-sonnet-4-5")).toBe(true);
+    expect(sourceServesModel("claude", claudeMax, "opus")).toBe(true);
+  });
+
+  it("the Ollama account serves the kimi run the Claude card wrongly listed", () => {
+    expect(sourceServesModel("opencode", { provider: "ollama" }, "ollama-cloud/kimi-k3.1-pro")).toBe(true);
+  });
+
+  it("is generic: it is the same rule modelFitProblem uses, for every provider", () => {
+    for (const provider of FUNDING_PROVIDERS) {
+      expect(sourceServesModel("opencode", { provider }, "claude-sonnet-4-5")).toBe(modelFitProblem("opencode", provider, "claude-sonnet-4-5") === null);
+    }
+  });
+});
+
 describe("harnessLoadsSkills (BOS-2354)", () => {
   it("says Claude Code and OpenCode load an agent's skills", () => {
     expect(harnessLoadsSkills("claude")).toBe(true);
@@ -155,9 +177,10 @@ describe("harnessLoadsSkills (BOS-2354)", () => {
     expect(harnessLoadsSkills("codex")).toBe(false);
   });
 
-  it("agrees with the harness list: every harness except Codex loads skills", () => {
+  it("agrees with the harness list: every harness except Codex and Antigravity loads skills", () => {
+    // Antigravity (BOS-3379) gets no skills: agy's plugin and skill folders are its own, and nothing is written into them.
     for (const { value } of HARNESSES) {
-      expect(harnessLoadsSkills(value), value).toBe(value !== "codex");
+      expect(harnessLoadsSkills(value), value).toBe(value !== "codex" && value !== "antigravity");
     }
   });
 

@@ -110,16 +110,22 @@ load_images() { local out; out="$(cmd_images)"; mapfile -t names <<<"$out"; }
 # as "not found" for a few seconds (BOS-2768: ghcr.io, right after `imagetools create`; the same commit's next run
 # passed), so a failed read is tried again, PUBLISH_READ_TRIES times PUBLISH_READ_STEP seconds apart (about a
 # minute). A reference that never appears still fails, naming it.
-digest_of() {
+#
+# inspect_retry <reference> <format>: the same read for any `imagetools inspect --format`. The SBOM and provenance
+# formats download attestation blobs from ghcr.io's blob host, which can fail on one request ("failed to copy:
+# httpReadSeeker: failed open", BOS-3988: the Publish images run for e72e16aa, the same code passing the run before).
+inspect_retry() {
   local out try=1 tries="${PUBLISH_READ_TRIES:-12}" step="${PUBLISH_READ_STEP:-5}"
-  until out="$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}')"; do
+  until out="$(docker buildx imagetools inspect "$1" --format "$2")"; do
     [ "$try" -lt "$tries" ] || die "$1 still cannot be read after $tries tries"
     echo "publish-images: $1 cannot be read yet (try $try of $tries), trying again in ${step}s" >&2
     sleep "$step"
     try=$((try + 1))
   done
-  jq -r .digest <<<"$out"
+  printf '%s\n' "$out"
 }
+
+digest_of() { inspect_retry "$1" '{{json .Manifest}}' | jq -r .digest; }
 
 cmd_digest() { digest_of "${1:?image reference}"; }
 
@@ -147,7 +153,7 @@ cmd_verify() {
     cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$re" "$p/$name@$digest" >/dev/null \
       || die "$p/$name@$digest: the signature is missing or not from this repository's workflow"
     for what in SBOM Provenance; do
-      out="$(docker buildx imagetools inspect "$p/$name@$digest" --format "{{json .$what}}")"
+      out="$(inspect_retry "$p/$name@$digest" "{{json .$what}}")"
       for arch in linux/amd64 linux/arm64; do
         echo "$out" | jq -e --arg a "$arch" 'type == "object" and has($a) and (.[$a] != null)' >/dev/null \
           || die "$p/$name@$digest: no $what for $arch in this registry"

@@ -5,6 +5,7 @@ import type { Company } from "../src/api";
 import { Funding, Settings } from "../src/pages/Settings";
 import { ProjectBudgets } from "../src/pages/settings/Funding";
 import { FundingCards } from "../src/pages/Funding";
+import { OLLAMA_PRICE_SOURCE } from "@boss-man/shared";
 
 afterEach(() => {
   cleanup();
@@ -17,9 +18,11 @@ describe("funding source provider", () => {
     render(<Funding company={{ id: "c1", name: "Co", mission: null, paused: false, agents: [] } as Company} onChanged={() => {}} />);
     const provider = (await screen.findByLabelText("Provider")) as HTMLSelectElement;
     const options = () => [...provider.options].map((o) => o.value);
-    expect(options()).toEqual(["anthropic", "openai", "ollama", "synthetic"]);
+    expect(options()).toEqual(["anthropic", "openai", "ollama", "synthetic", "google"]);
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "api_payg" } });
     expect(options()).toContain("bedrock");
+    // BOS-3379: Google is a subscription only (signed in to on the runner).
+    expect(options()).not.toContain("google");
     fireEvent.change(provider, { target: { value: "bedrock" } });
     fireEvent.change(screen.getByLabelText("Kind"), { target: { value: "subscription" } });
     expect(provider.value).toBe("anthropic");
@@ -142,7 +145,8 @@ describe("unpriced provider on the funding card", () => {
     });
     expect(await screen.findByText("$4.25")).toBeTruthy();
     expect(screen.getByText(/spent through Boss Man on Ollama Cloud/)).toBeTruthy();
-    expect(screen.getByText(/ollama\.com\/pricing, read 2 Dec 2026/)).toBeTruthy();
+    // Cite the live price source from the shared table, not a hand-copied date, so updating the table can't slip past this test.
+    expect(screen.getByText(new RegExp(OLLAMA_PRICE_SOURCE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeTruthy();
     // "Who used it" names Freddy, the agent on the plan.
     fireEvent.click(screen.getByText("Who used it, last 7 days"));
     expect(await screen.findByText("Freddy")).toBeTruthy();

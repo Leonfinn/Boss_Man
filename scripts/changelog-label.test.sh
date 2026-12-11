@@ -50,10 +50,9 @@ cp "$G/CHANGELOG.md" "$S/before.md"
 if out="$(cd "$G" && "$L" check 0.1.0-beta.4 "$prev" "$cur" 2>&1)"; then fail "the gate passed an unlabelled commit"; fi
 echo "$out" | grep -q 'CHANGELOG.md:.*Not in an image yet' || fail "the refusal does not name the file and line: $out"
 echo "$out" | tail -n 1 | grep -q 'label 0.1.0-beta.4' || fail "the last line does not say how to fix it: $out"
-# BOS-3203 (RCA-012 G2): a blank commit box releases the newest checked commit, so the last line (the run page's annotation)
-# also says the docs check must be recorded on a commit that holds the labels.
-echo "$out" | tail -n 1 | grep -q 'record the docs check ("Docs checked up to") on a commit that holds the labels' \
-  || fail "the last line does not say to record the docs check on a labelled commit: $out"
+# BOS-3203: the label gate reads labels from main (RELEASE_DOCS_RECORD_REF), where the website reads them, not from the
+# released commit, so a code merge after the docs-check sha cannot push the picked commit back before the labels.
+echo "$out" | tail -n 1 | grep -qi 'label them on main' || fail "the last line does not say to label on main: $out"
 
 # 2. A release labels only its own lines.
 (cd "$G" && "$L" label 0.1.0-beta.4 > "$S/label.out")
@@ -92,6 +91,20 @@ echo "$out" | grep -q 'exactly one' || fail "the docs gate did not refuse on the
 
 # 7. The release gate passes the labelled commit.
 (cd "$G" && "$L" check 0.1.0-beta.4 "$prev" "$cur2") || fail "the gate refused a labelled commit"
+
+# 7b. BOS-4112: a code commit merged on main after the docs-check sha pushes the release's pick back to a commit whose
+# own CHANGELOG has no labels yet. Reading the released commit's tree (the old way) refuses it, though the labels are on
+# main where the website reads them. The gate must read the labels from main (RELEASE_DOCS_RECORD_REF), so it passes.
+# Released sha is still `cur` (unlabelled); main is `cur2` (labelled) plus a later non-CHANGELOG code commit.
+git -C "$G" reset -q --soft "$cur2"   # undo nothing in history; ensure main points at the labelled tree
+printf 'x\n' > "$G/scripts-code.txt"; mkdir -p "$G/apps"; printf 'code\n' > "$G/apps/code.ts"
+code_main="$(commit code-merge-after-labels)"   # main's newest: labels plus a later code change
+if (cd "$G" && RELEASE_DOCS_RECORD_REF="$code_main" "$L" check 0.1.0-beta.4 "$prev" "$cur" 2>&1); then :
+else fail "the gate refused a commit whose labels are on main but not in its own tree (BOS-4112)"; fi
+# And it still refuses when the labels are absent from main too.
+git -C "$G" checkout -q "$cur"
+if (cd "$G" && RELEASE_DOCS_RECORD_REF="$cur" "$L" check 0.1.0-beta.4 "$prev" "$cur" 2>&1); then fail "the gate passed when main has no labels either"; fi
+git -C "$G" checkout -q "$code_main"
 
 # 8. A bad version is refused, nothing is written.
 if "$L" label "not a version" "$S/empty.md" > "$S/bad.out" 2>&1; then fail "a bad version was accepted"; fi

@@ -1,6 +1,6 @@
 // BOS-1152: the runners follow "Checks at once" after a launcher restart, and a lower limit always says why.
 import { describe, expect, it } from "vitest";
-import { agentsAtOnce, checkLimitReconciler, limitReason, memoryLine } from "../src/services/check-limit.js";
+import { agentsAtOnce, budgetLine, checkLimitReconciler, limitReason, MEMORY_DEADBAND_BYTES, memoryLine, runnerMemoryOverText, runnerOff } from "../src/services/check-limit.js";
 import type { LauncherChecks } from "../src/services/launcher.js";
 
 const GB = 1024 ** 3;
@@ -29,9 +29,12 @@ describe("BOS-2802: memoryLine leads with how many agents the machine can run", 
   const why = "6 GB: 6 agents at once and 1 check would need 11 GB; this 8 GB machine keeps 2 GB for the server and database.";
   const small = lc({ slots: 1, memoryBytes: 6 * GB, agents: 6, ceilingBytes: 6 * GB, why, runners: [{ slug: "a", slots: 1, memoryBytes: 6 * GB }] });
   it("with checks: agents alone, agents plus a check, what a check is, and what to lower", () => {
-    expect(memoryLine(small, "a", true)).toBe(
-      "This machine can run 4 agents at once, or 1 agent plus 1 check. (A check is an automated test run of code changes before they merge; only code projects need one.) Agents at once is set to 6: lower it to 1 to keep room for a check.",
+    // BOS-4106: a check is counted at 5 GB (it peaks at 4 to 4.7 GB), so an 8 GB runner fits 1 agent beside one.
+    const eight = { ...small, ceilingBytes: 8 * GB };
+    expect(memoryLine(eight, "a", true)).toBe(
+      "This machine can run 6 agents at once, or 1 agent plus 1 check. (A check is an automated test run of code changes before they merge; only code projects need one.) Agents at once is set to 6: lower it to 1 to keep room for a check.",
     );
+    expect(memoryLine(small, "a", true)).toMatch(/^This machine can run 4 agents at once, with no room for a check beside them\./);
   });
   it("without checks: agents only, no mention of a check, and what to lower", () => {
     expect(memoryLine(small, "a", false)).toBe("This machine can run 4 agents at once. Agents at once is set to 6: lower it to 4.");
@@ -42,11 +45,95 @@ describe("BOS-2802: memoryLine leads with how many agents the machine can run", 
   });
   it("says nothing to lower when the settings fit, and when no check fits at all", () => {
     const big = lc({ agents: 6, ceilingBytes: 30 * GB, why, runners: [{ slug: "a", slots: 3, memoryBytes: 22 * GB }] });
-    expect(memoryLine({ ...big, memoryBytes: 22 * GB }, "a", true)).toMatch(/^This machine can run 28 agents at once, or 25 agents plus 1 check\. \(A check is .*\)$/);
+    expect(memoryLine({ ...big, memoryBytes: 22 * GB }, "a", true)).toMatch(/^This machine can run 28 agents at once, or 23 agents plus 1 check\. \(A check is .*\)$/);
     expect(memoryLine(lc({ agents: 1, ceilingBytes: 4 * GB, memoryBytes: 4 * GB, why, runners: [] }), undefined, true)).toMatch(/^This machine can run 2 agents at once, with no room for a check beside them\./);
   });
   it("falls back to the launcher's own line when it did not send the machine's limit", () => {
     expect(memoryLine(lc({ agents: 6, why, runners: [] }), undefined, true)).toBe(why);
+  });
+});
+
+describe("BOS-4032: memoryLine with the host shared between runners", () => {
+  const budget = { hostBytes: 40 * GB, reserveBytes: 6 * GB, otherLimitedBytes: 8 * GB, others: [], unlimited: ["db"], budgetBytes: 26 * GB, needBytes: 32 * GB, runnersBytes: 26 * GB, scaled: true, over: false };
+  const own = "12.5 GB: this company's share of this 40 GB machine (15 agents at once and 1 check; it would like 20 GB).";
+  const shared = lc({ why: "22 GB: 17 agents at once and 1 check.", memoryBytes: 22 * GB, budget, runners: [{ slug: "big", slots: 1, memoryBytes: 25 * GB, plannedBytes: 12.5 * GB, plannedSlots: 1, why: own }] });
+  it("leads with the company's own size and line, then how the machine is shared", () => {
+    expect(memoryLine(shared, "big")).toBe(`Has 25 GB now; from its next restart, ${own} All runners together: 26 GB of this 40 GB machine, 8 GB for other containers; 6 GB kept for the server and database.`);
+  });
+  it("Settings (no company) lists each company's own size, and notes one still on its old limit (infra review)", () => {
+    const three = lc({
+      why: "22 GB: 17 agents at once and 1 check.",
+      memoryBytes: 22 * GB,
+      budget,
+      runners: [
+        { slug: "big", slots: 1, memoryBytes: 25 * GB, plannedBytes: 12.5 * GB, plannedSlots: 1, why: own },
+        { slug: "small", slots: 1, memoryBytes: 3.75 * GB, plannedBytes: 3.75 * GB, plannedSlots: 1, why: "3.8 GB: ..." },
+      ],
+    });
+    expect(memoryLine(three)).toBe(
+      "All runners together: 26 GB of this 40 GB machine, 8 GB for other containers; 6 GB kept for the server and database. Each company's runner: big 12.5 GB (has 25 GB until its next restart), small 3.8 GB.",
+    );
+  });
+  it("a runner within 512 MB of its share is on plan while the machine fits; exact while it is over (infra review)", () => {
+    const r = { slug: "a", slots: 1, memoryBytes: 12.25 * GB, plannedBytes: 12.5 * GB, plannedSlots: 1 };
+    expect(runnerOff(r, { slots: 1, memoryBytes: 22 * GB, budget })).toBe(false);
+    expect(runnerOff({ ...r, memoryBytes: 11.5 * GB }, { slots: 1, memoryBytes: 22 * GB, budget })).toBe(true);
+    expect(runnerOff(r, { slots: 1, memoryBytes: 22 * GB, budget: { ...budget, over: true } })).toBe(true);
+    // An older launcher (no budget): exact, as before.
+    expect(runnerOff({ slug: "a", slots: 1, memoryBytes: 22 * GB - 1 }, { slots: 1, memoryBytes: 22 * GB })).toBe(true);
+    expect(MEMORY_DEADBAND_BYTES).toBe(512 * 1024 ** 2);
+  });
+  it("says when the limits add up to more than the machine has", () => {
+    expect(budgetLine({ budget: { ...budget, over: true } })).toMatch(/That is more than the machine has, so it may run out of memory\.$/);
+    expect(budgetLine({ budget: null })).toBeNull();
+    expect(budgetLine({})).toBeNull();
+  });
+});
+
+describe("BOS-4106: Settings says when a runner got less than it needs, and what other containers are allowed", () => {
+  // A launcher whose runner limits are ceilings (it sends peerIdleBytes). A 30 GB machine with Penpot and a staging runner.
+  const budget = {
+    hostBytes: 30 * GB,
+    reserveBytes: 4.5 * GB,
+    otherLimitedBytes: 10.6 * GB,
+    guardBytes: 0,
+    others: [
+      { name: "penpot", memoryBytes: 4.6 * GB },
+      { name: "boss-man-staging-runner-x", memoryBytes: 4 * GB, runner: true },
+      { name: "other-tool", memoryBytes: 2 * GB },
+    ],
+    unlimited: ["db"],
+    budgetBytes: 17.9 * GB,
+    peerIdleBytes: GB,
+    short: [],
+    needBytes: 30 * GB,
+    runnersBytes: 24 * GB,
+    scaled: true,
+    over: false,
+  };
+  const runners = [
+    { slug: "boss-man-co", slots: 1, memoryBytes: 16.75 * GB, plannedBytes: 16.75 * GB, plannedSlots: 1, why: "16.8 GB: less than ...", neededBytes: 19 * GB },
+    { slug: "small", slots: 1, memoryBytes: 8 * GB, plannedBytes: 8 * GB, plannedSlots: 1, why: "8 GB: 1 agent at once and 1 check." },
+  ];
+  it("names the short runner with what it needs, and the other containers' limits without the other stack's runner", () => {
+    const line = memoryLine(lc({ why: "x", memoryBytes: 16 * GB, budget, runners }));
+    expect(line).toBe(
+      "Memory on this 30 GB machine: 4.5 GB is kept for the server and database, and other containers are allowed 6.6 GB (penpot 4.6 GB, other-tool 2 GB). " +
+        "Each runner may use up to its own limit while the other runners are idle (counted at 1 GB each). " +
+        "boss-man-co got less memory than its settings need, so fewer agents or checks fit at once. To give them more: give penpot or other-tool a smaller memory limit, lower Agents at once, or add memory. " +
+        "Each company's runner: boss-man-co 16.8 GB (less than the 19 GB it needs), small 8 GB.",
+    );
+  });
+  it("says nothing about a shortfall when every runner got what it needs", () => {
+    const line = budgetLine({ budget, runners: [runners[1]!] });
+    expect(line).toBe("Memory on this 30 GB machine: 4.5 GB is kept for the server and database, and other containers are allowed 6.6 GB (penpot 4.6 GB, other-tool 2 GB). Each runner may use up to its own limit while the other runners are idle (counted at 1 GB each).");
+  });
+  it("names a runner under 6 GB, and the card says what holds the memory instead of 'adds up to more than it has'", () => {
+    const over = { ...budget, short: ["boss-man-co"], over: true };
+    expect(budgetLine({ budget: over, runners })).toMatch(/boss-man-co is under the 6 GB a runner with an agent should have\. To give them more: give penpot or other-tool a smaller memory limit/);
+    const card = runnerMemoryOverText(over);
+    expect(card).toMatch(/^A Boss Man runner on this 30 GB machine has a memory limit that doesn't fit beside everything else: 4\.5 GB is kept for the server, database and Docker, other containers are allowed 6\.6 GB \(penpot 4\.6 GB, other-tool 2 GB\), and each other runner is counted at 1 GB while idle\. boss-man-co is under the 6 GB/);
+    expect(card).not.toMatch(/add up to more/);
   });
 });
 
@@ -125,6 +212,64 @@ describe("checkLimitReconciler", () => {
     const recOld = checkLimitReconciler({ slots: async () => 3, agents: async () => 4, launch: { enabled: true, setChecks: async (n, a) => void old.push(`set ${n} ${a}`), checks: async () => lc() }, holdActive: async () => false, startDrain: async () => {} });
     expect(await recOld.step()).toBe("ok");
     expect(old).toEqual([]);
+  });
+
+  it("BOS-4032: sends each company's need to a launcher that shares the host, once, and drains a runner off its own size", async () => {
+    const calls: string[] = [];
+    const needs = { big: { agents: 6, checks: true }, small: { agents: 3, checks: false } };
+    const budget = { hostBytes: 40 * GB, reserveBytes: 6 * GB, otherLimitedBytes: 8 * GB, others: [], unlimited: [], budgetBytes: 26 * GB, needBytes: 16 * GB, runnersBytes: 16 * GB, scaled: false, over: false };
+    const runners = [
+      { slug: "big", slots: 1, memoryBytes: 25 * GB, plannedBytes: 11 * GB, plannedSlots: 1 },
+      { slug: "small", slots: 1, memoryBytes: 5 * GB, plannedBytes: 5 * GB, plannedSlots: 1 },
+    ];
+    let current = lc({ slots: 1, requested: 3, agents: 6, budget, runners });
+    const rec = checkLimitReconciler({
+      slots: async () => 3,
+      agents: async () => 6,
+      companies: async () => needs,
+      launch: { enabled: true, setChecks: async (n, a, c) => { calls.push(`set ${n} ${a} ${JSON.stringify(c)}`); current = { ...current, companies: c }; }, checks: async () => current },
+      holdActive: async () => false,
+      startDrain: async () => { calls.push("drain"); },
+    });
+    // The big runner still has the old instance-wide 25 GB: it is off its own 11 GB, even though the one plan says 22 GB. The
+    // machine isn't over-promised (this fake budget says so), so it waits SETTLE_PASSES passes in a row first (infra review).
+    expect(await rec.step()).toBe("settling");
+    expect(await rec.step()).toBe("settling");
+    expect(await rec.step()).toBe("draining");
+    expect(calls).toEqual([`set 3 6 ${JSON.stringify(needs)}`, "drain"]);
+    // Recreated at its own size: nothing more to push or drain.
+    current = { ...current, runners: runners.map((r) => ({ ...r, memoryBytes: r.plannedBytes })) };
+    calls.length = 0;
+    expect(await rec.step()).toBe("ok");
+    expect(calls).toEqual([]);
+  });
+
+  it("BOS-4032 (infra review): drift that goes away before it settles drains nothing; an over-promised machine drains at once", async () => {
+    const budget = { hostBytes: 40 * GB, reserveBytes: 6 * GB, otherLimitedBytes: 8 * GB, others: [], unlimited: [], budgetBytes: 26 * GB, needBytes: 16 * GB, runnersBytes: 16 * GB, scaled: true, over: false };
+    const onPlan = [{ slug: "a", slots: 1, memoryBytes: 12 * GB, plannedBytes: 12 * GB, plannedSlots: 1 }];
+    // Another stack recreates a 4 GB runner: for a pass or two our share is 2 GB larger, then back.
+    const drift = [{ ...onPlan[0]!, plannedBytes: 14 * GB }];
+    const calls: string[] = [];
+    let current = lc({ slots: 1, requested: 3, budget, runners: drift });
+    const rec = checkLimitReconciler({ slots: async () => 3, launch: { enabled: true, setChecks: async () => {}, checks: async () => current }, holdActive: async () => false, startDrain: async () => void calls.push("drain") });
+    expect(await rec.step()).toBe("settling");
+    expect(await rec.step()).toBe("settling");
+    current = { ...current, runners: onPlan };
+    expect(await rec.step()).toBe("ok");
+    current = { ...current, runners: drift };
+    expect(await rec.step()).toBe("settling"); // the count starts again
+    expect(calls).toEqual([]);
+    // Over-promised (runners still on old, larger limits): no wait.
+    current = { ...current, budget: { ...budget, over: true } };
+    expect(await rec.step()).toBe("draining");
+    expect(calls).toEqual(["drain"]);
+  });
+
+  it("BOS-4032: never sends the per-company list to a launcher that doesn't report a budget", async () => {
+    const calls: unknown[] = [];
+    const rec = checkLimitReconciler({ slots: async () => 3, agents: async () => 6, companies: async () => ({ a: { agents: 1, checks: true } }), launch: { enabled: true, setChecks: async (...a) => void calls.push(a), checks: async () => lc({ agents: 6 }) }, holdActive: async () => false, startDrain: async () => {} });
+    expect(await rec.step()).toBe("ok");
+    expect(calls).toEqual([]);
   });
 
   it("skips quietly when the launcher is off or too old", async () => {

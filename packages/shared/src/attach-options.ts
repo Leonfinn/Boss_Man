@@ -86,3 +86,37 @@ export function attachmentIds(text: string | null | undefined): string[] {
 export const ATTACH_FIRST = "Attach the screenshot first";
 /** The plain message the owner sees when they press an option that needs a note with the note empty. */
 export const NOTE_FIRST = "Paste it in the note first";
+
+// BOS-3865: an info-only card (a finished report, a Got it alert) says nothing the owner must hand over. Its second
+// option is a plain "Ask a question": pressing it opens a "Your question" box, which is hidden until then, so the card
+// never looks like it wants a paste. This is not a hand-over, so it carries no needsNote flag (BOS-2798 stays for real
+// hand-over options: "Done, output pasted in my note", "Screenshot attached").
+export const ASK_A_QUESTION = "Ask a question";
+/** Whether `option` is the info-only card's "Ask a question": it reveals the question box rather than answering at once. */
+export function isAskAQuestion(option: string): boolean {
+  return option === ASK_A_QUESTION;
+}
+
+/**
+ * BOS-3865: how the note box on a note-taking option is worded. "Paste your output here" only fits an option that really
+ * hands something over ("Done, output pasted in my note", "Done, I've pasted it", "the error is below"). A question
+ * ("I have a question (in my note)", "Ask a question") gets a box worded for a question; a plain note ("Leave a note for
+ * Zebedee", "Yes, reason in the note") gets a box worded for a note. So the box never reads as a paste prompt when the
+ * option doesn't ask for a paste. The BOS-2798 rule (the option can't be sent with an empty note) is unchanged.
+ */
+export type NoteBoxKind = "output" | "question" | "note";
+const QUESTION_WORDS = /\b(?:question|ask\b|asking\b)/i;
+// What is pasted or typed: the words that name command output or a link, and the paste/type verbs themselves.
+const OUTPUT_WORDS = /\b(?:output|log|logs|result|results|error|errors|text|code|details|value|link|screenshot)\b/i;
+const PASTE_VERBS = /\b(?:pasted|pasting|paste|typed|entered|written|wrote)\b/i;
+const NOTE_WORDS = /\bnote\b/i;
+export function noteBoxKind(option: string): NoteBoxKind {
+  // A question is never a hand-over, whatever else it says.
+  if (QUESTION_WORDS.test(option)) return "question";
+  // An option that hands something over (the output words, or "pasted"/"typed"/"entered") keeps the paste wording.
+  // Default to "output" for anything else that isn't a plain note, so no hand-over is ever called a question.
+  if (OUTPUT_WORDS.test(option) || PASTE_VERBS.test(option)) return "output";
+  // A plain note ("Leave a note for Zebedee", "Yes, reason in the note") gets note wording, not a paste prompt.
+  if (NOTE_WORDS.test(option)) return "note";
+  return "output";
+}

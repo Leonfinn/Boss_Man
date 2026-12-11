@@ -1,0 +1,109 @@
+name: OpenCode first-start soak (by hand)
+
+# BOS-4047. OpenCode's own first start (no closed config folder) took 3 to 8+ GB in BOS-4037 and was still climbing
+# when it was stopped: the company runner has a 9 GB limit shared by everyone, so it could not be left to run on.
+# This job lets it run on, on a GitHub machine (16 GB) where a runaway can only stop the job itself.
+#
+# Started by hand only (Actions > this workflow > Run workflow). Never on a push, a pull request or a timer.
+#
+# This repo is public, so:
+#   - nothing is uploaded: no artifact, no log file. A memory snapshot can hold text and keys, so it is read on the
+#     machine (scripts/opencode-soak/heap-summary.mjs prints class names and sizes, never a string's text) and deleted;
+#   - the only model is the soak's stand-in (a web server inside soak.mjs, key "not-a-key"). No secret is passed in.
+#
+# The result is the job's summary page, and the notices on the run's page for a reader who is not signed in.
+on:
+  workflow_dispatch:
+    inputs:
+      which:
+        description: "What to run. fresh: first starts until one runs away. overlap: two starts on one new home, 4 minutes apart. left-out: the .opencode repo, half-installed folders, five starts on 1.19.6. long: one session of 4 hours. all: each on a machine of its own"
+        type: choice
+        options: [fresh, overlap, left-out, long, all]
+        default: fresh
+      version:
+        description: "OpenCode version (the one apps/runner/Dockerfile installs)"
+        default: "1.19.3"
+      starts:
+        description: "fresh: how many starts at most"
+        default: "20"
+      ceiling_mb:
+        description: "Stop a run when its memory passes this many MB (lowered by the job if the machine has less)"
+        default: "14000"
+      long_minutes:
+        description: "long: length of the session in minutes (the job has 5.5 hours in all)"
+        default: "250"
+      snapshot:
+        description: "Have OpenCode write memory snapshots (read on the machine, never uploaded)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One soak at a time: a second click waits for the first.
+concurrency:
+  group: opencode-soak
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    # GitHub stops a job at 6 hours. fresh: 20 starts of up to 8 minutes, and reading snapshots.
+    timeout-minutes: ${{ matrix.part == 'long' && 330 || 240 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.which == 'all' && '["fresh","overlap","left-out","long"]' || format('["{0}"]', inputs.which)) }}
+    env:
+      PART: ${{ matrix.part }}
+      VERSION: ${{ inputs.version }}
+      SECOND_VERSION: "1.19.6"
+      STARTS: ${{ inputs.starts }}
+      CEILING_MB: ${{ inputs.ceiling_mb }}
+      LONG_MINUTES: ${{ inputs.long_minutes }}
+      SNAPSHOT: ${{ inputs.snapshot }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Check what was typed
+        run: |
+          case "$VERSION" in ''|*[!0-9.]*) echo "::error::version must be digits and dots, like 1.19.3"; exit 1 ;; esac
+          for n in "$STARTS" "$CEILING_MB" "$LONG_MINUTES"; do
+            case "$n" in ''|*[!0-9]*) echo "::error::starts, ceiling_mb and long_minutes must be whole numbers"; exit 1 ;; esac
+          done
+          if [ "$LONG_MINUTES" -gt 290 ]; then echo "::error::long_minutes can be 290 at most: the job has 5.5 hours"; exit 1; fi
+
+      - name: Install OpenCode
+        run: |
+          # As apps/runner/Dockerfile installs it, into a folder of its own named by its version.
+          npm install --prefix "$RUNNER_TEMP/oc-$VERSION" --no-audit --no-fund "opencode-ai@$VERSION"
+          "$RUNNER_TEMP/oc-$VERSION/node_modules/.bin/opencode" --version
+          if [ "$PART" = left-out ]; then
+            npm install --prefix "$RUNNER_TEMP/oc-$SECOND_VERSION" --no-audit --no-fund "opencode-ai@$SECOND_VERSION"
+            "$RUNNER_TEMP/oc-$SECOND_VERSION/node_modules/.bin/opencode" --version
+          fi
+
+      - name: Run the soak
+        run: |
+          # job.mjs first proves that a program held to a memory limit is killed without taking the job with it, and
+          # stops with an error if it is not. It writes the report; nothing else leaves the machine.
+          set -- "$PART" --bin "$RUNNER_TEMP/oc-$VERSION/node_modules/.bin/opencode" --out "$RUNNER_TEMP/soak" \
+            --report "$GITHUB_STEP_SUMMARY" --limit-mb auto --ceiling-mb "$CEILING_MB" --starts "$STARTS" --minutes "$LONG_MINUTES"
+          if [ "$PART" = left-out ]; then set -- "$@" --bin6 "$RUNNER_TEMP/oc-$SECOND_VERSION/node_modules/.bin/opencode"; fi
+          if [ "$SNAPSHOT" != true ]; then set -- "$@" --no-snapshot; fi
+          node scripts/opencode-soak/job.mjs "$@"
+
+      - name: Delete everything the run left
+        if: always()
+        run: |
+          # A run that was cut short can leave a snapshot, OpenCode's logs and a closed (read-only) config folder behind.
+          if [ -d "$RUNNER_TEMP/soak" ]; then
+            chmod -R u+rwX "$RUNNER_TEMP/soak"
+            rm -rf "$RUNNER_TEMP/soak"
+          fi

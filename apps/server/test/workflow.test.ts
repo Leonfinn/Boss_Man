@@ -134,6 +134,21 @@ describe("scorecard", () => {
     expect(wide.overall).toMatchObject({ done: 3, medianCycleMs: D, answered: 2 });
   });
 
+  it("still counts a retired agent's finished work, but not as a current head (BOS-4055)", async () => {
+    const c = await seed();
+    // Vince finished a ticket 3 days ago, then was retired: his history stays in the scorecard,
+    // but he no longer counts towards the role's current head-count.
+    const vince = await c.agent("Vince", "developer");
+    await c.ticket([["backlog", 4 * D], ["in_progress", 3 * D + 2 * H], ["done", 3 * D]], { assigneeAgentId: vince.id });
+    await c.db.update(agents).set({ paused: true, retiredAt: new Date() }).where(eq(agents.id, vince.id));
+
+    const card = await c.svc.scorecard(c.company.id, 14);
+    const dev = card.byRole.find((r) => r.role === "developer")!;
+    // Both Dee's three and Vince's one still count; only Dee is a current head.
+    expect(dev).toMatchObject({ done: 4, agents: 1 });
+    expect(card.byAgent.find((r) => r.agentId === vince.id)).toMatchObject({ name: "Vince", role: "developer", done: 1 });
+  });
+
   it("scores roles and agents", async () => {
     const c = await seed();
     const card = await c.svc.scorecard(c.company.id, 14);
@@ -301,5 +316,54 @@ describe("week by week trend", () => {
     // The same span in the main figures agrees.
     // The 7-day main figures cover 21 Oct to now: the part-week's ticket, plus b (done 21 Oct 12:00).
     expect(overall.done).toBe(2);
+  });
+});
+
+describe("scorecard handoffs grow in step with the data (BOS-3727)", () => {
+  /** `n` tickets, each assigned once to Dee and picked up by her an hour later, all inside the last day. */
+  async function seedAssignments(n: number) {
+    const c = await setup();
+    const dee = await c.agent("Dee", "developer");
+    const tix = await c.db.insert(tickets).values(Array.from({ length: n }, () => ({ companyId: c.company.id, projectId: c.project.id, title: "Task", systemState: "in_progress" as const, stateChangedAt: ago(D) }))).returning({ id: tickets.id });
+    for (let i = 0; i < tix.length; i += 2000) {
+      const part = tix.slice(i, i + 2000);
+      await c.db.insert(activity).values(part.map((x, j) => ({ companyId: c.company.id, ticketId: x.id, kind: "assigned", summary: "Assigned to Dee", at: ago(D - (i + j)) })));
+      await c.db.insert(runs).values(part.map((x, j) => ({ companyId: c.company.id, agentId: dee.id, ticketId: x.id, startedAt: ago(D - (i + j) - H) })));
+    }
+    return c;
+  }
+  /** How many times `Array.prototype.find` calls its callback while `run` goes: a count of loop passes, not a time. */
+  const findPasses = async (run: () => Promise<unknown>) => {
+    const original = Array.prototype.find;
+    let passes = 0;
+    Array.prototype.find = function (this: unknown[], cb: (...a: unknown[]) => unknown, thisArg?: unknown) {
+      return original.call(this, (...a: unknown[]) => {
+        passes++;
+        return cb.apply(thisArg, a);
+      });
+    } as typeof Array.prototype.find;
+    try {
+      await run();
+    } finally {
+      Array.prototype.find = original;
+    }
+    return passes;
+  };
+
+  // Before the fix each assignment scanned every ticket's rows with find, so 4 times the assignments made about 16 times the
+  // passes. A pass count does not depend on machine speed (the old wall-clock ratio failed on GitHub's slower machines). With the
+  // fix it grows in step (about 4x); the bound of 8 sits between that and 16, and still catches a return to the all-rows scan.
+  it("does about 4 times the lookup passes for 4 times the assignments, not 16", async () => {
+    const small = await seedAssignments(250);
+    const smallPasses = await findPasses(() => small.svc.scorecard(small.company.id, 14));
+    await t?.close();
+    t = undefined;
+    const big = await seedAssignments(1000);
+    const card = await big.svc.scorecard(big.company.id, 14);
+    expect(card.handoffs).toEqual([expect.objectContaining({ kind: "assign", to: "developer" })]);
+    const bigPasses = await findPasses(() => big.svc.scorecard(big.company.id, 14));
+    console.info(`scorecard(14): ${smallPasses} find passes for 250 assignments, ${bigPasses} for 1000`);
+    expect(smallPasses).toBeGreaterThan(0);
+    expect(bigPasses / smallPasses).toBeLessThan(8);
   });
 });

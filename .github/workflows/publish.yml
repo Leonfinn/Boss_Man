@@ -265,6 +265,19 @@ jobs:
         env:
           DIGEST: ${{ steps.join.outputs.digest }}
         run: scripts/publish-images.sh copy "$NAME" "$TAG" "$DIGEST"
+      # BOS-3497: this file is the workflow's own commit (github.sha), while the checkout above is the commit CI passed,
+      # which can be older. Copy helpers this job calls from the workflow's own commit into $RUNNER_TEMP.
+      - name: Take the publish helpers from this workflow's own commit (BOS-3497)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          mkdir -p "$RUNNER_TEMP/publish-tools/scripts"
+          for f in cosign-sign.sh; do
+            git show "$WORKFLOW_SHA:scripts/$f" > "$RUNNER_TEMP/publish-tools/scripts/$f"
+            chmod +x "$RUNNER_TEMP/publish-tools/scripts/$f"
+          done
       # BOS-2590: the signature lands as a tag sha256-<index digest>.sig, not sha-<commit>.sig, and the SBOM and provenance
       # are attestation-manifest entries inside the index, not a .sbom tag. The next step enforces both, so green means present.
       - name: Sign it in every registry (keyless; the signature is stored per registry)
@@ -273,7 +286,8 @@ jobs:
         run: |
           set -euo pipefail
           for p in $(scripts/publish-images.sh prefixes); do
-            cosign sign --yes "$p/$NAME@$DIGEST"
+            # BOS-4128: retried on a transient Sigstore/Rekor or registry fault (rekor.sigstore.dev gave up after 4 attempts on 11 Dec 2026).
+            "$RUNNER_TEMP/publish-tools/scripts/cosign-sign.sh" sign --yes "$p/$NAME@$DIGEST"
           done
       - name: Check the signature, SBOM and provenance in every registry
         env:

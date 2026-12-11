@@ -335,6 +335,29 @@ run 0 "a shared change at the gate" env BOSSMAN_MERGE_CHECK=1
 logged "@boss-man/server exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts" "gate shared server"
 logged "@boss-man/web exec vitest run" "gate shared web"
 
+# BOS-3878: a test file runs once per check. The server's whole-repo test that also imports the changed file is already in the
+# related run, so the whole-repo step leaves it out and says so; a browser test is never left out (it skips without the built
+# app, and the whole-repo step builds it first). CHECK_QUICK_DEDUPE=0 gives the old lists.
+g checkout -q main
+wr apps/server/src/services/once-only.ts 'export const hub = 1;'
+wr apps/server/test/zz-twice-reader.test.ts 'import { hub } from "../src/services/once-only.js"; import { readFileSync } from "node:fs"; readFileSync(new URL("..", import.meta.url)); it("x", () => hub);'
+wr apps/web/src/lib/once-only-web.ts 'export const w = 1;'
+wr apps/web/test/zz-twice-browser.test.ts 'import { w } from "../src/lib/once-only-web"; import { launch } from "./real-page"; await launch(); it("x", () => w);'
+g add -A; g commit -q -m "hub readers"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B dedupe1 origin/main; commit apps/server/src/services/once-only.ts
+run 0 "a server change whose related run reaches a whole-repo test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/server exec vitest related --run src/services/once-only.ts" "dedupe: related run"
+logged "exec vitest run test/aliased.test.ts test/ratchet.test.ts test/reads-web.test.ts test/writers.test.ts" "dedupe: the other whole-repo tests still run"
+notlogged "zz-twice-reader.test.ts" "dedupe: a whole-repo test the related run already ran"
+wrt "INFO  1 test files left out of the whole-repo step (apps/server)" "dedupe: the log says what it left out"
+wrt "PASS  whole-repo tests (apps/server, 4 files)" "dedupe: the step runs the rest"
+run 0 "the old lists on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_DEDUPE=0
+logged "test/writers.test.ts test/zz-twice-reader.test.ts" "CHECK_QUICK_DEDUPE=0 runs it again"
+g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
+run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-twice-browser.test.ts" "dedupe: a browser test is never left out"
+
 # BOS-2334: a shared change runs the other packages' tests that use the names it exports. BOS-2327 changed OWNER_TABS in
 # packages/shared/src/owner-controls.ts; the server's owner-screens test reaches it through its owner-screens service,
 # and only GitHub ran it. Types are left to the typecheck; a test that uses none of the names is not picked.
@@ -920,6 +943,20 @@ notlogged "squeeze " "squeeze after a failed step"
 run 0 "squeeze: off" env CHECK_QUICK_SQUEEZE=0
 notlogged "squeeze " "squeeze off"
 ! grep -q "squeeze (report only)" "$t/out" || fail "squeeze note shown while off"
+# BOS-3913: at the merge gate (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK; BOS-2977) the ticket is approved and a
+# SQUEEZE line can't be acted on, so the step is left out with one SKIP line and the verdict stays a pass.
+run 0 "squeeze: merge gate" env BOSSMAN_MERGE_CHECK=1
+notlogged "squeeze " "squeeze at the merge gate"
+grep -q "^SKIP  squeeze (report only): not run at the merge gate" "$t/out" || fail "squeeze merge-gate skip line: $(cat "$t/out")"
+! grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines shown at the merge gate"
+! grep -q "^check-quick: squeeze (report only)" "$t/out" || fail "squeeze summary shown at the merge gate"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "squeeze merge-gate skip changed the verdict"
+# Queued pre-review checks also set BOSSMAN_MERGE_CHECK=1 plus BOSSMAN_PRE_REVIEW_CHECK=1: they must still squeeze.
+run 0 "squeeze: pre-review check" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+[ "$(grep -c '^squeeze ' "$LOG")" -eq 3 ] || fail "squeeze in pre-review check: $(cat "$LOG")"
+! grep -q "^SKIP  squeeze (report only)" "$t/out" || fail "squeeze skipped in pre-review check: $(cat "$t/out")"
+grep -q "^SQUEEZE " "$t/out" || fail "squeeze lines missing in pre-review check: $(cat "$t/out")"
+grep -q "^check-quick: squeeze (report only):" "$t/out" || fail "squeeze summary missing in pre-review check: $(cat "$t/out")"
 # BOS-2603: with too little of the time budget left the squeeze is skipped, said so, and the verdict stays a pass.
 run 0 "squeeze: no time left" env CHECK_QUICK_BUDGET_SECONDS=10
 notlogged "squeeze " "squeeze with no time left"
@@ -948,5 +985,23 @@ g reset -q --hard origin/main
 commit scripts/other.sh
 run 0 "no root-only skip line" env
 ! grep -q "root-only cases" "$t/out" || fail "root-only SKIP line for an unrelated change: $(cat "$t/out")"
+
+# BOS-4007: a package with test files but no helper file in its test folder left whole_repo_tests with an empty list, and grep
+# with no file reads stdin. A CI run has /dev/null there and returns; a terminal (PTY) never gives end of file, so the check hung.
+# Here stdin is a pipe that stays open and never ends, so a hang shows as exit 124 at the 120 s deadline (the run itself takes seconds).
+# The call that hung is the light phase's look at every package when only a file outside the packages changed (a script, a doc):
+# the heavy phase runs as a background job, whose stdin is /dev/null, so only the light phase can reach a terminal.
+g checkout -q main
+wr apps/launcher/test/reads-own.test.ts 'import { readFileSync } from "node:fs"; readFileSync(new URL(".", import.meta.url));'
+g add -A; g commit -q -m "launcher test, no helper"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B nohelpers origin/main; commit docs/no-helper-note.md
+[ -z "$(find "$repo/apps/launcher/test" -type f ! -name '*.test.*')" ] || fail "the case needs a package with no helper file"
+mkfifo "$t/open-stdin"; exec 8<>"$t/open-stdin"
+: >"$LOG"; rc=0
+(cd "$repo" && env BOSSMAN_MERGE_CHECK=1 timeout 120 ./scripts/check-quick.sh <&8 >"$t/out" 2>&1) || rc=$?
+exec 8<&-
+[ "$rc" -ne 124 ] || fail "no helper file: the check hung on an open stdin: $(cat "$t/out")"
+[ "$rc" -eq 0 ] || fail "no helper file: rc $rc: $(cat "$t/out")"
+grep -q "^check-quick: all steps passed" "$t/out" || fail "no helper file: no pass line: $(cat "$t/out")"
 
 echo "check-quick.test.sh: ok"

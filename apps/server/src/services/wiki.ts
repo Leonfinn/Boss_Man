@@ -3,9 +3,9 @@
 // ticket shows on that ticket as something it produced, next to repo files and links an
 // agent attaches, so "see the evidence" opens the work itself.
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
-import { STARTER_LESSONS } from "@boss-man/shared";
+import { STARTER_LESSONS, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, ticketArtifacts, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
+import { agents, companies, runs, ticketArtifacts, tickets, wikiPages, wikiRevisions } from "../db/schema.js";
 import { record } from "./activity.js";
 import { reviewTicketWriteRefusal } from "./skill-proposals.js";
 import type { WikiSemantic } from "./wiki-semantic.js";
@@ -33,6 +33,10 @@ export const MAX_ENTRY = 20_000;
 // BOS-496: the history the owner's screen shows holds this many of the newest versions per
 // request, and the rest are one page back (never dropped). Every save is kept; these only bound
 // how much one response or one tool reply carries.
+/** A ticket as the page header names it (BOS-3684): its id for the link, its reference (BOS-12) and its title. */
+export type TicketRef = { id: string; ref: string | null; title: string };
+/** How many "Updated by" tickets a page header lists; the rest are counted. */
+const UPDATED_BY_SHOWN = 8;
 export const HISTORY_PAGE = 100;
 export const HISTORY_PAGE_MAX = 500;
 
@@ -532,6 +536,46 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     return Math.max(now, Number(row?.longest ?? 0));
   }
 
+  /**
+   * BOS-3684: which ticket made a page, and which other tickets changed it, read from the saved versions and never typed
+   * by a writer. A version's ticket is the one stored on it, else the ticket of the run that wrote it (that is how pages
+   * from before the column show theirs); the page's own first-ticket field is the last resort for its creator. A version
+   * with no ticket on record says nothing: no guess for old pages. `createdIn` is set only when the first version is
+   * known to be written outside a ticket: by the owner, or by an agent in a run with no ticket.
+   */
+  async function provenanceOf(companyId: string, pageId: string, pageTicketId: string | null) {
+    const versions = await db
+      .select({ agentId: wikiRevisions.agentId, agent: agents.name, runId: wikiRevisions.runId, origin: runs.origin, ticketId: sql<string | null>`coalesce(${wikiRevisions.ticketId}, ${runs.ticketId})` })
+      .from(wikiRevisions)
+      .leftJoin(agents, eq(agents.id, wikiRevisions.agentId))
+      .leftJoin(runs, eq(runs.id, wikiRevisions.runId))
+      .where(eq(wikiRevisions.pageId, pageId))
+      .orderBy(asc(wikiRevisions.createdAt), asc(wikiRevisions.id));
+    const first = versions[0];
+    if (!first) return { createdByTicket: null, createdIn: null, updatedByTickets: [] as TicketRef[], updatedByMore: 0 };
+    const creatorId = first.ticketId ?? pageTicketId;
+    const later: string[] = [];
+    for (const v of versions.slice(1)) if (v.ticketId && v.ticketId !== creatorId && !later.includes(v.ticketId)) later.push(v.ticketId);
+    const shown = later.slice(0, UPDATED_BY_SHOWN);
+    const wanted = [...(creatorId ? [creatorId] : []), ...shown];
+    const found = wanted.length
+      ? await db.select({ id: tickets.id, title: tickets.title, number: tickets.number }).from(tickets).where(and(eq(tickets.companyId, companyId), inArray(tickets.id, wanted)))
+      : [];
+    const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
+    const refOf = (tid: string): TicketRef | null => {
+      const t = found.find((f) => f.id === tid);
+      return t ? { id: t.id, ref: ticketRef(co?.prefix, t.number), title: t.title } : null;
+    };
+    const createdByTicket = creatorId ? refOf(creatorId) : null;
+    let createdIn: { kind: "chat" | "outside_ticket" | "owner"; by: string | null } | null = null;
+    if (!creatorId) {
+      // No agent and no run: the owner's own editor. An agent's version counts only when its run is on record with no ticket.
+      if (!first.agentId && !first.runId) createdIn = { kind: "owner", by: null };
+      else if (first.agentId && first.runId && first.agent) createdIn = { kind: first.origin === "owner_chat" ? "chat" : "outside_ticket", by: first.agent };
+    }
+    return { createdByTicket, createdIn, updatedByTickets: shown.map(refOf).filter((t): t is TicketRef => !!t), updatedByMore: later.length - shown.length };
+  }
+
   const ftsExpr = sql`to_tsvector('english', ${wikiPages.title} || ' ' || ${wikiPages.body})`;
   const ftsMatch = (q: string) => sql`${ftsExpr} @@ websearch_to_tsquery('english', ${q})`;
   /** The company's best full-text matches, best first. */
@@ -543,26 +587,83 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
       .orderBy(sql`ts_rank(${ftsExpr}, websearch_to_tsquery('english', ${q})) desc`)
       .limit(limit);
 
+  /** The words a search box typed, lower-cased and split, so "Guide: list boss man" is ["guide","list","boss","man"]. */
+  const searchWords = (term: string) => term.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  /** A short piece of the body around the first word it shares with the search, with the whole first line when nothing matches. */
+  const bodySnippet = (body: string, words: string[]): string => {
+    const flat = body.replace(/\s+/g, " ").trim();
+    const at = words.reduce((best, w) => (best < 0 ? flat.toLowerCase().indexOf(w) : best), -1);
+    if (at < 0) return flat.slice(0, 140) + (flat.length > 140 ? "…" : "");
+    const start = Math.max(0, at - 50);
+    const end = Math.min(flat.length, at + 90);
+    return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+  };
+
   return {
     slugify,
 
     /**
-     * Pages, most recently changed first. With q, full-text matches come first, best first, then
-     * plain substring matches (so a partial word still finds its page, as it always did).
+     * Pages, most recently changed first. With q they come back as a flat list ranked best first
+     * (BOS-3998): an exact title, then a title with every word, then a page made or changed for the
+     * BOS-n typed, then a title with some words, then a body match. Each search row carries a short
+     * `snippet`; the folder tree is for no q. Meaning matches are not here: the box has no debounce, so
+     * calling semantic.similar on every keystroke would be a paid embedding call per key; the section
+     * search (`search`) keeps them for the tools that ask it (BOS-3998 review).
      */
     async list(companyId: string, q?: string) {
       const term = q?.trim();
-      const pattern = term ? `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%` : null;
+      if (!term) {
+        const rows = await db
+          .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
+          .from(wikiPages)
+          .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
+          .where(and(eq(wikiPages.companyId, companyId), liveWikiPage))
+          .orderBy(desc(wikiPages.updatedAt))
+          .limit(2000);
+        return rows.map(({ body: _body, ...r }) => r);
+      }
+      const pattern = `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+      const words = searchWords(term);
+      const lower = term.toLowerCase();
+      // A ticket typed ("BOS-3684" or "#3684"): the pages it made or changed (BOS-3684) come before the body matches,
+      // and are found even when the number is nowhere in their text.
+      const ref = /^(?:([a-z][a-z0-9]*)-|#)(\d{1,9})$/i.exec(term);
+      const refNumber = ref ? Number(ref[2]) : null;
+      const ticketPages = new Set<string>();
+      if (refNumber !== null) {
+        const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId));
+        if (!ref![1] || ref![1].toUpperCase() === (co?.prefix || "T").toUpperCase()) {
+          const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.number, refNumber)));
+          if (t) {
+            const made = await db.select({ pageId: wikiRevisions.pageId }).from(wikiRevisions).where(eq(wikiRevisions.ticketId, t.id));
+            const own = await db.select({ id: wikiPages.id }).from(wikiPages).where(and(eq(wikiPages.companyId, companyId), eq(wikiPages.ticketId, t.id)));
+            for (const x of [...own.map((x) => x.id), ...made.map((x) => x.pageId)]) ticketPages.add(x);
+          }
+        }
+      }
       const rows = await db
-        .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
+        .select({ id: wikiPages.id, slug: wikiPages.slug, folder: wikiPages.folder, title: wikiPages.title, body: wikiPages.body, ticketId: wikiPages.ticketId, updatedAt: wikiPages.updatedAt, updatedBy: agents.name })
         .from(wikiPages)
         .leftJoin(agents, eq(agents.id, wikiPages.updatedByAgentId))
-        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, pattern ? or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term!)) : undefined))
+        .where(and(eq(wikiPages.companyId, companyId), liveWikiPage, or(ilike(wikiPages.title, pattern), ilike(wikiPages.body, pattern), ftsMatch(term), ticketPages.size ? inArray(wikiPages.id, [...ticketPages]) : undefined)))
         .orderBy(desc(wikiPages.updatedAt))
         .limit(2000);
-      if (!term) return rows;
-      const ranked = new Map((await ftsPages(companyId, term, 2000)).map((p, i) => [p.id, i]));
-      return rows.sort((a, b) => (ranked.get(a.id) ?? Infinity) - (ranked.get(b.id) ?? Infinity));
+      const ftsRank = new Map((await ftsPages(companyId, term, 2000)).map((p, i) => [p.id, i]));
+      // 0 exact title · 1 all words in title · 2 the ticket typed · 3 some words in title · 4 body only
+      const tier = (r: (typeof rows)[number]): number => {
+        const title = r.title.toLowerCase();
+        if (title === lower) return 0;
+        if (words.length && words.every((w) => title.includes(w))) return 1;
+        if (ticketPages.has(r.id)) return 2;
+        if (words.some((w) => title.includes(w))) return 3;
+        return 4;
+      };
+      const ranked = rows
+        .map((r) => ({ r, t: tier(r) }))
+        .sort((a, b) => a.t - b.t || (ftsRank.get(a.r.id) ?? Infinity) - (ftsRank.get(b.r.id) ?? Infinity) || b.r.updatedAt.getTime() - a.r.updatedAt.getTime());
+      type SearchRow = (typeof rows)[number] & { snippet: string };
+      const order: SearchRow[] = ranked.map(({ r }) => ({ ...r, snippet: bodySnippet(r.body, words) }));
+      return order.map(({ body: _body, ...r }) => r);
     },
 
     /**
@@ -673,8 +774,9 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
         .where(eq(wikiRevisions.pageId, p.id));
       // No revisions (older data): createdBy stays null and the screen shows the date alone.
       const createdBy = first ? (first.name ?? "you") : null;
+      const provenance = await provenanceOf(companyId, p.id, p.ticketId);
       // revisionCount is the whole history: the screen pages past `revisions` with it (BOS-496).
-      return { ...p, updatedBy: by?.name ?? null, createdBy, editors: Number(authors?.count ?? 0), revisions, revisionCount: Number(total?.count ?? 0), tickets: forTickets };
+      return { ...p, updatedBy: by?.name ?? null, createdBy, editors: Number(authors?.count ?? 0), revisions, revisionCount: Number(total?.count ?? 0), tickets: forTickets, ...provenance };
     },
 
     /**
@@ -1035,7 +1137,16 @@ export function wikiService(db: Db, semantic?: Pick<WikiSemantic, "enqueue" | "s
     } else if (changed || slug !== p.slug) {
       [p] = await conn.update(wikiPages).set({ slug, folder, title, body: input.body, updatedByAgentId: input.agentId, updatedAt: new Date() }).where(eq(wikiPages.id, p.id)).returning();
     }
-    if (changed) await conn.insert(wikiRevisions).values({ pageId: p!.id, title, body: input.body, agentId: input.agentId, runId: input.runId });
+    if (changed) {
+      // BOS-3684: the version names its ticket from the record: the one the writer passed, else the ticket of the run it
+      // was written in (a run belongs to this company, so a run's ticket does too). The page view reads it; nobody types it.
+      let versionTicketId = input.ticketId ?? null;
+      if (!versionTicketId && input.runId) {
+        const [run] = await conn.select({ ticketId: runs.ticketId }).from(runs).where(and(eq(runs.id, input.runId), eq(runs.companyId, companyId)));
+        versionTicketId = run?.ticketId ?? null;
+      }
+      await conn.insert(wikiRevisions).values({ pageId: p!.id, title, body: input.body, agentId: input.agentId, runId: input.runId, ticketId: versionTicketId });
+    }
     if (input.ticketId) {
       await conn
         .insert(ticketArtifacts)

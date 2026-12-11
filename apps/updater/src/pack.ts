@@ -42,6 +42,11 @@ const fail = (code: string, what: string): never => {
   throw new UpdaterError(code, `${what} The install stays on its current release; nothing was changed.`);
 };
 
+const logDetail = (m: string) => console.error(`[updater] ${m}`);
+
+/** The one plain sentence for every way the Claude pack can fail: none of them tells the owner a Docker detail. */
+const NOT_PREPARED = "Claude Code couldn't be prepared for the new version.";
+
 /** The folder the installer reports ("[claude-pack] ready: /opt/bossman-claude/<24 hex> (Claude Code x)"), or null. */
 export function readyFolder(logs: string): string | null {
   const m = /\[claude-pack\] ready: \/opt\/bossman-claude\/([0-9a-f]{24})(?:\s|$)/.exec(logs);
@@ -49,7 +54,7 @@ export function readyFolder(logs: string): string | null {
 }
 
 export async function installPack(docker: Docker, cfg: Pick<Config, "installLabel" | "packVolume" | "network" | "namePrefix">, runnerRef: string, packHash: string | null, opts: PackOptions): Promise<void> {
-  if (!packHash || !PACK_HASH_RE.test(packHash)) return fail("pack_unknown", "This release does not say which Claude pack it needs (its release.json has no packHash).");
+  if (!packHash || !PACK_HASH_RE.test(packHash)) return fail("pack_unknown", "This release doesn't say which part of Claude Code it needs.");
   const name = `${cfg.namePrefix}-pack`;
   // A leftover installer from a crash would clash on the name; it holds nothing worth keeping.
   await docker.remove(name);
@@ -58,17 +63,30 @@ export async function installPack(docker: Docker, cfg: Pick<Config, "installLabe
     id = await docker.create(name, packInstallerSpec(cfg, runnerRef));
   } catch (e) {
     if (e instanceof UpdaterError) throw e;
-    return fail("pack_not_ready", `The Claude pack installer could not be created (${e instanceof Error ? e.message : "unknown error"}).`);
+    logDetail(`the Claude pack installer could not be created: ${e instanceof Error ? e.message : "unknown error"}`);
+    return fail("pack_not_ready", NOT_PREPARED);
   }
   try {
     await docker.start(id);
     const { stopped, exitCode } = await docker.wait(id, opts.timeoutMs, opts.pollMs ?? 2_000, opts.sleep, opts.now);
-    if (!stopped) return fail("pack_timeout", `The Claude pack did not finish installing in ${Math.round(opts.timeoutMs / 60_000)} minutes.`);
+    if (!stopped) {
+      logDetail(`the Claude pack did not finish installing in ${Math.round(opts.timeoutMs / 60_000)} minutes`);
+      return fail("pack_timeout", NOT_PREPARED);
+    }
     const logs = await docker.logs(id).catch(() => "");
-    if (exitCode !== 0) return fail("pack_not_ready", `The Claude pack could not be installed (the installer stopped with code ${exitCode ?? "unknown"}).`);
+    if (exitCode !== 0) {
+      logDetail(`the Claude pack installer stopped with code ${exitCode ?? "unknown"}`);
+      return fail("pack_not_ready", NOT_PREPARED);
+    }
     const folder = readyFolder(logs);
-    if (!folder) return fail("pack_not_ready", "The Claude pack installer finished but did not say its pack is ready.");
-    if (folder !== packHash) return fail("pack_mismatch", "The Claude pack that was installed is not the one the signed release names.");
+    if (!folder) {
+      logDetail(`the Claude pack installer finished but did not say its pack is ready: ${logs.slice(0, 500)}`);
+      return fail("pack_not_ready", NOT_PREPARED);
+    }
+    if (folder !== packHash) {
+      logDetail(`the installed pack folder ${folder} is not the signed packHash ${packHash}`);
+      return fail("pack_mismatch", NOT_PREPARED);
+    }
   } finally {
     await docker.remove(id).catch(() => undefined);
   }
