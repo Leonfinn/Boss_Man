@@ -250,7 +250,14 @@ grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$tn" || fail 
 [ "$(grep -n 'install-images.sh" | bash' "$tn" | head -n 1 | cut -d: -f1)" -gt "$(grep -n '^### 8. Start Boss Man' "$tn" | cut -d: -f1)" ] || fail "the TrueNAS guide shows the unproven one command before the by-hand steps"
 grep -q '^## Preview: the one command' "$tn" || fail "the TrueNAS guide does not label the one command as a preview"
 grep -q 'Why this page leads with the steps' "$tn" || fail "the TrueNAS guide does not say why it leads with the steps"
-grep -qF -- '--dir /mnt/<your pool>/boss-man' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# shellcheck disable=SC2016 # the text searched for holds a literal $PWD
+grep -qF '/install-images.sh" | bash -s -- --dir "$PWD/boss-man"' "$repo_root/docs/35-install-from-images.md" || fail "docs/35 does not show the TrueNAS --dir command"
+# BOS-4137: a placeholder in a command line pastes as a shell redirect ("syntax error near unexpected token newline"), so no guide or doc
+# shows the install command with one, and no TrueNAS guide block asks the reader to paste `cd <your pool>`.
+for g in docs/35-install-from-images.md docs/00-first-time-install.md apps/site/src/guides/install-on-truenas.md apps/site/src/guides/install-on-linux.md apps/site/src/guides/install-on-proxmox.md apps/site/src/guides/_shared/install/one-command.md; do
+  if grep 'install-images.sh" | bash' "$repo_root/$g" | grep -q '<[^<>]*>'; then fail "$g: an install-images.sh command line has a <placeholder> in it"; fi
+done
+if grep -qE '^(cd|mkdir -p) <' "$repo_root/docs/35-install-from-images.md" "$tn"; then fail "docs/35 or the TrueNAS guide has a cd or mkdir command with a <placeholder>"; fi
 # The guides name the same two Proxmox settings the script's sentence names.
 grep -qF 'Options → Features, tick Nesting and keyctl' "$S" || fail "the script's LXC sentence changed: update the guides"
 for g in docs/35-install-from-images.md docs/32-proxmox.md; do grep -q 'Nesting' "$repo_root/$g" || fail "$g does not name the Nesting setting"; done

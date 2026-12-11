@@ -103,11 +103,16 @@ Make a folder and go into it:
 mkdir -p ~/boss-man && cd ~/boss-man
 ```
 
-On TrueNAS, make it on a dataset instead. The first line lists your storage pools; put one pool's name where the second says `<your pool>`:
+On TrueNAS, make it on a dataset instead. This lists your storage pools:
 
 ```
 cd /mnt && ls
-mkdir -p <your pool>/boss-man && cd <your pool>/boss-man
+```
+
+Go into one: type `cd`, a space and the pool's name (for example `cd tank`), then make the folder there:
+
+```
+mkdir -p boss-man && cd boss-man
 ```
 
 Then find the newest release (the first line prints its tag, such as `v0.1.0-beta.3`; the same list is on the [release page](https://github.com/Leonfinn/Boss_Man/releases)) and download its two files, `docker-compose.images.yml` and `images.env`:
@@ -356,19 +361,7 @@ On Ubuntu or Debian, install Docker with the lines under "Install Docker" above,
 
 **The website's TrueNAS guide leads with the by-hand steps (sections 1 to 3, with the folder on a dataset), and shows the one command after them as a preview.** Reason (BOS-3691): the script has been tested only against a fake Docker and a pretend pool folder, never on a real TrueNAS machine, so the by-hand route stays the lead until a real run shows the command working (BOS-3735). The Apps screen is not a route: it is only where you choose the pool Docker uses.
 
-TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool:
-
-```
-curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir /mnt/<your pool>/boss-man
-```
-
-The website's guide gives the same command with the folder named from where you stand, so it never needs the path typed out: `cd /mnt && ls` lists your pools; go into one:
-
-```
-cd <your pool>
-```
-
-Then:
+TrueNAS SCALE 24.10 or newer has Docker; it answers only after a pool is chosen for apps (Apps → Configuration → Choose Pool). Open **System → Shell** (root; not yet confirmed that a newer TrueNAS still gives root there: add `sudo` before `bash` if it does not) and paste the one command (preview) with `--dir` after `bash -s --`, naming a folder inside a storage pool. The command names the folder from where you stand, so the path never needs typing out: `cd /mnt && ls` lists your pools; go into one by typing `cd` and its name (for example `cd tank`). Then:
 
 ```
 curl -fsSL "https://github.com/Leonfinn/Boss_Man/releases/download/$(curl -fsS "https://api.github.com/repos/Leonfinn/Boss_Man/releases?per_page=1" | grep '"tag_name"' | cut -d '"' -f 4 | head -n 1)/install-images.sh" | bash -s -- --dir "$PWD/boss-man"

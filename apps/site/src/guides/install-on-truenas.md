@@ -43,10 +43,10 @@ Put Boss Man's folder on one of your storage pools. This lists them:
 cd /mnt && ls
 ```
 
-Then make the folder in one of them. Put the pool's name where it says `<your pool>`:
+Go into one of them: type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`. Then make the folder there:
 
 ```sh Run in the TrueNAS shell
-mkdir -p <your pool>/boss-man && cd <your pool>/boss-man
+mkdir -p boss-man && cd boss-man
 ```
 
 Run every later command in this folder. If you open a new shell, go back into it first with the same `cd`.
@@ -100,15 +100,13 @@ hostname -I
 
 It prints one or more addresses. Use the first, usually starting `192.168.` or `10.`. Ignore any starting `172.`, which belong to Docker.
 
-Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. List your pools, then go into one. Put the pool's name where it says `<your pool>`:
+Boss Man's folder goes on one of your storage pools, never in the shell's home folder, which is on the boot disk. List your pools, then go into one:
 
 ```sh Run in the TrueNAS shell
 cd /mnt && ls
 ```
 
-```sh Run in the TrueNAS shell
-cd <your pool>
-```
+Type `cd`, a space and the pool's name, then press Enter. For example, if the list shows a pool called `tank`, type `cd tank`.
 
 Now paste the command. It makes the folder `boss-man` inside the pool you are in:
 
