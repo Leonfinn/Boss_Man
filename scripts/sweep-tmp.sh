@@ -14,6 +14,12 @@ set -uo pipefail
 DIR=${SWEEP_TMP_DIR:-/tmp}
 HOURS=${SWEEP_TMP_HOURS:-6}
 PATTERNS=${SWEEP_TMP_PATTERNS:-"bm-* mig-old-* bossman-pglite-template-*.tar pnpm-store* .pnpm-store* bossman-scratch-*.tmp"}
+# BOS-4101: the check scripts' fallback logs in /tmp (bossman-scratch-<ticket>.log, -quick.log, .previous, .<pid>.done) were never swept:
+# they are removed after SWEEP_TMP_LOG_HOURS (default 24), longer than the scratch bar because the runner moves a ticket's log into its
+# scratch at the ticket's next run start. Ceiling: one log per ticket, each a few hundred KB, gone a day after its last change.
+LOG_PATTERNS=${SWEEP_TMP_LOG_PATTERNS:-"bossman-scratch-*.log bossman-scratch-*.log.previous bossman-scratch-*.done"}
+LOG_HOURS=${SWEEP_TMP_LOG_HOURS:-24}
+case "$LOG_HOURS" in '' | *[!0-9]*) echo "sweep-tmp: SWEEP_TMP_LOG_HOURS must be a whole number" >&2; exit 2 ;; esac
 MIN_FREE=${SWEEP_TMP_MIN_FREE_PERCENT:-10}
 EMERGENCY_HOURS=${SWEEP_TMP_EMERGENCY_HOURS:-1}
 case "$HOURS" in '' | *[!0-9]*) echo "sweep-tmp: SWEEP_TMP_HOURS must be a whole number" >&2; exit 2 ;; esac
@@ -47,12 +53,18 @@ for p in /proc/[0-9]*; do
 done | grep -F "$DIR/" >"$held" || true
 
 removed=0; kept=0
-for pat in $PATTERNS; do
+# Each pattern has its own bar: scratch uses HOURS (lowered on a full disk); a fenced run's kept check log uses LOG_HOURS and keeps it
+# on a full disk too (a log is a few hundred KB at most, and the runner moves it into the ticket's scratch at its next start).
+set -f # the pattern lists split on spaces but are not expanded against the current folder; "$DIR"/$pat below expands in $DIR only
+ENTRIES=""; for pat in $PATTERNS; do ENTRIES="$ENTRIES scratch:$pat"; done; for pat in $LOG_PATTERNS; do ENTRIES="$ENTRIES log:$pat"; done
+for entry in $ENTRIES; do
+  pat=${entry#*:}; bar=$HOURS; [ "${entry%%:*}" != log ] || bar=$LOG_HOURS
+  set +f
   for e in "$DIR"/$pat; do
     [ -e "$e" ] || [ -L "$e" ] || continue
     [ "$(dirname "$e")" = "$DIR" ] || continue
     # Recent change anywhere inside keeps it.
-    if [ -n "$(find "$e" -mmin "-$((HOURS * 60))" -print -quit 2>/dev/null)" ]; then kept=$((kept + 1)); continue; fi
+    if [ -n "$(find "$e" -mmin "-$((bar * 60))" -print -quit 2>/dev/null)" ]; then kept=$((kept + 1)); continue; fi
     # Held: a process path equal to the entry or below it.
     if grep -qxF -e "$e" -e "$e (deleted)" "$held" || grep -qF -- "$e/" "$held"; then kept=$((kept + 1)); continue; fi
     if [ -n "${SWEEP_TMP_DRY_RUN:-}" ]; then echo "would remove $e"; else rm -rf -- "$e"; fi
@@ -61,4 +73,4 @@ for pat in $PATTERNS; do
 done
 verb=removed; [ -z "${SWEEP_TMP_DRY_RUN:-}" ] || verb="would be removed"
 note=; [ "$emergency" -eq 0 ] || note=", disk low: only entries older than ${HOURS}h were removed"
-echo "sweep-tmp: $removed $verb, $kept kept in $DIR (older than ${HOURS}h and unheld$note)"
+echo "sweep-tmp: $removed $verb, $kept kept in $DIR (older than ${HOURS}h, check logs ${LOG_HOURS}h, and unheld$note)"
