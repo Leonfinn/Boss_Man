@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInBrowsers, type Page } from "./site-browser.js";
 
 // BOS-3783: the home page's promo video fixes found by the BOS-3780 accessibility walk.
 //   1. WCAG 2.2.2: the silent loop runs for more than 5 seconds with no way to stop it. A visible, named Pause/Play
@@ -17,56 +18,11 @@ import { build } from "../scripts/build.mjs";
 //      "scrollable-region-focusable"): it gets tabindex="0" role="region" aria-label, as the board close-up has.
 //   4. With "reduce motion" on, pressing Enter on the reduced-motion Play button hid it and dropped focus to the page
 //      start: focus now moves to the Pause control.
-// Needs Chromium and the playwright module, exactly as the layout walk does; skip on a laptop's missing browser, fail
-// at the merge gate and on CI so a green run always drove the real page. The Pause/Play test reads the button's own
-// state (its text and marker), never video.paused after play(): headless Chromium may refuse the loop's codec, and
-// that is exactly why the button's state is driven by the loop's play/pause events, not hand-set.
-
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
-
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  keyboard: { press: (key: string) => Promise<void> };
-  close: () => Promise<void>;
-};
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  newContext: (opts?: { reducedMotion?: "reduce" | "no-preference"; viewport?: { width: number; height: number } }) => Promise<{ newPage: () => Promise<Page>; close: () => Promise<void> }>;
-  close: () => Promise<void>;
-};
-
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
-  try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
-  } catch {
-    try {
-      chromium = createRequire(path.join(process.cwd(), "package.json"))("playwright").chromium;
-    } catch {
-      reason = "the playwright module is not installed (the site package has it; a check runner image may need it from the global install)";
-      return null;
-    }
-  }
-  for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
-    try {
-      return await chromium.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
-    } catch (error) {
-      reason = `no Chromium could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    }
-  }
-  return null;
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-
-const needsBrowser = strict ? it : it.skipIf(!browser);
+// The static markup cases stay plain `it`; the cases that drive the page run in Chromium and in WebKit through the
+// shared harness (BOS-4146), so the loop, the control and the roadmap picture are checked as Safari's engine draws and
+// drives them too. The Pause/Play test reads the button's own state (its visible text and what it draws), never
+// video.paused after play(): a headless engine may refuse the loop's codec, and that is exactly why the button's state
+// is driven by the loop's play/pause events, not hand-set.
 
 let tmp = "";
 let out = "";
@@ -103,10 +59,6 @@ afterAll(() => {
 const home = () => readFileSync(path.join(out, "index.html"), "utf8");
 
 describe("Home page promo video and roadmap picture (BOS-3783)", () => {
-  needsBrowser("has a browser to drive the home page", () => {
-    expect(browser, `rendering needs a browser: ${reason}`).not.toBeNull();
-  });
-
   it("ships the Pause/Play control hidden, with a visible Pause label that is also its accessible name and no aria-pressed", () => {
     const html = home();
     const button = /<button class="promo-pause"[^>]*>[\s\S]*?<\/button>/.exec(html)?.[0] ?? "";
@@ -134,26 +86,34 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
     const html = home();
     expect(html).toMatch(/<div class="window roadmap-shot" tabindex="0" role="region" aria-label="[^"]+">/);
   });
+});
 
-  needsBrowser("at 390px the roadmap picture really scrolls sideways, has a name and a region role, and axe reports no scrollable-region-focusable", async () => {
+describeInBrowsers("Home page promo video and roadmap picture, drawn and driven (BOS-3783)", (browserTest) => {
+  browserTest("at 390px the roadmap picture really scrolls sideways, has a name and a region role, and axe reports no scrollable-region-focusable", async (browser) => {
     // 390px is the width the ticket names for the scroll (the walk found it at 390). axe's scrollable-region-focusable
     // rule is exactly "a region that scrolls must be keyboard-focusable and have a name"; the direct checks below are
     // that rule's condition, so they catch the regression even where axe-core is not installed (it is not a project
     // dependency). When axe-core is present the real rule runs too.
-    const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 390, height: 900 } });
+    const context = await browser.newContext({ reducedMotion: "no-preference", viewport: { width: 390, height: 900 } });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/index.html`, { waitUntil: "load" });
       const box = await page.evaluate(() => {
         const el = document.querySelector(".roadmap-shot") as HTMLElement;
+        const rect = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
         return {
           scrollable: el.scrollWidth > el.clientWidth + 1,
           tabindex: el.getAttribute("tabindex"),
           role: el.getAttribute("role"),
           label: (el.getAttribute("aria-label") ?? "").trim(),
+          // Drawn: the picture has a real box on screen and is not hidden, so the sideways scroll is one a user sees.
+          drawn: rect.width > 0 && rect.height > 0 && cs.visibility !== "hidden" && cs.display !== "none",
         };
       });
-      // It really scrolls sideways on a phone, so the axe rule below applies to it; it is reachable and named.
+      // It really scrolls sideways on a phone, so the axe rule below applies to it; it is reachable and named, and the
+      // scroll happens in a box the page really draws.
+      expect(box.drawn, "the roadmap picture draws a box").toBe(true);
       expect(box.scrollable).toBe(true);
       expect(box.tabindex).toBe("0");
       expect(box.role).toBe("region");
@@ -178,8 +138,8 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
     }
   }, 60_000);
 
-  needsBrowser("the Pause control stops the moving loop and its visible text and name become Play, with focus kept on it", async () => {
-    const context = await browser!.newContext({ reducedMotion: "no-preference", viewport: { width: 1440, height: 900 } });
+  browserTest("the Pause control stops the moving loop and its visible text and name become Play, with focus kept on it", async (browser) => {
+    const context = await browser.newContext({ reducedMotion: "no-preference", viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/index.html`, { waitUntil: "load" });
@@ -188,11 +148,15 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
           const loop = document.querySelector(".promo-loop") as HTMLVideoElement;
           const pause = document.querySelector(".promo-pause") as HTMLButtonElement;
           const text = pause.querySelector(".promo-pause-text") as HTMLElement | null;
+          const rect = pause.getBoundingClientRect();
+          const cs = getComputedStyle(pause);
           return {
             hidden: loop.hidden,
             role: loop.getAttribute("role"),
             pauseHidden: pause.hidden,
             buttonHiddenAttr: pause.hasAttribute("hidden"),
+            // Drawn: the control is really on screen (a real box, not hidden or collapsed), so it can be seen and pressed.
+            pauseDrawn: rect.width > 0 && rect.height > 0 && cs.visibility !== "hidden" && cs.display !== "none",
             visibleText: (text?.textContent ?? "").trim(),
             label: pause.getAttribute("aria-label"),
             pressed: pause.getAttribute("aria-pressed"),
@@ -209,6 +173,7 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
       expect(s.role).toBe("img");
       expect(s.pauseHidden).toBe(false);
       expect(s.buttonHiddenAttr).toBe(false);
+      expect(s.pauseDrawn, "the Pause/Play control draws a box").toBe(true);
       expect(s.pressed).toBeNull();
       const expectAgrees = (st: typeof s) => {
         if (st.loopPaused) {
@@ -266,8 +231,8 @@ describe("Home page promo video and roadmap picture (BOS-3783)", () => {
     }
   }, 60_000);
 
-  needsBrowser("with reduce motion on, Enter on Play moves focus to the Pause control, not the page start", async () => {
-    const context = await browser!.newContext({ reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
+  browserTest("with reduce motion on, Enter on Play moves focus to the Pause control, not the page start", async (browser) => {
+    const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/index.html`, { waitUntil: "load" });

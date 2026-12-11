@@ -9,12 +9,12 @@
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeEach, describe, it } from "vitest";
+import { afterAll, beforeAll, describe, it } from "vitest";
 
 export type Box = { x: number; y: number; width: number; height: number };
 export type Page = {
   goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
+  evaluate: <T, A = undefined>(fn: (arg: A) => T, arg?: A) => Promise<T>;
   keyboard: { press: (key: string) => Promise<void> };
   viewportSize: () => { width: number; height: number } | null;
   emulateMedia: (opts: { forcedColors?: "active" | "none"; reducedMotion?: "reduce" | "no-preference" }) => Promise<void>;
@@ -32,8 +32,9 @@ export type Browser = {
 };
 
 // Chromium wants these (the runner's /dev/shm is small, and its crashpad handler dies in the fenced check job without a
-// crash folder it can use, BOS-3068); WebKit ignores flags it does not know, so one list serves both.
-const LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
+// crash folder it can use, BOS-3068). WebKit does NOT ignore flags it does not know: it refuses to start with "Cannot
+// parse arguments: Unknown option --no-sandbox" (the first run of this helper proved it), so these go to Chromium only.
+const CHROMIUM_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter", `--crash-dumps-dir=${tmpdir()}`, "--disable-gpu"];
 // This machine's own Chromium first (an explicit path skips Playwright's version check), then Playwright's own, which
 // only its registry knows where to find. WebKit has no system build Playwright can drive, so only its own is tried.
 const CHROMIUM_PATHS: (string | undefined)[] = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined];
@@ -64,7 +65,7 @@ async function launchOne(name: "chromium" | "webkit"): Promise<Engine> {
   let reason = "";
   for (const executablePath of name === "chromium" ? CHROMIUM_PATHS : [undefined]) {
     try {
-      const browser = await launcher.launch(executablePath ? { executablePath, args: LAUNCH_ARGS } : { args: LAUNCH_ARGS });
+      const browser = await launcher.launch(name === "chromium" && executablePath ? { executablePath, args: CHROMIUM_ARGS } : undefined);
       return { name, browser, reason: "" };
     } catch (error) {
       reason = `no ${name === "webkit" ? "WebKit" : "Chromium"} could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
@@ -106,23 +107,25 @@ export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number
 export function describeInBrowsers(name: string, body: (browserTest: BrowserTest) => void) {
   for (const engineName of ["chromium", "webkit"] as const) {
     describe(`${label(engineName)}: ${name}`, () => {
-      // Cases start beforeAll hooks first, so the launch starts at the group rather than at the first case.
-      const warm = engineOnce(engineName);
-      let firstCase = true;
+      // Start the launch at the group and let it finish before any case runs. Awaiting it only inside each case let the
+      // second and third cases of a group read a launch still in flight (the WebKit race: the first case's launch was
+      // still starting, so it saw no browser and failed the two cases after it). beforeAll runs before the first case,
+      // so every case begins with the engine settled.
+      let started: Engine | null = null;
+      beforeAll(async () => {
+        started = await engineOnce(engineName);
+        if (!started.browser && !strict) console.warn(`site-browser: rendering in ${label(engineName)} skips on this machine: ${started.reason}`);
+      });
       const browserTest: BrowserTest = (caseName, fn, timeout) =>
         it(
           `${label(engineName)}: ${caseName}`,
           async () => {
-            const started = await warm;
-            // The group's first case is the one that says a browser is missing: one clear failure naming why, not one
-            // per case. After it, the rest of the group skips only on a developer's machine (strict makes them fail).
-            if (!started.browser && firstCase && !strict) {
-              firstCase = false;
-              console.warn(`site-browser: rendering in ${label(engineName)} skips on this machine: ${started.reason}`);
-              return;
+            // A missing browser fails at the merge gate and on GitHub CI (strict), so a green run there always drove a
+            // real page; on a developer's machine a missing browser skips every case in the group, never fails them.
+            if (!started?.browser) {
+              if (!strict) return;
+              throw new Error(`rendering in ${label(engineName)} needs a browser: ${started?.reason}`);
             }
-            firstCase = false;
-            if (!started.browser) throw new Error(`rendering in ${label(engineName)} needs a browser: ${started.reason}`);
             await fn(started.browser, engineName);
           },
           timeout,
