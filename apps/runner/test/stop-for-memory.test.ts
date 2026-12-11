@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
-import { overMessage } from "../src/run-mem-guard.js";
+import { oomKilledMessage, overMessage } from "../src/run-mem-guard.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-next-step-acp.mjs");
@@ -60,5 +60,48 @@ describe("SessionManager.stopForMemory", () => {
     expect(groupAlive(pgid!)).toBe(false);
     expect(events.filter((e) => e.type === "run.ended")).toHaveLength(1);
     manager.shutdown();
+  }, 15_000);
+});
+
+describe("an agent the container's OOM killer ends (BOS-4089)", () => {
+  // The guard's backstop: the kernel can still act first (a run growing faster than one 2 s sample, or checks filling the
+  // runner). Before this, such a run ended "The agent process exited (code null)." with nothing to say why.
+  async function killedRun(oomRises: boolean) {
+    const events: RunnerEvent[] = [];
+    let done!: () => void;
+    const ended = new Promise<void>((r) => (done = r));
+    let oomKills = 3;
+    let killed = false;
+    const manager: SessionManager = new SessionManager({
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      baseEnv: { PATH: process.env.PATH },
+      adapterBins: { opencode: fake },
+      oomKills: () => oomKills,
+      resolveEnv: async () => ({ DUMP: path.join(mkdtempSync(path.join(tmpdir(), "bm-oom-")), "calls.jsonl"), FAKE_STEER: "none", FAKE_TOOL_MS: "0" }),
+      emit: (e) => {
+        events.push(e);
+        // What the OOM killer does: SIGKILL, from outside the runner, while the agent is busy.
+        if (e.type === "run.update" && (e.update as { kind?: string }).kind === "tool_call" && !killed) {
+          killed = true;
+          if (oomRises) oomKills += 1;
+          const pgid = [...manager.runGroups().entries()].find(([, runId]) => runId === "run-oom")?.[0];
+          process.kill(-pgid!, "SIGKILL");
+        }
+        if (e.type === "run.ended") done();
+      },
+    });
+    manager.handle({ type: "run.start", runId: "run-oom", agentId: "a1", agentKind: "opencode", model: null, cwd: mkdtempSync(path.join(tmpdir(), "bm-oom-ws-")), prompt: "Work.", mcpToken: "t" } as never);
+    await ended;
+    manager.shutdown();
+    expect(events.filter((e) => e.type === "run.ended")).toHaveLength(1);
+    return (events.find((e) => e.type === "run.ended") as { error?: string }).error;
+  }
+
+  it("ends the run with the plain out-of-memory reason when the OOM count rose", async () => {
+    expect(await killedRun(true)).toBe(oomKilledMessage);
+  }, 15_000);
+
+  it("keeps the old reason for a SIGKILL that wasn't the OOM killer", async () => {
+    expect(await killedRun(false)).toMatch(/^The agent process exited \(code null\)/);
   }, 15_000);
 });

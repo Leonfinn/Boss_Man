@@ -2,7 +2,8 @@
 // `check_hold_at` set, no review round open and no reviewer woken. When its check ends this settles it:
 //  - passed: the mark is cleared and the reviews open (the same step as a plain move to review), with no agent run in between;
 //  - failed, stuck or cancelled: the ticket goes back to In progress and its agent is woken with the failing step. The reviewers'
-//    earlier records are not touched (no round was open, and a bounce from the hold never resets one).
+//    earlier records are not touched (no round was open, and a bounce from the hold never resets one). BOS-4062: when the agent
+//    already holds its limit of in-progress tickets it goes to Ready instead, and the idle-slot sweep wakes the agent once there is room.
 // It runs when a check job ends and again from a sweep, so a restart between a job's end and this step loses nothing.
 import { and, asc, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { fullLogPointer, missingVerdicts, readCriteria } from "@boss-man/shared";
@@ -12,6 +13,8 @@ import { record } from "./activity.js";
 import { checkQueue, type CheckJob } from "./check-queue.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
+import { agentLimitHold } from "./agent-wip.js";
+import { WorkError } from "./ticket-links.js";
 import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 
@@ -60,15 +63,41 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     return true;
   }
 
+  /**
+   * BOS-4062: a failed check sends the ticket back to its agent. In progress means work being done now, so when the agent already
+   * holds its limit of in-progress tickets the ticket goes to Ready instead, held (`wip_held_at`) with the failing step in its note;
+   * the idle-slot sweep wakes the agent once the limit has room (it carries the step), and nothing is woken here. With room, or for an
+   * urgent ticket, it goes to In progress as before. `held` tells the caller whether to wake now.
+   */
+  async function sendBackFromHold(ticketId: string, why: string, inProgressNote: string): Promise<{ ticket: typeof tickets.$inferSelect; held: boolean } | null> {
+    const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    const hold = t && t.systemState === "review" ? await agentLimitHold(db, t) : null;
+    if (!hold) {
+      const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: inProgressNote.slice(0, 480) });
+      return moved ? { ticket: moved, held: false } : null;
+    }
+    const at = now();
+    const note = `${why.split("\n")[0]} It is waiting in Ready because ${hold.reason.replace(/^Waiting: /, "").replace(/; starts when one finishes\.$/, "")}; it starts when there is room, and its agent is woken then.`;
+    try {
+      const { ticket } = await moveTicket(db, ticketId, "ready", { from: ["review"], note: `Boss Man: ${why.slice(0, 200)} (its agent is at the limit, so it waits in Ready)`, overLimit: true, internal: true, now: at, fields: { wipHeldAt: at, stateNote: note.slice(0, 480), stateNoteAt: at } });
+      return { ticket, held: true };
+    } catch (e) {
+      if (e instanceof WorkError && (e.status === 409 || e.status === 404)) return null;
+      throw e;
+    }
+  }
+
   async function bounce(ticketId: string, job: CheckJob | null): Promise<boolean> {
     const why = !job ? "Its quick check is gone (cancelled or never ran)." : job.state === "failed" ? `The quick check of ${job.commit.slice(0, 8)} failed: ${job.reason ?? ""}` : `The quick check of ${job.commit.slice(0, 8)} did not finish (${job.state}): ${job.reason ?? "no reason recorded"}`;
-    const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: `The quick check did not pass, so it went back to In progress: ${why}`.slice(0, 480) });
-    if (!moved) return false;
+    const sent = await sendBackFromHold(ticketId, why, `The quick check did not pass, so it went back to In progress: ${why}`);
+    if (!sent) return false;
+    const { ticket: moved, held } = sent;
     // BOS-3247: a failed quick check is one more finding of its line for the stuck-work ledger (the same failure on several
     // tickets raises one fault). It is recorded as evidence only: this bounce sends the ticket back and wakes its author, so it
     // raises no fault itself (only the merge gate holds a ticket on a fault; app.ts passes judge: false).
     if (job?.state === "failed" && deps.checkFailed) await Promise.resolve(deps.checkFailed(ticketId, job)).catch((err: Error) => deps.log?.(`check hold: recording the failure of ${ticketId} failed: ${err.message}`));
-    if (moved.assigneeAgentId) {
+    // BOS-4062: a ticket held in Ready wakes nobody now (the agent has no room to start it); readySlots wakes the agent when there is, with this note.
+    if (moved.assigneeAgentId && !held) {
       const kept = job?.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
       const tail = (job?.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + (kept && job ? `\n\n${fullLogPointer(job.id, ticketId, kept)}` : "");
       // BOS-2632: a failed wake is logged, not retried here: the ticket is already In progress with the failing step in its
@@ -119,10 +148,10 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
   /** BOS-2880: GitHub's CI before review failed on the held commit: back to In progress with the failing jobs, the agent woken once. */
   async function bounceCi(ticketId: string, job: CheckJob, detail: string): Promise<boolean> {
     const why = `The quick check of ${job.commit.slice(0, 8)} passed, but GitHub's CI jobs before review did not: ${detail}`;
-    const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: `GitHub's CI did not pass, so it went back to In progress: ${detail}`.slice(0, 480) });
-    if (!moved) return false;
-    const agentId = moved.assigneeAgentId;
-    if (agentId) {
+    const sent = await sendBackFromHold(ticketId, why, `GitHub's CI did not pass, so it went back to In progress: ${detail}`);
+    if (!sent) return false;
+    const agentId = sent.ticket.assigneeAgentId;
+    if (agentId && !sent.held) {
       await tellOnce(
         `check hold ci bounce ${ticketId}`,
         async () => deps.wake(agentId, { ticketId, reason: "check_result", priority: 2, note: `You handed this ticket in, and Boss Man ran GitHub's CI jobs on it after the quick check. ${why}\n\nIt is back in In progress and no reviewer was woken. Fix it, commit, and move it to review again.` }),

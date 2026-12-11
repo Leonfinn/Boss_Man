@@ -445,6 +445,8 @@ export const CAN_TAKE_BACK_SCAN = 400;
  * choice: dropping one as a "duplicate" would take away that choice.
  */
 const STALE_ONLY_WITHDRAW_TYPES = new Set(["review_loop", "check_stuck"]);
+/** BOS-3825: proposal cards the CEO may withdraw itself while nobody has answered them. Not deploys, sign-offs, permissions or skills. */
+const CEO_OWN_PROPOSAL_TYPES = new Set(["model_change", "instructions", "rename", "team_plan"]);
 
 /** BOS-3183: the most cards one raise_decision `replaces` list may close. */
 export const REPLACES_MAX = 10;
@@ -3696,7 +3698,14 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // it is waiting on the owner and can only be answered, not dropped (BOS-149).
       const direct = isSystemCard(d) && ctx.type !== "check_stuck";
       const staleOnly = OWNER_ONLY_ANSWER_TYPES.has(ctx.type) || STALE_ONLY_WITHDRAW_TYPES.has(ctx.type);
-      if (staleOnly) {
+      // BOS-3825: the CEO's own unanswered proposal (model change, instructions, rename, team plan) is the CEO's to take
+      // back. The stale-only rule exists so the CEO can't remove a choice from the owner (BOS-149); retracting a
+      // proposal the CEO itself made, before anyone answered it, takes no choice away. The card is open (checked above),
+      // so nobody has answered it, and it must name this CEO as its author. The withdraw note still goes to the audit list.
+      const ownProposal = CEO_OWN_PROPOSAL_TYPES.has(ctx.type) && (ctx as { byAgentId?: string }).byAgentId === input.agentId;
+      if (ownProposal) {
+        // Allowed whether or not the card is stale.
+      } else if (staleOnly) {
         // Two open sign-offs or loop cards for one ticket are normal (one per round), so a duplicate
         // is not a reason to clear one of the owner's own cards: only a finished ticket is.
         if (!(await cardInvalidReason(db, d))) {

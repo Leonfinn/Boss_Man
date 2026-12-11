@@ -55,6 +55,25 @@ describe("company purpose (BOS-3256)", () => {
     expect(ids).toContain("checks");
   });
 
+  it("BOS-3941: the company list carries the live merge train switch, so Purpose and toggles shows what is really on", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Train Co");
+    const train = async () => ((await c.req("GET", "/api/companies")).json() as Array<{ id: string; mergeTrainOn: boolean | null }>).find((x) => x.id === co.id)!.mergeTrainOn;
+    expect(await train()).toBe(false);
+    expect((await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1, train: true })).statusCode).toBe(200);
+    // The company has no purpose and nothing stored for the train: the live switch is still what the page reads.
+    expect(await train()).toBe(true);
+  });
+
+  it("BOS-3941: picking a purpose keeps the stored merge train flag at what is really on, never the preset's Off", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Train Code Co");
+    await c.req("PUT", "/api/settings/check-queue", { mode: "server", slots: 1, train: true });
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
+    // The Code preset says mergeTrain Off; the old code stored that over a company whose merge line runs a train.
+    expect((await c.read(co.id)).toggles).toMatchObject({ mergeTrain: true, codeRules: true });
+  });
+
   it("picking Documents leaves the code steps out and leads the hire form with Writer and Researcher", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Docs Co");
