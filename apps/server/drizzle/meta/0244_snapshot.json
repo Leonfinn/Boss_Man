@@ -1,5 +1,5 @@
 {
-  "id": "5df88657-ba36-404e-a277-ed7b9e4dc83e",
+  "id": "dcab2b06-cdaa-40ea-bdac-804a3fc5fb3d",
   "prevId": "f5a262ba-7661-4d93-a795-e934070497b8",
   "version": "7",
   "dialect": "postgresql",
@@ -10221,12 +10221,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "disk_scratch": {
-          "name": "disk_scratch",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "addons": {
           "name": "addons",
           "type": "jsonb",
@@ -11099,6 +11093,12 @@
         },
         "parts": {
           "name": "parts",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tables": {
+          "name": "tables",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
