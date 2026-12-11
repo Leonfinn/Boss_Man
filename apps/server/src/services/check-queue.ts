@@ -48,6 +48,11 @@ export const SUPERSEDED_TEXT = "A newer commit of this ticket was queued for che
  */
 export const FIX_FIRST_TEXT = "The fix for the broken main lands first, so this merge waits for a place again and its check was stopped.";
 /**
+ * BOS-4223: why a merge check was cancelled when the CEO or the owner stopped its merge attempt (cancel_merge). A deliberate
+ * cancel: it lends no place, and the landing waiting on the job ends as stopped, not as a stuck check.
+ */
+export const MERGE_CANCELLED_CHECK_TEXT = "The merge attempt was stopped, so its merge check was stopped too and its check slot freed.";
+/**
  * Upper bound for check_slots. The runner enforces its own slot count (BOSSMAN_CHECK_SLOTS) on every job too (BOS-805), so a
  * check_slots above it only means jobs wait in the runner's line: the effective limit is the smaller of the two. The server
  * doesn't know the runner's count, so the Settings → Checks line must say so rather than clamp.

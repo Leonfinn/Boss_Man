@@ -3,9 +3,10 @@
 // blip), and the merges started again after one lands. Each is a review service method moved out whole: it takes the
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { deepChecks, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { MERGE_CANCELLED_CHECK_TEXT } from "./check-queue.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { evaluate, latestRows } from "./review-kinds.js";
@@ -55,8 +56,28 @@ export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
   await recordCancelled(db, t, input.by);
+  await stopMergeChecks(ctx, ticketId);
   await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.` });
   return { stopped: true };
+}
+
+/**
+ * BOS-4223: a stopped merge attempt gives up its merge check too, queued or running. The ticket stays in review, so the
+ * landing's own left-review cancel (merge-rounds.ts) leaves the job alone: it only cancels a job of a ticket that is out of
+ * review, since one back in review gets a new landing that reuses the job. Nothing starts a new landing after a stop, so the
+ * job ran on with nobody waiting for it: on 11 Dec BOS-4128's merge check ran 17.8 minutes (11:30:09 to 11:47:58) after
+ * the CEO stopped its merge, and the runner update waiting for the runner's checks to end waited for it too. A later
+ * retry_merge reuses a pass on the same tree as before; only the half-run check is lost.
+ */
+async function stopMergeChecks(ctx: ReviewCtx, ticketId: string): Promise<void> {
+  const { db, deps } = ctx;
+  if (!deps.cancelCheck) return;
+  try {
+    const live = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])));
+    for (const j of live) await deps.cancelCheck(j.id, MERGE_CANCELLED_CHECK_TEXT).catch(() => undefined);
+  } catch {
+    // Best effort: a job left running still ends by itself, as before.
+  }
 }
 
 /** Claims the ticket's merge marker, so the page shows the merge from its first moment. */

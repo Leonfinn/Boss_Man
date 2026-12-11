@@ -8,7 +8,7 @@ import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
-import { SUPERSEDED_TEXT } from "../src/services/check-queue.js";
+import { MERGE_CANCELLED_CHECK_TEXT, SUPERSEDED_TEXT } from "../src/services/check-queue.js";
 import { activity, checkJobs, projects, reviewRequests, checkResults, decisions, runs, tickets, ticketDependencies, wakes } from "../src/db/schema.js";
 import { checkNeverFinished, checkQueueStuck, checkWaitedForLock, INFRA_RETRY_ATTEMPTS, LOCK_RETRY_ATTEMPTS, setInfraRetryBase, setLockRetryBase, landingText } from "../src/services/review.js";
 import { supersedeSignoffs } from "../src/services/decisions.js";
@@ -442,6 +442,18 @@ describe("server-owned check queue (BOS-316)", () => {
       throw new Error("no open job was queued");
     };
     const cards = (c: Awaited<ReturnType<typeof setup>>) => c.db.select().from(decisions).where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'check_stuck'`));
+
+    it("raises no card when the job was stopped with its merge attempt (cancel_merge, BOS-4223)", async () => {
+      const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
+      await on(c);
+      const res = approve(c);
+      await finishJob(c, { state: "cancelled", reason: MERGE_CANCELLED_CHECK_TEXT });
+      // Ends as a left-review stop (merge-attempt.ts reports that as check_stuck too), never with a stuck check's card.
+      expect((await res).json()).toMatchObject({ outcome: "check_stuck" });
+      expect(await cards(c)).toHaveLength(0);
+      expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `merge-stuck:${c.ticket.id}`))).toHaveLength(0);
+      expect((await state(c)).systemState).toBe("review");
+    });
 
     it("still raises the card when the job was cancelled for any other reason (BOS-970)", async () => {
       const c = (ctx = await setup({ answers: { merge: mergeAnswers } }));
