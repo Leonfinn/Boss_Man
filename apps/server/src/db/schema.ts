@@ -1785,6 +1785,11 @@ export const ownerChatMessages = pgTable(
     runId: uuid("run_id").references(() => runs.id, { onDelete: "set null" }),
     /** BOS-2555: the information-request card this system line reports the result of, so each card gets one line. */
     infoAskCardId: uuid("info_ask_card_id"),
+    /**
+     * BOS-3866: when the chat-push sweep has dealt with this message. Null on a new message the owner might
+     * need to hear about; set once it was pushed, or found to be a reply to an owner message so no push was due.
+     */
+    pushHandledAt: timestamp("push_handled_at", { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
