@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Tests scripts/release-install-script.sh, scripts/extract-guide-command.mjs, and their wiring in
+# .github/workflows/release.yml and .github/workflows/install-test.yml (BOS-4145).
+# No Docker daemon and no network: uses a temp git repo, real apps/site/scripts/build.mjs, and fake curl/docker/cosign.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+repo_root="$(cd "$here/.." && pwd)"
+S="$here/release-install-script.sh"
+E="$here/extract-guide-command.mjs"
+REL_WF="$repo_root/.github/workflows/release.yml"
+INST_WF="$repo_root/.github/workflows/install-test.yml"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*"; exit 1; }
+
+[ -f "$E" ] || fail "missing $E"
+
+# 1. Version boundary: 0.1.0-beta.5 and later require install-images.sh; 0.1.0-beta.4 and older are legacy.
+for v in 0.1.0-beta.5 v0.1.0-beta.5 0.1.0-beta.6 0.1.0-beta.10 0.1.0-rc.1 0.1.0 0.1.1-alpha.1 0.2.0-beta.1 1.0.0; do
+  "$S" requires-script "$v" || fail "requires-script should require install-images.sh for $v"
+  if "$S" is-legacy-manual workflow_dispatch "$v"; then fail "is-legacy-manual must be false for $v"; fi
+done
+for v in 0.0.9 0.1.0-alpha.1 0.1.0-alpha.99 0.1.0-beta 0.1.0-beta.1 0.1.0-beta.4 v0.1.0-beta.4; do
+  if "$S" requires-script "$v"; then fail "requires-script should treat $v as legacy (<= 0.1.0-beta.4)"; fi
+  "$S" is-legacy-manual workflow_dispatch "$v" || fail "is-legacy-manual should allow manual run for $v"
+  if "$S" is-legacy-manual schedule "$v"; then fail "is-legacy-manual must be false for schedule on $v"; fi
+  if "$S" is-legacy-manual workflow_run "$v"; then fail "is-legacy-manual must be false for workflow_run on $v"; fi
+done
+if "$S" requires-script "not-a-version" 2>/dev/null; then fail "requires-script must fail on invalid version"; fi
+
+# 2. check-commit on a real git repo: checkout at head WITH scripts/install-images.sh, testing an older commit WITHOUT it.
+G="$T/git-repo"; mkdir -p "$G/scripts"
+git -C "$G" init -q
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
+old_sha="$(git -C "$G" rev-parse HEAD)"
+printf '#!/bin/sh\necho ok\n' > "$G/scripts/install-images.sh"
+git -C "$G" add scripts/install-images.sh
+git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
+new_sha="$(git -C "$G" rev-parse HEAD)"
+
+for ev in schedule workflow_dispatch; do
+  for v in 0.1.0-beta.5 0.1.0-beta.10 0.1.0 0.2.0-beta.1; do
+    if (cd "$G" && "$S" check-commit "$ev" "$v" "$old_sha") >"$T/out" 2>"$T/err"; then
+      fail "check-commit must refuse $ev $v when commit lacks scripts/install-images.sh"
+    fi
+    grep -q '::error ' "$T/err" || fail "refusal for $ev $v must emit ::error:: (got: $(cat "$T/err"))"
+    grep -q '::notice' "$T/err" && fail "refusal for $ev $v must not be a notice"
+  done
+done
+# Scheduled run on beta.4 without the script is also refused (only manual runs keep the old path).
+if (cd "$G" && "$S" check-commit schedule 0.1.0-beta.4 "$old_sha") >"$T/out" 2>"$T/err"; then
+  fail "check-commit must refuse non-manual schedule run on 0.1.0-beta.4 without script"
+fi
+# Manual run on beta.4 and older keeps the legacy path with a notice.
+out="$(cd "$G" && "$S" check-commit workflow_dispatch 0.1.0-beta.4 "$old_sha" 2>"$T/err")" \
+  || fail "manual 0.1.0-beta.4 without script must succeed on legacy path: $(cat "$T/err")"
+[ "$out" = legacy-missing ] || fail "manual 0.1.0-beta.4 expected legacy-missing, got '$out'"
+grep -q '::notice ' "$T/err" || fail "manual 0.1.0-beta.4 legacy path must emit ::notice::"
+# Commit with scripts/install-images.sh passes for every version/event.
+out="$(cd "$G" && "$S" check-commit schedule 0.1.0-beta.5 "$new_sha" 2>"$T/err")" \
+  || fail "commit with scripts/install-images.sh must pass: $(cat "$T/err")"
+[ "$out" = present ] || fail "expected present, got '$out'"
+
+# 3. check-release-assets: install-test.yml fails when release lacks install-images.sh (or its sig) for beta.5+ or workflow_run;
+#    manual runs for beta.4 and older keep the old path.
+A="$T/assets"; mkdir -p "$A"
+echo '{}' > "$A/release.json"
+for ev_v in "workflow_run:0.1.0-beta.5" "workflow_dispatch:0.1.0-beta.5" "workflow_run:0.1.0-beta.4" "workflow_dispatch:0.1.0"; do
+  ev="${ev_v%%:*}"; v="${ev_v#*:}"
+  if "$S" check-release-assets "$ev" "$v" "$A" >"$T/out" 2>"$T/err"; then
+    fail "check-release-assets must fail on missing install-images.sh for $ev $v"
+  fi
+  grep -q '::error ' "$T/err" || fail "missing asset for $ev $v must emit ::error::"
+done
+# Manual run for beta.4 with neither script nor sig keeps the legacy path.
+out="$("$S" check-release-assets workflow_dispatch 0.1.0-beta.4 "$A" 2>"$T/err")" \
+  || fail "manual 0.1.0-beta.4 without install-images.sh must keep legacy path: $(cat "$T/err")"
+[ "$out" = legacy-missing ] || fail "expected legacy-missing, got '$out'"
+grep -q '::notice ' "$T/err" || fail "legacy manual path must emit ::notice::"
+# Half-published (script without signature) must ALWAYS fail, even on manual beta.4.
+echo '#!/bin/sh' > "$A/install-images.sh"
+if "$S" check-release-assets workflow_dispatch 0.1.0-beta.4 "$A" >"$T/out" 2>"$T/err"; then
+  fail "install-images.sh without signature must fail even on manual beta.4"
+fi
+if "$S" check-release-assets workflow_run 0.1.0-beta.5 "$A" >"$T/out" 2>"$T/err"; then
+  fail "install-images.sh without signature must fail on beta.5"
+fi
+echo '{}' > "$A/install-images.sh.sigstore.json"
+out="$("$S" check-release-assets workflow_run 0.1.0-beta.5 "$A" 2>"$T/err")" \
+  || fail "release with install-images.sh and signature must pass: $(cat "$T/err")"
+[ "$out" = has-script ] || fail "expected has-script, got '$out'"
+
+# 4. Built guide page extraction using the real apps/site/scripts/build.mjs (no external deps).
+# Build a real copy of the site into $T/site-real. If one-command.md currently carries install-images.sh (normal state;
+# temporarily absent only while BOS-4140's take-down is on main ahead of BOS-4137), verify direct extraction on it too.
+SITE_OUT="$T/site-real" node "$repo_root/apps/site/scripts/build.mjs" >"$T/site-build.log" 2>&1 \
+  || fail "real site build failed: $(cat "$T/site-build.log")"
+if grep -qF '/install-images.sh" | bash' "$repo_root/apps/site/src/guides/_shared/install/one-command.md"; then
+  cmd_real="$("$S" extract-guide-command "$T/site-real/guides/install-on-linux.html")" \
+    || fail "extract-guide-command failed on real built install-on-linux.html"
+  [[ "$cmd_real" == *"/install-images.sh\" | bash" ]] || fail "unexpected command from real built page: $cmd_real"
+  [[ "$cmd_real" != *"&quot;"* ]] || fail "HTML entities left in extracted command: $cmd_real"
+fi
+
+# Always test the real site builder on a known one-command fixture (including the ?per_page=1 shape from BOS-4137),
+# so extraction + execution are always verified end-to-end regardless of whether BOS-4140's temporary take-down is merged.
+cp -a "$repo_root/apps/site/src" "$T/site-src"
+cat > "$T/site-src/guides/_shared/install/one-command.md" <<'EOF'
+Paste this command:
+
+```sh Run on the machine
+curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '"tag_name"' | cut -d '"' -f 4)/install-images.sh" | bash
+```
+EOF
+node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const { build } = await import(pathToFileURL(process.argv[1]).href);
+build({ srcDir: process.argv[2], outDir: process.argv[3] });
+' "$repo_root/apps/site/scripts/build.mjs" "$T/site-src" "$T/site-fixture" >/dev/null \
+  || fail "fixture site build failed"
+FIXTURE_HTML="$T/site-fixture/guides/install-on-linux.html"
+extracted="$("$S" extract-guide-command "$FIXTURE_HTML")" || fail "extract-guide-command failed on built fixture page"
+# shellcheck disable=SC2016 # expected command text holds a literal $(...)
+want_cmd='curl -fsSL "https://github.com/example/boss-man/releases/download/$(curl -fsS "https://api.github.com/repos/example/boss-man/releases?per_page=1" | grep -m1 '\''"tag_name"'\'' | cut -d '\''"'\'' -f 4)/install-images.sh" | bash'
+[ "$extracted" = "$want_cmd" ] || fail "extracted command mismatch: got [$extracted] want [$want_cmd]"
+
+# Extraction failure cases: missing command, placeholder in command, ambiguous two commands.
+cat > "$T/missing.html" <<'EOF'
+<div class="g-code"><pre><code>echo hello</code></pre><button type="button" data-copy>Copy</button></div>
+EOF
+if "$S" extract-guide-command "$T/missing.html" >"$T/out" 2>"$T/err"; then fail "missing command must fail"; fi
+cat > "$T/placeholder.html" <<'EOF'
+<div class="g-code"><pre><code>curl -fsSL &quot;https://github.com/&lt;owner&gt;/&lt;repo&gt;/releases/download/v0.1.0-beta.5/install-images.sh&quot; | bash</code></pre><button type="button" data-copy>Copy</button></div>
+EOF
+if "$S" extract-guide-command "$T/placeholder.html" >"$T/out" 2>"$T/err"; then fail "placeholder in command must fail"; fi
+grep -q 'placeholder' "$T/err" || fail "placeholder error must say placeholder: $(cat "$T/err")"
+cat > "$T/ambiguous.html" <<'EOF'
+<div class="g-code"><pre><code>curl -fsSL https://github.com/a/b/releases/download/v1/install-images.sh | bash</code></pre><button type="button" data-copy>Copy</button></div>
+<div class="g-code"><pre><code>curl -fsSL https://github.com/a/b/releases/download/v2/install-images.sh | bash</code></pre><button type="button" data-copy>Copy</button></div>
+EOF
+if "$S" extract-guide-command "$T/ambiguous.html" >"$T/out" 2>"$T/err"; then fail "two matching commands must fail"; fi
+
+# 5. End-to-end run-guide-command with fake curl/docker/cosign (runs the REAL scripts/install-images.sh via the built guide's exact command text).
+mkdir -p "$T/bin" "$T/web/v0.1.0-beta.5" "$T/web/v0.1.0-beta.4"
+cp "$repo_root/scripts/install-images.sh" "$T/web/v0.1.0-beta.5/install-images.sh"
+echo "services: {}" > "$T/web/v0.1.0-beta.5/docker-compose.images.yml"
+printf 'BOSSMAN_REGISTRY=registry.invalid/me\nBOSSMAN_SERVER_DIGEST=sha256:aaaa\n' > "$T/web/v0.1.0-beta.5/images.env"
+echo "sig" > "$T/web/v0.1.0-beta.5/docker-compose.images.yml.sigstore.json"
+echo "sig" > "$T/web/v0.1.0-beta.5/images.env.sigstore.json"
+echo "services: {}" > "$T/web/v0.1.0-beta.4/docker-compose.images.yml"
+printf 'BOSSMAN_REGISTRY=registry.invalid/me\n' > "$T/web/v0.1.0-beta.4/images.env"
+: > "$T/sock"
+
+cat > "$T/bin/docker" <<'FAKE'
+#!/usr/bin/env bash
+echo "docker $*" >> "$FAKE_LOG"
+case "$*" in
+  *"run --rm setup"*)
+    echo "Created master.key"
+    echo "Created db_password"
+    echo "Setup is done. Two small keys were made, and you need a copy of both:"
+    echo "  (umask 077; docker run --rm tar czf - > boss-man-keys.tgz)" ;;
+  "ps -aq"*) ;;
+  "volume ls"*) ;;
+esac
+exit 0
+FAKE
+cat > "$T/bin/cosign" <<'FAKE'
+#!/usr/bin/env bash
+echo "cosign $*" >> "$FAKE_LOG"
+exit 0
+FAKE
+cat > "$T/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+echo "curl $*" >> "$FAKE_LOG"
+out="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  https://api.github.com/repos/*/releases*)
+    printf '[{"tag_name": "%s"}]\n' "${FAKE_TAG:?}" ;;
+  https://github.com/*/releases/download/*/*)
+    rest="${url#*/releases/download/}"
+    tag="${rest%%/*}"
+    file="${rest#*/}"
+    src="$FAKE_WEB/$tag/$file"
+    if [ ! -f "$src" ]; then
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi ;;
+  http://127.0.0.1:*/api/health)
+    exit 0 ;;
+  *)
+    echo "curl: unexpected url $url" >&2
+    exit 6 ;;
+esac
+FAKE
+chmod +x "$T/bin/docker" "$T/bin/cosign" "$T/bin/curl"
+
+# 5a. Passing run against v0.1.0-beta.5 (upstream repo matches guide verbatim).
+: > "$T/fake.log"
+rm -f "$T/secs"
+env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  INSTALL_SECONDS_FILE="$T/secs" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/run.out" 2>&1 \
+  || fail "run-guide-command failed on valid beta.5 release: $(cat "$T/run.out")"
+grep -q 'https://api.github.com/repos/example/boss-man/releases?per_page=1' "$T/fake.log" || fail "guide command did not query releases API"
+grep -q 'https://github.com/example/boss-man/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "guide command did not download install-images.sh"
+grep -q 'cosign verify-blob' "$T/fake.log" || fail "install-images.sh did not verify release files with cosign"
+grep -q 'docker compose .*down -v --remove-orphans' "$T/fake.log" || fail "run-guide-command did not clean up containers/volumes"
+[ -s "$T/secs" ] || fail "INSTALL_SECONDS_FILE was not written"
+
+# 5b. Passing run on a fork repo (GITHUB_REPOSITORY != guide repo): works for any install whose repo is on GitHub.
+: > "$T/fake.log"
+env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.5" \
+  GITHUB_REPOSITORY="fork-owner/custom-boss" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/fork.out" 2>&1 \
+  || fail "run-guide-command failed on fork repo: $(cat "$T/fork.out")"
+grep -q 'https://api.github.com/repos/fork-owner/custom-boss/releases?per_page=1' "$T/fake.log" || fail "fork repo did not query fork releases API"
+grep -q 'https://github.com/fork-owner/custom-boss/releases/download/v0.1.0-beta.5/install-images.sh' "$T/fake.log" || fail "fork repo did not download from fork release"
+grep -q 'https://github.com/fork-owner/custom-boss/.github/workflows/release.yml@refs/heads/main' "$T/fake.log" || fail "fork repo did not pass BOSSMAN_INSTALL_REPO for cosign identity"
+
+# 5c. Failing run against v0.1.0-beta.4 (404 on install-images.sh): must FAIL loudly, never pass on `curl 404 | bash`.
+: > "$T/fake.log"
+if env PATH="$T/bin:$PATH" FAKE_LOG="$T/fake.log" FAKE_WEB="$T/web" FAKE_TAG="v0.1.0-beta.4" \
+  GITHUB_REPOSITORY="example/boss-man" BOSSMAN_DOCKER_SOCK="$T/sock" BOSSMAN_INSTALL_HOST="plain" \
+  "$S" run-guide-command "$FIXTURE_HTML" >"$T/fail404.out" 2>&1; then
+  fail "run-guide-command must fail when install-images.sh returns 404 (beta.4)"
+fi
+grep -q '404' "$T/fail404.out" || fail "404 output missing from failed run: $(cat "$T/fail404.out")"
+
+# 6. Workflow wiring checks (skipped only when BOS-2300 pre-review CI swapped .github/workflows to main's copy).
+head_subj="$(git -C "$repo_root" log -1 --format=%s 2>/dev/null || true)"
+if [ "$head_subj" != "GitHub CI before review (workflows from main)" ]; then
+  # release.yml checks check-commit both in resolve (before tagging) and in release, and states the manual beta.4 legacy path.
+  [ "$(grep -c 'scripts/release-install-script.sh check-commit' "$REL_WF")" -ge 2 ] \
+    || fail "release.yml must call scripts/release-install-script.sh check-commit in both resolve and release jobs"
+  awk '/scripts\/release-install-script\.sh check-commit/{if(!g)g=NR} /imagetools create -t/{if(!c)c=NR} END{exit !(g && c && g < c)}' "$REL_WF" \
+    || fail "release.yml must refuse a commit missing scripts/install-images.sh before tagging images"
+  grep -q '0.1.0-beta.4 and older' "$REL_WF" || fail "release.yml must state the manual beta.4 and older legacy path"
+  if grep -q 'so this release carries no one-command install script' "$REL_WF"; then
+    fail "release.yml still carries the old silent ::notice:: fallback for missing scripts/install-images.sh"
+  fi
+  # install-test.yml checks check-release-assets, builds the site, runs run-guide-command, and states the manual beta.4 legacy path.
+  grep -q 'scripts/release-install-script.sh check-release-assets' "$INST_WF" \
+    || fail "install-test.yml must call scripts/release-install-script.sh check-release-assets"
+  grep -q 'node apps/site/scripts/build.mjs' "$INST_WF" \
+    || fail "install-test.yml must build the site before extracting the guide command"
+  grep -q 'scripts/release-install-script.sh run-guide-command' "$INST_WF" \
+    || fail "install-test.yml must run the command extracted from the built guide page"
+  grep -q '0.1.0-beta.4 and older' "$INST_WF" || fail "install-test.yml must state the manual beta.4 and older legacy path"
+  if grep -qF '[ ! -e install-images.sh ] || files+=(install-images.sh)' "$INST_WF"; then
+    fail "install-test.yml still has the silent skip when install-images.sh is missing"
+  fi
+fi
+
+echo "release-install-script.test.sh: ok"

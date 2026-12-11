@@ -110,4 +110,59 @@ grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
 [ "$(run_gate workflow_dispatch skipped)" = false ] || fail "a hand-started run is always tested"
 [ ! -s "$t/log" ] || fail "a hand-started run must not read any Release run"
 
+# 6. BOS-4145: Install test fails when a beta.5+ (or automatic) release lacks install-images.sh, runs the command text
+# extracted from the built guide page, and keeps the legacy path only for manual runs of 0.1.0-beta.4 and older.
+# BOS-2300: skip reading the edited install-test.yml only when GitHub pre-review CI swapped in main's workflow files.
+if [ "$(git -C "$here/.." log -1 --format=%s 2>/dev/null || true)" != "GitHub CI before review (workflows from main)" ]; then
+  dl_step="$(printf '%s\n' "$install" | awk '/^      - name: Download the release files and check their signature/ {on=1; next} on && /^      - / {exit} on {print}')"
+  dl_body="$(printf '%s\n' "$dl_step" | awk '/^        run: \|$/ {on=1; next} on {sub(/^          /, ""); print}')"
+  [ -n "$dl_body" ] || fail "no download step script found in install-test.yml"
+  printf '%s\n' "$dl_body" > "$t/dl.sh"
+  mkdir -p "$t/dlbin"
+  cat > "$t/dlbin/gh" <<'EOF'
+#!/usr/bin/env bash
+dir=""
+while [ $# -gt 0 ]; do if [ "$1" = --dir ]; then dir="$2"; shift 2; else shift; fi; done
+for f in release.json images.env docker-compose.images.yml; do
+  echo "data" > "$dir/$f"; echo "sig" > "$dir/$f.sigstore.json"
+done
+if [ -n "${FAKE_HAS_SCRIPT:-}" ]; then
+  echo "#!/bin/sh" > "$dir/install-images.sh"
+  echo "sig" > "$dir/install-images.sh.sigstore.json"
+fi
+EOF
+  cat > "$t/dlbin/cosign" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_COSIGN_LOG"
+EOF
+  chmod +x "$t/dlbin/gh" "$t/dlbin/cosign"
+  run_dl() {
+    local ev="$1" ver="$2" has="$3"
+    local rt="$t/rt-$ev-$ver-$has"
+    rm -rf "$rt"; mkdir -p "$rt"; : > "$t/cosign.log"; : > "$t/genv"
+    (cd "$here/.." && env -i PATH="$t/dlbin:$PATH" RUNNER_TEMP="$rt" GITHUB_ENV="$t/genv" \
+      GITHUB_EVENT_NAME="$ev" GITHUB_REPOSITORY=example/boss-man VERSION="$ver" \
+      FAKE_HAS_SCRIPT="$has" FAKE_COSIGN_LOG="$t/cosign.log" bash "$t/dl.sh")
+  }
+  if run_dl workflow_run 0.1.0-beta.5 "" >"$t/dl.out" 2>&1; then
+    fail "install-test.yml must fail for 0.1.0-beta.5 when release lacks install-images.sh"
+  fi
+  if run_dl workflow_dispatch 0.1.0-beta.5 "" >"$t/dl.out" 2>&1; then
+    fail "install-test.yml must fail for manual 0.1.0-beta.5 when release lacks install-images.sh"
+  fi
+  run_dl workflow_dispatch 0.1.0-beta.4 "" >"$t/dl.out" 2>&1 \
+    || fail "install-test.yml must keep the legacy path for manual 0.1.0-beta.4 without install-images.sh: $(cat "$t/dl.out")"
+  grep -qx 'LEGACY_PRE_SCRIPT=yes' "$t/genv" || fail "manual 0.1.0-beta.4 without script must set LEGACY_PRE_SCRIPT=yes"
+  run_dl workflow_run 0.1.0-beta.5 1 >"$t/dl.out" 2>&1 \
+    || fail "install-test.yml must pass for 0.1.0-beta.5 with install-images.sh: $(cat "$t/dl.out")"
+  grep -qx 'LEGACY_PRE_SCRIPT=no' "$t/genv" || fail "beta.5 with script must set LEGACY_PRE_SCRIPT=no"
+  grep -q 'install-images.sh$' "$t/cosign.log" || fail "beta.5 download step must cosign-verify install-images.sh"
+
+  guide_step="$(printf '%s\n' "$install" | awk '/^      - name: Install with the guide'\''s pasted command/ {on=1; next} on && /^      - / {exit} on {print}')"
+  [ -n "$guide_step" ] || fail "install-test.yml lacks the built-guide-command install step"
+  printf '%s\n' "$guide_step" | grep -q "env.LEGACY_PRE_SCRIPT != 'yes'" || fail "built-guide-command step must skip only on LEGACY_PRE_SCRIPT=yes"
+  printf '%s\n' "$guide_step" | grep -q 'node apps/site/scripts/build.mjs' || fail "built-guide-command step must build the site"
+  printf '%s\n' "$guide_step" | grep -q 'scripts/release-install-script.sh run-guide-command' || fail "built-guide-command step must run the extracted guide command"
+fi
+
 echo "install-test-workflow: ok"

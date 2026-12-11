@@ -257,25 +257,34 @@ grep -q 'Nesting' "$repo_root/apps/site/src/guides/install-on-proxmox.md" || fai
 # Changing BOSSMAN_NETGUARD in images.env does not reach the running launcher (compose owns only the updater), so each place that says
 # how to switch it to auto also says to remove the launcher first.
 for g in docs/35-install-from-images.md docs/32-proxmox.md apps/site/src/guides/install-on-proxmox.md; do grep -qF 'docker rm -f boss-man-launcher' "$repo_root/$g" || fail "$g does not say to remove the launcher after changing BOSSMAN_NETGUARD"; done
-# 9. The release step's script handling, run for real on a small git repo (infra review): a commit older than the script's first commit
-# has no scripts/install-images.sh, and the release must still finish (without the script) rather than fail after the images are tagged.
-# The snippet is cut out of release.yml itself, so this tests what the workflow does, not a copy of it.
-snippet="$T/release-snippet.sh"
-{ echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
-grep -q 'git ls-tree' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
-G="$T/rel-repo"; mkdir -p "$G/scripts"
-git -C "$G" init -q
-git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
-old_sha="$(git -C "$G" rev-parse HEAD)"
-echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
-git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
-new_sha="$(git -C "$G" rev-parse HEAD)"
-# The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
-( cd "$G" && RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "the release step failed for a commit with no install script: $(cat "$T/old.out")"
-grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
-grep -q '::notice::' "$T/old.out" || fail "a release without the script did not say so"
-( cd "$G" && RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
-grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+# 9. The release step's script handling, run for real on a small git repo (BOS-4145): from 0.1.0-beta.5 on, a commit lacking
+# scripts/install-images.sh is refused (fails, not a notice); manual runs (workflow_dispatch) for 0.1.0-beta.4 and older keep
+# the legacy path without the script. The snippet is cut out of release.yml itself so this tests what the workflow runs.
+# BOS-2300: during GitHub's pre-review CI ("workflows from main"), release.yml is main's pre-edit copy; skip only the
+# release.yml snippet cut there (scripts/release-install-script.test.sh still tests the helper directly).
+if [ "$(git -C "$repo_root" log -1 --format=%s 2>/dev/null || true)" != "GitHub CI before review (workflows from main)" ]; then
+  snippet="$T/release-snippet.sh"
+  { echo 'set -euo pipefail'; sed -n '/^ *install_script=""$/,/^ *fi$/p' "$rel"; } >"$snippet"
+  grep -q 'release-install-script.sh check-commit' "$snippet" || fail "could not cut the script-handling lines out of release.yml"
+  G="$T/rel-repo"; mkdir -p "$G/scripts"
+  git -C "$G" init -q
+  git -C "$G" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m old
+  old_sha="$(git -C "$G" rev-parse HEAD)"
+  echo '#!/bin/sh' >"$G/scripts/install-images.sh"; git -C "$G" add scripts/install-images.sh
+  git -C "$G" -c user.email=t@example.com -c user.name=t commit -q -m new
+  new_sha="$(git -C "$G" rev-parse HEAD)"
+  cp "$here/release-install-script.sh" "$G/scripts/release-install-script.sh"
+  # The folder is left at the newer head, as the workflow's checkout is main's head: the file is on disk but not in the old commit.
+  if ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 RELEASE_SHA="$old_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/beta5-old.out" 2>&1; then
+    fail "release.yml must fail (not pass) for 0.1.0-beta.5 when commit lacks scripts/install-images.sh: $(cat "$T/beta5-old.out")"
+  fi
+  grep -q '::error ' "$T/beta5-old.out" || fail "0.1.0-beta.5 refusal did not emit ::error:: $(cat "$T/beta5-old.out")"
+  ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.4 RELEASE_SHA="$old_sha" bash -c '. "$1"; [ -z "$install_script" ] && echo "no script"' _ "$snippet" ) >"$T/old.out" 2>&1 || fail "manual 0.1.0-beta.4 release failed for a commit with no install script: $(cat "$T/old.out")"
+  grep -q '^no script$' "$T/old.out" || fail "a commit with no install script was treated as having one: $(cat "$T/old.out")"
+  grep -q '::notice ' "$T/old.out" || fail "a legacy beta.4 release without the script did not emit a notice: $(cat "$T/old.out")"
+  ( cd "$G" && GITHUB_EVENT_NAME=workflow_dispatch VERSION=0.1.0-beta.5 RELEASE_SHA="$new_sha" bash -c '. "$1"; echo "script=$install_script"' _ "$snippet" ) >"$T/new.out" 2>&1 || fail "the release step failed for a commit with the install script: $(cat "$T/new.out")"
+  grep -q '^script=install-images.sh$' "$T/new.out" || fail "a commit with the install script did not pick it: $(cat "$T/new.out")"
+fi
 # 10. The pasted command is `curl ... | bash`: bash reads the script from the pipe as it runs, so a program that reads the same standard
 # input would swallow the rest of the script (Rex's review). The fake `docker compose run` and `up` read their input to the end here;
 # the piped script must still make the keys, start the stack, wait for the server and say it is running.
