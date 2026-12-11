@@ -170,6 +170,19 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bcached write\b/i,
   },
   {
+    // BOS-3719: the read-only panel on the Projects page that shows the one-time correction of past cost figures.
+    id: "cost-correction",
+    term: "Cost correction",
+    meaning: "A one-time read-only page that shows how Boss Man fixed earlier cost figures that were worked out before it knew a model's real price. It changes nothing; it only shows the figures it saw and did.",
+    pattern: /\bcost correction\b/i,
+  },
+  {
+    id: "token-priced",
+    term: "Token-priced",
+    meaning: "A cost worked out from the tokens a run actually used at the model's price, rather than a rough estimate. Boss Man shows it beside the recorded figure so the two can be compared.",
+    pattern: /\btoken-priced\b/i,
+  },
+  {
     // BOS-3649: one place an agent can run at a time, on the Runs page and the Merge queue.
     id: "slot",
     term: "Slot",
