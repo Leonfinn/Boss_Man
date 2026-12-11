@@ -88,7 +88,7 @@ type ServerHealthView = {
   /** BOS-3455: the used space as parts that add up to it, with "Not itemised" as the rest. Absent from an older server. */
   breakdown?: DiskBreakdownView | null;
   /** BOS-3455: the database's biggest tables today. */
-  biggestTables?: { name: string; bytes: number }[];
+  biggestTables?: { name: string; bytes: number; weekAgoBytes?: number | null }[];
   limits: { statementTimeouts: number; poolFull: number };
   slowQueries: { seconds: number; query: string }[];
   warnings: string[];
@@ -246,11 +246,13 @@ export function tableWords(name: string): string {
 }
 
 /** BOS-3455: the database's biggest tables, so a growing database says what grew. BOS-3981: in the owner's words, not the table names. */
-export function BiggestTables({ tables }: { tables: { name: string; bytes: number }[] | undefined }) {
+export function BiggestTables({ tables }: { tables: { name: string; bytes: number; weekAgoBytes?: number | null }[] | undefined }) {
   if (!tables?.length) return null;
+  // BOS-3476: each part shows its change in 7 days when a week-old reading names it; no reading, no change shown (never a guessed zero).
+  const change = (t: { bytes: number; weekAgoBytes?: number | null }) => (typeof t.weekAgoBytes === "number" ? ` (${healthChange(t.bytes - t.weekAgoBytes)} in 7 days)` : "");
   return (
     <p className="muted" style={{ margin: "4px 0", fontSize: 13 }} data-testid="health-tables">
-      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}`).join(", ")}.
+      Biggest parts of the database now: {tables.map((t) => `${tableWords(t.name)} ${healthGb(t.bytes)}${change(t)}`).join(", ")}.
     </p>
   );
 }
