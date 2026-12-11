@@ -2620,6 +2620,24 @@ export const ticketImages = pgTable(
   (t) => [index("ticket_images_ticket").on(t.ticketId)],
 );
 
+/**
+ * BOS-4147: which agent opened which attachment via open_attachment, so an approving review of an apps/site/
+ * change can be refused until that reviewer has actually opened the per-engine screenshots.
+ */
+export const ticketImageOpens = pgTable(
+  "ticket_image_opens",
+  {
+    imageId: uuid("image_id").notNull().references(() => ticketImages.id, { onDelete: "cascade" }),
+    agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    openedAt: timestamp("opened_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.imageId, t.agentId] }),
+    index("ticket_image_opens_company_agent").on(t.companyId, t.agentId),
+  ],
+);
+
 export const agentAvatars = pgTable("agent_avatars", {
   agentId: uuid("agent_id").primaryKey().references(() => agents.id, { onDelete: "cascade" }),
   bytes: bytea("bytes").notNull(),
