@@ -47,3 +47,16 @@ export async function nameSecurityReviewer(db: TestApp["db"], agentId: string, o
   const { security: _, ...rest } = c!.policy.critical.kinds ?? {};
   await db.update(companies).set({ reviewPolicy: { ...c!.policy, critical: { ...c!.policy.critical, kinds: on ? { ...rest, security: agentId } : rest } } }).where(eq(companies.id, a!.companyId));
 }
+
+/**
+ * Seeds one active, one paused and one retired agent into a company and returns their ids (BOS-4055). Retiring sets
+ * `retiredAt` and `paused`, the shape retire leaves behind, so a list that shows agents but forgets the
+ * `currentAgents()` filter leaks the retired one and fails the test that uses this.
+ */
+export async function seedTeam(db: TestApp["db"], companyId: string): Promise<{ active: string; paused: string; retired: string }> {
+  const [active] = await db.insert(agents).values({ companyId, name: "Active Hand", role: "worker", agentKind: "claude" } as never).returning({ id: agents.id });
+  const [paused] = await db.insert(agents).values({ companyId, name: "On Break", role: "worker", agentKind: "claude", paused: true } as never).returning({ id: agents.id });
+  const [retired] = await db.insert(agents).values({ companyId, name: "Gone Away", role: "worker", agentKind: "claude", paused: true, retiredAt: new Date() } as never).returning({ id: agents.id });
+  return { active: active!.id, paused: paused!.id, retired: retired!.id };
+}
+

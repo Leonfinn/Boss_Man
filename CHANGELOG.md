@@ -65,9 +65,11 @@ Release step: adding to this file is part of every release (Release Manager, on 
    Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
    what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
-   that already holds them, and record that commit's sha. A sha from before the labels landed releases a commit with no
-   labels, and the label gate refuses it. Record only a commit whose GitHub CI passed and whose images are published
-   (the release ships that commit's images; a commit with none yet stops at the publish step). A pressed Release with
+   that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
+   as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
+   matters is that the labels reach main before the weekly run. Record only a commit whose GitHub CI passed and whose
+   images are published (the release ships that commit's images; a commit with none yet stops at the publish step). A
+   pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
@@ -89,22 +91,50 @@ Release step: adding to this file is part of every release (Release Manager, on 
    fallback as well, and again on the evening before the release:
    scripts/changelog-label-release.sh label-release 0.1.0-beta.N "<the previous release's commit>"
    "\$(git rev-parse origin/main)". It labels only the entries that release will list, leaves every older label alone, and
-   writes nothing when all of them are already labelled, so a second run is a no-op. Commit it as the docs check, so its
-   images are built in time; a label merged after the run picked a commit is not in that release, and a refused run names
-   the lines to label (label them, wait for that commit's images, and run the release again). The weekly release refuses,
-   and says so, if an entry still has no label (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
-   the label is in the released commit, so the website, which is built from this file on main after the install test, and
-   the release notes show it. You still do nothing by hand after the release: this is the one place the label is remembered.
+   writes nothing when all of them are already labelled, so a second run is a no-op. Since BOS-4112 the image label gate
+   reads the labels from main, so it is enough that the labels reach main before the run: a code merge after the run picked
+   a commit no longer makes it say "not in an image yet". The weekly release refuses, and says so, if an entry still has
+   no label on main (BOS-2841's gate). No image contains this file (no Dockerfile copies it):
+   the website, which is built from this file on main after the install test, and the release notes show the label from
+   main, which is where the label gate reads it (since BOS-4112). You still do nothing by hand after the release: this is
+   the one place the label is remembered.
 
 Check before committing: pnpm --filter @boss-man/site build (it stops on a heading that is not a date, or one out of order).
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 95f14837c3ce2af1dc01b37f6dbfc98de72af78f -->
+<!-- Docs checked up to 7ca006ecc2eb6c49d3df0923bdc3c04cdf2e5447 -->
+
+## 10 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: in the Blocked lane, a ticket waiting on another ticket now says where that ticket really is: "approved, waiting to merge", "being checked" or "in review". Before, it always said "(in review)". The "Waits on" line on the ticket page uses the same words.
+- Ticket page: the "Waits on" rows in the side panel no longer squash their label into one letter per line, on a phone or a desktop. A row that waits until the other ticket merges shows that when you hover it. A row that waits until the other ticket is done shows "until done" on one line.
+- Merge queue: a new search box at the top of the page filters the Merges and Quick checks tabs as you type. Search by ticket number, title or agent name. While you search, each tab shows how many rows match, for example "2 of 9". If nothing matches, "Clear it" empties the box.
+- Website: the home page, FAQ, code words, what can go wrong and Claude Code team pages are clearer. Old claims are corrected (for example, the install on Linux or Proxmox is now one pasted command), and terms such as kanban board and tailnet are explained where they first appear.
+
+## 8 December 2026
+
+**In image 0.1.0-beta.5**
+
+- Board: cards are compact again. The purple Feature chip on a collapsed card is one line, cut with "…". Hover the chip or use the card's expand arrow to see the full name. The chip still opens the feature.
+- Board: an In progress card with no run going now says why, for example "held back by a server or runner update" or "waiting to be woken after a failed check". The count of agents running now is the same figure as on the Dashboard.
+- Funding cards add up. The header, the per-day chart, "by company" and "Who used it" all cover the same 7 days. Every token figure shows cached read, cached write, input and output separately.
+- Settings: when you pick a Settings page with the keyboard, focus moves to that page's title instead of the top of the page. Each Settings page has its own name in the browser tab, for example "Settings: Secrets · Boss Man Co".
+- Decision cards: the note box is worded for its button. A question button says "Type your question", a paste button says "Paste your output", and a plain note button says "Leave a note".
+- Plainer words on the Ticket, Skills and Runs pages. "Worktree" is now "working copy". A held run says "waiting for a slot: all the agents this server can run at once are busy". The Runs search box shows your company's own ticket prefix. "Slot", "harness", "checkpoint" and "landing turn" are in the glossary.
+- Updates: the Install messages in Settings → Server and runner → Updates say what happened and what to do. The raw detail goes to the log. Update status lines say "the new version", "the old version" and "the trial".
+- The first-run screen no longer shows a bare code such as "already_set_up". It says "This Boss Man already has an owner account. Sign in instead."
+- Every wiki page shows which ticket created it, and which tickets changed it later.
+- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge line is long.
+- Agents can look up a colleague's model setup and which account paid for that colleague's last runs, so they ask you less. No costs or prompts are shown.
+- Screen readers and keyboards: in the setup guide, each "Fix this" button says what it fixes, and the tick and circle marks are read as "Ready" and "Still needed". On the Board, the hidden sideways scroll bar is no longer an unnamed Tab stop. Nothing looks different.
+- Website: a clearer focus ring on light pages. The guide list scrolls inside its own box, so you can reach its last links. On a phone, the menu is in reading order and closes when you Tab out of it.
 
 ## 7 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Agents can now run on a Google AI subscription, with Gemini models. In Settings → Funding, add a funding source with the kind **Subscription** and the provider **Google**. Press **Sign in to Google** on its card, sign in on any device with a personal Google Account, and paste the code into **Code from Google**. The card then reads **Signed in on the runner**. Give an agent the agent program **Antigravity (Google)**, a model from the list, and the subscription under **Paid from**. The card shows what is left of the 5-hour and weekly limits. The sign-in stays on the runner, but an agent on a Google model can read it, so use a Google Account you keep only for this, with no Google Cloud projects or billing. The "Agents and models" guide has the full steps.
 - Dashboard: each card in the Agents section shows the model the agent runs on, in a small grey line under its name. It uses the same name as the Agents page. An agent with no model set shows no line. A long name is cut with "…"; hover or long-press to see the full model, its provider and the account that pays for it.
@@ -121,7 +151,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 6 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - The Deploy card now offers and recommends **Deploy, then update runners after the trial** when the runners need an update, so one press covers both and you no longer get a separate runner card. When they don't need one, the card says so.
 - Your CEO now reads colleagues' notes (replies, nudges and ticket changes) together in one run every few minutes, instead of one run per note. This cuts what the CEO costs. The window is 5 minutes. Change it in Settings → Limits and checks, under **Gather colleagues' notes for the CEO for**, or set it to 0 to turn this off. Your own messages, urgent tickets, permission requests and plans still reach the CEO at once.
@@ -131,16 +161,39 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Screen readers: the Apply buttons and "More about this" folds in Settings → Company and Settings → Notifications say which row they belong to. Password errors in Settings → Account are read out with their field. The Notifications filter buttons, the Watchdog tag and the panels in Settings → Runner also read properly. The **Undo** link on the "added to shortcuts" pop-up is easier to read.
 - Adding a second account in the setup guide now ends with a plain sentence naming the new account. It never changes which account pays for the CEO unless you chose that.
 - Plainer messages: a failed daily backup on an image install says what to do and that it tries again in 15 minutes, and a failed update switch-back says what to do next.
+- Board: the columns scroll sideways again from anywhere on the page, not only when the page is scrolled to the top, and the sideways scrollbar stays within reach.
+- Settings → Server and runner → Runner: the launcher's state is now in plain words: "off", "starting again", "paused until the guard works" or "can't run on this machine".
+- If Claude Code could not be installed on a runner, the Runner page now says so, with the reason. Claude agents can't run on that runner until it is installed; Codex and OpenCode agents are not affected. Press **Reconnect runner** to try the install again. The host needs to reach the internet for it.
+- When a step of the install, update or setup scripts fails, the message now says what to do next. So do the "backup overdue" card and the backup line in Settings → Server and runner → This server → This host.
+- Keyboard and screen readers: the Chat page has a heading and named parts. On a phone, a project's **Month by month** spend table can now be reached with the Tab key.
+
+## 5 December 2026
+
+**In image 0.1.0-beta.5**
+
+- Every page you see after you log in now has a **Skip to main content** link. Press Tab once at the top of a page to see it, so the keyboard no longer has to pass every menu item first.
+- Keyboard: the Search window and the Board's Filter panel keep the Tab key inside them, and Escape puts you back on the Search or Filter button. Screen readers read the Board's Kanban tab and a decision card's "being re-checked" list properly.
+- A ticket page's long title, such as a file path or a link, now wraps inside the heading instead of pushing the page sideways.
+- The Features page shows whole feature titles and whole driver names, over as many lines as they need, instead of cutting them with "…". A Board card no longer cuts its feature name short either.
+- Settings → Server and runner → Updates → Server health: the disk card's figures and their units are no longer cut off on the right.
+- Chat on a phone: the message box sits at the bottom of the chat card again, with no large empty gap below it. The agent's name in the chat header shows in full, and wraps if it is long.
+- Agents page: you can now pick an Ollama model for an agent, including models your own Ollama has downloaded, and changing an agent to one is no longer refused. An Ollama Cloud model is saved as paid from your Ollama account, not OpenRouter.
+- When a funding account is used up, Boss Man holds its agents' work until the account resets, instead of failing it. You get one alert that names the account and the reset time. The work starts again by itself after the reset. To keep work going sooner, move agents to an account with room on the Agents page.
+- Skills page: **Remove** takes a skill out of the library once no agent has it, after asking you first. A skill an agent still has can't be removed, and the message says who has it. A skill whose description is folded over several lines now shows the whole description.
+- Plainer words: the Merge queue says "a place in the merge line" and "background work", and the stuck-merges banner and the Purpose switch say "merge line" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
+- Fewer false alarms: a merge whose check has passed and is only waiting to land no longer raises a "no merge check started" alarm.
+- Website: the home page shows a short silent promo loop near the top, and **Watch the full video** plays the full silent video. New pages: "Boss Man vs Paperclip" and "Run a team of Claude Code agents". The "Checks and check workers" guide now covers what checks do, how to set them up and the machine power they need.
+- Website: the Linux and Proxmox install guides now start with one pasted command. It downloads the newest release's files, makes the keys, starts Boss Man and prints the link to open. It needs a release that includes the install script; with an older release it stops at once, and the guide's "Do it by hand" steps still work.
 
 ## 4 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Settings → Funding: a card's token figures now count every kind of token a run uses: input, output, cached read and cached write. Before, they counted only input and output, so a plan's weekly total read about 100 times too low. Each card now shows its 7-day total with the split, for example "437M cached read · 12M cached write · 3.2M output · 0.1M input". The daily chart, **Who used it, last 7 days** and **Last 8 weeks** count the same way, so you can set the total against the plan's usage % and list price. "Cached read" is prompt text a run reads back from the model's cache instead of sending it again. "Cached write" is text a run saves to the cache the first time. On a long run they are most of the tokens.
 
 ## 3 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Settings → Funding: an OpenRouter key's card now also shows OpenRouter's own figure under Boss Man's total, for example "OpenRouter says: $2.75 used (this API key, all time; as of 3 min ago)". It says whether the figure is for the key or your whole account, and the limit on the key if it has one. It is all-time usage, so it does not match the period of Boss Man's own figure above it. Boss Man reads it at most every 5 minutes, with the key you saved in Settings → Secrets. Other providers show no such line, because they have no usage figure that a plain API key can read.
 - Settings → Funding: Ollama Cloud runs now have a cost, worked out from their tokens and Ollama's published prices. An Ollama plan's card shows the dollar figure "spent through Boss Man on Ollama Cloud", and the agents that used it under **Who used it, last 7 days**. It is an estimate, not a bill: off-peak rates and use outside Boss Man are not included.
@@ -152,7 +205,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 2 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.5**
 
 - Each company now has a purpose: Code on git, Documents and wiki, Homelab and operations, or Media (preview). A new company picks it in the setup guide's second step. Choosing one fills in a list of toggles, such as whether the setup guide shows the git and checks steps and which roles the Hire form lists first. You can change each toggle on its own in Settings → Company → Purpose and toggles. Changing the purpose there first lists the toggles it would change, and nothing changes until you confirm. An existing company reads "Purpose: not set" and works exactly as before until you pick one.
 - Right after you pick a purpose, the setup guide offers a starter team on one card: a Scrum Master, a Product Manager, a second reviewer and a Wiki Maintainer that is already running, plus the roles your purpose adds. Untick anyone you don't want, then choose **Hire the starter team**. The second reviewer reads medium-risk work, so it no longer waits for the CEO.

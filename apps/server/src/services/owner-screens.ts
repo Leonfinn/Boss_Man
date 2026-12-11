@@ -52,6 +52,20 @@ const SERVER_AND_RUNNER: Place = {
   sections: sectionsOf(["Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy"]),
 };
 
+/**
+ * "Company" is the heading of the last group on the Settings menu, with one page under it, "Purpose and toggles"
+ * (BOS-3256; `SETTINGS_GROUPS` in pages/Settings.tsx, and pages/settings/Purpose.tsx names itself with the group
+ * and the page). Like "Server and runner" it is a group, not a page, and the website guides write the path with
+ * it (BOS-3760). It is not in PLACES: "Company" alone is too common a word to start a path from.
+ */
+const COMPANY_GROUP = "Company";
+const COMPANY: Place = {
+  route: `Settings → ${COMPANY_GROUP}`,
+  screen: null,
+  tabs: OWNER_TABS.Settings.filter((t) => t === "Purpose and toggles"),
+  sections: sectionsOf(["Purpose and toggles"]),
+};
+
 /** Every place a step can name, by its normalised name: the side menu, Setup, and the tabs of Settings and a project. */
 const PLACES = (() => {
   const out = new Map<string, Place>(); // not state: local to the PLACES lookup-table builder
@@ -64,6 +78,7 @@ const PLACES = (() => {
   out.set("setup wizard", setup);
   for (const t of OWNER_TABS.Settings) out.set(norm(t), tab(top("Settings"), t));
   for (const t of OWNER_TABS.Board) out.set(norm(t), tab(PROJECT, t));
+  out.set("board", PROJECT);
   out.set(norm(SERVER_GROUP), SERVER_AND_RUNNER);
   return out;
 })();
@@ -198,6 +213,7 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     const child = at.tabs.find((t) => norm(t) === n) ?? at.tabs.find((t) => norm(t).startsWith(`${n} `));
     if (child) { at = tab(at, child); continue; }
     if (at.route === "Settings" && (n === norm(SERVER_GROUP) || norm(SERVER_GROUP).startsWith(`${n} `))) { at = SERVER_AND_RUNNER; continue; }
+    if (at.route === "Settings" && n === norm(COMPANY_GROUP)) { at = COMPANY; continue; }
     if (at.projects) {
       const boardTab = OWNER_TABS.Board.find((t) => norm(t) === n);
       at = boardTab ? tab(PROJECT, boardTab) : PROJECT;
@@ -205,6 +221,7 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     }
     const elsewhere = PLACES.get(n);
     if (elsewhere) {
+      if (elsewhere === at) continue;
       problems.push(`sends the owner to ${at.route} → ${raw}, but ${raw} isn't under ${at.route}: it is ${elsewhere.route}. Give the path as the app shows it`);
       return null;
     }
@@ -223,6 +240,17 @@ function walk(parts: string[], problems: string[]): Place | null | undefined {
     break; // A button or field ends the path.
   }
   return at;
+}
+
+/**
+ * What is wrong with the menu paths in a text (a path that ends at a page the app lacks), one refusal each; empty when every path walks
+ * to a real place. Only the paths: a button or field named without one is not read. The website guides' paths are
+ * checked with this (BOS-3760).
+ */
+export function menuPathProblems(prose: string): string[] {
+  const problems: string[] = [];
+  walkPaths(prose, problems);
+  return problems;
 }
 
 /** Whether the text has a "Settings → …" path that walks to a real page, tab or heading (R17 counts only such a path as a how-to, BOS-1649). */
@@ -249,20 +277,55 @@ export function walkingMenuRoot(prose: string, only?: string): string | null {
   return null;
 }
 
-/** A place named without an arrow: "Open Settings and…", "on the Secrets page", "under Config". */
+const PLACE_NAMES = [...new Set([...OWNER_MENU, ...OWNER_TABS.Settings, ...OWNER_TABS.Board, "Board", "Setup", "Server and runner", "Scrum Master", "Workflow"])].sort((a, b) => b.length - a.length);
+const PLACE_NOT_FIELD = /^[\s*"”`'’]*(?:field|box|input|drop-?down|check ?box|tick ?box|button)\b/i;
+const PLACE_MOD = String.raw`(?:(?!(?:and|or|then|to|for|with|into|from|by|of|press|click|tap|hit)\b)[*]*[A-Za-z0-9'’-]+[*]*\s+){0,2}`;
+
+/** A place named without an arrow: "Open Settings and…", "on the Secrets page", "under Config", "on your live Board". */
 function namedPlaces(prose: string, skip: Array<[number, number]>): PlaceHit[] {
   const hits: PlaceHit[] = [];
-  const names = [...new Set([...OWNER_MENU, ...OWNER_TABS.Settings, ...OWNER_TABS.Board, "Setup"])].sort((a, b) => b.length - a.length);
-  for (const name of names) {
-    const re = new RegExp(String.raw`\b(?:open|go to|in|on|under|from|at)\s+(?:the\s+)?[*"“]*${name}[*"”]*(?=[\s.,;:!?)]|$)`, "gi");
+  for (const name of PLACE_NAMES) {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(String.raw`\b(?:open|go to|in|on|under|from|at)\s+(?:(?:the|a|an|your|this)\s+)?${PLACE_MOD}[*"“]*${esc}[*"”]*(?=[\s.,;:!?)'’]|$)`, "gi");
     for (const m of prose.matchAll(re)) {
       // The name itself must be written as the app writes it ("in settings" is not a screen).
       if (!m[0].includes(name) || skip.some(([a, b]) => m.index >= a && m.index < b)) continue;
+      if (PLACE_NOT_FIELD.test(prose.slice(m.index + m[0].length))) continue;
       if (hits.some((h) => h.at === m.index)) continue;
       hits.push({ at: m.index, place: PLACES.get(norm(name))! });
     }
   }
   return hits;
+}
+
+/** How Boss Man's Where line names an in-app place (BOS-4093): "Boss Man, in Settings", "Boss Man, on the Board", "Boss Man, in Wiki". */
+function placeLabel(p: Place): string {
+  if (p.route === "Settings" || p.route.startsWith("Settings → ")) return "Boss Man, in Settings";
+  if (p.route.startsWith("Projects → ")) return "Boss Man, on the Board";
+  if (p.screen === "Setup") return "Boss Man, in Setup";
+  return `Boss Man, in ${p.route}`;
+}
+
+/**
+ * The Boss Man screen a step sends the owner to (BOS-2117, BOS-4093), for the card's "Where" line and R21.
+ * Follows walking arrow paths first (a broken arrow path in a sentence never falls back to a bare name in that
+ * same sentence), then recognises Boss Man screens named without an arrow (e.g. "on your live Board", "open Skills").
+ */
+export function appPlace(prose: string): string | null {
+  const sents = sentences(prose);
+  for (const s of sents) {
+    for (const chain of chainsIn(s.text)) {
+      const root = norm(chain.parts[0]!);
+      const start = PLACES.get(root);
+      if (!start) continue;
+      if (start !== PROJECT && start.screen !== "Setup" && !OWNER_MENU.some((m) => norm(m) === root)) continue;
+      const problems: string[] = [];
+      if (walk(chain.parts, problems) && !problems.length) return placeLabel(start);
+    }
+  }
+  const pathSpans = sents.filter((s) => ARROW.test(s.text)).map((s): [number, number] => [s.at, s.at + s.text.length]);
+  const hit = namedPlaces(prose, pathSpans).sort((a, b) => a.at - b.at)[0];
+  return hit?.place ? placeLabel(hit.place) : null;
 }
 
 /** The place a name at `pos` is read against: the last one named before it, or else the next one in its sentence. */

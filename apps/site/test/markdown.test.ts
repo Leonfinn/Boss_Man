@@ -34,7 +34,7 @@ describe("guide Markdown", () => {
     const { html } = render(
       ":::note Before you start\nThe runner says **Connected**.\n:::\n\n:::worked\nIt prints a line.\n:::\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n![Alt text](/img/a.svg =100x50 narrow=/img/a-narrow.svg:40x90 \"Caption\")\n",
     );
-    expect(html).toContain('<aside class="note"><h2>Before you start</h2>');
+    expect(html).toContain('<aside class="note" aria-label="Before you start — note"><h2>Before you start</h2>');
     expect(html).toContain('<span class="tick" aria-hidden="true">✓</span>');
     expect(html).toContain('<th scope="col">A</th>');
     expect(html).toContain('<td>2</td>');
