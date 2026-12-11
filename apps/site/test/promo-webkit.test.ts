@@ -25,7 +25,7 @@ const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_RE
 type Page = {
   goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
   evaluate: <T>(fn: () => T) => Promise<T>;
-  waitForTimeout: (ms: number) => Promise<void>;
+  waitForFunction: <T>(fn: () => T, arg?: unknown, opts?: { timeout?: number }) => Promise<unknown>;
   close: () => Promise<void>;
 };
 type Context = { newPage: () => Promise<Page>; close: () => Promise<void> };
@@ -105,12 +105,17 @@ describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
   });
 
   for (const [size, width, height] of [["laptop", 1720, 1000], ["phone", 390, 844]] as const) {
-    it(`at ${width}px with the loop playing, only the loop is drawn and it fills the frame edge to edge`, async () => {
+    needsBrowser(`at ${width}px with the loop playing, only the loop is drawn and it fills the frame edge to edge`, async () => {
       const context = await browser!.newContext({ viewport: { width, height }, reducedMotion: "no-preference" });
       const page = await context.newPage();
       try {
         await page.goto(`${base}/`, { waitUntil: "load" });
-        await page.waitForTimeout(2000);
+        // Wait for the state, not for time: GitHub's cold WebKit can take several seconds to start the mp4 loop (the
+        // "GitHub runners" rule). The deadline only bounds the wait; the assertion below reads the real state.
+        await page.waitForFunction(() => {
+          const loop = document.querySelector(".promo-loop") as HTMLVideoElement | null;
+          return Boolean(loop && !loop.paused && loop.readyState >= 2);
+        }, undefined, { timeout: 20000 });
         const measured = await page.evaluate(() => {
           const q = (s: string) => document.querySelector(s);
           const box = (el: Element | null) => {
@@ -146,7 +151,12 @@ describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
     const page = await context.newPage();
     try {
       await page.goto(`${base}/`, { waitUntil: "load" });
-      await page.waitForTimeout(500);
+      // Wait until the promo script has run (it has decided the still's and the loop's hidden state) rather than for a
+      // fixed time: DOMContentLoaded fires the handler that toggles these.
+      await page.waitForFunction(() => {
+        const pause = document.querySelector(".promo-pause");
+        return Boolean(pause && !(pause as HTMLElement).hidden);
+      }, undefined, { timeout: 20000 });
       const drawn = await page.evaluate(() =>
         Array.from(document.querySelectorAll("[hidden]"))
           .filter((el) => {
@@ -166,7 +176,12 @@ describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
     const page = await context.newPage();
     try {
       await page.goto(`${base}/`, { waitUntil: "load" });
-      await page.waitForTimeout(1000);
+      // Wait for the state (reduced motion shows the still and its Play button), not for time.
+      await page.waitForFunction(() => {
+        const still = document.querySelector(".promo-still") as HTMLElement | null;
+        const play = document.querySelector(".promo-play") as HTMLElement | null;
+        return Boolean(still && !still.hidden && play && !play.hidden);
+      }, undefined, { timeout: 20000 });
       const measured = await page.evaluate(() => {
         const q = (s: string) => document.querySelector(s);
         const box = (el: Element | null) => {
