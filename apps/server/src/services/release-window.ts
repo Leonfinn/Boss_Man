@@ -21,12 +21,18 @@ import { parseRepoUrl, type GitHostKind } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import type { GitHostConfig, WorkflowRun, gitHostService } from "./git-hosts.js";
+import { GitHostError, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** Where the record line lives, as scripts/release-docs-gate.sh reads it. */
 export const CHANGELOG_PATH = "CHANGELOG.md";
 /** The line itself (release-docs-gate.sh docs_checked_sha): exactly one per file, or there is no record. */
 const RECORD_LINE = /^<!-- Docs checked up to ([0-9a-f]{7,40}) -->$/;
+/** The newest image label in CHANGELOG.md (scripts/changelog-label.sh): "**In image 0.1.0-beta.5**". */
+const IMAGE_VERSION_LINE = /^\*\*In image ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)\*\*$/;
+/** A semver-shaped release version inside a workflow run's title/name, when present. */
+const RUN_VERSION_RE = /\b([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)\b/;
+/** The step in release.yml that adds the version tags to images; a failure after this ran leaves a half-made release. */
+const TAG_STEP_RE = /\badd the version\b.*\btags?\b/i;
 /** GitHub's workflow folder: a change here makes main's workflows differ from a checked commit's. */
 export const WORKFLOW_DIR = ".github/workflows/";
 /** The Release workflow's file (the owner's Release button and the weekly run). */
@@ -37,8 +43,19 @@ export const RELEASE_WINDOW_LIMIT_MS = 36 * 3_600_000;
 const RUN_GOING_EXTEND_MS = 15 * 60_000;
 
 export const releaseWindowKey = (projectId: string) => `release_window:${projectId}`;
+export const releaseWindowTicketKey = (ticketId: string) => `release_window_ticket:${ticketId}`;
 
-export type ReleaseWindowOpen = { record: string; openedAt: string; closesBy: string; /** A Release run still going at the limit kept it open. */ runGoing?: { id: number; url: string } };
+/** BOS-4157 (RCA-013 class C): a Release run failed after putting the version tags on the images, so resuming it needs main's workflows and docs record unchanged. */
+export type ReleaseWindowHalfMade = { runId: number; url: string; version: string | null; failedAt: string };
+export type ReleaseWindowOpen = {
+  record: string;
+  openedAt: string;
+  closesBy: string;
+  /** A Release run still going at the limit kept it open. */
+  runGoing?: { id: number; url: string };
+  /** A Release run failed after tagging images: stays open until a Release run succeeds (or the 36-hour limit passes). */
+  halfMade?: ReleaseWindowHalfMade;
+};
 export type ReleaseWindowClosed = { record: string; openedAt: string; closedAt: string; why: "release_ended" | "time_limit"; run?: { id: number; url: string; conclusion: string | null } };
 export type ReleaseWindowState = {
   /** The sha the record line named at the last reading; null when main had no single record line. */
@@ -48,6 +65,12 @@ export type ReleaseWindowState = {
   checkedAt: string;
   open: ReleaseWindowOpen | null;
   last?: ReleaseWindowClosed;
+};
+export type ReleaseWindowTicketState = {
+  /** True when the ticket's branch diff changes the "Docs checked up to" line in CHANGELOG.md (BOS-4157). */
+  docsRecord?: boolean;
+  /** BOS-4157: CEO/owner override letting this one ticket through the window opened at `openedAt`. */
+  override?: { by: string; agentId: string | null; reason: string; at: string; openedAt: string };
 };
 
 /** The sha main's record line names, or null with none or more than one (release-docs-gate.sh refuses both). */
@@ -60,16 +83,78 @@ export function docsRecordOf(text: string | null): string | null {
   return found.length === 1 ? found[0]! : null;
 }
 
+/** The newest "**In image <version>**" label in CHANGELOG.md (outside the leading HTML comment), or null. */
+export function changelogVersionOf(text: string | null): string | null {
+  if (!text) return null;
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, "");
+  for (const line of stripped.split(/\r?\n/)) {
+    const m = IMAGE_VERSION_LINE.exec(line.trim());
+    if (m) return m[1]!;
+  }
+  return null;
+}
+
 /** Whether a ticket's files touch the workflow folder. Unknown files (null) count as touching: a wrong merge costs a refused release. */
 export function touchesWorkflows(files: string[] | null): boolean {
   return !files || files.some((f) => f.startsWith(WORKFLOW_DIR));
 }
 
 /**
+ * BOS-4157: whether a branch's unified diff changes the "Docs checked up to" line in CHANGELOG.md.
+ * Inspects only the CHANGELOG.md section so tests or docs mentioning the comment elsewhere never trigger it.
+ * When CHANGELOG.md is in `files` but the diff was truncated before reaching it, fails closed (returns true).
+ */
+export function diffChangesDocsRecord(diff: string | undefined, files: string[], truncated = false): boolean {
+  if (!files.includes(CHANGELOG_PATH)) return false;
+  if (!diff) return truncated;
+  let inChangelog = false;
+  let sawChangelog = false;
+  for (const raw of diff.split(/\r?\n/)) {
+    if (raw.startsWith("diff --git ")) {
+      inChangelog = raw === `diff --git a/${CHANGELOG_PATH} b/${CHANGELOG_PATH}`;
+      if (inChangelog) sawChangelog = true;
+      continue;
+    }
+    if (!inChangelog) continue;
+    if ((raw.startsWith("+") && !raw.startsWith("+++")) || (raw.startsWith("-") && !raw.startsWith("---"))) {
+      if (RECORD_LINE.test(raw.slice(1))) return true;
+    }
+  }
+  return !sawChangelog && truncated;
+}
+
+/**
+ * BOS-4157: whether a failed/cancelled Release run's jobs show that the version-tagging step already ran
+ * (succeeded, or stopped mid-step so at least one registry may carry the version tags). Returns null when jobs couldn't be read.
+ */
+export function runTaggedImages(jobs: WorkflowJob[] | null): boolean | null {
+  if (!jobs) return null;
+  for (const job of jobs) {
+    for (const step of job.steps) {
+      if (TAG_STEP_RE.test(step.name) && step.status === "completed" && step.conclusion !== null && step.conclusion !== "skipped") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const versionOfRun = (r: WorkflowRun, fallback?: string | null): string | null => {
+  const m = RUN_VERSION_RE.exec(r.name);
+  return m ? m[1]! : (fallback ?? null);
+};
+
+/**
  * One step of the window (pure). `record` is what main names now (undefined: CHANGELOG.md couldn't be read, so nothing opens
  * or re-bases); `runs` the Release runs read now (null: unreadable, so only the time limit can close it).
+ * `taggedRuns` maps each completed non-success run id to whether its tagging step ran (true = half-made release, keeps the
+ * window open; false = refused before tagging, closes as today unless a half-made release is already open; null = unreadable,
+ * fail-safe keep open).
  */
-export function stepWindow(prev: ReleaseWindowState | null, input: { record: string | null | undefined; runs: WorkflowRun[] | null; now: Date; limitMs?: number }): { state: ReleaseWindowState; opened?: ReleaseWindowOpen; closed?: ReleaseWindowClosed } {
+export function stepWindow(
+  prev: ReleaseWindowState | null,
+  input: { record: string | null | undefined; runs: WorkflowRun[] | null; now: Date; limitMs?: number; taggedRuns?: Record<number, boolean | null>; version?: string | null },
+): { state: ReleaseWindowState; opened?: ReleaseWindowOpen; closed?: ReleaseWindowClosed; halfMade?: ReleaseWindowHalfMade } {
   const now = input.now;
   const stamp = now.toISOString();
   const limit = input.limitMs ?? RELEASE_WINDOW_LIMIT_MS;
@@ -77,6 +162,7 @@ export function stepWindow(prev: ReleaseWindowState | null, input: { record: str
   let last = prev?.last;
   let closed: ReleaseWindowClosed | undefined;
   let opened: ReleaseWindowOpen | undefined;
+  let halfMadeNow: ReleaseWindowHalfMade | undefined;
   const record = input.record === undefined ? (prev?.record ?? null) : input.record;
   // A new record replaces any window still open: the newer check is the one the next Release reads.
   // The first reading only sets the baseline: when that line landed, and whether a Release has run since, can't be told.
@@ -87,26 +173,84 @@ export function stepWindow(prev: ReleaseWindowState | null, input: { record: str
   if (open && !opened) {
     const since = Date.parse(open.openedAt);
     const after = (input.runs ?? []).filter((r) => Date.parse(r.createdAt) >= since);
-    const ended = after.filter((r) => r.status === "completed").sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))[0];
+    const completed = after.filter((r) => r.status === "completed").sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
     const going = after.find((r) => r.status !== "completed");
-    if (ended) {
-      closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "release_ended", run: { id: ended.id, url: ended.url, conclusion: ended.conclusion } };
-    } else if (now.getTime() >= Date.parse(open.closesBy)) {
-      if (going) open = { ...open, closesBy: new Date(now.getTime() + RUN_GOING_EXTEND_MS).toISOString(), runGoing: { id: going.id, url: going.url } };
-      else closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "time_limit" };
+    let halfMade = open.halfMade;
+    for (const r of completed) {
+      if (r.conclusion === "success") {
+        closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "release_ended", run: { id: r.id, url: r.url, conclusion: r.conclusion } };
+        break;
+      }
+      const tagged = input.taggedRuns ? input.taggedRuns[r.id] : false;
+      if (tagged === true) {
+        const next: ReleaseWindowHalfMade = { runId: r.id, url: r.url, version: versionOfRun(r, input.version ?? halfMade?.version ?? null), failedAt: r.updatedAt };
+        if (halfMade?.runId !== next.runId) halfMadeNow = next;
+        halfMade = next;
+      } else if (tagged === false) {
+        // A run refused before any tag was added closes a normal window as today, but cannot close an already half-made release.
+        if (!halfMade) {
+          closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "release_ended", run: { id: r.id, url: r.url, conclusion: r.conclusion } };
+          break;
+        }
+      }
+      // tagged === null (jobs unreadable): fail-safe, keep open until a later pass reads them or a run succeeds / time limit passes.
+    }
+    if (!closed) {
+      if (halfMade && halfMade !== open.halfMade) open = { ...open, halfMade };
+      if (now.getTime() >= Date.parse(open.closesBy)) {
+        if (going) open = { ...open, closesBy: new Date(now.getTime() + RUN_GOING_EXTEND_MS).toISOString(), runGoing: { id: going.id, url: going.url } };
+        else closed = { record: open.record, openedAt: open.openedAt, closedAt: stamp, why: "time_limit" };
+      } else if (going && open.runGoing?.id !== going.id) {
+        open = { ...open, runGoing: { id: going.id, url: going.url } };
+      } else if (!going && open.runGoing) {
+        const { runGoing: _drop, ...rest } = open;
+        open = rest;
+      }
     }
     if (closed) {
       last = closed;
       open = null;
+      halfMadeNow = undefined;
     }
   }
   const seen = !!prev?.seen || input.record !== undefined;
-  return { state: { record, seen, checkedAt: stamp, open, ...(last ? { last } : {}) }, ...(opened ? { opened } : {}), ...(closed ? { closed } : {}) };
+  return { state: { record, seen, checkedAt: stamp, open, ...(last ? { last } : {}) }, ...(opened ? { opened } : {}), ...(closed ? { closed } : {}), ...(halfMadeNow ? { halfMade: halfMadeNow } : {}) };
 }
 
 export async function readWindowState(db: Db, projectId: string): Promise<ReleaseWindowState | null> {
   const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, releaseWindowKey(projectId)));
   return (row?.value as ReleaseWindowState | undefined) ?? null;
+}
+
+export async function readTicketWindowState(db: Db, ticketId: string): Promise<ReleaseWindowTicketState | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, releaseWindowTicketKey(ticketId)));
+  return (row?.value as ReleaseWindowTicketState | undefined) ?? null;
+}
+
+/** BOS-4157: remember whether this ticket's branch diff changes the "Docs checked up to" line in CHANGELOG.md. */
+export async function recordDocsRecordChange(db: Db, ticketId: string, docsRecord: boolean): Promise<void> {
+  const prev = await readTicketWindowState(db, ticketId);
+  if (prev?.docsRecord === docsRecord) return;
+  if (!docsRecord && !prev?.override) {
+    if (prev) await db.delete(settings).where(eq(settings.key, releaseWindowTicketKey(ticketId)));
+    return;
+  }
+  const next: ReleaseWindowTicketState = { ...(prev ?? {}), docsRecord };
+  await db.insert(settings).values({ key: releaseWindowTicketKey(ticketId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
+}
+
+/** BOS-4157: record that the CEO (or owner) let this one ticket past the currently open release window, with a reason. */
+export async function overrideReleaseWindow(
+  db: Db,
+  ticketId: string,
+  input: { by: string; agentId: string | null; reason: string; openedAt: string; now?: Date },
+): Promise<void> {
+  const prev = await readTicketWindowState(db, ticketId);
+  const next: ReleaseWindowTicketState = {
+    ...(prev ?? {}),
+    override: { by: input.by, agentId: input.agentId, reason: input.reason, at: (input.now ?? new Date()).toISOString(), openedAt: input.openedAt },
+  };
+  await db.insert(settings).values({ key: releaseWindowTicketKey(ticketId), value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } });
 }
 
 /** The project's open window, or null. Past its closesBy it is closed even when no pass ran (GitHub unreachable, server down). */
@@ -128,24 +272,48 @@ export function windowLabel(w: ReleaseWindowOpen): string {
 
 /** When it closes, in words: "closes when the next Release run ends, or at 3 Dec 22:00 UTC". */
 export function windowCloses(w: ReleaseWindowOpen): string {
-  return w.runGoing ? "closes when the Release run going now ends" : `closes when the next Release run ends, or at ${hhmm(w.closesBy)}`;
+  if (w.runGoing) return "closes when the Release run going now ends";
+  if (w.halfMade) {
+    const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
+    return `a half-made release${ofVersion} is waiting to be finished; closes when a Release run succeeds, or at ${hhmm(w.closesBy)}`;
+  }
+  return `closes when the next Release run ends, or at ${hhmm(w.closesBy)}`;
 }
 
 /** Why it is open, for the Merges tab and server_status. */
 export function windowWhy(w: ReleaseWindowOpen): string {
+  if (w.halfMade) {
+    const ofVersion = w.halfMade.version ? ` of ${w.halfMade.version}` : "";
+    return `A half-made release${ofVersion} is waiting to be finished: its Release run failed after adding the version tags to the images, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until a Release run succeeds (record ${w.record.slice(0, 12)}).`;
+  }
   return `The docs check up to ${w.record.slice(0, 12)} reached main at ${hhmm(w.openedAt)}. A Release can only use it while main's workflow files stay as they are, so approved changes to ${WORKFLOW_DIR} wait until the next Release run ends.`;
 }
 
-export type WindowHold = { record: string; closesBy: string; label: string };
+export type WindowHold = {
+  record: string;
+  openedAt: string;
+  closesBy: string;
+  label: string;
+  because: "workflows" | "docs_record";
+  halfMade?: ReleaseWindowHalfMade;
+};
 
-/** BOS-3211: whether the release window holds this ticket's merge now: open on its project and its files touch the workflow folder. */
+/**
+ * BOS-3211 / BOS-4157: whether the release window holds this ticket's merge now: open on its project, not overridden
+ * for this window by the CEO, and its branch changes workflow files or the "Docs checked up to" line in CHANGELOG.md.
+ */
 export async function releaseWindowHold(db: Db, ticketId: string, now: Date = new Date()): Promise<WindowHold | null> {
   const [t] = await db.select({ projectId: tickets.projectId, files: tickets.diffFiles }).from(tickets).where(eq(tickets.id, ticketId));
   if (!t) return null;
   const w = await openReleaseWindow(db, t.projectId, now);
   if (!w) return null;
+  const ts = await readTicketWindowState(db, ticketId);
+  if (ts?.override && ts.override.openedAt === w.openedAt) return null;
   const files = t.files.length && t.files.length < 2000 ? t.files : null;
-  return touchesWorkflows(files) ? { record: w.record, closesBy: w.closesBy, label: windowLabel(w) } : null;
+  const base = { record: w.record, openedAt: w.openedAt, closesBy: w.closesBy, label: windowLabel(w), ...(w.halfMade ? { halfMade: w.halfMade } : {}) };
+  if (touchesWorkflows(files)) return { ...base, because: "workflows" };
+  if (files?.includes(CHANGELOG_PATH) && ts?.docsRecord) return { ...base, because: "docs_record" };
+  return null;
 }
 
 /** For server_status and the Merges tab: each of the company's projects with an open window. */
@@ -164,7 +332,7 @@ type Project = { id: string; companyId: string; name: string; repoUrl: string | 
 export function releaseWindowService(
   db: Db,
   deps: {
-    gitHosts: Pick<ReturnType<typeof gitHostService>, "fileText" | "runsOfWorkflow">;
+    gitHosts: Pick<ReturnType<typeof gitHostService>, "fileText" | "runsOfWorkflow"> & Partial<Pick<ReturnType<typeof gitHostService>, "runJobs">>;
     gitToken: (companyId: string) => Promise<string | undefined>;
     /** Starts held merges again (review.releaseHolds) once a window closes. */
     onClosed?: () => Promise<unknown>;
@@ -174,7 +342,7 @@ export function releaseWindowService(
 ) {
   const now = deps.now ?? (() => new Date());
 
-  async function pass(p: Project): Promise<{ opened?: ReleaseWindowOpen; closed?: ReleaseWindowClosed }> {
+  async function pass(p: Project): Promise<{ opened?: ReleaseWindowOpen; closed?: ReleaseWindowClosed; halfMade?: ReleaseWindowHalfMade }> {
     const addr = p.repoUrl ? parseRepoUrl(p.repoUrl) : null;
     if (!addr || p.gitHost !== "github" || !p.gitApiBase) return {};
     const token = await deps.gitToken(p.companyId);
@@ -184,17 +352,49 @@ export function releaseWindowService(
     const text = await deps.gitHosts.fileText(cfg, token, CHANGELOG_PATH, p.defaultBranch).catch(() => null);
     // Unreadable: undefined, so nothing opens or re-bases on a failed read. A readable file with no single line: null.
     const rec = text === null ? undefined : docsRecordOf(text);
-    const runs = prev?.open ?await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 10).catch(() => null) : null;
-    const step = stepWindow(prev, { record: rec, runs, now: now() });
+    const version = changelogVersionOf(text);
+    const wouldOpen = !!(rec && prev?.seen && rec !== prev.record);
+    let runs: WorkflowRun[] | null = null;
+    let noWorkflow = false;
+    if (prev?.open || wouldOpen) {
+      try {
+        runs = await deps.gitHosts.runsOfWorkflow(cfg, token, RELEASE_WORKFLOW_FILE, p.defaultBranch, 10);
+      } catch (err) {
+        if (err instanceof GitHostError && err.status === 404) noWorkflow = true;
+      }
+    }
+    // BOS-4157: a repo with no Release workflow never opens a release window, even if CHANGELOG.md carries a record line.
+    if (noWorkflow && !prev?.open) {
+      const state: ReleaseWindowState = { record: rec ?? prev?.record ?? null, seen: !!prev?.seen || rec !== undefined, checkedAt: now().toISOString(), open: null, ...(prev?.last ? { last: prev.last } : {}) };
+      await db.insert(settings).values({ key: releaseWindowKey(p.id), value: state }).onConflictDoUpdate({ target: settings.key, set: { value: state } });
+      return {};
+    }
+    let taggedRuns: Record<number, boolean | null> | undefined;
+    if (prev?.open && runs && deps.gitHosts.runJobs) {
+      const since = Date.parse(prev.open.openedAt);
+      const failed = runs.filter((r) => Date.parse(r.createdAt) >= since && r.status === "completed" && r.conclusion !== "success");
+      if (failed.length) {
+        taggedRuns = {};
+        for (const r of failed) {
+          const jobs = await deps.gitHosts.runJobs(cfg, token, r.id).catch(() => null);
+          taggedRuns[r.id] = runTaggedImages(jobs);
+        }
+      }
+    }
+    const step = stepWindow(prev, { record: rec, runs, now: now(), ...(taggedRuns ? { taggedRuns } : {}), version });
     await db.insert(settings).values({ key: releaseWindowKey(p.id), value: step.state }).onConflictDoUpdate({ target: settings.key, set: { value: step.state } });
     if (step.opened) {
-      await record(db, { companyId: p.companyId, kind: "release_window_opened", summary: `Release window opened in ${p.name}: the docs check up to ${step.opened.record.slice(0, 12)} is on main, so approved changes to ${WORKFLOW_DIR} wait until the next Release run ends (at the latest ${hhmm(step.opened.closesBy)}).`, detail: { projectId: p.id, ...step.opened } });
+      await record(db, { companyId: p.companyId, kind: "release_window_opened", summary: `Release window opened in ${p.name}: the docs check up to ${step.opened.record.slice(0, 12)} is on main, so approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} wait until the next Release run ends (at the latest ${hhmm(step.opened.closesBy)}).`, detail: { projectId: p.id, ...step.opened } });
+    }
+    if (step.halfMade) {
+      const ofVersion = step.halfMade.version ? ` of ${step.halfMade.version}` : "";
+      await record(db, { companyId: p.companyId, kind: "release_window_half_made", summary: `Release window kept open in ${p.name}: a half-made release${ofVersion} is waiting to be finished (run ${step.halfMade.url} failed after adding the version tags). Approved changes to ${WORKFLOW_DIR} and the docs-check line in ${CHANGELOG_PATH} stay held until a Release run succeeds.`, detail: { projectId: p.id, ...step.halfMade } });
     }
     if (step.closed) {
       const how = step.closed.why === "release_ended" ? `the Release run ${step.closed.run?.url ?? ""} ended (${step.closed.run?.conclusion ?? "no conclusion"})` : `${Math.round(RELEASE_WINDOW_LIMIT_MS / 3_600_000)} hours passed with no Release run`;
-      await record(db, { companyId: p.companyId, kind: "release_window_closed", summary: `Release window closed in ${p.name}: ${how}. Held workflow changes merge by themselves now.`, detail: { projectId: p.id, ...step.closed } });
+      await record(db, { companyId: p.companyId, kind: "release_window_closed", summary: `Release window closed in ${p.name}: ${how}. Held workflow and docs-record changes merge by themselves now.`, detail: { projectId: p.id, ...step.closed } });
     }
-    return { ...(step.opened ? { opened: step.opened } : {}), ...(step.closed ? { closed: step.closed } : {}) };
+    return { ...(step.opened ? { opened: step.opened } : {}), ...(step.closed ? { closed: step.closed } : {}), ...(step.halfMade ? { halfMade: step.halfMade } : {}) };
   }
 
   async function projectsOf(projectId?: string): Promise<Project[]> {

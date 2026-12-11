@@ -33,6 +33,16 @@ describe("windowCloses", () => {
   it("uses the run-goes-now wording even at or past its time limit", () => {
     expect(windowCloses(open({ closesBy: "2026-12-01T10:00:00.000Z", runGoing: { id: 7, url: "https://github.example.com/runs/7" } }))).toBe("closes when the Release run going now ends");
   });
+
+  it("names a half-made release and its version when a Release run failed after tagging", () => {
+    const hm = { runId: 12, url: "https://github.example.com/runs/12", version: "0.1.0-beta.5", failedAt: "2026-12-11T10:21:24.000Z" };
+    expect(windowCloses(open({ halfMade: hm }))).toBe(
+      "a half-made release of 0.1.0-beta.5 is waiting to be finished; closes when a Release run succeeds, or at 3 Dec 22:00 UTC",
+    );
+    expect(windowCloses(open({ halfMade: { ...hm, version: null } }))).toBe(
+      "a half-made release is waiting to be finished; closes when a Release run succeeds, or at 3 Dec 22:00 UTC",
+    );
+  });
 });
 
 describe("windowWhy", () => {
@@ -60,5 +70,14 @@ describe("windowWhy", () => {
 
   it("says the same thing whether or not a Release run is going", () => {
     expect(windowWhy(open())).toBe(windowWhy(open({ runGoing: { id: 7, url: "https://github.example.com/runs/7" } })));
+  });
+
+  it("explains a half-made release in plain words, naming the version and both held surfaces", () => {
+    const hm = { runId: 12, url: "https://github.example.com/runs/12", version: "0.1.0-beta.5", failedAt: "2026-12-11T10:21:24.000Z" };
+    const why = windowWhy(open({ record: "7ca006ecc2eb6c49d3df0923bdc3c04cdf2e5447", halfMade: hm }));
+    expect(why).toContain("A half-made release of 0.1.0-beta.5 is waiting to be finished");
+    expect(why).toContain(".github/workflows/");
+    expect(why).toContain("CHANGELOG.md");
+    expect(why).toContain("7ca006ecc2eb");
   });
 });
