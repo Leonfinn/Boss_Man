@@ -30,9 +30,9 @@ const s = (n: number, one: string, many: string) => (n === 1 ? one : many);
 export const OWNER_FIGURES = {
   "mergeQueue.inLine": {
     area: "merges",
-    source: "GET /api/companies/:id/merge-queue → waitingCount (approved tickets in the merge line, not counting running merges)",
-    word: "in the merge line",
-    label: (n) => `${n} in the merge line`,
+    source: "GET /api/companies/:id/merge-queue → waitingCount (approved tickets in the merge queue, not counting running merges)",
+    word: "in the merge queue",
+    label: (n) => `${n} in the merge queue`,
     places: ["sidebar Merge queue badge", "Merge queue page, Merges tab count", "Dashboard Right now, Merges line", "Merging-slowly banner (Decisions, Dashboard)"],
   },
   "mergeQueue.forBossMan": {
@@ -51,9 +51,9 @@ export const OWNER_FIGURES = {
   },
   "mergeQueue.lineStuck": {
     area: "merges",
-    source: "GET /api/companies/:id/merge-queue → stuckCount (1 while the merge line is stuck, else 0)",
+    source: "GET /api/companies/:id/merge-queue → stuckCount (1 while the merge queue is stuck, else 0)",
     word: "stuck",
-    label: () => "merge line stuck",
+    label: () => "merge queue stuck",
     places: ["sidebar Merge queue badge (warning colour)"],
   },
   "mergeQueue.overAnHour": {
@@ -144,14 +144,14 @@ export const OWNER_FIGURES = {
 
 export type OwnerFigureName = keyof typeof OWNER_FIGURES;
 
-/** The one way to write an owner-visible count: "31 in the merge line". */
+/** The one way to write an owner-visible count: "31 in the merge queue". */
 export function figureText(name: OwnerFigureName, n: number): string {
   return OWNER_FIGURES[name].label(n);
 }
 
 /**
  * The merging-slowly line's two figures, each under its own label, for the server's note and the web's banner alike:
- * "21 for Boss Man to merge (31 in the merge line; the rest are merging now or with an agent or you)".
+ * "21 for Boss Man to merge (31 in the merge queue; the rest are merging now or with an agent or you)".
  */
 export function slowLineCounts(s: { waiting: number; inQueue?: number }): string {
   const of = s.inQueue && s.inQueue > s.waiting ? ` (${figureText("mergeQueue.inLine", s.inQueue)}; the rest are merging now or with an agent or you)` : "";
