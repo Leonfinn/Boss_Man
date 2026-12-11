@@ -2,11 +2,11 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, recordsPlanCost, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun, checkUnpricedRun, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
@@ -186,6 +186,54 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
   }
 
+  /**
+   * BOS-3970: prices a run that was moved to a source that can serve (and so price) its model, when its end-of-run cost
+   * left it `skipped:no_list_price` on the old account. Only a run still marked unpriced is touched, so a run the end
+   * path already priced normally is left alone. The figure is a single `list_estimate` on the serving account; a stale
+   * $0 row left on the wrong account is removed so the run never holds two rows. A model the source has no price for is
+   * left as the card shows it (never guessed, BOS-3208). Never throws: a failure leaves the row for the start-up pass.
+   */
+  async function bookMovedRun(tx: Tx, runId: string, fundingSourceId: string, at: Date) {
+    try {
+      const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
+      if (!run || !isUnpricedCheck(run.costCheck) || isInfiniteModel(run.model)) return;
+      const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+      const tokens = { input: run.inputTokens ?? 0, output: run.outputTokens ?? 0, cacheRead: run.cachedReadTokens ?? 0, cacheWrite: run.cachedWriteTokens ?? 0 };
+      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null);
+      if (costMicros === null || costMicros <= 0) return;
+      const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runId));
+      if (existing.some((e) => e.fundingSourceId === fundingSourceId && Number(e.costMicros) > 0)) {
+        await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, runId));
+        return;
+      }
+      for (const row of existing) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
+      const ticketId = run.ticketId ?? run.runTicketId;
+      const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+      await funding.recordCost(
+        {
+          fundingSourceId,
+          companyId: run.companyId,
+          projectId: ticketRow?.projectId ?? null,
+          runId,
+          agentId: run.agentId ?? null,
+          engagementId: run.engagementId ?? null,
+          model: run.model,
+          inputTokens: tokens.input,
+          outputTokens: tokens.output,
+          cacheReadTokens: tokens.cacheRead,
+          cacheWriteTokens: tokens.cacheWrite,
+          costMicros,
+          basis: "list_estimate",
+          occurredAt: at,
+        },
+        tx,
+      );
+      await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, runId));
+    } catch (err) {
+      console.warn(`moved-run reprice failed for run ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /** The first SQLSTATE five-character code found on the error or the errors it wraps, if any. */
   function sqlStateOf(err: unknown): string | null {
     for (let e = err as { code?: unknown; cause?: unknown } | null, i = 0; e && i < 3; e = e.cause as { code?: unknown; cause?: unknown } | null, i++) {
@@ -312,11 +360,15 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
           .onConflictDoUpdate({ target: runs.id, set: { acpSessionId: event.acpSessionId, model: event.model, lastEventAt: at } });
         return [];
       case "run.ended":
-        await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
+        const ended = await markEnded(tx, event.runId, at, event.interrupted ? "interrupted" : event.error ? `error: ${event.error}` : event.stopReason, event.usage);
         // Bring a Claude run's cost to list price when the agent tool's counter priced it at out-of-date rates
         // (BOS-3312). The per-turn run.cost rows stay as recorded; one final adjustment makes the run's total match
         // its tokens at the current price. Only an out-of-band run with a priced model is touched.
         await reconcileEndedRunCost(tx, event.runId, runner.companyId, at);
+        // BOS-3970: a run the scheduler moved to a source that can price its model at launch is costed there from its
+        // tokens, so it stops reading "no price" after the move. The BOS-3377 reprice already ran (its guard is set)
+        // and would not catch a moved row, so the move itself prices it. One row on the serving account, never two.
+        if (ended?.fundingSourceId) await bookMovedRun(tx, event.runId, ended.fundingSourceId, at);
         // The cost sanity check (BOS-1866): stored with the run's end; the CEO alert goes out after the commit.
         const costAlert = await checkEndedRun(tx, event.runId);
         // A model with no price on a dollar-measured source (BOS-3383): the first such run raises one fault per source and model.
