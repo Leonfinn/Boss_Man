@@ -22,6 +22,8 @@ import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
+import { CI_WAIT_OVER_MIN } from "../src/services/stuck-line-rules.js";
+import { DEC8_MERGE_LINE_ROWS } from "./fixtures/merge-line-8-dec.js";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -167,6 +169,238 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     ctx.advance(46);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  // BOS-4020 (8 Dec): four seats passed their merge checks and waited 25 to 30 minutes on GitHub CI while the last landing was 45
+  // minutes old, and the alert fired, was answered "Not a fault", and fired again with a new "since" time.
+  describe("a line that waits on GitHub CI, and a \"Not a fault\" answer (BOS-4020)", () => {
+    const at = (minutes: number) => new Date(new Date("2026-12-02T14:00:00Z").getTime() + minutes * MIN);
+    const ciWaitStarted = (t: typeof tickets.$inferSelect, minutes: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_started", commit: "e".repeat(40) }, at(minutes));
+    const ciWaitEnded = (t: typeof tickets.$inferSelect, minutes: number) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, { event: "ci_wait_ended", commit: "e".repeat(40), outcome: "passed", waitedMs: 30 * MIN }, at(minutes));
+    /** A seat whose merge check passed at `minutes` and which then waits on GitHub CI (the shape BOS-3790, 3871, 4005 and 4010 had). */
+    const seatOnCi = async (title: string, minutes: number) => {
+      const t = await ctx.ticket(title);
+      await ctx.job(t.id, { state: "passed", startedAt: at(minutes - 20), endedAt: at(minutes) });
+      await ciWaitStarted(t, minutes);
+      return t;
+    };
+    const passUntil = async (minutes: number, step = 5) => {
+      while (clock.getTime() < at(minutes).getTime()) {
+        ctx.advance(Math.min(step, (at(minutes).getTime() - clock.getTime()) / MIN));
+        await ctx.built.ledger.pass();
+      }
+    };
+    const answerNotAFault = async (id: string) => ctx.db.update(decisions).set({ status: "answered", answer: "Not a fault", answeredAt: clock }).where(eq(decisions.id, id));
+
+    it("seats that passed their checks and wait on GitHub CI are not 'nothing merged': no alert 45 minutes after the last landing", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last); // 14:00
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id); // a check still waits in the line from 14:00
+      await ctx.built.ledger.pass();
+      await passUntil(42);
+      const a = await seatOnCi("Seat A", 42);
+      const b = await seatOnCi("Seat B", 43);
+      await seatOnCi("Seat C", 44);
+      await seatOnCi("Seat D", 45);
+      await passUntil(80); // 80 minutes after the landing, 38 after the passes: CI is still running and inside its limit
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      // CI finishes and both land: still nothing raised, and the clock counts from the landing.
+      await ciWaitEnded(a, 81);
+      await ciWaitEnded(b, 81);
+      ctx.advance(1);
+      await ctx.landed(a);
+      await ctx.landed(b);
+      await passUntil(100);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    });
+
+    it("a GitHub CI wait past its limit is the alert: it says how long and on which ticket, in one card", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id);
+      await ctx.built.ledger.pass();
+      await passUntil(42);
+      const a = await seatOnCi("Seat A", 42);
+      await passUntil(42 + CI_WAIT_OVER_MIN - 1);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(42 + CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toMatch(/^Waiting on GitHub CI for 7\d minutes on [A-Z]+-\d+ in "Site"/);
+      expect(cards[0]!.question).not.toContain("merge checks wait or run");
+      expect((cards[0]!.context as { fault: { key: string } }).fault.key).toContain(`:ci:${a.id}:`);
+      // It does not repeat while the same wait goes on.
+      await passUntil(42 + CI_WAIT_OVER_MIN + 40);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    });
+
+    it("a CI wait past its limit is the alert even when no merge check is queued", async () => {
+      await seatOnCi("Seat A", 0);
+      await passUntil(CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Waiting on GitHub CI for");
+    });
+
+    // The pause floor (a server update's hold or a red main) applies to a CI wait's limit as it does to the 45-minute clock: the
+    // hold is ours, not GitHub's delay. Without it this wait (open since minute 0) would be raised at minute 71, 41 minutes after
+    // the hold lifted, for a delay that was ours.
+    it("a server update hold during a GitHub CI wait is not counted against its limit", async () => {
+      await seatOnCi("Seat A", 0);
+      await passUntil(10);
+      await ctx.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: clock.toISOString() } });
+      await passUntil(29); // 19 minutes of hold: the last pass that saw it on is at minute 29
+      await ctx.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+      await passUntil(CI_WAIT_OVER_MIN + 5);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(29 + CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Waiting on GitHub CI for");
+    });
+
+    it("a line with no seat on GitHub CI and nothing landing still raises the plain alert at 45 minutes", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id);
+      await passUntil(44);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(47);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+    });
+
+    // The 8 Dec shape: the row from the last landing fired at 45 minutes; a second row, from a later "since" (the oldest queued
+    // check changed), came due nine minutes after the answer and fired again.
+    it("'Not a fault' holds the alert for the same cause: the second row, with a later since, raises nothing", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last); // 14:00
+      const first = await ctx.ticket("First queued");
+      const firstJob = await ctx.job(first.id);
+      await ctx.built.ledger.pass();
+      await passUntil(9);
+      const second = await ctx.ticket("Second queued");
+      await ctx.db.update(checkJobs).set({ state: "passed", endedAt: clock }).where(eq(checkJobs.id, firstJob.id));
+      await ctx.job(second.id, { queuedAt: at(9) }); // the oldest live check is now from 14:09
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      await answerNotAFault(cards[0]!.id);
+      await passUntil(70);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1); // still just the answered one
+      const open = await ctx.db.select().from(decisions).where(and(eq(decisions.companyId, ctx.companyId), eq(decisions.status, "open"), sql`${decisions.context}->'fault'->>'kind' = 'no-landing'`));
+      expect(open).toHaveLength(0);
+    });
+
+    it("'Not a fault' stops holding when a seat joins the line after the answer", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const first = await ctx.ticket("First queued");
+      await ctx.job(first.id);
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      await answerNotAFault(cards[0]!.id);
+      await passUntil(60);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+      const joined = await ctx.ticket("Joined later");
+      await ctx.job(joined.id, { queuedAt: clock });
+      await passUntil(110);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(2);
+    });
+
+    it("'Not a fault' stops holding after a landing: the next quiet 45 minutes raises again", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const first = await ctx.ticket("First queued");
+      await ctx.job(first.id);
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      await answerNotAFault(cards[0]!.id);
+      ctx.advance(2);
+      const landedLater = await ctx.ticket("Landed later");
+      await ctx.landed(landedLater);
+      await ctx.built.ledger.pass();
+      await passUntil(46 + 2 + 44);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+      await passUntil(46 + 2 + 48);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(2);
+    });
+
+    // BOS-3955 (restart rule): the hold, the open wait and the over-limit alert are all read from stored rows, so a takeover in
+    // the middle of any of them changes nothing.
+    it("a restart after the 'Not a fault' answer keeps the hold: the second row, with a later since, still raises nothing", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const first = await ctx.ticket("First queued");
+      const firstJob = await ctx.job(first.id);
+      await ctx.built.ledger.pass();
+      await passUntil(9);
+      const second = await ctx.ticket("Second queued");
+      await ctx.db.update(checkJobs).set({ state: "passed", endedAt: clock }).where(eq(checkJobs.id, firstJob.id));
+      await ctx.job(second.id, { queuedAt: at(9) });
+      await passUntil(46);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      await answerNotAFault(cards[0]!.id);
+      await ctx.restart(); // the answer is a stored decision; the new server reads it, not the old one's memory
+      await passUntil(60);
+      await ctx.restart();
+      await passUntil(120);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    });
+
+    it("a restart in the middle of a GitHub CI wait keeps the wait and the over-limit alert: one card, and one only", async () => {
+      const last = await ctx.ticket("Landed change");
+      await ctx.landed(last);
+      const queued = await ctx.ticket("Queued change");
+      await ctx.job(queued.id);
+      await ctx.built.ledger.pass();
+      await passUntil(42);
+      const a = await seatOnCi("Seat A", 42);
+      await passUntil(55);
+      await ctx.restart();
+      await passUntil(42 + CI_WAIT_OVER_MIN - 1); // still inside its limit after the takeover: nothing raised
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await passUntil(42 + CI_WAIT_OVER_MIN + 3);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+      await ctx.restart(); // the open card and the row are stored: a second takeover raises no second card
+      await passUntil(42 + CI_WAIT_OVER_MIN + 40);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect((cards[0]!.context as { fault: { key: string } }).fault.key).toContain(`:ci:${a.id}:`);
+    });
+
+    // The alert is per project (its key carries the project): an answer in one project, or a seat on GitHub CI in another, never
+    // changes a third's.
+    it("another project's 'Not a fault' answer and GitHub CI wait leave this project's alert and its own clock alone", async () => {
+      const other = ((await ctx.req("POST", `/api/companies/${ctx.companyId}/projects`, { name: "Docs" })).json() as { id: string }).id;
+      const inOther = (title: string) => ctx.ticket(title, { projectId: other });
+      const last = await ctx.ticket("Landed change"); // project Site: landing and a queued check at 14:00
+      await ctx.landed(last);
+      await ctx.job((await ctx.ticket("Queued change")).id);
+      const docsLast = await inOther("Docs landed"); // project Docs: a seat on GitHub CI from minute 30
+      await passUntil(30);
+      const docsSeat = await inOther("Docs seat");
+      await ctx.job(docsSeat.id, { projectId: other, state: "passed", startedAt: at(10), endedAt: at(30) });
+      await ciWaitStarted(docsSeat, 30);
+      await ctx.landed(docsLast);
+      await passUntil(46);
+      const site = await ctx.faultCards("no-landing");
+      expect(site).toHaveLength(1); // Site's plain alert fires: Docs' CI wait is not Site's
+      expect((site[0]!.context as { fault: { key: string } }).fault.key).toBe(`no-landing:${ctx.projectId}`);
+      await answerNotAFault(site[0]!.id);
+      await passUntil(30 + CI_WAIT_OVER_MIN + 3);
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(2); // Docs' wait ran past its limit: its own card; Site's answer did not hold it
+      expect((cards.find((c) => c.id !== site[0]!.id)!.context as { fault: { key: string } }).fault.key).toBe(`no-landing:${other}:ci:${docsSeat.id}:${at(30).toISOString()}`);
+      await passUntil(30 + CI_WAIT_OVER_MIN + 60);
+      expect(await ctx.faultCards("no-landing")).toHaveLength(2); // and Docs' answer-less wait and Site's answered clock raise nothing more
+    });
   });
 
   it("owner-signed-off work held over 2 hours is the one case that may reach the owner", async () => {
@@ -1073,5 +1307,88 @@ describe("the five folded alarms raise through the ledger, listed by raise site 
     expect(read("services/check-idle.ts")).not.toContain("tellCeo");
     expect(read("services/line-holder.ts")).not.toContain('reason: "line holder sent back"');
   });
+});
+
+// BOS-4020 (BOS-3955 replay rule): 24 hours of live merge-line rows (7-8 Dec, anonymised, test/fixtures/merge-line-8-dec.ts: 69
+// landings, 16 spells of 30 minutes or more with no landing, 108 GitHub CI waits that ran 12 to 79 minutes) are written into a
+// real database at their recorded times, and the real ledger judges the line every 5 minutes. Every plain alert is answered "Not a
+// fault", as the CEO did on the day. The incident hour itself (8 Dec 19:49-20:44) is after this export; the 8 Dec CI-wait shape is
+// covered by its own cases above.
+describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)", () => {
+  it("raises a plain 'nothing merged' alert only with no seat on GitHub CI, a CI alert only for a wait past its limit, and none twice for one cause", async () => {
+    const rows = [...DEC8_MERGE_LINE_ROWS].sort((a, b) => a.at.localeCompare(b.at));
+    const tix = new Map<string, typeof tickets.$inferSelect>();
+    const jobOf = new Map<string, string>();
+    const waits = new Map<string, number>(); // what the recorded rows say is waiting on GitHub CI now: who -> start (ms)
+    const ticketOf = async (who: string) => {
+      let t = tix.get(who);
+      if (!t) tix.set(who, (t = await ctx.ticket(`Replay ${who}`)));
+      return t;
+    };
+    const apply = async (row: (typeof rows)[number]) => {
+      const when = new Date(row.at);
+      const t = await ticketOf(row.who);
+      const line = (e: Parameters<typeof lineEvent>[2]) => lineEvent(ctx.db, { id: t.id, companyId: ctx.companyId }, e, when);
+      switch (row.event) {
+        case "check_queued":
+          jobOf.set(row.who, (await ctx.job(t.id, { queuedAt: when })).id);
+          break;
+        case "check_started": {
+          const id = jobOf.get(row.who);
+          if (id) await ctx.db.update(checkJobs).set({ state: "running", startedAt: when }).where(eq(checkJobs.id, id));
+          else jobOf.set(row.who, (await ctx.job(t.id, { state: "running", queuedAt: when, startedAt: when })).id);
+          break;
+        }
+        case "check_ended": {
+          const state = row.passed === true ? "passed" : row.passed === false ? "failed" : "cancelled";
+          const id = jobOf.get(row.who);
+          if (id) await ctx.db.update(checkJobs).set({ state, endedAt: when, ...(state === "cancelled" ? { reason: "stopped" } : {}) }).where(eq(checkJobs.id, id));
+          else await ctx.job(t.id, { state, queuedAt: new Date(when.getTime() - 20 * MIN), startedAt: new Date(when.getTime() - 20 * MIN), endedAt: when });
+          jobOf.delete(row.who);
+          break;
+        }
+        case "ci_wait_started":
+          waits.set(row.who, when.getTime());
+          await line({ event: "ci_wait_started", commit: "e".repeat(40) });
+          break;
+        case "ci_wait_ended":
+          waits.delete(row.who);
+          await line({ event: "ci_wait_ended", commit: "e".repeat(40), outcome: row.reason ?? "passed", waitedMs: 30 * MIN });
+          break;
+        case "merged":
+          waits.delete(row.who);
+          await ctx.db.update(tickets).set({ systemState: "done", mergedAt: when }).where(eq(tickets.id, t.id));
+          await line({ event: "merged", commit: null });
+          break;
+      }
+    };
+    const answerNotAFault = (id: string) => ctx.db.update(decisions).set({ status: "answered", answer: "Not a fault", answeredAt: clock }).where(eq(decisions.id, id));
+
+    const start = Date.parse(rows[0]!.at);
+    const end = Date.parse(rows[rows.length - 1]!.at);
+    const fired: Array<{ kind: "plain" | "ci"; at: string; seatsOnCi: number; oldestWaitMin: number }> = [];
+    const known = new Set<string>();
+    let i = 0;
+    for (let ms = start; ms <= end + 5 * MIN; ms += 5 * MIN) {
+      clock = new Date(ms);
+      for (; i < rows.length && Date.parse(rows[i]!.at) <= ms; i++) await apply(rows[i]!);
+      await ctx.built.ledger.pass();
+      for (const c of await ctx.faultCards("no-landing")) {
+        if (known.has(c.id)) continue;
+        known.add(c.id);
+        const ci = (c.context as { fault: { key: string } }).fault.key.includes(":ci:");
+        const oldest = waits.size ? Math.round((ms - Math.min(...waits.values())) / MIN) : 0;
+        fired.push({ kind: ci ? "ci" : "plain", at: clock.toISOString().slice(5, 16), seatsOnCi: waits.size, oldestWaitMin: oldest });
+        if (!ci) await answerNotAFault(c.id);
+      }
+    }
+    // Two plain alerts in 24 hours, both with no seat waiting on GitHub CI (so the line really had nothing moving); each was
+    // answered above and did not come back. No wait ran past its limit (the longest was 48 minutes after its check passed, under
+    // the 70 of CI_WAIT_OVER_MIN), so no CI alert: that shape is the cases above.
+    expect(fired).toEqual([
+      { kind: "plain", at: "12-08T01:35", seatsOnCi: 0, oldestWaitMin: 0 },
+      { kind: "plain", at: "12-08T09:05", seatsOnCi: 0, oldestWaitMin: 0 },
+    ]);
+  }, 600_000);
 });
 

@@ -104,7 +104,7 @@ export type ExpectRule = {
   /** One card per key: a second find with the same key adds evidence to the open card. */
   faultKey: (row: ExpectRow) => string;
   /** The evidence line, in plain words. */
-  words: (db: Db, row: ExpectRow) => Promise<string>;
+  words: (db: Db, row: ExpectRow, now?: Date) => Promise<string>;
   /** The ticket a fault wakes its fixer on (BOS-3248), or null for none. Left out: only blocker-done-not-moved, on its subject. */
   ticketOf?: (db: Db, row: ExpectRow) => Promise<string | null>;
   /** "table": rows in `expectations`; "adapter": read from another table each pass (never copied). */
@@ -514,7 +514,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       // BOS-3714: a find that folds into an open card is found, not raised (1,164 "raised" wake-held-long on 2-5 Dec were
       // mostly folds into a few cards).
       const wasOpen = await openFault(row.companyId, key);
-      const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
+      const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r, t)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
       await tally(db, row.companyId, kind, t, { checked: 1, found: 1, raised: card && !wasOpen ? 1 : 0 });
