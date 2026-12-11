@@ -1200,10 +1200,16 @@ a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 /* The page list stays narrow and one line per page while you read; pointing at it or tabbing into it widens it over the reading pane, with full titles and who changed them. */
 .wiki-list { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 12px; z-index: 5; width: 260px; max-height: calc(100vh - 24px); overflow-y: auto; transition: width 0.15s ease, box-shadow 0.15s ease; }
 .wiki-list:hover, .wiki-list:focus-within { width: 440px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
+/* The widening belongs to the folder tree, where a narrow list ellipses titles. Searching needs it too: the best match's
+   title is wider than the narrow panel, and showing it whole on one line is the search's job (BOS-3998). It follows the
+   search from the page's own state (wiki-list-searching), not :focus-within or hover, so the one-line title never
+   depends on whether the reader has clicked or pointed at the panel, or on where a mouse move lands mid-way through a
+   width transition (BOS-4198). */
+.wiki-list.wiki-list-searching { width: 440px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
 .wiki-list li a .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.wiki-list:is(:hover, :focus-within) li a .t { white-space: normal; }
+.wiki-list:is(:hover, :focus-within) li a .t, .wiki-list.wiki-list-searching li a .t { white-space: normal; }
 .wiki-list li small { display: none; }
-.wiki-list:is(:hover, :focus-within) li small { display: block; }
+.wiki-list:is(:hover, :focus-within) li small, .wiki-list.wiki-list-searching li small { display: block; }
 .wiki-list ul { display: flex; flex-direction: column; gap: 2px; list-style: none; margin: 0; padding: 0; }
 .wiki-list li a { display: block; padding: 7px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
 .wiki-list li a[aria-current="page"] { background: var(--ground); font-weight: 600; }

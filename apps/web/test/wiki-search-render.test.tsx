@@ -19,6 +19,7 @@ type Page = {
   waitForFunction: (fn: () => boolean, opts?: { timeout?: number }) => Promise<unknown>;
   screenshot: (opts?: { path?: string; fullPage?: boolean }) => Promise<Buffer>;
   evaluate: <T, A>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  mouse: { move: (x: number, y: number) => Promise<void> };
   close: () => Promise<void>;
 };
 type Browser = { newPage: (opts?: { viewport?: { width: number; height: number }; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>; close: () => Promise<void> };
@@ -106,6 +107,33 @@ const sizes = [
 ];
 
 describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (BOS-3998)", () => {
+  // BOS-4198: the search widens the page list, and the best match's title shows whole on one line whether or not
+  // the pointer is over the list or the search box has focus. It used to widen only on hover or focus, so the title
+  // fitted or wrapped depending on the pointer, and a read mid-way through the width change caught it wrapping.
+  it("laptop 1550: the best match's title stays on one line with the pointer away and the box not focused", async () => {
+    const page = await browser!.newPage({ viewport: { width: 1550, height: 900 } });
+    try {
+      await page.setContent(HTML, { waitUntil: "load" });
+      await page.waitForSelector("#wiki-q", { timeout: 15_000 });
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      // Type as the reader does, then move the pointer off the list and let the box lose focus: only the search
+      // itself should keep the list widened.
+      await page.fill("#wiki-q", "Guide: list boss man in 3 places");
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await page.mouse.move(1540, 890);
+      await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
+      const after = (await page.evaluate(read)) as ReturnType<typeof read>;
+      const m = (await page.evaluate(() => ({
+        listWidth: (document.querySelector(".wiki-list") as HTMLElement).getBoundingClientRect().width,
+      }))) as { listWidth: number };
+      expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
+      // The panel is widened for the results (not the folder tree's 260 px), and the title fits on one line.
+      expect(m.listWidth, JSON.stringify(m)).toBeGreaterThan(300);
+      expect(after.titleOneLine, JSON.stringify({ ...m, h: after })).toBe(true);
+    } finally {
+      await page.close();
+    }
+  });
   for (const s of sizes) {
     it(`${s.name}: the best match is on screen without scrolling, with count, folder and snippet`, async () => {
       const page = await browser!.newPage({ viewport: { width: s.width, height: s.height }, hasTouch: s.touch, isMobile: s.touch });
@@ -122,9 +150,26 @@ describe.skipIf(!browser)("Wiki search is a ranked flat list in a real browser (
           throw new Error(`${e}\n${await page.evaluate(() => JSON.stringify((window as unknown as { __errs: string[] }).__errs))}`);
         });
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-before.png` }).catch(() => null);
+        // BOS-4198: wait for the web fonts before measuring. The title is showed in a fallback face first and swapped
+        // when the fonts arrive; a read in between measured the longer fallback text, which wrapped to two lines and
+        // failed the one-line check at random on GitHub. No fixed sleep: the browser resolves this when they are in.
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
         await page.fill("#wiki-q", "Guide: list boss man in 3 places");
         await page.waitForSelector(".wiki-results li a", { timeout: 15_000 });
-        const after = (await page.evaluate(read)) as ReturnType<typeof read>;
+        // BOS-4198: read only when the list has settled, so the panel's width (whether it is still opening) or a frame
+        // mid-layout is never measured. Two reads one poll apart must agree; each read takes as long as the machine
+        // needs and the browser blocks it until its own layout is done, so there is no fixed sleep and no tuned limit.
+        const settled = async () => {
+          let last: string | null = null;
+          for (let tries = 0; tries < 120; tries++) {
+            const now = JSON.stringify(await page.evaluate(read));
+            if (now === last) return JSON.parse(now) as ReturnType<typeof read>;
+            last = now;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error(`the results list never settled: ${last}`);
+        };
+        const after = await settled();
         await page.screenshot({ path: `${scratch}/wiki-search-${s.width}-after.png` }).catch(() => null);
         expect(after.firstTitle).toBe("Guide: list boss man in 3 places");
         expect(after.firstFolder).toBe("engineering/Guides");
