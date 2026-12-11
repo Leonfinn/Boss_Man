@@ -16,29 +16,29 @@ import { OWNER_CONTROLS, OWNER_FIELDS, OWNER_MENU, OWNER_SECTIONS, OWNER_TABS, t
 export const norm = (s: string) => s.toLowerCase().replace(/’/g, "'").replace(/[^\p{L}\p{N}']+/gu, " ").trim();
 
 /** A place in the app a step can send the owner to. `tabs` are the places under it; `projects` means any project name follows. */
-type Place = { route: string; screen: OwnerScreen | null; tabs: readonly string[]; projects?: boolean; sections?: readonly string[]; /** BOS-3680: the place lists everything on it (its tabs, headings, buttons and fields), so any other word is refused even where no heading list exists. */ closed?: boolean };
+type Place = { route: string; screen: OwnerScreen | null; tabs: readonly string[]; projects?: boolean; sectionKeys?: readonly string[]; /** BOS-3680: the place lists everything on it (its tabs, headings, buttons and fields), so any other word is refused even where no heading list exists. */ closed?: boolean };
 
 const isScreen = (s: string): s is OwnerScreen => Object.hasOwn(OWNER_CONTROLS, s);
-const sectionsOf = (tabs: readonly string[]): string[] => tabs.flatMap((t) => (OWNER_SECTIONS as Record<string, readonly string[]>)[t] ?? []);
-/** Every part after a place that lists its pages must be one of them (BOS-1649); places with `sections` list them, tabs, headings, buttons and fields. */
-const pagesOf = (p: Place) => [...p.tabs, ...(p.sections ?? [])];
+const sectionsOf = (tabs: readonly string[], map: Record<string, readonly string[]> = OWNER_SECTIONS): string[] => tabs.flatMap((t) => map[t] ?? []);
+/** Every part after a place that lists its pages must be one of them (BOS-1649); places with `sectionKeys` list them, tabs, headings, buttons and fields. */
+const pagesOf = (p: Place, map: Record<string, readonly string[]> = OWNER_SECTIONS) => [...p.tabs, ...(p.sectionKeys ? sectionsOf(p.sectionKeys, map) : [])];
 /** Menu entries whose label is longer than their screen's name (BOS-1494: plain words on the menu). */
 const MENU_SCREEN: Record<string, OwnerScreen> = { "Scrum Master log": "Scrum Master", "Workflow report": "Workflow" };
 const top = (name: string): Place => ({
   route: name,
   screen: MENU_SCREEN[name] ?? (isScreen(name) ? name : null),
   tabs: name === "Settings" ? OWNER_TABS.Settings : [],
-  ...(name === "Settings" ? { sections: sectionsOf(OWNER_TABS.Settings) } : {}),
-  ...(name === "Projects" ? { projects: true, sections: sectionsOf(["Projects"]) } : {}),
+  ...(name === "Settings" ? { sectionKeys: OWNER_TABS.Settings } : {}),
+  ...(name === "Projects" ? { projects: true, sectionKeys: ["Projects"] } : {}),
 });
 /** A project's page: the project's name is a path part of its own ("Projects → Development → Config"). Its pages are its tabs (BOS-3680). */
-const PROJECT: Place = { route: "Projects → (the project)", screen: "Board", tabs: OWNER_TABS.Board, sections: [], closed: true };
-/** BOS-3680: what "Edit settings" on a project's row opens: the project's fields and the GitHub watcher's, with no headings of their own. */
-const ROW_FORM: Place = { route: "Projects → Edit settings", screen: "Projects", tabs: [], sections: [], closed: true };
+const PROJECT: Place = { route: "Projects → (the project)", screen: "Board", tabs: OWNER_TABS.Board, sectionKeys: [], closed: true };
+/** BOS-3680: what "Edit settings" on a project's row opens: the project's fields, the GitHub watcher and any listed panel (such as Cost correction, BOS-3719). */
+const ROW_FORM: Place = { route: "Projects → Edit settings", screen: "Projects", tabs: [], sectionKeys: ["Projects → Edit settings"], closed: true };
 const BOARD_TAB_SCREEN: Record<string, OwnerScreen> = { Kanban: "Board", Config: "Config" };
 function tab(parent: Place, name: string): Place {
   const screen = parent === PROJECT ? BOARD_TAB_SCREEN[name] ?? null : isScreen(name) ? name : null;
-  return { route: `${parent.route} → ${name}`, screen, tabs: [], sections: sectionsOf([name]) };
+  return { route: `${parent.route} → ${name}`, screen, tabs: [], sectionKeys: [name], ...(parent === PROJECT ? { closed: true } : {}) };
 }
 
 /**
@@ -51,7 +51,21 @@ const SERVER_AND_RUNNER: Place = {
   route: `Settings → ${SERVER_GROUP}`,
   screen: "Server and runner",
   tabs: OWNER_TABS.Settings.filter((t) => ["Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy"].includes(t)),
-  sections: sectionsOf(["Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy"]),
+  sectionKeys: ["Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy"],
+};
+
+/**
+ * "Company" is the heading of the last group on the Settings menu, with one page under it, "Purpose and toggles"
+ * (BOS-3256; `SETTINGS_GROUPS` in pages/Settings.tsx, and pages/settings/Purpose.tsx names itself with the group
+ * and the page). Like "Server and runner" it is a group, not a page, and the website guides write the path with
+ * it (BOS-3760). It is not in PLACES: "Company" alone is too common a word to start a path from.
+ */
+const COMPANY_GROUP = "Company";
+const COMPANY: Place = {
+  route: `Settings → ${COMPANY_GROUP}`,
+  screen: null,
+  tabs: OWNER_TABS.Settings.filter((t) => t === "Purpose and toggles"),
+  sectionKeys: ["Purpose and toggles"],
 };
 
 /** Every place a step can name, by its normalised name: the side menu, Setup, and the tabs of Settings and a project. */
@@ -111,12 +125,12 @@ const ARROW = /\s*(?:→|->|⟶|»|\s>\s)\s*/;
 const bare = (s: string) =>
   s.replace(/[*"“”`]/g, "").replace(/^\s*(?:the|a|your)\s+/i, "").replace(/\s+(?:tab|page|screen|section|menu|button)\s*$/i, "").trim();
 /** The longest run of words at the start (or end) of `s` that names a place, button or field, up to 8 words. */
-function knownRun(s: string, fromEnd: boolean): string | null {
+function knownRun(s: string, fromEnd: boolean, sectionNames: ReadonlySet<string> = SECTION_NAMES): string | null {
   const words = bare(s).split(/\s+/).filter(Boolean);
   for (let k = Math.min(8, words.length); k > 0; k--) {
     const run = (fromEnd ? words.slice(-k) : words.slice(0, k)).join(" ");
     const n = norm(run);
-    if (PLACES.has(n) || screensOf(n) || SECTION_NAMES.has(n)) return run;
+    if (PLACES.has(n) || screensOf(n) || sectionNames.has(n)) return run;
   }
   return null;
 }
@@ -128,11 +142,12 @@ const sentences = (prose: string) => [...prose.matchAll(/(?:[^.;!?\n]|[.!?](?!\s
  * R8: follow each path a step gives ("Settings → Secrets", "Projects → Development → Config") from the place before
  * it, and refuse a part that isn't there. A part that is a button or field ends the path and must be on its screen.
  */
-function walkPaths(prose: string, problems: string[], projects?: readonly string[]): PlaceHit[] {
+function walkPaths(prose: string, problems: string[], projects?: readonly string[], sections: Record<string, readonly string[]> = OWNER_SECTIONS): PlaceHit[] {
+  const sectionNames = sections === OWNER_SECTIONS ? SECTION_NAMES : new Set(sectionsOf(Object.keys(sections), sections).map(norm));
   const hits: PlaceHit[] = [];
   for (const s of sentences(prose)) {
-    for (const chain of chainsIn(s.text)) {
-      const place = walk(chain.parts, problems, projects);
+    for (const chain of chainsIn(s.text, sectionNames)) {
+      const place = walk(chain.parts, problems, projects, sections);
       if (place !== undefined) hits.push({ at: s.at + chain.end, place });
     }
   }
@@ -147,7 +162,7 @@ const BREAK = /[,;:(]|\s(?:and|then)\s/;
  * ("Open Settings → Server and runner → Updates: it shows…, Settings → Reviews should…"): a part with a
  * comma, colon or "and" in it that isn't itself a name ends one path, and the name at its end starts the next.
  */
-function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
+function chainsIn(text: string, sectionNames: ReadonlySet<string> = SECTION_NAMES): Array<{ parts: string[]; end: number }> {
   const segs: Array<{ text: string; at: number }> = [];
   let from = 0;
   for (const m of text.matchAll(new RegExp(ARROW.source, "g"))) {
@@ -159,7 +174,7 @@ function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
   const out: Array<{ parts: string[]; end: number }> = [];
   let cur: string[] | null = null;
   const startAt = (seg: string) => {
-    const first = knownRun(seg, true);
+    const first = knownRun(seg, true, sectionNames);
     return first ? [first] : null;
   };
   cur = startAt(segs[0]!.text);
@@ -173,7 +188,7 @@ function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
       cur?.push(whole);
       continue;
     }
-    if (cur) out.push({ parts: [...cur, knownRun(seg.text, false) ?? bare(seg.text.split(BREAK)[0]!)], end: seg.at });
+    if (cur) out.push({ parts: [...cur, knownRun(seg.text, false, sectionNames) ?? bare(seg.text.split(BREAK)[0]!)], end: seg.at });
     cur = last ? null : startAt(seg.text);
   }
   return out;
@@ -183,7 +198,7 @@ function chainsIn(text: string): Array<{ parts: string[]; end: number }> {
 const REVIEW_KIND = /^(reviews for )?(?:security|infra|infrastructure|adversarial|code)(?: review(?:er)?)?$/;
 
 /** Follow one path from its first part; the place it reaches, null after a refusal, or undefined if it starts nowhere known. */
-function walk(parts: string[], problems: string[], projects?: readonly string[]): Place | null | undefined {
+function walk(parts: string[], problems: string[], projects?: readonly string[], sections: Record<string, readonly string[]> = OWNER_SECTIONS): Place | null | undefined {
   const start = PLACES.get(norm(parts[0]!));
   if (!start) return undefined;
   let at: Place = start;
@@ -202,6 +217,7 @@ function walk(parts: string[], problems: string[], projects?: readonly string[])
     const child = at.tabs.find((t) => norm(t) === n) ?? at.tabs.find((t) => norm(t).startsWith(`${n} `));
     if (child) { at = tab(at, child); continue; }
     if (at.route === "Settings" && (n === norm(SERVER_GROUP) || norm(SERVER_GROUP).startsWith(`${n} `))) { at = SERVER_AND_RUNNER; continue; }
+    if (at.route === "Settings" && n === norm(COMPANY_GROUP)) { at = COMPANY; continue; }
     if (at.projects) {
       // BOS-3680: with the company's project names given, a part is a project only if it is one (a made-up name is
       // refused below, like any other unknown word). "Edit settings" opens the row's form. Without names (a caller that
@@ -224,8 +240,9 @@ function walk(parts: string[], problems: string[], projects?: readonly string[])
     if (!screens) {
       // A listed section heading: the path goes on from the same place. Where the place lists its pages, any other
       // word is not a page there (BOS-1649). Other places have no list, so their unknown words pass.
-      if ((!at.sections?.length && !at.closed) || at.sections?.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
-      const there = [...pagesOf(at), ...(at.projects && projects?.length ? [`a project (${projects.join(", ")})`] : [])].join(", ") || "only its buttons and fields";
+      const secs = at.sectionKeys ? sectionsOf(at.sectionKeys, sections) : undefined;
+      if ((!secs?.length && !at.closed) || secs?.some((s) => norm(s) === n || norm(s).startsWith(`${n} `) || n.startsWith(`${norm(s)} `))) continue;
+      const there = [...pagesOf(at, sections), ...(at.projects && projects?.length ? [`a project (${projects.join(", ")})`] : [])].join(", ") || "only its buttons and fields";
       problems.push(`sends the owner to ${at.route} → ${raw}, but there is no "${raw}" under ${at.route}. What is there: ${there}. Give a path the app shows`);
       return null;
     }
@@ -236,6 +253,17 @@ function walk(parts: string[], problems: string[], projects?: readonly string[])
     break; // A button or field ends the path.
   }
   return at;
+}
+
+/**
+ * What is wrong with the menu paths in a text (a path that ends at a page the app lacks), one refusal each; empty when every path walks
+ * to a real place. Only the paths: a button or field named without one is not read. The website guides' paths are
+ * checked with this (BOS-3760).
+ */
+export function menuPathProblems(prose: string): string[] {
+  const problems: string[] = [];
+  walkPaths(prose, problems);
+  return problems;
 }
 
 /** Whether the text has a "Settings → …" path that walks to a real page, tab or heading (R17 counts only such a path as a how-to, BOS-1649). */
@@ -423,11 +451,12 @@ export type Pressed = { label: string; at: number };
  * options and keys are left out). Returns the problems for each rule, and the screen the step ends on, which R7
  * uses to list the right buttons.
  */
-export function screenFindings(prose: string, pressed: Pressed[], projects?: readonly string[]): ScreenFindings {
+export function screenFindings(prose: string, pressed: Pressed[], projects?: readonly string[], sections: Record<string, readonly string[]> = OWNER_SECTIONS): ScreenFindings {
+  if (sections !== OWNER_SECTIONS) return readScreens(prose, pressed, projects, sections);
   const key = `${JSON.stringify(pressed)}\u0000${JSON.stringify(projects ?? null)}\u0000${prose}`;
   let found = findingsCache.get(key);
   if (!found) {
-    found = readScreens(prose, pressed, projects);
+    found = readScreens(prose, pressed, projects, sections);
     if (findingsCache.size >= FINDINGS_CACHE_MAX) findingsCache.clear();
     findingsCache.set(key, found);
   }
@@ -443,10 +472,10 @@ type ScreenFindings = { r8: string[]; r13: string[]; screen: OwnerScreen | null 
 const findingsCache = new Map<string, ScreenFindings>();
 const FINDINGS_CACHE_MAX = 500;
 
-function readScreens(prose: string, pressed: Pressed[], projects?: readonly string[]): ScreenFindings {
+function readScreens(prose: string, pressed: Pressed[], projects?: readonly string[], sections: Record<string, readonly string[]> = OWNER_SECTIONS): ScreenFindings {
   const r8: string[] = [];
   const r13: string[] = [];
-  const paths = walkPaths(prose, r8, projects);
+  const paths = walkPaths(prose, r8, projects, sections);
   // Split once: each field and place below used to split the whole text again (BOS-2124).
   const sents = sentences(prose);
   const pathSpans = sents.filter((s) => ARROW.test(s.text)).map((s): [number, number] => [s.at, s.at + s.text.length]);

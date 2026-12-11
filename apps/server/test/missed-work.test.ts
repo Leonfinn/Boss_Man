@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, desc, eq, like } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
@@ -81,7 +81,9 @@ describe("missed-work sweep (R82)", () => {
     const d = await ctx.decisions.raise({ companyId: ctx.company.id, agentId: ctx.worker.id, question: "Which one?", options: ["A"], recommended: "A" });
     await ctx.db.insert(ticketDependencies).values({ blockedTicketId: waitsOnDecision, blockerDecisionId: d.id });
     await ctx.forgotten("In review", { systemState: "review" });
-    await ctx.forgotten("Plan not approved", { planFirst: true });
+    // BOS-4008: a plan-first ticket is awaiting plan approval only while an open plan card exists.
+    const planAwaiting = await ctx.forgotten("Plan awaiting approval", { planFirst: true, plan: "Draft plan" });
+    await ctx.db.insert(decisions).values({ companyId: ctx.company.id, kind: "approval", question: "Approve plan?", options: ["Approve plan", "Keep planning"], recommendedOption: "Approve plan", tier: "owner", status: "open", context: { type: "permission", plan: true, ticketId: planAwaiting, runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID() } });
     await ctx.forgotten("Nobody's", { assigneeAgentId: null });
 
     expect(await ctx.sweeps.run()).toMatchObject({ missedWork: { woken: 0, gaveUp: 0 } });

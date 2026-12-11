@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { OWNER_SECTIONS } from "@boss-man/shared";
 import { checkAsk } from "../src/services/decisions.js";
 import { hasWalkingSettingsPath, walkingMenuRoot } from "../src/services/owner-screens.js";
 import { THIS_HOST_POINTER, lintOwnerSteps } from "../src/services/steps.js";
@@ -199,25 +200,37 @@ describe("R8: a path part must exist (BOS-1649)", () => {
       expect(r8([s]), s).toEqual([]);
   });
 
+  it("passes the Settings menu's Company group and its one page, and still refuses a made-up page under it (BOS-3760)", () => {
+    // pages/Settings.tsx lists "Company" as the last group, holding "Purpose and toggles" (BOS-3256); the website guides write it so.
+    expect(r8(["Open Settings → Company → Purpose and toggles and pick a purpose."])).toEqual([]);
+    expect(r8(["Open Settings → Company."])).toEqual([]);
+    const [f] = r8(["Open Settings → Company → Facts nobody gave."]);
+    expect(f?.problem).toContain('no "Facts nobody gave" under Settings → Company');
+  });
+
   it("does not hold a menu item without a page list to unknown words", () => {
     expect(r8(["Open Dashboard → Overview."])).toEqual([]);
   });
 });
 
 // BOS-3680: on 5 Dec a card sent the owner to "Projects → Edit settings (on the Development row) → Cost correction", a panel
-// that isn't in the app. Anything unknown under Projects was taken as a project's name, the bracketed remark ended the
-// path before "Cost correction" was read, and a project page had no list of what it holds. Each refusal below failed
-// (the step passed) on the code before this change.
+// that wasn't on the live server yet (BOS-3719 later landed it). Anything unknown under Projects was taken as a project's
+// name, the bracketed remark ended the path before the panel name was read, and a project page or row form had no closed
+// list of what it holds. Each refusal below failed (the step passed) on the code before this change.
 describe("R8: Projects paths name real projects and real panels (BOS-3680)", () => {
   const projects = ["Development", "Boss Man Docs"];
-  const r8p = (s: string, names: readonly string[] | null = projects) => lintOwnerSteps([s], { ...(names ? { projects: names } : {}) }).refuse.filter((f) => f.rule === "R8");
+  const r8p = (s: string, names: readonly string[] | null = projects, sections?: Record<string, readonly string[]>) =>
+    lintOwnerSteps([s], { ...(names ? { projects: names } : {}), ...(sections ? { sections } : {}) }).refuse.filter((f) => f.rule === "R8");
 
-  it("refuses the 5 Dec card's panel, with and without the project names", () => {
+  it("refuses the 5 Dec card's panel while the list lacks 'Cost correction', and passes once it is added", () => {
     const s = "Open Projects → Edit settings (on the Development row) → Cost correction and set it to 5.";
+    const withoutCostCorrection = { ...OWNER_SECTIONS, "Projects → Edit settings": [] };
     for (const names of [projects, null]) {
-      const [f, ...more] = r8p(s, names);
+      const [f, ...more] = r8p(s, names, withoutCostCorrection);
       expect(more).toEqual([]);
       expect(f?.problem).toContain('there is no "Cost correction" under Projects → Edit settings');
+      // BOS-3719 landed "Cost correction" on the Projects row form, so with the live list it passes.
+      expect(r8p(s, names)).toEqual([]);
     }
   });
 
@@ -241,21 +254,24 @@ describe("R8: Projects paths name real projects and real panels (BOS-3680)", () 
       "Open Projects → Check now.",
       "Open Projects → Edit settings and set Git repo to example.com/acme/app.",
       "Open Projects → Edit settings (on the Development row) → Default branch and set it to main.",
+      "Open Projects → Edit settings (on the Development row) → Cost correction.",
     ])
       expect(r8p(s), s).toEqual([]);
   });
 
-  it("refuses a panel that is on neither the project page nor its tab", () => {
+  it("refuses a panel that is on neither the project page, its tab nor the row form", () => {
     for (const s of [
       "Open Projects → Development → Cost correction.",
       "Open Projects → Development → Config → Cost correction.",
+      "Open Projects → Development → Kanban → Cost correction.",
       "Open Projects → Development → Project brief.",
       "Open Projects → Cost correction.",
-      "Open Projects → Edit settings → Cost correction.",
+      "Open Projects → Edit settings → Phantom panel.",
+      "Open Projects → Edit settings (on the Development row) → Phantom panel.",
     ]) {
       const [f, ...more] = r8p(s);
       expect(more, s).toEqual([]);
-      expect(f?.problem, s).toMatch(/there is no "Cost correction"|there is no "Project brief"/);
+      expect(f?.problem, s).toMatch(/there is no "Cost correction"|there is no "Project brief"|there is no "Phantom panel"/);
     }
   });
 

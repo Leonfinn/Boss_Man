@@ -164,7 +164,7 @@ function Detail({ secret, onChanged }: { secret: Secret; onChanged: () => void }
         {log.data && <UseSummaryView summary={log.data.summary} />}
         <p className="label">Recent use</p>
         {log.data?.entries.length ? (
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Recent use of secrets">
             <table>
               <thead>
                 <tr>
@@ -205,7 +205,7 @@ export function Secrets({ companies, companyId, onChanged }: { companies: Compan
     <>
       <header className="page-head">
         <div>
-          <h1>Secrets</h1>
+          <h2>Secrets</h2>
           <p className="sub">Every stored credential, who gets it, and when it was used. Values are encrypted and never shown.</p>
         </div>
       </header>

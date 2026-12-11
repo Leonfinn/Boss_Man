@@ -105,6 +105,11 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
 };
 
 export class MergeTrain {
@@ -125,7 +130,7 @@ export class MergeTrain {
   private seed: { order: string[]; until: number } | null = null;
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
-  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number }) {}
+  constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number; spare?: () => number }) {}
 
   private now() {
     return (this.opts.now ?? Date.now)();
@@ -248,6 +253,7 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
     };
   }
 
@@ -261,7 +267,18 @@ export class MergeTrain {
    * empty seat. A merge-line fix (priority 0, not head-only) is never held by the cap.
    */
   private capHolds(): boolean {
+    // BOS-3940: a free check slot with no queued check to take it is capacity going to waste (7 Dec 10:00: two members waited
+    // on GitHub, three tickets waited for a seat, most slots idle). Each such slot lets one more member be unproven; the caller
+    // reads it again on every poll.
+    // BOS-4013: the spare count already leaves out every running and queued check, members' own included, so it is not added to
+    // the unproven count (which holds those same members: 4 unproven with 3 running was 4 < 2 + 2, a held seat beside an idle
+    // slot, 8 times over 5 minutes on 7-8 Dec). Past the cap, a ticket is seated while an idle slot is left unclaimed: a member
+    // still preparing has no check job yet, so the spare count doesn't know it, but it will take one of those slots. That also
+    // stops one admit pass, which reads spare once, from seating more tickets than there are idle slots.
     if (this.unproven() < Math.max(1, this.opts.unprovenCap?.() ?? TRAIN_UNPROVEN_CAP)) return false;
+    const spare = Math.max(0, Math.floor(this.opts.spare?.() ?? 0));
+    const claimed = this.members.filter((m) => m.status === "preparing").length;
+    if (spare > claimed) return false;
     return ![...this.waiting.values()].some((w) => w.priority === 0 && !w.headOnly);
   }
 
@@ -519,6 +536,11 @@ export class MergeTrain {
     return this.members.length + this.waiting.size;
   }
 
+  /** BOS-4010: true while this ticket has joined and waits for a seat (not seated, not left). */
+  isWaiting(ticketId: string): boolean {
+    return this.waiting.has(ticketId);
+  }
+
   /** Seated tickets, head first (BOS-1504: the check queue serves their merge jobs in this order). */
   seatedIds(): string[] {
     return this.members.map((m) => m.ticketId);
@@ -546,6 +568,14 @@ const seatCounts = new Map<string, number>();
 // lost on restart, harmless because every landing's trainFor() call sets it again from the merge_train_unproven_cap setting (BOS-3859).
 const unprovenCaps = new Map<string, number>();
 
+// lost on restart, harmless because a landing waiting for a seat sets it again on every poll (BOS-3940), and without it the cap holds as before.
+const spares = new Map<string, number>();
+
+/** BOS-3940: free check slots with nothing queued to use them, for the project's train (see MergeTrain's `spare`). */
+export function setTrainSpare(projectId: string, n: number) {
+  spares.set(projectId, Math.max(0, n));
+}
+
 /**
  * BOS-1803: the tier a wait ranks at: background lane (2) once it has waited `ageMs` ranks as ordinary (1); `ageMs` <= 0 never
  * ages. Here (pure) so the train and the check queue rank the same way; the setting lives beside checkPriority in check-gate.ts.
@@ -569,7 +599,7 @@ export function trainFor(projectId: string, seats: number, laneAgeMs?: number, u
   if (laneAgeMs !== undefined) setTrainLaneAge(laneAgeMs);
   const had = trains.get(projectId);
   if (had) return { train: had, created: false };
-  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge, unprovenCap: () => unprovenCaps.get(projectId) ?? TRAIN_UNPROVEN_CAP });
+  const train = new MergeTrain({ seats: () => seatCounts.get(projectId) ?? 1, laneAgeMs: () => laneAge, unprovenCap: () => unprovenCaps.get(projectId) ?? TRAIN_UNPROVEN_CAP, spare: () => spares.get(projectId) ?? 0 });
   trains.set(projectId, train);
   return { train, created: true };
 }
@@ -591,6 +621,16 @@ export function retierWaiting(projectId: string, ticketId: string, priority: num
 export function trainView(projectId: string): { seated: string[]; waiting: string[]; withheld: (ticketId: string) => boolean } | null {
   const train = trains.get(projectId);
   return train ? { seated: train.seatedIds(), waiting: train.queue(), withheld: (id) => train.withheld(id) } : null;
+}
+
+/**
+ * BOS-4010: true while the ticket's landing waits for a seat in any project's train on this server. Such a merge holds no check
+ * slot (its check starts once it is seated), so the restart cap after a server start must not count it: on 8 Dec restarted
+ * merges sat 2 to 2.5 hours in this wait, each holding one of the 4 restart places, while later approvals passed the held ones.
+ */
+export function waitingForSeat(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.isWaiting(ticketId)) return true;
+  return false;
 }
 
 /** BOS-1515: the train's facts (seats, who waits, held-alone clashes, stall clocks); null when this server has no train for it. */
@@ -623,6 +663,7 @@ export function resetTrains() {
   trains.clear();
   seatCounts.clear();
   unprovenCaps.clear();
+  spares.clear();
   mainGens.clear();
   laneAge = 0;
 }

@@ -56,7 +56,10 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
         <ul>
           {ready.map((i) => (
             <li key={i.id}>
-              <span>✓ {i.label}</span>
+              <span>
+                <span aria-hidden="true">✓</span>
+                <span className="sr-only">Ready:</span> {i.label}
+              </span>
             </li>
           ))}
         </ul>
@@ -68,8 +71,12 @@ export function BeforeStep({ items, onFix }: { items: ChecklistItem[]; onFix: (s
         <ul>
           {missing.map((i) => (
             <li key={i.id}>
-              <span>○ {i.label}</span>
-              <button type="button" className="btn" onClick={() => onFix(i.id)}>
+              <span>
+                <span aria-hidden="true">○</span>
+                <span className="sr-only">Still needed:</span> {i.label}
+              </span>
+              {/* The name starts with the visible words (label in name, WCAG 2.5.3) and says which item, so three missing items aren't three identical buttons. */}
+              <button type="button" className="btn" aria-label={`Fix this: ${i.label}`} onClick={() => onFix(i.id)}>
                 Fix this
               </button>
             </li>
@@ -379,7 +386,8 @@ function TokenHelp({ projects }: { projects: Project[] }) {
       <summary style={{ cursor: "pointer", color: "var(--link)" }}>How do I get a token?</summary>
       {(both || hosts.has("github")) && (
         <section aria-label="GitHub token steps">
-          <h4 style={{ margin: "8px 0 4px" }}>GitHub (fine-grained personal access token)</h4>
+          {/* h2: the step's only heading above this is the h1, so an h4 skips levels (axe heading-order). 1em keeps the old h4 size. */}
+          <h2 style={{ margin: "8px 0 4px", fontSize: "1em" }}>GitHub (fine-grained personal access token)</h2>
           <ol style={{ margin: 0, paddingLeft: 20 }}>
             <li>GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token.</li>
             <li>Name it (e.g. boss-man) and pick an expiry. 90 days is a sensible default.</li>
@@ -394,7 +402,7 @@ function TokenHelp({ projects }: { projects: Project[] }) {
       )}
       {(both || hosts.has("gitea")) && (
         <section aria-label="Gitea token steps">
-          <h4 style={{ margin: "8px 0 4px" }}>Gitea (self-hosted, e.g. http://192.0.2.10:3003)</h4>
+          <h2 style={{ margin: "8px 0 4px", fontSize: "1em" }}>Gitea (self-hosted, e.g. http://192.0.2.10:3003)</h2>
           <ol style={{ margin: 0, paddingLeft: 20 }}>
             <li>Gitea → Settings → Applications → Generate New Token.</li>
             <li>Name it and set the repository scope to Read and Write (<span className="mono">write:repository</span>).</li>

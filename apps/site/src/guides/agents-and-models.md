@@ -1,6 +1,7 @@
 ---
 title: Agents and models
-description: Choose an agent program, add an AI account, hire an agent, and pick its model and thinking level.
+seoTitle: Choose a model for each AI agent: Claude, Codex, OpenCode
+description: Pick Claude Code, Codex or OpenCode per agent, use a plan or API key, and handle plan limits.
 group: Set it up your way
 order: 5
 lead: Each agent runs one of four agent programs, with a model and a thinking level you choose. This guide covers the AI accounts you can use and how to set each agent up.
@@ -12,21 +13,21 @@ lead: Each agent runs one of four agent programs, with a model and a thinking le
 
 | Agent program | Accounts it can use |
 |---|---|
-| Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, an LLM gateway such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
+| Claude Code | a Claude Pro or Max plan (with a setup-token), an Anthropic API key, a service that passes your requests on to Claude, such as OpenRouter, Amazon Bedrock or Microsoft Foundry |
 | Codex | an OpenAI API key, or a ChatGPT plan |
 | OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, an Ollama Cloud or Synthetic plan, or another OpenAI-compatible service |
 | Antigravity (Google) | a Google AI subscription only, signed in on the runner (see [Google AI subscription](#google-ai-subscription-antigravity)) |
 
-**Another OpenAI-compatible service.** OpenCode can use any service that speaks the OpenAI API. Add it under **Settings > Secrets** with the kind **Other**, named `OPENCODE_CONFIG_CONTENT`, whose value describes the service. **Settings > Funding > What the provider controls** shows an example for Ollama on your own machine. (Unverified: this route was not tried end to end for this guide, and the runner's network guard may refuse a service on your home network.)
+**Another OpenAI-compatible service.** OpenCode can use any service that speaks the OpenAI API. Add it under **Settings → Secrets** with the kind **Other**, named `OPENCODE_CONFIG_CONTENT`, whose value describes the service. **Settings → Funding → What the provider controls** shows an example for Ollama on your own machine. (Unverified: this route was not tried end to end for this guide, and the runner's network guard may refuse a service on your home network.)
 
 Through OpenRouter, Claude Code can be pointed at models that are not Claude. Boss Man marks those "(not Claude: may not work)".
 
 ## Add an account
 
-1. Open **Settings > Secrets**.
+1. Open **Settings → Secrets**.
 2. Under **Add**, choose the kind: **Claude setup-token**, **Anthropic API key**, **OpenAI API key**, **OpenRouter API key**, **Ollama Cloud API key** or **Synthetic API key**.
 3. Paste the value and save. Boss Man encrypts it and never shows it again.
-4. Add a funding source under **Settings > Funding** for it, so Boss Man can track what each agent spends.
+4. Add a funding source under **Settings → Funding** for it, so Boss Man can track what each agent spends.
 
 For a Claude plan, run `claude setup-token` on your own computer and paste the token it prints. [Connect a Claude account](/guides/connect-a-claude-account) walks through it step by step, and helps you choose between a plan and an API key. For limits and where to see spend, see [What agents cost](/guides/what-agents-cost).
 
@@ -34,9 +35,9 @@ For a Claude plan, run `claude setup-token` on your own computer and paste the t
 
 ## When a plan is nearly used up
 
-A plan (Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI) has a usage allowance. Boss Man calls the pause near the end of it the quota hold. An API key has no hold: its runs just start.
+A plan (Claude, ChatGPT, Ollama Cloud, Synthetic or Google AI) has a usage allowance. Near the end of it, Boss Man pauses routine work: this is the pause. An API key has no pause: its runs just start.
 
-Each plan's card on **Settings > Funding** has the hold settings, under **When the subscription is nearly used up**:
+Each plan's card on **Settings → Funding** has the hold settings, under **When the subscription is nearly used up**:
 
 - **Hold routine work at**: a percentage from 80 to 100. The default is 95. At this level Boss Man pauses routine work on the plan and tells you. Chats and reviews keep running.
 - **I have extra usage** (on a Synthetic plan, **I have top-up credit**): what happens once the plan is at the hold level.
@@ -52,14 +53,14 @@ In the choices below, urgent work means tickets marked **Priority 1**.
 
 Chats and reviews always carry on. Use the default if the account has no extra usage or top-up credit. Boss Man can't see your extra-usage balance, so set a spending limit in your Claude account.
 
-Agents on Synthetic's Infinite mode (`infinite:` models) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
+Agents on Synthetic's unlimited models (their names start `infinite:`) are never held, because those runs don't spend the plan's credits. Another agent on the same plan with a normal model is still held.
 
 ## Several Claude plans
 
 If you have more than one Claude plan, Boss Man can move new runs between them.
 
-1. Add each plan's setup-token under **Settings > Secrets** (kind **Claude setup-token**).
-2. On **Settings > Funding**, add a funding source for each plan with the kind **Subscription (setup-token)** and the provider **Anthropic**.
+1. Add each plan's setup-token under **Settings → Secrets** (kind **Claude setup-token**).
+2. On **Settings → Funding**, add a funding source for each plan with the kind **Subscription (setup-token)** and the provider **Anthropic**.
 3. On each plan's card, under **Switch between Claude accounts**, set **Order** (1 is used first) and choose its token under **Login for this account**. Save.
 
 Each new run then goes to:
@@ -78,7 +79,7 @@ Synthetic (synthetic.new) is a model provider for OpenCode agents. Add its key a
 
 The Funding page shows how much of the plan's weekly credits are used. Credits come back 2% at a time. Boss Man reads this at most every 5 minutes. You get a notification at 60%, 80% and 92% used.
 
-The quota hold works as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). If your Synthetic account has paid top-up credit, Synthetic spends it once the weekly credits are used. Choose what happens then under **I have top-up credit** on the plan's card. With **Keep all work running on top-up credit**, you get one notification a week when work starts drawing on top-up credit.
+The pause works as in [When a plan is nearly used up](#when-a-plan-is-nearly-used-up). If your Synthetic account has paid top-up credit, Synthetic spends it once the weekly credits are used. Choose what happens then under **I have top-up credit** on the plan's card. With **Keep all work running on top-up credit**, you get one notification a week when work starts drawing on top-up credit.
 
 Synthetic doesn't tell Boss Man the top-up balance, so Boss Man can't show it or stop before it runs out. Check it at synthetic.new. When it runs out, Synthetic refuses the runs.
 
@@ -86,7 +87,7 @@ Synthetic doesn't tell Boss Man the top-up balance, so Boss Man can't show it or
 
 Agents can run on your Google AI subscription through Google's own Antigravity tool, `agy`. Google's terms allow a subscription to be used only this way: Google's unmodified tool, signed in by you, on your runner. So a Google subscription works only with the agent program **Antigravity (Google)**, and that program works only with a Google subscription.
 
-1. Open **Settings > Funding** and add a funding source with the kind **Subscription** and the provider **Google**. Nothing goes in **Settings > Secrets**.
+1. Open **Settings → Funding** and add a funding source with the kind **Subscription** and the provider **Google**. Nothing goes in **Settings → Secrets**.
 2. On the subscription's card, press **Sign in to Google**. The first time, the runner downloads Google's tool, which takes about a minute.
 3. Open **Google's sign-in page** from the card, on any device, and sign in with your personal Google Account.
 4. Paste the code Google shows into **Code from Google** and press **Send code**. The card then says **Signed in on the runner**.

@@ -1,11 +1,12 @@
 ---
 path: /claude-code-agent-team
 title: Run a team of Claude Code agents from a self-hosted board
+seoTitle: Run a team of Claude Code agents from a board
 navTitle: A team of Claude Code agents
 description: Boss Man is free, self-hosted AI agent orchestration. Claude Code, Codex and OpenCode agents take tasks from a kanban board and ask you on one page.
 group: Questions
 order: 17
-lead: Boss Man lets you run a team of Claude Code agents from a self-hosted board. You write tasks on a kanban board on your own Linux machine. Agents pick them up, work side by side, review each other's work and send their questions to one Decisions page.
+lead: Boss Man lets you run a team of Claude Code agents from a self-hosted board. You write tasks on a kanban board (a board of cards in columns, one column for each stage of the work) on your own Linux machine. Agents pick them up, work side by side, review each other's work and send their questions to one Decisions page.
 ---
 
 It is free and open source, and there is no hosted version. To try it, start with [Install Boss Man](/guides/install-boss-man).
@@ -14,7 +15,7 @@ It is free and open source, and there is no hosted version. To try it, start wit
 
 One Claude Code session in a terminal works well. With four or five, you are the one who keeps track: which session has which job, which one is waiting for you, and which finished work you have not yet checked.
 
-Boss Man does that tracking for you. It is self-hosted AI agent orchestration: one web page on your own machine that holds the work, the agents and their questions.
+Boss Man does that tracking for you. It is self-hosted AI agent orchestration, which means a way to run a team of AI agents from one web page on your own machine. That page holds the work, the agents and their questions.
 
 - **Every task is a card on a board.** You see who has it and how far it has got.
 - **Agents work at the same time.** With the default settings, up to 6 agents run at once. In a code project, each task gets its own copy of the code, so agents do not get in each other's way.
