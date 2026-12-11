@@ -1004,4 +1004,126 @@ exec 8<&-
 [ "$rc" -eq 0 ] || fail "no helper file: rc $rc: $(cat "$t/out")"
 grep -q "^check-quick: all steps passed" "$t/out" || fail "no helper file: no pass line: $(cat "$t/out")"
 
+# BOS-4207: queued pre-review checks (BOSSMAN_MERGE_CHECK=1 and BOSSMAN_PRE_REVIEW_CHECK=1) touching apps/web or
+# packages/shared skip the blanket whole_repo_browser sweep (with a SKIP line naming the merge gate and GitHub CI),
+# while still running non-browser path-reading whole-repo tests and any browser tests added/changed by the branch
+# (or picked by related/near/removed-string steps) AFTER building apps/web once. Real merge-gate checks and explicit
+# CHECK_QUICK_WHOLE_REPO=1 runs still run the full apps/web browser whole-repo set unchanged.
+repo="$t/prb"; mkdir -p "$repo/scripts"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$repo/scripts/"
+cp "$t/repo/scripts/check-shell.sh" "$repo/scripts/"
+g init -q -b main; echo a >"$repo/README"
+wr apps/web/src/lib/format.ts 'export const fmt = (x: string) => x;'
+wr apps/web/src/lib/once-only-web.ts 'export const w = 1;'
+wr apps/web/src/Box.tsx 'export const Box = () => <input aria-label="Old browser button label" />;'
+wr apps/web/test/scan.ts 'import { readdirSync } from "node:fs"; export const SRC = new URL("..", import.meta.url); readdirSync(SRC);'
+wr apps/web/test/inventory.test.ts 'import { SRC } from "./scan"; it("x", () => SRC);'
+wr apps/web/test/shell-layout.test.ts 'import { launch } from "./real-page"; await launch();'
+wr apps/web/test/css-render.test.tsx 'import { readFileSync } from "node:fs"; const css = readFileSync(new URL("../src/styles.css", import.meta.url)); // chromium'
+wr apps/web/test/zz-twice-browser.test.ts 'import { w } from "../src/lib/once-only-web"; import { launch } from "./real-page"; await launch(); it("x", () => w);'
+wr apps/web/test/removed-browser.test.tsx 'import { launch } from "./real-page"; await launch(); it("x", () => "Old browser button label");'
+wr apps/server/test/reads-web.test.ts 'import { readFileSync } from "node:fs"; const WEB = new URL("../../web/src/", import.meta.url); readFileSync(WEB);'
+wr packages/shared/src/other.ts 'export const other = 1;'
+g add -A; g commit -q -m "pre-review browser fixtures"; g update-ref refs/remotes/origin/main HEAD
+
+# 1. Pre-review check touching apps/web source (no browser test selected): skips all 4 blanket browser tests
+#    (including css-render.test.tsx, which also matches whole_repo_read + whole_repo_locate), prints SKIP naming
+#    the merge gate and GitHub CI, still runs non-browser inventory.test.ts and server's reads-web.test.ts, and builds web once.
+g checkout -q -B prb-web origin/main; commit apps/web/src/lib/format.ts
+run 0 "pre-review web change skips blanket browser sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo browser tests (apps/web, 4 files): skipped on a pre-review check, the merge gate and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review web: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "pre-review web keeps non-browser whole-repo test"
+logged "pnpm --filter @boss-man/server exec vitest run test/reads-web.test.ts" "pre-review web keeps cross-package server test"
+notlogged "shell-layout.test.ts" "pre-review web skips real-page browser test"
+notlogged "css-render.test.tsx" "pre-review web skips path-reading browser test"
+notlogged "zz-twice-browser.test.ts" "pre-review web skips unrelated browser test"
+notlogged "removed-browser.test.tsx" "pre-review web skips other unrelated browser test"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "pre-review web: web built not exactly once: $(cat "$LOG")"
+
+# 2. Real merge-gate check (no BOSSMAN_PRE_REVIEW_CHECK) and explicit CHECK_QUICK_WHOLE_REPO=1 keep running all 4 browser tests.
+run 0 "merge gate keeps full browser sweep" env BOSSMAN_MERGE_CHECK=1
+! grep -q "SKIP  whole-repo browser tests" "$t/out" || fail "merge gate printed browser SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/css-render.test.tsx test/inventory.test.ts test/removed-browser.test.tsx test/shell-layout.test.ts test/zz-twice-browser.test.ts" "merge gate runs full browser set"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "merge gate: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/css-render.test.tsx" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "merge gate: web build must precede browser tests: $(cat "$LOG")"
+
+run 0 "pre-review with CHECK_QUICK_WHOLE_REPO=1 runs full browser sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo browser tests" "$t/out" || fail "CHECK_QUICK_WHOLE_REPO=1 printed browser SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/css-render.test.tsx test/inventory.test.ts test/removed-browser.test.tsx test/shell-layout.test.ts test/zz-twice-browser.test.ts" "CHECK_QUICK_WHOLE_REPO=1 runs full browser set"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "CHECK_QUICK_WHOLE_REPO=1: web built not exactly once: $(cat "$LOG")"
+
+run 0 "hand run with CHECK_QUICK_WHOLE_REPO=1 runs full browser sweep" env CHECK_QUICK_WHOLE_REPO=1
+! grep -q "SKIP  whole-repo browser tests" "$t/out" || fail "hand CHECK_QUICK_WHOLE_REPO=1 printed browser SKIP: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/css-render.test.tsx test/inventory.test.ts test/removed-browser.test.tsx test/shell-layout.test.ts test/zz-twice-browser.test.ts" "hand CHECK_QUICK_WHOLE_REPO=1 runs full browser set"
+
+# 3. Pre-review check touching packages/shared skips the blanket apps/web browser sweep while keeping non-browser web tests.
+g checkout -q -B prb-shared origin/main; commit packages/shared/src/other.ts
+run 0 "pre-review shared change skips blanket browser sweep" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -qF "SKIP  whole-repo browser tests (apps/web, 4 files): skipped on a pre-review check, the merge gate and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)" "$t/out" \
+  || fail "pre-review shared: missing SKIP line: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "pre-review shared keeps non-browser web test"
+notlogged "shell-layout.test.ts" "pre-review shared skips blanket browser tests"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "pre-review shared: web built not exactly once: $(cat "$LOG")"
+
+# 4. Pre-review check adding/changing a browser test file builds apps/web BEFORE running it (once total) and skips the other 4.
+g checkout -q -B prb-own origin/main
+wr apps/web/test/my-new-browser.test.ts 'import { existsSync } from "node:fs"; existsSync(new URL("../dist/index.html", import.meta.url)); // playwright'
+g add -A; g commit -q -m "add browser test"
+run 0 "pre-review runs branch browser test after build web" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest related --run test/my-new-browser.test.ts" "branch browser test ran"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "branch browser test: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "vitest related --run test/my-new-browser.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "branch browser test: web build must precede vitest related: $(cat "$LOG")"
+grep -qF "SKIP  whole-repo browser tests (apps/web, 4 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
+  || fail "branch browser test: skipped count should exclude the branch's own test: $(cat "$t/out")"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts" "branch browser test keeps non-browser whole-repo test"
+notlogged "shell-layout.test.ts" "branch browser test skips unrelated browser tests"
+
+# 5. Pre-review check with a broad web change (>15 files) + added browser test builds apps/web BEFORE near_tests (and even when near_tests caps it out).
+g checkout -q -B prb-broad origin/main
+many=(); for i in $(seq 1 16); do many+=("apps/web/src/m$i.ts"); done; commit "${many[@]}"
+wr apps/web/test/aaa-plain.test.ts 'it("x", () => 1);'
+wr apps/web/test/zzz-own-browser.test.ts 'import { launch } from "./real-page"; await launch();'
+g add -A; g commit -q -m "broad web + own browser test"
+run 0 "pre-review broad web change builds before near browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/aaa-plain.test.ts test/zzz-own-browser.test.ts" "broad near ran own browser test"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "broad near: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/zzz-own-browser.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "broad near: web build must precede near browser test: $(cat "$LOG")"
+notlogged "shell-layout.test.ts" "broad near skips unrelated browser tests"
+
+run 0 "pre-review broad web change still runs own browser test when near cap cuts it" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1 CHECK_QUICK_NEAR_MAX=1
+logged "pnpm --filter @boss-man/web exec vitest run test/aaa-plain.test.ts" "near cap ran first test"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/zzz-own-browser.test.ts" "whole-repo step kept capped own browser test"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "broad capped: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/zzz-own-browser.test.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "broad capped: web build must precede capped own browser test: $(cat "$LOG")"
+notlogged "shell-layout.test.ts" "broad capped still skips unrelated browser tests"
+
+# 6. Pre-review check touching a web source file imported by a browser test builds web BEFORE vitest related, and does not count that test as skipped.
+g checkout -q -B prb-rel origin/main; commit apps/web/src/lib/once-only-web.ts
+run 0 "pre-review builds web before related browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "related browser test ran"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "related browser test: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "vitest related --run src/lib/once-only-web.ts" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "related browser test: web build must precede vitest related: $(cat "$LOG")"
+grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
+  || fail "related browser test: skipped count should be 3 (excluding zz-twice-browser): $(cat "$t/out")"
+notlogged "shell-layout.test.ts" "related browser test skips unrelated browser tests"
+
+# 7. Pre-review check removing a string named in a browser test builds web BEFORE removed-string step.
+g checkout -q -B prb-rem origin/main
+wr apps/web/src/Box.tsx 'export const Box = () => <input aria-label="New browser button label" />;'
+g add -A; g commit -q -m "rename browser label"
+run 0 "pre-review builds web before removed-string browser test" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/removed-browser.test.tsx" "removed-string browser test ran"
+[ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "removed-string browser test: web built not exactly once: $(cat "$LOG")"
+[ "$(grep -nF "pnpm --filter @boss-man/web build" "$LOG" | head -n 1 | cut -d: -f1)" -lt "$(grep -nF "test/removed-browser.test.tsx" "$LOG" | head -n 1 | cut -d: -f1)" ] \
+  || fail "removed-string browser test: web build must precede removed-string test: $(cat "$LOG")"
+grep -qF "SKIP  whole-repo browser tests (apps/web, 3 files): skipped on a pre-review check, the merge gate and GitHub CI run them" "$t/out" \
+  || fail "removed-string browser test: skipped count should be 3: $(cat "$t/out")"
+notlogged "shell-layout.test.ts" "removed-string browser test skips unrelated browser tests"
+
 echo "check-quick.test.sh: ok"
