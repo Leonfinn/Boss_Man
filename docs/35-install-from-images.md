@@ -22,11 +22,7 @@ You need:
 
 Every command here runs in a terminal on the machine that will run Boss Man.
 
-- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH with the user name and address you gave the machine (for example `ssh alex@192.168.1.20`). The first time, type `yes` to trust the machine, then its password.
-
-  ```
-  ssh <your user name>@<host-ip>
-  ```
+- From a laptop: open Terminal (macOS) or PowerShell (Windows) and connect over SSH. Type `ssh`, a space, the user name you gave the machine, `@` and the machine's address, then press Enter. For example, with the user name `alex` and the address `192.168.1.20`, type `ssh alex@192.168.1.20`. The first time, type `yes` to trust the machine, then its password.
 
 - TrueNAS SCALE: **System → Shell** in its web page (a root shell).
 - Proxmox: the virtual machine's **Console** in the Proxmox web page, or SSH as above.

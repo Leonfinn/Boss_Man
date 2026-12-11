@@ -44,7 +44,7 @@ Not yet confirmed on a real host (tested with a stand-in Docker only, 23 Nov 202
 
 - The commands are written for a **root shell**. On a normal Linux host, either run them as root, or put `sudo` in front of each command (a redirect such as `> file` then needs `sudo sh -c '...'`), or add your user to the `docker` group. On TrueNAS there is no `sudo`: use the root shell.
 - Each command is in its own box. Copy it whole.
-- Where you see something in `<angle brackets>`, replace it, brackets and all. `<host-ip>` is your host's address on your home network.
+- Where you see something in `<angle brackets>`, replace it, brackets and all. Only the private-repo clone commands have one (`<repo-https-url>`, `<repo-ssh-url>`); the other commands read the values they need from the machine or from `.env`.
 
 ## If you're on TrueNAS SCALE
 
@@ -171,7 +171,7 @@ Boss Man reads a file called `.env` in the repo folder. This one:
 - turns on the **launcher**, which starts each company's runner for you. It is the only container that can reach Docker, and it accepts only "start, stop or restart company X's runner";
 - opens the web page on your host's LAN address only.
 
-Before you run the command, replace `<host-ip>` (the `BOSSMAN_BIND` line) with your host's address on your home network, for example `192.168.1.20`. The command reads the Docker socket's group number for you.
+The command reads the Docker socket's group number and the host's own address (the first one `hostname -I` prints) for you, so you can paste it as it is. You check the address after it.
 
 ```sh
 cat > $B/src/.env <<EOF
@@ -180,7 +180,7 @@ BOSSMAN_LAUNCHER=1
 BOSSMAN_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 BOSSMAN_DATA=$B/data
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-BOSSMAN_BIND=<host-ip>
+BOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)
 BOSSMAN_HOST_PORT=3100
 BOSSMAN_INSECURE_COOKIES=1
 BOSSMAN_DEPLOYER=$B/deployer
@@ -210,7 +210,13 @@ Check the file:
 cat $B/src/.env
 ```
 
-`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your address.
+`BOSSMAN_DOCKER_GID` should be a number (the compose file's default is 999), and `BOSSMAN_BIND` should be your host's address on your home network. To see that line alone:
+
+```sh
+grep '^BOSSMAN_BIND=' $B/src/.env
+```
+
+It prints, for example, `BOSSMAN_BIND=192.168.1.20`. If it shows another address (a host with Docker or a VPN can list one of those first, such as `172.17.0.1`), open the file with `nano $B/src/.env`, change the address on that line, and save with Ctrl+O, Enter, then Ctrl+X. If it shows nothing after the `=`, the web page is reachable from the host itself only (the compose file then uses `127.0.0.1`).
 
 ## 5. Build the images and start Boss Man
 
@@ -242,13 +248,11 @@ docker compose ps
 
 You should see `db` and `server` as running (the server `healthy` after a short wait) and `launcher` running.
 
-Check the server answers:
+Check the server answers. The command reads the address and port from your `.env`, so run it in `$B/src`:
 
 ```sh
-curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health
+BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -sS "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/health"
 ```
-
-For example, `curl -sS http://192.168.1.50:3100/api/health`.
 
 A good answer is a short line of JSON. The database tables are created by themselves when the server starts.
 
@@ -258,7 +262,7 @@ Container logs are capped so they can't slowly fill the disk: each container kee
 
 ## 6. Open the web page and make the owner account
 
-On your own computer, open `http://<host-ip>:3100` in a browser. Use the port from your `.env`.
+On your own computer, open `http://`, the `BOSSMAN_BIND` address and `:3100` in a browser, for example `http://192.168.1.20:3100`. Use the port from your `.env`.
 
 You see "Create the owner account. There's only one, and it controls every company on this server."
 1. Type a **Username** and a **Password** (at least 12 characters).
