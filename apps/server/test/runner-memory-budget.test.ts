@@ -108,9 +108,38 @@ describe("runner memory over the machine", () => {
     expect(runnerMemoryOverText(over)).not.toMatch(/December|8 Dec/);
   });
 
-  it("names the staging stack's server, database and runners when staging takes the host over (BOS-4038)", () => {
-    // The launcher lists each container by name with its limit (apps/launcher/test/two-installs-settle.test.ts builds this same
-    // list from a real two-install host); the card text must show every one so the owner sees who holds the memory.
+  it("names the staging stack's server and database, and counts its runners idle, when staging takes the host over (BOS-4038)", () => {
+    // The shape a current launcher sends (apps/launcher/test/two-installs-settle.test.ts builds this list from a real two-install
+    // host): every staging runner is marked `runner: true` and counted at peerIdleBytes, while the server and database are counted
+    // at their full limits and named, so the owner sees who holds the memory and what lowering which limit would free.
+    const live: LauncherBudget = {
+      hostBytes: 16 * GB,
+      reserveBytes: 4 * GB,
+      otherLimitedBytes: 14 * GB,
+      others: [
+        { name: "boss-man-staging-server-1", memoryBytes: 3 * GB },
+        { name: "boss-man-staging-db-1", memoryBytes: 1 * GB },
+        ...["s1", "s2", "s3", "s4", "s5"].map((s) => ({ name: `boss-man-staging-runner-${s}`, memoryBytes: 2 * GB, runner: true })),
+      ],
+      unlimited: [],
+      budgetBytes: 3 * GB,
+      peerIdleBytes: GB,
+      short: ["a"],
+      needBytes: 8 * GB,
+      runnersBytes: 3 * GB,
+      scaled: true,
+      over: true,
+    };
+    const q = runnerMemoryOverText(live);
+    expect(q).toContain("other containers are allowed 4 GB (boss-man-staging-server-1 3 GB, boss-man-staging-db-1 1 GB)");
+    expect(q).toContain("each other runner is counted at 1 GB while idle.");
+    expect(q).toContain("a is under the 6 GB a runner with an agent should have");
+    // Staging's runners are counted at their idle size, not listed at their limit, and lowering them is not the advice.
+    expect(q).not.toContain("boss-man-staging-runner-");
+    expect(q).toContain("give boss-man-staging-server-1 or boss-man-staging-db-1 a smaller memory limit");
+  });
+
+  it("an older launcher (no peerIdleBytes) still gets the names of staging's server, database and runners (BOS-4038)", () => {
     const staging: LauncherBudget = {
       hostBytes: 16 * GB,
       reserveBytes: 2 * GB,

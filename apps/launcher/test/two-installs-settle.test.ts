@@ -170,7 +170,9 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
   it("a staging that takes the host over: all of staging's containers are in production's host total, and it says over (criterion 3)", async () => {
     // A 16 GB host. Staging is set up as docs/22-staging.md step 4 says (BOSSMAN_RUNNER_MEMORY=2g, so each staging runner is 2 GB
     // whatever else is on the machine), has five companies, and has its server and database at their 3 GB and 1 GB defaults.
-    // Staging alone is then 5 x 2 + 3 + 1 = 14 GB of a machine that keeps part of its memory back, before production's runner.
+    // Under BOS-4106's ceiling rule production's runner is counted beside staging's server and database at their full limits
+    // (3 + 1 = 4 GB) and staging's five runners idle at 1 GB each (5 GB), after the host's 4 GB reserve: 16 - 4 - 4 - 5 = 3 GB,
+    // under the 6 GB a runner with agents should have, so it is short and the host says over.
     const h = host();
     h.addFixed("boss-man-server-1", 0);
     h.addFixed("boss-man-db-1", 0);
@@ -190,9 +192,17 @@ describe("two installs on one host plan their runners in turn (BOS-4038, from BO
     expect(budget.others.filter((o) => o.name.startsWith("boss-man-staging-runner-")).every((o) => o.memoryBytes === 2 * GIB)).toBe(true);
     // Production's unlimited server and database are listed as running with no limit, not counted.
     expect(budget.unlimited).toEqual(["boss-man-db-1", "boss-man-server-1"]);
+    // BOS-4106's fields: staging's runners are marked as runners (counted at peerIdleBytes, not their limit); its server and
+    // database are not (counted in full).
+    expect(budget.peerIdleBytes).toBe(GIB);
+    expect(budget.others.filter((o) => o.runner).map((o) => o.name).sort()).toEqual(names.filter((n) => n.startsWith("boss-man-staging-runner-")));
+    expect(budget.others.filter((o) => !o.runner).map((o) => o.name).sort()).toEqual(["boss-man-staging-db-1", "boss-man-staging-server-1"]);
+    // What is left for production's one runner, and that it is under the least a runner with agents should have: that is why it is over.
+    expect(budget.budgetBytes).toBe(budget.hostBytes - budget.reserveBytes - (budget.guardBytes ?? 0) - 4 * GIB - 5 * GIB);
+    expect(budget.budgetBytes).toBe(3 * GIB);
+    expect(budget.short).toEqual(["a"]);
     expect(budget.over).toBe(true);
-    // Production's own runner is squeezed to the floor, not to nothing.
+    // Production's own runner is cut to what is left, not to nothing.
     expect(budget.runnersBytes).toBeGreaterThanOrEqual(GIB);
-    expect(budget.runnersBytes + budget.otherLimitedBytes).toBeGreaterThan(budget.hostBytes - budget.reserveBytes);
   });
 });
