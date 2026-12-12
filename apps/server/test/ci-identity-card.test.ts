@@ -22,6 +22,18 @@ describe("ensureCiIdentityCard", () => {
       expect(open[0]!.tier).toBe("owner");
       expect(open[0]!.dedupeKey).toBe(ciIdentityKey(co!.id));
       const steps = (open[0]!.context as { steps: string[] }).steps.join("\n");
+      // BOS-4244: the owner creates the machine account themselves, under GitHub's Terms, with an email they read and a
+      // profile that says who runs it; Boss Man never creates it, and the GitHub screens are not yet confirmed.
+      expect(steps).toContain("Create that second GitHub account yourself, at a browser. Boss Man never creates it.");
+      expect(steps).toContain("accept GitHub's Terms of Service");
+      expect(steps).toContain("an email address you read");
+      expect(steps).toContain("one machine account in addition to your own free account");
+      expect(steps).toContain("Keep it to this one machine account");
+      expect(steps).toContain("machine account for this project and who runs it");
+      expect(steps).toContain("(not seen: https://docs.github.com/en/get-started/start-your-journey/creating-an-account-on-github, 2026-12-12)");
+      expect(steps).toContain("(not seen: https://docs.github.com/en/account-and-profile/how-tos/profile-customization/managing-your-profile, 2026-12-12)");
+      // The card still opens with a checkpoint the owner can match on their screen, before the machine-account step.
+      expect((open[0]!.context as { steps: string[] }).steps[0]).toContain('You should see a "Settings" tab');
       expect(steps).toContain("Settings → Secrets");
       // BOS-2335: a collaborator can't make a fine-grained token for the repo, so the card asks for a classic one.
       expect(steps).toContain("Tokens (classic) → Generate new token → Generate new token (classic)");

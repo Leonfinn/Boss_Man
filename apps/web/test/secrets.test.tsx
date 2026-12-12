@@ -189,6 +189,20 @@ describe("Synthetic credential", () => {
   });
 });
 
+describe("Merge gate token (second account) credential", () => {
+  it("says the GitHub machine-account rules: the owner creates it, accepts the Terms, and says who runs it (BOS-4244)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json([])));
+    render(<Credentials company={company} />);
+    const kind = (await screen.findByLabelText("Add")) as HTMLSelectElement;
+    const second = Array.from(kind.options).find((o) => o.text === "Merge gate token (second account)");
+    fireEvent.change(kind, { target: { value: second!.value } });
+    await vi.waitFor(() => expect((screen.getByLabelText("Variable name") as HTMLInputElement).value).toBe("GIT_CI_TOKEN"));
+    expect(screen.getByText(/one machine account in addition to your own free account/)).toBeTruthy();
+    expect(screen.getByText(/write in its profile that it is a machine account for this project and who runs it/)).toBeTruthy();
+    expect(screen.getByText(/keep it for automated tasks only/)).toBeTruthy();
+  });
+});
+
 describe("adding a credential", () => {  it("starts with no kind chosen and points a pasted JSON key at Other", async () => {
     const posts: Array<{ url: string; body: { name?: string } }> = [];
     vi.stubGlobal(
