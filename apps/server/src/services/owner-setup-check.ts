@@ -8,6 +8,7 @@
 import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { composeFactsFrom } from "./compose-steps.js";
 import { type WhenFacts, branchingFindings, settleWhen } from "./owner-setup-when.js";
+import { type Readback, takeReadbacks } from "./setup-readback-facts.js";
 import { type LintOverrideInput, type OverrideEntry, cleanOverride, overrideTooShort, resolveOverride, serializeOverride } from "./lint-override.js";
 import { type HostFacts, type LintFinding, NOT_OVERRIDABLE, THIS_HOST_POINTER, fillServerHost, lintLines, lintOwnerSteps, placeFindings } from "./steps.js";
 
@@ -112,6 +113,8 @@ export type OwnerSetupCheck = {
   where: string[];
   /** BOS-1650: steps left out because their `[when <fact>]` is false (raise mode). */
   dropped: { step: number; fact: string }[];
+  /** BOS-4235: the steps (numbered as the owner reads them) whose fact Boss Man reads back about 15 minutes after "Done". */
+  readbacks: Readback[];
 };
 
 /**
@@ -125,7 +128,9 @@ export type OwnerSetupCheck = {
 export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts, mode: "write" | "raise"): OwnerSetupCheck {
   // Company facts first (DR-057): a branch the record settles is dropped before anything else reads the steps.
   const settled = settleWhen(steps, facts.when, mode);
-  const company = fillCompanyFacts(settled.steps, facts.company, mode);
+  // BOS-4235: `[reread <fact>]` markers come off after the `[when]` ones, so the step numbers are the ones the owner reads.
+  const reread = takeReadbacks(settled.steps);
+  const company = fillCompanyFacts(reread.steps, facts.company, mode);
   const filled = fillOwnerSetup(company.steps, facts.values ?? {});
   const shown = fillServerHost(filled.steps, facts.serverHost);
   const compose = composeFactsFrom(facts.values);
@@ -134,7 +139,7 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // BOS-1880: the same place check a card gets (BOS-1660), on the steps as the owner reads them, so a go-live card
   // can't send the owner to "the card" for a place. Its Where lines go on the card.
   const place = placeFindings(shown, facts.serverHost);
-  const refuse = [...settled.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
+  const refuse = [...settled.findings, ...reread.findings, ...company.findings, ...lint.refuse, ...branchingFindings(shown), ...place.findings];
   const warn = lint.warn;
   // When written, a company token may have no record yet (the other company adds its target before go-live); a
   // known host fact may be unreported. At go-live both stay, and the steps go to the CEO.
@@ -143,7 +148,7 @@ export function checkOwnerSetup(steps: readonly string[], facts: OwnerSetupFacts
   // since passed it when written.
   // R33 (BOS-3417, a raw /api/ address) is the same: judged when written, not at go-live on steps saved before it.
   const kept = refuse.filter((f) => f.rule !== "R11" && !(mode === "raise" && (f.rule === "R32" || f.rule === "R33")) &&!(mode === "write" && knownGap(f)) && !(facts.todo && (f.rule === "R20" || f.rule === "R21")));
-  return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped };
+  return { steps: shown, generic: filled.generic, where: place.where, hard: kept.filter((f) => NOT_OVERRIDABLE.has(f.rule)), soft: kept.filter((f) => !NOT_OVERRIDABLE.has(f.rule)), warn, dropped: settled.dropped, readbacks: reread.readbacks };
 }
 
 /**

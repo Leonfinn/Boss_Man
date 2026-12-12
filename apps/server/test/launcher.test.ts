@@ -23,6 +23,7 @@ function fakeLauncher() {
   const calls: Array<{ method: string; path: string; body: unknown; auth: string | null }> = [];
   const running = new Map<string, string>();
   let failing = false;
+  let checksBody: Record<string, unknown> = { requested: 1, slots: 1, memoryBytes: 9 * 1024 ** 3, reason: null, runners: [] };
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
@@ -33,6 +34,7 @@ function fakeLauncher() {
     if (failing) return json(502, { error: "Creating the runner failed: No such image: boss-man-runner:current" });
     const slug = url.pathname.split("/")[2];
     if (method === "GET" && url.pathname === "/wanted") return json(200, [...running.keys()].sort());
+    if (method === "GET" && url.pathname === "/checks") return json(200, checksBody);
     if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: ["git.example.lan:3003", "penpot.example.lan:9001"] });
     if (method === "GET" && url.pathname === "/runners") return json(200, [...running.entries()].map(([s, state]) => ({ slug: s, state, status: "Up 2 seconds", image: "boss-man-runner:current", guard: "on" })));
     if (method === "PUT") return running.set(slug!, "running"), json(200, { slug, id: "abc" });
@@ -40,7 +42,7 @@ function fakeLauncher() {
     if (method === "POST" && url.pathname.endsWith("/restart")) return running.has(slug!) ? json(200, { slug }) : json(404, { error: "There's no runner for that company." });
     return json(404, { error: "unknown" });
   }) as typeof globalThis.fetch;
-  return { fetch, calls, running, fail: (v: boolean) => (failing = v) };
+  return { fetch, calls, running, fail: (v: boolean) => (failing = v), checksReply: (b: Record<string, unknown>) => (checksBody = b) };
 }
 
 /** A made-up DNS: a name not in the table resolves public (93.184.216.34), so a test never depends on the real network. */
@@ -74,6 +76,17 @@ describe("runners through the launcher (R55)", () => {
     const status = (await c.req("GET", `/api/companies/${company.id}/runner`)).json();
     // The guard's state reaches Settings (BOS-335): the launcher reports it per runner, and this carries it through.
     expect(status).toMatchObject({ registered: true, connected: false, launcher: { slug: "app-co", container: { state: "running", guard: "on" } } });
+  });
+
+  it("BOS-4235: reads the launcher's envMemoryCap field as bytes, null (not set) or absent (an older launcher can't say)", async () => {
+    ctx = await setup();
+    const base = { requested: 1, slots: 1, memoryBytes: 9 * 1024 ** 3, reason: null, runners: [] };
+    ctx.fake.checksReply({ ...base, envMemoryCap: 9 * 1024 ** 3 });
+    expect((await ctx.launcher.checks())?.envMemoryCap).toBe(9 * 1024 ** 3);
+    ctx.fake.checksReply({ ...base, envMemoryCap: null });
+    expect((await ctx.launcher.checks())?.envMemoryCap).toBeNull();
+    ctx.fake.checksReply(base);
+    expect((await ctx.launcher.checks())).not.toHaveProperty("envMemoryCap");
   });
 
   it("starts a runner against an old launcher that refuses extra fields, and its token still works (BOS-708, Dougal's blocker)", async () => {

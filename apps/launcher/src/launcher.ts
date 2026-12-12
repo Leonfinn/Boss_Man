@@ -410,7 +410,9 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why, ...(s.neededBytes !== undefined ? { neededBytes: s.neededBytes } : {}) } : {}) });
       }
       // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
-      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
+      // BOS-4235: whether BOSSMAN_RUNNER_MEMORY is set in the host's .env, as its own field (bytes, or null when unset), so the
+      // server can read back a setup step that removed it instead of parsing the words in `why`. Absent from an older launcher.
+      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, envMemoryCap: cfg.envMemoryCap ?? null, ...(cfg.companies ? { companies: cfg.companies } : {}) };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */

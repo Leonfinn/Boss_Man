@@ -44,6 +44,11 @@ export type LauncherChecks = {
   why?: string;
   /** BOS-2802: the most memory a runner can be given here; null when nothing limits it. Absent from an older launcher. */
   ceilingBytes?: number | null;
+  /**
+   * BOS-4235: BOSSMAN_RUNNER_MEMORY as the launcher read it from the host's .env when it started: bytes, or null when it is not
+   * set. Absent from an older launcher, which cannot say (a reading of "not set" is never assumed from an absent field).
+   */
+  envMemoryCap?: number | null;
 };
 
 /** BOS-4032: the launcher's GET /checks `budget` (apps/launcher/src/spec.ts MemoryBudget). */
@@ -463,6 +468,7 @@ export function launcherService(
           ...(typeof r.agents === "number" || r.agents === null ? { agents: r.agents } : {}),
           ...(typeof r.why === "string" ? { why: r.why } : {}),
           ...(typeof r.ceilingBytes === "number" || r.ceilingBytes === null ? { ceilingBytes: r.ceilingBytes } : {}),
+          ...(typeof r.envMemoryCap === "number" || r.envMemoryCap === null ? { envMemoryCap: r.envMemoryCap } : {}),
           ...(r.budget === null || (r.budget && typeof r.budget === "object" && typeof r.budget.hostBytes === "number") ? { budget: r.budget } : {}),
           ...(r.companies && typeof r.companies === "object" ? { companies: r.companies } : {}),
         };
