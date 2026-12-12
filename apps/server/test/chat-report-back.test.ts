@@ -218,8 +218,59 @@ describe("BOS-3690: a finished report the owner asked for raises a Got it card",
     expect(card.question).toContain("reports/recommendation");
   });
 
-  it("the CEO answering that card through the decisions tool is refused", async () => {
+  // BOS-4264: BOS-3970 was reported "finished" while the owner's last answer said "it's changed but still wrong". The
+  // "is done" card must say so in its first line, so a finished message never hides a problem that is still there.
+  it("names the owner's last still-wrong answer in its first line", async () => {
     const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    // The owner answered a card on this ticket: the passing option, but their note says the problem remains.
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "question",
+      status: "answered",
+      answeredAt: new Date(),
+      question: "Does the Ollama card show Ollama's own spend?",
+      answer: "Yes, it shows it",
+      options: ["Yes, it shows it", "No, it doesn't"],
+      recommendedOption: "Yes, it shows it",
+      context: { type: "question", ticketId: t.id, answerNote: "it's changed but still wrong, the account is $0 at the moment" },
+      raisedByAgentId: c.ceo.id,
+    } as never);
+    await c.closeTicket(t.id);
+    const card = (await openCards(c)).find((d) => (d.context as { type?: string }).type === "report_ready")!;
+    expect(card).toBeDefined();
+    const first = card.question!.split("\n")[0]!;
+    expect(first).toContain("APP-1");
+    expect(first).toMatch(/still not right/i);
+    expect(first).toContain("still wrong");
+  });
+
+  it("does not add the line when the owner's last answer said it is fine", async () => {
+    const c = await setup();
+    await c.db.delete(wakes);
+    const t = await c.askInChat("Please get Florence to write the recommendation.");
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "question",
+      status: "answered",
+      answeredAt: new Date(),
+      question: "Does the Ollama card show Ollama's own spend?",
+      answer: "Yes, it shows it",
+      options: ["Yes, it shows it", "No, it doesn't"],
+      recommendedOption: "Yes, it shows it",
+      context: { type: "question", ticketId: t.id, answerNote: "Looks right now, thanks." },
+      raisedByAgentId: c.ceo.id,
+    } as never);
+    await c.closeTicket(t.id);
+    const card = (await openCards(c)).find((d) => (d.context as { type?: string }).type === "report_ready")!;
+    expect(card).toBeDefined();
+    expect(card.question).not.toMatch(/still not right/i);
+  });
+
+  it("the CEO answering that card through the decisions tool is refused", async () => {    const c = await setup();
     await c.db.delete(wakes);
     const t = await c.askInChat("Please get Florence to write the recommendation.");
     await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, t.id));

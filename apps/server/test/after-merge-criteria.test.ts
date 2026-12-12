@@ -423,6 +423,32 @@ describe("after-merge criteria", () => {
     expect(textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Closed on the owner's answer." } }))).toContain("is now done");
   });
 
+  // BOS-4264: on BOS-3970 the owner answered a pass-mapped option with "it's changed but still wrong, ..." and the
+  // criterion was recorded as passed and the ticket closed while the problem remained. The owner's words win.
+  it("a pass-mapped option whose answer says it is still wrong records a fail, not a pass, and wakes the assignee", async () => {
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, ["Pass - the screenshot meets the criterion", "Fail - it doesn't"]);
+    // The owner presses the passing option but their words say the problem remains.
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Pass - the screenshot meets the criterion", note: "it's changed but still wrong, the account is $0 at the moment" })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    const verdict = readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict;
+    expect(verdict).toBe("fail");
+    // The note says why a pass-mapped option recorded a fail.
+    expect(recorded.stateNote).toMatch(/own words say the problem is still there/i);
+    // The assignee is woken on the ticket, with the owner's words in the note.
+    const w = (await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.dev.id))).filter((x) => x.reason === "decision answered" && x.ticketId === t.id);
+    expect(w.length).toBeGreaterThanOrEqual(1);
+    expect(w.some((x) => (x.note ?? "").includes("still wrong"))).toBe(true);
+  });
+
+  it("the same answer without the still-wrong words records the mapped pass as before", async () => {
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, ["Pass - the screenshot meets the criterion", "Fail - it doesn't"]);
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Pass - the screenshot meets the criterion", note: "Looks right now, the figure reads $12." })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("pass");
+  });
+
   // BOS-3922: a criterion card from an agent with no owner steps goes to the CEO first (card 23a84405 asked the owner
   // what the CEO could have settled with a reading). Each of these fails on the old routing, which sent it to the owner.
   describe("a criterion card with no owner steps goes to the CEO first (BOS-3922)", () => {

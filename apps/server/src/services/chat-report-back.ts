@@ -8,8 +8,8 @@
 //      Boss Man posts a line in the chat itself from the facts. The promise never depends on a run going well.
 // The wake is an ordinary owner_chat wake (same class, same merge into a waiting wake, same recovery after a restart),
 // so a wake queued across a runner swap still fires; the due list is on the ticket row, not in memory.
-import { and, asc, eq, gt, inArray, isNotNull, lte } from "drizzle-orm";
-import { ASK_A_QUESTION, ticketRef } from "@boss-man/shared";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { ASK_A_QUESTION, saysStillWrong, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
 import { liveWikiPage } from "./wiki.js";
@@ -92,6 +92,26 @@ export const REPORT_CARD_ACK = "Got it";
 const closeStamp = (t: typeof tickets.$inferSelect) => t.stateChangedAt.toISOString();
 
 /**
+ * BOS-4264: the owner's last answer on this ticket, quoted, when it said the problem is still there. The "is done" card
+ * then leads with that, so a "finished" message never hides it (on BOS-3970 the owner answered "it's changed but still
+ * wrong, the account is $0 at the moment" and the ticket closed and was reported as finished).
+ */
+async function lastStillWrongAnswer(db: Db, t: typeof tickets.$inferSelect): Promise<string | null> {
+  const rows = await db
+    .select({ answer: decisions.answer, context: decisions.context })
+    .from(decisions)
+    .where(and(eq(decisions.companyId, t.companyId), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), sql`${decisions.context}->>'ticketId' = ${t.id}`))
+    .orderBy(desc(decisions.answeredAt))
+    .limit(5);
+  for (const r of rows) {
+    const note = ((r.context ?? {}) as { answerNote?: string | null; settled?: { note?: string | null } }).settled?.note ?? ((r.context ?? {}) as { answerNote?: string | null }).answerNote ?? "";
+    const said = [r.answer ?? "", note].join(" ").trim();
+    if (saysStillWrong(said)) return said.replace(/\s+/g, " ").trim().slice(0, 200);
+  }
+  return null;
+}
+
+/**
  * BOS-3690 (cock-ups, 5 Dec): a report the owner asked for in chat finished, and they were told only in chat. The owner
  * watches the Decisions queue for finished work, so a marked ticket that closes (done or cancelled) with no code of its
  * own to merge, or with a wiki page to show, gets one plain "Got it" card naming the ticket, the page it wrote and any
@@ -107,7 +127,14 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   // A code ticket with no page produced nothing the owner can read; its chat report stands. A noCode report always closes.
   if (!t.noCode && !pages.length) return [];
   const f = await factsOf(db, due);
-  const parts = [`${due.ref} "${t.title}" ${outcomeWords(due)}.`, ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []), ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : [])];
+  // BOS-4264: if the owner's last answer said the problem is still there, the "is done" card says so first, so a
+  // "finished" message never hides it.
+  const stillWrong = await lastStillWrongAnswer(db, t);
+  const parts = [
+    `${due.ref} "${t.title}" ${outcomeWords(due)}.${stillWrong ? ` Note: the owner's last answer on this ticket said it is still not right: "${stillWrong}".` : ""}`,
+    ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []),
+    ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : []),
+  ];
   const [row] = await db
     .insert(decisions)
     .values({

@@ -251,6 +251,33 @@ export function missingVerdicts(criteria: readonly Criterion[], note: string | n
 /** What replaces a pass that was given before the work was live (BOS-2076). It holds no pass or fail word. */
 export const NOT_YET_CHECKED = "not yet checked";
 
+/**
+ * BOS-4264: wording an owner's answer or note uses when the problem is still there. It is deliberately narrow: the words
+ * that plainly say a check failed ("still wrong", "still broken", "not fixed", "still shows", "doesn't work"), never a
+ * bare pass or fail word. On BOS-3970 the owner answered a criterion card with "it's changed but still wrong, the account
+ * is $0 at the moment" on a pass-mapped option, and the criterion was recorded as passed and the ticket closed.
+ */
+const STILL_WRONG = [
+  /\bstill\s+(?:wrong|broken|bad|buggy)\b/i,
+  /\bstill\s+not\s+(?:fixed|working|work)\b/i,
+  /\bstill\s+(?:shows?|showing|has|have|gets?|getting)\b/i,
+  /\bstill\s+(?:the\s+same|fails?|failing|happens?|happening|doesn'?t|can'?t|cannot)\b/i,
+  /\b(?:not|never|isn'?t|wasn'?t|is\s+not|was\s+not)\s+(?:been\s+)?fixed\b/i,
+  /\b(?:didn'?t|did\s+not|doesn'?t|does\s+not|won'?t|will\s+not)\s+(?:fix|work)\b/i,
+  /\bnot\s+working\b/i,
+  /\b(?:the\s+)?same\s+(?:problem|issue|error|mistake)\b/i,
+  /\bno\s+change\b/i,
+];
+/** BOS-4264: wording that says the problem is gone, so a "still wrong" reading must not fire on it. */
+const NO_LONGER_WRONG = /\b(?:no\s+longer|not\s+any\s+more|not\s+anymore)\b[^.;\n]{0,30}\b(?:wrong|broken|failing|shows?|happens?)\b|\bnot\s+(?:still\s+)?wrong\b|\bno\s+longer\s+(?:wrong|broken)\b/i;
+
+/** BOS-4264: true when an owner's answer or note plainly says the problem remains ("still wrong", "not fixed", "still shows"). */
+export const saysStillWrong = (text: string | null | undefined): boolean => {
+  const t = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!t || NO_LONGER_WRONG.test(t)) return false;
+  return STILL_WRONG.some((re) => re.test(t));
+};
+
 const PASS_WORDS = /\b(pass|passed|passes|passing|ok|done|yes|green)\b|[✓✔]/gi;
 
 /**
