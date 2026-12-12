@@ -13,6 +13,7 @@ import { sweepNoReviewerCards } from "../src/services/signoff.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { recordDiffFiles } from "../src/services/branch-overlaps.js";
 import { OVERLAP_HOLD_KIND, overlapHold, overlapLeftNote, releaseLeftOverlapHolds } from "../src/services/overlap-hold.js";
+import { openBlockers } from "../src/services/ticket-links.js";
 import { STALE_REASON } from "../src/services/stale-requests.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -364,6 +365,12 @@ describe("a ticket keeps the place it first asked for (BOS-4155)", () => {
     expect((await row(c.id)).systemState).toBe("review");
     expect((await deps(c.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[b.id, "merged"]]);
     expect((await notes(c.id)).at(-1)).toContain(`Waits for ${ref(b.number)} "Finished fix" to land first: it asked for review before this ticket joined the merge queue`);
+    // The existing yield path: the link is "until merged", so C's merge is free by itself once B lands.
+    expect((await openBlockers(ctx.db, c.id)).some((b) => b.kind === "ticket")).toBe(true);
+    await ctx.db.update(tickets).set({ mergeCommit: "bbb2222", mergedAt: at(70) }).where(eq(tickets.id, b.id));
+    await lineEvent(ctx.db, { id: b.id, companyId: ctx.co.company.id }, { event: "merged", commit: "bbb2222" }, at(70));
+    await ctx.scheduler.onTicketMerged(b.id);
+    expect(await openBlockers(ctx.db, c.id)).toEqual([]);
   });
 
   it("a ticket that was already in the queue at first-hold time still holds it (the first place does not break normal holds)", async () => {
