@@ -74,7 +74,9 @@ describe("every owner-card writer is listed", () => {
   it("every card context that carries steps for the owner is written by a listed file", () => {
     const writers = all.filter((f) => /type: "owner_todo"|type: "owner_setup"/.test(f.text)).map((f) => f.file).sort();
     // self-deploy.ts only names the type when it reads an open to-do back; its writes go through raiseOwnerTodo.
-    expect(writers).toEqual(["services/decisions.ts", "services/self-deploy.ts"]);
+    // setup-readback.ts (BOS-4235) raises a card again with the answered card's own stored steps, which were checked
+    // when that card was first raised; it adds no steps of its own (test/setup-readback.test.ts reopens one).
+    expect(writers).toEqual(["services/decisions.ts", "services/self-deploy.ts", "services/setup-readback.ts"]);
   });
 
   it("a writer that rewrites an open card's steps checks them too", () => {

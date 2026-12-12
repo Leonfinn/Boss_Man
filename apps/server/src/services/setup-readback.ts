@@ -5,6 +5,7 @@
 //
 // The state lives on the answered card's own `context` (no new table, no in-memory list), so a restart loses nothing.
 import { and, eq, gte, isNotNull, lte, sql } from "drizzle-orm";
+import { safeLoop } from "../background.js";
 import type { Db } from "../db/client.js";
 import { decisions, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -106,14 +107,18 @@ export function setupReadbackService(db: Db, deps: { sources: ReadbackSources; n
     return out;
   }
 
-  /** Runs `pass` every minute on the leader; a failed pass is logged and tried again. */
+  /** Runs `pass` every minute on the leader (BOS-4031: through safeLoop, so a failed pass is logged, backed off and never crashes the process). */
   function start(): () => void {
-    const timer = setInterval(() => {
-      if (deps.isLeader && !deps.isLeader()) return;
-      void pass().catch((e: Error) => log(`setup read-back pass failed: ${e.message}`));
-    }, EVERY_MS);
-    timer.unref();
-    return () => clearInterval(timer);
+    const loop = safeLoop({
+      name: "setup read-back",
+      everyMs: EVERY_MS,
+      run: async () => {
+        if (deps.isLeader && !deps.isLeader()) return;
+        await pass();
+      },
+      onError: (err, name, wait) => log(`${name} pass failed: ${(err as Error)?.message ?? String(err)} (next try in ${Math.round(wait / 1000)} s)`),
+    });
+    return () => loop.stop();
   }
 
   return { pass, start };
