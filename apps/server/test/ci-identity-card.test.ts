@@ -28,6 +28,7 @@ describe("ensureCiIdentityCard", () => {
       expect(steps).toContain("accept GitHub's Terms of Service");
       expect(steps).toContain("an email address you read");
       expect(steps).toContain("one machine account in addition to your own free account");
+      expect(steps).toContain("keep for automated tasks only");
       expect(steps).toContain("Keep it to this one machine account");
       expect(steps).toContain("machine account for this project and who runs it");
       // Rex (BOS-4244): the guess about what GitHub "may look at" is gone; the card says what the Terms say instead.
