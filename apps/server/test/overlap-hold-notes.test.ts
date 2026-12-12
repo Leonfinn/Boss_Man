@@ -63,6 +63,12 @@ describe("overlapYieldNote", () => {
     const note = overlapYieldNote(ticket("APP-7", "Urgent fix"), ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"]);
     expect(note).toContain("the same files (a.ts, b.ts, c.ts, d.ts, e.ts and 1 more)");
   });
+
+  it("BOS-4155: the place variant says the other ticket asked first, names the files and keeps the approvals", () => {
+    expect(overlapYieldNote(ticket("APP-7", "Finished fix"), ["scripts/host-deployer.sh"], "place")).toBe(
+      'Waits for APP-7 "Finished fix" to land first: it asked for review before this ticket joined the merge queue, and it changes the same files (scripts/host-deployer.sh). Your approvals are kept; this merges by itself once it has landed, unless the merge then clashes.',
+    );
+  });
 });
 
 describe("overlapReleasedLine", () => {
