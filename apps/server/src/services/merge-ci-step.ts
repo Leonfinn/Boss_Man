@@ -89,45 +89,37 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         publish: async (commit) => {
           const scanList = await scanListWarning.forScan();
           const ciTokenName = ci?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-          let budgetBeat: ReturnType<typeof setInterval> | null = null;
           let budgetAnnouncedAt: number | null = null;
           try {
-            const res = await publishCiBranch(
-              deps.githubWrites,
-              {
-                token: ciTokenName,
-                companyId: t.companyId,
-                projectId: t.projectId,
-                onWait: (w) => {
-                  if (w) {
-                    const prev = ciBudgetWaits.get(ticketId);
-                    ciBudgetWaits.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
-                    void touch().catch(() => undefined);
-                    if (!budgetBeat) {
-                      budgetBeat = setInterval(() => void touch().catch(() => undefined), 60_000);
-                      budgetBeat.unref?.();
+            const res = await whileActive(() =>
+              publishCiBranch(
+                deps.githubWrites,
+                {
+                  token: ciTokenName,
+                  companyId: t.companyId,
+                  projectId: t.projectId,
+                  onWait: (w) => {
+                    if (w) {
+                      const prev = ciBudgetWaits.get(ticketId);
+                      ciBudgetWaits.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
+                      void touch().catch(() => undefined);
+                      if (budgetAnnouncedAt !== w.nextSlotAt) {
+                        budgetAnnouncedAt = w.nextSlotAt;
+                        void record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Merge gate: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes for GitHub CI automatically when the slot opens.` }).catch(() => undefined);
+                      }
+                    } else {
+                      ciBudgetWaits.delete(ticketId);
                     }
-                    if (budgetAnnouncedAt !== w.nextSlotAt) {
-                      budgetAnnouncedAt = w.nextSlotAt;
-                      void record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Merge gate: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes for GitHub CI automatically when the slot opens.` }).catch(() => undefined);
-                    }
-                  } else {
-                    ciBudgetWaits.delete(ticketId);
-                    if (budgetBeat) {
-                      clearInterval(budgetBeat);
-                      budgetBeat = null;
-                    }
-                  }
+                  },
                 },
-              },
-              (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
-              { projectId: t.projectId, ticketId, target: defaultBranch, commit, ...(scanList ? { scanList } : {}) },
+                (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
+                { projectId: t.projectId, ticketId, target: defaultBranch, commit, ...(scanList ? { scanList } : {}) },
+              ),
             );
             ciPushed = true;
             return res;
           } finally {
             ciBudgetWaits.delete(ticketId);
-            if (budgetBeat) clearInterval(budgetBeat);
           }
         },
         announce: async (branch) => {
