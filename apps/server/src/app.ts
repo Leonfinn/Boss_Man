@@ -88,7 +88,7 @@ import { acceptanceCriteriaSchema, isTaskSize, SIZE_SCALE } from "@boss-man/shar
 import { deploysService } from "./services/deploys.js";
 import { runsService } from "./services/runs.js";
 import { recoveryService } from "./services/recovery.js";
-import { holdView } from "./services/review-holds.js";
+import { holdView, openMergeFixRefs } from "./services/review-holds.js";
 import { returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
@@ -446,7 +446,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState> } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; retryDeferred: () => Promise<{ started: number }> } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1078,6 +1078,7 @@ export async function buildApp(opts: AppOptions) {
     mergeJam: () => mergeJam.run(),
     checkHold: async () => {
       await checkHold?.sweepProgress().catch(() => undefined); // BOS-2114
+      await ciPreflightLate?.retryDeferred().catch(() => undefined); // BOS-4231: GitHub's run held for a refused push or an open merge-check fix
       return checkHold?.sweep();
     },
     priorityWatch: () => priorityWatch.run(),
@@ -1735,6 +1736,8 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
+    // BOS-4231: no GitHub run while a merge-check fix is open; the run starts by itself once it is merged and live.
+    fixes: (ticketId) => openMergeFixRefs(db, ticketId),
     context: homeCompanyOnly(db, async (t) => {
       const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
       const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;

@@ -7,8 +7,11 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { checkRequestService } from "../src/services/check-request.js";
-import { SUPERSEDED_DETAIL, ciPreflightService, readsWorkflows } from "../src/services/ci-preflight.js";
+import { checkHoldService } from "../src/services/check-hold.js";
+import { DEFER_RETRY_MS, SUPERSEDED_DETAIL, ciPreflightService, hostRefusedPush, readsWorkflows } from "../src/services/ci-preflight.js";
 import { CI_IMAGES_PATHS, touchesGithubOnlyJobs } from "../src/services/ci-publish.js";
+import { GitHostError } from "../src/services/git-hosts.js";
+import { openMergeFixRefs } from "../src/services/review-holds.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());
@@ -577,6 +580,177 @@ describe("BOS-3873: a run replaced by a newer push on the same branch never move
     await settled(s);
     expect(s.wakes[0]!.note).toMatch(/passed/);
     expect(await neu.svc.holdState(s.ticket, "headcommit1")).toEqual({ state: "passed" });
+  });
+});
+
+// BOS-4231, seen 11 Dec from 22:17: GitHub suspended the account Boss Man pushes the CI copy with. Every move to review passed its
+// quick check, GitHub's run could not start, and the "Being checked" hold sent the ticket back to In progress as a CI failure. A
+// refused push (or an open merge-check fix) is no failure of the branch: the ticket stays held and the run starts by itself later.
+describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", () => {
+  const hosts = (ci: "passed" | "failed" | "refused" = "passed") => ({
+    ciStatus: async (_c: unknown, _t: string, sha: string) => {
+      if (ci === "refused") throw new GitHostError(403, "Your account is suspended");
+      if (sha === "mainhead1") return { state: "none" as const, waiting: [], failed: [] };
+      return ci === "failed" ? { state: "failed" as const, waiting: [], failed: [{ name: "check-worker-image", url: "https://example.com/run/1" }] } : { state: "passed" as const, waiting: [], failed: [] };
+    },
+    failures: async (_c: unknown, _t: string, runs: Array<{ name: string }>) => runs.map((run) => ({ run, lines: ["docker build failed"], billing: false, paths: null })),
+  });
+
+  /** A ticket the agent handed in: in review, "Being checked", its quick check passed, GitHub's run started from the hand-in. */
+  async function held(o: { ci?: "passed" | "failed" | "refused"; fixes?: () => Promise<string[]> } = {}) {
+    const s = await setup({ files: [wf], ci: "passed" });
+    // The sweep reads every ticket's deferral: start from none, so earlier tests' tickets are not retried here.
+    await s.db.delete(checkResults);
+    await s.db.update(tickets).set({ systemState: "review", checkHoldAt: new Date() }).where(eq(tickets.id, s.ticket));
+    const opened: string[] = [];
+    let ci = o.ci ?? "passed";
+    let fixes = o.fixes ?? (async () => [] as string[]);
+    const wakes: Array<{ agentId: string; note: string }> = [];
+    // eslint-disable-next-line prefer-const -- the hold reads the service built after it
+    let pf: ReturnType<typeof ciPreflightService>;
+    const hold = checkHoldService(s.db, { openReviews: async (id) => void opened.push(id), wake: async (agentId, w) => void wakes.push({ agentId, note: w.note }), ci: (id, head) => pf.holdState(id, head) });
+    pf = ciPreflightService(s.db, {
+      hosts: hosts(ci) as never,
+      timing: FAST,
+      wake: (agentId, w) => void wakes.push({ agentId, note: w.note }),
+      settleHold: (id) => hold.settle(id),
+      fixes: () => fixes(),
+      context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }),
+    });
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+    const rows = async (kind: string) => (await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, kind))));
+    const state = async () => (await s.db.select().from(tickets).where(eq(tickets.id, s.ticket)))[0]!;
+    return { s, pf, hold, t: t!, opened, wakes, rows, state, setFixes: (f: () => Promise<string[]>) => (fixes = f), setCi: (c: typeof ci) => (ci = c) };
+  }
+
+  it("a push the git host refuses (suspended account) keeps the ticket in review, held, with no failure and no wake", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValue(new Error("git push: remote: Your account is suspended. fatal: unable to access 'https://example.com/example-org/example-repo.git/': The requested URL returned error: 403"));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toEqual([]); // no result: nothing failed
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/suspended/) });
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+    expect(await h.state()).toMatchObject({ systemState: "review" });
+    expect((await h.state()).checkHoldAt).not.toBeNull();
+    expect(h.opened).toEqual([]);
+    expect(h.wakes).toEqual([]);
+  });
+
+  it("the host answering 403 to the pre-push read holds the ticket too", async () => {
+    const h = await held({ ci: "refused" });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toEqual([]);
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+    expect((await h.state()).systemState).toBe("review");
+    expect(h.wakes).toEqual([]);
+  });
+
+  it("a ticket that is not held (a request_check in the middle of the work) is told once that GitHub's run did not start", async () => {
+    const h = await held();
+    await h.s.db.update(tickets).set({ systemState: "in_progress", checkHoldAt: null }).where(eq(tickets.id, h.s.ticket));
+    h.s.publish.mockRejectedValue(new Error("remote: Your account is suspended."));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(() => expect(h.wakes).toHaveLength(1), { timeout: 5000 });
+    expect(h.wakes[0]!.note).toMatch(/not started[\s\S]*suspended/);
+    expect((await h.state()).systemState).toBe("in_progress");
+  });
+
+  it("the run is tried again after the retry wait, and the pass then opens the reviews", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValueOnce(new Error("remote: Your account is suspended."));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    // Too soon: nothing is pushed again.
+    expect(await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS - 60_000))).toEqual({ started: 0 });
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    // The account is back (publish now answers): after the wait the retry runs and the hold settles on the result.
+    expect(await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS + 60_000))).toEqual({ started: 1 });
+    await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toMatchObject([{ passed: true }]);
+    expect(h.wakes).toEqual([]);
+    expect((await h.state()).checkHoldAt).toBeNull(); // reviews are open
+  });
+
+  it("a refusal repeated with the same words adds no row and no line per try", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValue(new Error("remote: Your account is suspended."));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS + 60_000));
+    await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    await vi.waitFor(async () => expect((await h.rows("ci_preflight_started")).length).toBe(2), { timeout: 5000 });
+    // Let the second run end (its deferral refreshes the same row).
+    await vi.waitFor(async () => expect((await h.rows("ci_preflight_deferred"))[0]!.at.getTime()).toBeGreaterThan((await h.rows("ci_preflight_started"))[1]!.at.getTime() - 1), { timeout: 5000 });
+    expect(await h.rows("ci_preflight_deferred")).toHaveLength(1);
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+  });
+
+  it("a real CI failure on the branch still sends the ticket back to In progress with the failing job", async () => {
+    const h = await held({ ci: "failed" });
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect((await h.state()).systemState).toBe("in_progress"), { timeout: 5000 });
+    expect(await h.rows("ci_preflight")).toMatchObject([{ passed: false }]);
+    expect(await h.rows("ci_preflight_deferred")).toEqual([]);
+    expect(h.opened).toEqual([]);
+    expect(h.wakes).toHaveLength(1);
+    expect(h.wakes[0]!.note).toMatch(/check-worker-image/);
+  });
+
+  it("a push that fails for the runner's own reasons (not the host refusing) is still a failure", async () => {
+    const h = await held();
+    h.s.publish.mockRejectedValue(new Error("push failed"));
+    await h.pf.start(h.t, h.s.agent, h.s.d);
+    await vi.waitFor(async () => expect((await h.state()).systemState).toBe("in_progress"), { timeout: 5000 });
+    expect(await h.rows("ci_preflight_deferred")).toEqual([]);
+    expect(h.wakes).toHaveLength(1);
+  });
+
+  it("while a merge-check fix is open the run is not started and the quick-check pass is kept; it starts by itself once the fix is live", async () => {
+    const h = await held({ fixes: async () => ["BOS-4230"] });
+    const msg = await h.pf.start(h.t, h.s.agent, h.s.d);
+    expect(msg).toMatch(/held while a ticket that fixes the merge check is open/);
+    expect(h.s.publish).not.toHaveBeenCalled();
+    expect(await h.pf.holdState(h.s.ticket, "headcommit1")).toMatchObject({ state: "deferred", detail: expect.stringMatching(/BOS-4230/) });
+    expect(await h.hold.settle(h.s.ticket)).toBe("waiting");
+    expect(await h.pf.retryDeferred()).toEqual({ started: 0 }); // still open: still held, no wait for the clock
+    expect(h.s.publish).not.toHaveBeenCalled();
+    expect((await h.state()).systemState).toBe("review");
+    // The fix is merged and live: the next sweep starts the run, and its pass opens the reviews.
+    h.setFixes(async () => []);
+    expect(await h.pf.retryDeferred()).toEqual({ started: 1 });
+    await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
+    expect(h.s.publish).toHaveBeenCalledTimes(1);
+    expect(h.wakes).toEqual([]);
+  });
+
+  it("a hand-in that waits for its quick check is held for an open fix when the check passes", async () => {
+    const s = await setup({ files: [wf], ci: "passed", quick: "none" });
+    const pf = ciPreflightService(s.db, { hosts: hosts() as never, timing: FAST, fixes: async () => ["BOS-4230"], context: async () => ({ target: { cfg, token: "x" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "t", targetSha: "mainhead1" }), publish: s.publish, unpublish: s.unpublish }) });
+    const [t] = await s.db.select().from(tickets).where(eq(tickets.id, s.ticket));
+    await pf.start(t!, s.agent, s.d);
+    const [job] = await s.db.insert(checkJobs).values({ companyId: s.co, projectId: t!.projectId, ticketId: s.ticket, kind: "pre_review", scope: "quick", commit: "headcommit1", tree: "tree-headcommit1", state: "passed" }).returning();
+    await pf.onQuickEnded(job!);
+    expect(s.publish).not.toHaveBeenCalled();
+    expect(await pf.holdState(s.ticket, "headcommit1")).toMatchObject({ state: "deferred" });
+  });
+
+  it("openMergeFixRefs names the open fixes by reference and is empty for the fix itself and once it is done", async () => {
+    const { db } = await shared;
+    const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}`, ticketPrefix: "BOS" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev" }).returning();
+    const [fix] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Fix", number: 4230, fixesMergeCheck: true, systemState: "in_progress" } as never).returning();
+    const [mine] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "Mine", number: 4231, systemState: "review" } as never).returning();
+    expect(await openMergeFixRefs(db, mine!.id)).toEqual(["BOS-4230"]);
+    expect(await openMergeFixRefs(db, fix!.id)).toEqual([]);
+    await db.update(tickets).set({ systemState: "done" }).where(eq(tickets.id, fix!.id));
+    expect(await openMergeFixRefs(db, mine!.id)).toEqual([]);
+  });
+
+  it("hostRefusedPush reads the host's refusal, not an error of the runner's own", () => {
+    for (const m of ["remote: Your account is suspended.", "The requested URL returned error: 403", "HTTP 401 Unauthorized", "fatal: Authentication failed for 'https://example.com/x.git'", "Could not resolve host: example.com", "Connection timed out"]) expect(hostRefusedPush(m)).toBe(true);
+    for (const m of ["push failed", "The runner answered the CI publish with \"conflicts\"", "Not pushed to GitHub: the owner's private-details list couldn't be read", ""]) expect(hostRefusedPush(m)).toBe(false);
   });
 });
 

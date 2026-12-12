@@ -206,18 +206,38 @@ export async function mergeWaits(db: Db, t: { id: string; projectId: string; fix
     .select({ id: ticketDependencies.blockerTicketId, until: ticketDependencies.until })
     .from(ticketDependencies)
     .where(and(eq(ticketDependencies.blockedTicketId, t.id), isNotNull(ticketDependencies.blockerTicketId)));
-  const gate = t.fixesMergeCheck
-    ? []
-    : await db
-        .select({ id: tickets.id })
-        .from(tickets)
-        .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
-  const holding: string[] = [];
-  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
+  const holding = await holdingFixes(db, t);
   const waits = [...linked.map((l) => ({ id: l.id!, until: l.until === "done" ? ("done" as const) : ("merged" as const) })), ...holding.map((id) => ({ id, until: "merged" as const }))].filter((w) => w.id !== t.id);
   const out: string[] = [];
   for (const w of waits) if (!out.includes(w.id) && !(await ticketInForce(db, w.id, w.until))) out.push(w.id);
   return out;
+}
+
+/** The other open tickets of the project marked as fixing the merge check that `t` waits on (R40 scope applied). A fix never waits on another. */
+async function holdingFixes(db: Db, t: { id: string; projectId: string; fixesMergeCheck: boolean }): Promise<string[]> {
+  if (t.fixesMergeCheck) return [];
+  const gate = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .where(and(eq(tickets.projectId, t.projectId), eq(tickets.fixesMergeCheck, true), ne(tickets.id, t.id), ne(tickets.systemState, "done")));
+  const holding: string[] = [];
+  for (const g of gate) if (await waitsOnFix(db, t, g.id)) holding.push(g.id);
+  return holding;
+}
+
+/**
+ * BOS-4231: the open merge-check fixes (fixesMergeCheck, not yet merged and live) the ticket waits on, as "BOS-n" references.
+ * GitHub's CI before review pushes through the same account as the merge gate, so while the gate is known broken it is held
+ * on these too (ci-preflight). Only these fixes: the ticket's own waits-on links order its merge, not its CI. Empty: nothing holds it.
+ */
+export async function openMergeFixRefs(db: Db, ticketId: string): Promise<string[]> {
+  const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return [];
+  const open: string[] = [];
+  for (const id of await holdingFixes(db, t)) if (!(await ticketInForce(db, id))) open.push(id);
+  if (!open.length) return [];
+  const rows = await db.select({ id: tickets.id, number: tickets.number, prefix: companies.ticketPrefix, title: tickets.title }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(inArray(tickets.id, open));
+  return rows.map((r) => ticketRef(r.prefix, r.number) ?? r.title).sort();
 }
 
 /** The wording a hold on the ticket's own quick check shows (BOS-2303). */
