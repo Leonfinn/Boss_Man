@@ -547,6 +547,12 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
           await setScroll(page, { y, left: 0 });
           const p = await areaPoint(page, area);
           if (!p) continue;
+          // The point must land on the board itself: on a short filtered board a lane header can sit
+          // under the sticky tab strip, where the wheel is the page's, not the board's, and the
+          // "board did not scroll sideways" failure below would be about the pointer, not the product
+          // (BOS-4196). Skip it then, as for an area that is off screen.
+          const overBoard = await page.evaluate(([x, y]: [number, number]) => !!document.elementFromPoint(x, y)?.closest(".board-scroll"), [p.x, p.y]);
+          if (!overBoard) continue;
           for (const [label, ticks, modifiers] of [
             ["a sideways trackpad swipe", [{ dx: 300, dy: 0 }], 0],
             ["a mostly sideways swipe", [{ dx: 300, dy: 20 }], 0],
