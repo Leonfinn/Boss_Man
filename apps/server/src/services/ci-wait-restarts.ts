@@ -151,7 +151,7 @@ export function ciWaitRestarts(rows: MergeLineRow[], ticketId: string, currentSi
  * company's takeover rows. Returns one entry per ticket (empty restarts included, so a caller can trust "none").
  */
 export async function ciWaitRestartsFor(db: Db, companyId: string, waits: Array<{ ticketId: string; since: Date }>, now = new Date()): Promise<Map<string, CiRestartHistory>> {
-  const out = new Map<string, CiRestartHistory>();
+  const out = new Map<string, CiRestartHistory>(); // not state: a local of this one read, returned to the caller and dropped
   if (!waits.length) return out;
   const ids = [...new Set(waits.map((w) => w.ticketId))];
   const earliest = waits.reduce((min, w) => (w.since.getTime() < min ? w.since.getTime() : min), waits[0]!.since.getTime());
