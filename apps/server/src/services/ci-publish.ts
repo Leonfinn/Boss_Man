@@ -97,12 +97,16 @@ export type CiTarget = { cfg: GitHostConfig; token: string; actionsToken?: strin
  * that was refused (a second account not yet a collaborator, or its token lacking Actions write). `got` is the last answer;
  * `first` is the second account's refused one when the fallback ran, so the caller can say which token was refused.
  */
-export async function withActionsToken<R>(target: CiTarget, call: (token: string) => Promise<R>, ok: (r: R) => boolean): Promise<{ got: R; first?: R }> {
+export async function withActionsToken<R>(
+  target: CiTarget,
+  call: (token: string, tokenName: "GIT_TOKEN" | "GIT_CI_TOKEN") => Promise<R>,
+  ok: (r: R) => boolean,
+): Promise<{ got: R; first?: R }> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
-  if (!ci) return { got: await call(target.token) };
-  const first = await call(ci);
+  if (!ci) return { got: await call(target.token, "GIT_TOKEN") };
+  const first = await call(ci, "GIT_CI_TOKEN");
   if (ok(first)) return { got: first };
-  return { got: await call(target.token), first };
+  return { got: await call(target.token, "GIT_TOKEN"), first };
 }
 
 /**
@@ -110,7 +114,7 @@ export async function withActionsToken<R>(target: CiTarget, call: (token: string
  * value), with GitHub's own status and message, the second account's first.
  */
 export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number): Promise<RerunAnswer> {
-  const { got, first } = await withActionsToken(target, (token) => hosts.rerunFailedJobs(target.cfg, token, runId), (r) => r.ok);
+  const { got, first } = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs({ ...target.cfg, tokenName }, token, runId), (r) => r.ok);
   if (got.ok) return got;
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
@@ -184,7 +188,7 @@ async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[]): Promise<boolean>
   for (const id of runIds) {
     const failedOnly = deps.hosts.rerunFailedJobs ? (await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id)).ok : false;
     if (failedOnly) continue;
-    if (!(await withActionsToken(deps.target, (token) => deps.hosts.rerunRun(deps.target.cfg, token, id), Boolean)).got) return false;
+    if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun({ ...deps.target.cfg, tokenName }, token, id), Boolean)).got) return false;
   }
   return true;
 }
@@ -253,7 +257,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         if (newer) return { kind: "superseded", newerSha: newer.headSha };
         const runs = s.cancelled!.map((r) => r.name);
         if (rerunAt !== null) return { kind: "cancelled", runs, rerunTried: true };
-        if (!(await withActionsToken(deps.target, (token) => deps.hosts.rerunRun(deps.target.cfg, token, mine.id), Boolean)).got) return { kind: "cancelled", runs, rerunTried: false };
+        if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun({ ...deps.target.cfg, tokenName }, token, mine.id), Boolean)).got) return { kind: "cancelled", runs, rerunTried: false };
         rerunAt = Date.now();
         await deps.announceRerun?.(pushed);
       }

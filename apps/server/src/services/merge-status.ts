@@ -143,7 +143,7 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
-  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" };
   let sha: string;
   let copy: string | undefined;
   try {
@@ -208,7 +208,7 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
-    const cfg = { kind: "github" as const, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+    const cfg = { kind: "github" as const, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" };
     const kinds = { started: PREFLIGHT_STARTED_KIND, result: PREFLIGHT_KIND };
     const commit = async (run: WorkflowRun) => {
       const rows = await db.select({ kind: checkResults.kind, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, t.id), inArray(checkResults.kind, [kinds.started, kinds.result]))).orderBy(desc(checkResults.at)).limit(40);
@@ -541,7 +541,7 @@ export async function notifyChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   const { db, deps, state: reviewState, ticketWithRepo, prTarget, tellAgent } = ctx;
   const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestHead || !t.pullRequestNumber || t.systemState !== "review") return;
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   const c = await deps.gitHosts!.checks(cfg, token, t.pullRequestHead);
   const key = `${t.pullRequestHead}:${c.state}`;
   if ((c.state !== "failed" && c.state !== "passed") || key === t.pullRequestCi) return;
@@ -638,10 +638,10 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
   const { db, deps, ciWaits, prTarget } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
-  const rows = await db.select({ companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
+  const rows = await db.select({ id: projects.id, companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
   const seen = new Set<string>(); // not state: local to this call
   for (const p of rows) {
-    const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase).catch(() => null);
+    const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase, p.id).catch(() => null);
     if (!target) continue;
     const key = `${target.cfg.apiBase}/${target.cfg.owner}/${target.cfg.repo}`.toLowerCase();
     if (seen.has(key)) continue;

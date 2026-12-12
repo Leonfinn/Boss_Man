@@ -12,6 +12,7 @@ import { addonById, isPrivateAddress, missingAddons, type AddonReport } from "@b
 import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
 import { agentSkills, agents, companies, skillProposals, skills } from "../db/schema.js";
+import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
 import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 
@@ -223,7 +224,7 @@ export type FetchScope = { companyId?: string; runId?: string };
  * Secrets counts on the next import). `refused` is set when GitHub answers 401: the token is dropped for the rest of
  * the import so public links still work, and a later 404 can say the token was the problem.
  */
-type Auth = { token: string | null; had: boolean; refused: boolean };
+type Auth = { companyId?: string; token: string | null; had: boolean; refused: boolean };
 
 /** How long a source's answer is kept before GitHub is asked again (BOS-2410). */
 export const UPSTREAM_TTL_MS = 6 * 60 * 60 * 1000;
@@ -315,12 +316,20 @@ export async function giveBuiltinsToAgent(db: Db, companyId: string, agentId: st
   }
 }
 
-export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]>; gitToken?: (companyId: string, runId?: string) => Promise<string | undefined> } = {}) {
+export function skillsService(
+  db: Db,
+  deps: {
+    fetch?: typeof fetch;
+    lookup?: (host: string) => Promise<string[]>;
+    gitToken?: (companyId: string, runId?: string) => Promise<string | undefined>;
+    onCall?: (event: GithubCallEvent) => Promise<void> | void;
+  } = {},
+) {
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
     const token = forGitHub && scope?.companyId && deps.gitToken ? ((await deps.gitToken(scope.companyId, scope.runId)) ?? null) : null;
-    return { token, had: !!token, refused: false };
+    return { companyId: scope?.companyId, token, had: !!token, refused: false };
   }
   // A test that injects its own fetch never touches the network, so it needs no real DNS; production resolves every host.
   const lookup = deps.lookup ?? (deps.fetch ? undefined : realLookup);
@@ -429,6 +438,9 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         throw new SkillError(502, `Couldn't reach ${u.host}.`);
       }
       if (token && res.status === 401) {
+        if (deps.onCall && auth?.companyId && TOKEN_HOSTS.has(u.hostname)) {
+          await Promise.resolve(deps.onCall({ companyId: auth.companyId, projectId: null, tokenName: "GIT_TOKEN", kind: "read", result: "refused" })).catch(() => undefined);
+        }
         // Expired or revoked: carry on without it (public links keep working); a later 404 says why.
         auth!.token = null;
         auth!.refused = true;
@@ -442,6 +454,15 @@ export function skillsService(db: Db, deps: { fetch?: typeof fetch; lookup?: (ho
         await res.body?.cancel().catch(() => {});
         res = undefined;
         continue;
+      }
+      if (deps.onCall && auth?.companyId && TOKEN_HOSTS.has(u.hostname)) {
+        await Promise.resolve(deps.onCall({
+          companyId: auth.companyId,
+          projectId: null,
+          tokenName: token ? "GIT_TOKEN" : "anonymous",
+          kind: "read",
+          result: classifyGithubHttpResult(res.status, { headers: res.headers }),
+        })).catch(() => undefined);
       }
       break;
     }

@@ -2896,3 +2896,32 @@ export const stuckCounts = pgTable(
   },
   (t) => [primaryKey({ columns: [t.companyId, t.kind, t.day] })],
 );
+
+/**
+ * BOS-4245: hourly counts of GitHub calls the server makes, per company, project, token secret name (never the value),
+ * kind (push, branch_delete, rerun, cancel, read) and result (ok, refused, rate_limited). Kept 90 days by a daily prune
+ * job. Size ceiling: at most ~24 x 5 x 3 rows a day per project, under 20 MB in total after 90 days; the daily prune
+ * raises a CEO alert card if the table passes 20 MB.
+ */
+export const githubCallCounts = pgTable(
+  "github_call_counts",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** Project UUID, or empty string when a GitHub call has no project (keeps the composite primary key non-null). */
+    projectId: text("project_id").notNull().default(""),
+    /** UTC hour start, truncated to the hour (e.g. 2026-12-12T10:00:00.000Z). */
+    hour: timestamp("hour", { withTimezone: true }).notNull(),
+    /** Secret name (e.g. GIT_TOKEN, GIT_CI_TOKEN, GITHUB_WATCH_TOKEN, anonymous). Never a token value. */
+    tokenName: text("token_name").notNull(),
+    /** push | branch_delete | rerun | cancel | read. */
+    kind: text("kind").notNull(),
+    /** ok | refused | rate_limited. */
+    result: text("result").notNull(),
+    count: integer("count").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.companyId, t.projectId, t.hour, t.tokenName, t.kind, t.result] }),
+    index("github_call_counts_hour_idx").on(t.hour),
+    index("github_call_counts_company_hour_idx").on(t.companyId, t.hour),
+  ],
+);
