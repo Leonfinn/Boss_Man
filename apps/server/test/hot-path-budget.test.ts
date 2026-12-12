@@ -38,9 +38,6 @@ const KNOWN_SLOW_CEILING_MS = 1000;
 const KNOWN_SLOW: Record<string, string> = {
   // Three heavy reads (tickets by created_at 66 ms, latest run per agent 38 ms, token sums 34 ms): 100-115 ms.
   "route: dashboard": "BOS-672",
-  // The readout's audit scans every cost event by run three ways (duplicates, orphans, mismatches), 220-290 ms here.
-  // Its dry run is gone (BOS-3415); the audit is read-only and not on the owner's polling path, so it stays held, not fixed.
-  "route: cost-repair readout": "BOS-3415",
 };
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -292,10 +289,11 @@ function items(): Record<string, () => Promise<unknown>> {
     "route: notifications": get("/api/notifications"),
     "route: live runs": get("/api/runs"),
     "route: recent runs": get("/api/runs/recent"),
-    // BOS-3415: the cost-repair readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request.
-    // It must read the stored figures (settings cost_repair_3206_figures) and stay cheap: the setup writes them, so this
-    // measures the served path, not the one-off dry run a database with no figures still does. Its audit scans every
-    // cost event by run, which cannot fit the 100 ms budget on the test's 50k rows (see KNOWN_SLOW).
+    // BOS-3415/BOS-4258: the readout once hung for minutes because it re-ran the whole Oct/Nov dry run per request, then
+    // still scanned every cost event (audit) and every runner event (quota check) on each open. It now serves the stored
+    // figures, audit and quota (settings cost_repair_3206_figures); the setup writes them, so this measures the served
+    // path. The first open of an already-corrected server computes and stores the audit once (BOS-4258's own test covers
+    // that), so the steady state has no scans and fits the normal budget.
     "route: cost-repair readout": get(`/api/projects/${ctx.project.id}/cost-repair`),
     // The same readout's pieces, one per item, so the report names what the route spends its time on.
     "cost-repair: stored figures read": () => repairReadout(ctx.db),

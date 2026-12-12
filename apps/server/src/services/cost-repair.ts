@@ -460,12 +460,22 @@ export type QuotaFix = { id: string; fundingSourceId: string; window: string; cl
  * raises a sample, and skips a run whose adapter never reported while the load was replayed.
  */
 export async function refundQuotaHolds(db: Db, opts: { dryRun?: boolean } = {}): Promise<{ dryRun: boolean; fixes: QuotaFix[]; samplesChanged: number; summariesLowered: number }> {
+  // Once the one-time correction has applied, every sample it could fix is already repaired (its old level kept in
+  // utilization_recorded, the guard below), so a later dry run always finds no fixes. Skip the whole scan (BOS-4258): the
+  // readout page asks this on every open, and on a live database the scan of every subscription cost event before the
+  // cutoff plus the resumed-event read is what made the panel time out. A repair run (dryRun false) only happens before
+  // the done marker is written, so it is never skipped here.
+  const [done] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, COST_REPAIR_DONE));
+  if (done) return { dryRun: !!opts.dryRun, fixes: [], samplesChanged: 0, summariesLowered: 0 };
   // A run that reopened its session: its own "resumed" update with mode "load", and whether a usage update came while
   // that load was still replaying (an adapter that reported history then; such a run's first sample can't be trusted).
   const resumed = await db
     .select({ payload: runnerEvents.payload, at: runnerEvents.occurredAt })
     .from(runnerEvents)
-    .where(and(eq(runnerEvents.type, "run.update"), sql`${runnerEvents.payload}->'update'->>'kind' = 'resumed'`, sql`${runnerEvents.payload}->'update'->>'mode' = 'load'`));
+    // BOS-4258: only events before the cutoff can belong to an inflated sample (`clearedAt` is when the adapter stopped
+    // replaying history); the time bound lets the runner_events_type_time index answer this as a small range scan on a
+    // live database that has 60 days of events, instead of scanning the whole table on every open of the owner's panel.
+    .where(and(eq(runnerEvents.type, "run.update"), lt(runnerEvents.occurredAt, QUOTA_CLEARED), sql`${runnerEvents.payload}->'update'->>'kind' = 'resumed'`, sql`${runnerEvents.payload}->'update'->>'mode' = 'load'`));
   // not state: locals of this one refundQuotaHolds call.
   const loadedAt = new Map<string, { at: Date }>();
   for (const r of resumed) {
@@ -588,7 +598,8 @@ export const COST_REPAIR_APPROVED = "cost_repair_3206_apply_anyway";
  */
 export const COST_REPAIR_FIGURES = "cost_repair_3206_figures";
 
-type StoredFigures = { at?: string; months?: CostMonth[]; runsChanged?: number; rowsChanged?: number; runs?: RepricedRun[]; projects?: RepairProject[] };
+type StoredQuota = { dryRun: boolean; fixes: QuotaFix[]; samplesChanged: number; summariesLowered: number };
+type StoredFigures = { at?: string; months?: CostMonth[]; runsChanged?: number; rowsChanged?: number; runs?: RepricedRun[]; projects?: RepairProject[]; audit?: CostRowAudit; quota?: StoredQuota };
 
 /**
  * The figures the readout serves, written once when the correction is done or held (BOS-3415). A correction that has
@@ -635,6 +646,31 @@ export async function repairReadout(db: Db, months?: readonly string[]): Promise
     };
   }
   return { report: await repriceResumedSessions(db, { dryRun: true, months: asked }), figuresAt: null };
+}
+
+/**
+ * The readout's step-0 audit and quota check (BOS-4258). Both scan the whole cost and runner-event tables, so on a live
+ * database they took the page past the browser's 30 s timeout. Once the correction has run they never change again, so
+ * they are stored next to the figures (COST_REPAIR_FIGURES) the first time they are read after this ships, and served
+ * from the row after that: the panel answers at once on every open. A server with no stored figures yet (the correction
+ * has not run) still computes them here, which is the only request that pays for the scans.
+ */
+export async function repairReadoutExtras(db: Db): Promise<{ audit: CostRowAudit; quota: StoredQuota }> {
+  const stored = await storedFigures(db);
+  if (stored?.audit && stored.quota) return { audit: stored.audit, quota: stored.quota };
+  const [audit, quota] = await Promise.all([costRowAudit(db), refundQuotaHolds(db, { dryRun: true })]);
+  const result = { audit, quota };
+  // Store it on the figures row so later opens read it instead of scanning. A corrected server that has only a done/held
+  // marker and no figures row (upgraded straight to this code, BOS-3415's backfill) gets the row written here too; only a
+  // server where the correction has not run at all (no marker) is left to compute again, as its figures aren't stable yet.
+  if (stored) {
+    const next = { ...stored, audit, quota };
+    await db
+      .insert(settings)
+      .values({ key: COST_REPAIR_FIGURES, value: next })
+      .onConflictDoUpdate({ target: settings.key, set: { value: next } });
+  }
+  return result;
 }
 
 /** The November token-priced total BOS-3205 expects; the dry run outside it means the price assumption is wrong. */
@@ -687,7 +723,10 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
       log(`cost repair (BOS-3206) held: November token-priced total $${(novTotal / 1e6).toFixed(2)} is outside $${(NOVEMBER_BOUNDS.lo / 1e6).toFixed(0)}-$${(NOVEMBER_BOUNDS.hi / 1e6).toFixed(0)}; nothing was changed.`);
       await db.insert(settings).values({ key: COST_REPAIR_HELD, value: { at, novMicros: novTotal, months: dry.months } }).onConflictDoNothing();
       // The readout page reads these instead of re-running the dry run on every request (BOS-3415): the figures never change.
-      await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: { at, months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects } }).onConflictDoUpdate({ target: settings.key, set: { value: { at, months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects } } });
+      // The step-0 audit and quota check are stored too (BOS-4258), so the panel never scans the cost tables on open.
+      const [audit, quota] = await Promise.all([costRowAudit(db), refundQuotaHolds(db, { dryRun: true })]);
+      const heldFigures = { at, months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects, audit, quota };
+      await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: heldFigures }).onConflictDoUpdate({ target: settings.key, set: { value: heldFigures } });
       await raiseHeldAlert(db, { novMicros: novTotal, at, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged }, log, alert);
       return { applied: false, runsChanged: 0, rowsChanged: 0 };
     }
@@ -700,7 +739,10 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
     // rows still "to change"), so they are replaced. The page keeps showing the report as planned (dryRun true, the
     // dry run's row counts and per-run corrections), so the owner still reads what the correction was; the rows are now
     // corrected, so no new dry run would see it, and nothing in the report claims otherwise.
-    const figuresValue = { at: new Date().toISOString(), months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects };
+    // The step-0 audit and quota check are stored too (BOS-4258), so the panel never scans the cost tables on open. The
+    // quota was just applied above, so its dry-run answer is the "nothing left to fix" the readout should show.
+    const [auditDone, quotaDone] = await Promise.all([costRowAudit(db), refundQuotaHolds(db, { dryRun: true })]);
+    const figuresValue = { at: new Date().toISOString(), months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects, audit: auditDone, quota: quotaDone };
     await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: figuresValue }).onConflictDoUpdate({ target: settings.key, set: { value: figuresValue } });
     // The correction is done: both the held marker and the owner's approval are spent, so the held card's closer sees
     // nothing waiting. Written before the done marker so a crash between them re-runs (harmless: the rows are out of scope).
