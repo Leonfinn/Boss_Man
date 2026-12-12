@@ -115,10 +115,10 @@ export function placeholderIn(command) {
   return "";
 }
 
-// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, ending
-// there (then `?`, a quote, a space, a pipe). It is not the `/releases/download/...` file: that addresses github.com, not
-// api.github.com. The trailing /-check is a last guard against a longer path such as `/releases/123`.
-const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![?\w/-])/;
+// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, which
+// ends there (a query such as `?per_page=1` follows, or a quote, a space, a pipe). It is not the `/releases/download/...`
+// file: that addresses github.com, not api.github.com, and a longer path such as `/releases/123` is not the list either.
+const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![0-9A-Za-z/_-])/;
 
 /** The GitHub API address a "latest release tag" lookup in `command` reads, or "". */
 export function releaseLookupIn(command) {

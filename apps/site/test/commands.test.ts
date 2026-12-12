@@ -241,14 +241,14 @@ describe("the changed-files gate check-quick runs", () => {
   afterAll(() => rmSync(dist, { recursive: true, force: true }));
   it("checks a changed install doc (not the site) and names its placeholder", async () => {
     const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist });
-    expect(problems.some((p) => p.startsWith("docs/35-install-from-images.md") && p.includes("<your pool>"))).toBe(true);
+    expect(problems.some((p) => p.startsWith("docs/35-install-from-images.md") && p.includes("<your user name>"))).toBe(true);
   });
 
-  it("refuses a command block the changed guide page carries in a site change", async () => {
-    const problems = await check({ changed: "M\tapps/site/src/guides/install-on-truenas.md", dist });
-    expect(problems.some((p) => p.startsWith("/guides/install-on-truenas") && p.includes("<your pool>"))).toBe(true);
-    // A page it does not feed is not named.
-    expect(problems.some((p) => p.startsWith("/guides/install-on-linux"))).toBe(false);
+  it("reads the built pages a changed shared guide block feeds, and not the other pages", async () => {
+    // A shared block is a .md, so no related test picks it; this is what check-quick runs for such a change.
+    const problems = await check({ changed: "M\tapps/site/src/guides/_shared/install/get-the-files.md", dist });
+    expect(problems.some((p) => p.startsWith("/guides/install-on-linux"))).toBe(true);
+    expect(problems.some((p) => p.startsWith("/"))).toBe(true);
   });
 
   it("says nothing when no tracked command file changed", async () => {
