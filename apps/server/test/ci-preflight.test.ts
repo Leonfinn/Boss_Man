@@ -662,11 +662,12 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     h.s.publish.mockRejectedValueOnce(new Error("remote: Your account is suspended."));
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
+    const refusedAt = (await h.rows("ci_preflight_deferred"))[0]!.at.getTime();
     // Too soon: nothing is pushed again.
-    expect(await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS - 60_000))).toEqual({ started: 0 });
+    expect(await h.pf.retryDeferred(new Date(refusedAt + DEFER_RETRY_MS - 60_000))).toEqual({ started: 0 });
     expect(h.s.publish).toHaveBeenCalledTimes(1);
     // The account is back (publish now answers): after the wait the retry runs and the hold settles on the result.
-    expect(await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS + 60_000))).toEqual({ started: 1 });
+    expect(await h.pf.retryDeferred(new Date(refusedAt + DEFER_RETRY_MS + 60_000))).toEqual({ started: 1 });
     await vi.waitFor(() => expect(h.opened).toEqual([h.s.ticket]), { timeout: 5000 });
     expect(await h.rows("ci_preflight")).toMatchObject([{ passed: true }]);
     expect(h.wakes).toEqual([]);
@@ -678,7 +679,7 @@ describe("BOS-4231: GitHub's run held, not failed, when no branch caused it", ()
     h.s.publish.mockRejectedValue(new Error("remote: Your account is suspended."));
     await h.pf.start(h.t, h.s.agent, h.s.d);
     await vi.waitFor(async () => expect(await h.rows("ci_preflight_deferred")).toHaveLength(1), { timeout: 5000 });
-    await h.pf.retryDeferred(new Date(Date.now() + DEFER_RETRY_MS + 60_000));
+    await h.pf.retryDeferred(new Date((await h.rows("ci_preflight_deferred"))[0]!.at.getTime() + DEFER_RETRY_MS + 60_000));
     await vi.waitFor(() => expect(h.s.publish).toHaveBeenCalledTimes(2), { timeout: 5000 });
     await vi.waitFor(async () => expect((await h.rows("ci_preflight_started")).length).toBe(2), { timeout: 5000 });
     // Let the second run end (its deferral refreshes the same row).
