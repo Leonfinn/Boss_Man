@@ -812,6 +812,20 @@ describe("seat-no-check: a passed check waiting to land behind a running one (BO
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
 
+  // BOS-4239: a seat whose check passed and whose GitHub CI rides on the run of the seat behind it has no wait row of its own;
+  // without the mark it reads as a passed seat with nothing running (the row the next test opens).
+  it("raises nothing for a passed seat whose GitHub CI rides on the run of the seat behind it", async () => {
+    const a = await ctx.ticket("Seated change");
+    await checkEnded(a, true);
+    ctx.advance(1);
+    const ledger = stuckLedger(ctx.db, { alerts: ctx.built.alerts, homeCompany: async () => ctx.companyId, trainSeats: async () => [{ companyId: ctx.companyId, projectId: ctx.projectId, ticketId: a.id, ciDeferred: true }], now: () => clock });
+    await ledger.pass();
+    ctx.advance(30);
+    await ledger.pass();
+    expect(await rows()).toHaveLength(0);
+    expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
   it("a row opened while nothing ran is met once a check ahead is running and the seat's check has passed", async () => {
     const a = await ctx.ticket("Seated change");
     await checkEnded(a, true);
