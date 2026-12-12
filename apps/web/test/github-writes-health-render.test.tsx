@@ -7,9 +7,9 @@ import { Running } from "../src/pages/MergeQueue";
 import { contentEdgeProblems } from "./content-edge";
 import { launch, type Browser, type Page } from "./real-page";
 
-// BOS-4241: browser rendering check of the Server health card's GitHub writes block and the
-// merge queue's budget-wait line, at laptop/recorded device profiles and phone width.
-// Checks geometry (no overlap, no horizontal overflow, content sits inside card padding via contentEdgeProblems).
+// BOS-4241: Playwright/Chromium rendering check (via real-page.ts) of the Server health card's
+// GitHub writes block and the merge queue's budget-wait line, at laptop/recorded device profiles
+// and phone width. Checks geometry (no overlap, no horizontal overflow, content inside padding).
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
