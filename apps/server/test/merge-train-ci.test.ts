@@ -269,11 +269,25 @@ async function approveInOrder(c: Ctx, ids: string[]) {
   }
 }
 
+/**
+ * BOS-4239: approve each only once the one before has pushed its merge copy to GitHub (a ticket approved after the one ahead
+ * was already running on GitHub). Each is then the last of its stack when its check starts, so each has its own run: the
+ * shape the tests below about a head's own run need. Approved together, only the last member pushes (ciPlan).
+ */
+async function approveOneByOne(c: Ctx, ids: string[]) {
+  for (const id of ids) {
+    const who = c.names.get(id)!;
+    await c.approve(id);
+    expect(await c.waitFor(() => [...c.gh.pushed.values()].some((p) => p.who === who))).toBe(true);
+  }
+}
+
 describe("merge train with GitHub CI gating (BOS-2360)", () => {
   it("three approved tickets land in order on one overlapping set of GitHub runs: no rebuild, no landing turn", async () => {
+    // Approved one by one, each already running on GitHub when the next joins: each has its own run.
     const c = await setup();
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
-    await approveInOrder(c, [a, b, d]);
+    await approveOneByOne(c, [a, b, d]);
     expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
     // Each push is the stacked commit itself, a fast-forward on the one before, on exactly the base it was prepared on.
@@ -295,7 +309,8 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
     // A's and B's own runs never finish; C's (which holds A and B) passes.
     c.gh.state.ci = (_has, who) => (who === "C" ? "passed" : "running");
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
-    await approveInOrder(c, [a, b, d]);
+    // A and B were already running on GitHub when the next joined (approved together they push nothing: see BOS-4239 below).
+    await approveOneByOne(c, [a, b, d]);
     expect([await c.outcome(a), await c.outcome(b), await c.outcome(d)]).toEqual(["merged", "merged", "merged"]);
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C"]);
     const cCommit = [...c.gh.pushed.entries()].find(([, p]) => p.who === "C")![0];
@@ -358,7 +373,7 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
     const aLanded = () => c.git.pushes.some((p) => p.ticket === "A");
     c.gh.state.ci = (_has, who) => (who === "A" ? "failed" : aLanded() ? "passed" : "running");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
-    await approveInOrder(c, [a, b]);
+    await approveOneByOne(c, [a, b]);
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
     expect(c.gh.state.failedReruns).toEqual(["A"]);
     expect(await c.events(a, "ci_covered")).toEqual([]);
@@ -375,7 +390,7 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
     c.gh.state.retried = () => "running";
     c.gh.state.ci = (_has, who) => (who === "A" ? "failed" : c.gh.state.failedReruns.length ? "passed" : "running");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
-    await approveInOrder(c, [a, b]);
+    await approveOneByOne(c, [a, b]);
     expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
     expect(c.gh.state.failedReruns).toEqual(["A"]);
     expect(await c.events(a, "ci_covered")).toEqual([expect.objectContaining({ by: b })]);
@@ -401,6 +416,84 @@ describe("merge train with GitHub CI gating (BOS-2360)", () => {
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);
     expect(await c.stateOf(b)).toBe("done");
     expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
+  }, 60_000);
+});
+
+// BOS-4239 (amends DR-073 rule 2): a member with a member stacked behind it pushes nothing to GitHub; the last of the stack pushes
+// once the stack's checks have begun, and its pass covers the members ahead. Before, every seat pushed its own copy seconds after
+// it was prepared (1 to 11 Dec: 1.53 GitHub waits per merge; 11 Dec 10:13:34 to 10:13:54, five seats filled at once, five pushes).
+describe("merge train: one GitHub push per stack (BOS-4239)", () => {
+  const ciWaits = async (c: Ctx, id: string) => (await c.events(id, "ci_wait_started")).length;
+
+  it("criterion 1: five seats filled at once (as after a takeover or a main move) make one GitHub push, and all five land on it", async () => {
+    let release = false;
+    const c = await setup({ slots: 5, parkJobs: () => !release });
+    const ids = [];
+    for (const n of ["A", "B", "C", "D", "E"]) ids.push(await c.ticket(n));
+    await approveInOrder(c, ids);
+    // Nothing is pushed before any check of the stack has started (old code: five pushes by now).
+    expect(await c.waitFor(() => c.gh.pushed.size > 0, 500)).toBe(false);
+    release = true;
+    for (const id of ids) expect(await c.outcome(id)).toBe("merged");
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B", "C", "D", "E"]);
+    // One run, on the last member's copy, which holds all five changes.
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["E"]);
+    expect([...c.gh.pushed.keys()].map((sha) => c.git.has(sha).sort().join(""))).toEqual(["ABCDE"]);
+    const eCommit = [...c.gh.pushed.keys()][0]!;
+    // Criterion 2: the members ahead have no GitHub wait of their own and land on E's pass, recorded as covered.
+    for (const id of ids.slice(0, 4)) {
+      expect(await ciWaits(c, id)).toBe(0);
+      expect(await c.events(id, "ci_covered")).toEqual([expect.objectContaining({ by: ids[4], commit: eCommit })]);
+      expect((await c.summaries(id)).some((s) => /rides on .*'s run/.test(s))).toBe(true);
+    }
+    expect(await ciWaits(c, ids[4]!)).toBe(1);
+    expect(c.gh.state.cancels).toEqual([]);
+  }, 60_000);
+
+  it("the tail fails on GitHub: the member ahead then pushes its own copy and lands on its own pass; the tail goes back", async () => {
+    let release = false;
+    const c = await setup({ parkJobs: () => !release });
+    // B breaks GitHub CI: any commit holding B fails, A's own copy passes.
+    c.gh.state.ci = (has) => (has.includes("B") ? "failed" : "passed");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await approveInOrder(c, [a, b]);
+    release = true;
+    expect(await c.outcome(a)).toBe("merged");
+    expect(await c.outcome(b)).toBe("verify_failed");
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
+    // B's run (holding A and B) first; A's own only after B's failed.
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["B", "A"]);
+    expect([...c.gh.pushed.keys()].map((sha) => c.git.has(sha).sort().join(""))).toEqual(["AB", "A"]);
+    expect(await c.events(a, "ci_covered")).toEqual([]);
+    expect(await ciWaits(c, a)).toBe(1);
+  }, 60_000);
+
+  it("the member behind leaves before any check starts: the member ahead pushes its own copy once its check starts, and lands", async () => {
+    let release = false;
+    const c = await setup({ parkJobs: () => !release });
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await approveInOrder(c, [a, b]);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
+    expect(await c.outcome(b)).not.toBe("merged");
+    // Still nothing pushed: A's own check has not started.
+    expect(c.gh.pushed.size).toBe(0);
+    release = true;
+    expect(await c.outcome(a)).toBe("merged");
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);
+  }, 60_000);
+
+  it("one at a time (train off): nothing is pushed while the merge check waits for a slot; one push once it starts", async () => {
+    let release = false;
+    const c = await setup({ parkJobs: () => !release });
+    await c.db.update(settings).set({ value: false }).where(eq(settings.key, "merge_train"));
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(() => c.git.seen.some((s) => s.phase === "prepare" && s.ticket === "A"))).toBe(true);
+    // Old code: pushed within the first poll, while the check still waited.
+    expect(await c.waitFor(() => c.gh.pushed.size > 0, 500)).toBe(false);
+    release = true;
+    expect(await c.outcome(a)).toBe("merged");
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);
   }, 60_000);
 });
 
@@ -491,11 +584,14 @@ describe("merge train: a push or fetch blip keeps the seats (BOS-3192)", () => {
     const ahead: Record<string, string> = { B: "A", C: "B" };
     c.gh.state.ci = (has, who) => {
       const before = ahead[who];
-      return !cIn() ? "running" : !before || !has.includes(before) || landed(before) ? "passed" : "running";
+      // A commit without A was restacked after A left (A never lands in these tests otherwise): it passes at once. BOS-4239: B
+      // then rides on C's run, so C's must not wait for B to land.
+      return !cIn() ? "running" : !before || !has.includes(before) || landed(before) || !has.includes("A") ? "passed" : "running";
     };
     for (let i = 0; i < (fault.times ?? 1); i++) c.faults.push({ who: "A", phase: fault.phase, error: fault.error });
     const [a, b, d] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C")];
-    await approveInOrder(c, [a, b, d]);
+    // Each has its own GitHub run (BOS-4239: approved together, only C would push).
+    await approveOneByOne(c, [a, b, d]);
     return { c, a, b, d };
   };
   const stoppedWaits = async (c: Ctx, id: string) => (await c.events(id, "ci_wait_ended")).filter((e) => e.outcome === "stopped");
@@ -547,6 +643,9 @@ describe("merge train: a push or fetch blip keeps the seats (BOS-3192)", () => {
     expect(cards[0]!.tier).toBe("ceo");
     // As before this ticket: the members behind restack without the one that left.
     expect((await c.events(b, "restacked")).length).toBeGreaterThan(0);
+    // BOS-4239: after the restack only C pushes again; B's new copy rides on C's run (before: B pushed again too).
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A", "B", "C", "C"]);
+    expect(await c.events(b, "ci_covered")).toEqual([expect.objectContaining({ by: d })]);
   }, 60_000);
 });
 
@@ -564,7 +663,7 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     c.gh.state.ci = (has) => (has.includes("F") ? "passed" : "running");
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
     const f = await c.ticket("F");
-    await approveInOrder(c, [a, b]);
+    await approveOneByOne(c, [a, b]);
     expect(await c.waitFor(() => [...c.gh.pushed.values()].filter((p) => p.who === "A" || p.who === "B").length === 2)).toBe(true);
     const bJob = async () => (await c.db.select({ state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(and(eq(checkJobs.ticketId, b), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt)))[0];
     expect(await c.waitFor(async () => (await bJob())?.state === "running")).toBe(true);
