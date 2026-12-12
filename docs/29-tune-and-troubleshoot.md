@@ -245,6 +245,15 @@ An unknown reading never starts a hold. If Synthetic stops answering, a hold bas
 
 The CEO can read the same numbers from its server status. It sees only its own company's agents named.
 
+## GitHub write budget (CI token)
+
+Boss Man puts every GitHub write the server makes — pushing a `bossman-ci/*` branch, deleting a CI branch, re-running a workflow run or failed jobs, and cancelling an abandoned run — through one rolling hourly limiter per token (`GIT_CI_TOKEN` and `GIT_TOKEN` are counted separately).
+
+- **Default cap:** **40 writes an hour** per token. GitHub's own secondary rate limit is 80 content-generating requests a minute and 500 an hour; 40 an hour keeps Boss Man far below it even during a busy merge queue so automated activity does not trigger account locks.
+- **Over the cap:** writes wait in a FIFO queue until the next slot in the rolling 1-hour window opens. Nothing is dropped or reported as a failure. While a merge push waits for a slot, the merge gate shows **waiting for GitHub budget, next slot at HH:MM UTC**.
+- **Where to change it:** **Settings → Projects → Edit settings → GitHub writes per hour (CI token)** (1 to 500; leave blank for the default of 40).
+- **Where to see it:** **Settings → Server and runner → Updates → Server health** shows the last 24 hours' write counts per kind (pushes, deletes, re-runs, cancels) and token, along with this hour's use against the cap and any queued writes.
+
 ## Compression
 
 The web build writes brotli and gzip copies next to every built asset, and the server sends those, so the page's JavaScript, CSS and fonts arrive compressed on every kind of install. A plain install has no proxy, so the API's JSON is sent uncompressed; the blue/green setup ([docs/06, 9d](06-install-truenas.md#9d-switch-to-bluegreen-optional)) compresses it at the Caddy front door.

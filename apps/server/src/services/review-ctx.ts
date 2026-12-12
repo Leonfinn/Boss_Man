@@ -16,6 +16,7 @@ import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
 import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
 import { CI_TIMING, type CiTiming } from "./ci-publish.js";
+import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
@@ -73,6 +74,8 @@ export type ReviewDeps = {
     ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
     /** BOS-2686: a ticket went live (the CEO marked its merge live), so the features it delivers are worked out again. */
     onLive?: (ticketId: string) => Promise<unknown>;
+    /** BOS-4241: one hourly write limiter shared with gitHosts and ciPreflight for every GitHub write. */
+    githubWrites?: GithubWriteLimiter;
 };
 
 /**
@@ -107,6 +110,9 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   // BOS-1070: a merge waiting for the git host's CI, beside its own check (so not a phase): since when, and the jobs still running.
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
   const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+  // BOS-4241: a merge whose GitHub push waits in the hourly write-budget queue: since when, and when its next slot opens.
+  // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
+  const ciBudgetWaits = new Map<string, { since: number; nextSlotAt: number }>();
   // BOS-2119 (R43): a merge waiting for another ticket's landing turn, before it re-prepares ("rebuild") or before it pushes
   // a passed check ("push"). It holds no check slot then, so the Merges tab, mergeState and server_status read this one
   // marker for their words. shortcut: in memory like `landings`; the turns it describes are in memory too (DR-026).
@@ -853,6 +859,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     landingBeat,
     phases,
     ciWaits,
+    ciBudgetWaits,
     turnWaits,
     pushing,
     gitRetried,

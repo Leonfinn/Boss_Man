@@ -122,6 +122,7 @@ import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
 import { mainCiService } from "./services/main-ci.js";
+import { githubWriteLimiter, projectCapReader, publishCiBranch, unpublishCiBranch } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
 import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
@@ -1389,7 +1390,10 @@ export async function buildApp(opts: AppOptions) {
     },
     log: (m) => app.log.warn(m),
   });
-  const gitHosts = gitHostService({ fetch: opts.fetch });
+  // BOS-4241: one hourly write limiter shared by gitHosts (re-runs, cancels, API deletes), the merge gate and pre-flight CI pushes/deletes.
+  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined });
+  app.addHook("onClose", async () => githubWrites.close());
+  const gitHosts = gitHostService({ fetch: opts.fetch, writeLimiter: githubWrites });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });
   const setup = setupService(db, { isConnected: (id) => runners.isConnected(id), hire: (companyId, input) => agentsSvc.hire(companyId, input) });
   const review = reviewService(db, {
@@ -1397,6 +1401,7 @@ export async function buildApp(opts: AppOptions) {
     work,
     loops,
     gitHosts,
+    githubWrites,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
     gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     notes,
@@ -1743,14 +1748,17 @@ export async function buildApp(opts: AppOptions) {
       // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
       // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
       if (!runner || !runners.can(runner.id, "ci-publish") || !runners.can(runner.id, "ci-publish-scan")) return null;
-      const token = (await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request")).GIT_TOKEN;
+      const prEnv = await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request");
+      const token = prEnv.GIT_TOKEN;
       if (!token) return null;
+      const actionsToken = prEnv.GIT_CI_TOKEN;
+      const ciTokenName = actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
       const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
-      const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
-        runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, MERGE_WAIT_MS);
+      const sendMerge = (build: (requestId: string) => Extract<import("@boss-man/shared").RunnerCommand, { type: "workspace.merge" }>) =>
+        runners.request<MergeResult>(runner.id, build, MERGE_WAIT_MS);
       return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token },
-        prepare: () => merge("prepare"),
+        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token, ...(actionsToken ? { actionsToken } : {}), companyId: t.companyId, projectId: t.projectId },
+        prepare: () => sendMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: "GitHub CI before review", phase: "prepare" })),
         publish: async (commit, needsMainWorkflows) => {
           // Read again at send time: the runner may have reconnected without the feature since the context was built.
           const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
@@ -1760,10 +1768,10 @@ export async function buildApp(opts: AppOptions) {
           if (!scanList && (await privateDetails.isSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
           // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
           // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
-          return merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
+          return publishCiBranch(githubWrites, { token: ciTokenName, companyId: t.companyId, projectId: t.projectId }, sendMerge, { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
         },
         mainWorkflows,
-        unpublish: () => merge("unpublish"),
+        unpublish: () => unpublishCiBranch(githubWrites, { token: ciTokenName, companyId: t.companyId, projectId: t.projectId }, sendMerge, { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch }),
       };
     }),
   });
@@ -2208,7 +2216,7 @@ export async function buildApp(opts: AppOptions) {
         throw err;
       }
     });
-    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf() });
+    settingsLimitsRoutes(owner, { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers: checkWorkersSvc, dockerDf: () => hostFacts.dockerDf(), githubWrites });
 
     // BOS-419: Settings → This host. The facts the host reported (with source and any conflict) and the ones only the owner can give.
     owner.get("/api/host-facts", async () => {
@@ -3507,5 +3515,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, githubWatch, githubWrites, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

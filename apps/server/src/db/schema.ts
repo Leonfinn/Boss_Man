@@ -372,6 +372,8 @@ export const projects = pgTable("projects", {
   archivedAt: timestamp("archived_at", { withTimezone: true }),
   /** True for a project made after BOS-3467: the brief upkeep loop opens its first brief ticket itself. Projects that existed before it are false and keep the owner's button. */
   briefAuto: boolean("brief_auto").notNull().default(true),
+  /** BOS-4241: hourly cap on GitHub writes (push, branch delete, re-run, cancel) per token; null uses the default (40). */
+  githubWritesPerHour: integer("github_writes_per_hour"),
   createdAt: createdAt(),
 });
 

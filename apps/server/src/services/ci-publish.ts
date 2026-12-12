@@ -3,6 +3,7 @@
 // Nothing here knows about tickets or the database: callers pass what to ask the runner and where to say what happens.
 import type { MergeResult } from "@boss-man/shared";
 import type { SlowJob } from "./ci-flake.js";
+import type { GithubTokenName } from "./github-write-limiter.js";
 import { GitHostError, type CiRun, type CiStatus, type GitHostConfig, type gitHostService, type RerunAnswer } from "./git-hosts.js";
 
 /** BOS-1070: how the gate waits for CI. Tests pass shorter ones through deps.ciTiming. */
@@ -90,19 +91,19 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * when the company granted one: GitHub Actions writes (re-run, cancel) try it first, so the owner's own GIT_TOKEN needs no
  * Actions write permission once the second account is set up.
  */
-export type CiTarget = { cfg: GitHostConfig; token: string; actionsToken?: string };
+export type CiTarget = { cfg: GitHostConfig; token: string; actionsToken?: string; companyId?: string; projectId?: string };
 
 /**
  * BOS-2345: runs an Actions write with the second account's token when there is one, and once more with GIT_TOKEN when
  * that was refused (a second account not yet a collaborator, or its token lacking Actions write). `got` is the last answer;
  * `first` is the second account's refused one when the fallback ran, so the caller can say which token was refused.
  */
-export async function withActionsToken<R>(target: CiTarget, call: (token: string) => Promise<R>, ok: (r: R) => boolean): Promise<{ got: R; first?: R }> {
+export async function withActionsToken<R>(target: CiTarget, call: (token: string, tokenName: GithubTokenName) => Promise<R>, ok: (r: R) => boolean): Promise<{ got: R; first?: R }> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
-  if (!ci) return { got: await call(target.token) };
-  const first = await call(ci);
+  if (!ci) return { got: await call(target.token, "GIT_TOKEN") };
+  const first = await call(ci, "GIT_CI_TOKEN");
   if (ok(first)) return { got: first };
-  return { got: await call(target.token), first };
+  return { got: await call(target.token, "GIT_TOKEN"), first };
 }
 
 /**
@@ -110,7 +111,7 @@ export async function withActionsToken<R>(target: CiTarget, call: (token: string
  * value), with GitHub's own status and message, the second account's first.
  */
 export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number): Promise<RerunAnswer> {
-  const { got, first } = await withActionsToken(target, (token) => hosts.rerunFailedJobs(target.cfg, token, runId), (r) => r.ok);
+  const { got, first } = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs(target.cfg, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId }), (r) => r.ok);
   if (got.ok) return got;
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
@@ -184,7 +185,7 @@ async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[]): Promise<boolean>
   for (const id of runIds) {
     const failedOnly = deps.hosts.rerunFailedJobs ? (await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id)).ok : false;
     if (failedOnly) continue;
-    if (!(await withActionsToken(deps.target, (token) => deps.hosts.rerunRun(deps.target.cfg, token, id), Boolean)).got) return false;
+    if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId }), Boolean)).got) return false;
   }
   return true;
 }
@@ -253,7 +254,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         if (newer) return { kind: "superseded", newerSha: newer.headSha };
         const runs = s.cancelled!.map((r) => r.name);
         if (rerunAt !== null) return { kind: "cancelled", runs, rerunTried: true };
-        if (!(await withActionsToken(deps.target, (token) => deps.hosts.rerunRun(deps.target.cfg, token, mine.id), Boolean)).got) return { kind: "cancelled", runs, rerunTried: false };
+        if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, mine.id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId }), Boolean)).got) return { kind: "cancelled", runs, rerunTried: false };
         rerunAt = Date.now();
         await deps.announceRerun?.(pushed);
       }

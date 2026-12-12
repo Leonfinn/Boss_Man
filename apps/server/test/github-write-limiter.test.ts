@@ -1,0 +1,427 @@
+import { randomBytes } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { openPglite } from "../src/db/client.js";
+import { companies, projects, reviewRequests, tickets } from "../src/db/schema.js";
+import { buildApp } from "../src/app.js";
+import { dataHealthService } from "../src/services/data-health.js";
+import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
+import {
+  ciBudgetWaitWords,
+  DEFAULT_GITHUB_WRITES_PER_HOUR,
+  githubWriteLimiter,
+  projectCapReader,
+  publishCiBranch,
+  unpublishCiBranch,
+  type GithubWriteWait,
+} from "../src/services/github-write-limiter.js";
+import { mergeQueueService } from "../src/services/merge-queue.js";
+import { holderPhase, mergeState, runningMerges } from "../src/services/merge-status.js";
+import { reviewContext } from "../src/services/review-ctx.js";
+
+const HOUR_MS = 3_600_000;
+const CFG: GitHostConfig = { kind: "github", apiBase: "https://api.github.com", owner: "example-org", repo: "example-repo" };
+
+/** Deterministic virtual timer harness so tests never sleep for an hour or depend on wall-clock speed. */
+function fakeClock(startMs = Date.UTC(2025, 0, 15, 10, 0, 0)) {
+  let nowMs = startMs;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  return {
+    now: () => nowMs,
+    setTimer: (fn: () => void, ms: number) => {
+      const id = nextId++;
+      timers.set(id, { at: nowMs + ms, fn });
+      return id;
+    },
+    clearTimer: (h: unknown) => {
+      timers.delete(h as number);
+    },
+    async advanceTo(targetMs: number) {
+      while (true) {
+        let earliestId: number | null = null;
+        let earliestAt = Infinity;
+        for (const [id, t] of timers) {
+          if (t.at <= targetMs && t.at < earliestAt) {
+            earliestAt = t.at;
+            earliestId = id;
+          }
+        }
+        if (earliestId === null) break;
+        const entry = timers.get(earliestId)!;
+        timers.delete(earliestId);
+        nowMs = Math.max(nowMs, entry.at);
+        entry.fn();
+        await flushMicrotasks();
+      }
+      nowMs = Math.max(nowMs, targetMs);
+      await flushMicrotasks();
+    },
+    async flush() {
+      await flushMicrotasks();
+    },
+  };
+}
+
+/** Static guard helper exported/tested here so a synthetic bypassing snippet also proves it catches violations. */
+function findBypassingGithubWrites(files: Array<{ rel: string; text: string }>): string[] {
+  const issues: string[] = [];
+  for (const { rel, text } of files) {
+    const norm = rel.replace(/\\/g, "/");
+    // Strip single-line comments so comments mentioning endpoints or phases don't false-positive.
+    const lines = text.split(/\r?\n/);
+    lines.forEach((raw, idx) => {
+      const code = raw.replace(/(^|\s)\/\/.*$/, "");
+      if (norm !== "services/github-write-limiter.ts") {
+        if (/phase\s*:\s*["'](publish|unpublish)["']/.test(code)) {
+          issues.push(`${norm}:${idx + 1}: direct runner workspace.merge phase "${RegExp.$1}" bypasses publishCiBranch/unpublishCiBranch`);
+        }
+      }
+      if (norm === "services/git-hosts.ts") {
+        const writeCall = /\bcall\s*\([^)]*["'](POST|DELETE)["']\s*,\s*`(\/actions\/runs\/[^`]*\/(rerun|rerun-failed-jobs|cancel)|\/git\/refs\/heads\/[^`]*)`/.exec(code);
+        if (writeCall && !code.includes("limitedWrite(")) {
+          issues.push(`${norm}:${idx + 1}: GitHub write ${writeCall[1]} ${writeCall[2]} is not wrapped in limitedWrite(...)`);
+        }
+      } else {
+        if (/\/actions\/runs\/[^`"'\s]*\/(rerun|rerun-failed-jobs|cancel)/.test(code)) {
+          issues.push(`${norm}:${idx + 1}: direct GitHub Actions write URL outside git-hosts.ts`);
+        }
+        if (/DELETE[^`"'\n]*\/git\/refs\/heads\//.test(code)) {
+          issues.push(`${norm}:${idx + 1}: direct GitHub branch delete outside git-hosts.ts`);
+        }
+      }
+    });
+  }
+  return issues;
+}
+
+function walkTs(dir: string, root: string): Array<{ rel: string; text: string }> {
+  const out: Array<{ rel: string; text: string }> = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkTs(full, root));
+    else if (entry.name.endsWith(".ts")) out.push({ rel: path.relative(root, full), text: readFileSync(full, "utf8") });
+  }
+  return out;
+}
+
+describe("GitHub write hourly limiter (BOS-4241)", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  it("criterion 1: with cap N, the (N+1)th write waits and runs in the next hour without dropping or failing", async () => {
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 10, 0, 0));
+    const limiter = githubWriteLimiter({ defaultCap: 3, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+
+    const ran: Array<{ id: number; at: number }> = [];
+    const waits4: Array<GithubWriteWait | null> = [];
+    const waits5: Array<GithubWriteWait | null> = [];
+
+    // 3 writes fill hour 1 at 10:00, 10:05, 10:10.
+    const r1 = await limiter.run({ kind: "push", token: "GIT_CI_TOKEN" }, async () => { ran.push({ id: 1, at: clock.now() }); return "ok-1"; });
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 10, 5, 0));
+    const r2 = await limiter.run({ kind: "branch_delete", token: "GIT_CI_TOKEN" }, async () => { ran.push({ id: 2, at: clock.now() }); return "ok-2"; });
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 10, 10, 0));
+    const r3 = await limiter.run({ kind: "rerun", token: "GIT_CI_TOKEN" }, async () => { ran.push({ id: 3, at: clock.now() }); return "ok-3"; });
+    expect([r1, r2, r3]).toEqual(["ok-1", "ok-2", "ok-3"]);
+
+    // 4th and 5th writes arrive at 10:15: both must queue (never fail, never drop).
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 10, 15, 0));
+    let settled4 = false;
+    let settled5 = false;
+    const p4 = limiter
+      .run({ kind: "push", token: "GIT_CI_TOKEN", onWait: (w) => waits4.push(w) }, async () => { ran.push({ id: 4, at: clock.now() }); return "ok-4"; })
+      .then((v) => { settled4 = true; return v; });
+    const p5 = limiter
+      .run({ kind: "cancel", token: "GIT_CI_TOKEN", onWait: (w) => waits5.push(w) }, async () => { ran.push({ id: 5, at: clock.now() }); return "ok-5"; })
+      .then((v) => { settled5 = true; return v; });
+    await clock.flush();
+
+    expect(settled4).toBe(false);
+    expect(settled5).toBe(false);
+    expect(waits4[0]).toEqual({ nextSlotAt: Date.UTC(2025, 0, 15, 11, 0, 0), position: 1 });
+    expect(waits5[0]).toEqual({ nextSlotAt: Date.UTC(2025, 0, 15, 11, 5, 0), position: 2 });
+    expect(ciBudgetWaitWords(waits4[0]!.nextSlotAt)).toBe("waiting for GitHub budget, next slot at 11:00 UTC");
+
+    // Halfway through the hour neither has run yet.
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 10, 59, 59));
+    expect(settled4).toBe(false);
+    expect(settled5).toBe(false);
+
+    // At 11:00:00, write 1 expires -> write 4 runs immediately, write 5 still waits until 11:05:00.
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 11, 0, 0));
+    expect(await p4).toBe("ok-4");
+    expect(settled4).toBe(true);
+    expect(waits4.at(-1)).toBeNull();
+    expect(settled5).toBe(false);
+
+    // At 11:05:00, write 2 expires -> write 5 runs and succeeds.
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 11, 5, 0));
+    expect(await p5).toBe("ok-5");
+    expect(settled5).toBe(true);
+    expect(waits5.at(-1)).toBeNull();
+
+    expect(ran).toEqual([
+      { id: 1, at: Date.UTC(2025, 0, 15, 10, 0, 0) },
+      { id: 2, at: Date.UTC(2025, 0, 15, 10, 5, 0) },
+      { id: 3, at: Date.UTC(2025, 0, 15, 10, 10, 0) },
+      { id: 4, at: Date.UTC(2025, 0, 15, 11, 0, 0) },
+      { id: 5, at: Date.UTC(2025, 0, 15, 11, 5, 0) },
+    ]);
+
+    const stats = limiter.stats24h();
+    expect(stats.total).toBe(5);
+    expect(stats.queued).toBe(0);
+    expect(stats.byToken).toEqual([
+      {
+        token: "GIT_CI_TOKEN",
+        total: 5,
+        lastHour: 3,
+        cap: 3,
+        queued: 0,
+        nextSlotAt: null,
+        counts: { push: 2, branch_delete: 1, rerun: 1, cancel: 1 },
+      },
+    ]);
+  });
+
+  it("caps each token independently and defaults to 40 writes an hour", async () => {
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 12, 0, 0));
+    const limiter = githubWriteLimiter({ windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+    expect(DEFAULT_GITHUB_WRITES_PER_HOUR).toBe(40);
+
+    // Fill GIT_CI_TOKEN to cap=1; GIT_TOKEN must still run immediately.
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", cap: 1 }, async () => "ci-1");
+    let ci2Done = false;
+    const ci2 = limiter.run({ kind: "push", token: "GIT_CI_TOKEN", cap: 1 }, async () => "ci-2").then((v) => { ci2Done = true; return v; });
+    const main1 = await limiter.run({ kind: "branch_delete", token: "GIT_TOKEN", cap: 1 }, async () => "main-1");
+    expect(main1).toBe("main-1");
+    expect(ci2Done).toBe(false);
+
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 13, 0, 0));
+    expect(await ci2).toBe("ci-2");
+  });
+
+  it("criterion 2: pushes, branch deletes, re-runs and cancels all go through the same limiter", async () => {
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 14, 0, 0));
+    const limiter = githubWriteLimiter({ defaultCap: 4, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+
+    const calls: string[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url}`);
+      if (method === "GET" && url.includes("/actions/runs?head_sha=")) {
+        return new Response(JSON.stringify({ workflow_runs: [{ id: 99, head_sha: "abc123", status: "in_progress" }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 201 });
+    };
+    const hosts = gitHostService({ fetch: fakeFetch, writeLimiter: limiter });
+    const sendRunner = async (build: (id: string) => Record<string, unknown>) => {
+      const payload = build("req-1");
+      calls.push(`RUNNER ${String(payload.phase)}`);
+      return { status: payload.phase === "publish" ? "published" : "unpublished", branch: "bossman-ci/t1", commit: "abc123", hasWorkflows: true } as never;
+    };
+
+    // 1. Push of bossman-ci branch
+    await publishCiBranch(limiter, { token: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }, sendRunner, { projectId: "p1", ticketId: "t1", target: "main", commit: "abc123" });
+    // 2. Branch delete via runner unpublish
+    await unpublishCiBranch(limiter, { token: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }, sendRunner, { projectId: "p1", ticketId: "t1", target: "main" });
+    // 3. Branch delete via GitHub API
+    expect(await hosts.deleteCiBranch(CFG, "tok", "bossman-ci/t2", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
+    // 4. Workflow re-run via GitHub API
+    expect(await hosts.rerunRun(CFG, "tok", 42, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
+
+    // 5. Cancel (5th write on cap=4) must wait for the next hour and run then!
+    let cancelDone = false;
+    const cancelP = hosts.cancelRuns(CFG, "tok", "abc123", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }).then((r) => {
+      cancelDone = true;
+      return r;
+    });
+    await clock.flush();
+    expect(cancelDone).toBe(false);
+    expect(calls.some((c) => c.includes("/actions/runs/99/cancel"))).toBe(false);
+
+    // 6. Rerun failed jobs also queues behind cancel
+    let failedRerunDone = false;
+    const failedRerunP = hosts.rerunFailedJobs(CFG, "tok", 77, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }).then((r) => {
+      failedRerunDone = true;
+      return r;
+    });
+    await clock.flush();
+    expect(failedRerunDone).toBe(false);
+
+    // Advance 1 hour -> both queued writes execute and succeed
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 15, 0, 0));
+    expect(await cancelP).toEqual({ cancelled: 1, still: 0 });
+    expect(await failedRerunP).toEqual({ ok: true });
+    expect(calls).toContain("RUNNER publish");
+    expect(calls).toContain("RUNNER unpublish");
+    expect(calls).toContain("DELETE https://api.github.com/repos/example-org/example-repo/git/refs/heads/bossman-ci/t2");
+    expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/42/rerun");
+    expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/99/cancel");
+    expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/77/rerun-failed-jobs");
+
+    const stats = limiter.stats24h();
+    expect(stats.byToken[0]?.counts).toEqual({ push: 1, branch_delete: 2, rerun: 2, cancel: 1 });
+  });
+
+  it("criterion 2 guard: fails if any server file makes a GitHub write bypassing the limiter", () => {
+    const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
+    const realFiles = walkTs(srcRoot, srcRoot);
+    expect(findBypassingGithubWrites(realFiles)).toEqual([]);
+
+    // Prove the guard catches every kind of bypass: direct publish/unpublish, unwrapped git-hosts write, and stray API call.
+    const bad = findBypassingGithubWrites([
+      { rel: "services/sneaky.ts", text: 'runners.request(id, () => ({ type: "workspace.merge", phase: "publish" }));' },
+      { rel: "services/sneaky2.ts", text: 'runners.request(id, () => ({ type: "workspace.merge", phase: "unpublish" }));' },
+      { rel: "services/git-hosts.ts", text: 'const r = await call(cfg, token, "POST", `/actions/runs/${id}/rerun`);' },
+      { rel: "services/git-hosts.ts", text: 'const r = await call(cfg, token, "DELETE", `/git/refs/heads/${b}`);' },
+      { rel: "services/stray.ts", text: 'fetch("https://api.github.com/repos/a/b/actions/runs/1/cancel", { method: "POST" });' },
+    ]);
+    expect(bad).toHaveLength(5);
+  });
+
+  it("reads the project CI cap from the database and persists it via PATCH /api/projects/:id", async () => {
+    const opened = await openPglite();
+    cleanups.push(opened.close);
+    const built = await buildApp({ db: opened.db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false });
+    cleanups.push(() => built.app.close());
+    const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "owner", password: "correct horse battery" } });
+    const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+    const co = await built.app.inject({ method: "POST", url: "/api/companies", headers: { cookie }, payload: { name: "Acme" } });
+    const companyId = (co.json() as { company: { id: string } }).company.id;
+    const pr = await built.app.inject({ method: "POST", url: `/api/companies/${companyId}/projects`, headers: { cookie }, payload: { name: "Core" } });
+    const projectId = pr.json().id as string;
+
+    // Default is null (falls back to 40)
+    expect(pr.json().githubWritesPerHour).toBeNull();
+
+    // Update to 25 writes/hour
+    const patched = await built.app.inject({ method: "PATCH", url: `/api/projects/${projectId}`, headers: { cookie }, payload: { githubWritesPerHour: 25 } });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json().githubWritesPerHour).toBe(25);
+
+    // Reject out-of-range values
+    const tooHigh = await built.app.inject({ method: "PATCH", url: `/api/projects/${projectId}`, headers: { cookie }, payload: { githubWritesPerHour: 501 } });
+    expect(tooHigh.statusCode).toBe(400);
+    const zero = await built.app.inject({ method: "PATCH", url: `/api/projects/${projectId}`, headers: { cookie }, payload: { githubWritesPerHour: 0 } });
+    expect(zero.statusCode).toBe(400);
+
+    // Reset to default (null)
+    const cleared = await built.app.inject({ method: "PATCH", url: `/api/projects/${projectId}`, headers: { cookie }, payload: { githubWritesPerHour: null } });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json().githubWritesPerHour).toBeNull();
+  });
+
+  it("uses projectCapReader to honour a project's configured cap", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co" }).returning();
+    const [p] = await db.insert(projects).values({ companyId: co!.id, name: "P", githubWritesPerHour: 2 }).returning();
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 8, 0, 0));
+    const limiter = githubWriteLimiter({ capForProject: projectCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: p!.id }, async () => 1);
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: p!.id }, async () => 2);
+    let ran3 = false;
+    const p3 = limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: p!.id }, async () => { ran3 = true; return 3; });
+    await clock.flush();
+    expect(ran3).toBe(false);
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 9, 0, 0));
+    expect(await p3).toBe(3);
+  });
+
+  it("criterion 3: Health API shows last 24 hours' writes per kind and token, and merge gate reports budget waits plainly", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App" }).returning();
+    const [ticket] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: proj!.id, title: "Budget wait ticket", number: 4241, systemState: "review", risk: "medium" })
+      .returning();
+    await db.insert(reviewRequests).values({ ticketId: ticket!.id, kind: "code", status: "approved", round: 1 });
+
+    // 1. Health service reports 24-hour counts per kind and token + active queue
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 13, 30, 0));
+    const limiter = githubWriteLimiter({ defaultCap: 2, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN" }, async () => "ok");
+    await limiter.run({ kind: "branch_delete", token: "GIT_CI_TOKEN" }, async () => "ok");
+    await limiter.run({ kind: "rerun", token: "GIT_TOKEN" }, async () => "ok");
+    const queued = limiter.run({ kind: "cancel", token: "GIT_CI_TOKEN" }, async () => "ok");
+    await clock.flush();
+
+    const health = await dataHealthService(db, { now: () => new Date(clock.now()), githubWrites: limiter }).read();
+    expect(health.githubWrites.total).toBe(3);
+    expect(health.githubWrites.queued).toBe(1);
+    expect(health.githubWrites.nextSlotAt).toBe(new Date(Date.UTC(2025, 0, 15, 14, 30, 0)).toISOString());
+    expect(health.githubWrites.byToken).toEqual([
+      {
+        token: "GIT_CI_TOKEN",
+        total: 2,
+        lastHour: 2,
+        cap: 2,
+        queued: 1,
+        nextSlotAt: new Date(Date.UTC(2025, 0, 15, 14, 30, 0)).toISOString(),
+        counts: { push: 1, branch_delete: 1, rerun: 0, cancel: 0 },
+      },
+      {
+        token: "GIT_TOKEN",
+        total: 1,
+        lastHour: 1,
+        cap: 2,
+        queued: 0,
+        nextSlotAt: null,
+        counts: { push: 0, branch_delete: 0, rerun: 1, cancel: 0 },
+      },
+    ]);
+
+    // Release queued write so no dangling promise remains
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 14, 30, 0));
+    await queued;
+
+    // 2. Merge gate (mergeState, holderPhase, runningMerges, mergeQueueService) says "waiting for GitHub budget, next slot at HH:MM UTC"
+    const ctx = reviewContext(db, { runners: {} as never, work: {} as never, loops: {} as never });
+    const since = Date.UTC(2025, 0, 15, 13, 35, 0);
+    const nextSlotAt = Date.UTC(2025, 0, 15, 14, 30, 0);
+    ctx.landings.set(ticket!.id, { state: "running", startedAt: new Date(since).toISOString(), command: null, startedBy: "Boss Man" });
+    ctx.landingBeat.set(ticket!.id, Date.now());
+    ctx.ciBudgetWaits.set(ticket!.id, { since, nextSlotAt });
+
+    const self = {
+      landing: async (id: string) => ({ state: "running" as const, startedAt: new Date(since).toISOString(), startedBy: "Boss Man", stale: false, phase: "checking" as const }),
+    } as never;
+    expect(await mergeState.call(self, ctx, ticket!.id)).toBe("merge waiting for GitHub budget, next slot at 14:30 UTC");
+    expect(holderPhase(ctx, ticket!.id)).toBe("waiting for GitHub budget, next slot at 14:30 UTC");
+
+    const live = runningMerges.call(self, ctx);
+    expect(live[0]?.ciBudget).toEqual({
+      since: new Date(since).toISOString(),
+      nextSlotAt: new Date(nextSlotAt).toISOString(),
+    });
+
+    const mq = mergeQueueService(db, {
+      runningMerges: () => live,
+      runningChecks: async () => [],
+      queueStatus: async () => ({ slots: 2, running: 0, waiting: 0 }),
+      limit: async () => 2,
+      now: () => new Date(Date.UTC(2025, 0, 15, 13, 40, 0)),
+    });
+    const view = await mq.get(co!.id);
+    expect(view.waiting).toHaveLength(1);
+    expect(view.waiting[0]?.label).toBe("waiting for GitHub budget, next slot at 14:30 UTC");
+  });
+});

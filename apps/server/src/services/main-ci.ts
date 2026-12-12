@@ -576,7 +576,7 @@ export function mainCiService(
             await openHiccupTicket(p, state, run, workflow, reason);
           } else if (typeof deps.gitHosts.rerunRun === "function") {
             const actionsToken = await deps.gitCiToken?.(p.companyId);
-            const { got } = await withActionsToken({ cfg, token, ...(actionsToken ? { actionsToken } : {}) }, (t) => deps.gitHosts.rerunRun(cfg, t, run.id), Boolean);
+            const { got } = await withActionsToken({ cfg, token, ...(actionsToken ? { actionsToken } : {}), companyId: p.companyId, projectId: p.id }, (t, tokenName) => deps.gitHosts.rerunRun(cfg, t, run.id, { tokenName, companyId: p.companyId, projectId: p.id }), Boolean);
             reruns[run.id] = count + 1;
             const summary = got
               ? `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); requested a re-run.`

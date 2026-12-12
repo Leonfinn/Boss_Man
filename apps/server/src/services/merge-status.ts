@@ -11,6 +11,7 @@ import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merge
 import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
+import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
@@ -107,6 +108,9 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2119 (R43): waiting for another ticket's landing turn: the Merges tab's words, not a bare "merging".
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
+  // BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy.
+  const budget = ctx.ciBudgetWaits.get(ticketId);
+  if (budget) return `merge ${ciBudgetWaitWords(budget.nextSlotAt)}`;
   const ci = ctx.ciWaits.get(ticketId);
   if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId))}`;
   const turn = ctx.turnWaits.get(ticketId);
@@ -245,15 +249,16 @@ export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = fa
 }
 
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
-export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[] }; turn?: TurnWait; pushingSince?: string }> {
-  const { landings, phases, ciWaits, turnWaits } = ctx;
+export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[] }; ciBudget?: { since: string; nextSlotAt: string }; turn?: TurnWait; pushingSince?: string }> {
+  const { landings, phases, ciWaits, ciBudgetWaits, turnWaits } = ctx;
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
     const ci = ciWaits.get(ticketId);
+    const budget = ciBudgetWaits.get(ticketId);
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
-    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
+    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting } } : {}), ...(budget ? { ciBudget: { since: new Date(budget.since).toISOString(), nextSlotAt: new Date(budget.nextSlotAt).toISOString() } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
   });
 }
 
@@ -262,7 +267,9 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  * building the merge copy or pushing ("merging" covers both: one phase marks the start of a landing and its push), waiting
  * for another ticket's turn, or "no merge running" when it has none on this server (it will start again, DR-026).
  */
-export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
+export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "ciBudgetWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
+  const budget = ctx.ciBudgetWaits.get(ticketId);
+  if (budget) return ciBudgetWaitWords(budget.nextSlotAt);
   const ci = ctx.ciWaits.get(ticketId);
   if (ci) return ciPhaseWords(ci.since, checkEnd);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
@@ -638,7 +645,7 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
   const { db, deps, ciWaits, prTarget } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
-  const rows = await db.select({ companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
+  const rows = await db.select({ id: projects.id, companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
   const seen = new Set<string>(); // not state: local to this call
   for (const p of rows) {
     const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase).catch(() => null);
@@ -650,7 +657,7 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     try {
       for (const b of await deps.gitHosts.ciBranches(target.cfg, target.token)) {
         if (Date.now() - b.committedAt < maxAgeMs || ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
-        if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch)) out.deleted.push(b.branch);
+        if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch, { tokenName: "GIT_TOKEN", companyId: p.companyId, projectId: p.id })) out.deleted.push(b.branch);
         else out.failed++;
       }
     } catch {

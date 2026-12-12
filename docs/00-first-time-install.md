@@ -320,6 +320,8 @@ Check it worked: the message says "The token can read and push to the repo." If 
 
 Only the two pushes to `bossman-ci/*` use it; everything else keeps `GIT_TOKEN`. Without it nothing changes: the pushes use `GIT_TOKEN` and its owner gets the emails. Agents never see either token. The other way is to mute those emails on the owner's account: GitHub, Settings > Notifications > System > Actions, choose "Don't notify". That also mutes real failures of the owner's own pushes.
 
+**Hourly cap on GitHub writes.** Every GitHub write the server makes (`bossman-ci/*` branch pushes, branch deletes, workflow re-runs and cancels) goes through one hourly limiter per token. The default cap is **40 writes an hour** — set far below GitHub's own secondary limit of 500 content-generating requests an hour (80 a minute) so a busy merge queue does not trip GitHub's automated abuse checks. Over the cap, extra writes wait in a queue rather than failing or being dropped, and the merge queue shows "waiting for GitHub budget, next slot at HH:MM UTC". Adjust the cap per project under **Settings → Projects → Edit settings → GitHub writes per hour (CI token)**, and see the last 24 hours' writes per kind and token under **Settings → Server and runner → Updates → Server health**.
+
 ## 10. Wizard steps "Checks before merging" and "What pays for the CEO"
 
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.

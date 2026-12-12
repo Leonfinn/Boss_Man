@@ -104,4 +104,55 @@ describe("Server health", () => {
     expect(text("health-db")).toContain("growth: not enough history yet");
     expect(text("health-slow")).toContain("No query is running over 60 seconds.");
   });
+
+  it("shows the last 24 hours' GitHub writes per kind and token, plus queued budget waits (BOS-4241)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          disk: null,
+          database: { bytes: 1024 ** 2 * 40, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+          limits: { statementTimeouts: 0, poolFull: 0 },
+          githubWrites: {
+            windowHours: 24,
+            defaultCap: 40,
+            total: 46,
+            queued: 2,
+            nextSlotAt: "2025-01-15T14:30:00.000Z",
+            byToken: [
+              {
+                token: "GIT_CI_TOKEN",
+                total: 42,
+                lastHour: 40,
+                cap: 40,
+                queued: 2,
+                nextSlotAt: "2025-01-15T14:30:00.000Z",
+                counts: { push: 20, branch_delete: 15, rerun: 5, cancel: 2 },
+              },
+              {
+                token: "GIT_TOKEN",
+                total: 4,
+                lastHour: 1,
+                cap: 40,
+                queued: 0,
+                nextSlotAt: null,
+                counts: { push: 0, branch_delete: 3, rerun: 1, cancel: 0 },
+              },
+            ],
+          },
+          slowQueries: [],
+          warnings: [],
+        }),
+      ),
+    );
+    render(<ServerHealth />);
+    await screen.findByTestId("health-github-writes");
+    expect(text("health-github-writes")).toContain("46 in all");
+    expect(text("health-github-writes-queued")).toContain("2 waiting for GitHub budget, next slot at 14:30 UTC");
+    expect(text("health-github-writes-GIT_CI_TOKEN")).toContain("GIT_CI_TOKEN");
+    expect(text("health-github-writes-GIT_CI_TOKEN")).toContain("42 in 24 h (40/40 this hour)");
+    expect(text("health-github-writes-GIT_CI_TOKEN")).toContain("Pushes: 20 · Deletes: 15 · Re-runs: 5 · Cancels: 2");
+    expect(text("health-github-writes-GIT_TOKEN")).toContain("GIT_TOKEN");
+    expect(text("health-github-writes-GIT_TOKEN")).toContain("Pushes: 0 · Deletes: 3 · Re-runs: 1 · Cancels: 0");
+  });
 });
