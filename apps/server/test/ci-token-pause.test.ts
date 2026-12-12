@@ -7,6 +7,7 @@ import { openPglite } from "../src/db/client.js";
 import { companies, decisions, settings } from "../src/db/schema.js";
 import { secretsService } from "../src/services/secrets.js";
 import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
+import { ownerTodoFixKey } from "../src/services/decisions.js";
 import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
 import { CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard } from "../src/services/ci-token-pause.js";
 
@@ -87,6 +88,31 @@ describe("the owner's card", () => {
       await db.update(decisions).set({ status: "answered", answer: "Done" }).where(eq(decisions.companyId, id));
       await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 2 * CI_TOKEN_PAUSE_MS));
       expect(await cards(db, id)).toHaveLength(1);
+    });
+  });
+
+  it("the pause card is held while GitHub's docs have misled the owner in the last 30 days, and the owner sees nothing", async () => {
+    await withCompany("pause-h", async (db, id) => {
+      // An earlier GitHub card the owner answered "My screen looks different" a week ago.
+      await db.insert(decisions).values({
+        companyId: id,
+        kind: "question",
+        question: "An earlier GitHub step",
+        options: ["Done", SCREEN_DIFFERENT_OPTION],
+        recommendedOption: "Done",
+        tier: "owner",
+        status: "answered",
+        answer: SCREEN_DIFFERENT_OPTION,
+        answeredAt: new Date(Date.now() - 7 * 86_400_000),
+        context: { type: "owner_todo", ofDecisionId: "system", steps: ["On GitHub, open Settings."], ownerMustDo: true },
+      } as never);
+      // The old code raised the card whatever the record said.
+      expect(await raiseCiPauseCard(db, id, { said: "Sorry. Your account was suspended. (made up)", until: new Date(), episodeAt: "episode-held" })).toBe(false);
+      const open = (await cards(db, id)).filter((d) => d.status === "open");
+      expect(open.filter((d) => d.dedupeKey === ciPauseCardKey(id, "episode-held"))).toHaveLength(0);
+      const fix = open.filter((d) => d.dedupeKey === ownerTodoFixKey(ciPauseCardKey(id, "episode-held")));
+      expect(fix).toHaveLength(1);
+      expect(fix[0]!.tier).toBe("ceo");
     });
   });
 
