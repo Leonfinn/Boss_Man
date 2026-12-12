@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { currentReportSamples, isMadeUpReading, normaliseUtilization, parseClaudeRateLimit, parseCodexRateLimits, parseOpenRouterCredits, parseOpenRouterKeyUsage, windowHasReset, toDate, windowLabel } from "../src/quota.js";
+import { currentReportSamples, isMadeUpReading, normaliseUtilization, parseClaudeRateLimit, parseCodexRateLimits, parseOllamaBalance, parseOllamaUsage, parseOpenRouterCredits, parseOpenRouterKeyUsage, PROVIDER_USAGE_ENV, windowHasReset, toDate, windowLabel } from "../src/quota.js";
 
 describe("OpenRouter's own usage (BOS-3337)", () => {
   it("reads the key endpoint's all-time usage and the limit only when the key has one", () => {
@@ -245,5 +245,54 @@ describe("currentReportSamples (BOS-1916, BOS-2676)", () => {
     const older = [at("2026-11-21T07:00:00.000Z", "five_hour"), at("2026-11-21T07:00:00.000Z", "seven_day")];
     const newest = at("2026-11-21T08:00:00.000Z", "five_hour");
     expect(currentReportSamples([...older, newest], NOW)).toEqual([newest]);
+  });
+});
+
+describe("Ollama Cloud's own balance and usage (BOS-4260)", () => {
+  // The examples are the documented responses at docs.ollama.com/api/balance.md and /api/cloud-usage.md, read 12 Dec 2026.
+  const balance = {
+    included: { balance_usd: 72.5, allowance_usd: 100, period: { from: "2026-09-15T09:30:00Z", until: "2026-10-15T09:30:00Z" } },
+    purchased: { balance_usd: 25 },
+  };
+  const usage = {
+    range: "7d",
+    scope: "self",
+    granularity: "day",
+    from: "2026-09-24T00:00:00Z",
+    until: "2026-10-01T02:30:00Z",
+    totals: { request_count: 540, usage_usd: 26.99, input_tokens: 59_500_000, cached_input_tokens: 0, output_tokens: 269_500 },
+    buckets: [],
+  };
+
+  it("reads the included balance, the allowance, the spent figure and the plan's period", () => {
+    expect(parseOllamaBalance(balance)).toEqual({
+      remainingMicros: 72_500_000,
+      allowanceMicros: 100_000_000,
+      spentMicros: 27_500_000,
+      periodStart: "2026-09-15T09:30:00Z",
+      periodEnd: "2026-10-15T09:30:00Z",
+      purchasedMicros: 25_000_000,
+    });
+  });
+
+  it("reads the account's own spend in the range from totals.usage_usd", () => {
+    expect(parseOllamaUsage(usage)).toEqual({ usageMicros: 26_990_000, requestCount: 540, from: "2026-09-24T00:00:00Z", until: "2026-10-01T02:30:00Z" });
+  });
+
+  it("gives up (null, never 0) on a legacy plan, a bad number and anything unrecognised", () => {
+    // A legacy plan's included has only session/weekly percentages: no dollar balance to guess.
+    expect(parseOllamaBalance({ included: { session: { remaining_percent: 75, resets_at: "2026-10-01T07:00:00Z" }, weekly: { remaining_percent: 40, resets_at: "2026-10-05T00:00:00Z" } }, purchased: { balance_usd: 25 } })).toMatchObject({ remainingMicros: null, allowanceMicros: null, spentMicros: null, purchasedMicros: 25_000_000 });
+    // A number it can't read is dropped rather than guessed: the allowance still reads, the balance and spend stay unknown.
+    expect(parseOllamaBalance({ included: { balance_usd: "72.5", allowance_usd: 100 } })).toMatchObject({ remainingMicros: null, allowanceMicros: 100_000_000, spentMicros: null });
+    // Nothing it can read at all is null.
+    expect(parseOllamaBalance({ included: {} })).toBeNull();
+    expect(parseOllamaBalance({})).toBeNull();
+    expect(parseOllamaBalance(null)).toBeNull();
+    expect(parseOllamaUsage({ totals: { usage_usd: "26.99" } })).toBeNull();
+    expect(parseOllamaUsage({})).toBeNull();
+  });
+
+  it("finds the key in the same env name the runs use", () => {
+    expect(PROVIDER_USAGE_ENV["ollama"]).toBe("OLLAMA_API_KEY");
   });
 });

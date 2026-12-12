@@ -715,6 +715,69 @@ function ProviderUsageLine({ s }: { s: FundingStatus }) {
   );
 }
 
+/**
+ * Ollama Cloud's own figure as the headline (BOS-4260): of the plan's included allowance, what is left and what
+ * is spent this period, read from ollama.com with the same key the runs use (BOS-3540 makes clear why Boss Man's
+ * per-run estimate reads low: OpenCode 1.x counts only the last model call). Boss Man's own estimate becomes the
+ * secondary line; with no reading the card shows the estimate alone and says it can't compare.
+ */
+function OllamaAccount({ s }: { s: FundingStatus }) {
+  const a = s.providerAccount;
+  const estimate = (
+    <span className="muted" style={{ fontSize: 12 }}>
+      Boss Man counts its own runs at {usd(s.totalSpentMicros)} in the last 7 days, a list-price estimate; it reads low
+      while OpenCode 1.x is in use (see the note below). The figure above is Ollama's own.
+    </span>
+  );
+  if (!a) {
+    return (
+      <>
+        <span className="big">
+          {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
+        </span>
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama's own usage page isn't readable from here, so this is Boss Man's estimate, not the account's figure. See the usage page at{" "}
+          <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
+            ollama.com
+          </a>
+          .
+        </span>
+      </>
+    );
+  }
+  const left =
+    a.remainingMicros !== null && a.allowanceMicros !== null ? (
+      <span className="big">
+        {usd(a.remainingMicros)} <small>of {usd(a.allowanceMicros)} left</small>
+      </span>
+    ) : a.windowSpentMicros !== null ? (
+      <span className="big">
+        {usd(a.windowSpentMicros)} <small>spent this week at Ollama, per Ollama</small>
+      </span>
+    ) : null;
+  return (
+    <>
+      {left}
+      <div className="muted" style={{ fontSize: 13 }} data-testid="ollama-account-line">
+        {a.spentMicros !== null && a.allowanceMicros !== null ? `${usd(a.spentMicros)} spent this period` : null}
+        {a.periodEnd ? `${a.spentMicros !== null && a.allowanceMicros !== null ? " · " : ""}resets ${when(a.periodEnd)}` : null}
+        {a.purchasedMicros !== null && a.purchasedMicros > 0 ? ` · ${usd(a.purchasedMicros)} in purchased credit` : null}
+        {` · read from Ollama ${ago(a.ageSeconds) || "now"}`}
+      </div>
+      {a.windowSpentMicros !== null && (
+        <span className="muted" style={{ fontSize: 12 }}>
+          Ollama says the account spent {usd(a.windowSpentMicros)} in these 7 days{a.windowRequests !== null ? ` over ${a.windowRequests.toLocaleString()} requests` : ""}, from{" "}
+          <a href="https://ollama.com/settings/usage" target="_blank" rel="noreferrer">
+            ollama.com
+          </a>
+          .
+        </span>
+      )}
+      {estimate}
+    </>
+  );
+}
+
 export function SourceCard({ s }: { s: FundingStatus }) {
   const kind = s.source.kind === "api_credit" ? "API credit" : s.source.kind === "subscription" ? "Subscription" : s.source.kind === "api_payg" ? "API, pay as you go" : s.source.kind;
   return (
@@ -792,9 +855,7 @@ export function SourceCard({ s }: { s: FundingStatus }) {
         // A subscription isn't paid per run. Ollama Cloud's plan includes a dollar allowance of usage credits, so its
         // spend through Boss Man is real money; any other plan's figure is its own (tokens below, quota when it reports).
         s.source.provider === "ollama" ? (
-          <span className="big">
-            {usd(s.totalSpentMicros)} <small>spent through Boss Man on Ollama Cloud</small>
-          </span>
+          <OllamaAccount s={s} />
         ) : (
           <span className="muted">No quota reported yet. It shows here after the first run on this subscription.</span>
         )
