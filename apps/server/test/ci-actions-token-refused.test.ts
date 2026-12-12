@@ -206,7 +206,21 @@ describe("BOS-4238: while the pause is on, nothing is asked of GitHub with eithe
     const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
     expect(gh.tokensUsed()).toEqual(["ci-token"]);
     expect(r.outcome.kind).toBe("passed");
+    // Once for the push GitHub took, once for the re-run it then took (each clears an earlier pause; the second finds none).
+    expect(g.events).toEqual(["recovered", "recovered"]);
+  });
+
+  // Round 1 (infra review): an account reinstated after an appeal passes with no re-run or cancel, so only the push shows it works.
+  it("a clean push and pass, with no re-run, reports the second account as recovered; with no second account's token it reports nothing", async () => {
+    const gh = fakeGitHub(null, passed);
+    const g = fakeGate(null);
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(r.outcome.kind).toBe("passed");
+    expect(gh.calls).toEqual([]);
     expect(g.events).toEqual(["recovered"]);
+    const none = fakeGate(null);
+    await wait({ cfg, token: "main-token", pause: none.gate }, fakeGitHub(null, passed).hosts as never);
+    expect(none.events).toEqual([]);
   });
 });
 

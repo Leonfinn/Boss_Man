@@ -747,7 +747,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       expect((await c.req("PUT", `/api/secrets/${ciSecret.id}/value`, { value: "made-up-new-ci-token" })).statusCode).toBe(200);
       await vi.waitFor(async () => expect((await pausedCards(c))[0]!.status).toBe("answered"), { timeout: 5_000 });
       expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
-      expect(Date.parse((await holdView(c.db, c.ticket.id))!.releaseAt!)).toBeLessThanOrEqual(Date.now());
+      // The date is gone (BOS-4238, review round 1: cleared, not moved to now, so a hold that still waits on something shows no date).
+      expect((await holdView(c.db, c.ticket.id))?.releaseAt ?? null).toBeNull();
     });
   });
 

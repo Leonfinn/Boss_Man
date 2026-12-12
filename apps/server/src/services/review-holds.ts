@@ -349,6 +349,22 @@ export async function ensurePauseHold(db: Db, ticketId: string, until: Date, rea
 }
 
 /**
+ * BOS-4238: ends the date ensurePauseHold gave Boss Man's own open holds (those with no reviewer and no review row), for one
+ * company or, with no id, every company: the pause is over, or "Wait for GitHub CI" was turned off. Only the date goes: a hold
+ * that also waits on a ticket keeps that wait, and one with nothing else left is released by releaseReadyHolds. No other
+ * system hold sets a date, so every dated one is a pause's (even one that began as a hold for something else). Returns the count.
+ */
+export async function clearPauseDates(db: Db, companyId?: string): Promise<number> {
+  const mine = companyId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, companyId)) : null;
+  const rows = await db
+    .update(reviewHolds)
+    .set({ releaseAt: null })
+    .where(and(eq(reviewHolds.status, "open"), isNull(reviewHolds.reviewerAgentId), isNull(reviewHolds.reviewRequestId), isNotNull(reviewHolds.releaseAt), mine ? inArray(reviewHolds.ticketId, mine) : undefined))
+    .returning({ id: reviewHolds.id });
+  return rows.length;
+}
+
+/**
  * BOS-3247: puts an approved ticket in "Passed, held" on a stuck-work fault's card instead of sending it back. Boss Man's own
  * hold, with no reviewer: it ends when the card is no longer open (closed by its cause going, answered, or "Not a fault"), and
  * releaseReadyHolds then starts the merge again on the unchanged head. A reviewer's open hold already holds every merge path and

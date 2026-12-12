@@ -3,12 +3,13 @@
 // owner's own token, which owns the repo and could be locked the same way. Now such a refusal pauses the second account's token
 // for CI_TOKEN_PAUSE_MS, makes no call with either token meanwhile, and raises one card to the owner. The pause is a row in
 // `settings` (kept across restarts and the blue/green swap), never memory. ci-publish.ts reads it through CiPauseGate.
-import { and, eq, inArray, isNull, like } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { reviewHolds, settings, tickets } from "../db/schema.js";
-import { CI_PAUSED, type ActionsRefusal, type CiPauseGate, type CiPauseState } from "./ci-publish.js";
+import { settings } from "../db/schema.js";
+import type { ActionsRefusal, CiPauseGate, CiPauseState } from "./ci-publish.js";
 import { clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 import { saidOf } from "./git-hosts.js";
+import { clearPauseDates } from "./review-holds.js";
 import { SCREEN_DIFFERENT_OPTION } from "./steps.js";
 
 /** How long the second account's token stays unused after GitHub refused it; then one call asks again. A new grant ends it sooner. */
@@ -55,7 +56,7 @@ export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said:
       steps: [
         `On GitHub, sign in as the second account and open its profile page. You should see the account's name and, if GitHub has suspended it, a notice saying so. Answer "${SCREEN_DIFFERENT_OPTION}" instead of going on when the page shows neither. If the account is suspended, contact GitHub Support to ask why and to appeal. (not seen: ${CI_ACCOUNT_DOC}, 2026-12-12)`,
         `To use a different second account instead: on GitHub, add it as a collaborator on the repo with write access and, signed in as it, create a classic token with the scopes repo and workflow. (not seen: ${PAT_DOC}, 2026-12-12)`,
-        "In Boss Man open Settings → Secrets, press the Add button, set Name to `Merge gate token (second account)`, paste the new token into the value box and save. Then grant it to the company on the same screen. This card closes itself once the token is granted, and the pause ends with it.",
+        "In Boss Man open Settings → Secrets and scroll to All stored secrets. Open the secret granted under the Variable name `GIT_CI_TOKEN`, paste the new token into Rotate: new value and press Rotate. This card closes itself once the token is changed, and the pause ends with it. A company can hold only one GIT_CI_TOKEN, so rotate it rather than making a new one.",
       ],
       check: 'Check it worked: the next merge that waits for GitHub CI no longer says "GitHub CI is paused" and shows GitHub\'s run.',
       rollback: "Nothing to undo: if you do nothing, Boss Man asks GitHub about the second account again by itself after the time above, and pauses again if GitHub still refuses it.",
@@ -71,30 +72,38 @@ export async function raiseCiPauseCard(db: Db, companyId: string, pause: { said:
  * CI_TOKEN_PAUSE_MS. A refusal after the pause ran out starts another one in the same episode, so the owner's card is the same one.
  */
 export async function pauseCiToken(db: Db, companyId: string, refusal: ActionsRefusal, now: Date = new Date()): Promise<void> {
-  const prior = await readRow(db, companyId);
   const said = saidOf(refusal.said);
   const until = new Date(now.getTime() + CI_TOKEN_PAUSE_MS);
-  const value: PauseRow = { episodeAt: prior?.episodeAt ?? now.toISOString(), until: until.toISOString(), said, ...(refusal.status !== undefined ? { status: refusal.status } : {}), at: now.toISOString() };
+  const fresh: PauseRow = { episodeAt: now.toISOString(), until: until.toISOString(), said, ...(refusal.status !== undefined ? { status: refusal.status } : {}), at: now.toISOString() };
+  // The first writer's row stands (insert if absent, then read what is there): two refusals at the same moment (the gate's cancel and
+  // the main-CI watcher) share one episode, so one card, and the grant that closes it closes the only one.
+  await db.insert(settings).values({ key: rowKey(companyId), value: fresh }).onConflictDoNothing();
+  const episodeAt = (await readRow(db, companyId))?.episodeAt ?? fresh.episodeAt;
+  const value: PauseRow = { ...fresh, episodeAt };
   await db.insert(settings).values({ key: rowKey(companyId), value }).onConflictDoUpdate({ target: settings.key, set: { value } });
-  await raiseCiPauseCard(db, companyId, { said, until, episodeAt: value.episodeAt });
+  await raiseCiPauseCard(db, companyId, { said, until, episodeAt });
 }
 
+const CLEARED_NOTE = {
+  granted: "A new second-account token (GIT_CI_TOKEN) was granted: Boss Man uses it again and GitHub CI is no longer paused. Marked done.",
+  recovered: "GitHub accepted the second account's token again, so GitHub CI is no longer paused. Marked done.",
+  removed: "The second-account token (GIT_CI_TOKEN) was removed, so Boss Man no longer uses it and GitHub CI is no longer paused. Marked done.",
+};
+
 /**
- * The episode is over (a new GIT_CI_TOKEN was granted, or the second account's token worked again after a pause): drops the
- * pause, closes its card and brings forward the end of the merge holds it placed (releaseReadyHolds then starts those merges).
+ * The episode is over (a new GIT_CI_TOKEN was granted or the grant removed, or the second account's token worked again after a
+ * pause): drops the pause, closes its card and ends the date of the merge holds (releaseReadyHolds then starts those merges).
  * Never throws; with no pause row it only reads once.
  */
-export async function clearCiPause(db: Db, companyId: string, why: "granted" | "recovered" = "granted"): Promise<void> {
+export async function clearCiPause(db: Db, companyId: string, why: "granted" | "recovered" | "removed" = "granted"): Promise<void> {
   try {
     const row = await readRow(db, companyId);
     if (!row) return;
     await db.delete(settings).where(eq(settings.key, rowKey(companyId)));
-    await clearOwnerTodo(db, ciPauseCardKey(companyId, row.episodeAt), why === "granted" ? "A new second-account token (GIT_CI_TOKEN) was granted: Boss Man uses it again and GitHub CI is no longer paused. Marked done." : "GitHub accepted the second account's token again, so GitHub CI is no longer paused. Marked done.");
-    const mine = db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, companyId));
-    await db
-      .update(reviewHolds)
-      .set({ releaseAt: new Date() })
-      .where(and(eq(reviewHolds.status, "open"), isNull(reviewHolds.reviewerAgentId), isNull(reviewHolds.reviewRequestId), like(reviewHolds.reason, `${CI_PAUSED}%`), inArray(reviewHolds.ticketId, mine)));
+    await clearOwnerTodo(db, ciPauseCardKey(companyId, row.episodeAt), CLEARED_NOTE[why]);
+    // The date on every open hold of Boss Man's own goes (not only those worded as the pause's: a hold for another wait can carry it);
+    // a hold with nothing else left is then released by the next releaseReadyHolds, one that still waits keeps that wait.
+    await clearPauseDates(db, companyId);
   } catch {
     // The pause ends by itself at its own time.
   }

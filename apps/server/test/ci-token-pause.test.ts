@@ -126,7 +126,36 @@ describe("the owner's card", () => {
   });
 });
 
+describe("one episode, one card", () => {
+  // Round 1 (adversarial review): two refusals at the same moment each read "no row" and each started its own episode.
+  it("two refusals at the same moment share one episode and one card, and a new token closes it", async () => {
+    await withCompany("pause-race", async (db, id) => {
+      const t0 = new Date("2026-12-12T10:00:00Z");
+      await Promise.all([pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0), pauseCiToken(db, id, { status: 403, said: "Account suspended (made up)" }, new Date(t0.getTime() + 5))]);
+      expect(await cards(db, id)).toHaveLength(1);
+      await clearCiPause(db, id);
+      expect((await cards(db, id)).map((d) => d.status)).toEqual(["answered"]);
+    });
+  });
+});
+
 describe("a new token ends the pause", () => {
+  it("removing the GIT_CI_TOKEN grant ends it too, and closes the card", async () => {
+    await withCompany("pause-removed", async (db, id) => {
+      const secrets = secretsService(db, { version: 1, key: randomBytes(32) });
+      watchCiTokenGrant(secrets, db);
+      const made = await secrets.create({ name: "Merge gate token (second account)", kind: "generic", value: "made-up-token" } as never);
+      await secrets.grant(made.secret.id, id, "GIT_CI_TOKEN");
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" });
+      expect(await activeCiPause(db, id)).not.toBeNull();
+      await secrets.remove(made.secret.id);
+      const deadline = Date.now() + 10_000;
+      while ((await activeCiPause(db, id)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      expect(await activeCiPause(db, id)).toBeNull();
+      expect((await cards(db, id)).filter((d) => d.status === "open")).toEqual([]);
+    });
+  });
+
   it("clearCiPause drops the row and closes the card; a later refusal starts a new episode with a new card", async () => {
     await withCompany("pause-g", async (db, id) => {
       const t0 = new Date("2026-12-12T10:00:00Z");

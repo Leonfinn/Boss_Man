@@ -256,6 +256,9 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   if ("kind" in probe) return probe;
   const pub = await deps.publish(prep.commit);
   if (pub.status !== "published") throw new CiPublishError(`The runner answered the CI publish with "${pub.status}"; nothing was merged.`);
+  // BOS-4238: the runner pushed with the second account's token and GitHub took it, so an earlier pause that ran out (the account
+  // reinstated after an appeal, with no new token) is over: its card closes and its row goes, so a later refusal is a new episode.
+  if (deps.target.actionsToken && deps.target.actionsToken !== deps.target.token) await deps.target.pause?.recovered?.().catch(() => undefined);
   if (!pub.hasWorkflows) return { kind: "no_workflows" };
   // BOS-2300: the pre-review push may be a rebuilt commit (main's workflows); GitHub's run is on the commit pushed.
   const pushed = pub.commit || prep.commit;

@@ -10,6 +10,7 @@ import { activity, agents, decisions, reviewHolds, reviewRequests, ticketDepende
 import { ReviewError, ReviewHeldError } from "../src/services/review.js";
 import { requestReviews } from "../src/services/review-kinds.js";
 import { ensurePauseHold, ensureSystemHold, holdView, mergeHolds } from "../src/services/review-holds.js";
+import { clearCiPause, pauseCiToken } from "../src/services/ci-token-pause.js";
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
@@ -336,6 +337,54 @@ describe("Boss Man's hold that waits for a date only (BOS-4238, GitHub CI paused
     const r = await ensurePauseHold(ctx.db, id, new Date(Date.now() + HOUR), "GitHub CI is paused");
     expect(r.added).toBe(false);
     expect((await holdView(ctx.db, id))!.releaseAt).toBe(before!.releaseAt);
+  });
+
+  /** How many merge attempts were started for the ticket (the activity line the release writes, as in the first test here). */
+  const started = async (ticketId: string) => (await ctx.db.select({ k: activity.kind, s: activity.summary }).from(activity).where(eq(activity.ticketId, ticketId))).filter((a) => a.k === "merge_line" && a.s.includes("merge attempt started")).length;
+
+  // Reviewers' round 1: the card's own way out ("turn off Wait for GitHub CI") left an already-held merge waiting for the date.
+  it("turning off \"Wait for GitHub CI\" ends the pause date of held merges and starts them, and leaves a reviewer's hold alone", async () => {
+    ctx = await setup();
+    await ctx.review.setWaitForCi(true);
+    const held = await ctx.ticket("Held while GitHub CI is paused");
+    await ctx.slot(held, "approved");
+    await ensurePauseHold(ctx.db, held, new Date(Date.now() + 6 * HOUR), "GitHub CI is paused: made-up words");
+    const { id: reviewed } = await ctx.holdIt("Reviewer's hold");
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, held)).not.toBeNull();
+    expect(await started(held)).toBe(0);
+    await ctx.review.setWaitForCi(false);
+    // The release runs in the background (no sweep is run here): wait for the hold to end, with a deadline.
+    const deadline = Date.now() + 10_000;
+    while ((await holdView(ctx.db, held)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    expect(await holdView(ctx.db, held)).toBeNull();
+    expect(await started(held)).toBe(1);
+    // The reviewer's hold keeps its own date.
+    expect((await holdView(ctx.db, reviewed))!.releaseAt).not.toBeNull();
+  });
+
+  it("a new token ends the date on every open hold of Boss Man's own, also one that began as a wait on a ticket, and a hold that still waits on a ticket stays held", async () => {
+    ctx = await setup();
+    const waited = await ctx.ticket("The wait", { assigneeAgentId: null, systemState: "in_progress" });
+    const both = await ctx.ticket("Held on a ticket, then paused");
+    await ctx.slot(both, "approved");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: both, blockerTicketId: waited });
+    await ensureSystemHold(ctx.db, both, [waited], "waits on another ticket");
+    await ensurePauseHold(ctx.db, both, new Date(Date.now() + 6 * HOUR), "GitHub CI is paused: made-up words");
+    expect((await holdView(ctx.db, both))!.reason).toBe("waits on another ticket");
+    expect((await holdView(ctx.db, both))!.releaseAt).not.toBeNull();
+    const only = await ctx.ticket("Held by the pause alone");
+    await ctx.slot(only, "approved");
+    await ensurePauseHold(ctx.db, only, new Date(Date.now() + 6 * HOUR), "GitHub CI is paused: made-up words");
+    await pauseCiToken(ctx.db, ctx.company.id, { status: 401, said: "Bad credentials (made up)" });
+    await clearCiPause(ctx.db, ctx.company.id);
+    // No date left on either; the one with a ticket wait is not ready, the one with nothing else is released and merges.
+    expect((await holdView(ctx.db, both))).toMatchObject({ releaseAt: null, ready: false });
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, only)).toBeNull();
+    expect(await holdView(ctx.db, both)).not.toBeNull();
+    expect(await started(only)).toBe(1);
+    expect(await started(both)).toBe(0);
   });
 });
 
