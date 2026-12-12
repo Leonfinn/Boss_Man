@@ -19,8 +19,10 @@ import { runners, settings } from "../src/db/schema.js";
 import { COST_REPAIR_DONE, refundQuotaHolds, runCostRepairOnce } from "../src/services/cost-repair.js";
 
 // At or above the live volume: November alone recorded five figures of dollars of cost events. The runner-event journal
-// is the slow quota path's input (50 days of events, 60% of them pre-cutoff runs and resumed loads).
-const COUNTS = { runs: 20_000, costEvents: 50_000, runnerEvents: 200_000 };
+// is the slow quota path's input (50 days of events, 60% of them pre-cutoff runs and resumed loads). Seeding is kept to a
+// size that fits GitHub's 2.5-5x slower runners inside the hook timeout; the route is proven scan-free by a query guard,
+// not by wall-clock alone, so the volume only needs the live shape, not the largest table a slower runner can seed.
+const COUNTS = { runs: 20_000, costEvents: 50_000, runnerEvents: 120_000 };
 
 // The owner's browser gives a route 30 s. On live the scans took longer; PGlite runs in this process, so the same shape
 // is far quicker here, but a regression that re-introduces an unbounded scan still blows past this ceiling. CI is
@@ -180,8 +182,8 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
     // PGlite answers the scans in-process, so a wall-clock figure can't prove the first open skipped them on a slower
     // runner; a query guard can. The backfill ran at start, so the first open reads the stored row and issues no query
     // naming the cost or runner-event tables — this fails the moment the first-open scans come back.
-    const firstScan = ctx.queries.slice(beforeFirst).filter((t) => /from\s+"?(cost_events|runner_events)"?/i.test(t));
-    expect(firstScan, `first open scanned the cost/runner-event tables instead of reading the stored row:\n${firstScan.join("\n")}`).toEqual([]);
+    const firstScan = ctx.queries.slice(beforeFirst).filter((t) => /from\s+"?(cost_events|runner_events|runs)"?/i.test(t));
+    expect(firstScan, `first open scanned the cost/runner-event/run tables instead of reading the stored row:\n${firstScan.join("\n")}`).toEqual([]);
 
     // The panel shows the same report and audit fields it always did, filled from the seeded data (not empty).
     const body = res.json() as { report: { months: unknown[] }; audit: { duplicateRowCount: number; orphanRowCount: number; orphanMicros: number; mismatchedRowCount: number }; quota: { fixes: unknown[] } };
@@ -192,11 +194,11 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
     expect(body.quota.fixes).toEqual([]);
 
     // The steady state: repeated opens read the stored row and never touch the scans. Each open must issue no query naming
-    // cost_events or runner_events (only the settings/figure reads), so this fails the moment the route scans again.
+    // cost_events, runner_events or runs (only the settings/figure reads), so this fails the moment the route scans again.
     const before = ctx.queries.length;
     const steadyMs = await worstOf(3, () => ctx.req("GET", routeUrl()));
-    const scanned = ctx.queries.slice(before).filter((t) => /from\s+"?(cost_events|runner_events)"?/i.test(t));
-    expect(scanned, `route scanned the cost/runner-event tables on a steady open:\n${scanned.join("\n")}`).toEqual([]);
+    const scanned = ctx.queries.slice(before).filter((t) => /from\s+"?(cost_events|runner_events|runs)"?/i.test(t));
+    expect(scanned, `route scanned the cost/runner-event/run tables on a steady open:\n${scanned.join("\n")}`).toEqual([]);
 
     // Name the slow part the ticket names, so a regression is readable here: the route must not do the costRowAudit /
     // refundQuotaHolds scans (they run once at start now), and both the first and steady opens stay under the ceiling.
@@ -222,4 +224,25 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
     // scans back and these queries appear.
     expect(issued.filter((sql) => /runner_events|cost_events/.test(sql)), `refundQuotaHolds issued a scan with the correction done:\n${issued.join("\n")}`).toEqual([]);
   }, 30_000);
+
+  // The other live start state Rod named: the correction was HELD (bounds check), so only COST_REPAIR_HELD is set and there
+  // is no figures row yet. refundQuotaHolds does not short-circuit on the held marker, so the startup backfill is the only
+  // thing that keeps the owner's first open scan-free. This proves it: after runCostRepairOnce, the first and steady opens
+  // issue no cost/runner-event/run query, and the panel still shows the audit counts and an empty quota list.
+  it("backfills on a HELD server at start so the first open is scan-free", async () => {
+    // Reshape the shared database to the held start state: no done marker, a held marker with its months, and no figures
+    // row (so the audit/quota are genuinely missing, exactly as a server upgraded to this code).
+    await ctx.db.execute(sql`delete from settings where key in (${COST_REPAIR_DONE}, 'cost_repair_3206_figures', 'cost_repair_3206_apply_anyway')`);
+    await ctx.db.insert(settings).values({ key: "cost_repair_3206_held", value: { at: "2026-11-20T00:00:00Z", novMicros: 0, months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }] } }).onConflictDoNothing();
+    await runCostRepairOnce(ctx.db, () => {});
+
+    const before = ctx.queries.length;
+    const res = await ctx.req("GET", routeUrl());
+    expect(res.statusCode).toBe(200);
+    const scanned = ctx.queries.slice(before).filter((t) => /from\s+"?(cost_events|runner_events|runs)"?/i.test(t));
+    expect(scanned, `first open on a held server scanned instead of reading the stored row:\n${scanned.join("\n")}`).toEqual([]);
+    const body = res.json() as { audit: { duplicateRowCount: number }; quota: { fixes: unknown[] } };
+    expect(body.audit.duplicateRowCount).toBeGreaterThan(0);
+    expect(body.quota.fixes).toEqual([]);
+  }, 60_000);
 });

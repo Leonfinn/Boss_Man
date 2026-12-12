@@ -758,8 +758,9 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
     // dry run's row counts and per-run corrections), so the owner still reads what the correction was; the rows are now
     // corrected, so no new dry run would see it, and nothing in the report claims otherwise.
     // The step-0 audit and quota check are stored too (BOS-4258), so the panel never scans the cost tables on open. The
-    // quota was just applied above, so its dry-run answer is the "nothing left to fix" the readout should show.
-    const [auditDone, quotaDone] = await Promise.all([costRowAudit(db), refundQuotaHolds(db, { dryRun: true })]);
+    // quota was just applied above, so its dry-run answer is known without another scan: no fixes left to show.
+    const quotaDone = { dryRun: true, fixes: [], samplesChanged: 0, summariesLowered: 0 };
+    const auditDone = await costRowAudit(db);
     const figuresValue = { at: new Date().toISOString(), months: dry.months, runsChanged: dry.runsChanged, rowsChanged: dry.rowsChanged, runs: dry.runs, projects: dry.projects, audit: auditDone, quota: quotaDone };
     await db.insert(settings).values({ key: COST_REPAIR_FIGURES, value: figuresValue }).onConflictDoUpdate({ target: settings.key, set: { value: figuresValue } });
     // The correction is done: both the held marker and the owner's approval are spent, so the held card's closer sees
