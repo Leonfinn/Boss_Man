@@ -348,11 +348,20 @@ fi
   # BOS-1549: two guides in docs/ must not share a number, counting pages main added since this branch left it. Runs on
   # every branch (it takes well under a second), since a clash can come from main even when the branch touched no doc.
   step "docs numbers are unique" node scripts/check-doc-numbers.mjs "$base"
-  # BOS-4138: a copyable command in README or an install guide must work as pasted (no placeholder the reader fills in that
-  # breaks the shell). The site part builds the site into a temp folder and reads the BUILT pages the changed files feed (a
-  # guide or a shared block), so a change to a guide's shared block is caught even though it runs no related test. All of it
-  # is offline; every URL and release file is checked live by publish-site.sh before it deploys.
-  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then step "install commands have no placeholder" node apps/site/scripts/commands.mjs "--changed=$(changed_status)"; fi
+  # BOS-4138: a copyable command in README, an install guide or a site guide must work as pasted. This builds the site and
+  # reads the pages the branch changed, on the branch and at the merge base, and fails only a placeholder or dead address the
+  # branch ADDED: main's pending guide placeholders (BOS-4137/4209 fix those) are not the branch's fault. So a guide page or
+  # shared block runs no related test yet is still checked. Offline; the whole site, every address and release file, is checked
+  # by the site tests and publish-site.sh before a publish.
+  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then
+    gate_base="" gatedir=""
+    if gate_base="$(git merge-base "$base" HEAD 2>/dev/null)" && [ -n "$gate_base" ]; then
+      gatedir="$(mktemp -d 2>/dev/null)" || gatedir=""
+      if [ -n "$gatedir" ] && ! git archive "$gate_base" 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then gatedir=""; fi
+    fi
+    step "install commands have no placeholder" env GATE_BASE="$gatedir" node apps/site/scripts/commands.mjs "--changed=$(changed_status)"
+    [ -z "$gatedir" ] || rm -rf "$gatedir"
+  fi
   # BOS-2732: the branch must not add proof files (core dumps, logs, scratch folders, screenshots and recordings outside docs/
   # and the shipped image folders). Files main already has are never flagged. Runs on every branch; it reads only added paths.
   step "no added proof files" node scripts/check-proof-files.mjs "$base"

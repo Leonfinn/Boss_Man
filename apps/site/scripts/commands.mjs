@@ -368,12 +368,12 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
 /** The built HTML files of the pages a changed file feeds, from the build's own record of each page's sources
  *  (`build().sources`): the page's own `src/guides/x.md`, or a `_shared/` block it pulls in. `null` when a changed file
  *  feeds no page (the build script, a template), and the caller then checks every page. */
-function pagesFeeding({ changed, sources }) {
+function pagesFeeding({ changed, sources, topRoot = root }) {
   if (!changed?.length || !sources) return null;
   const out = new Set();
   for (const file of changed) {
-    const abs = path.resolve(root, file);
-    const hits = Object.entries(sources).filter(([, from]) => from.some((f) => path.resolve(root, f) === abs));
+    const abs = path.resolve(topRoot, file);
+    const hits = Object.entries(sources).filter(([, from]) => from.some((f) => path.resolve(topRoot, f) === abs));
     if (!hits.length) return null;
     for (const [address] of hits) out.add(address === "/" ? "index.html" : `${address.replace(/^\//, "")}.html`);
   }
@@ -437,22 +437,42 @@ export async function checkChangedCommands({ changed, dist, fetchImpl = fetch, l
   return changedProblems({ files: fileList(changed), dist, fetchImpl, latestTag });
 }
 
+/**
+ * check-quick's branch check (BOS-4138): the problems in the pages a branch changed, less the placeholders those pages
+ * already had at the merge base. `reportFn(key)` runs the same check on "now" and on "base" (the merge base): a page that
+ * already had `<host-ip>` (BOS-4137/4209 still fix those) is not the branch's fault, so it passes; a NEW placeholder, or any
+ * dead address, fails. The whole site is still checked for every placeholder by the build and the site tests, and every
+ * address live by publish-site.sh, before anything is published.
+ */
+export async function checkCommitsWithoutNewPlaceholders({ changed, reportFn } = {}) {
+  if (!fileList(changed).length) return [];
+  const baseProblems = (await reportFn?.("base"))?.problems ?? [];
+  return ((await reportFn?.("now"))?.problems ?? []).filter((p) => {
+    // A dead address is always the branch's to fix. A placeholder is the branch's only if this page did not already have
+    // exactly that refusal on main (BOS-4137/4209 fix main's).
+    if (!/has a placeholder /.test(p)) return true;
+    const page = p.split(":")[0];
+    return !baseProblems.some((b) => b.split(":")[0] === page && b === p);
+  });
+}
+
 // The changed paths from `git diff --name-status` lines ("A\tpath", "M\tpath"), in order.
 const fileList = (changed) => (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => (l.split("\t")[1] ?? "").trim()).filter(Boolean);
 
 // The work checkChangedCommands does, kept apart from its signature: that lets the pre-review check call it OUTSIDE the
 // module's top-level await, so Node does not warn "unsettled top-level await" when the process exits straight after the
 // verdict (the build it runs loads this module again for its own CLI guard, and that second load keeps the pending await).
-async function changedProblems({ files, dist, fetchImpl, latestTag }) {
+// `files` are repo paths; with `repoRoot` they are read from another checkout too (the merge base), and the site built there.
+async function changedProblems({ files, dist, repoRoot = root, topRoot = root, fetchImpl, latestTag }) {
   // Built into a folder of this run's own (TMPDIR is set on a check), so two checks never share a build.
   const distDir = dist ?? path.join(process.env.TMPDIR || tmpdir(), `bossman-commands-${process.pid}`);
   const problems = [];
   try {
     let sources;
     if (files.some((f) => f.startsWith("apps/site/"))) {
-      try { sources = (await import("./build.mjs")).build({ outDir: distDir, siteUrl: "", portalUrl: "" }).sources; }
+      try { sources = (await import(path.join(topRoot, "apps/site/scripts/build.mjs"))).build({ outDir: distDir, siteUrl: "", portalUrl: "" }).sources; }
       catch (err) { return [`the site build failed while checking command placeholders: ${err instanceof Error ? err.message : String(err)}`]; }
-      const wanted = pagesFeeding({ changed: files.filter((f) => f.startsWith("apps/site/")), sources });
+      const wanted = pagesFeeding({ changed: files.filter((f) => f.startsWith("apps/site/")), sources, topRoot });
       for (const { page, blocks } of pagesFromBuiltSite(distDir)) {
         const file = page === "/" ? "index.html" : `${page.replace(/^\//, "")}.html`;
         if (wanted && !wanted.has(file)) continue;
@@ -467,8 +487,8 @@ async function changedProblems({ files, dist, fetchImpl, latestTag }) {
     // README and the install docs only when the branch changed them (their web addresses are checked live by publish-site.sh).
     const docsFiles = new Set(files.filter((f) => f === "README.md" || /^docs\/.*install.*\.md$/i.test(f)));
     const urlResults = new Map();
-    for (const { page, file } of commandFilesFromRepo()) {
-      const rel = path.relative(root, file).replace(/\\/g, "/");
+    for (const { page, file } of commandFilesFromRepo(repoRoot)) {
+      const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
       if (!docsFiles.has(rel)) continue;
       problems.push(...(await checkPage(page, { blocks: codeBlocksFromMarkdown(readFileSync(file, "utf8")), links: [], fetchImpl, latestTag, urlResults })));
     }
@@ -502,11 +522,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // `--changed=<git diff --name-status lines>` is check-quick's pre-review part: it builds the site and checks the built
   // pages the changed files feed, plus a changed README or install doc (offline); the default runs the full check (every URL
   // and release file) and is run by publish-site.sh before it deploys. Each exits 1 on any problem.
-  const args = process.argv.slice(2);
-  const placeholdersOnly = args.includes("--placeholders-only");
-  const repoOnly = args.includes("--repo-only");
-  const changedArg = args.find((a) => a.startsWith("--changed="));
-  const dist = args.find((a) => !a.startsWith("--")) ?? path.join(root, "apps/site/dist");
+  cli(process.argv.slice(2));
+}
+
+// The command-line part, kept apart from the module's top-level await: the build it runs imports this file again for its
+// own guard, and an import while this module is still awaiting its CLI made Node print "unsettled top-level await" at exit.
+function cli(argv) {
+  const placeholdersOnly = argv.includes("--placeholders-only");
+  const repoOnly = argv.includes("--repo-only");
+  const changedArg = argv.find((a) => a.startsWith("--changed="));
+  const dist = argv.find((a) => !a.startsWith("--")) ?? path.join(root, "apps/site/dist");
   const report = (problems) => {
     if (problems.length) {
       console.error(problems.map((p) => "- " + p).join("\n"));
@@ -520,17 +545,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     );
   };
   if (changedArg) {
-    // Run OUTSIDE this module's top-level await: the build it calls loads this file again for its own CLI guard, and a
-    // second load while the first is still awaiting makes Node print "unsettled top-level await" as the process exits.
+    // check-quick's branch check: read the pages now, and at the merge base (GATE_BASE, that copy's own checkout), and fail
+    // only a placeholder or dead address the branch ADDED. The base run reads that checkout's docs; the release-tag lookup
+    // is this branch's, so a base page's download is resolved the same way the branch's is.
     const changed = changedArg.slice("--changed=".length);
-    changedProblems({ files: fileList(changed), dist, fetchImpl: fetch, latestTag: githubLatestTag }).then(report);
-  } else {
-    report(
-      repoOnly
-        ? checkCommandPlaceholders({ dist: "", repoRoot: root })
-        : placeholdersOnly
-          ? checkCommandPlaceholders({ dist })
-          : await checkCommands({ dist }),
-    );
+    const base = process.env.GATE_BASE;
+    const atBase = async (key) => ({ key, problems: await changedProblems({ files: fileList(changed), dist: key === "base" ? undefined : dist, repoRoot: key === "base" ? base : root, topRoot: key === "base" ? base : root, fetchImpl: fetch, latestTag: githubLatestTag }) });
+    checkCommitsWithoutNewPlaceholders({ changed, reportFn: atBase }).then(report);
+    return;
   }
+  if (repoOnly) return report(checkCommandPlaceholders({ dist: "", repoRoot: root }));
+  if (placeholdersOnly) return report(checkCommandPlaceholders({ dist }));
+  checkCommands({ dist }).then(report);
 }

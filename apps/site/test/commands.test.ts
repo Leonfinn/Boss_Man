@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   checkChangedCommands,
+  checkCommitsWithoutNewPlaceholders,
   checkPage,
   codeBlocksFromHtml,
   codeBlocksFromMarkdown,
@@ -254,5 +255,25 @@ describe("the changed-files gate check-quick runs", () => {
   it("says nothing when no tracked command file changed", async () => {
     expect(await check({ changed: "M\tscripts/check-quick.sh", dist })).toEqual([]);
     expect(typeof execFileSync).toBe("function");
+  });
+});
+
+describe("check-quick's branch check: a placeholder the branch ADDED, never one main already had", () => {
+  // The problem string checkChangedCommands makes for a placeholder: "<page>: <command> has a placeholder \"<x>\" in it: ...".
+  const at = (page: string, placeholder: string) => `${page}: a copyable command has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`;
+  const run = (baseProblems: string[], nowProblems: string[]) =>
+    checkCommitsWithoutNewPlaceholders({ changed: "M\tapps/site/src/guides/x.md", reportFn: async (key) => ({ key, problems: key === "base" ? baseProblems : nowProblems }) });
+
+  it("passes a page whose only placeholder main already had (BOS-4137/4209 still fix those)", async () => {
+    expect(await run([at("/guides/x", "<host-ip>")], [at("/guides/x", "<host-ip>")])).toEqual([]);
+  });
+
+  it("fails a placeholder the branch adds to a page that was clear on main", async () => {
+    expect(await run([], [at("/guides/x", "<your pool>")])).toHaveLength(1);
+  });
+
+  it("always fails a dead address, even on a page that already faulted on main", async () => {
+    const dead = '/guides/x: the download link "the file" points at "https://example.test/gone.zip", which HTTP 404';
+    expect(await run([at("/guides/x", "<host-ip>")], [at("/guides/x", "<host-ip>"), dead])).toEqual([dead]);
   });
 });
