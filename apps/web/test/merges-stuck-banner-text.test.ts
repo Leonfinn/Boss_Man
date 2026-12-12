@@ -174,18 +174,18 @@ describe("slowText", () => {
     );
   });
 
-  it("says how many are in the merge line when more wait there than on checks", () => {
+  it("says how many are in the merge queue when more wait there than on checks", () => {
     expect(slowText({ ...base, inQueue: 20, etaMinutes: 45, etaAt })).toBe(
-      `Merging, but slowly: 17 for Boss Man to merge (20 in the merge line; the rest are merging now or with an agent or you), the last one expected by about ${clock(etaAt)}.`,
+      `Merging, but slowly: 17 for Boss Man to merge (20 in the merge queue; the rest are merging now or with an agent or you), the last one expected by about ${clock(etaAt)}.`,
     );
     expect(slowText({ ...base, waiting: 1, inQueue: 2 })).toBe(
-      "Merging, but slowly: 1 for Boss Man to merge (2 in the merge line; the rest are merging now or with an agent or you), no estimate yet.",
+      "Merging, but slowly: 1 for Boss Man to merge (2 in the merge queue; the rest are merging now or with an agent or you), no estimate yet.",
     );
   });
 
   it("BOS-3477: says the time covers only the tickets Boss Man handles, and the rest of the line has no time yet", () => {
     expect(slowText({ ...base, waiting: 3, inQueue: 10, covered: 3, etaMinutes: 43, etaAt })).toBe(
-      `Merging, but slowly: 3 for Boss Man to merge (10 in the merge line; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about ${clock(etaAt)}; the other 7 are still in review or with an agent or you, so no time for those yet.`,
+      `Merging, but slowly: 3 for Boss Man to merge (10 in the merge queue; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about ${clock(etaAt)}; the other 7 are still in review or with an agent or you, so no time for those yet.`,
     );
   });
 

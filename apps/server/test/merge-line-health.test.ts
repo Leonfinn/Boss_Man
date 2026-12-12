@@ -46,7 +46,7 @@ describe("mergeLineHealth: banner and sidebar badge agree (BOS-1715)", () => {
     expect(line).toMatchObject({ state: "over_capacity", waiting: 21, inQueue: waiting.length, etaMinutes: null });
     const text = slowText(line as never, () => "08:13");
     // R43: each figure under its own label; neither says "waiting".
-    expect(text).toContain("21 for Boss Man to merge (31 in the merge line; the rest are merging now or with an agent or you)");
+    expect(text).toContain("21 for Boss Man to merge (31 in the merge queue; the rest are merging now or with an agent or you)");
     expect(text).not.toMatch(/\bwaiting\b/);
     expect(text).toContain(", no estimate yet");
   });
@@ -132,10 +132,10 @@ describe("mergeLineHealth", () => {
     expect(mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 })).toMatchObject({ state: "stuck", cause: "empty_seat" });
   });
 
-  it("an empty place says 'place in the merge line', never 'merge-train seat' (BOS-3650)", () => {
+  it("an empty place says 'merge slot', never 'merge-train seat' (BOS-3650)", () => {
     const base = input({ waiting: [row({ minutes: 20, stuck: false })], recent: [merged(5, 1)] });
     const line = mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 }) as { title: string; reason: string; fix: string };
-    expect(line.title).toMatch(/^A place in the merge line has been empty for /);
+    expect(line.title).toMatch(/^A merge slot has been empty for /);
     expect(line.reason).toMatch(/while a place sits unused$/);
     expect(line.fix).toBe("The CEO sends back or moves the ticket that is in the way, so the place fills.");
   });

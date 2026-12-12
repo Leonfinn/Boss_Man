@@ -161,7 +161,7 @@ describe("Stuck-merges banner", () => {
     render(<MergesStuckBanner stuck={null} slow={slowSummary(v)} companyId="c1" />);
     const text = screen.getByRole("status").textContent ?? "";
     // The sidebar badge shows lineCount (31); the banner names the same 31 under the same label, and its own count under another (R43).
-    expect(text).toContain(`21 for Boss Man to merge (${v.lineCount} in the merge line; the rest are merging now or with an agent or you)`);
+    expect(text).toContain(`21 for Boss Man to merge (${v.lineCount} in the merge queue; the rest are merging now or with an agent or you)`);
     expect(text).toContain("no estimate yet");
     expect(text).not.toMatch(/expected by/);
   });

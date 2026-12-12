@@ -41,7 +41,7 @@ async function setup() {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
   const sent: RunnerCommand[] = [];
-  /** What the runner says about the merge line: by default a real clash with every approved branch it is asked about. */
+  /** What the runner says about the merge queue: by default a real clash with every approved branch it is asked about. */
   const conflictsWith = new Set<string>();
   const clash = () => conflictsWith.size > 0;
   built.runners.connect(
@@ -69,7 +69,7 @@ async function setup() {
     clients.push(c);
     return c;
   };
-  /** A ticket in review, approved and sitting in the merge line (a merge_line "approved" row and no later row). */
+  /** A ticket in review, approved and sitting in the merge queue (a merge_line "approved" row and no later row). */
   const approvedInLine = async (title: string, o: { risk?: "high" | "medium" } = {}) => {
     const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title, assigneeAgentId: worker.id, ...(o.risk ? { risk: o.risk } : {}) })).json() as { id: string };
     await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: "review" }).where(eq(tickets.id, t.id));
@@ -93,7 +93,7 @@ describe("plan files (BOS-1411)", () => {
 
 describe("the conflict line's words (BOS-1411)", () => {
   it("names the ticket ahead and says a sign-off now will likely need signing again", () => {
-    expect(conflictNote([{ ref: "BOS-1365", title: "x" }])).toBe("Conflicts with BOS-1365, which is ahead in the merge line. If you sign now, it'll likely need signing again after BOS-1365 lands.");
+    expect(conflictNote([{ ref: "BOS-1365", title: "x" }])).toBe("Conflicts with BOS-1365, which is ahead in the merge queue. If you sign now, it'll likely need signing again after BOS-1365 lands.");
     expect(conflictNote([{ ref: "BOS-1", title: "a" }, { ref: "BOS-2", title: "b" }])).toContain("Conflicts with BOS-1 and BOS-2, which are ahead");
   });
   it("plan overlap note names the tickets and suggests a waits-on link", () => {
@@ -115,13 +115,13 @@ describe("a real conflict on the sign-off card (BOS-1411)", () => {
     const [card] = await c.cards(mine.id, "open");
     expect(card).toBeTruthy();
     expect(card!.question).toContain("Conflicts with");
-    expect(card!.question).toContain("ahead in the merge line");
+    expect(card!.question).toContain("ahead in the merge queue");
     expect(card!.question).toMatch(/APP-\d+|BOS-\d+|"The urgent fix"/);
     expect((card!.context as { conflictsBecause?: string }).conflictsBecause).toContain("If you sign now, it'll likely need signing again");
     // The brief the CEO gets carries the same line.
     const brief = await c.briefMarkdown();
     expect(brief).toContain("Merge-line conflicts");
-    expect(brief).toContain("ahead in the merge line");
+    expect(brief).toContain("ahead in the merge queue");
     // Nothing was linked automatically: no dependency between the two tickets (the sign-off card itself is a
     // dependency on a decision, never on the ticket ahead).
     expect(await c.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, mine.id), eq(ticketDependencies.blockerTicketId, ahead.id)))).toHaveLength(0);
@@ -136,7 +136,7 @@ describe("approved work still waiting to merge is probed too (BOS-1411)", () => 
     const member = await c.approvedInLine("In the train", { risk: "high" });
     await line(member.id, { event: "check_queued", check: "x", way: "queue", train: { place: 1, ahead: 0 } }, "Merge line: check waiting for a slot");
     const waiter = await c.approvedInLine("Waiting for a seat", { risk: "high" });
-    await line(waiter.id, { event: "hold_started", hold: "train" }, "Merge line: held, waiting for a place in the merge line");
+    await line(waiter.id, { event: "hold_started", hold: "train" }, "Merge line: held, waiting for a place in the merge queue");
     const blocked = await c.approvedInLine("Approved but blocked", { risk: "high" });
     await c.db.update(tickets).set({ systemState: "blocked" }).where(eq(tickets.id, blocked.id));
     const merged = await c.approvedInLine("Already merged", { risk: "high" });
@@ -177,7 +177,7 @@ describe("marking urgent warns too (BOS-1411)", () => {
     const res = textOf(await client.callTool({ name: "update_ticket", arguments: { ticketId: mine.id, urgent: true, reason: "It fixes a live problem and should go first" } }));
     expect(res).toContain("updated");
     expect(res).toContain("Conflicts with");
-    expect(res).toContain("ahead in the merge line");
+    expect(res).toContain("ahead in the merge queue");
     expect(await c.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, mine.id), eq(ticketDependencies.blockerTicketId, ahead.id)))).toHaveLength(0);
   });
 });

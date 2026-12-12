@@ -319,7 +319,7 @@ describe("merge train landings (BOS-1366)", () => {
     expect(bPrepares.at(-1)!.base).toBeUndefined();
     // BOS-1515 (B1): the hold to land alone is on the merge line, naming A and the files, and is a hold of its own.
     expect(await c.events(b, "train_clash")).toEqual([expect.objectContaining({ on: "ahead", action: "land_alone", with: [expect.objectContaining({ ticketId: a, title: "Ticket A" })], files: ["src/a.ts"] })]);
-    expect((await c.events(b, "hold_started")).map((d) => d.note)).toContain("waiting to land on main alone, after the merge train ahead");
+    expect((await c.events(b, "hold_started")).map((d) => d.note)).toContain("waiting to land on main alone, after the merge queue ahead");
   });
 
   it("B1: a ticket held to land alone shows in server_status mergeTrain with the ticket it clashed with and the files (BOS-1515)", async () => {

@@ -1,5 +1,5 @@
 // BOS-3889: a priority ticket (urgent, fixesLive or owner-signed-off) sent back by the merge gate only for a clash with main
-// keeps its place in the merge line for up to 4 hours: same-files tickets stay held behind it, approved ones whose merge
+// keeps its place in the merge queue for up to 4 hours: same-files tickets stay held behind it, approved ones whose merge
 // check hasn't started wait for it, and when it doesn't come back in time everything is let go with one line to the CEO.
 // On 6 Dec BOS-3379 (signed off) lost its place at its clash send-back and same-files work landed ahead, causing its next clash.
 import { randomBytes } from "node:crypto";
@@ -74,7 +74,7 @@ const sendBack = async (id: string, reason: string) => {
   return markRemergePending(ctx.db, id, reason);
 };
 
-/** A signed-off ticket in the merge line with B held before review behind it. */
+/** A signed-off ticket in the merge queue with B held before review behind it. */
 async function signedOffAhead() {
   const a = await mk("Gemini funding", { assigneeAgentId: ctx.other.id, risk: "high" });
   await signOff(a.id);
@@ -101,7 +101,7 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     expect((await row(c.id)).systemState).toBe("blocked");
     expect((await deps(c.id)).map((d) => d.blockerTicketId)).toEqual([a.id]);
     const [note] = await notes(c.id);
-    expect(note).toContain(`Held before review: ${ref(a.number)} "Gemini funding" is ahead in the merge line (it was sent back only to fix a clash with main and keeps its place)`);
+    expect(note).toContain(`Held before review: ${ref(a.number)} "Gemini funding" is ahead in the merge queue (it was sent back only to fix a clash with main and keeps its place)`);
   });
 
   it("urgent or fixesLive count too, and a migration journal clash is a clash", async () => {
@@ -143,17 +143,17 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     const after = later(REMERGE_PENDING_MS + 60_000);
     expect(await endRemergePending(ctx.db, tell, () => after)).toBe(1);
     expect(told).toHaveLength(1);
-    expect(told[0]).toContain(`${ref(a.number)} "Gemini funding" has not come back to the merge line within 4 hours`);
+    expect(told[0]).toContain(`${ref(a.number)} "Gemini funding" has not come back to the merge queue within 4 hours`);
     expect(await release(after)).toBe(1);
     expect(await deps(b.id)).toEqual([]);
     expect((await row(b.id)).systemState).toBe("ready");
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge queue without merging`);
 
     expect(await endRemergePending(ctx.db, tell, () => later(REMERGE_PENDING_MS + 120_000))).toBe(0);
     expect(told).toHaveLength(1);
   });
 
-  it("back in review and approved again: the merge line holds it from there, and the pending mark ends quietly", async () => {
+  it("back in review and approved again: the merge queue holds it from there, and the pending mark ends quietly", async () => {
     const { a, b } = await signedOffAhead();
     await sendBack(a.id, "merge conflicts");
     await ctx.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, a.id));
@@ -176,7 +176,7 @@ describe("a priority ticket sent back only for a clash keeps its place (BOS-3889
     expect(await holdsSameFilesPlace(ctx.db, a.id, later(2_000))).toBe(false);
     const told: string[] = [];
     expect(await endRemergePending(ctx.db, async (_c, note) => void told.push(note), () => later(2_000))).toBe(1);
-    expect(told[0]).toContain("left without coming back to the merge line");
+    expect(told[0]).toContain("left without coming back to the merge queue");
     expect(await release(later(2_000))).toBe(1);
     expect(await deps(b.id)).toEqual([]);
   });

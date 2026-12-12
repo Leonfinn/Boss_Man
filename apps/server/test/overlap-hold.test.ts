@@ -1,4 +1,4 @@
-// BOS-2968: a ticket whose branch shares files with approved work in the merge line waits for that work to merge before
+// BOS-2968: a ticket whose branch shares files with approved work in the merge queue waits for that work to merge before
 // its reviews open, and is woken once when it does. Overlaps with unapproved work stay advisory; an urgent ticket is
 // never held behind a non-urgent one (the hold goes the other way round). Runs the real app's scheduler, so the path is
 // the one every review opening takes (scheduler.onTicketReview), and the release is the real onTicketMerged.
@@ -41,7 +41,7 @@ afterEach(async () => {
 const DEPLOYER = ["scripts/host-deployer.sh", "scripts/host-deployer.test.sh", "docs/09-deployer.md"];
 const mk = async (title: string, over: Partial<typeof tickets.$inferInsert> = {}) =>
   (await ctx.db.insert(tickets).values({ companyId: ctx.co.company.id, projectId: ctx.project.id, title, assigneeAgentId: ctx.dev.id, systemState: "review", ...over }).returning())[0]!;
-/** A approved and in the merge line, as the review service records it. */
+/** A approved and in the merge queue, as the review service records it. */
 const approve = (id: string) => lineEvent(ctx.db, { id, companyId: ctx.co.company.id }, { event: "approved", by: "Reviewer" });
 const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
 const deps = (blocked: string) => ctx.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, blocked));
@@ -62,7 +62,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect((await deps(b.id)).map((d) => [d.blockerTicketId, d.until])).toEqual([[a.id, "merged"]]);
     expect(await reviews(b.id)).toEqual([]);
     const [note] = await notes(b.id);
-    expect(note).toContain(`Held before review: ${ref(a.number)} "Deployer self-update" is approved and in the merge line`);
+    expect(note).toContain(`Held before review: ${ref(a.number)} "Deployer self-update" is approved and in the merge queue`);
     expect(note).toContain("scripts/host-deployer.sh, docs/09-deployer.md");
     expect(note).not.toContain("pnpm-lock.yaml");
     expect((await row(b.id)).stateNote).toContain(`waits for ${ref(a.number)} to merge`);
@@ -172,7 +172,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await staleWakes(b.id)).toEqual([]);
   });
 
-  it("A sent back out of the merge line without merging: the sweep step lets B go", async () => {
+  it("A sent back out of the merge queue without merging: the sweep step lets B go", async () => {
     const a = await mk("Host reporting", { diffFiles: DEPLOYER, assigneeAgentId: ctx.other.id });
     await approve(a.id);
     const b = await mk("Image clean-up", { diffFiles: DEPLOYER });
@@ -188,7 +188,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     expect(await releaseLeftOverlapHolds(ctx.db, (id) => ctx.scheduler.releaseIfUnblocked(id))).toBe(1);
     expect(await deps(b.id)).toEqual([]);
     expect((await row(b.id)).systemState).toBe("ready");
-    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge line without merging`);
+    expect((await notes(b.id)).at(-1)).toContain(`No longer held before review: ${ref(a.number)} left the merge queue without merging`);
     expect((await notes(b.id)).filter((n) => n.includes("No longer held"))).toHaveLength(1);
   });
 
@@ -213,7 +213,7 @@ describe("held before review behind approved work (BOS-2968)", () => {
     const last = (await notes(b.id)).at(-1)!;
     expect(last).not.toContain("No longer held");
     expect(last).not.toContain("Move this ticket to review");
-    expect(last).toContain(`Still held: ${ref(a.number)} left the merge line without merging`);
+    expect(last).toContain(`Still held: ${ref(a.number)} left the merge queue without merging`);
     expect(last).toContain(ref(c.number));
     expect(last).toContain(ref(d.number));
     expect(await unblockedWakes(ctx.dev.id, b.id)).toEqual([]);
@@ -222,8 +222,8 @@ describe("held before review behind approved work (BOS-2968)", () => {
 
 describe("overlapLeftNote (BOS-3663)", () => {
   it("says 'no longer held' only with nothing left, and names every hold still in place otherwise", () => {
-    expect(overlapLeftNote(["APP-1"], [])).toBe("No longer held before review: APP-1 left the merge line without merging, so it is no longer ahead. Move this ticket to review again when it's ready.");
-    expect(overlapLeftNote(["APP-1", "APP-2"], ["APP-3"])).toBe("Still held: APP-1 and APP-2 left the merge line without merging, so they are no longer ahead, but this ticket still waits on APP-3. Leave it where it is: it is released when that clears.");
+    expect(overlapLeftNote(["APP-1"], [])).toBe("No longer held before review: APP-1 left the merge queue without merging, so it is no longer ahead. Move this ticket to review again when it's ready.");
+    expect(overlapLeftNote(["APP-1", "APP-2"], ["APP-3"])).toBe("Still held: APP-1 and APP-2 left the merge queue without merging, so they are no longer ahead, but this ticket still waits on APP-3. Leave it where it is: it is released when that clears.");
     expect(overlapLeftNote(["APP-1"], ["APP-3", "an open card"])).toContain("still waits on APP-3 and an open card. Leave it where it is: it is released when those clear.");
   });
 });

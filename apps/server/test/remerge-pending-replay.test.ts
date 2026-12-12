@@ -118,7 +118,7 @@ function inLineSharingWithA(rows: Row[], at: string): string[] {
   return [...last].filter(([who, ev]) => who !== "A" && ev !== "left" && ev !== "merged" && filesOf(who).some((f) => mine.has(f))).map(([who]) => who);
 }
 
-describe("replay of the 6 Dec merge line through the re-merge pending code (BOS-3889, BOS-3955)", () => {
+describe("replay of the 6 Dec merge queue through the re-merge pending code (BOS-3889, BOS-3955)", () => {
   it("as it happened: A's same-files work waits for it from the send-back until it merges; checking work is left alone; no CEO line", async () => {
     const out = await replay(ROWS, new Date("2026-12-07T12:00:00Z"));
     const name = new Map([...out.ids].map(([who, id]) => [id, who]));
@@ -148,7 +148,7 @@ describe("replay of the 6 Dec merge line through the re-merge pending code (BOS-
       if (new Date(at).getTime() >= expiry + TICK_MS) expect(count, at).toBe(0);
     }
     expect(out.told).toHaveLength(1);
-    expect(out.told[0]).toContain(`"Ticket A" has not come back to the merge line within 4 hours`);
+    expect(out.told[0]).toContain(`"Ticket A" has not come back to the merge queue within 4 hours`);
     expect(await ctx.db.select().from(ticketDependencies).where(and(eq(ticketDependencies.blockerTicketId, out.ids.get("A")!)))).toEqual([]);
     expect(await ctx.db.select({ id: checkJobs.id }).from(checkJobs)).toHaveLength(out.seededJobs);
   }, 300_000);

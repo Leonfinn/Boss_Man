@@ -453,7 +453,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect((await c.state()).systemState).toBe("in_progress");
     const jobs = await c.db.select().from(checkJobs).where(eq(checkJobs.ticketId, c.ticket.id));
     expect(jobs.map((j) => j.state)).toEqual(["cancelled"]);
-    expect(jobs[0]!.reason).toMatch(/left the merge line/);
+    expect(jobs[0]!.reason).toMatch(/left the merge queue/);
   });
 
   // R40 (BOS-1685): once a GitHub-only red holds only what touches it, a released ticket's GitHub run still fails in

@@ -389,7 +389,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/line-holder.ts": NEVER_DROPPED + " (line holder sent back and line holder stuck are waiting reasons)",
     "services/owner-replies.ts": CHECKS_OUTCOME + " (a dropped or failed re-wake hands its claim back through tellOnce, so the 5-minute sweep retries; the 10-minute ask does not need it to land)",
     "services/ticket-chat.ts": NEVER_DROPPED,
-    "services/merge-stall.ts": NEVER_DROPPED + " (merge line stalled is a waiting reason; deps.notify is the owner's notification, not a wake)",
+    "services/merge-stall.ts": NEVER_DROPPED + " (merge queue stalled is a waiting reason; deps.notify is the owner's notification, not a wake)",
     "services/milestone-risk.ts": CHECKS_OUTCOME + " (milestone at risk is a waiting reason, sent through tellOnce: a dropped, failed or no-CEO wake is logged and tried again next pass)",
     "services/release-watch.ts": NEVER_DROPPED + " (deps.notify is the owner's notification, not a wake)",
     "services/priority-watch.ts": NEVER_DROPPED + " (priority watch is a waiting reason; deps.notify is the owner's notification, not a wake)",
@@ -443,7 +443,7 @@ describe("wake classes: a wake about an open urgent or fixes-live ticket passes 
 
 describe("wake classes: reasonsOfClass", () => {
   it("returns each class its own reasons", () => {
-    expect(reasonsOfClass("waiting")).toEqual(expect.arrayContaining(["decision", "alert", "review requested", "woken by owner", "priority watch", "merge line stalled"]));
+    expect(reasonsOfClass("waiting")).toEqual(expect.arrayContaining(["decision", "alert", "review requested", "woken by owner", "priority watch", "merge queue stalled"]));
     expect(reasonsOfClass("scheduled")).toEqual(expect.arrayContaining(["ticket watch", "check due", "resume", "watchdog", "github feedback"]));
     expect(reasonsOfClass("agent")).toEqual(expect.arrayContaining(["nudge", "assigned", "unblocked", "feedback"]));
     // Only the table's own reasons, never another class's.

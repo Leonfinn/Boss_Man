@@ -124,15 +124,15 @@ describe("merge queue screen (BOS-587)", () => {
     const link = screen.getByRole("link", { name: /Merge queue/ });
     expect(link.getAttribute("href")).toBe("#/merge-queue");
     expect(link.getAttribute("aria-current")).toBe("page");
-    expect(within(link).getByLabelText("4 in the merge line").textContent).toBe("4");
-    expect(within(link).getByLabelText("4 in the merge line").className).not.toContain("warn");
+    expect(within(link).getByLabelText("4 in the merge queue").textContent).toBe("4");
+    expect(within(link).getByLabelText("4 in the merge queue").className).not.toContain("warn");
   });
 
   it("turns the badge into the stuck count in the warning colour when items are stuck (BOS-767)", () => {
     const noop = () => {};
     render(<Sidebar active="merge-queue" companies={[company]} current={company} decisions={[]} unread={0} feedback={0} mergeWaiting={5} mergeStuck={2} notifications="unsupported" collapsed={false} narrow={false} onToggleCollapsed={noop} onPickCompany={noop} onCreateCompany={async () => {}} onEnableNotifications={noop} onLogout={noop} />);
     const link = screen.getByRole("link", { name: /Merge queue/ });
-    const badge = within(link).getByLabelText("merge line stuck");
+    const badge = within(link).getByLabelText("merge queue stuck");
     expect(badge.textContent).toBe("2");
     expect(badge.className).toContain("warn");
     expect(link.querySelector(".count-dot")?.className).toContain("warn");
@@ -192,27 +192,27 @@ describe("status line (BOS-1517)", () => {
       mode: "server",
       waitingCount: 1,
       running: [{ ...data.running[0]!, statusLine: { step: "slot 1: running the check", since, next: "It merges by itself if the check passes.", blocker: null } }],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge line", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every place in the merge line is taken." } }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: false, failedCheck: false, statusLine: { step: "waiting for a place in the merge queue", since, next: "It gets a place as soon as one frees; its check then starts by itself.", blocker: "Every merge slot is taken." } }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
     render(<MergeQueue companies={[company]} companyId="c1" />);
-    expect(await screen.findByText("Waiting for a place in the merge line")).toBeTruthy();
+    expect(await screen.findByText("Waiting for a place in the merge queue")).toBeTruthy();
     const lines = document.querySelectorAll("[data-status-line]");
     expect(lines).toHaveLength(2);
     expect(lines[0]!.textContent).toMatch(/^Slot 1: running the check · since .*\(12m\)\. Next: It merges by itself if the check passes\.$/);
-    expect(lines[1]!.textContent).toMatch(/Next: It gets a place as soon as one frees; its check then starts by itself\. In the way: Every place in the merge line is taken\.$/);
+    expect(lines[1]!.textContent).toMatch(/Next: It gets a place as soon as one frees; its check then starts by itself\. In the way: Every merge slot is taken\.$/);
     // The page header's slot figures (BOS-1942) are not a "waiting for a check slot" line.
     expect(screen.queryByText(/waiting for a check slot/i)).toBeNull();
   });
 
-  it("shows Move to front on a row waiting for a place in the merge line (BOS-1516, BOS-1510), a button with a real label for touch", async () => {
+  it("shows Move to front on a row waiting for a place in the merge queue (BOS-1516, BOS-1510), a button with a real label for touch", async () => {
     const server = {
       ...data,
       mode: "server",
       waitingCount: 1,
       running: [],
-      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge line", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: true, failedCheck: false, place: 1 }],
+      waiting: [{ ticketId: "t1", ref: "APP-12", title: "Behind the queue", minutes: 8, state: "waiting_for_seat", label: "waiting for a place in the merge queue", stuck: false, next: "x", actor: "system", decisionId: null, risk: "low", urgent: true, failedCheck: false, place: 1 }],
       recent: [],
     };
     vi.stubGlobal("fetch", vi.fn(async () => json(server)));
@@ -314,8 +314,8 @@ describe("merge queue attention layout (BOS-1239)", () => {
     expect(container.textContent).not.toMatch(/held|Main is red|failing its check/i);
   });
 
-  it("a merge check held for a place in the merge line says its place as 'next in line' or 'N ahead in line' (BOS-3642)", async () => {
-    const held = "waiting for a place in the merge line";
+  it("a merge check held for a place in the merge queue says its place as 'next in line' or 'N ahead in line' (BOS-3642)", async () => {
+    const held = "waiting for a place in the merge queue";
     const rows = [
       checkRow({ id: "s1", ticketId: "s1", ref: "APP-31", position: null, heldBy: held, seatPlace: 1 }),
       checkRow({ id: "s2", ticketId: "s2", ref: "APP-32", position: null, heldBy: held, seatPlace: 3 }),
@@ -325,7 +325,7 @@ describe("merge queue attention layout (BOS-1239)", () => {
     const { container } = render(<MergeQueue companies={[company]} companyId="c1" />);
     await screen.findByText("APP-32");
     const why = [...container.querySelectorAll("[data-check-wait-why]")].map((n) => n.textContent?.trim());
-    expect(why).toEqual(["Waiting for a place in the merge line (next in line).", "Waiting for a place in the merge line (2 ahead in line)."]);
+    expect(why).toEqual(["Waiting for a place in the merge queue (next in line).", "Waiting for a place in the merge queue (2 ahead in line)."]);
     expect(container.textContent).not.toMatch(/seat|train|lane/i);
   });
 
@@ -436,7 +436,7 @@ describe("merge queue attention layout (BOS-1239)", () => {
     await waitFor(() => expect(within(screen.getByRole("tab", { name: /Quick checks/ })).getByText("2")).toBeTruthy());
     // The badge counts every merge on the tab: 3 waiting + 1 running (BOS-1287), the server's lineCount (R43).
     expect(within(merges).getByText("4").className).toContain("warn");
-    expect(within(merges).getByLabelText("4 in the merge line")).toBeTruthy();
+    expect(within(merges).getByLabelText("4 in the merge queue")).toBeTruthy();
     expect(within(screen.getByRole("tab", { name: /Quick checks/ })).getByText("2").className).toContain("warn");
   });
 
@@ -599,7 +599,7 @@ describe("owner figures over the rows shown (BOS-2532, G2)", () => {
     await screen.findByText("Waiting 1");
     const tab = screen.getByRole("tab", { name: /Merges/ });
     const count = tab.querySelector(".tab-count")!;
-    expect({ value: count.textContent, label: count.getAttribute("aria-label") }).toEqual({ value: "6", label: "6 in the merge line" });
+    expect({ value: count.textContent, label: count.getAttribute("aria-label") }).toEqual({ value: "6", label: "6 in the merge queue" });
     // BOS-2508 numbers each waiting row by its place in the whole line, so with 3 running the 3 waiting rows read 4, 5, 6
     // (not 1, 2, 3 over a 6-row line). The running rows carry no number.
     const rows = [...document.querySelectorAll('#mq-panel-merges article')];
@@ -628,7 +628,7 @@ describe("owner figures over the rows shown (BOS-2532, G2)", () => {
     expect(badge.textContent).toBe(numbers.filter((v) => v !== null).at(-1));
   });
 
-  it("the merge line's estimate is the one figure on the Merges tab, and comes with a time only when the server gives one", async () => {
+  it("the merge queue's estimate is the one figure on the Merges tab, and comes with a time only when the server gives one", async () => {
     const at = new Date(Date.now() + 25 * 60_000).toISOString();
     const line = { state: "over_capacity", waiting: 3, inQueue: 3, etaMinutes: 25, etaAt: at, lastLandedAt: null, advice: null };
     serve({ ...calm, waitingCount: 3, waiting: [1, 2, 3].map((n) => ({ ...base, ticketId: `w${n}`, ref: `APP-2${n}`, title: `Waiting ${n}`, state: "waiting_for_slot", label: "waiting for a check slot" })), line, clearAt: at }, noChecks);

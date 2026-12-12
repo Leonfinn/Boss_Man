@@ -24,15 +24,15 @@ describe("the Merge queue badge (BOS-767)", () => {
 
   it("with three waiting and one stuck reads 1 stuck in the warning colour, not 3 waiting", () => {
     sidebar(3, 1);
-    const badge = within(mergeLink()).getByLabelText("merge line stuck");
+    const badge = within(mergeLink()).getByLabelText("merge queue stuck");
     expect(badge.textContent).toBe("1");
     expect(badge.className).toContain("warn");
-    expect(within(mergeLink()).queryByLabelText("3 in the merge line")).toBeNull();
+    expect(within(mergeLink()).queryByLabelText("3 in the merge queue")).toBeNull();
   });
 
   it("with waiting items but none stuck keeps the plain merge-line count, and no warning class anywhere, even collapsed", () => {
     sidebar(3, 0);
-    expect(within(mergeLink()).getByLabelText("3 in the merge line").className).not.toContain("warn");
+    expect(within(mergeLink()).getByLabelText("3 in the merge queue").className).not.toContain("warn");
     cleanup();
     sidebar(3, 0, true);
     expect(mergeLink().querySelector(".count-dot")).not.toBeNull();

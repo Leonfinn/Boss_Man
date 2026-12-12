@@ -50,26 +50,26 @@ describe("slowLineCounts: the merging-slowly sentence's figures", () => {
   it("shows only Boss Man's count when every ticket in the line is his to merge", () => {
     expect(slowLineCounts({ waiting: 5, inQueue: 5 })).toBe("5 for Boss Man to merge");
     expect(slowLineCounts({ waiting: 1, inQueue: 9 })).toBe(
-      "1 for Boss Man to merge (9 in the merge line; the rest are merging now or with an agent or you)",
+      "1 for Boss Man to merge (9 in the merge queue; the rest are merging now or with an agent or you)",
     );
   });
 
   it("names both figures and where the rest are when some are not Boss Man's", () => {
     expect(slowLineCounts({ waiting: 3, inQueue: 8 })).toBe(
-      "3 for Boss Man to merge (8 in the merge line; the rest are merging now or with an agent or you)",
+      "3 for Boss Man to merge (8 in the merge queue; the rest are merging now or with an agent or you)",
     );
   });
 
   it("names both figures when the whole line is slow and none of it is Boss Man's", () => {
     expect(slowLineCounts({ waiting: 0, inQueue: 4 })).toBe(
-      "0 for Boss Man to merge (4 in the merge line; the rest are merging now or with an agent or you)",
+      "0 for Boss Man to merge (4 in the merge queue; the rest are merging now or with an agent or you)",
     );
   });
 
   it("adds the whole-line figure only when it is strictly longer: at the threshold it stays quiet", () => {
     expect(slowLineCounts({ waiting: 4, inQueue: 4 })).toBe("4 for Boss Man to merge");
     expect(slowLineCounts({ waiting: 4, inQueue: 5 })).toBe(
-      "4 for Boss Man to merge (5 in the merge line; the rest are merging now or with an agent or you)",
+      "4 for Boss Man to merge (5 in the merge queue; the rest are merging now or with an agent or you)",
     );
     expect(slowLineCounts({ waiting: 4, inQueue: 3 })).toBe("4 for Boss Man to merge");
   });

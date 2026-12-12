@@ -82,7 +82,7 @@ describe("priority watch: what counts as a next step", () => {
     expect(causes(facts({ state: "review", line, seatsFree: true }))).toEqual(["seat_free"]);
     // BOS-3642: the alarm's own words say "a place in the merge line", never "merge-train seat".
     const [alarm] = judge(facts({ state: "review", line, seatsFree: true }), NOW).alarms;
-    expect(alarm!.text).toMatch(/for a place in the merge line while a check slot is free$/);
+    expect(alarm!.text).toMatch(/for a place in the merge queue while a check slot is free$/);
     expect(causes(facts({ state: "review", line, seatsFree: false }))).toEqual([]);
   });
 

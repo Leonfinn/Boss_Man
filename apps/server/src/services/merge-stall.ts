@@ -152,12 +152,12 @@ export function mergeStallService(
     return facts ? [{ projectId, facts }] : [];
   }));
 
-  /** The stall in words, from the live facts: seats, who is seated and who waits, the cause, and the running check for a no-landing. */
+  /** The stall in words, from the live facts: merge slots, who holds one and who waits, the cause, and the running check for a no-landing. */
   async function describe(cause: StallCause, f: TrainFacts, since: number, n: Map<string, Named>, at: number): Promise<string> {
     const who = (ids: string[]) => (ids.length ? ids.map((id) => label(n.get(id), id)).join(", ") : "none");
-    const facts = `${f.seats} seat${f.seats === 1 ? "" : "s"}; seated: ${who(f.seated)}; waiting: ${who(f.waiting)}`;
+    const facts = `${f.seats} merge slot${f.seats === 1 ? "" : "s"}; holding: ${who(f.seated)}; waiting: ${who(f.waiting)}`;
     const heldText = (h: TrainFacts["heldAlone"][number]) =>
-      `${label(n.get(h.ticketId), h.ticketId)} is held to land on main alone${h.clash ? `: it clashed with ${clashWords(h.clash.with.map((id) => label(n.get(id), id)), h.clash.files)}` : ""}${h.holdsLine ? `, and ${h.passed} ticket${h.passed === 1 ? " has" : "s have"} passed it, so it holds the line until the train ahead lands` : ""}`;
+      `${label(n.get(h.ticketId), h.ticketId)} is held to land on main alone${h.clash ? `: it clashed with ${clashWords(h.clash.with.map((id) => label(n.get(id), id)), h.clash.files)}` : ""}${h.holdsLine ? `, and ${h.passed} ticket${h.passed === 1 ? " has" : "s have"} passed it, so it holds the line until the merge queue ahead lands` : ""}`;
     const held = f.heldAlone.map(heldText);
     if (cause === "empty_seat") {
       const blocking = f.heldAlone.filter((h) => h.holdsLine).map(heldText);

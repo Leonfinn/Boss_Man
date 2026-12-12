@@ -199,7 +199,7 @@ describe("seat-no-check: a seat taken and no merge check within 3 minutes", () =
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id });
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("fixer");
-    expect(cards[0]!.question).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(cards[0]!.question).toContain('"Seated change" has held a merge slot since 14:00 UTC');
     expect((await ctx.faultWakes()).map((w) => [w.agentId, w.ticketId])).toEqual([[ctx.infra.id, a.id]]);
   });
 
@@ -860,7 +860,7 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     await withSeat.pass();
     const line = await lineOf();
     expect(line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
-    expect(String(line.reason)).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(String(line.reason)).toContain('"Seated change" has held a merge slot since 14:00 UTC');
     // The fixer rung: the infra engineer has it and has not started a run on it yet.
     expect(line.fix).toBe("Infra has it and has not started a run on it yet.");
     await ctx.db.insert((await import("../src/db/schema.js")).runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: a.id, startedAt: new Date(clock.getTime() + 60_000) });

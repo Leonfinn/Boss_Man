@@ -91,9 +91,9 @@ describe("check queue follows the merge train (BOS-1504)", () => {
     const rows = (await s.q.list(s.co.id)).rows;
     const held = rows.find((r) => r.ticketId === waiter)!;
     expect(held.position).toBeNull();
-    expect(held.heldBy).toMatch(/waiting for a place in the merge line/);
+    expect(held.heldBy).toMatch(/waiting for a place in the merge queue/);
     expect(held.heldByMain).toBe(false);
-    expect((await s.q.status(s.co.id)).held).toEqual([expect.objectContaining({ ticketId: waiter, heldBy: "waiting for a place in the merge line" })]);
+    expect((await s.q.status(s.co.id)).held).toEqual([expect.objectContaining({ ticketId: waiter, heldBy: "waiting for a place in the merge queue" })]);
     const claimed = await s.q.claimNext(null, new Date(), s.co.id);
     expect(claimed.map((j) => j.ticketId)).toEqual([member]);
     // A second pump with free slots still leaves it queued: it keeps its place for when it is seated.

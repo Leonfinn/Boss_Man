@@ -90,7 +90,7 @@ describe("Merges tab order (BOS-3948)", () => {
     // Positions follow the new order: the single running merge is unnumbered and conceptually 1, so the first waiting row is 2.
     expect(rows.map((r) => r.querySelector(".mq-pos")?.textContent)).toEqual(["2", "3", "4", "5", "6"]);
     // The last number is the tab's own count (1 running + 5 waiting).
-    expect(within(screen.getByRole("tab", { name: /Merges/ })).getByLabelText("6 in the merge line")).toBeTruthy();
+    expect(within(screen.getByRole("tab", { name: /Merges/ })).getByLabelText("6 in the merge queue")).toBeTruthy();
   });
 });
 

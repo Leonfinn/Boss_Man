@@ -203,7 +203,7 @@ describe("the merge line's timeline (BOS-769)", () => {
     await approveAndWait(c.req, c.ticket.id);
     expect((await c.line()).length).toBeGreaterThan(0);
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "worker", since: null, now: new Date() });
-    expect(brief).not.toContain("Merge line:");
+    expect(brief).not.toContain("Merge queue:");
   });
 
   // The worker brief above only lists open tickets, so it would pass even with no filter. The CEO brief lists every
@@ -216,7 +216,7 @@ describe("the merge line's timeline (BOS-769)", () => {
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: "state", summary: "Moved to in_progress by the owner", at: new Date() });
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "ceo", since: null, now: new Date() });
     expect(brief).toContain("Moved to in_progress by the owner");
-    expect(brief).not.toContain("Merge line:");
+    expect(brief).not.toContain("Merge queue:");
   });
 });
 
@@ -232,7 +232,7 @@ describe("recordCancelled (BOS-3542)", () => {
     const rows = await c.line();
     expect(rows.map((r) => r.detail.event)).toEqual(["attempt", "left"]);
     expect(rows[1]!.detail).toMatchObject({ event: "left", to: "cancelled", by: sayWho });
-    expect(rows[1]!.summary).toBe(`Merge line: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
+    expect(rows[1]!.summary).toBe(`Merge queue: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     // A fresh attempt begun after the stop is not ended by it.
     const later = new Date(begun.getTime() + 60 * 60_000);

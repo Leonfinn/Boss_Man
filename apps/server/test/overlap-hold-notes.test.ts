@@ -9,7 +9,7 @@ const ticket = (ref: string | null, title: string) => ({ ref, title });
 describe("overlapHoldNote", () => {
   it("one approved ticket ahead: says is, it changes and it lands, and names the shared file", () => {
     expect(overlapHoldNote([ticket("APP-12", "Deployer self-update")], ["scripts/host-deployer.sh"])).toBe(
-      'Held before review: APP-12 "Deployer self-update" is approved and in the merge line, and it changes the same files as this branch: scripts/host-deployer.sh. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main if it clashes, then move this ticket to review.',
+      'Held before review: APP-12 "Deployer self-update" is approved and in the merge queue, and it changes the same files as this branch: scripts/host-deployer.sh. Reviewing now would be undone when it lands, so this ticket waits on it (until merged) and its reviews don\'t open yet. You\'ll be woken once it is on main: merge main if it clashes, then move this ticket to review.',
     );
   });
 
@@ -21,7 +21,7 @@ describe("overlapHoldNote", () => {
 
   it("two tickets ahead: says are, they change and they land, and lists both with and", () => {
     expect(overlapHoldNote([ticket("APP-12", "A"), ticket("APP-13", "B")], ["a.ts", "b.ts"])).toBe(
-      'Held before review: APP-12 "A" and APP-13 "B" are approved and in the merge line, and they change the same files as this branch: a.ts, b.ts. Reviewing now would be undone when they land, so this ticket waits on them (until merged) and its reviews don\'t open yet. You\'ll be woken once they are on main: merge main if it clashes, then move this ticket to review.',
+      'Held before review: APP-12 "A" and APP-13 "B" are approved and in the merge queue, and they change the same files as this branch: a.ts, b.ts. Reviewing now would be undone when they land, so this ticket waits on them (until merged) and its reviews don\'t open yet. You\'ll be woken once they are on main: merge main if it clashes, then move this ticket to review.',
     );
   });
 

@@ -212,8 +212,8 @@ describe("merge stall alarm (BOS-1515)", () => {
     expect(ctx.told).toHaveLength(1);
     expect(ctx.told[0]!.ticketId).toBe(id("h"));
     const note = ctx.told[0]!.note;
-    expect(note).toContain("a merge-train seat has been empty for");
-    expect(note).toContain("2 seats");
+    expect(note).toContain("a merge slot has been empty for");
+    expect(note).toContain("2 merge slots");
     // The cause, with the ticket h clashed with and the files.
     expect(note).toContain(`${ctx.refs.get("h")} is held to land on main alone: it clashed with ${ctx.refs.get("a")} in 2 files (src/a.ts, src/b.ts), and 2 tickets have passed it`);
 
@@ -461,7 +461,7 @@ describe("14 Nov replay (BOS-1511)", () => {
     // Empty with E and F waiting from B's landing until P1 left.
     expect(r.empties[0]).toBeGreaterThanOrEqual(NOV14_SCRIPT.emptySeats[0]!);
     expect(r.empties.at(-1)).toBeLessThan(dLanded);
-    const empty = r.told.filter((t) => t.note.includes("seat has been empty"));
+    const empty = r.told.filter((t) => t.note.includes("merge slot has been empty"));
     expect(empty).toHaveLength(1);
     expect(empty[0]!.at).toBeGreaterThanOrEqual(NOV14_SCRIPT.emptySeats[0]! + EMPTY_SEAT_MS);
     expect(empty[0]!.at).toBeLessThanOrEqual(at("20:33:45") + 15 * SEC);

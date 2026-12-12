@@ -432,7 +432,7 @@ describe("merge train: a front seat whose own GitHub CI failure stands goes back
     const aJobs = await c.db.select({ state: checkJobs.state, reason: checkJobs.reason }).from(checkJobs).where(eq(checkJobs.ticketId, a));
     expect(aJobs.length).toBeGreaterThan(0);
     expect(aJobs.filter((j) => j.state === "queued" || j.state === "running")).toEqual([]);
-    expect(aJobs.some((j) => j.state === "cancelled" && /left the merge line/.test(j.reason ?? ""))).toBe(true);
+    expect(aJobs.some((j) => j.state === "cancelled" && /left the merge queue/.test(j.reason ?? ""))).toBe(true);
     // The seat behind restacks without A (uncharged) and lands.
     expect(await c.outcome(b)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["B"]);

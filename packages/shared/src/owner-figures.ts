@@ -40,7 +40,7 @@ export const OWNER_FIGURES = {
     source: "GET /api/companies/:id/merge-queue → line.waiting (the part of the line Boss Man moves by itself; the rest wait on an agent, a card or the owner)",
     word: "for Boss Man to merge",
     label: (n) => `${n} for Boss Man to merge`,
-    places: ["Merging-slowly banner", "Dashboard Right now, Merges line", "Merging-slowly notification", "Merges-stuck reason (empty seat, no landing)"],
+    places: ["Merging-slowly banner", "Dashboard Right now, Merges line", "Merging-slowly notification", "Merges-stuck reason (empty merge slot, no landing)"],
   },
   "mergeQueue.behindIt": {
     area: "merges",
