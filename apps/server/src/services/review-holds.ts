@@ -333,6 +333,22 @@ export async function ensureSystemHold(db: Db, ticketId: string, blockerIds: str
 }
 
 /**
+ * BOS-4238: puts an approved ticket in "Passed, held" until `until`, while GitHub CI is paused (the second account's token was
+ * refused as suspended, blocked or revoked; ci-token-pause.ts). Boss Man's own hold, with no reviewer, no review row and no
+ * waits: releaseReadyHolds starts the merge again once the date has come (or earlier, when a new token ends the pause and
+ * moves the date to now). A reviewer's open hold already holds every merge path and is left alone. Returns whether it was new.
+ */
+export async function ensurePauseHold(db: Db, ticketId: string, until: Date, reason: string): Promise<{ hold: ReviewHold; added: boolean }> {
+  const open = await openHold(db, ticketId);
+  if (!open) return { hold: await createHold(db, { ticketId, reviewRequestId: null, reviewerAgentId: null, reason, releaseAt: until, waits: [] }), added: true };
+  if (open.reviewerAgentId || open.reviewRequestId) return { hold: open, added: false };
+  // Boss Man's own hold for something else (a wait on a ticket, its quick check): it also keeps the date, so the merge isn't started early.
+  if (open.releaseAt && open.releaseAt.getTime() >= until.getTime()) return { hold: open, added: false };
+  const [h] = await db.update(reviewHolds).set({ releaseAt: until }).where(eq(reviewHolds.id, open.id)).returning();
+  return { hold: h ?? open, added: false };
+}
+
+/**
  * BOS-3247: puts an approved ticket in "Passed, held" on a stuck-work fault's card instead of sending it back. Boss Man's own
  * hold, with no reviewer: it ends when the card is no longer open (closed by its cause going, answered, or "Not a fault"), and
  * releaseReadyHolds then starts the merge again on the unchanged head. A reviewer's open hold already holds every merge path and
@@ -410,6 +426,8 @@ export async function releaseReadyHolds(db: Db, start: (ticketId: string) => Pro
     // Boss Man's own hold is ready when what it waits on now is (systemHoldWaits, BOS-1694). A reviewer's hold waits
     // on exactly what the reviewer named, so its stored list decides.
     const system = !h.reviewerAgentId && !h.reviewRequestId;
+    // BOS-4238: Boss Man's hold while GitHub CI is paused keeps its date: the merge starts again when it comes. No other system hold sets a date.
+    if (system && h.releaseAt && h.releaseAt.getTime() > Date.now()) continue;
     // BOS-2303: Boss Man's hold for the ticket's own quick check stays until that check has ended; its end starts this again.
     // BOS-3118: the same for its GitHub CI before review (ci-preflight starts this again when the run ends).
     if (system && (await pendingOwnCheck(db, h.ticketId))) continue;

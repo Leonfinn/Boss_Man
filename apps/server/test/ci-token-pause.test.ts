@@ -1,0 +1,137 @@
+// BOS-4238: the pause after GitHub refuses the second account's token (suspended, blocked or revoked): stored in the database,
+// ends by itself or on a new grant, and the owner has one card per refusal episode. GitHub wording here is MADE UP.
+import { randomBytes } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { openPglite } from "../src/db/client.js";
+import { companies, decisions, settings } from "../src/db/schema.js";
+import { secretsService } from "../src/services/secrets.js";
+import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
+import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
+import { CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard } from "../src/services/ci-token-pause.js";
+
+async function withCompany<T>(slug: string, body: (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => Promise<T>) {
+  const { db, close } = await openPglite();
+  try {
+    const [co] = await db.insert(companies).values({ name: "Pause Co", slug } as never).returning();
+    return await body(db, co!.id);
+  } finally {
+    await close();
+  }
+}
+const cards = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => db.select().from(decisions).where(eq(decisions.companyId, companyId));
+
+describe("the stored pause", () => {
+  it("is on for six hours from the refusal, kept in the database, and ends by itself", async () => {
+    await withCompany("pause-a", async (db, id) => {
+      const t0 = new Date();
+      expect(await activeCiPause(db, id, t0)).toBeNull();
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0);
+      const p = await activeCiPause(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS - 1));
+      expect(p).toMatchObject({ said: "Bad credentials (made up)", status: 401 });
+      expect(p!.until.getTime()).toBe(t0.getTime() + CI_TOKEN_PAUSE_MS);
+      // A fresh reader (a restarted server) finds the same row.
+      expect(await ciPauseGate(db, id).active()).not.toBeNull();
+      expect(await activeCiPause(db, id, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS))).toBeNull();
+    });
+  });
+
+  it("is per company", async () => {
+    await withCompany("pause-b", async (db, id) => {
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" });
+      const [other] = await db.insert(companies).values({ name: "Other Co", slug: "pause-b-other" } as never).returning();
+      expect(await activeCiPause(db, other!.id)).toBeNull();
+    });
+  });
+
+  it("keeps GitHub's words redacted and cut", async () => {
+    await withCompany("pause-c", async (db, id) => {
+      const token = `ghp_${"C".repeat(36)}`;
+      await pauseCiToken(db, id, { status: 403, said: `Your account was suspended ${token} ${"x".repeat(400)}` });
+      const p = await activeCiPause(db, id);
+      expect(p!.said).not.toContain(token);
+      expect(p!.said.length).toBeLessThanOrEqual(200);
+    });
+  });
+});
+
+describe("the owner's card", () => {
+  it("is raised once, in plain words, to the owner, and its steps pass the owner-card check", async () => {
+    await withCompany("pause-d", async (db, id) => {
+      await pauseCiToken(db, id, { status: 403, said: "Sorry. Your account was suspended. (made up)" });
+      const all = await cards(db, id);
+      // The card check turns a refused step list into a fix card for the CEO: that must not be what is here.
+      expect(all.map((d) => `${d.dedupeKey}\n${d.question}`)).toEqual([expect.stringMatching(/^owner-todo:ci-token-paused:/)]);
+      expect(all[0]!.options).toContain(SCREEN_DIFFERENT_OPTION);
+      const [card] = all;
+      expect(card).toMatchObject({ tier: "owner", status: "open" });
+      expect(card!.question).toContain("Sorry. Your account was suspended. (made up)");
+      expect(card!.question).toContain("will not use your own token");
+      expect(card!.question).toContain("GitHub CI is paused");
+      const steps = (card!.context as { steps: string[] }).steps.join("\n");
+      expect(steps).toContain("Settings → Secrets");
+      // Switching GitHub CI off is the other way out; it sits in the question, not in the steps that send the owner to GitHub.
+      expect(card!.question).toContain('turn off "Wait for GitHub CI" in Settings → Server and runner → Limits and checks');
+      expect(JSON.stringify(card)).not.toMatch(/ghp_|github_pat_/);
+    });
+  });
+
+  it("is not raised again by a second refusal, nor by one after the pause ran out, nor after the owner answered it", async () => {
+    await withCompany("pause-e", async (db, id) => {
+      const t0 = new Date("2026-12-12T10:00:00Z");
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0);
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 60_000));
+      // After the six hours another refusal starts another pause in the same episode: the same card.
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + CI_TOKEN_PAUSE_MS + 60_000));
+      expect(await cards(db, id)).toHaveLength(1);
+      await db.update(decisions).set({ status: "answered", answer: "Done" }).where(eq(decisions.companyId, id));
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 2 * CI_TOKEN_PAUSE_MS));
+      expect(await cards(db, id)).toHaveLength(1);
+    });
+  });
+
+  it("raising the card never throws", async () => {
+    await withCompany("pause-f", async (db, id) => {
+      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "2026-12-12T10:00:00.000Z" })).toBe(true);
+      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "2026-12-12T10:00:00.000Z" })).toBe(false);
+      expect(await raiseCiPauseCard(db, "not-a-company", { said: "x", until: new Date(), episodeAt: "e" })).toBe(false);
+    });
+  });
+});
+
+describe("a new token ends the pause", () => {
+  it("clearCiPause drops the row and closes the card; a later refusal starts a new episode with a new card", async () => {
+    await withCompany("pause-g", async (db, id) => {
+      const t0 = new Date("2026-12-12T10:00:00Z");
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, t0);
+      const [first] = await cards(db, id);
+      await clearCiPause(db, id);
+      expect(await db.select().from(settings).where(eq(settings.key, `ci_token_pause:${id}`))).toEqual([]);
+      expect((await cards(db, id))[0]!).toMatchObject({ id: first!.id, status: "answered" });
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" }, new Date(t0.getTime() + 24 * 3_600_000));
+      const all = await cards(db, id);
+      expect(all).toHaveLength(2);
+      // The first card is answered, the new episode's is the one open card.
+      expect(all.filter((d) => d.status === "open")).toHaveLength(1);
+      expect(ciPauseCardKey(id, "a")).not.toBe(ciPauseCardKey(id, "b"));
+    });
+  });
+
+  it("granting GIT_CI_TOKEN does it, with no merge run", async () => {
+    await withCompany("pause-h", async (db, id) => {
+      const secrets = secretsService(db, { version: 1, key: randomBytes(32) });
+      watchCiTokenGrant(secrets, db);
+      await pauseCiToken(db, id, { status: 401, said: "Bad credentials (made up)" });
+      const other = await secrets.create({ name: "Other", kind: "generic", value: "made-up-other" } as never);
+      await secrets.grant(other.secret.id, id, "SOME_OTHER_ENV");
+      expect(await activeCiPause(db, id)).not.toBeNull();
+      const made = await secrets.create({ name: "Merge gate token (second account)", kind: "generic", value: "made-up-token" } as never);
+      await secrets.grant(made.secret.id, id, "GIT_CI_TOKEN");
+      // The listener works in the background: wait for the pause to end, with a deadline.
+      const deadline = Date.now() + 10_000;
+      while ((await activeCiPause(db, id)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      expect(await activeCiPause(db, id)).toBeNull();
+      expect((await cards(db, id))[0]!.status).toBe("answered");
+    });
+  });
+});

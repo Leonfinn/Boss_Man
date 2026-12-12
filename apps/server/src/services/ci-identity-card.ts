@@ -5,6 +5,7 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions } from "../db/schema.js";
+import { clearCiPause } from "./ci-token-pause.js";
 import { clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 
 export const ciIdentityKey = (companyId: string) => `owner-todo:ci-identity:${companyId}`;
@@ -46,7 +47,11 @@ export function watchCiTokenGrant(
     void (async () => {
       try {
         const value = await secrets.grantedValue(companyId, CI_TOKEN_ENV);
-        if (value) await ensureCiIdentityCard(db, companyId, value);
+        if (value) {
+          await ensureCiIdentityCard(db, companyId, value);
+          // BOS-4238: a new token ends a pause after GitHub refused the old one, and closes that card.
+          await clearCiPause(db, companyId);
+        }
       } catch {
         // The merge-time clear in ciStep is the backstop.
       }

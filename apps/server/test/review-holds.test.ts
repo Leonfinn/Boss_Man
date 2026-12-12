@@ -9,7 +9,7 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, decisions, reviewHolds, reviewRequests, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { ReviewError, ReviewHeldError } from "../src/services/review.js";
 import { requestReviews } from "../src/services/review-kinds.js";
-import { ensureSystemHold, holdView, mergeHolds } from "../src/services/review-holds.js";
+import { ensurePauseHold, ensureSystemHold, holdView, mergeHolds } from "../src/services/review-holds.js";
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
@@ -303,6 +303,39 @@ describe("shown as held (BOS-808)", () => {
     await ctx.db.update(tickets).set({ lastActivityAt: new Date(Date.now() - 9 * HOUR) }).where(eq(tickets.id, id));
     const later = (await ctx.req("GET", `/api/companies/${ctx.company.id}/merge-queue`)).json() as { stuckCount: number };
     expect(later.stuckCount).toBe(0);
+  });
+});
+
+describe("Boss Man's hold that waits for a date only (BOS-4238, GitHub CI paused)", () => {
+  it("keeps the ticket held and starts no merge before the date, then ends once and starts the merge when the date has come", async () => {
+    ctx = await setup();
+    const held = await ctx.ticket("Held while GitHub CI is paused");
+    await ctx.slot(held, "approved");
+    const first = await ensurePauseHold(ctx.db, held, new Date(Date.now() + DAY), "GitHub CI is paused: GitHub refused the second account's token.");
+    expect(first.added).toBe(true);
+    // A second call for the same ticket adds no second hold (the one open hold per ticket stays one) and keeps the later date.
+    const anHourOn = new Date(Date.now() + HOUR);
+    expect((await ensurePauseHold(ctx.db, held, anHourOn, "again")).added).toBe(false);
+    expect((await holdView(ctx.db, held))!.label).toContain("until");
+    for (let i = 0; i < 2; i++) await ctx.sweeps.run();
+    expect(merged()).toHaveLength(0);
+    expect(await holdView(ctx.db, held)).not.toBeNull();
+    // The date comes: the hold ends and the merge starts, once.
+    await ctx.db.update(reviewHolds).set({ releaseAt: new Date(Date.now() - 1000) }).where(eq(reviewHolds.ticketId, held));
+    await ctx.sweeps.run();
+    expect(await holdView(ctx.db, held)).toBeNull();
+    const rows = await ctx.db.select({ k: activity.kind, s: activity.summary }).from(activity).where(eq(activity.ticketId, held));
+    expect(rows.filter((a) => a.k === "review_hold_released")).toHaveLength(1);
+    expect(rows.filter((a) => a.k === "merge_line" && a.s.includes("merge attempt started"))).toHaveLength(1);
+  });
+
+  it("a reviewer's own hold is left alone", async () => {
+    ctx = await setup();
+    const { id } = await ctx.holdIt("Reviewer's hold");
+    const before = await holdView(ctx.db, id);
+    const r = await ensurePauseHold(ctx.db, id, new Date(Date.now() + HOUR), "GitHub CI is paused");
+    expect(r.added).toBe(false);
+    expect((await holdView(ctx.db, id))!.releaseAt).toBe(before!.releaseAt);
   });
 });
 
