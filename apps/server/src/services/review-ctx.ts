@@ -155,6 +155,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         landing: projects.landing,
         gitHost: projects.gitHost,
         gitApiBase: projects.gitApiBase,
+        githubCi: projects.githubCi,
       })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))

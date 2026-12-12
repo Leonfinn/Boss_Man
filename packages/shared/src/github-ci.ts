@@ -1,0 +1,43 @@
+// BOS-4243: a project's GitHub CI setting. Boss Man pushes a bossman-ci/* branch to the git host in two places: the merge
+// gate (a GitHub run on the exact merge commit, DR-073) and the pre-review run that starts when a branch changes CI or
+// image files (ci-preflight). This setting says, per project, whether either push happens at all.
+export const GITHUB_CI_MODES = ["every_merge", "before_release", "off"] as const;
+export type GithubCiMode = (typeof GITHUB_CI_MODES)[number];
+
+/** What an existing project, and one nobody has chosen for, gets: exactly the behaviour before the setting existed. */
+export const DEFAULT_GITHUB_CI: GithubCiMode = "every_merge";
+
+/** Reads a stored value; anything unknown (a null from an old row, a value from a newer build) counts as the default. */
+export function githubCiMode(value: string | null | undefined): GithubCiMode {
+  return (GITHUB_CI_MODES as readonly string[]).includes(value ?? "") ? (value as GithubCiMode) : DEFAULT_GITHUB_CI;
+}
+
+/** Whether Boss Man pushes a copy of the work to the git host for CI (at the merge gate or before review) in this mode. */
+export const usesGithubCi = (value: string | null | undefined): boolean => githubCiMode(value) === "every_merge";
+
+/** "Before a release only" runs the project's full check at the merge gate for every ticket, not only high and critical ones. */
+export const fullCheckAtGate = (value: string | null | undefined): boolean => githubCiMode(value) === "before_release";
+
+/** The words for each value, in one place so Settings, the ticket page, cards and tests agree. */
+export const GITHUB_CI_LABELS: Record<GithubCiMode, { label: string; help: string }> = {
+  every_merge: {
+    label: "Every merge",
+    help: "Before each merge, and before review of a change to CI or image files, Boss Man sends the work to GitHub and waits for its CI run (when \"Wait for GitHub CI before merging\" is on).",
+  },
+  before_release: {
+    label: "Before a release only",
+    help: "Merges and reviews never wait on GitHub and nothing is sent to it. Every merge runs the project's full check on its own check worker instead (30 to 50 minutes); GitHub still runs on the default branch after the merge and before a release.",
+  },
+  off: {
+    label: "Off",
+    help: "Merges and reviews never wait on GitHub and nothing is sent to it. The usual check for the ticket's risk decides (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
+  },
+};
+
+/** The line the ticket page shows when a merge went ahead without GitHub's run because of this setting. */
+export function githubCiNotUsedLine(value: string | null | undefined): string {
+  const m = githubCiMode(value);
+  return m === "every_merge"
+    ? ""
+    : `GitHub CI was not used for this merge: this project is set to "${GITHUB_CI_LABELS[m].label}".`;
+}

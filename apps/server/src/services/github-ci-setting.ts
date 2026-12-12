@@ -1,0 +1,54 @@
+// BOS-4243: what happens when the owner changes a project's GitHub CI setting (projects.github_ci).
+// The setting itself is read at the two places Boss Man pushes a bossman-ci/* branch: the merge gate (merge-ci-step.ts) and
+// GitHub CI before review (the ci-preflight context in app.ts). This file is the one-off side of a change:
+//   - tickets held for a pre-review GitHub run that will no longer start are released (ci-preflight releaseProject);
+//   - the open GitHub CI cards of the project (token, billing, unreadable result) are closed, since GitHub is no longer asked;
+//   - approved tickets that waited on those cards start their merge again under the new setting;
+//   - the owner gets one note that says what no longer happens and what the check worker does instead.
+// Moving back to "every merge" changes nothing here: the next merge simply waits for GitHub again, as before.
+import { GITHUB_CI_LABELS, githubCiMode, usesGithubCi, type GithubCiMode } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { record } from "./activity.js";
+import { clearOwnerTodo } from "./decisions.js";
+import type { NotifyInput } from "./notifications.js";
+
+export type GithubCiChangeDeps = {
+  /** ci-preflight's releaseProject: tickets held for a pre-review run that will not start. */
+  releasePreflight: (projectId: string, reason: string) => Promise<string[]>;
+  /** review's startCiWaiters: approved tickets that waited on an open GitHub CI card. */
+  startCiWaiters: (projectId: string) => Promise<void>;
+  notify: (n: NotifyInput) => Promise<unknown>;
+};
+
+/** What the owner is told when a project leaves "every merge": what stops, what takes its place, what is not covered. */
+export function githubCiChangeText(projectName: string, to: GithubCiMode): { title: string; body: string } {
+  const label = GITHUB_CI_LABELS[to].label;
+  const instead =
+    to === "before_release"
+      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes)."
+      : "The usual check for each ticket's risk decides instead (the full check only for high and critical work).";
+  return {
+    title: `GitHub CI for ${projectName} is now "${label}"`,
+    body:
+      `Merges and reviews of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of the work first, so a refused or locked GitHub account stops nothing here. ${instead} ` +
+      "GitHub still runs on the default branch after each merge, and a release still needs a green GitHub run on its commit. " +
+      "What GitHub's check covered and the check worker does not cover before a merge: Docker image builds, arm64, the tests that run inside the images, the check-worker image, install-from-images, the host steps, the tests that need a root user, the real-Postgres leader test. " +
+      "They are first tested on the default branch, and a red there becomes a fix-first ticket. To go back, choose \"Every merge\" in Settings → Projects.",
+  };
+}
+
+export async function githubCiChanged(db: Db, deps: GithubCiChangeDeps, p: { id: string; companyId: string; name: string }, from: string | null | undefined, to: string): Promise<void> {
+  const was = githubCiMode(from);
+  const now = githubCiMode(to);
+  if (was === now) return;
+  await record(db, { companyId: p.companyId, kind: "settings", summary: `GitHub CI for project ${p.name} changed from "${GITHUB_CI_LABELS[was].label}" to "${GITHUB_CI_LABELS[now].label}"` });
+  if (usesGithubCi(now)) return;
+  const why = `This project's GitHub CI setting is "${GITHUB_CI_LABELS[now].label}", so no GitHub run is started before review.`;
+  await deps.releasePreflight(p.id, why).catch(() => undefined);
+  for (const key of ["access", "billing", "error"]) {
+    await clearOwnerTodo(db, `ci-${key}:${p.id}`, `The project's GitHub CI setting is now "${GITHUB_CI_LABELS[now].label}", so Boss Man no longer asks GitHub. Marked done.`).catch(() => undefined);
+  }
+  await deps.startCiWaiters(p.id).catch(() => undefined);
+  const text = githubCiChangeText(p.name, now);
+  await deps.notify({ companyId: p.companyId, level: "note", title: text.title, body: text.body, link: "#/settings" }).catch(() => undefined);
+}

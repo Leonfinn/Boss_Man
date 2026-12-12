@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, githubCiNotUsedLine, ticketRef, usesGithubCi, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -39,12 +39,17 @@ export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
   const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
   // Everything here sits behind the switch: off, the flow below is unchanged.
   let ci: CiTarget | null = null;
-  if (!opts?.skipChecks && landing !== "pull_request" && gitHost === "github" && deps.gitHosts && (await waitForCi())) {
+  // BOS-4243: a project set to "before a release only" or "off" never pushes to GitHub or waits on it, whatever the company
+  // switch says: `ci` stays null, so every path below that reads it takes its no-GitHub branch, and no second-account card is
+  // raised. A locked or refused GitHub account therefore stops nothing for this project. The ticket says so, once per attempt.
+  if (!opts?.skipChecks && landing !== "pull_request" && gitHost === "github" && !usesGithubCi(githubCi)) {
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(githubCi)} ${fullCheckAtGate(githubCi) ? "Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
+  } else if (!opts?.skipChecks && landing !== "pull_request" && gitHost === "github" && deps.gitHosts && (await waitForCi())) {
     if (!deps.runners.can(runner.id, "ci-publish")) {
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: "Waiting for GitHub CI is on, but this company's runner is too old to push the merge for CI, so this merge goes ahead on Boss Man's own check only. Update the runners: Settings → Server and runner → Updates → Build and update runners." });
     } else {

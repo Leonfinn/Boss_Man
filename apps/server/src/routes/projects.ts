@@ -5,13 +5,14 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_MODES, NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
 import { DEFAULT_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WATCH_TOKEN_ENV, type githubWatchService } from "../services/github-watch.js";
 import type { launcherService } from "../services/launcher.js";
 import { record } from "../services/activity.js";
+import { githubCiChanged, type GithubCiChangeDeps } from "../services/github-ci-setting.js";
 import { parkedByDateSql } from "../services/go-live-note.js";
 import { BRIEF_TITLES, autoBriefNote, briefSlug, briefTicketBody, findBrief, openBriefTicket } from "../services/project-brief.js";
 import { summarizeCostChecks, listFlaggedRuns, pricedCoverage } from "../services/cost-check.js";
@@ -49,6 +50,8 @@ export function projectRoutes(
     /** Notes new scope for the CEO's next run; app.ts uses it for objectives and milestones too. */
     teamCheck: (companyId: string, what: string) => Promise<void>;
     githubWatch: ReturnType<typeof githubWatchService>;
+    /** BOS-4243: what a change of a project's GitHub CI setting does besides saving it. */
+    githubCi: GithubCiChangeDeps;
     now?: () => Date;
   },
 ) {
@@ -212,6 +215,7 @@ export function projectRoutes(
         monthlyCapUsd: z.number().positive().nullable(),
         archived: z.boolean(),
         landing: z.enum(["merge", "pull_request"]),
+        githubCi: z.enum(GITHUB_CI_MODES),
         gitHost: z.enum(["github", "gitea"]).nullable(),
         gitApiBase: z
           .string()
@@ -236,6 +240,7 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
+    const [before] = fields.githubCi !== undefined ? await db.select({ githubCi: projects.githubCi }).from(projects).where(eq(projects.id, id)) : [];
     const [p] = await db
       .update(projects)
       .set({ ...fields, ...(ticketCostCapUsd !== undefined ? { ticketCostCapMicros: ticketCostCapUsd === null ? null : usdToMicros(ticketCostCapUsd) } : {}), ...(monthlyCapUsd !== undefined ? { monthlyCapMicros: monthlyCapUsd === null ? null : usdToMicros(monthlyCapUsd) } : {}) })
@@ -247,6 +252,8 @@ export function projectRoutes(
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);
     if (changed.length) await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner changed project ${p.name}: ${changed.join(", ")}` });
+    // BOS-4243: leaving "every merge" releases what waited on GitHub and tells the owner what no longer happens.
+    if (fields.githubCi !== undefined && before) await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
     return p;
   });
 
