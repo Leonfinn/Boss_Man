@@ -30,6 +30,11 @@ describe("ensureCiIdentityCard", () => {
       expect(steps).toContain("one machine account in addition to your own free account");
       expect(steps).toContain("Keep it to this one machine account");
       expect(steps).toContain("machine account for this project and who runs it");
+      // Rex (BOS-4244): the guess about what GitHub "may look at" is gone; the card says what the Terms say instead.
+      expect(steps).toContain("The Terms say you are responsible for that account");
+      expect(steps).not.toContain("one of the things GitHub may look at when it suspends accounts");
+      // The profile step is a checkpoint the owner can match on screen.
+      expect(steps).toContain('you should see the account\'s name at the top and an Edit profile button');
       expect(steps).toContain("(not seen: https://docs.github.com/en/get-started/start-your-journey/creating-an-account-on-github, 2026-12-12)");
       expect(steps).toContain("(not seen: https://docs.github.com/en/account-and-profile/how-tos/profile-customization/managing-your-profile, 2026-12-12)");
       // The card still opens with a checkpoint the owner can match on their screen, before the machine-account step.

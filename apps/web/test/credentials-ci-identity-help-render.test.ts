@@ -61,6 +61,8 @@ async function check(browser: Browser, engine: string, p: (typeof PROFILES)[numb
     expect(text).toContain("keep it for automated tasks only");
     expect(text).toContain("write in its profile that it is a machine account for this project and who runs it");
     expect(text).toContain("keep to this one");
+    // Criterion 1: the help carries GitHub's Terms page as a link (the URL is in the text).
+    expect(text).toContain("https://docs.github.com/en/site-policy/github-terms/github-terms-of-service");
     // The help fits the owner's screen without running off the side.
     const b = await help.boundingBox();
     expect(b).not.toBeNull();

@@ -200,6 +200,10 @@ describe("Merge gate token (second account) credential", () => {
     expect(screen.getByText(/one machine account in addition to your own free account/)).toBeTruthy();
     expect(screen.getByText(/write in its profile that it is a machine account for this project and who runs it/)).toBeTruthy();
     expect(screen.getByText(/keep it for automated tasks only/)).toBeTruthy();
+    // Rex (BOS-4244): criterion 1 asks for GitHub's page as a link, so a test must fail if the Terms URL is dropped.
+    expect(screen.getByText(/https:\/\/docs\.github\.com\/en\/site-policy\/github-terms\/github-terms-of-service/)).toBeTruthy();
+    // The old guess about what GitHub "may look at" is gone; the help now says what the Terms say.
+    expect(screen.queryByText(/one of the things it may look at when it suspends accounts/)).toBeNull();
   });
 });
 
