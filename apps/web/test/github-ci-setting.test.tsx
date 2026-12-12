@@ -34,7 +34,7 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     const patched: unknown[] = [];
     stubFetchByUrl({
       "/api/projects/p1/check-presets": presets,
-      "/api/projects/p1": (_url, init) => {
+      "/api/projects/p1": (_url: string, init?: RequestInit) => {
         patched.push(JSON.parse(String(init?.body)));
         return project({ githubCi: "before_release" });
       },
@@ -68,7 +68,7 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     const patched: Array<Record<string, unknown>> = [];
     stubFetchByUrl({
       "/api/projects/p1/check-presets": presets,
-      "/api/projects/p1": (_url, init) => {
+      "/api/projects/p1": (_url: string, init?: RequestInit) => {
         patched.push(JSON.parse(String(init?.body)));
         return project({ gitHost: "gitea" });
       },

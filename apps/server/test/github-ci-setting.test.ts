@@ -235,8 +235,7 @@ async function preflight(githubCi: string) {
       return { target: { cfg, token: "made-up-token" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" }), publish, unpublish: async () => ({ status: "unpublished" }) };
     },
   });
-  const request = () => svc.request({ companyId: co!.id, agentId: a!.id, ticketId: t!.id });
-  return { db, svc, co: co!.id, project: p!.id, ticket: t!.id, publish, wakes, settled, request };
+  return { db, svc, co: co!.id, project: p!.id, ticket: t!.id, agent: a!.id, publish, wakes, settled };
 }
 
 describe("GitHub CI before review with the project's setting (BOS-4243)", () => {
@@ -245,7 +244,7 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     // The branch changes an image file, which would start GitHub's run under "every merge".
     const { checkRequestService } = await import("../src/services/check-request.js");
     const requests = checkRequestService(s.db, { diff: async () => diff("headcommit1"), preflight: s.svc });
-    await requests.request({ companyId: s.co, agentId: (await s.db.select().from(agents).where(eq(agents.companyId, s.co)))[0]!.id, ticketId: s.ticket });
+    await requests.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     expect(s.publish).not.toHaveBeenCalled();
     expect(await s.db.select().from(checkResults).where(and(eq(checkResults.ticketId, s.ticket), eq(checkResults.kind, PREFLIGHT_STARTED_KIND)))).toEqual([]);
     expect(await s.svc.needsHold({ id: s.ticket, companyId: s.co, projectId: s.project }, diff("headcommit1"))).toBe(false);
@@ -257,7 +256,7 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     const s = await preflight("every_merge");
     const { checkRequestService } = await import("../src/services/check-request.js");
     const requests = checkRequestService(s.db, { diff: async () => diff("headcommit1"), preflight: s.svc });
-    await requests.request({ companyId: s.co, agentId: (await s.db.select().from(agents).where(eq(agents.companyId, s.co)))[0]!.id, ticketId: s.ticket });
+    await requests.request({ companyId: s.co, agentId: s.agent, ticketId: s.ticket });
     await vi.waitFor(() => expect(s.publish).toHaveBeenCalledWith("mergecommit1"), { timeout: 5000 });
   });
 
