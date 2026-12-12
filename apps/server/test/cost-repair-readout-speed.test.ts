@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { runners, settings } from "../src/db/schema.js";
-import { COST_REPAIR_DONE, refundQuotaHolds } from "../src/services/cost-repair.js";
+import { COST_REPAIR_DONE, refundQuotaHolds, runCostRepairOnce } from "../src/services/cost-repair.js";
 
 // At or above the live volume: November alone recorded five figures of dollars of cost events. The runner-event journal
 // is the slow quota path's input (50 days of events, 60% of them pre-cutoff runs and resumed loads).
@@ -165,14 +165,23 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
   });
 
   it("answers the readout well under the browser's 30 s and shows the same report and audit fields", async () => {
-    // The correction has run on live: its done marker stands, but (as a server upgraded straight to this code) there is
-    // no figures row yet, so the first open computes and stores the audit and quota once. Both opens must be fast.
+    // The correction has run on live: its done marker stands, and (as a server upgraded straight to this code) the figures
+    // row has no audit/quota yet. runCostRepairOnce runs at start, off the request path, and backfills them there, so the
+    // owner's first open only reads the stored row. This is the exact live state the reviewer named: the backfill must
+    // happen at start, not inside the owner's 30 s request.
     await ctx.db.insert(settings).values({ key: COST_REPAIR_DONE, value: { at: "2026-11-20T00:00:00Z", runsChanged: 0, rowsChanged: 0, months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }] } });
+    await runCostRepairOnce(ctx.db, () => {});
 
     const first = performance.now();
+    const beforeFirst = ctx.queries.length;
     const res = await ctx.req("GET", routeUrl());
     const firstMs = performance.now() - first;
     expect(res.statusCode).toBe(200);
+    // PGlite answers the scans in-process, so a wall-clock figure can't prove the first open skipped them on a slower
+    // runner; a query guard can. The backfill ran at start, so the first open reads the stored row and issues no query
+    // naming the cost or runner-event tables — this fails the moment the first-open scans come back.
+    const firstScan = ctx.queries.slice(beforeFirst).filter((t) => /from\s+"?(cost_events|runner_events)"?/i.test(t));
+    expect(firstScan, `first open scanned the cost/runner-event tables instead of reading the stored row:\n${firstScan.join("\n")}`).toEqual([]);
 
     // The panel shows the same report and audit fields it always did, filled from the seeded data (not empty).
     const body = res.json() as { report: { months: unknown[] }; audit: { duplicateRowCount: number; orphanRowCount: number; orphanMicros: number; mismatchedRowCount: number }; quota: { fixes: unknown[] } };
@@ -182,11 +191,15 @@ describe("cost-repair readout speed at live volume (BOS-4258)", () => {
     expect(body.audit.orphanMicros).toBeGreaterThan(0);
     expect(body.quota.fixes).toEqual([]);
 
-    // The steady state (figures, audit and quota now stored): repeated opens never touch the scans.
+    // The steady state: repeated opens read the stored row and never touch the scans. Each open must issue no query naming
+    // cost_events or runner_events (only the settings/figure reads), so this fails the moment the route scans again.
+    const before = ctx.queries.length;
     const steadyMs = await worstOf(3, () => ctx.req("GET", routeUrl()));
+    const scanned = ctx.queries.slice(before).filter((t) => /from\s+"?(cost_events|runner_events)"?/i.test(t));
+    expect(scanned, `route scanned the cost/runner-event tables on a steady open:\n${scanned.join("\n")}`).toEqual([]);
 
-    // Name the slow part the ticket names, so a regression is readable here: the first scan (audit + quota over the
-    // whole cost and runner-event tables) and the steady state.
+    // Name the slow part the ticket names, so a regression is readable here: the route must not do the costRowAudit /
+    // refundQuotaHolds scans (they run once at start now), and both the first and steady opens stay under the ceiling.
     expect(Math.max(firstMs, steadyMs), `first open ${Math.round(firstMs)} ms, steady ${Math.round(steadyMs)} ms (costRowAudit / refundQuotaHolds scans)`).toBeLessThan(CEILING_MS);
   }, 60_000);
 

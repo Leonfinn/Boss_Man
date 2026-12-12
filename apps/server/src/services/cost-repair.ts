@@ -17,7 +17,7 @@
 // The fix's cutoff is the only thing that matters for which runs are touched: a run after it already holds its own
 // cost, so it is not in the stretch, but a stretch that spans the fix (rare: a container on the old code) is judged
 // whole, and only the runs before the fix are re-priced.
-import { and, asc, desc, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { expectedCostMicros, listPriceFor } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, fundingSources, fundingWindowSummaries, projects, quotaSamples, runnerEvents, runs, runs as runsTable, settings, tickets } from "../db/schema.js";
@@ -370,12 +370,21 @@ function assembleReport(
  * from its run's) are listed because the page joins through the run. All of it is read-only.
  */
 export async function costRowAudit(db: Db): Promise<CostRowAudit> {
-  const dupes = await db
-    .select({ runId: costEvents.runId, rows: sql<number>`count(*)::int`, micros: sql<string>`sum(${costEvents.costMicros})`, largest: sql<string>`max(${costEvents.costMicros})`, ticketId: runsTable.ticketId, startedAt: runsTable.startedAt })
+  // BOS-4258: group the cost rows by run_id before the join to runs, not after. On a live database the join-first form
+  // hashed every cost row against runs before grouping, which is what pushed the readout past the browser's timeout;
+  // grouping first (a cheap aggregate over cost_events(run_id)) makes the join touch only the runs that really have more
+  // than one row.
+  const dupeTotals = db
+    .select({ runId: costEvents.runId, rows: sql<number>`count(*)::int`.as("rows"), micros: sql<string>`sum(${costEvents.costMicros})`.as("micros"), largest: sql<string>`max(${costEvents.costMicros})`.as("largest") })
     .from(costEvents)
-    .innerJoin(runsTable, eq(runsTable.id, costEvents.runId))
-    .groupBy(costEvents.runId, runsTable.ticketId, runsTable.startedAt)
-    .having(sql`count(*) > 1`);
+    .where(isNotNull(costEvents.runId))
+    .groupBy(costEvents.runId)
+    .having(sql`count(*) > 1`)
+    .as("dupe_totals");
+  const dupes = await db
+    .select({ runId: dupeTotals.runId, rows: dupeTotals.rows, micros: dupeTotals.micros, largest: dupeTotals.largest, ticketId: runsTable.ticketId, startedAt: runsTable.startedAt })
+    .from(dupeTotals)
+    .innerJoin(runsTable, eq(runsTable.id, dupeTotals.runId));
   const ticketIds = [...new Set(dupes.map((d) => d.ticketId).filter((id): id is string => !!id))];
   // not state: a lookup local of this one audit call.
   const ticketProject = new Map<string, string>();
@@ -697,7 +706,13 @@ export type RepairAlert = (input: Record<string, unknown>) => Promise<unknown>;
 export async function runCostRepairOnce(db: Db, log: (message: string) => void = (m) => console.warn(m), alert?: RepairAlert): Promise<{ applied: boolean; runsChanged: number; rowsChanged: number }> {
   try {
     const [done] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_DONE));
-    if (done) return { applied: false, runsChanged: 0, rowsChanged: 0 };
+    if (done) {
+      // BOS-4258: a server corrected before this shipped has its done marker but a figures row with no audit/quota. Backfill
+      // them here at start (off the request path) with the same repairReadoutExtras the readout uses, so the owner's first
+      // open after the deploy reads the stored row instead of running the two full scans inside its 30 s window.
+      await repairReadoutExtras(db).catch((err) => log(`cost repair (BOS-4258) readout backfill failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`));
+      return { applied: false, runsChanged: 0, rowsChanged: 0 };
+    }
     // Held by the bounds check: no re-scan until someone acts (the review asked for this, so a skip is not three full
     // scans at every promotion). The owner's "apply anyway" marker releases it (a held correction cannot be un-held by
     // code, because the figure is still outside the bounds); otherwise the held marker stands and the CEO card stays open.
@@ -706,6 +721,9 @@ export async function runCostRepairOnce(db: Db, log: (message: string) => void =
       const [approved] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, COST_REPAIR_APPROVED));
       if (!approved) {
         log(`cost repair (BOS-3206) held since ${(held.value as { at?: string }).at ?? "an earlier start"} (November token-priced $${((held.value as { novMicros?: number }).novMicros ?? 0) / 1e6}). The owner can apply it anyway through the owner-only apply route, or it stays held.`);
+        // BOS-4258: the held figures may predate the audit/quota being stored; backfill them at start so the readout serves
+        // them rather than scanning inside the owner's request.
+        await repairReadoutExtras(db).catch((err) => log(`cost repair (BOS-4258) readout backfill failed, will try again on the next start: ${err instanceof Error ? err.message : String(err)}`));
         return { applied: false, runsChanged: 0, rowsChanged: 0 };
       }
       log(`cost repair (BOS-3206) applying the held correction anyway: the owner accepted the figure at $${(((approved.value as { novMicros?: number }).novMicros) ?? 0) / 1e6}.`);
