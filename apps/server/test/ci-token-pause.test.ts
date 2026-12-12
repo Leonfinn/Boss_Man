@@ -92,8 +92,9 @@ describe("the owner's card", () => {
 
   it("raising the card never throws", async () => {
     await withCompany("pause-f", async (db, id) => {
-      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "2026-12-12T10:00:00.000Z" })).toBe(true);
-      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "2026-12-12T10:00:00.000Z" })).toBe(false);
+      // The episode is only a label that keeps the card's key apart from another episode's.
+      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "episode-one" })).toBe(true);
+      expect(await raiseCiPauseCard(db, id, { said: "x", until: new Date(), episodeAt: "episode-one" })).toBe(false);
       expect(await raiseCiPauseCard(db, "not-a-company", { said: "x", until: new Date(), episodeAt: "e" })).toBe(false);
     });
   });
