@@ -3,12 +3,13 @@
 //
 // Rules the tests pin down:
 //  - serving order (see `serving`): jobs fixing main first, then main re-runs, the merge holding the landing turn, gate re-runs,
-//    then jobs explicitly moved to the front (BOS-4083), then merge jobs that have waited MERGE_STARVE_MS (BOS-3940; alternating
-//    turns with starved pre-review checks on one-slot machines, BOS-4083), then pre-review jobs that have waited QUICK_STARVE_MS,
-//    then (on machines with two or more slots) seated merge train members, then the "with the merges" group (every merge job, and
-//    any pre-review job moved to front), then the other pre-review jobs (BOS-3932: a waiting merge check starts before any waiting
-//    pre-review check, whatever its age or urgency); inside a group, tier (urgent, ordinary, background lane until it ages), then
-//    oldest. A slot is kept for a waiting quick check (`admits`);
+//    then jobs explicitly moved to the front (BOS-4083) and pre-review checks of fixesLive tickets (BOS-4234), then merge jobs
+//    that have waited MERGE_STARVE_MS (BOS-3940; alternating turns with starved pre-review checks on one-slot machines, BOS-4083),
+//    then pre-review jobs that have waited QUICK_STARVE_MS, then (on machines with two or more slots) seated merge train members,
+//    then the "with the merges" group (every merge job, any pre-review job moved to front, and any fixesLive pre-review job),
+//    then the other pre-review jobs (BOS-3932: a waiting merge check starts before any waiting pre-review check, whatever its
+//    age or urgency); inside a group, tier (urgent, ordinary, background lane until it ages), then oldest. A slot is kept for a
+//    waiting quick check (`admits`);
 //  - while a project's main is red only jobs fixing main run (merge jobs of other tickets wait, they don't fail); pre-review jobs keep running;
 //  - a passed job on the same tree satisfies a request of equal or narrower scope, so the same tree is never checked twice;
 //  - a job never leaves the queue without a recorded reason (stuck / cancelled / re-queued all carry one).
@@ -377,11 +378,19 @@ export function checkQueue(db: Db) {
    * while it waits moves it up at once and clearing it puts it back by its join time (queuedAt is never touched).
    * BOS-1403: a ticket whose assignee holds a background-lane job title gets tier 2, after the ordinary ones.
    */
-  async function tiers(ids: string[]): Promise<Map<string, number>> {
+  async function ticketMarks(ids: string[]): Promise<Map<string, { tier: number; fixesLive: boolean }>> {
     const rows = ids.length
-      ? await db.select({ id: tickets.id, urgent: tickets.urgent, fixesMergeCheck: tickets.fixesMergeCheck, title: tickets.title, agentTitle: agents.title }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(inArray(tickets.id, ids))
+      ? await db.select({ id: tickets.id, urgent: tickets.urgent, fixesMergeCheck: tickets.fixesMergeCheck, fixesLive: tickets.fixesLive, title: tickets.title, agentTitle: agents.title }).from(tickets).leftJoin(agents, eq(agents.id, tickets.assigneeAgentId)).where(inArray(tickets.id, ids))
       : [];
-    return new Map(rows.map((t) => [t.id, checkPriority({ urgent: t.urgent, fixesMergeCheck: t.fixesMergeCheck, title: t.title, background: isBackgroundLaneTitle(t.agentTitle) })]));
+    return new Map(
+      rows.map((t) => [
+        t.id,
+        {
+          tier: checkPriority({ urgent: t.urgent, fixesMergeCheck: t.fixesMergeCheck, title: t.title, background: isBackgroundLaneTitle(t.agentTitle) }),
+          fixesLive: !!t.fixesLive?.trim(),
+        },
+      ]),
+    );
   }
 
   /** The queued jobs in serving order, leaving out those a red main holds back. */
@@ -407,7 +416,11 @@ export function checkQueue(db: Db) {
     // 7 deep, with all 5 slots busy. Now only a merge, or a check moved to front by the owner, is in the group; every other
     // pre-review check follows it. Nothing starves: a pre-review check that has waited QUICK_STARVE_MS goes first again (`starved`),
     // and with two or more slots `admits` still keeps the last free slot for a quick check, so the quick checks keep running.
-    const withMerges = (j: CheckJob) => j.kind === "merge" || !!j.frontAt;
+    // BOS-4234: a pre-review check of a fixesLive ticket joins the moved-to-front group by itself (live-read from the ticket),
+    // with front = 1 so it ranks ahead of starved pre-review checks, seated train members and ordinary merges, FIFO among itself
+    // by tier/queuedAt, while staying below fixesMain, isMainRerun, landing turn, isGateRerun and an explicit Move to front (frontAt).
+    const liveFixPreReview = (j: CheckJob) => j.kind === "pre_review" && !!marks.get(j.ticketId)?.fixesLive;
+    const withMerges = (j: CheckJob) => j.kind === "merge" || !!j.frontAt || liveFixPreReview(j);
     const starved = (j: CheckJob) => j.kind === "pre_review" && now.getTime() - j.queuedAt.getTime() >= QUICK_STARVE_MS;
     // BOS-1504, merge train on: the train decides which landing goes next, so the queue follows it. A merge job of a ticket still
     // waiting for a seat is held back (it keeps its place: it stays queued, and its landing's own job replaces it once seated). The
@@ -430,8 +443,8 @@ export function checkQueue(db: Db) {
     const lift = (j: CheckJob) => (starved(j) && !mergeLateCompanies.has(j.companyId) ? 2 : trainFirst && seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
-    const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
-    const prio = (j: CheckJob) => marks.get(j.ticketId) ?? j.priority;
+    const marks = await ticketMarks([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
+    const prio = (j: CheckJob) => marks.get(j.ticketId)?.tier ?? j.priority;
     // BOS-1803: a background-lane job that has waited the lane age ranks as ordinary, by its queue time (so it can't starve).
     const ageMs = (await laneAgeMinutes(db)) * 60_000;
     const ranked = (j: CheckJob) => agedTier(prio(j), now.getTime() - j.queuedAt.getTime(), ageMs);
@@ -455,7 +468,7 @@ export function checkQueue(db: Db) {
         const front = j.frontAt?.getTime() ?? 0;
         const at = j.queuedAt.getTime();
         // A seated ticket missing from `marks` (deleted meanwhile) counts as ordinary.
-        const tier = b?.tier ?? Math.min(...v.seated.map((id) => marks.get(id) ?? 1));
+        const tier = b?.tier ?? Math.min(...v.seated.map((id) => marks.get(id)?.tier ?? 1));
         block.set(j.projectId, b ? { front: Math.max(b.front, front), tier, at: Math.min(b.at, at) } : { front, tier, at });
       }
     }
@@ -463,7 +476,8 @@ export function checkQueue(db: Db) {
     const key = (j: CheckJob) => {
       const seat = seatOf.get(j.id);
       const b = seat === undefined ? undefined : block.get(j.projectId);
-      return b ? { front: b.front, tier: b.tier, at: b.at, seat: seat! } : { front: j.frontAt?.getTime() ?? 0, tier: ranked(j), at: j.queuedAt.getTime(), seat: 0 };
+      const front = j.frontAt?.getTime() ?? (liveFixPreReview(j) ? 1 : 0);
+      return b ? { front: b.front, tier: b.tier, at: b.at, seat: seat! } : { front, tier: ranked(j), at: j.queuedAt.getTime(), seat: 0 };
     };
     const keys = new Map(queued.map((j) => [j.id, key(j)]));
     // BOS-1822: while a ticket holds its project's landing turn (BOS-1762) every other passed merge of that project waits to
@@ -536,12 +550,12 @@ export function checkQueue(db: Db) {
    */
   async function liveMergeOrder(projectId: string, now = new Date()): Promise<string[]> {
     const live = await db.select().from(checkJobs).where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, [...LIVE])));
-    const marks = await tiers([...new Set(live.map((j) => j.ticketId))]);
+    const marks = await ticketMarks([...new Set(live.map((j) => j.ticketId))]);
     const ageMs = (await laneAgeMinutes(db)) * 60_000;
     const by = new Map<string, { tier: number; place: number }>();
     for (const j of live) {
       // BOS-1803: an aged background-lane merge re-seats as ordinary, the way the train's own queue ranks it.
-      const tier = j.frontAt ? 0 : agedTier(marks.get(j.ticketId) ?? j.priority, now.getTime() - j.queuedAt.getTime(), ageMs);
+      const tier = j.frontAt ? 0 : agedTier(marks.get(j.ticketId)?.tier ?? j.priority, now.getTime() - j.queuedAt.getTime(), ageMs);
       const cur = by.get(j.ticketId);
       by.set(j.ticketId, cur ? { tier: Math.min(cur.tier, tier), place: Math.min(cur.place, j.queuedAt.getTime()) } : { tier, place: j.queuedAt.getTime() });
     }
@@ -954,7 +968,7 @@ export function checkQueue(db: Db) {
     const waitWhy = machines?.some((m) => !isDefaultPolicy(m.policy)) ? await kindWaits(companyId, machines) : null;
     const prefix = (await db.select({ p: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId)))[0]?.p ?? null;
     const live = await db
-      .select({ job: checkJobs, number: tickets.number, title: tickets.title, urgent: tickets.urgent, requester: agents.name, worker: checkWorkers.name })
+      .select({ job: checkJobs, number: tickets.number, title: tickets.title, urgent: tickets.urgent, fixesLive: tickets.fixesLive, requester: agents.name, worker: checkWorkers.name })
       .from(checkJobs)
       .innerJoin(tickets, eq(tickets.id, checkJobs.ticketId))
       .leftJoin(agents, eq(agents.id, checkJobs.requestedBy))
@@ -971,7 +985,7 @@ export function checkQueue(db: Db) {
     // "Slots busy" is per company: only this company's running jobs count against `limit`, since each company has its own runner slots.
     const full = runningJobs.length >= limit;
     // BOS-1803: each waiting job's lane in words, and a seat waiter's place among the tickets waiting for a train seat.
-    const marks = await tiers([...new Set(live.map((r) => r.job.ticketId))]);
+    const marks = await ticketMarks([...new Set(live.map((r) => r.job.ticketId))]);
     const ageMs = (await laneAgeMinutes(db)) * 60_000;
     const seatQueues = new Map<string, string[]>();
     const seatPlace = (j: CheckJob): number | null => {
@@ -995,14 +1009,14 @@ export function checkQueue(db: Db) {
         minutes: minutes(j.state === "running" ? j.startedAt : j.queuedAt),
         fixesMain: j.fixesMain,
         // BOS-1384: why this one is ahead of the others, in the owner's words (null for an ordinary place).
-        why: j.state !== "queued" ? null : j.fixesMain ? "fixes main" : j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId) ? "holds the landing turn" : isGateRerun(j) ? "re-runs the tests GitHub failed, for a merge under way" : j.frontAt ? `moved to front by ${j.frontBy ?? "the owner"}` : r.urgent ? "urgent" : null,
+        why: j.state !== "queued" ? null : j.fixesMain ? "fixes main" : j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId) ? "holds the landing turn" : isGateRerun(j) ? "re-runs the tests GitHub failed, for a merge under way" : j.frontAt ? `moved to front by ${j.frontBy ?? "the owner"}` : j.kind === "pre_review" && r.fixesLive?.trim() ? "fixes a live problem" : r.urgent ? "urgent" : null,
         heldBy,
         // BOS-1517: held because the ticket has no merge-train seat yet (its check isn't waiting for a slot at all).
         heldBySeat: j.state === "queued" && served.trainHeld.has(j.id),
         // BOS-1803: place among the tickets waiting for a train seat (1 = seated next); null when not waiting for one.
         seatPlace: j.state === "queued" ? seatPlace(j) : null,
         // BOS-1803: "background lane: …" while it waits (null for ordinary work, an urgent one, or a moved-to-front one).
-        lane: j.state !== "queued" || j.frontAt || j.fixesMain || isGateRerun(j) ? null : laneWords(marks.get(j.ticketId) ?? j.priority, waitedMs, ageMs),
+        lane: j.state !== "queued" || j.frontAt || j.fixesMain || isGateRerun(j) || (j.kind === "pre_review" && !!r.fixesLive?.trim()) ? null : laneWords(marks.get(j.ticketId)?.tier ?? j.priority, waitedMs, ageMs),
         // True only for checks a red main holds back; "all slots are busy" fills heldBy too but is plain queueing (BOS-1262).
         heldByMain: heldBy !== null && heldBy.startsWith("main is red"),
         // BOS-1435: where a running check runs: the company's runner, or a check worker by name.

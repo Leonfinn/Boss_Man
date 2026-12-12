@@ -6,8 +6,10 @@
 import { and, eq, inArray, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { fullLogPointer, HEARTBEAT_MS, type CheckBundleInfo, type CheckLimits, type RunnerCommand, type WorkerCommand, type WorkerRepos } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, runners, tickets } from "../db/schema.js";
+import { agents, checkJobs, companies, runners, tickets } from "../db/schema.js";
+import { bookCeoCheckWatch, ceoCheckWatchNote, consumeCeoCheckWatch, LIVE_CHECK_RESULT_WAKE } from "./ceo-check-watch.js";
 import { FIX_FIRST_WAKE, fixFirstNote, syncFixFirst, type FixFirstPick } from "./fix-first.js";
+import { isMainRerun } from "./main-rerun.js";
 import type { CheckBundleStore } from "./check-bundles.js";
 import { checkQueue, DEFAULT_SLOT_POLICY, MACHINE_RUNNER, isDefaultPolicy, SUPERSEDED_TEXT, type CheckDecline, type CheckJob, type MachineView, type OtherMachine } from "./check-queue.js";
 
@@ -188,8 +190,32 @@ export function checkDispatcher(db: Db, deps: CheckDispatcherDeps) {
   }
 
   async function ended(job: CheckJob) {
-    if (job.requestedBy && deps.wake) {
-      const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
+    const kept = job.state === "failed" ? await queue.logChars(job.id).catch(() => null) : null;
+    // BOS-4234: if prioritise_merge or setting fixesLive booked a CEO wake for this ticket's next check, consume it on
+    // pass/fail/stuck and wake the CEO immediately. Cancelled/superseded checks keep the booking for the real next check.
+    let wokenCeoId: string | null = null;
+    if (deps.wake && !isMainRerun(job)) {
+      const watch = await consumeCeoCheckWatch(db, job);
+      if (watch) {
+        const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, job.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+        if (ceo) {
+          const [t] = await db
+            .select({ number: tickets.number, title: tickets.title, prefix: companies.ticketPrefix })
+            .from(tickets)
+            .innerJoin(companies, eq(companies.id, tickets.companyId))
+            .where(eq(tickets.id, job.ticketId));
+          const wake = deps.wake;
+          const note = ceoCheckWatchNote(job, watch, t ?? null, kept);
+          const told = await tellOnce(`ceo check watch ${job.id}`, async () => wake(ceo.id, { ticketId: job.ticketId, reason: LIVE_CHECK_RESULT_WAKE, note, priority: 2 }), deps.log);
+          if (told) {
+            wokenCeoId = ceo.id;
+          } else {
+            await bookCeoCheckWatch(db, { companyId: watch.companyId, ticketId: watch.ticketId, trigger: watch.trigger }, new Date(watch.bookedAt)).catch(() => undefined);
+          }
+        }
+      }
+    }
+    if (job.requestedBy && deps.wake && job.requestedBy !== wokenCeoId) {
       const where = kept ? `\n\n${fullLogPointer(job.id, job.ticketId, kept)}` : "";
       const tail = (job.logTail ? `\n\nEnd of the log:\n${job.logTail.slice(-1500)}` : "") + where;
       // BOS-2632: a failed result wake is logged, not retried: the job keeps its result (check_log, the ticket's checks), a held

@@ -38,6 +38,7 @@ import { looksStuck, type StuckFlag } from "./board-stuck.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { SCRUM_MASTER_DUTY } from "./watchdog.js";
 import { checkQueue } from "./check-queue.js";
+import { bookCeoCheckWatch, clearCeoCheckWatch } from "./ceo-check-watch.js";
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
@@ -763,6 +764,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           createdByAgentId: input.createdByAgentId ?? null,
         })
         .returning();
+      if (t!.fixesLive && t!.systemState !== "done") await bookCeoCheckWatch(db, { companyId: p.companyId, ticketId: t!.id, trigger: "fixesLive" }, now());
       await record(db, { companyId: p.companyId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${t!.title}" in ${t!.systemState}${t!.assigneeAgentId ? ", assigned" : ""}`, at: now() });
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
@@ -1027,6 +1029,11 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         hooks,
         now: at,
       });
+      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
+      if (patch.fixesLive !== undefined) {
+        if (updated.fixesLive && !updated.mergeCommit && updated.systemState !== "done") await bookCeoCheckWatch(db, { companyId: updated.companyId, ticketId: updated.id, trigger: "fixesLive" }, at);
+        else if (!updated.fixesLive) await clearCeoCheckWatch(db, updated.id, "fixesLive");
+      }
       if (dest) {
         const [from] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, t.projectId));
         for (const k of kids) {
