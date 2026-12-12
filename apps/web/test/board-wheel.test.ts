@@ -254,10 +254,15 @@ const WALK_TIMEOUT_MS = 150_000;
 const TICK_S = 0.016;
 const REST_S = 0.3;
 const lastStamp = new WeakMap<object, number>();
-/** How long the page's scroll position must hold still, in real time, before a wheel's move counts as finished. */
+/**
+ * Fallback only (BOS-4196): how long the page's scroll position must hold still, in real time, before
+ * a wheel's move counts as finished when the browser has no `scrollend` event. The browser's own
+ * `scrollend` is the proof a compositor-driven smooth scroll has ended; a held-still window can be
+ * fooled by a starved main thread that pauses the animation for longer than the window.
+ */
 const SETTLE_MS = 400;
 /**
- * The held-still window must last this much longer than SETTLE_MS, so a scroll the starved runner only
+ * The fallback quiet window lasts this much longer than SETTLE_MS, so a scroll the starved runner only
  * paused for a while is not mistaken for a finished one (BOS-3863). It is one continuous quiet window
  * read inside the browser, not a fixed sleep after it: any movement restarts the window.
  */
@@ -271,9 +276,80 @@ async function waitUntilRested(page: Page, span: number): Promise<void> {
 }
 
 /**
+ * Start watching for the end of the scroll a wheel is about to cause. Returns true when the browser
+ * has the `scrollend` event (Chromium 114+), the browser's own proof that a scroll sequence has
+ * finished. Under a starved main thread (the gate at load 23 to 33, BOS-4196) a smooth scroll can
+ * pause for longer than any wall-clock quiet window, so a polled "held still" position was read part
+ * way (338 px against 359, 7 Dec). Installed before the ticks are sent, so a scroll that finishes
+ * quickly on a fast machine cannot end before the watcher exists.
+ */
+async function watchScrollEnd(page: Page, before: ScrollState): Promise<boolean> {
+  return page.evaluate(([y0, l0]: [number, number]) => {
+    const w = window as unknown as { __scrollEnd?: { moved: boolean; ended: boolean; at: string }; __scrollEndOff?: () => void };
+    const board = document.querySelector(".board-scroll") as HTMLElement;
+    const pos = () => `${window.scrollY},${board.scrollLeft}`;
+    const state = { moved: false, ended: false, at: `${y0},${l0}` };
+    w.__scrollEnd = state;
+    // Only a scroll that actually moved may end this wheel: a `scrollend` left over from the setup
+    // scroll (setScroll) or the previous wheel must not settle this one.
+    const onEnd = () => { if (state.moved) state.ended = true; };
+    const onScroll = () => { const now = pos(); if (now !== state.at) { state.moved = true; state.at = now; } };
+    window.addEventListener("scrollend", onEnd, { passive: true });
+    document.addEventListener("scrollend", onEnd, { passive: true });
+    board.addEventListener("scrollend", onEnd, { passive: true });
+    window.addEventListener("scroll", onScroll, { passive: true });
+    board.addEventListener("scroll", onScroll, { passive: true });
+    w.__scrollEndOff = () => {
+      window.removeEventListener("scrollend", onEnd);
+      document.removeEventListener("scrollend", onEnd);
+      board.removeEventListener("scrollend", onEnd);
+      window.removeEventListener("scroll", onScroll);
+      board.removeEventListener("scroll", onScroll);
+    };
+    return "onscrollend" in window;
+  }, [before.y, before.left]);
+}
+
+/**
+ * Wait until the wheel's scroll has finished. Prefers the browser's `scrollend` event and falls back
+ * to the held-still quiet window (BOS-3828, BOS-3863) when the browser has no `scrollend` or a starved
+ * thread never delivers one. A wheel that moved nothing never fires scrollend, so it ends at the
+ * deadline with moved 0, as before. The deadline only bounds a hung wheel.
+ */
+async function settle(page: Page, before: ScrollState, scrollEndSupported: boolean): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  try {
+    if (scrollEndSupported) {
+      const ended = await page.waitForFunction(
+        () => (window as unknown as { __scrollEnd?: { ended: boolean } }).__scrollEnd?.ended === true,
+        undefined,
+        { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
+      ).then(() => true).catch(() => false);
+      if (ended) return;
+    }
+  } finally {
+    await page.evaluate(() => (window as unknown as { __scrollEndOff?: () => void }).__scrollEndOff?.()).catch(() => undefined);
+  }
+  // Fallback: the position must hold still for the whole quiet window, with any movement restarting it.
+  const quietFor = SETTLE_MS + CONFIRM_MS;
+  await page.waitForFunction(
+    ([y0, l0, settleMs]: [number, number, number]) => {
+      const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
+      const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
+      if (now === `${y0},${l0}`) return false;
+      const t = performance.now();
+      if (!w.__wheelHeld || w.__wheelHeld.at !== now) { w.__wheelHeld = { at: now, since: t }; return false; }
+      return t - w.__wheelHeld.since >= settleMs;
+    },
+    [before.y, before.left, quietFor],
+    { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
+  ).then(() => undefined).catch(() => undefined); // ran out of time: read what we have (a hung wheel fails the assertion below)
+}
+
+/**
  * Real wheel events at one point (one per entry in `ticks`, sent back to back like one gesture),
- * then wait for the page or the board to move. A timeout is not an error here: the caller's
- * assertion reports a wheel that did nothing.
+ * then wait for the page or the board to move and for that move to finish. A timeout is not an
+ * error here: the caller's assertion reports a wheel that did nothing.
  */
 async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number; dy: number }>, modifiers = 0): Promise<{ moved: ScrollState; under: string }> {
   const cdp = await cdpFor(page);
@@ -282,6 +358,7 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     const e = document.elementFromPoint(x, y);
     return e ? `${e.tagName}.${String((e as HTMLElement).className)}` : "nothing";
   }, [x, y]);
+  const scrollEndSupported = await watchScrollEnd(page, before);
   // Each tick carries its own event time: 16 ms apart inside a gesture (a real trackpad's pace), and
   // a gesture starts at least REST_S after the last tick of the one before (the hand rested, past
   // the helper's 250 ms GESTURE_GAP_MS). Without it the event time was when the tick reached the
@@ -302,31 +379,11 @@ async function wheel(page: Page, x: number, y: number, ticks: Array<{ dx: number
     lastStamp.set(page, stamp);
     stamp += TICK_S;
   }
-  // Wait for the move to finish (smooth scrolling on a slow GitHub runner can still be under way).
-  // BOS-3828 used "held still for SETTLE_MS of real time after it first moved" (it replaced "3 reads
-  // in a row", 150 ms). But under a starved runner the browser's smooth-scroll animation can pause
-  // for longer than SETTLE_MS between two frames, so the window said "still" while the scroll was
-  // only paused, and the read caught it part way (338 px against 359, 6 Dec, BOS-3863). A finished
-  // scroll never moves again, whereas a paused one does: so the quiet window lasts SETTLE_MS plus a
-  // confirming CONFIRM_MS, and any movement restarts it. That tells a finished scroll from one that
-  // only paused, without a fixed sleep. The overall deadline only bounds a hung wheel.
-  const quietFor = SETTLE_MS + CONFIRM_MS;
-  const settled = async (): Promise<void> => {
-    const deadline = Date.now() + 20_000;
-    await page.waitForFunction(
-      ([y0, l0, settleMs]: [number, number, number]) => {
-        const w = window as unknown as { __wheelHeld?: { at: string; since: number } };
-        const now = `${window.scrollY},${(document.querySelector(".board-scroll") as HTMLElement).scrollLeft}`;
-        if (now === `${y0},${l0}`) return false;
-        const t = performance.now();
-        if (!w.__wheelHeld || w.__wheelHeld.at !== now) { w.__wheelHeld = { at: now, since: t }; return false; }
-        return t - w.__wheelHeld.since >= settleMs;
-      },
-      [before.y, before.left, quietFor],
-      { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
-    ).then(() => undefined).catch(() => undefined); // ran out of time: read what we have (a hung wheel fails the assertion below)
-  };
-  await settled();
+  // Wait for the move to finish. The old quiet window (BOS-3828's SETTLE_MS, made continuous by
+  // BOS-3863's CONFIRM_MS) could still say "still" while a starved main thread had only paused the
+  // smooth scroll (338 px against 359, 7 Dec, BOS-4196). So wait on the browser's `scrollend` event,
+  // with that quiet window kept only as the fallback.
+  await settle(page, before, scrollEndSupported);
   const after = await read(page);
   return { moved: { y: after.y - before.y, left: after.left - before.left }, under };
 }
