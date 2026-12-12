@@ -756,7 +756,10 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
   it("the owner turns the train off while the fix holds it: the fix lands, then the displaced member lands on the old path", async () => {
     const fLanded = () => c.git.pushes.some((p) => p.ticket === "F");
     const c = await setup({ holdJobs: (who) => who === "A" && !fLanded() });
-    c.gh.state.ci = (has) => (has.includes("F") ? "passed" : "running");
+    // A copy without the fix doesn't pass on GitHub while F is unlanded. After F lands its run finishes, as a real one does: the
+    // train-off can let A rebuild on the old main before F lands (BOS-4239: F's push waits for its check to start, so on a
+    // slow machine it often does), and that copy's finish is then refused as main_moved and A rebuilds on F.
+    c.gh.state.ci = (has) => (has.includes("F") || fLanded() ? "passed" : "running");
     const [a, f] = [await c.ticket("A"), await c.ticket("F")];
     await approveInOrder(c, [a]);
     await c.db.update(projects).set({ mainState: "red" }).where(eq(projects.id, c.projectId));
