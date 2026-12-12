@@ -285,24 +285,33 @@ async function waitUntilRested(page: Page, span: number): Promise<void> {
  */
 async function watchScrollEnd(page: Page, before: ScrollState): Promise<boolean> {
   return page.evaluate(([y0, l0]: [number, number]) => {
-    const w = window as unknown as { __scrollEnd?: { moved: boolean; ended: boolean; at: string }; __scrollEndOff?: () => void };
+    const w = window as unknown as {
+      __scrollEnd?: { pageMoved: boolean; boardMoved: boolean; pageEnded: boolean; boardEnded: boolean };
+      __scrollEndOff?: () => void;
+    };
     const board = document.querySelector(".board-scroll") as HTMLElement;
-    const pos = () => `${window.scrollY},${board.scrollLeft}`;
-    const state = { moved: false, ended: false, at: `${y0},${l0}` };
+    const state = { pageMoved: false, boardMoved: false, pageEnded: false, boardEnded: false };
     w.__scrollEnd = state;
-    // Only a scroll that actually moved may end this wheel: a `scrollend` left over from the setup
+    // Watch the page and the board separately: one gesture can move both (the helper scrolls the page
+    // for a vertical tick while the board takes a sideways one), and waiting for the first scrollend
+    // alone left the other still animating for the next gesture to read (BOS-4196).
+    const onScroll = () => {
+      if (window.scrollY !== y0) state.pageMoved = true;
+      if (board.scrollLeft !== l0) state.boardMoved = true;
+    };
+    // Only a scroller that actually moved may end this wheel: a `scrollend` left over from the setup
     // scroll (setScroll) or the previous wheel must not settle this one.
-    const onEnd = () => { if (state.moved) state.ended = true; };
-    const onScroll = () => { const now = pos(); if (now !== state.at) { state.moved = true; state.at = now; } };
-    window.addEventListener("scrollend", onEnd, { passive: true });
-    document.addEventListener("scrollend", onEnd, { passive: true });
-    board.addEventListener("scrollend", onEnd, { passive: true });
+    const onPageEnd = () => { if (state.pageMoved) state.pageEnded = true; };
+    const onBoardEnd = () => { if (state.boardMoved) state.boardEnded = true; };
+    window.addEventListener("scrollend", onPageEnd, { passive: true });
+    document.addEventListener("scrollend", onPageEnd, { passive: true });
+    board.addEventListener("scrollend", onBoardEnd, { passive: true });
     window.addEventListener("scroll", onScroll, { passive: true });
     board.addEventListener("scroll", onScroll, { passive: true });
     w.__scrollEndOff = () => {
-      window.removeEventListener("scrollend", onEnd);
-      document.removeEventListener("scrollend", onEnd);
-      board.removeEventListener("scrollend", onEnd);
+      window.removeEventListener("scrollend", onPageEnd);
+      document.removeEventListener("scrollend", onPageEnd);
+      board.removeEventListener("scrollend", onBoardEnd);
       window.removeEventListener("scroll", onScroll);
       board.removeEventListener("scroll", onScroll);
     };
@@ -313,15 +322,20 @@ async function watchScrollEnd(page: Page, before: ScrollState): Promise<boolean>
 /**
  * Wait until the wheel's scroll has finished. Prefers the browser's `scrollend` event and falls back
  * to the held-still quiet window (BOS-3828, BOS-3863) when the browser has no `scrollend` or a starved
- * thread never delivers one. A wheel that moved nothing never fires scrollend, so it ends at the
- * deadline with moved 0, as before. The deadline only bounds a hung wheel.
+ * thread never delivers one. The page and the board must each have finished if either moved. A wheel
+ * that moved nothing never fires scrollend, so it ends at the deadline with moved 0, as before. The
+ * deadline only bounds a hung wheel.
  */
 async function settle(page: Page, before: ScrollState, scrollEndSupported: boolean): Promise<void> {
   const deadline = Date.now() + 20_000;
   try {
     if (scrollEndSupported) {
       const ended = await page.waitForFunction(
-        () => (window as unknown as { __scrollEnd?: { ended: boolean } }).__scrollEnd?.ended === true,
+        () => {
+          const s = (window as unknown as { __scrollEnd?: { pageMoved: boolean; boardMoved: boolean; pageEnded: boolean; boardEnded: boolean } }).__scrollEnd;
+          if (!s || !(s.pageMoved || s.boardMoved)) return false;
+          return (!s.pageMoved || s.pageEnded) && (!s.boardMoved || s.boardEnded);
+        },
         undefined,
         { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
       ).then(() => true).catch(() => false);
