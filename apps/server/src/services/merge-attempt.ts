@@ -535,8 +535,11 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.update(tickets).set({ mergeCommit: m.commit, ...(checkedSha ? { checkedCommit: checkedSha } : {}) }).where(eq(tickets.id, ticketId));
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
-  // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
-  if (ci && m.status === "merged") void ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS).catch(() => undefined);
+  // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the BOS-1749 sweep, the minute sweep
+  // and the merge gate together, at most once every 10 minutes) removes it; before, each merged ticket deleted its own at
+  // once, so five merges cost five separate delete requests (and the branch was gone for any rebuild). The pass is asked for
+  // now, so it runs as soon as its window opens. Best effort: the minute sweep runs it too.
+  if (ci && m.status === "merged") void this.ciBranchPass()?.catch(() => undefined);
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");

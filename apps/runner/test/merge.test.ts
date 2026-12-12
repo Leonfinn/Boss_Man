@@ -194,7 +194,7 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     o.pushChange(".github/workflows/ci.yml", "on: push\n");
   };
 
-  it("pushes exactly the prepared commit to bossman-ci/<ticket>, leaves main and the agents' view alone, and deletes it after", async () => {
+  it("pushes exactly the prepared commit to bossman-ci/<ticket>, leaves main and the agents' view alone, and unpublishes on request", async () => {
     const o = origin();
     withWorkflow(o);
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
@@ -215,6 +215,23 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
     // Deleting it again is not an error.
     expect(await ws.merge(spec, "main", "x", {}, null, { phase: "unpublish" })).toEqual({ status: "unpublished", branch: ciBranch });
+  });
+
+  it("BOS-4242: a publish drops a stale tracking ref of the CI branch, so a clone never reads it as a deleted branch", async () => {
+    const o = origin();
+    withWorkflow(o);
+    const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
+    const repo = path.join(ws.root, "repos", `${ids.project}.git`);
+    // A fetch since an earlier push copied the branch into refs/remotes/origin; a later delete on the host leaves it stale.
+    // main's tip stands in for that stale commit (any real object will do; nothing here is ever pushed to it).
+    const stale = o.mainSha();
+    git(repo, "update-ref", `refs/remotes/origin/${ciBranch}`, stale);
+    expect(git(repo, "rev-parse", `refs/remotes/origin/${ciBranch}`)).toBe(stale);
+    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
+    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", commit: prep.commit });
+    // The publish moved the branch on the host and dropped the stale ref: it no longer points at the old commit.
+    expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
+    expect(() => git(repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${ciBranch}`)).toThrow();
   });
 
   it("with mainWorkflows pushes the branch's code under main's workflow files, never the branch's own (BOS-2300)", async () => {

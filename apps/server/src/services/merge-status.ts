@@ -630,12 +630,22 @@ export async function syncPullRequests(this: ReviewSelf, ctx: ReviewCtx) {
 }
 
 /**
+ * BOS-4242: the branch's ticket id, or null when the name is not a ticket's branch (bossman-ci/<uuid>). Only such a branch
+ * can outlive its ticket, so only such a branch is kept by the sweep for an open ticket.
+ */
+const ciBranchTicket = (branch: string): string | null => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(branch.slice(CI_BRANCH_PREFIX.length)) ? branch.slice(CI_BRANCH_PREFIX.length) : null);
+
+/**
  * BOS-1749: deletes bossman-ci/* branches on each GitHub project's repo whose commit is older than `maxAgeMs` and whose ticket
  * has no CI wait running here. Catches what the gate's own cleanup missed (a restart mid-check, a refused delete). Only
  * branches named bossman-ci/ are ever listed or deleted (git-hosts.ts). Repos and tokens come from the projects themselves.
+ * BOS-4242: it is also the one place the gate's CI branches are deleted, in one pass (never at each push or merge), so a
+ * ticket's branch lives from its first push until it merges or its ticket is gone. A branch is kept while its ticket is open
+ * (backlog, ready, in progress, blocked, waiting, review, or merged and only watching its after-merge checks) and while a merge
+ * of that ticket is running. A ticket not in the table any more counts as gone, so its branch goes as before.
  */
 export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs = 6 * 3_600_000): Promise<{ repos: number; deleted: string[]; failed: number }> {
-  const { db, deps, ciWaits, prTarget } = ctx;
+  const { db, deps, ciWaits, prTarget, landings } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
   const rows = await db.select({ companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
@@ -649,7 +659,11 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     out.repos++;
     try {
       for (const b of await deps.gitHosts.ciBranches(target.cfg, target.token)) {
-        if (Date.now() - b.committedAt < maxAgeMs || ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
+        const id = ciBranchTicket(b.branch);
+        // The ticket is read before the age, so a leftover branch whose commit is far older than the 6-hour rule is still
+        // kept for a ticket that is open (a branch is force-moved on every push, so its commit is normally recent anyway).
+        const keep = id ? await ciBranchKeeps(db, id, landings) : false;
+        if (keep || Date.now() - b.committedAt < maxAgeMs || ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
         if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch)) out.deleted.push(b.branch);
         else out.failed++;
       }
@@ -658,6 +672,49 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     }
   }
   return out;
+}
+
+/**
+ * BOS-4242: is the ticket still open, or is its merge running (or did the server start one and lose it)? `watching` is
+ * included: that ticket has merged and its branch is the gate's own, kept until its after-merge checks are reported.
+ */
+async function ciBranchKeeps(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<boolean> {
+  const [row] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+  if (!row) return false;
+  if (row.state !== "done") return true;
+  return landings.get(ticketId)?.state === "running";
+}
+
+/** BOS-4242: the longest the gate's CI branches may wait between delete passes; a merge or a push can only bring the next pass forward, never run one of its own. */
+export const CI_BRANCH_BATCH_MS = 10 * 60_000;
+
+/**
+ * BOS-4242: the one delete pass for the gate's bossman-ci/* branches, at most once every CI_BRANCH_BATCH_MS. The merge gate
+ * calls `run()` after a merge to bring the pass forward, but a second call inside the window does nothing (null), so five
+ * merges in ten minutes cause one pass and one delete per branch. The minute sweep also calls it, so a pass cut off by a
+ * restart is picked up; any error is that step's to log and back off. `everyMs` and the clock are tests'.
+ */
+export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}) {
+  const everyMs = o.everyMs ?? CI_BRANCH_BATCH_MS;
+  const now = o.now ?? Date.now;
+  // shortcut: in-process throttle; lost on restart, harmless because a fresh process runs one pass at once and the sweep is idempotent.
+  let last = -Infinity;
+  let busy: Promise<{ deletes: number }> | null = null;
+  return {
+    /** Null when a pass ran inside the window (or one is still running); otherwise what that one pass did, from `sweep`. */
+    run: (sweep: () => Promise<{ deleted: string[] }>): Promise<{ deletes: number }> | null => {
+      if (busy) return null;
+      if (now() - last < everyMs) return null;
+      last = now();
+      const p = sweep()
+        .then((r) => ({ deletes: r.deleted.length }))
+        .finally(() => {
+          busy = null;
+        });
+      busy = p;
+      return p;
+    },
+  };
 }
 
 export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
