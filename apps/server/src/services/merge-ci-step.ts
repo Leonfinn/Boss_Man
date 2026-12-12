@@ -605,7 +605,10 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   };
   // The gate's own check and the CI wait side by side. Whichever ends the attempt first (a failure) stops the other;
   // its later result is dropped, so the ticket is never sent back twice.
-  const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>): Promise<O | Early | null> => {
+  // BOS-4239: with `started` (a queued merge check), nothing is pushed to GitHub until a runner takes that check (or it passed
+  // on a reused job): a check that waits for a slot may be refreshed onto a newer main first (BOS-1820), and each refresh used
+  // to cost a push whose run was then thrown away. A stop meanwhile (the refresh, a failure, the ticket leaving) pushes nothing.
+  const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>, started?: { started: boolean }): Promise<O | Early | null> => {
     if (!ci) return own({ stopped: false });
     const stop: CiStop = { stopped: false };
     const ownP = own(stop).then(
@@ -627,7 +630,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         throw e;
       },
     );
-    const ciP = publishAndWait(prep, stop).then((o) => {
+    const ciP = (async (): Promise<CiOutcome> => {
+      while (started && !started.started && !stop.stopped && stop.ownPassedAt === undefined) await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
+      if (started && stop.stopped) return { kind: "stopped" };
+      return publishAndWait(prep, stop);
+    })().then((o) => {
       if (ciStops(o)) stop.stopped = true;
       return o;
     });
