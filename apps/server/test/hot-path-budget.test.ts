@@ -64,7 +64,10 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runner] = await db.select().from(runners);
   // BOS-3415: the cost-repair readout serves these stored figures; without them it would run its one-off dry run in the measurement.
-  await db.insert(settings).values({ key: "cost_repair_3206_figures", value: { at: new Date().toISOString(), months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [] } });
+  // BOS-4258: the audit and quota check are stored beside the figures so the readout serves them instead of scanning every
+  // cost and runner event on each open; without them the first open here would pay for both scans inside the measurement.
+  const auditEmpty = { duplicateRuns: [], duplicateRowCount: 0, orphanRows: [], orphanRowCount: 0, orphanMicros: 0, mismatchedRows: [], mismatchedRowCount: 0 };
+  await db.insert(settings).values({ key: "cost_repair_3206_figures", value: { at: new Date().toISOString(), months: [{ month: "2026-10", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }, { month: "2026-11", recordedMicros: 0, correctedMicros: 0, tokenPricedMicros: 0, rows: 0 }], runsChanged: 0, rowsChanged: 0, runs: [], projects: [], audit: auditEmpty, quota: { dryRun: true, fixes: [], samplesChanged: 0, summariesLowered: 0 } } });
   // The reader's whole "nothing was ever resumed" answer, which the readout's quota part asks first: it reads the resumed
   // run.update events from the runner_events JSONB. A correction that has run has none left in the recent history.
   await db.insert(settings).values({ key: "cost_repair_3206", value: { at: new Date().toISOString(), runsChanged: 0, rowsChanged: 0, months: [] } });
