@@ -63,7 +63,7 @@ Release step: adding to this file is part of every release (Release Manager, on 
    an older stage word in the docs, or has no new "What's new" entry, and it stops with a one-line reason.
    The weekly run is Tuesday 10:23 UTC: record the check before then, or that week's release is refused.
    Since BOS-3203 the line is read from main's newest commit, not from the commit being released, so it does not matter
-   what merges while your line waits in the merge line: the release takes the commit you checked (or a later docs-only
+   what merges while your line waits in the merge queue: the release takes the commit you checked (or a later docs-only
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
    as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
@@ -118,7 +118,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Updates: the Install messages in Settings → Server and runner → Updates say what happened and what to do. The raw detail goes to the log. Update status lines say "the new version", "the old version" and "the trial".
 - The first-run screen no longer shows a bare code such as "already_set_up". It says "This Boss Man already has an owner account. Sign in instead."
 - Every wiki page shows which ticket created it, and which tickets changed it later.
-- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge line is long.
+- Work that changes no code, such as research, reports and wiki pages, is no longer held back when the merge queue is long.
 - Agents can look up a colleague's model setup and which account paid for that colleague's last runs, so they ask you less. No costs or prompts are shown.
 - Screen readers and keyboards: in the setup guide, each "Fix this" button says what it fixes, and the tick and circle marks are read as "Ready" and "Still needed". On the Board, the hidden sideways scroll bar is no longer an unnamed Tab stop. Nothing looks different.
 - Website: a clearer focus ring on light pages. The guide list scrolls inside its own box, so you can reach its last links. On a phone, the menu is in reading order and closes when you Tab out of it.
@@ -171,7 +171,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Agents page: you can now pick an Ollama model for an agent, including models your own Ollama has downloaded, and changing an agent to one is no longer refused. An Ollama Cloud model is saved as paid from your Ollama account, not OpenRouter.
 - When a funding account is used up, Boss Man holds its agents' work until the account resets, instead of failing it. You get one alert that names the account and the reset time. The work starts again by itself after the reset. To keep work going sooner, move agents to an account with room on the Agents page.
 - Skills page: **Remove** takes a skill out of the library once no agent has it, after asking you first. A skill an agent still has can't be removed, and the message says who has it. A skill whose description is folded over several lines now shows the whole description.
-- Plainer words: the Merge queue says "a place in the merge line" and "background work", and the stuck-merges banner and the Purpose switch say "merge line" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
+- Plainer words: the Merge queue says "a place in the merge queue" and "background work", and the stuck-merges banner and the Purpose switch say "merge queue" too. Update cards and their errors use sentences instead of setting and rule names. The Settings → Server and runner pages, Permissions and the check machine settings no longer show internal codes or file names.
 - Fewer false alarms: a merge whose check has passed and is only waiting to land no longer raises a "no merge check started" alarm.
 - Website: the home page shows a short silent promo loop near the top, and **Watch the full video** plays the full silent video. New pages: "Boss Man vs Paperclip" and "Run a team of Claude Code agents". The "Checks and check workers" guide now covers what checks do, how to set them up and the machine power they need.
 - Website: the Linux and Proxmox install guides now start with one pasted command. It downloads the newest release's files, makes the keys, starts Boss Man and prints the link to open. It needs a release that includes the install script; with an older release it stops at once, and the guide's "Do it by hand" steps still work.
@@ -439,7 +439,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 - Boss Man won't ask you something its own record already answers, and your earlier answers about a setting now sit next to that setting.
 - An override on a card check now names the steps and rules it covers, and a step you have already done is checked against what is really live.
 - The Merge queue page is clearer: the badge and tab counts always agree, the "Merges" tab holds only merges, and "Quick checks" replaces "Queued checks".
-- The merge line and its banner now name who holds the landing turn and when it ends, show a "paused" state with its reason, and warn when the line has grown for an hour.
+- The merge queue and its banner now name who holds the landing turn and when it ends, show a "paused" state with its reason, and warn when the queue has grown for an hour.
 - Fewer false alarms: the watchdog no longer flags work that is really waiting on a check, GitHub run or merge.
 - After a ticket merges, its assignee can still update the state note, and a queued wake moves a parked Backlog task to In progress.
 - Setup and in-app hints now match the current Settings paths and setup wizard.
@@ -461,7 +461,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 **In image 0.1.0-beta.1**
 
-- A new "Priority 1" switch on tasks and features. It shows on the board, moves the work up the merge line, and tells you once when the work is ready to go live.
+- A new "Priority 1" switch on tasks and features. It shows on the board, moves the work up the merge queue, and tells you once when the work is ready to go live.
 - The limits screens now show the value you saved and the value in force, with the reason and when the lower value lifts. For example: "Saved 16, in force 3" while an update runs.
 - You can choose which kinds of check each check machine takes, and how many of its slots it keeps for merges. A check that is waiting says why.
 - The runner update banner names what it is really waiting for and offers "Stop the checks and update now". Runner add-ons are now tick boxes.
@@ -493,14 +493,14 @@ Remember to put an empty line after any line you add outside this comment, so th
 - You can set up outgoing email in Settings, with a "Send test email" button. Off until you set it up.
 - Fewer interruptions. Agents take routine questions to the CEO agent first, and when an account reaches its usage limit you get one card, not one per agent.
 - Each task shows its build result from your git host, and the Funding bars go back to 0% after a usage reset.
-- A merge train option lands approved changes in order, each checked on top of the ones ahead of it. Off by default.
+- An option to merge approved changes in order, each checked on top of the ones ahead of it. Off by default.
 - "Build and update runners" works again. It had been failing at the last step.
 
 ## 13 November 2026
 
 **In image 0.1.0-beta.1**
 
-- You can reorder the merge line: "Move to front" on the Merge queue page picks which change goes next, and urgent tasks go ahead of ordinary ones.
+- You can reorder the merge queue: "Move to front" on the Merge queue page picks which change goes next, and urgent tasks go ahead of ordinary ones.
 - The Merge queue page shows what is really running. It no longer shows more busy slots than there are, or lists waiting merges as running.
 - "Ask agents to wrap up" now reaches Claude and Codex agents in the middle of a long step, after you update the runners.
 - Changes can be scanned for keys, passwords and your own private details before they merge. Fill in Settings → "Private details to block" and update the runners to turn it on.
