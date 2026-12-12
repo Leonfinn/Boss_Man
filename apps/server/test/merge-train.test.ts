@@ -550,6 +550,19 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     expect(tr2.ciPlan("a")).toEqual({ kind: "push" });
   });
 
+  it("a member behind still on the old commit of the one ahead (about to restack onto it) counts as preparing, for the same limit", () => {
+    const clock = { t: 0 };
+    const tr = three(clock);
+    tr.checkStarted("a", "A");
+    // b is prepared again (as after main moved); c is still built on b's old commit B until the train restacks it.
+    clock.t = 1000;
+    tr.restack("b");
+    prep(tr, "b", "A", "B2");
+    expect(tr.ciPlan("b")).toEqual({ kind: "defer", to: "c" });
+    clock.t = 1000 + TRAIN_CI_DEFER_PREP_MS;
+    expect(tr.ciPlan("b")).toEqual({ kind: "push" });
+  });
+
   it("a member behind whose run is 'accepted' (no run, known red) covers nobody, so the one ahead pushes its own", () => {
     const tr = three();
     tr.checkStarted("a", "A");

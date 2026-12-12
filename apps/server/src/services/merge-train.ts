@@ -652,7 +652,8 @@ export class MergeTrain {
    * 1. its own check failed: hold (the train's failure attribution decides; a re-run makes it "checking" again);
    * 2. a member behind it in an unbroken stack will run on GitHub for it: defer to the furthest such member. One will when its
    *    run is pending or passed, or it has pushed nothing yet and neither its check nor its GitHub run failed. A member right
-   *    behind that is still preparing counts for TRAIN_CI_DEFER_PREP_MS (it will be built on this commit);
+   *    behind that is still preparing, or still on this member's previous commit (it is about to restack onto this one),
+   *    counts for TRAIN_CI_DEFER_PREP_MS (it will be built on this commit);
    * 3. otherwise it is the last of its stack: push once any member of that stack has had its check start (the queue serves
    *    seats head first, so normally the head's), else hold: a push before any check runs is the one a restack wastes.
    * Read again on every poll, so a member behind that fails on GitHub, leaves or restacks ends the deferral at once and this one
@@ -672,7 +673,14 @@ export class MergeTrain {
         if (b.preparingAt !== null && this.now() - b.preparingAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
         break;
       }
-      if (!b.commit || b.base !== ahead.commit) break;
+      if (!b.commit) break;
+      if (b.base !== ahead.commit) {
+        // Still on the commit the member ahead had before it was prepared again (main moved, or one further ahead left): the
+        // train restacks it onto `ahead` on its next poll, so it counts as preparing, from when `ahead` got its new commit.
+        // Seen in the main-moved test: the restacks go one member at a time, and D pushed while E still waited to restack.
+        if (b.status !== "failed" && ahead.preparedAt !== null && this.now() - ahead.preparedAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
+        break;
+      }
       // "accepted" covers nobody (it lands with no pass of its own), so it never runs for the members ahead.
       const runs = b.ci === "pending" || b.ci === "passed" || ((b.ci === "none" || b.ci === "deferred") && b.status !== "failed");
       if (runs) to = b.ticketId;

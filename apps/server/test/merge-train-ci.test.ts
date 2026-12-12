@@ -60,6 +60,13 @@ function fakeGit() {
       commits.set(commit, { base: on, has });
       return { status: "prepared", commit, tree: g.treeOf(has), targetSha: on, branchSha: DIFF.head };
     },
+    /** BOS-4239: someone else's merge lands on main (as `who`), outside the train. */
+    advance(who: string) {
+      const has = [...new Set([...g.has(g.main), who])];
+      const commit = hex(n++);
+      commits.set(commit, { base: g.main, has });
+      g.main = commit;
+    },
     finish(ticket: string, commit: string, tree: string, expectBase?: string) {
       if (expectBase && g.main !== expectBase) return { status: "main_moved" };
       const has = [...new Set([...g.has(g.main), ticket])];
@@ -448,6 +455,26 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     }
     expect(await ciWaits(c, ids[4]!)).toBe(1);
     expect(c.gh.state.cancels).toEqual([]);
+  }, 60_000);
+
+  it("criterion 1: main moves once under five queued tickets: the rebuilt batch is pushed to GitHub once, and all five land on it", async () => {
+    let release = false;
+    const c = await setup({ slots: 5, parkJobs: () => !release });
+    const ids = [];
+    for (const n of ["A", "B", "C", "D", "E"]) ids.push(await c.ticket(n));
+    await approveInOrder(c, ids);
+    // Another merge lands on main while all five checks still wait for a slot.
+    c.git.advance("X");
+    release = true;
+    for (const id of ids) expect(await c.outcome(id)).toBe("merged");
+    expect(c.git.has(c.git.main).sort().join("")).toBe("ABCDEX");
+    // Every push GitHub got. The train learns that main moved only when the head's push to main is refused, so the stack's
+    // first copy (without X) went out when the head's check started, as any push made before that would. The batch rebuilt on
+    // the moved main is then pushed once, by its last member: D does not push while E still waits to restack onto it. (Old
+    // code: five copies without X, then one per member again as each restacked.)
+    const pushed = [...c.gh.pushed.entries()].map(([sha, p]) => ({ who: p.who, has: c.git.has(sha).sort().join("") }));
+    expect(pushed).toEqual([{ who: "E", has: "ABCDE" }, { who: "E", has: "ABCDEX" }]);
+    for (const id of ids.slice(0, 4)) expect(await ciWaits(c, id)).toBe(0);
   }, 60_000);
 
   it("the tail fails on GitHub: the member ahead then pushes its own copy and lands on its own pass; the tail goes back", async () => {
