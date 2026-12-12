@@ -33,7 +33,7 @@ export function githubCiChangeText(projectName: string, to: GithubCiMode): { tit
       `Merges and reviews of ${projectName} no longer wait on GitHub, and Boss Man no longer sends it a copy of the work first, so a refused or locked GitHub account stops nothing here. ${instead} ` +
       "GitHub still runs on the default branch after each merge, and a release still needs a green GitHub run on its commit. " +
       "What GitHub's check covered and the check worker does not cover before a merge: Docker image builds, arm64, the tests that run inside the images, the check-worker image, install-from-images, the host steps, the tests that need a root user, the real-Postgres leader test. " +
-      "They are first tested on the default branch, and a red there becomes a fix-first ticket. To go back, choose \"Every merge\" in Settings → Projects.",
+      "They are first tested on the default branch, and a red there becomes a fix-first ticket. To go back, choose \"Every merge\" under \"GitHub CI\" on the Projects page.",
   };
 }
 
