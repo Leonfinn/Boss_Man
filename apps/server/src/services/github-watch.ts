@@ -198,7 +198,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   /** The agent that triages: the Support agent by template or name; null when the company has none. */
   async function supportAgent(companyId: string) {
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, role: agents.role, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+    const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, template: a.template, role: a.role, paused: a.paused }));
     return team.find((a) => !a.paused && a.template === "support") ?? team.find((a) => !a.paused && /^support\b/i.test(a.name)) ?? null;
   }
   const ceoOf = async (companyId: string) => (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))))[0] ?? null;
@@ -360,7 +360,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   /** The agent for secret alerts: the company's security reviewer; the CEO when it has none. */
   async function securityAgent(companyId: string) {
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+    const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, template: a.template, paused: a.paused }));
     return team.find((a) => !a.paused && a.template === "security-reviewer") ?? team.find((a) => !a.paused && /^security\b/i.test(a.name)) ?? (await ceoOf(companyId));
   }
 

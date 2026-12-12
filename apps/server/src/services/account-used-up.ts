@@ -20,6 +20,7 @@ import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, agents, decisions, fundingSources, runs } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { accountOutage } from "./loop-guards.js";
 import { limitWindowKey } from "./limit-requeue.js";
@@ -284,7 +285,7 @@ export function accountUsedUp(
 
   /** The company's agents whose runs wait on this account: paid from it (or its ranked list) with no account that has room. */
   async function waitingAgents(companyId: string, sourceId: string, t: Date): Promise<number> {
-    const rows = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+    const rows = (await currentAgents(db, companyId)).map((a) => ({ id: a.id }));
     let n = 0;
     for (const r of rows) {
       const hold = await holdFor(r.id, t);

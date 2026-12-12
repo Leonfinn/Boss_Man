@@ -12,8 +12,9 @@
  */
 import { and, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, checkJobs, companies, decisions, eventWaits, ticketMessages, tickets } from "../db/schema.js";
+import { checkJobs, companies, decisions, eventWaits, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { WorkError } from "./ticket-links.js";
 
 export const WAIT_EVENTS = ["reply", "state_change", "merge", "check_result", "card_answered"] as const;
@@ -60,7 +61,7 @@ export async function resolveWaitFor(db: Db, ticket: { id: string; companyId: st
       if (!input.from?.trim()) throw bad('waitFor reply needs `from`: the name of the colleague whose reply you wait for (or "owner").');
       const from = input.from.trim();
       if (from.toLowerCase() === "owner") return { event: "reply", spec: { from: "owner" } };
-      const named = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, ticket.companyId), isNull(agents.retiredAt)));
+      const named = (await currentAgents(db, ticket.companyId)).map((a) => ({ id: a.id, name: a.name }));
       const a = named.find((x) => x.name.toLowerCase() === from.toLowerCase());
       if (!a) throw bad(`No colleague named "${from}" in your company. Use the exact name, or "owner".`);
       if (a.id === ticket.assigneeAgentId) throw bad("You cannot wait for your own reply.");

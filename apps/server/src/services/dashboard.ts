@@ -108,25 +108,28 @@ export function dashboardService(
       const since = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() - (DAYS - 1)));
       const monthStart = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));
 
-      const team = await db
-        .select({
-          id: agents.id,
-          name: agents.name,
-          role: agents.role,
-          paused: agents.paused,
-          duty: agents.duty,
-          fundingKind: fundingSources.kind,
-          // BOS-3652: the agent's current setup is what the Dashboard's cards show, never the last run's model.
-          model: agents.model,
-          agentKind: agents.agentKind,
-          provider: fundingSources.provider,
-          funding: fundingSources.name,
-        })
-        .from(agents)
-        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-        // BOS-4055: retired agents stay on the Agents page only (R62), so they never appear as "Paused" here. Retirement
-        // sets `paused` too, so filtering on `paused` alone would show them; the shared currentAgents() rule is the filter.
-        .where(and(eq(agents.companyId, companyId), currentAgents()));
+      // BOS-4055/BOS-4237: retired agents stay on the Agents page only (R62), so they never appear as "Paused" here.
+      // The shared currentAgents(companyId) list is the filter, so no screen can leave a retired agent in.
+      const current = await currentAgents(db, companyId);
+      const team = current.length
+        ? await db
+            .select({
+              id: agents.id,
+              name: agents.name,
+              role: agents.role,
+              paused: agents.paused,
+              duty: agents.duty,
+              fundingKind: fundingSources.kind,
+              // BOS-3652: the agent's current setup is what the Dashboard's cards show, never the last run's model.
+              model: agents.model,
+              agentKind: agents.agentKind,
+              provider: fundingSources.provider,
+              funding: fundingSources.name,
+            })
+            .from(agents)
+            .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+            .where(inArray(agents.id, current.map((a) => a.id)))
+        : [];
       // Each agent's latest run: the one going now, or the last one that ended.
       const latest = team.length ? await latestRunPerAgent(team.map((a) => a.id)) : [];
       const byAgent = new Map(latest.map((r) => [r.agentId, r]));

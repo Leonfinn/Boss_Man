@@ -15,6 +15,7 @@ import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import type { AddonFacts } from "./addons.js";
 import type { CardLint, HostFacts } from "./steps.js";
@@ -939,7 +940,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
     const body = async () => {
-      const team = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
+      const team = (await currentAgents(db, c.id)).map((a) => ({ id: a.id, name: a.name }));
       const names = new Map(team.map((a) => [a.id, a.name]));
       // Idle means not busy by the one rule (agent-wip.ts `agentBusy`): no live run that isn't a chat and no waiting wake.
       const live = await busyAgentIds(db);
@@ -1601,7 +1602,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const t = await ticketIn(companyId, input.ticketId);
       if (t.assigneeAgentId || t.assignedToOwner) throw new WatchdogError(409, `${t.ref} is already assigned. You can only assign unassigned tickets; nudge or escalate instead.`);
       const f = await handedFlag(companyId, t.id, "assign", ["unassigned"]);
-      const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await currentAgents(db, companyId);
       const said = input.to.trim().toLowerCase();
       const target = said === "ceo" ? team.find((a) => a.role === "ceo") : team.find((a) => a.id === input.to || a.name.toLowerCase() === said);
       // Not to itself, the PA or another standing job (all have a duty), nor to a paused agent who wouldn't pick it up.

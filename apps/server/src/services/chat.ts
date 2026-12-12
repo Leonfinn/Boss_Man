@@ -353,7 +353,7 @@ export function chatService(
 
     /** Everyone the owner can message, CEO first, each with their last message and what they're doing. */
     async threads(companyId: string) {
-      const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, duty: agents.duty, paused: agents.paused, retired: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, role: a.role, duty: a.duty, paused: a.paused, retired: a.retiredAt }));
       const last = team.length
         ? await db
             .selectDistinctOn([ownerChatMessages.agentId], { agentId: ownerChatMessages.agentId, role: ownerChatMessages.role, text: ownerChatMessages.text, createdAt: ownerChatMessages.createdAt })

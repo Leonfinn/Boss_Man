@@ -6,8 +6,9 @@ import { strToU8, zipSync } from "fflate";
 import type { Db } from "../db/client.js";
 import { liveTagOf, type TargetRules } from "./deploys.js";
 import { readingsFor } from "./key-result-readings.js";
-import { agentAvatars, agentSkills, agents, companies, deployTargets, policyRules, features, keyResults, mcpServers, milestones, objectives, projects, secretGrantAgents, secretGrants, secrets, skills, ticketDependencies, ticketMessages, tickets, wikiPages, workflowColumns } from "../db/schema.js";
+import { agentAvatars, agentSkills, companies, deployTargets, policyRules, features, keyResults, mcpServers, milestones, objectives, projects, secretGrantAgents, secretGrants, secrets, skills, ticketDependencies, ticketMessages, tickets, wikiPages, workflowColumns } from "../db/schema.js";
 import { liveWikiPage, slugify } from "./wiki.js";
+import { currentAgents } from "./agents.js";
 import { exportSettings } from "./company-settings-package.js";
 import { AGENT_NOTES_FILE, exportAgentNotes, exportWatchdog } from "./company-way-of-working.js";
 
@@ -39,7 +40,7 @@ export async function exportCompany(db: Db, companyId: string, opts: ExportOptio
   files["company.json"] = json({ name: c.name, mission: c.mission, reviewPolicy: c.reviewPolicy, goalCheckDays: c.goalCheckDays, ownerApprovesEngagements: c.ownerApprovesEngagements, ticketPrefix: c.ticketPrefix, ...(c.standingRules?.trim() ? { standingRules: c.standingRules } : {}), watchdog: exportWatchdog(c.watchdog) });
 
   // Agents, by a folder name other files refer to them by.
-  const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))).orderBy(asc(agents.createdAt));
+  const team = await currentAgents(db, companyId);
   // lost on restart, harmless because it lives only for this one export call.
   const agentSlug = new Map<string, string>();
   const nextAgent = slugger();

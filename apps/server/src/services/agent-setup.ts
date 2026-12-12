@@ -3,10 +3,11 @@
 // record already held. One read, used by the `agent_setup` tool (every agent) and by the owner-record check, so both say the
 // same thing. Read-only. It holds the names a person sees on the Agents and Runs pages and token counts, and never a
 // prompt, instruction, key, secret id, cost figure or id of a funding source.
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { harnessLabel, providerLabel } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, fundingSources, runs } from "../db/schema.js";
+import { currentAgents } from "./agents.js";
 import { runOriginQuery } from "./runs.js";
 
 /** How many of an agent's latest runs come back by default, and the most a caller may ask for. */
@@ -50,11 +51,14 @@ export const shortAgentName = (name: string) => name.split(" - ")[0]!.trim();
  * `runCount` is how many latest runs each carries (0 for none). Another company's agents are never read.
  */
 export async function agentSetups(db: Db, companyId: string, opts: { only?: string; runCount?: number } = {}): Promise<AgentSetup[]> {
-  const rows = await db
-    .select({ id: agents.id, name: agents.name, role: agents.role, harness: agents.agentKind, model: agents.model, sourceName: fundingSources.name, sourceKind: fundingSources.kind, provider: fundingSources.provider })
-    .from(agents)
-    .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-    .where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+  const current = await currentAgents(db, companyId);
+  const rows = current.length
+    ? await db
+        .select({ id: agents.id, name: agents.name, role: agents.role, harness: agents.agentKind, model: agents.model, sourceName: fundingSources.name, sourceKind: fundingSources.kind, provider: fundingSources.provider })
+        .from(agents)
+        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
+        .where(inArray(agents.id, current.map((a) => a.id)))
+    : [];
   const want = opts.only?.trim().toLowerCase();
   const chosen = rows.filter((r) => !want || r.id.toLowerCase() === want || r.name.toLowerCase() === want || shortAgentName(r.name).toLowerCase() === want);
   const count = Math.min(Math.max(opts.runCount ?? 0, 0), AGENT_SETUP_RUNS_MAX);

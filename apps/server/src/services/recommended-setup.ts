@@ -16,6 +16,7 @@ import { editBriefBody, lessonsPageRow } from "./project-brief.js";
 import { getStandingRules, setStandingRules } from "./standing-rules.js";
 import { LESSONS_CAP, addLesson, lessonsFrom, normalizeLesson, removeLessonLine } from "./wiki.js";
 import type { agentsService } from "./agents.js";
+import { currentAgents } from "./agents.js";
 import type { setupService } from "./setup.js";
 import type { starterJobsService } from "./starter-jobs.js";
 
@@ -84,7 +85,7 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
     }
 
     // 3. New template lines for each agent hired from a template.
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+    const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, template: a.template, instructions: a.instructions }));
     const codeRules = !!c.purpose && togglesOf(c.toggles).codeRules;
     for (const a of team) {
       const tpl = templateById(a.template);
@@ -163,11 +164,11 @@ export function recommendedSetupService(db: Db, deps: RecommendedDeps) {
 
     if (key === "team") {
       const [c] = await db.select({ policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, companyId));
-      const before = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const before = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, paused: a.paused }));
       const roles = (await deps.setup.starterTeam(companyId))?.roles ?? [];
       const r = await deps.setup.hireStarterTeam(companyId, roles.map((x) => x.id));
       if ("error" in r) throw new RecommendedError(r.error === "no_model" ? 409 : 400, r.error === "no_model" ? "Set what pays for the CEO first, so the starter team can run on the same account." : r.error === "no_purpose" ? "Pick the company's purpose first." : "The starter team could not be hired.");
-      const after = await db.select({ id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const after = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, paused: a.paused }));
       const known = new Set(before.map((a) => a.id));
       const wasPaused = new Set(before.filter((a) => a.paused).map((a) => a.id));
       await save({ hired: after.filter((a) => !known.has(a.id)).map((a) => a.id), started: after.filter((a) => wasPaused.has(a.id) && !a.paused).map((a) => a.id), policy: c?.policy ?? null });

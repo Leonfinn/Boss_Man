@@ -1,10 +1,11 @@
 // Small helpers every MCP tool file shares (BOS-298 step 15): kept here so the tool files split out of
 // mcp.ts import them without importing mcp.ts back.
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { afterMergeLint, criterionText, isAfterMerge, namesStaging, promisesFollowUp, readVerdicts, stagingLint, stateNoteLine, ticketRef, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, deployTargets, projects, runs, tickets, wakes } from "./db/schema.js";
+import { currentAgents } from "./services/agents.js";
 
 /** Why the watcher is woken when everything in its watched tree has stopped; the wake's note names the tree's root ticket. */
 export const TREE_REASON = "tree stopped";
@@ -80,7 +81,7 @@ export async function treeRefusal(db: Db, scope: Scope, ticketId: string | undef
 export async function delegateTarget(db: Db, scope: Scope, name: string): Promise<{ id: string } | { error: string }> {
   if (!(await managerIn(db, scope))) return { error: "Only your company's CEO or a manager can assign tickets to colleagues." };
   // The PA only answers the owner from read-only tools, so it can't take ticket work.
-  const team_ = await db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, scope.companyId), isNull(agents.retiredAt), sql`${agents.duty} is distinct from 'assistant'`));
+  const team_ = (await currentAgents(db, scope.companyId)).filter((a) => a.duty !== "assistant").map((a) => ({ id: a.id, name: a.name, paused: a.paused }));
   const a = team_.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
   if (!a) return { error: `No active agent called ${name} in your company. Valid names: ${team_.map((x) => x.name).join(", ")}.` };
   // The work service lets the owner assign to a paused agent, but the wake would sit unanswered; an agent shouldn't hand work to a dead end.

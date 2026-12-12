@@ -1,10 +1,11 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
-import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, starterRolesFor, type ReviewPolicy, type StarterRole } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, owners, projects, runners, secretGrants, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -74,7 +75,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       if (!c) return null;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId));
       const envs = (await db.select({ env: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS)))).map((g) => g.env);
-      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, role: a.role, name: a.name, fundingSourceId: a.fundingSourceId }));
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
       if (envs.length === 0) items.push({ id: "claude", label: "a Claude account", reason: "the company has no Claude account to run on yet" });
@@ -158,7 +159,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // Done once every role it would hire is already on the team and running (the owner may have hired some
       // elsewhere), so the card stops asking; a partly-hired team keeps the card so the rest can go in one press. The
       // Wiki Maintainer a new company starts with is paused, so it does not count until it is started here.
-      const team = await db.select({ template: agents.template, duty: agents.duty, id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ template: a.template, duty: a.duty, id: a.id, paused: a.paused }));
       const has = (role: StarterRole) => team.some((a) => !a.paused && roleMatch(role, a));
       return { purpose: c.purpose, roles, hired: roles.every(has) };
     },
@@ -203,7 +204,7 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
   const hired: string[] = [];
   const skipped: string[] = [];
   let secondReaderId: string | null = null;
-  const team = await db.select({ id: agents.id, template: agents.template, duty: agents.duty, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+  const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, template: a.template, duty: a.duty, paused: a.paused }));
   const find = (role: StarterRole) => team.find((a) => roleMatch(role, a));
   for (const role of picked) {
     const existing = find(role);

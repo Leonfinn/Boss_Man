@@ -49,14 +49,26 @@ export async function nameSecurityReviewer(db: TestApp["db"], agentId: string, o
 }
 
 /**
- * Seeds one active, one paused and one retired agent into a company and returns their ids (BOS-4055). Retiring sets
- * `retiredAt` and `paused`, the shape retire leaves behind, so a list that shows agents but forgets the
- * `currentAgents()` filter leaks the retired one and fails the test that uses this.
+ * The shared test team (BOS-4237): one active, one paused and one retired agent in one company, with their ids.
+ * Retirement sets `retiredAt` and `paused`, the shape retire leaves behind. Every agent-list test uses this team,
+ * so a list that shows agents but forgets the `currentAgents(companyId)` filter leaks the retired one and fails.
  */
 export async function seedTeam(db: TestApp["db"], companyId: string): Promise<{ active: string; paused: string; retired: string }> {
   const [active] = await db.insert(agents).values({ companyId, name: "Active Hand", role: "worker", agentKind: "claude" } as never).returning({ id: agents.id });
   const [paused] = await db.insert(agents).values({ companyId, name: "On Break", role: "worker", agentKind: "claude", paused: true } as never).returning({ id: agents.id });
   const [retired] = await db.insert(agents).values({ companyId, name: "Gone Away", role: "worker", agentKind: "claude", paused: true, retiredAt: new Date() } as never).returning({ id: agents.id });
   return { active: active!.id, paused: paused!.id, retired: retired!.id };
+}
+
+/**
+ * The one check every agent-list test shares (BOS-4237): the list carries the active and paused agents of the
+ * shared team, and leaves the retired one out. `idsOf` turns a list row into its agent id.
+ */
+export function expectCurrentTeamOnly<T>(rows: T[], team: { active: string; paused: string; retired: string }, idsOf: (row: T) => string | null, listName: string): void {
+  const ids = rows.map(idsOf);
+  if (ids.includes(team.retired)) throw new Error(`${listName} shows the retired agent from the shared test team; it must read through currentAgents(companyId).`);
+  for (const [what, id] of [["active", team.active], ["paused", team.paused]] as const) {
+    if (!ids.includes(id)) throw new Error(`${listName} leaves out the ${what} agent from the shared test team; it must read through currentAgents(companyId).`);
+  }
 }
 

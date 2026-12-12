@@ -42,6 +42,7 @@ import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
 import type { skillProposalsService } from "./skill-proposals.js";
 import type { agentsService } from "./agents.js";
+import { currentAgents } from "./agents.js";
 import type { watchdogService } from "./watchdog.js";
 import { backtest } from "./watchdog-backtest.js";
 import { metricSample, metricValue, workflowService } from "./workflow.js";
@@ -188,7 +189,7 @@ export function retroService(
 
   /** Who runs the retro: the agent Settings names, else the active Product Manager, else the CEO. */
   async function runner(companyId: string) {
-    const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))).orderBy(asc(agents.createdAt));
+    const team = await currentAgents(db, companyId);
     const chosen = await configured(companyId);
     const picked = chosen ? team.find((a) => a.id === chosen) : undefined;
     if (picked) return { agent: picked, source: "chosen" as const };
@@ -577,7 +578,7 @@ export function retroService(
 
     /** Works out one lever's target, its old and new value, and what the decision says it does. */
     async plan(companyId: string, lever: WorkflowLever, target: string, change: Record<string, unknown>): Promise<Planned> {
-      const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await currentAgents(db, companyId);
       const agentNamed = () => {
         const a = team.find((x) => x.name.toLowerCase() === target.toLowerCase());
         if (!a) throw new RetroError(422, `No active agent called ${target}. Names: ${team.map((x) => x.name).join(", ")}.`);
@@ -704,7 +705,7 @@ export function retroService(
         const moved = Object.keys(before).find((k) => now_[k as keyof WatchdogSettings] !== before[k]);
         if (moved) return `The watchdog's ${moved} has changed since this was proposed, so it can't be applied. Choose Skip.`;
       } else if (c.lever === "playbook") {
-        const team = await db.select().from(agents).where(and(eq(agents.companyId, c.companyId), isNull(agents.retiredAt)));
+        const team = await currentAgents(db, c.companyId);
         if (!team.some((a) => roleOf(a) === c.targetRole)) return `No active agent has the role ${c.targetRole} any more, so the playbook has nobody to go to. Choose Skip.`;
         const name = (after as { name: string }).name;
         const [have] = await db.select().from(skillsTable).where(and(eq(skillsTable.companyId, c.companyId), eq(skillsTable.name, name)));
@@ -828,7 +829,7 @@ export function retroService(
         await deps.watchdog.update(c.companyId, after);
       } else if (c.lever === "playbook") {
         // A playbook is a skill: Apply nominates it to the add-a-skill flow, never writes the library itself.
-        const team = await db.select().from(agents).where(and(eq(agents.companyId, c.companyId), isNull(agents.retiredAt)));
+        const team = await currentAgents(db, c.companyId);
         const holders = team.filter((a) => roleOf(a) === c.targetRole && a.duty !== "assistant");
         const holderIds = holders.map((a) => a.id).sort();
         const refs = [...(await refsFor(c.companyId, c.evidence)).values()];

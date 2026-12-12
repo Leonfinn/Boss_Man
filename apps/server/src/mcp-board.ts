@@ -9,6 +9,7 @@ import type { Db } from "./db/client.js";
 import { agents, companies, features, milestones, objectives, projects, tickets } from "./db/schema.js";
 import { milestoneOfTicket, milestoneOut, sizeOut } from "./mcp-ticket-plan.js";
 import { record } from "./services/activity.js";
+import { currentAgents } from "./services/agents.js";
 import { WorkError } from "./services/work.js";
 import { ageText, describeNote, MIN_QUOTE, NOTE_LIMITS, NoteError, notesService, originOf, REQUEST_LIMITS, requestLines } from "./services/agent-notes.js";
 import { DateStr } from "./routes/roadmap.js";
@@ -229,7 +230,7 @@ export function registerBoard(server: Pick<McpServer, "registerTool">, db: Db, s
       const ps = await db.select({ id: projects.id, name: projects.name }).from(projects).where(and(eq(projects.companyId, scope.companyId), isNull(projects.archivedAt))).orderBy(asc(projects.name));
       const os = await db.select({ id: objectives.id, title: objectives.title, priority: objectives.priority }).from(objectives).where(and(eq(objectives.companyId, scope.companyId), eq(objectives.status, "active")));
       const ms = os.length ? await db.select({ id: milestones.id, objectiveId: milestones.objectiveId, title: milestones.title, targetDate: milestones.targetDate }).from(milestones).where(inArray(milestones.objectiveId, os.map((o) => o.id))) : [];
-      const as = await db.select({ id: agents.id, name: agents.name, role: agents.role, template: agents.template }).from(agents).where(eq(agents.companyId, scope.companyId));
+      const as = await currentAgents(db, scope.companyId);
       const [co] = await db.select({ policy: companies.reviewPolicy }).from(companies).where(eq(companies.id, scope.companyId));
       const withReviews = ({ template, ...a }: (typeof as)[number]) => {
         const r = co && a.role !== "ceo" ? reviewRolesOf(co.policy, a.id, template === SENIOR_DEV_TEMPLATE) : [];

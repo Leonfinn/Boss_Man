@@ -10,10 +10,11 @@ import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { purposeLabel, redact, toggleWords, PURPOSE_TOGGLES, type PurposeToggles } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import {
-  agents, companies, companyNetworkExtras, deployTargets, feedbackSettings, fundingSources, mcpServers, projects, secretGrantAgents, secretGrants, secrets,
+  companies, companyNetworkExtras, deployTargets, feedbackSettings, fundingSources, mcpServers, projects, secretGrantAgents, secretGrants, secrets,
   settings, wikiSemanticSettings,
 } from "../db/schema.js";
 import { togglesOf } from "./purpose.js";
+import { currentAgents } from "./agents.js";
 import { SecondOpinionSettings } from "./second-opinion.js";
 
 /** How a credential reads: the only thing the tool ever says about one. */
@@ -77,7 +78,7 @@ export async function readCompanySettings(db: Db, companyId: string, only?: read
   const [co] = await db.select().from(companies).where(eq(companies.id, companyId));
   if (!co) return null;
   const want = (name: SettingsSection) => !only?.length || only.some((o) => o.toLowerCase() === name.toLowerCase());
-  const agentRows = await db.select({ id: agents.id, name: agents.name, role: agents.role, fundingSourceId: agents.fundingSourceId }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+  const agentRows = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, role: a.role, fundingSourceId: a.fundingSourceId }));
   const agentName = new Map(agentRows.map((a) => [a.id, a.name]));
   const out: Record<string, unknown> = {};
 

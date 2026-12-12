@@ -4,12 +4,13 @@
 // or reason was given. The wording check is deliberately simple and listed here, in one place: a
 // false positive is cleared with noFollowUpReason, so it never blocks for good. Boss Man never
 // guesses a follow-up from text and opens it itself.
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { acceptanceCriteriaSchema, carriedCriteria, criteriaText, criterionText, isTaskSize, isUsabilityCriterion, needsLiveCheck, readCriteria, readVerdicts, ticketRef, type Criterion } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, features, ticketMessages, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { foldFollowUpIntoCheck, openLongWatchChecks } from "./after-merge-check-tickets.js";
 import { similarTickets } from "./duplicate-titles.js";
 import type { workService } from "./work.js";
@@ -232,7 +233,7 @@ export async function handOffRefusal(db: Db, ticketId: string, summary: string |
 
 /** Looks the assignees up before the move, so a wrong name refuses early. Returns agent ids in order, or an error. */
 export async function resolveFollowUpAssignees(db: Db, companyId: string, followUps: FollowUpInput[], isManager: boolean): Promise<{ ids: string[]; suggested: (string | null)[] } | { error: string }> {
-  const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), sql`${agents.duty} is distinct from 'assistant'`));
+  const team = (await currentAgents(db, companyId)).filter((a) => a.duty !== "assistant").map((a) => ({ id: a.id, name: a.name, role: a.role, paused: a.paused }));
   const ids: string[] = [];
   const suggested: (string | null)[] = [];
   const ceo = team.find((x) => x.role === "ceo");

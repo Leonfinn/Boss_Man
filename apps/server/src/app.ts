@@ -18,7 +18,7 @@ import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
-import { AGENT_APPROVALS, AgentError, agentsService } from "./services/agents.js";
+import { AGENT_APPROVALS, AgentError, agentsService, currentAgents } from "./services/agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
@@ -2183,12 +2183,13 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/companies", async () => {
       const rows = await db.select().from(companies).orderBy(companies.name);
-      // Retired agents (R62) only show on the Agents page, so they can't be given new work.
-      const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
+      // Retired agents (R62) only show on the Agents page, so they can't be given new work. Each company's
+      // current agents come from the one shared list (BOS-4237), so every screen reads the same set.
+      const teams = await Promise.all(rows.map((c) => currentAgents(db, c.id)));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
       // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
       const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
-      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      return rows.map((c, i) => ({ ...c, mergeTrainOn, agents: teams[i]!, projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.

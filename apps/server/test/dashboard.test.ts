@@ -7,6 +7,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, decisions, fundingSources, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { dashboardService, runResult } from "../src/services/dashboard.js";
 import { seedTeam } from "./helpers.js";
+import { expectCurrentTeamOnly } from "./helpers.js";
 import { NO_LIST_PRICE_CHECK } from "../src/services/cost-check.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -89,6 +90,7 @@ describe("dashboard (R74)", () => {
     expect(data.agents.map((a) => a.id)).not.toContain(team.retired);
     expect(data.agents.map((a) => a.id)).toContain(team.active);
     expect(data.agents.map((a) => a.id)).toContain(team.paused);
+    expectCurrentTeamOnly(data.agents, team, (a) => a.id, "The dashboard's agent cards");
     expect(data.agents.find((a) => a.id === team.paused)).toMatchObject({ paused: true });
     // CEO + Engineer + PA + seeded active + seeded paused: the retired agent is not counted anywhere.
     expect(data.stats.agents).toBe(5);

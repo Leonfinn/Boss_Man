@@ -9,8 +9,9 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { STARTER_JOBS, type StarterJob, type StarterJobOwner } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, projects, settings, tickets, wikiPages } from "../db/schema.js";
+import { companies, projects, settings, tickets, wikiPages } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { pageSlug, type wikiService } from "./wiki.js";
 import type { workService } from "./work.js";
 
@@ -79,7 +80,7 @@ export function starterJobsService(db: Db, deps: StarterJobsDeps) {
       // The job lives on the company's oldest live project; a company with no project yet gets its jobs when it adds one.
       const [project] = await db.select({ id: projects.id }).from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt))).orderBy(asc(projects.createdAt)).limit(1);
       if (!project) return { made: [] };
-      const team = await db.select({ id: agents.id, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, role: a.role, template: a.template }));
       const made: string[] = [];
       for (const job of STARTER_JOBS) {
         if (opts.only && !opts.only.includes(job.key)) continue;
@@ -113,7 +114,7 @@ export function starterJobsService(db: Db, deps: StarterJobsDeps) {
 
     /** The weekly cock-ups review goes to the senior developer once one is hired, if the CEO still holds it. */
     async handOverCockUps(companyId: string, team?: Team) {
-      const members = team ?? (await db.select({ id: agents.id, role: agents.role, template: agents.template }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt))));
+      const members = team ?? (await currentAgents(db, companyId)).map((a) => ({ id: a.id, role: a.role, template: a.template }));
       const senior = members.find((a) => a.template === "senior-dev")?.id;
       const ceo = members.find((a) => a.role === "ceo")?.id;
       if (!senior || !ceo) return;

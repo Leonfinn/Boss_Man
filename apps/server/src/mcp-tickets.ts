@@ -8,6 +8,7 @@ import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, 
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
+import { currentAgents } from "./services/agents.js";
 import { DAILY_WATCH_NOTE } from "./services/check-wording.js";
 import { DUPLICATE_HELP, duplicateRefusal, similarTickets } from "./services/duplicate-titles.js";
 import { ticketMeaningSearch } from "./services/ticket-meaning.js";
@@ -607,7 +608,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (project !== undefined && !p) return fail(`No open project called ${project} in your company.`);
       let assigneeId: string | null | undefined;
       if (assignee) {
-        const team_ = await db.select({ id: agents.id, name: agents.name, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, scope.companyId), isNull(agents.retiredAt), sql`${agents.duty} is distinct from 'assistant'`));
+        const team_ = (await currentAgents(db, scope.companyId)).filter((a) => a.duty !== "assistant").map((a) => ({ id: a.id, name: a.name, paused: a.paused }));
         const a = team_.find((x) => x.name.toLowerCase() === assignee.trim().toLowerCase());
         if (!a) return fail(`No active agent called ${assignee} in your company. Valid names: ${team_.map((x) => x.name).join(", ")}.`);
         if (a.paused) return fail(`${a.name} is paused, so they would not pick it up. Pick someone else.`);

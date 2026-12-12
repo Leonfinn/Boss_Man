@@ -37,11 +37,25 @@ export class StaleModelCardError extends AgentError {
 }
 
 /**
- * The one rule for "an agent who still counts as current": not retired (R62). Retiring an agent sets
+ * The one filter for "an agent who still counts as current": not retired (R62). Retiring an agent sets
  * `retiredAt` and `paused`, so a list filtering on `paused` alone leaks the retired ones (BOS-4055).
- * Use this predicate in every list that should leave retired agents out, so no list can forget it.
+ * A row-level helper that needs only this rule but no company can still use it; a list of one company's
+ * agents goes through currentAgents(companyId) below, so no list can forget the rule.
  */
-export const currentAgents = (): SQL => isNull(agents.retiredAt);
+export const notRetired = (): SQL => isNull(agents.retiredAt);
+
+/**
+ * A company's current agents (R62): the rows of its agents that are not retired, in the order the company
+ * reads them (the CEO first, then by name). This is the one list every server-side agent list is built from
+ * (BOS-4237), so no screen can filter its own way and leak a retired agent.
+ */
+export async function currentAgents(db: Db, companyId: string): Promise<AgentRow[]> {
+  return db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), notRetired()))
+    .orderBy(sql`(${agents.role} = 'ceo') desc`, agents.name);
+}
 
 type AgentRow = typeof agents.$inferSelect;
 export type AgentPatch = Partial<Pick<AgentRow, "name" | "title" | "instructions" | "model" | "thinking" | "fundingSourceId" | "agentKind" | "paused" | "starred" | "workingHours">>;
@@ -316,7 +330,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const sources = await db.select().from(fundingSources).orderBy(fundingSources.name);
     const catalog: ModelCatalog = opts.catalog ? await opts.catalog(companyId) : { runner: {}, api: [] };
     // Every live agent's current setup, so moving people off one account is a check per agent, not a guess (BOS-477).
-    const rows = await db.select({ a: agents, funding: fundingSources.name }).from(agents).leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId)).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+    const live = await currentAgents(db, companyId);
+    const fundingRows = await db.select({ id: fundingSources.id, name: fundingSources.name }).from(fundingSources);
+    const fundingOf = new Map(fundingRows.map((f) => [f.id, f.name]));
+    const rows = live.map((a) => ({ a, funding: a.fundingSourceId ? (fundingOf.get(a.fundingSourceId) ?? null) : null }));
     const current = rows.map(({ a, funding }) => {
       const source = sources.find((s) => s.id === a.fundingSourceId);
       return { id: a.id, name: a.name, role: a.role, harness: a.agentKind, harnessLabel: harnessLabel(a.agentKind), provider: source?.provider ?? null, providerLabel: source?.provider ? providerLabel(source.provider) : "not set", model: a.model, fundingSourceId: a.fundingSourceId, fundingSourceName: funding ?? null };
@@ -632,7 +649,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
      * can't break them; this only reports the places the old name is quoted.
      */
     async colleaguesMentioning(companyId: string, agentId: string, oldName: string): Promise<Array<{ id: string; name: string; where: string }>> {
-      const rows = await db.select({ id: agents.id, name: agents.name, title: agents.title, instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), ne(agents.id, agentId)));
+      const rows = (await currentAgents(db, companyId)).filter((a) => a.id !== agentId);
       // Word-ish match on the whole old name, so "Sam" doesn't catch "Samsung"; names ending in a
       // letter need a boundary after them, and dots in the name are literal.
       const escaped = oldName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -790,7 +807,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       return this.update(ctx.agentId, { instructions: ctx.instructions }, ctx.byAgentId);
     },
 
-    /** Each agent with what it's doing and what it has used this month. Retired agents come last. */
+    /** Each agent with what it's doing and what it has used this month. Retired agents come last (they show on the Agents page only, R62). */
     async list(companyId: string) {
       const t = now();
       const monthStart = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), 1));

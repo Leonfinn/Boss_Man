@@ -12,6 +12,7 @@ import { READ_ONLY_TOOLS, TRACED_TOOLS } from "../src/mcp-trace.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { seedTeam } from "./helpers.js";
+import { expectCurrentTeamOnly } from "./helpers.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -61,10 +62,7 @@ describe("owner chat", () => {
     const c = await setup();
     const team = await seedTeam(c.db, c.company.id);
     const rows = (await c.req("GET", `/api/companies/${c.company.id}/chat/threads`)).json() as Array<{ id: string }>;
-    const ids = rows.map((r) => r.id);
-    expect(ids).not.toContain(team.retired);
-    expect(ids).toContain(team.active);
-    expect(ids).toContain(team.paused);
+    expectCurrentTeamOnly(rows, team, (r) => r.id, "The chat thread list");
   });
 
   it("says why a message is held, such as the agent being paused", async () => {
