@@ -160,7 +160,7 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; afterGatePassMs?: number } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
@@ -189,6 +189,15 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const reply = (c: { requestId: string }, data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data }));
   const ownCheck = () => (opts.verifyRed ? { ok: false, exitCode: 1, timedOut: false, output: "1 test failed in the gate's own check" } : { ok: true, exitCode: 0, timedOut: false, output: "ok" });
   const queue = opts.queue ? playQueue(built.checks, reg.runnerId, ownCheck, opts.holdVerify ? held : undefined) : null;
+  // BOS-4239: GitHub gets a merge copy only once its queued check has started. Without `queue` the tests end jobs by hand (or
+  // never), so this plays the dispatcher taking each queued job (running, never ended); `takes: false` leaves them queued.
+  let taking = !opts.queue && opts.takes !== false;
+  const taker = (async () => {
+    while (taking) {
+      await db.update(checkJobs).set({ state: "running", startedAt: new Date() }).where(eq(checkJobs.state, "queued")).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  })();
   built.runners.connect(
     reg.runnerId,
     (c) => {
@@ -226,7 +235,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
   const merges = () => sent.filter((c): c is Extract<RunnerCommand, { type: "workspace.merge" }> => c.type === "workspace.merge").map((c) => c.phase ?? "plain");
   const events = async () => (await db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, ticket.id))).filter((e) => e.kind === "merge_ci").map((e) => e.summary);
   const release = () => held.splice(0).forEach((r) => r());
-  return { ...built, db, close: async () => (queue?.stop(), await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
+  return { ...built, db, close: async () => (queue?.stop(), (taking = false), await taker, await close()), req, company, worker, project, ticket, sent, gh, state, merges, events, release, held, lead };
 }
 
 describe("the sweep of leftover CI branches (BOS-1749)", () => {
@@ -799,12 +808,14 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(c.gh.state.cancels).toEqual([]);
       };
 
-      it("the new leader's CI push supersedes this copy's run: no check_ended, no retry, and the job is left queued for the leader", async () => {
+      it("the new leader's CI push supersedes this copy's run: no check_ended, no retry, and the job is left open for the leader", async () => {
         const c = (ctx = await setup());
         await serverMode(c);
         let handed = false;
         c.gh.state.ci = (sha) => (sha === MERGE ? (handed ? cancelledRun() : running()) : green());
         await approveThenHandOver(c, async () => {
+          // BOS-4239: this copy's run exists only once its check started and it pushed.
+          await vi.waitFor(() => expect(c.merges()).toContain("publish"), { timeout: 5_000 });
           c.gh.state.branchRuns = [
             { id: 10, head_sha: "9".repeat(40), created_at: "2026-11-16T10:05:00Z", status: "in_progress", conclusion: null },
             { id: 9, head_sha: MERGE, created_at: "2026-11-16T10:00:00Z", status: "completed", conclusion: "cancelled" },
@@ -812,7 +823,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           handed = true;
         });
         await leftNothing(c);
-        expect((await jobs(c)).map((j) => j.state)).toEqual(["queued"]);
+        // BOS-4239: the job had started (GitHub gets the copy only then); this copy leaves it running, never ends or cancels it.
+        expect((await jobs(c)).map((j) => j.state)).toEqual(["running"]);
         expect(c.gh.state.reruns).toEqual([]);
       });
 
@@ -1039,9 +1051,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       const refused = { ok: false, why: "main changed dependencies, build, CI or migration files", files: ["scripts/check-x.mjs"] };
 
       it("main changed an always-re-test file while the check waited: the one job takes the new merge before it starts, GitHub runs on it, and it lands with no rebuild", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE2, tree: TREE2, ms: 0 } }] }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE2, tree: TREE2, ms: 0 } }], takes: false }));
         await serverMode(c);
-        // The old merge's GitHub run never ends on its own; the new one passes.
+        // The old merge would never pass on GitHub; the new one passes.
         c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
         const res = approveAndWait(c.req, c.ticket.id);
         await vi.waitFor(async () => expect((await lineEvents(c)).map((e) => e.event)).toContain("refreshed"), { timeout: 10_000 });
@@ -1051,13 +1063,15 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const js = await jobs(c);
         expect(js).toHaveLength(1);
         expect(js[0]).toMatchObject({ commit: MERGE2, tree: TREE2 });
-        // The refresh asked about the old merge; GitHub got the new commit, after the old CI branch was deleted.
+        // The refresh asked about the old merge; GitHub got only the new commit (BOS-4239: nothing is pushed while the check
+        // waits for a slot, so the old merge, refreshed before it started, cost no push and no run to cancel; before BOS-4239
+        // this was "publish e", "unpublish", "publish d" and a cancelled run 9).
         const cmds = mergeCmds(c);
         expect(cmds.filter((m) => m.phase === "prepare")[1]).toMatchObject({ carryFrom: { commit: MERGE, tree: TREE } });
         const steps = cmds.filter((m) => m.phase !== "prepare").map((m) => (m.phase === "publish" ? `publish ${m.commit!.slice(0, 1)}` : m.phase));
-        expect(steps).toEqual(["publish e", "unpublish", "publish d", "finish", "unpublish"]);
-        // BOS-2301: the old copy's run, still going, was cancelled rather than left to finish with nobody waiting.
-        expect(c.gh.state.cancels).toEqual([`${API}/actions/runs/9/cancel`]);
+        expect(steps).toEqual(["publish d", "finish", "unpublish"]);
+        expect(c.gh.reads.get(MERGE)).toBeUndefined();
+        expect(c.gh.state.cancels).toEqual([]);
         expect(cmds.find((m) => m.phase === "finish")).toMatchObject({ commit: MERGE2, tree: TREE2, carry: true });
         expect(c.gh.reads.get(MERGE2)).toBeGreaterThan(0);
         // Recorded as a refresh, never as a rebuild, and it earned no landing turn.
@@ -1068,7 +1082,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       });
 
       it("main moved but the pass could still be carried: nothing is moved or published again, and finish carries it", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: { ok: true } }) }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: { ok: true } }), takes: false }));
         await serverMode(c);
         let done = false;
         c.gh.state.ci = (sha) => (sha === MERGE && !done ? running() : green());
@@ -1086,20 +1100,20 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       });
 
       it("the owner's merge_retarget switch off: no refresh is asked for (today's sequence)", async () => {
-        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }) }));
+        const c = (ctx = await setup({ features: REFRESH, prepares: preparesThen({ carry: refused }), takes: false }));
         await serverMode(c);
         // BOS-1900: turned off the way the owner does it, with the Settings → Checks switch's route.
         expect((await c.req("PUT", "/api/settings/merge-carry", { refresh: false })).json()).toMatchObject({ refresh: false });
-        let done = false;
-        c.gh.state.ci = (sha) => (sha === MERGE && !done ? running() : green());
+        c.gh.state.ci = () => green();
         const res = approveAndWait(c.req, c.ticket.id);
         await vi.waitFor(async () => expect(await jobs(c)).toHaveLength(1), { timeout: 5_000 });
-        // Many refresh intervals pass with the job queued.
-        await vi.waitFor(() => expect(c.gh.reads.get(MERGE) ?? 0).toBeGreaterThan(5), { timeout: 5_000 });
-        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare", "publish"]);
-        done = true;
+        // Many refresh intervals (20 ms here) pass with the job queued: watch for a refresh prepare, which must never come.
+        for (let i = 0; i < 25 && mergeCmds(c).length === 1; i++) await new Promise((r) => setTimeout(r, 20));
+        // BOS-4239: nor is anything pushed to GitHub while the check waits for a slot.
+        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare"]);
         await finishJob(c, { state: "passed", exitCode: 0 });
         expect((await res).json()).toMatchObject({ outcome: "merged" });
+        expect(mergeCmds(c).map((m) => m.phase)).toEqual(["prepare", "publish", "finish", "unpublish"]);
       });
     });
 
@@ -1856,8 +1870,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         expect(await retryRows(c)).toEqual([]);
         expect(await authorWake(c)).toBeUndefined();
         expect((await c.state()).systemState).toBe("review");
-        // Not cancelled: the server now in charge reuses it for the same commit and tree.
-        expect((await c.db.select().from(checkJobs).where(eq(checkJobs.id, rerun.id)))[0]!.state).toBe("queued");
+        // Not cancelled: the server now in charge reuses it for the same commit and tree. (The fake dispatcher may have
+        // started it meanwhile, BOS-4239; either way it is still open.)
+        expect(["queued", "running"]).toContain((await c.db.select().from(checkJobs).where(eq(checkJobs.id, rerun.id)))[0]!.state);
       });
 
       // BOS-2082: BOS-2066's docs-only merge (run 44731483832): the web-browser step took 698 s against 209 to 343 s that
