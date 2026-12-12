@@ -256,6 +256,23 @@ readable_problem() { # checkout folder: prints nothing when all is readable, els
 # BOS-3200: bash's own clock (the same UTC text `date -u` printed), so no program is started per call.
 now() { TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T\n' -1; }
 log() { ((DRY)) || printf '%s %s\n' "$(now)" "$*" >>"$LOG"; printf '%s\n' "$*"; }
+# BOS-4101: a size limit for the files this deployer only ever added to (history.jsonl, staging-history.jsonl, state/phone-login.log).
+# Past BOSSMAN_HISTORY_MAX_BYTES (default 5 MB, about 10,000 updates) the file is cut to its newest half, from a whole line, and the cut is
+# logged. A size limit and not an age one: the replay checks below ("this request was already handled") read these files, so the newest
+# entries must stay however old they are. Best effort: a failed cut leaves the file as it was and never stops the run.
+cap_file() { # file
+  local f=$1 max=${BOSSMAN_HISTORY_MAX_BYTES:-5242880} size
+  ((DRY)) && return 0
+  [[ $max =~ ^[0-9]{1,12}$ ]] || max=5242880
+  size="$(stat -c %s "$f" 2>/dev/null)" || return 0
+  [[ $size =~ ^[0-9]+$ ]] && ((size > max)) || return 0
+  if tail -c "$((max / 2))" "$f" | tail -n +2 >"$f.tmp" && chmod --reference="$f" "$f.tmp" && mv "$f.tmp" "$f"; then
+    # Into the log only, not the screen: callers may be reading this script's output.
+    printf '%s %s\n' "$(now)" "$(basename "$f") passed its limit of $max bytes ($size bytes): kept its newest $(stat -c %s "$f") bytes." >>"$LOG"
+  else
+    rm -f "$f.tmp"
+  fi
+}
 # BOS-3200: the value of KEY in the checkout's .env, as `grep -s '^KEY=' | tail -n 1 | cut -d= -f2-` gave it (the last
 # such line, everything after its first "="), read in bash so a tick starts no program for it. Empty when absent.
 env_file_value() { # key
@@ -378,7 +395,7 @@ write_status() { # result message [backup]
   json id="$REQ_ID" target="$TARGET" result="$1" message="$2" from_commit="$FROM" to_commit="$COMMIT" started="$STARTED" ended="$ended" at="${ended:-$STARTED}" backup="${3:-}" soak_seconds="$soak" ${REQ_KV[@]+"${REQ_KV[@]}"} ${HEALTH_KV[@]+"${HEALTH_KV[@]}"} >"$OUTBOX/$out.tmp"
   chmod 644 "$OUTBOX/$out.tmp"
   mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
-  [[ $1 == running ]] || cat "$OUTBOX/$out" >>"$OUTBOX/history.jsonl"
+  [[ $1 == running ]] || { cat "$OUTBOX/$out" >>"$OUTBOX/history.jsonl"; cap_file "$OUTBOX/history.jsonl"; }
 }
 
 post_webhook() { # result message
@@ -2416,7 +2433,7 @@ write_staging_status() { # result message
   json id="$S_ID" target=staging result="$1" message="$2" to_commit="$S_COMMIT" started="$S_STARTED" ended="$ended" at="${ended:-$S_STARTED}" ${S_KV[@]+"${S_KV[@]}"} >"$OUTBOX/$out.tmp"
   chmod 644 "$OUTBOX/$out.tmp"
   mv "$OUTBOX/$out.tmp" "$OUTBOX/$out"
-  [[ -z $ended ]] || cat "$OUTBOX/$out" >>"$OUTBOX/staging-history.jsonl"
+  [[ -z $ended ]] || { cat "$OUTBOX/$out" >>"$OUTBOX/staging-history.jsonl"; cap_file "$OUTBOX/staging-history.jsonl"; }
 }
 # The last 30 lines this staging run added to the deployer log (from byte offset $1), short lines, secrets blanked, at most
 # 2500 characters, so a failed run's reason is readable from the staging record without opening the host.
@@ -2567,6 +2584,7 @@ phone_result() { # id result message [sealed]: the answer the server polls for. 
   json id="$1" result="$2" message="$3" sealed="${4:-}" at="$(now)" >"$OUTBOX/phone-login.json.tmp"
   chmod 644 "$OUTBOX/phone-login.json.tmp"; mv "$OUTBOX/phone-login.json.tmp" "$OUTBOX/phone-login.json"
   printf '%s %s %s %s\n' "$(now)" "$1" "$2" "${PL_USER:--}" >>"$STATE/phone-login.log" # history: no secret
+  cap_file "$STATE/phone-login.log"
   log "Phone login $2 (request $1, user ${PL_USER:--})."
 }
 ntfy_exec() { # container-id args...: a fixed ntfy command in the container; a NTFY_PASSWORD set by the caller is passed on through the environment

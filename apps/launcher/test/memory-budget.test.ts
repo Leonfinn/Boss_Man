@@ -3,6 +3,7 @@
 // BOS-4106: a runner's limit is a ceiling, not a booking. On 10 Dec 2026 counting every other runner at its full limit held the one
 // busy runner to 6.25 GB beside four idle runners using 0.1 GB each, and 51 of its programs were stopped in 19 minutes.
 import { describe, expect, it } from "vitest";
+import { parseCompanies } from "../src/launcher.js";
 import { containerSpec, hostReserveBytes, NETGUARD_MEMORY_BYTES, PEER_IDLE_BYTES, planCompany, planMemory, SIZE_STEP_BYTES, withActual, type HostContainer, type LauncherConfig } from "../src/spec.js";
 
 const GIB = 1024 ** 3;
@@ -256,5 +257,58 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(spec.Env.some((e) => e.startsWith("BOSSMAN_CHECK_SLOTS="))).toBe(false);
     expect(spec.Env).toContain(`BOSSMAN_AGENT_MEMORY=${6 * GIB}`);
     expect(sum(sizes)).toBe(15.5 * GIB + 16 * GIB);
+  });
+});
+
+describe("a company slugged \"constructor\" (BOS-4089)", () => {
+  // SLUG allows "constructor", which a plain object-key read finds on Object.prototype: the company was sized from a built-in
+  // function (no agents, no checks flag) instead of its own entry, or, with no entry, read as one.
+  it("is sized from its own entry, like any other slug", () => {
+    const cfg = { ...pushed, companies: { constructor: { agents: 1, checks: false }, other: { agents: 1, checks: false } }, hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "constructor")).toEqual(planCompany(cfg, "other"));
+    expect(planCompany(cfg, "constructor").agents).toBe(1);
+    const { sizes } = planMemory(cfg, ["constructor", "other"], []);
+    expect(sizes.constructor).toEqual(sizes.other);
+  });
+
+  it("with no entry of its own, falls back to the instance-wide plan, as any slug missing from the list does", () => {
+    const cfg = { ...pushed, companies: { other: { agents: 1, checks: false } }, hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "constructor")).toEqual(planCompany(cfg, "missing"));
+    expect(planCompany(cfg, "constructor").agents).toBe(17);
+  });
+
+  // The same plan under another name: "constructor" must come out exactly as "other" does, when it is cut to fit as well.
+  const asSlug = (slug: string) => {
+    const cfg = { ...pushed, companies: { ...companies, [slug]: { agents: 30, checks: true } }, hostMemoryBytes: 24 * GIB };
+    return planMemory(cfg, ["big", slug], others);
+  };
+
+  it("is cut to fit from its own entry", () => {
+    const named = asSlug("constructor");
+    const plain = asSlug("other");
+    expect(plain.budget!.scaled).toBe(true);
+    expect(named.budget).toEqual(plain.budget);
+    expect(named.sizes.constructor).toEqual(plain.sizes.other);
+  });
+
+  it("is read as its own limit in `over` when only the plan lists it", () => {
+    // With a plain read, actual["constructor"] was Object.prototype's function: its limit read NaN and every cap beside it NaN,
+    // so a running runner far over its cap never put the machine over.
+    const over = (slug: string, bigBytes: number) => {
+      const { budget, sizes } = asSlug(slug);
+      return withActual(budget!, sizes, { big: bigBytes }).over;
+    };
+    expect(over("other", 60 * GIB)).toBe(true);
+    expect(over("constructor", 60 * GIB)).toBe(true);
+    expect(over("constructor", 1 * GIB)).toBe(over("other", 1 * GIB));
+  });
+
+  it("\"__proto__\" can't be a company, and a read of it falls back like any missing slug", () => {
+    // SLUG allows no underscore, so the server's companies list is refused before `out[slug]` could set a prototype.
+    expect(() => parseCompanies(JSON.parse('{"__proto__": {"agents": 1, "checks": false}}'))).toThrow(/companies\.__proto__ must be/);
+    // Even an own "__proto__" key (as JSON.parse makes one) is never read as a company's entry by name.
+    const cfg = { ...pushed, companies: JSON.parse('{"__proto__": {"agents": 1, "checks": false}, "other": {"agents": 1, "checks": false}}'), hostMemoryBytes: 64 * GIB };
+    expect(planCompany(cfg, "toString")).toEqual(planCompany(cfg, "missing"));
+    expect(planCompany(cfg, "hasOwnProperty").agents).toBe(17);
   });
 });

@@ -202,6 +202,20 @@ export function autoWrapDue(chain: UpdateChain, now: Date, opts: { offFor: strin
 }
 
 /**
+ * BOS-3963: the owner's wrap-up was pressed for a server update before it went live (the Updates box offers it while the
+ * update waits for a quiet machine), and a runner update is queued behind its trial. Once the server is live the owner's
+ * ask has done its job, so the wrap-up becomes Boss Man's own for the runner update (autoWrapDue's record): agent runs start
+ * again at go-live and are asked to finish only near the trial's end. Before this, stepTie kept the owner's hold on for the
+ * runner step, and agents sat idle through the whole trial (BOS-3962: 21 of 32 updates, 30 Nov to 7 Dec).
+ * A wrap-up pressed once the server was already live (`joinedLive`) was pressed for the trial itself, and stays the owner's.
+ */
+export function handsOverAtGoLive(tie: WrapTie | undefined, has: { auto?: AutoWrap; ownerPressedAt?: string }): boolean {
+  const s = tie?.server;
+  const r = tie?.runner;
+  return !has.auto && !has.ownerPressedAt && !!s && !s.joinedLive && !!s.liveAt && !!r && r.stage === "queued" && !r.buildingSince;
+}
+
+/**
  * BOS-2786: Boss Man's own wrap-up gives up when its runner update is still only queued `graceMin` after the trial's end
  * (something else holds the press back). Once the host is building it, the build's own limit applies instead.
  */

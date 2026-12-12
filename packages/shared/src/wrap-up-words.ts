@@ -53,7 +53,11 @@ export const WRAP_CANCEL_WORDS = "Settings → Server and runner → Updates";
 export const wrapTextWords = (t: WrapText): string => (typeof t === "string" ? t : t.text);
 
 const runsWord = (n: number) => `${n} ${n === 1 ? "run" : "runs"}`;
-const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
+/** BOS-4091: "1 check (BOS-4073)": the tickets of the checks still running, when they are known (at most 3 named). */
+const checksWord = (n: number, tickets: readonly (string | null)[] = []) => {
+  const named = [...new Set(tickets.filter((t): t is string => !!t))];
+  return `${n} ${n === 1 ? "check" : "checks"}${named.length ? ` (${named.slice(0, 3).join(", ")}${named.length > 3 ? ` and ${named.length - 3} more` : ""})` : ""}`;
+};
 
 /**
  * The words for a wrap-up that is on, in every state (RCA-011 table rows A–I, and BOS-2786's row J). `runs` is how many
@@ -61,12 +65,13 @@ const checksWord = (n: number) => `${n} ${n === 1 ? "check" : "checks"}`;
  * instant as a clock time; `now` (ms) says whether Boss Man's ask to agents is still to come. "No update was waiting"
  * appears only when nothing is tied.
  */
-export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now()): WrapWordsView {
+export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => string, checks = 0, now: number = Date.now(), checkTickets: readonly (string | null)[] = []): WrapWordsView {
   const s = v.server ?? null;
   const r = v.runner ?? null;
   const server = s ? `the server update${s.approvedAt ? ` you approved at ${at(s.approvedAt)}` : ""}` : "";
-  const left = [...(runs > 0 ? [runsWord(runs)] : []), ...(checks > 0 ? [checksWord(checks)] : [])].join(" and ");
-  const finishing = runs > 0 ? `${runs} ${runs === 1 ? "agent is" : "agents are"} still finishing the step ${runs === 1 ? "it is" : "they are"} on.${checks > 0 ? ` ${checksWord(checks)} still running.` : ""}` : checks > 0 ? `Every agent has finished; ${checksWord(checks)} still running.` : "Every agent has finished.";
+  const checksNamed = checks > 0 ? checksWord(checks, checkTickets) : "";
+  const left = [...(runs > 0 ? [runsWord(runs)] : []), ...(checks > 0 ? [checksNamed] : [])].join(" and ");
+  const finishing = runs > 0 ? `${runs} ${runs === 1 ? "agent is" : "agents are"} still finishing the step ${runs === 1 ? "it is" : "they are"} on.${checks > 0 ? ` ${checksNamed} still running.` : ""}` : checks > 0 ? `Every agent has finished; ${checksNamed} still running.` : "Every agent has finished.";
   const waitingRuns = left ? ` Waiting for ${left} to finish.` : "";
   const out = (lead: string, lift: string): WrapWordsView => ({ banner: `${lead} ${lift}${waitingRuns}`, say: `${lead} ${finishing}`, more: lift });
 
@@ -75,8 +80,14 @@ export function wrapUpWords(v: WrapTieView, runs: number, at: (iso: string) => s
     const startsAt = r.startsAt ?? s?.trialEndsAt ?? null;
     const when = startsAt ? ` for ${at(startsAt)}` : "";
     const trial = s ? ", when the server update's trial ends" : "";
-    const tell = v.tellAt ? (Date.parse(v.tellAt) > now ? ` and asks agents to finish at ${at(v.tellAt)}` : ` and asked agents to finish at ${at(v.tellAt)}`) : "";
-    return out(`Runner update queued${when}${trial}. Boss Man is holding new work and checks since ${at(v.since)}${tell}.`, "It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.");
+    const lift = "It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.";
+    // BOS-3963: before tellAt only checks are held; agents keep working (they are not "finishing") until then.
+    if (v.tellAt && Date.parse(v.tellAt) > now) {
+      const lead = `Runner update queued${when}${trial}. Boss Man is holding new checks since ${at(v.since)}; agents keep working until ${at(v.tellAt)}, when it asks them to finish.`;
+      const checksLeft = checks > 0 ? ` ${checksWord(checks)} still running.` : "";
+      return { banner: `${lead} ${lift}${checksLeft}`, say: `${lead}${checksLeft}`, more: lift };
+    }
+    return out(`Runner update queued${when}${trial}. Boss Man is holding new work and checks since ${at(v.since)}${v.tellAt ? ` and asked agents to finish at ${at(v.tellAt)}` : ""}.`, lift);
   }
 
   // A: tied to nothing. The only state that says no update was waiting, and it has no update line beside it.
