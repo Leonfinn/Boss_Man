@@ -187,7 +187,7 @@ export function mergeLineHealth(view: HealthInput, opts: HealthOpts): MergeLineH
       state: "stuck",
       cause: "empty_seat",
       title: `A merge slot has been empty for ${waitedText(Math.round((nowMs - opts.emptySeatSince) / 60_000))}`,
-      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a place sits unused`,
+      reason: `${figureText("mergeQueue.forBossMan", mergeable.length)} while a merge slot sits unused (a merge slot is one of the merges Boss Man can run at once)`,
       fix: "The CEO sends back or moves the ticket that is in the way, so the place fills.",
       others: mergeable.length - 1,
     };

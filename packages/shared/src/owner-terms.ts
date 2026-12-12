@@ -190,6 +190,14 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bslots?\b/i,
   },
   {
+    // BOS-4118: one of the merges Boss Man can run at once, in the merge queue and its stuck banner.
+    id: "merge-slot",
+    term: "Merge slot",
+    meaning: "One of the merges Boss Man can run at once. When every merge slot is taken, approved work waits in the merge queue until one frees.",
+    pattern: /\bmerge slots?\b/i,
+    glossary: { guide: "Reviews and the merge queue", path: "/guides/reviews-and-merge-queue#the-merge-queue" },
+  },
+  {
     // BOS-3649: the program an agent runs in (Claude Code, Codex, OpenCode), on the Skills page as "Agent program".
     id: "harness",
     term: "Harness",

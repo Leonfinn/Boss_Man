@@ -136,7 +136,7 @@ describe("mergeLineHealth", () => {
     const base = input({ waiting: [row({ minutes: 20, stuck: false })], recent: [merged(5, 1)] });
     const line = mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 }) as { title: string; reason: string; fix: string };
     expect(line.title).toMatch(/^A merge slot has been empty for /);
-    expect(line.reason).toMatch(/while a place sits unused$/);
+    expect(line.reason).toMatch(/while a merge slot sits unused \(a merge slot is one of the merges Boss Man can run at once\)$/);
     expect(line.fix).toBe("The CEO sends back or moves the ticket that is in the way, so the place fills.");
   });
 

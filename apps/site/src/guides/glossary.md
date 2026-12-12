@@ -93,6 +93,7 @@ A term marked **[code only]** comes up only in companies whose agents write code
 - **Master key**: The file `master.key`, which encrypts every secret Boss Man stores. On an image install it is in the Docker volume `boss-man_config` ([Updating and backups](/guides/updates-and-backups#copy-the-two-keys)); on a build-from-source install it is `secrets/master.key` ([Updating and backups](/guides/updates-and-backups#keep-the-master-key-safe)). Keep a copy off the machine, because a backup without it cannot restore your secrets.
 - **Merge**: Finished, approved code joining the main version of the project. **[code only]** ([Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue))
 - **Merge queue**: The line of finished code waiting to join the project, shown under **Merge queue** in the sidebar. Work that waits on you is listed first, under **Needs you**. **[code only]** ([Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue))
+- **Merge slot**: One of the merges Boss Man can run at once. When every merge slot is taken, approved work waits in the merge queue until one frees. ([Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue))
 - **Model**: The AI model an agent uses, chosen from the **Model** list. **Default** uses the agent program's own default. ([Agents and models](/guides/agents-and-models#choose-a-model))
 
 ## N
