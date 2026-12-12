@@ -507,13 +507,14 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
           tail = ` Boss Man ${ref.did ?? "started it itself"} at ${hhmm(new Date(ref.acted))}, and ${rule.graceMin ?? 5} minutes later it still has not happened.`;
         }
       }
-      // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
-      // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
-      if (await capped(row.companyId, t)) continue;
       const key = (await rule.joinKey?.(db, r)) ?? rule.faultKey(r);
       // BOS-3714: a find that folds into an open card is found, not raised (1,164 "raised" wake-held-long on 2-5 Dec were
       // mostly folds into a few cards).
       const wasOpen = await openFault(row.companyId, key);
+      // Over the cap the row stays open (no metAt, no faultId) on purpose: stamping it would drop a real stall for good,
+      // while an open row is checked again each pass and raised once the hour's cap frees up (or closed if it is met by then).
+      // Folding into an already-open card creates no new fault, so it never checks or trips the hourly cap.
+      if (!wasOpen && (await capped(row.companyId, t))) continue;
       const card = await raiseFault({ companyId: row.companyId, kind, key, ticketId: kind === "blocker-done-not-moved" ? row.subject : ((await rule.ticketOf?.(db, r)) ?? null), evidence: (await rule.words(db, r, t)) + tail, fixerAgentId: await rule.fixer(db, r), blocksOwner: await rule.blocksOwner(db, r, t, ruleCtx(t)), clearWhen: rule.clearWhen(r), expectationId: row.id });
       await db.update(expectations).set({ faultId: card?.id ?? null, ...(card ? {} : { metAt: t }) }).where(eq(expectations.id, row.id));
       if (card && rule.afterRaise) await rule.afterRaise(db, r, card, t).catch((e) => deps.log?.(`stuck ledger: afterRaise ${kind}: ${e instanceof Error ? e.message : String(e)}`));
@@ -701,13 +702,23 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       const trendFaults = await trendUp(db, t, {
         raise: (f) => raiseFault(f),
         alreadyRaisedToday: async (companyId, key, since) => {
+          // A card that stayed open across midnight UTC folds via alertLadder.append (which updates context.lastAppendedAt,
+          // not createdAt), so check both to avoid re-folding on every minute's pass for the rest of the day.
           const [seen] = await db
             .select({ id: decisions.id })
             .from(decisions)
-            .where(and(eq(decisions.companyId, companyId), FAULT_KINDS_SQL, sql`${decisions.context}->'fault'->>'key' = ${key}`, gte(decisions.createdAt, since)))
+            .where(
+              and(
+                eq(decisions.companyId, companyId),
+                FAULT_KINDS_SQL,
+                sql`${decisions.context}->'fault'->>'key' = ${key}`,
+                or(gte(decisions.createdAt, since), sql`coalesce(${decisions.context}->>'lastAppendedAt', '') >= ${since.toISOString()}`),
+              ),
+            )
             .limit(1);
           return !!seen;
         },
+        openFault,
         capped,
         tally: (companyId, kind, at, add) => tally(db, companyId, kind, at, add),
       }).catch(() => 0);
