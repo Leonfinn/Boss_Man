@@ -1018,3 +1018,51 @@ describe("merge train: idle slots are counted once (BOS-4013)", () => {
     expect(tr.facts().emptySeatSince).toBeNull(); // held on purpose: not an empty-seat stall
   });
 });
+
+// BOS-4217: why a ticket waits for a place, told apart (every seat taken, the unproven cap keeping it out of a free one, the
+// seed after a restart, the fix for a red main holding the line), so a reading can tell a cap wait from an update or a restart.
+describe("merge train: why a ticket waits for a seat (BOS-4217)", () => {
+  it("every seat taken reads as the cap's own hold (slots full)", () => {
+    const tr = train(1);
+    tr.join("a", { priority: 1, place: 1 });
+    tr.join("b", { priority: 1, place: 2 });
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seated("b")).toBe(false);
+    expect(tr.waitWhy()).toBe("cap");
+  });
+
+  it("a free seat kept in by the unproven cap also reads as the cap", () => {
+    const spare = { v: 0 };
+    const tr = new MergeTrain({ seats: () => 3, now: () => 0, unprovenCap: () => 2, spare: () => spare.v });
+    // Two seated members unproven (preparing, no check yet) reach the cap with no idle slot; the third waits for a free one.
+    tr.join("a", { priority: 1, place: 1 });
+    tr.join("b", { priority: 1, place: 2 });
+    expect(tr.seated("a")).toBe(true);
+    expect(tr.seated("b")).toBe(true);
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(false);
+    expect(tr.waitWhy()).toBe("cap");
+  });
+
+  it("free seats and no cap holding reads as free", () => {
+    const tr = train(3);
+    expect(tr.waitWhy()).toBe("none");
+  });
+
+  it("the seed after a restart reads as seeding", () => {
+    const clock = { t: 0 };
+    const tr = new MergeTrain({ seats: () => 2, now: () => clock.t, unprovenCap: () => 2 });
+    tr.seedOrder(["a", "b"], 60_000);
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.waitWhy()).toBe("seeding");
+  });
+
+  it("the fix for a red main holding the line alone reads as fix", () => {
+    const tr = train(2);
+    tr.join("head", { priority: 1, place: 1 });
+    tr.join("fix", { priority: 0, place: 2 });
+    tr.join("waiter", { priority: 1, place: 3 });
+    expect(tr.fixFirst("fix")).toBe(true);
+    expect(tr.waitWhy()).toBe("fix");
+  });
+});

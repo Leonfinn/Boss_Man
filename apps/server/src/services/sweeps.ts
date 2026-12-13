@@ -50,7 +50,7 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince } from "./merge-line.js";
+import { checkPassedSince, clearRestarted, markRestarted, pruneRestartHolds } from "./merge-line.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
@@ -1033,6 +1033,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     // reset it. A ticket that left the list (landed, failed by another route) drops its clock.
     const listed = new Set(list.map((x) => x.id));
     for (const id of [...capClock.keys()]) if (!listed.has(id)) capClock.delete(id);
+    // BOS-4217: a restarted merge that left the approved list keeps no "interrupted" mark (it landed, or another pass has it).
+    for (const id of [...restartedFull.keys()]) if (!listed.has(id)) clearRestarted(db, id).catch(() => undefined);
     let started = 0;
     let waiting = 0;
     let capped = 0;
@@ -1092,11 +1094,15 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         continue;
       }
       capClock.delete(ticket.id);
+      // BOS-4217: it is no longer held by the cap, so a seat wait that follows is not "interrupted"; a full restart below sets the mark again.
+      clearRestarted(db, ticket.id).catch(() => undefined);
       started++;
       resumed.add(ticket.id);
       if (!live) {
         restarting++;
         restartedFull.set(ticket.id, startedAtMs);
+        // BOS-4217: a full restart (its check ran again) that has waited for a seat since; a seat wait now reads as "interrupted".
+        markRestarted(db, ticket.id).catch(() => undefined);
         holders.push(ticket.id);
       }
       await record(db, { companyId: ticket.companyId, ticketId: ticket.id, kind: "merge_check_lock_wait", summary: live ? "The server restarted, but this merge's check is still running, so the merge carries on with it. Nothing to do." : "The server restarted during this merge, so it was started again. Nothing to do." });
@@ -2306,6 +2312,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // While the update hold is on nothing can start, so an idle ticket is not forgotten work. A hold that can't be
       // read counts as on: the steps below start work, so they wait a pass rather than start during an update.
       const held = await step("update hold", async () => holdBlocksStarts(await getHold(db), t), true);
+      // BOS-4217: drop restart marks older than a day, so a merge that never finished leaves no "interrupted" reason behind.
+      await step("prune restart holds", () => pruneRestartHolds(db, t), undefined);
       // A review hold whose wait is over (BOS-808): the holding reviewer is asked once to re-check and release. BOS-2870:
       // first in the pass and guarded, so a later step that throws can't stop it (BOS-2713 and BOS-2692 sat ready and
       // unwoken for about a day); and a ready hold nobody released is asked about again after an hour, then raised as a

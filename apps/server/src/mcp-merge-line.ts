@@ -20,7 +20,7 @@ import { fail, text, type Scope } from "./mcp-common.js";
 export const MERGE_LINE_EXPORT_DEFAULT = 5000;
 export const MERGE_LINE_EXPORT_MAX = 20_000;
 /** with and files (BOS-1515): a train_clash row's clashing tickets (ids, space-separated) and files (comma-separated, capped). */
-export const MERGE_LINE_COLUMNS = ["ticket_id", "at", "event", "hold", "heldMs", "check", "passed", "by", "commit", "with", "files", "note", "action", "rebuilds", "reason"] as const;
+export const MERGE_LINE_COLUMNS = ["ticket_id", "at", "event", "hold", "why", "heldMs", "check", "passed", "by", "commit", "with", "files", "note", "action", "rebuilds", "reason"] as const;
 // BOS-1823: note = a hold_started's note (for hold "turn", names the ticket that has the landing turn); action = a landing_turn's
 // (taken, queued, ended, expired) or a train_clash's; rebuilds = a rebuilt's or landing_turn's count; reason = why a merge was
 // rebuilt (rebuilt rows) or failed (attempt_failed rows), or how a GitHub CI wait ended (ci_wait_ended rows, BOS-1871). An
@@ -83,6 +83,7 @@ export function exportRow(r: { ticketId: string | null; at: Date; detail: Record
     at: r.at.toISOString(),
     event: str(d.event),
     hold: str(d.hold),
+    why: d.event === "hold_started" ? [str(d.why), str(d.whyText)].filter(Boolean).join(": ") || null : null,
     heldMs: typeof d.heldMs === "number" ? d.heldMs : null,
     check: str(d.check),
     passed: typeof d.passed === "boolean" ? d.passed : null,

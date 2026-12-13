@@ -1516,6 +1516,21 @@ export const checkJobs = pgTable(
 );
 
 /**
+ * BOS-4217: a merge restarted after a server takeover that has not passed its check yet, so the restart cap can still hold it.
+ * Kept in the database, not memory, so a landing that waits for a place can say "interrupted" (the server restarted during its
+ * merge) even when the row it reads was written by another copy or after the waiting process restarted. Deleted when its check
+ * passes or it is not a live restart any more, and pruned by age.
+ */
+export const mergeRestartHolds = pgTable(
+  "merge_restart_holds",
+  {
+    ticketId: uuid("ticket_id").primaryKey().references(() => tickets.id, { onDelete: "cascade" }),
+    since: timestamp("since", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("merge_restart_holds_since_idx").on(t.since)],
+);
+
+/**
  * The whole log of a failed check job (BOS-1228), cut to FULL_LOG_MAX and redacted before it is stored. Kept apart from
  * check_jobs so the queue rows stay small; deleted after FULL_LOG_RETENTION_DAYS (the check sweep) or with the job.
  */

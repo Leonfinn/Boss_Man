@@ -12,11 +12,12 @@ import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
-import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
-import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
+import { lastLandingAt, lineEvent, markRestarted, restartedSinceStart, TRAIN_CLASH_FILES, type SeatWaitWhy } from "./merge-line.js";
+import { mainGen, setTrainSpare, trainFor, trainView, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
 import { mergeHolds } from "./review-holds.js";
+import { getHold, holdBlocksStarts } from "./maintenance.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -772,6 +773,30 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       return clashOnMain(t, defaultBranch);
     };
     try {
+      /**
+       * BOS-4217: why this ticket waits for a place, worked out from live state when the hold starts, so the next reading can
+       * tell a full line from an update hold or a restart. The train's own answer first (every seat taken, or the unproven cap
+       * keeping it out of a free one); then the reasons that hold the line itself. Read only here, so a failed lookup can't
+       * stop the landing.
+       */
+      const seatWaitReason = async (): Promise<{ why: SeatWaitWhy; whyText?: string }> => {
+        const view = trainView(t.projectId);
+        const w = view?.waitingWhy(ticketId) ?? null;
+        if (w === "cap" && capacity > 0) {
+          // The train keeps it out because it is at its unproven cap while every check slot is busy: say so, as BOS-4014's
+          // reading could not tell that from slots that looked free.
+          const spare = await queue.spareSlots(t.companyId, capacity).catch(() => 0);
+          if (spare < 1) return { why: "check_slots_full" };
+        }
+        const hold = await getHold(db).catch(() => null);
+        if (hold && hold.kind !== "wrapup" && holdBlocksStarts(hold, new Date(), "checks")) return { why: "update_hold", whyText: hold.reason || undefined };
+        if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted" };
+        if (!(await queue.train())) return { why: "queue_off" };
+        if (w === "fix") return { why: "other", whyText: "the fix for a broken main is landing first" };
+        if (w === "seeding") return { why: "other", whyText: "seats are held for the merges that were in line before the server restarted" };
+        if (w === "cap") return { why: "slots_full" };
+        return { why: "other", whyText: "the merge line had not seated it yet" };
+      };
       seat: for (;;) {
         // BOS-3983: back at the seat wait, this landing holds no check or GitHub run on the broken main any more (the round
         // cancelled the one, `finally` halted the other), so the fix_first mark is dropped and its next seat prepares as usual.
@@ -783,7 +808,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         while (!train.seated(ticketId)) {
           if (!held) {
             held = true;
-            await lineEvent(db, t, { event: "hold_started", hold: "train", note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
+            const seatWhy = await seatWaitReason();
+            await lineEvent(db, t, { event: "hold_started", hold: "train", ...seatWhy, note: headOnly ? "waiting to land on main alone, after the merge train ahead" : "waiting for a place in the merge train" });
           }
           await pause();
           await refreshSpare();
