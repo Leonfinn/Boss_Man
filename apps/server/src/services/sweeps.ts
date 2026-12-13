@@ -301,6 +301,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         if (!b || b.t.systemState === "done") continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
+        // BOS-4249: a link "until merged" is satisfied once the blocker's merge commit is on main (BOS-989), so a merged,
+        // watching blocker cannot stall it. BOS-4056 left these rows behind when it released them, so without this a blocker
+        // watching its own after-merge work raised a false stale-blocker card on the next sweep. BOS-3862's after-merge check
+        // is the exception: once its build merges the check should run, so it is still watched.
+        if (dep.until === "merged" && b.t.mergeCommit && blocked.checksTicketId !== b.t.id) continue;
         // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
         if (watchHolds(b.t, blocked, dep.until, ownCheckOpen.has(b.t.id))) {
           release.push(dep.id);

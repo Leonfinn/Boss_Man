@@ -620,6 +620,22 @@ describe("stale blockers (R21)", () => {
     expect(link!.until).toBe("done"); // a real stall keeps its link
   });
 
+  it("raises no card for a merged, watching blocker on an until-merged link, which BOS-4056 leaves behind (BOS-4249)", async () => {
+    ctx = await setup();
+    // BOS-4056 releases an until-done link to "merged" once the blocker merges, but keeps the ticket_dependencies row.
+    // A merged, watching blocker is idle on its last activity, so it must not then read as a stall to the freed tickets.
+    const domain = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
+    await ctx.db.update(tickets).set({ systemState: "watching", mergeCommit: "a".repeat(40) }).where(eq(tickets.id, domain.id));
+    const waiting = [
+      await ctx.ticket({ title: "Set up TLS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+      await ctx.ticket({ title: "Point DNS", state: "blocked", assigneeAgentId: ctx.worker.id }),
+    ];
+    for (const w of waiting) await ctx.req("POST", `/api/tickets/${w.id}/dependencies`, { ticketId: domain.id, until: "merged" });
+    ctx.advance(25 * HOUR);
+
+    expect((await ctx.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+  });
+
   it("raises exactly one card naming every ticket held by one genuinely stale blocker (BOS-4056)", async () => {
     ctx = await setup();
     const blocker = await ctx.ticket({ title: "Buy domain", assigneeAgentId: ctx.ceo.id });
