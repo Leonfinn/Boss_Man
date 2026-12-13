@@ -260,7 +260,7 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
         // ticket and withdraw open shared-gate-fault cards for this project before releasing the remaining held tickets.
         if (opts?.gateFaultProbe) await endHolds(db, ticketId, "Boss Man").catch(() => undefined);
         if (lineRow) {
-          await clearProjectGateFaults(db, lineRow.companyId, lineRow.projectId, "A merge push succeeded, so the git host is accepting pushes again.", ctx.now()).catch(() => undefined);
+          await clearProjectGateFaults(db, lineRow.companyId, lineRow.projectId, "A merge push succeeded, so the git host is accepting pushes again.", ctx.now?.() ?? new Date()).catch(() => undefined);
           // BOS-1515 (B2): main moved, so tickets waiting in this project's merge train try a merge on main again.
           mainMoved(lineRow.projectId);
         }
@@ -337,7 +337,7 @@ export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, r
     // BOS-4262: a gate fault no branch caused (refused push to the git host, runner disk/memory fault) stops the merge
     // queue once under one shared-fault card instead of raising a per-ticket merge-stuck card. Record the attempt_failed
     // row without feeding merge-failures so repeated probes never raise a second card on top of the shared-gate-fault card.
-    const gateHeld = await ctx.holdForGateFault(ticketId, err.message);
+    const gateHeld = ctx.holdForGateFault ? await ctx.holdForGateFault(ticketId, err.message) : null;
     if (gateHeld) {
       if (lineRow) await recordFailedAttempt(db, {}, lineRow, "gate_fault", undefined, err.message);
       throw gateHeld;
@@ -395,7 +395,7 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
   // BOS-4262: probe any open shared-gate-fault card that is due, using only the oldest eligible held ticket so the
   // merge queue resumes automatically once pushes succeed again with no owner step.
   if (!ticketId) {
-    const probes = await dueGateFaultProbes(db, now());
+    const probes = await dueGateFaultProbes(db, now?.() ?? new Date());
     for (const p of probes) {
       for (const id of p.ticketIds) {
         if (landings.get(id)?.state === "running" && !(await landingStale(id))) break;

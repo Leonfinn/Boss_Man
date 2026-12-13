@@ -22,7 +22,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
-import { clearProjectGateFaults, GATE_PUSH_OK_KIND } from "./gate-fault-hold.js";
+import { clearProjectGateFaults, GATE_PUSH_OK_KIND, openProjectGateFault } from "./gate-fault-hold.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
 
@@ -86,12 +86,13 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         passedTrees: ciPassedTrees,
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
         publish: async (commit) => {
-          await refuseIfHeld(ticketId, opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined);
+          const openFault = await openProjectGateFault(db, t.companyId, t.projectId);
+          if (openFault && openFault.id !== opts?.gateFaultProbe) await refuseIfHeld(ticketId);
           const scanList = await scanListWarning.forScan();
           ciPushed = true;
           const res = await ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
           if (res.status === "published") {
-            const at = now();
+            const at = now?.() ?? new Date();
             await record(db, { companyId: t.companyId, ticketId, kind: GATE_PUSH_OK_KIND, summary: "Published merge commit for GitHub CI.", detail: { projectId: t.projectId }, at }).catch(() => undefined);
             const cleared = await clearProjectGateFaults(db, t.companyId, t.projectId, "A CI push succeeded, so the git host is accepting pushes again.", at).catch(() => 0);
             if (cleared > 0) void this.releaseHolds().catch(() => undefined);
