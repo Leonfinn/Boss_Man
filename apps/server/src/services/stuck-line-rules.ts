@@ -20,6 +20,7 @@ import { CI_WAIT_CEILING_MS } from "./ci-wait-budget.js";
 import type { ExpectRow, ExpectRule } from "./stuck-ledger.js";
 import { infraEngineer } from "./stuck-fixers.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
+import { GATE_PUSH_OK_KIND } from "./gate-fault-hold.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
@@ -33,6 +34,7 @@ export const LINE_KINDS = [
   "queue-growing",
   "quick-check-overdue",
   "shared-check-failure",
+  "shared-gate-fault",
   "main-red",
   "merge-failures",
   "merge-line-stalled",
@@ -449,6 +451,18 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     fallback: "The same check failure is on several tickets.",
   }),
 
+  // BOS-4262: a gate fault no branch caused (refused push to the git host, or runner machine fault) stops the merge queue
+  // after the first failure under one shared-fault card instead of raising one card per ticket. Push refusals start directly
+  // with the owner (toOwner: true); runner machine faults start with the infra engineer and can climb to the owner.
+  "shared-gate-fault": eventRule({
+    actByMin: 60,
+    fixer: "infra",
+    key: (row, ref) => str(ref.key) ?? `shared-gate-fault:${row.subject}`,
+    clearWhen: (row, ref) => ({ kind: "gateFaultCleared", companyId: row.companyId, projectId: str(ref.projectId) ?? row.subject, key: str(ref.key) ?? `shared-gate-fault:${row.subject}` }),
+    owner: async () => true,
+    fallback: "The merge queue is paused because a gate fault stopped pushes to the git host.",
+  }),
+
   // Item 7: the project's main failed its own check. Never raised from a branch's failure.
   "main-red": eventRule({
     actByMin: 30,
@@ -511,9 +525,9 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
 /** The checks a ClearWhen of the line kinds makes (alert-clearing.ts calls this for each of its new shapes). */
 export async function lineClearReason(
   db: Db,
-  c: Extract<ClearWhen, { kind: "checkFailureQuiet" | "mergeStallGone" | "checkJobTaken" | "mainGreen" | "queueGrowthOver" | "quickChecksWithinCeiling" }>,
+  c: Extract<ClearWhen, { kind: "checkFailureQuiet" | "mergeStallGone" | "checkJobTaken" | "mainGreen" | "queueGrowthOver" | "quickChecksWithinCeiling" | "gateFaultCleared" }>,
   now: Date,
-  deps: { mergeStallStanding?: (projectId: string, cause: string) => boolean; updateWaits?: () => Promise<ActiveWait[]> },
+  deps: { mergeStallStanding?: (projectId: string, cause: string) => boolean; updateWaits?: () => Promise<ActiveWait[]>; cardCreatedAt?: Date },
 ): Promise<string | null> {
   switch (c.kind) {
     case "checkFailureQuiet": {
@@ -562,6 +576,22 @@ export async function lineClearReason(
         .where(and(eq(checkJobs.companyId, c.companyId), eq(checkJobs.state, "queued"), eq(checkJobs.kind, "pre_review"), lt(checkJobs.queuedAt, cutoff)))
         .limit(1);
       return over ? null : `no queued quick check has waited past ${QUICK_CEILING_MIN} minutes`;
+    }
+    case "gateFaultCleared": {
+      const since = deps.cardCreatedAt ?? new Date(0);
+      const [merged] = await db
+        .select({ id: activity.id })
+        .from(activity)
+        .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+        .where(and(eq(activity.companyId, c.companyId), eq(tickets.projectId, c.projectId), eq(activity.kind, MERGE_LINE_KIND), sql`${activity.detail}->>'event' = 'merged'`, gt(activity.at, since)))
+        .limit(1);
+      if (merged) return "a merge push succeeded, so the git host is accepting pushes again";
+      const [pushed] = await db
+        .select({ id: activity.id })
+        .from(activity)
+        .where(and(eq(activity.companyId, c.companyId), eq(activity.kind, GATE_PUSH_OK_KIND), sql`${activity.detail}->>'projectId' = ${c.projectId}`, gt(activity.at, since)))
+        .limit(1);
+      return pushed ? "a push to the git host succeeded, so the merge queue can resume" : null;
     }
   }
 }

@@ -370,10 +370,10 @@ async function tally(db: Db, companyId: string, kind: string, at: Date, add: Tal
     });
 }
 
-type FaultContext = { kind: ExpectKind | DetectorFaultKind | DetectorKind; key: string; expectationId?: string; tallied?: boolean };
+type FaultContext = { kind: ExpectKind | DetectorFaultKind | DetectorKind; key: string; expectationId?: string; tallied?: boolean; projectId?: string; category?: string; lastProbeAt?: string };
 
 /** The ledger's own fault shape (one deadline kind, or a detector's own: BOS-3345 adds why, about and toOwner for those). */
-export type LedgerFault = { companyId: string; kind: ExpectKind | DetectorKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen | ClearWhen[]; expectationId?: string; /** BOS-3345: the card's "why" line, where a detector keeps its own. */ why?: string; /** BOS-3345: agents the card is about. */ about?: string[]; /** BOS-3345: the card starts with the owner (a detector's own place for it), not with a fixer or the CEO. */ toOwner?: boolean };
+export type LedgerFault = { companyId: string; kind: ExpectKind | DetectorKind; key: string; ticketId: string | null; evidence: string; fixerAgentId: string | null; blocksOwner: boolean; clearWhen: ClearWhen | ClearWhen[]; expectationId?: string; /** BOS-3345: the card's "why" line, where a detector keeps its own. */ why?: string; /** BOS-3345: agents the card is about. */ about?: string[]; /** BOS-3345: the card starts with the owner (a detector's own place for it), not with a fixer or the CEO. */ toOwner?: boolean; /** BOS-4262: project scope for project-wide merge-queue faults (shared-gate-fault). */ projectId?: string; /** BOS-4262: fault category (push_refused | runner_infra). */ category?: string };
 /**
  * A detector that keeps its own alert kind (design 3.2, BOS-3249 build item 4): it keeps the text and options it already
  * had, but raises through the ledger's one writer so its cause's fault key folds and server_status "faults" sees it too.
@@ -446,7 +446,7 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       ...(f.about?.length ? { about: f.about } : {}),
       minutes: f.kind in EXPECT_RULES ? EXPECT_RULES[f.kind as ExpectKind].actByMin : DETECTOR_ACT_BY_MIN[f.kind as DetectorKind],
       clearWhen: [f.clearWhen].flat(),
-      context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}) } satisfies FaultContext },
+      context: { fault: { kind: f.kind, key: f.key, ...(f.expectationId ? { expectationId: f.expectationId } : {}), ...(f.projectId ? { projectId: f.projectId } : {}), ...(f.category ? { category: f.category } : {}) } satisfies FaultContext },
     });
   }
 
@@ -627,7 +627,10 @@ export function stuckLedger(db: Db, deps: LedgerDeps) {
       await tally(db, f.companyId, kind, t, { checked: 1, found: 1 });
       return null;
     }
-    const card = await raiseFault({ companyId: f.companyId, kind, key, ticketId: f.ticketId ?? (await rule.ticketOf?.(db, row)) ?? null, evidence: await rule.words(db, row), fixerAgentId: await rule.fixer(db, row), blocksOwner: await rule.blocksOwner(db, row, t, ruleCtx(t)), clearWhen: rule.clearWhen(row) });
+    const toOwner = f.ref.toOwner === true;
+    const projectId = typeof f.ref.projectId === "string" && f.ref.projectId ? f.ref.projectId : undefined;
+    const category = typeof f.ref.category === "string" && f.ref.category ? f.ref.category : undefined;
+    const card = await raiseFault({ companyId: f.companyId, kind, key, ticketId: f.ticketId ?? (await rule.ticketOf?.(db, row)) ?? null, evidence: await rule.words(db, row), fixerAgentId: await rule.fixer(db, row), blocksOwner: await rule.blocksOwner(db, row, t, ruleCtx(t)), clearWhen: rule.clearWhen(row), ...(toOwner ? { toOwner: true } : {}), ...(projectId ? { projectId } : {}), ...(category ? { category } : {}) });
     await tally(db, f.companyId, kind, t, { checked: 1, found: 1, raised: !open && card ? 1 : 0 });
     return card ?? open;
   }

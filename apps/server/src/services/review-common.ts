@@ -225,7 +225,8 @@ export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "em
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
 /** `adopt` (BOS-1371): a server that took charge picks up a merge whose check job is still live: skip "prepare" and wait on the job for this commit and tree; "finish" still pushes only if that exact tree is what the merge gives now. */
-export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string } };
+/** `gateFaultProbe` (BOS-4262): the open shared-gate-fault decision id this single probe landing is allowed to bypass while every other hold still applies. */
+export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string }; gateFaultProbe?: string };
 
 /**
  * A merge that can't start because the owner's sign-off card is still open (BOS-471): the ticket waits for

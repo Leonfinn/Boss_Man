@@ -84,7 +84,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // Nor past a reviewer's hold (BOS-808), an open card raised on the ticket (BOS-919) or a wait on another ticket
   // (BOS-1173); every merge path comes through here, so this fails them all closed and none runs a check it is
   // known to fail for a reason the branch didn't cause.
-  await refuseIfHeld(ticketId);
+  await refuseIfHeld(ticketId, opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined);
   // Nor past a sign-off that isn't recorded (BOS-503, DR-021): a lost card used to let the unmerged-approvals
   // retry and carried-work landing merge a high-risk ticket the owner never saw. Every path into a merge comes
   // through here, so this one check fails them all closed. A card that went missing is raised again.

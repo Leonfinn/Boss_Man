@@ -22,6 +22,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { ciFailureKey } from "./check-failure-key.js";
+import { clearProjectGateFaults, GATE_PUSH_OK_KIND } from "./gate-fault-hold.js";
 
 export type Early = { status: "early"; result: LandOnceResult };
 
@@ -38,7 +39,7 @@ export const CI_GAVE_UP_KIND = "ci_gave_up";
 export const CI_GAVE_UP_WINDOW_MS = 3 * 60 * 60_000;
 
 export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) {
-  const { db, deps, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure } = ctx;
+  const { db, deps, now, gate, queue, scanListWarning, phases, ciWaits, ciPassedTrees, ciCardWaiting, ciTiming, prTarget, approvedAndWaiting, tellCeo, checkStuck, waitForCi, holdForWaits, holdForSharedFailure, refuseIfHeld } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, checks, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks } = a;
   // BOS-1070: with the owner's switch on, a GitHub project's merge also waits for GitHub CI on the exact merge commit.
   // The gate pushes that commit to bossman-ci/<ticket>, reads its Actions runs (BOS-1630), and merges only on green.
@@ -85,9 +86,17 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         passedTrees: ciPassedTrees,
         // BOS-1664: the runner scans before this push with the owner's list too (a runner without "ci-publish-scan" drops the field).
         publish: async (commit) => {
+          await refuseIfHeld(ticketId, opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined);
           const scanList = await scanListWarning.forScan();
           ciPushed = true;
-          return ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
+          const res = await ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "publish for CI", phase: "publish", commit, ...(scanList ? { scanList } : {}) }), MERGE_WAIT_MS);
+          if (res.status === "published") {
+            const at = now();
+            await record(db, { companyId: t.companyId, ticketId, kind: GATE_PUSH_OK_KIND, summary: "Published merge commit for GitHub CI.", detail: { projectId: t.projectId }, at }).catch(() => undefined);
+            const cleared = await clearProjectGateFaults(db, t.companyId, t.projectId, "A CI push succeeded, so the git host is accepting pushes again.", at).catch(() => 0);
+            if (cleared > 0) void this.releaseHolds().catch(() => undefined);
+          }
+          return res;
         },
         announce: async (branch) => {
           await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Pushed the merge commit ${prep.commit.slice(0, 12)} to ${branch} for GitHub CI; Boss Man's own check runs at the same time. GitHub gets ${ciWait ? describeCiWait(ciWait) : `${Math.round(ciWaitMs() / 60_000)} minutes`} after that check passes. Nothing to do.` });

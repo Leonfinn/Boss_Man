@@ -10,6 +10,7 @@ import { moveTicket } from "./ticket-moves.js";
 import { addTicketDependency } from "./ticket-links.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { noteCheckFailure, type FailureKey, type FailureSource } from "./check-failure-key.js";
+import { gateFaultKey } from "./gate-fault-hold.js";
 import { openLongWatchChecks } from "./after-merge-check-tickets.js";
 import type { runnersService } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE } from "./git-transport-fault.js";
@@ -73,6 +74,8 @@ export type ReviewDeps = {
     ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
     /** BOS-2686: a ticket went live (the CEO marked its merge live), so the features it delivers are worked out again. */
     onLive?: (ticketId: string) => Promise<unknown>;
+    /** Clock override for tests (used by gate-fault probe scheduling and clearing). */
+    now?: () => Date;
 };
 
 /**
@@ -86,6 +89,7 @@ export function deliveredWords(w: { status: string; statusReason?: string | null
 }
 
 export function reviewContext(db: Db, deps: ReviewDeps) {
+  const now = deps.now ?? (() => new Date());
   const state: { wake: NotifyHook | null; missedSweep: Promise<void> | null } = {
     wake: null,
     // shortcut: the missed-merge sweep running now (BOS-1645), so passes never overlap; lost on restart, harmless because a fresh process runs none.
@@ -797,19 +801,78 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   }
 
   /**
+   * BOS-4262: puts a ticket in "Passed, held" on an already-open shared-gate-fault card so it waits safely
+   * without attempting a push or losing its reviews.
+   */
+  async function holdOnGateFaultCard(ticketId: string, cardId: string, key: string): Promise<ReviewHeldError> {
+    const [t] = await db.select({ id: tickets.id, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
+    if (t) {
+      const { added } = await ensureFaultHold(db, t.id, cardId, "The merge queue is paused for a shared gate fault (not caused by this branch); it merges by itself once pushes succeed again.");
+      if (added) {
+        await lineEvent(db, t, { event: "hold_started", hold: "card", decisionId: cardId, note: `shared gate fault (${key.slice(0, 120)})` });
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_hold_started", summary: `Approved and held: the merge queue is paused under a shared gate-fault card (${key.slice(0, 120)}) that is not caused by this branch. Reviews stand and the merge resumes automatically once pushes succeed again. Nothing to do.` });
+      }
+    }
+    return new ReviewHeldError(`The merge queue is paused because of a shared gate fault not caused by this branch. The ticket stays approved in "Passed, held" and merges by itself once pushes succeed again; leave it in review.`);
+  }
+
+  /**
+   * BOS-4262: classifies a merge error; when it is a gate fault no branch caused (such as a refused push to the git
+   * host or a runner disk/memory fault), raises/folds one shared-gate-fault card and holds this ticket on it instead
+   * of raising a per-ticket merge-stuck card. Returns null for branch-specific refusals or unrelated errors.
+   */
+  async function holdForGateFault(ticketId: string, errMessage: string): Promise<ReviewHeldError | null> {
+    try {
+      if (!deps.fault) return null;
+      const match = gateFaultKey(errMessage);
+      if (!match) return null;
+      const [row] = await db
+        .select({ t: tickets, projectName: projects.name })
+        .from(tickets)
+        .innerJoin(projects, eq(projects.id, tickets.projectId))
+        .where(eq(tickets.id, ticketId));
+      if (!row) return null;
+      const { t, projectName } = row;
+      const scopedKey = `${match.key}:${t.projectId}`;
+      const words =
+        match.category === "push_refused"
+          ? `The git host refused a merge push in "${projectName}" (${match.summary}). Because this refusal is not caused by any single branch, Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once pushes succeed again.`
+          : `A runner machine fault stopped a merge in "${projectName}" (${match.summary}). Boss Man paused the merge queue for "${projectName}" under this one card and held approved tickets in "Passed, held" with their reviews intact. Boss Man probes every 5 minutes and will close this card and resume merging automatically once merges succeed again.`;
+      const card = await deps.fault("shared-gate-fault", {
+        companyId: t.companyId,
+        subject: t.projectId,
+        ticketId: t.id,
+        ref: {
+          key: scopedKey,
+          projectId: t.projectId,
+          category: match.category,
+          toOwner: match.category === "push_refused",
+          words,
+        },
+      });
+      if (!card) return null;
+      return holdOnGateFaultCard(t.id, card.id, match.key);
+    } catch (err) {
+      console.warn(`shared gate fault for ${ticketId}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /**
    * Throws the refusal for whatever holds this ticket's merge (DR-061 Q2b, mergeHolds): the owner's sign-off card,
    * then a hold, then a holding card, then a wait on another ticket (which also puts it in "Passed, held").
    * With `beforePush` (BOS-3925), also records a `hold_started` row for hold kinds that do not create a new system hold
    * (sign-off card, reviewer hold, holding card) and uses mid-check wording for waits-on links.
    */
-  async function refuseIfHeld(ticketId: string, o: { beforePush?: boolean } = {}): Promise<void> {
-    const holds = await mergeHolds(db, ticketId);
+  async function refuseIfHeld(ticketId: string, o: { beforePush?: boolean; bypassFaultCardId?: string } = {}): Promise<void> {
+    const holds = await mergeHolds(db, ticketId, o.bypassFaultCardId ? { bypassFaultCardId: o.bypassFaultCardId } : undefined);
     const [first] = holds;
     if (!first) return;
     if (first.kind === "signoff") throw new SignoffPendingError(first.id);
-    // BOS-2303 / BOS-3211 / BOS-3925: Boss Man's own system hold delegates to the specific hold helper so it keeps the right
+    // BOS-2303 / BOS-3211 / BOS-3925 / BOS-4262: Boss Man's own system hold delegates to the specific hold helper so it keeps the right
     // wording and never writes a duplicate hold_started row; only a reviewer's hold logs `review_hold`.
     const check = holds.find((h): h is Extract<typeof h, { kind: "check" }> => h.kind === "check");
+    const gateFault = holds.find((h): h is Extract<typeof h, { kind: "gate_fault" }> => h.kind === "gate_fault");
     if (first.kind === "hold") {
       const h = await openHold(db, ticketId);
       const isSystem = !!h && !h.reviewerAgentId && !h.reviewRequestId;
@@ -818,6 +881,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
         if (waiting) throw waiting;
       }
+      if (isSystem && gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id, gateFault.key);
       if (isSystem && holds.some((x) => x.kind === "release_window")) {
         const w = await holdForWindow(ticketId);
         if (w) throw w;
@@ -836,8 +900,10 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
       throw cardHeld(first.id);
     }
     if (first.kind === "check") throw await holdForCheck(ticketId, first.commit, !!first.github);
+    if (first.kind === "gate_fault") throw await holdOnGateFaultCard(ticketId, first.id, first.key);
     const waiting = await holdForWaits(ticketId, o.beforePush ? { beforePush: true } : {});
     if (waiting) throw waiting;
+    if (gateFault) throw await holdOnGateFaultCard(ticketId, gateFault.id, gateFault.key);
     const window = await holdForWindow(ticketId);
     if (window) throw window;
   }
@@ -845,6 +911,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   return {
     db,
     deps,
+    now,
     state,
     landings,
     gate,
@@ -870,6 +937,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     approvedAndWaiting,
     carriedOnHost,
     holdForSharedFailure,
+    holdForGateFault,
     refuseUnchecked,
     refuseCarried,
     announceMerged,

@@ -76,6 +76,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, ci } = a;
+  const holdBypass = opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined;
   const { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase) : null;
@@ -336,10 +337,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // place kept), not as held (Dougal's round-2 note).
           await o.poll?.();
           const why = cur.state === "queued" || cur.state === "running" ? o.stale?.() : null;
-          if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
+          if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId, holdBypass)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
-            await refuseIfHeld(ticketId);
+            await refuseIfHeld(ticketId, holdBypass);
           }
           // Merge train: the base this tree was built on no longer holds. Leave the job to the next round (it replaces it).
           if (why) {
@@ -443,7 +444,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    * push is the moment a Release's docs-check record would be spoiled. The window's close starts the attempt again.
    */
   const heldBeforePush = async () => {
-    await refuseIfHeld(ticketId, { beforePush: true });
+    await refuseIfHeld(ticketId, { beforePush: true, ...holdBypass });
   };
   type ServerMergeEnd = MergeResult | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" };
   // Server mode: build the merge commit, queue a merge job for its tree, wait on the job's row (and GitHub CI beside it when
@@ -461,6 +462,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       if (!refreshed) {
         const w = await beforeRebuild(round);
         if (w) return w;
+        if (!adopted) await refuseIfHeld(ticketId, holdBypass);
       }
       const prep: MergeResult = refreshed ?? (adopted ? { status: "prepared", commit: adopted.commit, tree: adopted.tree, targetSha: "" } : await prepare());
       refreshed = undefined;
@@ -501,6 +503,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     for (let round = 0; roundsLeft(round); round++) {
       const w = await beforeRebuild(round);
       if (w) return w;
+      await refuseIfHeld(ticketId, holdBypass);
       const prep = await prepare();
       if (prep.status !== "prepared") return prep;
       const r = await alongsideCi(prep, async (stop): Promise<Early | null> => {
@@ -791,6 +794,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const stop = await gone();
             if (stop) return stop;
           }
+          // BOS-4262: if a project-wide gate fault opened while this ticket waited for a seat, exit and enter "Passed, held" immediately.
+          await refuseIfHeld(ticketId, holdBypass);
           // BOS-1516: Priority 1 set (or Move to front) after this ticket joined: the tier was fixed at join, so read it again.
           // A copy that missed the owner's switch (another server copy, a restart) still picks it up here.
           {
@@ -845,6 +850,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (train.movedBack(ticketId) || !train.place(ticketId)) continue seat;
             b = train.baseFor(ticketId);
           }
+          await refuseIfHeld(ticketId, holdBypass);
           const prep = await prepareOnce(b.base ?? undefined);
           if (isGone(prep)) return prep;
           // Moved back to wait while it prepared: that copy is dropped (nothing was published for it).
