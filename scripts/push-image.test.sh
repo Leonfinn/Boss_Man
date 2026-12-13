@@ -88,9 +88,33 @@ grep -q '"$RUNNER_TEMP/publish-tools/scripts/push-image.sh" docker buildx build'
 grep -qE '(^|[[:space:]])scripts/push-image\.sh' "$wf" && fail "publish.yml runs the checkout's scripts/push-image.sh, which an older checked-out commit lacks"
 # shellcheck disable=SC2016
 grep -q 'git show "$WORKFLOW_SHA:scripts/$f"' "$wf" || fail "publish.yml does not take its helpers from the workflow's own commit"
-list="$(grep -E '^ *for f in .*; do$' "$wf" | head -n 1)"
-while read -r h; do
-  case " $list " in *" $h"[\ \;]*) ;; *) fail "publish.yml calls publish-tools/scripts/$h but the helper step does not copy it" ;; esac
-done < <(grep -oE 'publish-tools/scripts/[a-z0-9-]+\.sh' "$wf" | sed 's|.*/||' | sort -u)
+awk '
+  /^  [a-zA-Z0-9_-]+:/ { job = $1; sub(/:$/, "", job) }
+  /git show "\$WORKFLOW_SHA:scripts\/\$f"/ { fetched[job] = 1 }
+  /^ *for f in .*; do$/ {
+    line = $0; sub(/^ *for f in /, "", line); sub(/; do$/, "", line)
+    n = split(line, arr, /[[:space:]]+/)
+    for (i = 1; i <= n; i++) copied[job, arr[i]] = 1
+  }
+  /publish-tools\/scripts\/[a-z0-9-]+\.sh/ {
+    rest = $0
+    while (match(rest, /publish-tools\/scripts\/[a-z0-9-]+\.sh/)) {
+      h = substr(rest, RSTART + 22, RLENGTH - 22)
+      called[job SUBSEP h] = 1
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }
+  END {
+    for (k in called) {
+      split(k, parts, SUBSEP)
+      j = parts[1]; h = parts[2]
+      if (!fetched[j] || !copied[j, h]) {
+        printf "job %s calls publish-tools/scripts/%s without fetching/copying it\n", j, h > "/dev/stderr"
+        bad = 1
+      }
+    }
+    exit bad
+  }
+' "$wf" || fail "publish.yml calls a publish-tools helper that its job does not copy from WORKFLOW_SHA"
 
 echo "push-image.test.sh: ok"
