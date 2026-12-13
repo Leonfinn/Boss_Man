@@ -36,7 +36,7 @@ import { watchCiTokenGrant } from "./services/ci-identity-card.js";
 import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
-import { checkHoldWait, getHold, holdBlocksStarts, maintenanceService } from "./services/maintenance.js";
+import { checkHoldWait, getHold, maintenanceService } from "./services/maintenance.js";
 import { serverCeo, serverCompany } from "./services/server-company.js";
 import { runnerBusy, runnerChecks, serverWaitChecks, updateCheckMarks, updateWaitCountsRun, workerChecks } from "./services/runner-busy.js";
 import { activeWaits, checkCountingWaits } from "./services/update-waits.js";
@@ -117,8 +117,8 @@ import { chatTraceService } from "./services/chat-trace.js";
 import type { TraceUpdate } from "./services/chat-trace.js";
 import { paService } from "./services/pa.js";
 import { dashboardService } from "./services/dashboard.js";
-import { mergeQueueService, runningCheckJobs, endedMergePlaces, type SeatWaitReason } from "./services/merge-queue.js";
-import { newestSeatHold, restartedSinceStart } from "./services/merge-line.js";
+import { mergeQueueService, runningCheckJobs, endedMergePlaces } from "./services/merge-queue.js";
+import { seatWaitReasonFor } from "./services/seat-wait-reason.js";
 import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
@@ -165,7 +165,7 @@ import { CheckBundleInfo, type GoLiveWait } from "@boss-man/shared";
 import { goLiveNote, openUpdateCards } from "./services/go-live-note.js";
 import { checkRequestService, projectCheckCommand } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
-import { retierWaiting, trainFacts, trainView } from "./services/merge-train.js";
+import { retierWaiting, trainFacts } from "./services/merge-train.js";
 import { runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
 import { serverAdminRoutes } from "./routes/server-admin.js";
 import { settingsLimitsRoutes } from "./routes/settings-limits.js";
@@ -1523,17 +1523,8 @@ export async function buildApp(opts: AppOptions) {
     },
     // BOS-4217: why a ticket waits for a place: its newest merge-line seat hold, or worked out now when it has none yet.
     seatWaitReason: async (ticketId) => {
-      const held = await newestSeatHold(db, ticketId).catch(() => null);
-      if (held) return { reason: held.reason as SeatWaitReason, detail: held.detail };
-      const [tk] = await db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId));
-      const view = tk ? trainView(tk.projectId) : null;
-      const w = view?.waitingWhy(ticketId) ?? null;
-      const hold = await getHold(db).catch(() => null);
-      if (hold && hold.kind !== "wrapup" && holdBlocksStarts(hold, new Date(), "checks")) return { reason: "update_hold" as const, detail: hold.reason || null };
-      if (await restartedSinceStart(db, ticketId).catch(() => false)) return { reason: "interrupted" as const, detail: null };
-      if (w === "fix") return { reason: "other" as const, detail: "the fix for a broken main is landing first" };
-      if (w === "seeding") return { reason: "other" as const, detail: "seats are held for the merges that were in line before the server restarted" };
-      return { reason: "slots_full" as const, detail: null };
+      const a = await seatWaitReasonFor(db, ticketId).catch(() => null);
+      return a ? { reason: a.why, detail: a.detail } : null;
     },
     // BOS-1486: the live reasons a merge waits, so the screen never says "waiting for a slot" for another cause.
     runnerConnected: async (companyId) => {

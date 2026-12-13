@@ -17,7 +17,7 @@ import { mainGen, setTrainSpare, trainFor, trainView, type MergeTrain, type Rest
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
 import { mergeHolds } from "./review-holds.js";
-import { getHold, holdBlocksStarts } from "./maintenance.js";
+import { currentUpdateHold } from "./seat-wait-reason.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -788,8 +788,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const spare = await queue.spareSlots(t.companyId, capacity).catch(() => 0);
           if (spare < 1) return { why: "check_slots_full" };
         }
-        const hold = await getHold(db).catch(() => null);
-        if (hold && hold.kind !== "wrapup" && holdBlocksStarts(hold, new Date(), "checks")) return { why: "update_hold", whyText: hold.reason || undefined };
+        const updateHold = await currentUpdateHold(db);
+        if (updateHold !== null) return { why: "update_hold", whyText: updateHold || undefined };
         if (await restartedSinceStart(db, ticketId).catch(() => false)) return { why: "interrupted" };
         if (!(await queue.train())) return { why: "queue_off" };
         if (w === "fix") return { why: "other", whyText: "the fix for a broken main is landing first" };
