@@ -76,7 +76,7 @@ function fakeLauncher() {
   return { fetch: down, calls, runnersBySlug, broken, guardBroken, failTimes, rolledBack, setNoPrevious: (v: boolean) => (noPrevious = v), setOldLauncher: (v: boolean) => (old = v), setDown: (v: boolean) => (isDown = v) };
 }
 
-async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?: number } = {}) {
+async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?: number; startAt?: number } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "bm-drain-"));
   await mkdir(path.join(dir, "inbox"));
   await mkdir(path.join(dir, "outbox"));
@@ -84,7 +84,9 @@ async function setup(opts: { launcher?: boolean; reconnectMs?: number; settleMs?
   const fake = fakeLauncher();
   const { db, close } = await openPglite();
   let offset = 0;
-  const clock = () => new Date(Date.now() + offset);
+  // `startAt` pins the clock (BOS-4216): a test whose expected text names a time it reads again after a step could
+  // otherwise cross a minute boundary on a slow GitHub runner.
+  const clock = () => new Date((opts.startAt ?? Date.now()) + offset);
   const built = await buildApp({
     db,
     master: { version: 1, key: randomBytes(32) },
@@ -1371,7 +1373,9 @@ describe("Ask agents to wrap up (BOS-929): a mode of the same hold", () => {
 
   // BOS-2811: on 27 Nov two checks passed on wording worked out from the code, because nothing kept what the banner said.
   it("BOS-2811: the hold's record keeps the wrap-up's tie, the banner's exact words and the lift line", async () => {
-    const c = (ctx = await setup());
+    // BOS-4216: a pinned clock, so the lift line's minute and the expected line's minute can't differ when a slow
+    // GitHub runner spends time between the step writing it and the assertion reading it.
+    const c = (ctx = await setup({ startAt: Date.now() }));
     const a = await c.company("App Co", "app-co");
     await c.wake(a);
     await c.scheduler.tick();
