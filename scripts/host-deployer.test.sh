@@ -1114,6 +1114,26 @@ req server "$c1" 33333333-3333-3333-3333-333333333333
 host
 has "$D/outbox/status.json" "already handled"
 
+# 3d. BOS-4101: history.jsonl has a size limit. Past BOSSMAN_HISTORY_MAX_BYTES (here 4000 bytes, 5 MB by default) the next entry
+# cuts it to its newest half from a whole line: the oldest entries go, the newest stay, and the cut is logged. On the old code the
+# file only ever grew, so every check below failed.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "result": "deployed"}\n' "$i" >>"$D/outbox/history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt 10000 ]] || fail "3d: the fixture history is not over the limit"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$D/outbox/status.json" "already handled"
+[[ $(stat -c %s "$D/outbox/history.jsonl") -le 4000 ]] || fail "3d: history.jsonl was not cut: $(stat -c %s "$D/outbox/history.jsonl") bytes"
+has "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/history.jsonl") == "{" ]] || fail "3d: the cut left half a line first: $(head -n 1 "$D/outbox/history.jsonl")"
+[[ $(tail -n 1 "$D/outbox/history.jsonl") == *'"33333333-3333-3333-3333-333333333333"'* ]] || fail "3d: the newest entry is not last"
+has "$D/deployer.log" "history.jsonl passed its limit of 4000 bytes"
+# Under the limit nothing is cut.
+before="$(stat -c %s "$D/outbox/history.jsonl")"
+req server "$c1" 33333333-3333-3333-3333-333333333333
+host
+[[ $(stat -c %s "$D/outbox/history.jsonl") -gt "$before" ]] || fail "3d: a file under the limit was cut"
+
 # 4. Rate limit: a second server deploy inside 10 minutes is refused, and the webhook says so.
 c2="$(push apps/server/b)"
 req server "$c2"
@@ -2451,6 +2471,18 @@ has "$R" "only one staging deploy"
 hasnt "$D/outbox/staging-status.json" "only one staging deploy"
 [[ $(grep -c "^deploy-staging.sh" "$STUB_LOG") == 1 ]] || fail "staging deployed more than once: $(cat "$STUB_LOG")"
 
+# BOS-4101: staging-history.jsonl has the same size limit as history.jsonl. The newest entries stay (the replay check reads them),
+# the oldest go, and the file starts on a whole line. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '{"id": "00000000-0000-0000-0000-%012d", "target": "staging", "result": "deployed"}\n' "$i" >>"$D/outbox/staging-history.jsonl"; done
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -gt 10000 ]] || fail "the fixture staging history is not over the limit"
+sreq "$s1" "$sid"; BOSSMAN_HISTORY_MAX_BYTES=4000 host
+has "$R" "already handled"
+[[ $(stat -c %s "$D/outbox/staging-history.jsonl") -le 4000 ]] || fail "staging-history.jsonl was not cut: $(stat -c %s "$D/outbox/staging-history.jsonl") bytes"
+has "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000200"'
+hasnt "$D/outbox/staging-history.jsonl" '"00000000-0000-0000-0000-000000000001"'
+[[ $(head -c 1 "$D/outbox/staging-history.jsonl") == "{" ]] || fail "the staging cut left half a line first"
+has "$D/deployer.log" "staging-history.jsonl passed its limit of 4000 bytes"
+
 # Only main: a commit on a side branch is refused before anything runs.
 rm -f "$D/state/last-staging"; sreq "$side"; host
 has "$R" "is not on main"
@@ -2581,6 +2613,17 @@ has "$PLLOG" "ntfy user change-pass phone-read"; has "$PLLOG" "ntfy access phone
 plreq reset phone-read alerts "$PUB" "$ID3"; : >"$PLLOG"; plhost
 hasnt "$PLLOG" "change-pass" # the same id again is ignored
 [[ $(plres id) == "$ID3" ]] || fail "PL3: a replay overwrote the answer"
+# PL3b. BOS-4101: the phone sign-in log has a size limit too. Past it, the next entry cuts the log to its newest half; the new id
+# is in it (the replay check above reads this file) and the oldest lines are gone. On the old code it only ever grew.
+for i in $(seq 1 200); do printf '2026-01-01T00:00:00Z 00000000-0000-0000-0000-%012d created phone-read\n' "$i" >>"$PD/state/phone-login.log"; done
+[[ $(stat -c %s "$PD/state/phone-login.log") -gt 10000 ]] || fail "PL3b: the fixture log is not over the limit"
+plreq reset phone-read alerts "$PUB"; BOSSMAN_HISTORY_MAX_BYTES=3000 plhost
+[[ $(plres result) == reset ]] || fail "PL3b: $(cat "$PD/outbox/phone-login.json")"
+[[ $(stat -c %s "$PD/state/phone-login.log") -le 3000 ]] || fail "PL3b: the phone sign-in log was not cut: $(stat -c %s "$PD/state/phone-login.log") bytes"
+has "$PD/state/phone-login.log" " $PLID reset phone-read"
+has "$PD/state/phone-login.log" "0000-000000000200 created"
+hasnt "$PD/state/phone-login.log" "0000-000000000001 created"
+[[ $(head -c 4 "$PD/state/phone-login.log") == 2026 ]] || fail "PL3b: the cut left half a line first"
 # PL4. Reset of a user that is not there.
 cp "$PLW/users" "$PLW/users.keep"; : >"$PLW/users"
 plreq reset phone-read alerts "$PUB"; : >"$PLLOG"; plhost

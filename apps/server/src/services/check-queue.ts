@@ -43,6 +43,11 @@ export const DEFAULT_CHECK_SLOTS = 1;
 /** Why a queued job was cancelled when a newer request of the same ticket replaced it: not a failure, the newer job is the live one. */
 export const SUPERSEDED_TEXT = "A newer commit of this ticket was queued for checking, so this older request was dropped.";
 /**
+ * BOS-3983: why a merge-train member's check was cancelled when the fix for a red main took the train first. Like
+ * SUPERSEDED_TEXT, not the ticket's doing: the job lends its place and "Move to front" to the ticket's next merge job.
+ */
+export const FIX_FIRST_TEXT = "The fix for the broken main lands first, so this merge waits for a place again and its check was stopped.";
+/**
  * Upper bound for check_slots. The runner enforces its own slot count (BOSSMAN_CHECK_SLOTS) on every job too (BOS-805), so a
  * check_slots above it only means jobs wait in the runner's line: the effective limit is the smaller of the two. The server
  * doesn't know the runner's count, so the Settings → Checks line must say so rather than clamp.
@@ -269,8 +274,9 @@ export function checkQueue(db: Db) {
     const keepAll = !!mark?.p1 && !!mark.urgent;
     const states = keepAll ? ["queued", "running", "passed", "cancelled", "failed", "stuck"] : ["queued", "running", "passed", "cancelled"];
     const earlier = (await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, states as Array<CheckJob["state"]>)))).filter(
-      // A cancel lends its place only when it was the "newer commit" drop (main moved or a restart); a deliberate cancel does not.
-      (j) => keepAll || j.state === "queued" || j.state === "running" || (j.endedAt && j.endedAt.getTime() >= since && (j.state === "passed" || j.reason === SUPERSEDED_TEXT)),
+      // A cancel lends its place only when it was the "newer commit" drop (main moved or a restart) or the move back for a red
+      // main's fix (BOS-3983); a deliberate cancel does not.
+      (j) => keepAll || j.state === "queued" || j.state === "running" || (j.endedAt && j.endedAt.getTime() >= since && (j.state === "passed" || j.reason === SUPERSEDED_TEXT || j.reason === FIX_FIRST_TEXT)),
     );
     let at: Date | null = null;
     let front: { at: Date; by: string | null } | null = null;
