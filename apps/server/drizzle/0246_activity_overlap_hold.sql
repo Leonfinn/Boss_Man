@@ -1,0 +1,1 @@
+CREATE INDEX "activity_overlap_hold" ON "activity" USING btree ("ticket_id","at") WHERE "activity"."kind" = 'overlap_hold';

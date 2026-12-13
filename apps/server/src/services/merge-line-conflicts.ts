@@ -8,7 +8,7 @@
 //
 // Nothing here links tickets, holds a card or changes a merge. The words a note ends with are waits-on advice
 // (the same suggestion the CEO would make by hand), so the two warnings and the tools tell one story.
-import { and, desc, eq, inArray, isNotNull, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, lte, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, tickets } from "../db/schema.js";
 import { sharedWithOpenTickets, type BranchOverlap } from "./branch-overlaps.js";
@@ -126,9 +126,11 @@ export async function inMergeLine(db: Db, ticketId: string): Promise<{ inLine: b
 }
 
 /**
- * BOS-4155: whether the ticket was in the merge line at `at`, read from the server's rows. The same test as
- * `inMergeLine`, limited to rows at or before `at`: a ticket approved only after `at` was not in the queue then.
- * Used by the same-file hold so a ticket that joined the queue later yields to one that was held first.
+ * BOS-4155: whether the ticket was continuously in the merge line from `at` until now, read from the server's rows.
+ * The same test as `inMergeLine`, limited to rows at or before `at`, plus no `merged`/`left` row after `at`: a ticket
+ * approved only after `at` was not in the queue then, and one that left (or merged) after `at` and came back earned a
+ * new place, so its current place is not the one it held at `at`. Used by the same-file hold so a ticket that joined
+ * the queue later yields to one that was held first.
  */
 export async function inMergeLineAsOf(db: Db, ticketId: string, at: Date): Promise<boolean> {
   const [row] = await db
@@ -138,7 +140,13 @@ export async function inMergeLineAsOf(db: Db, ticketId: string, at: Date): Promi
     .orderBy(desc(activity.at))
     .limit(1);
   const d = row?.detail as { event?: string } | null;
-  return !!d && d.event !== "merged" && d.event !== "left";
+  if (!d || d.event === "merged" || d.event === "left") return false;
+  const [ended] = await db
+    .select({ id: activity.id })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), gt(activity.at, at), sql`${activity.detail}->>'event' in ('merged', 'left')`))
+    .limit(1);
+  return !ended;
 }
 
 /**
