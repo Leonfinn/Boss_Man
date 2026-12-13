@@ -292,12 +292,28 @@ async function watchScrollEnd(page: Page, before: ScrollState): Promise<boolean>
     const board = document.querySelector(".board-scroll") as HTMLElement;
     const state = { pageMoved: false, boardMoved: false, pageEnded: false, boardEnded: false };
     w.__scrollEnd = state;
+    // Track the last position seen so a scroller that moves again clears its "ended" flag: the
+    // multi-tick gestures (the 6-tick vertical walk, the 4-tick wobble swipes) send their ticks one
+    // by one, and under CPU load an early tick's scroll can finish and fire `scrollend` before later
+    // ticks have arrived. Without this the next tick's scroll found `pageEnded`/`boardEnded` still
+    // true and settle() read mid-scroll, the "338 against 359" failure this ticket fixes (BOS-4196,
+    // review must-fix 1).
+    let lastY = y0;
+    let lastLeft = l0;
     // Watch the page and the board separately: one gesture can move both (the helper scrolls the page
     // for a vertical tick while the board takes a sideways one), and waiting for the first scrollend
     // alone left the other still animating for the next gesture to read (BOS-4196).
     const onScroll = () => {
-      if (window.scrollY !== y0) state.pageMoved = true;
-      if (board.scrollLeft !== l0) state.boardMoved = true;
+      if (window.scrollY !== lastY) {
+        lastY = window.scrollY;
+        state.pageMoved = true;
+        state.pageEnded = false; // moved again: the earlier scrollend no longer says this scroll is done
+      }
+      if (board.scrollLeft !== lastLeft) {
+        lastLeft = board.scrollLeft;
+        state.boardMoved = true;
+        state.boardEnded = false;
+      }
     };
     // Only a scroller that actually moved may end this wheel: a `scrollend` left over from the setup
     // scroll (setScroll) or the previous wheel must not settle this one.
@@ -323,28 +339,34 @@ async function watchScrollEnd(page: Page, before: ScrollState): Promise<boolean>
  * Wait until the wheel's scroll has finished. Prefers the browser's `scrollend` event and falls back
  * to the held-still quiet window (BOS-3828, BOS-3863) when the browser has no `scrollend` or a starved
  * thread never delivers one. The page and the board must each have finished if either moved. A wheel
- * that moved nothing never fires scrollend, so it ends at the deadline with moved 0, as before. The
- * deadline only bounds a hung wheel.
+ * that moved nothing never fires scrollend, so it ends when the waits run out with moved 0, as
+ * before. The timeouts only bound a hung wheel.
  */
 async function settle(page: Page, before: ScrollState, scrollEndSupported: boolean): Promise<void> {
-  const deadline = Date.now() + 20_000;
-  try {
-    if (scrollEndSupported) {
-      const ended = await page.waitForFunction(
+  // Each path gets its own slice: `scrollend` alone would spend the whole budget, leaving the
+  // fallback barely above the quiet window (review note on BOS-4196). Both together stay bounded.
+  const scrollEndWaitMs = 12_000;
+  const fallbackWaitMs = 12_000;
+  if (scrollEndSupported) {
+    const ended = await page
+      .waitForFunction(
         () => {
           const s = (window as unknown as { __scrollEnd?: { pageMoved: boolean; boardMoved: boolean; pageEnded: boolean; boardEnded: boolean } }).__scrollEnd;
           if (!s || !(s.pageMoved || s.boardMoved)) return false;
           return (!s.pageMoved || s.pageEnded) && (!s.boardMoved || s.boardEnded);
         },
         undefined,
-        { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
-      ).then(() => true).catch(() => false);
-      if (ended) return;
-    }
-  } finally {
+        { timeout: scrollEndWaitMs, polling: 50 },
+      )
+      .then(() => true)
+      .catch(() => false);
     await page.evaluate(() => (window as unknown as { __scrollEndOff?: () => void }).__scrollEndOff?.()).catch(() => undefined);
+    if (ended) return;
   }
   // Fallback: the position must hold still for the whole quiet window, with any movement restarting it.
+  // Clear a held-still mark left by the previous gesture so one ending at these same coordinates
+  // cannot satisfy the window on its first poll (review must-fix 1, BOS-4196).
+  await page.evaluate(() => { delete (window as unknown as { __wheelHeld?: unknown }).__wheelHeld; }).catch(() => undefined);
   const quietFor = SETTLE_MS + CONFIRM_MS;
   await page.waitForFunction(
     ([y0, l0, settleMs]: [number, number, number]) => {
@@ -356,7 +378,7 @@ async function settle(page: Page, before: ScrollState, scrollEndSupported: boole
       return t - w.__wheelHeld.since >= settleMs;
     },
     [before.y, before.left, quietFor],
-    { timeout: Math.max(1_000, deadline - Date.now()), polling: 50 },
+    { timeout: fallbackWaitMs, polling: 50 },
   ).then(() => undefined).catch(() => undefined); // ran out of time: read what we have (a hung wheel fails the assertion below)
 }
 
@@ -537,7 +559,8 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
     //    may be. The opening tick is a sideways one carrying a tiny vertical wobble (dx 2, dy 1):
     //    a tick whose up-and-down is the larger part (dx 1, dy 2) is claimed by Chromium's own
     //    gesture targeting for the page before the helper sees it, which points at the browser, not
-    //    at this code, and flaked under load (BOS-4196);
+    //    at this code, and flaked under load (BOS-4196). The threshold itself (a tick up to twice as
+    //    vertical as sideways stays with the board) is pinned load-free by wheel-to-page.test.ts;
     //  - it never tried the scrollbar, which sat at the bottom of a board taller than the window,
     //    out of reach once the page was scrolled down.
     const page = await openBoard({ ...size, short });
@@ -590,6 +613,7 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
         let before: ScrollState = { y: 0, left: 0 };
         let after: ScrollState = { y: 0, left: 0 };
         let dragged = false;
+        let barProblem = false; // already reported (no bar, out of reach), so no duplicate "did not move"
         for (let attempt = 0; attempt < 2 && !dragged; attempt++) {
           await setScroll(page, { y, left: 0 });
           const bar = await page.evaluate(() => {
@@ -598,8 +622,8 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
             const r = el.getBoundingClientRect();
             return { left: r.left, top: r.top, bottom: r.bottom, height: r.height, vh: window.innerHeight };
           });
-          if (!bar) { if (attempt === 0) failures.push(`page at ${y}: no sideways scrollbar shown`); break; }
-          if (bar.top < 0 || bar.bottom > bar.vh + 0.5 || bar.height < 8) { if (attempt === 0) failures.push(`page at ${y}: the sideways scrollbar is out of reach (${JSON.stringify(bar)})`); break; }
+          if (!bar) { if (attempt === 0) { failures.push(`page at ${y}: no sideways scrollbar shown`); barProblem = true; } break; }
+          if (bar.top < 0 || bar.bottom > bar.vh + 0.5 || bar.height < 8) { if (attempt === 0) { failures.push(`page at ${y}: the sideways scrollbar is out of reach (${JSON.stringify(bar)})`); barProblem = true; } break; }
           before = await read(page);
           await page.mouse.move(bar.left + 60, bar.top + bar.height / 2);
           await page.mouse.down();
@@ -609,7 +633,7 @@ describe.skipIf(!browser || !server)("the mouse wheel over the real Kanban board
           after = await read(page);
           dragged = after.left - before.left > 0;
         }
-        if (!dragged) failures.push(`page at ${y}: dragging the sideways scrollbar did not move the columns`);
+        if (!dragged && !barProblem) failures.push(`page at ${y}: dragging the sideways scrollbar did not move the columns`);
         if (after.y !== before.y) failures.push(`page at ${y}: dragging the sideways scrollbar moved the page by ${after.y - before.y}`);
       }
       expect(failures, failures.join("\n")).toEqual([]);
