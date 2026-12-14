@@ -12,7 +12,7 @@ import { checkJobs,checkWorkers, companies, decisions, notifications, projects, 
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
 import { CEO_REPLY_REASON, MISSED_REASON, UPDATE_ALERT_REASON } from "../src/services/scheduler.js";
 import { FAILED_UPDATE_REASON } from "../src/services/owner-holds.js";
-import { activeWaits, WAIT_RULES } from "../src/services/update-waits.js";
+import { activeWaits, AUTO_WRAPUP_TELL_LEAD_MIN, WAIT_RULES } from "../src/services/update-waits.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -2118,7 +2118,7 @@ describe("a wrap-up is tied to the whole update chain it was pressed for (BOS-26
   const ID = "11111111-2222-4333-8444-555555555555";
   const putWait = (c: { db: Awaited<ReturnType<typeof setup>>["db"] }, value: object) => c.db.insert(settings).values({ key: "deploy_wait", value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 
-  it("replay of 26 Nov: pressed while the server update was going in, it holds through the trial for the queued runner update, names both, and ends with the swap", async () => {
+  it("replay of 26 Nov: pressed while the server update was going in, it stays on for the queued runner update (agents back at work until near the trial's end, BOS-3963), names both, and ends with the swap", async () => {
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     const a = await c.company("App Co", "app-co");
     await putWait(c, serverWait(c, "sent"));
@@ -2135,12 +2135,22 @@ describe("a wrap-up is tied to the whole update chain it was pressed for (BOS-26
     await putWait(c, serverWait(c, "window", { windowUntil: trialEnd }));
     await c.maintenance.step();
     const m = (await c.maint()) as { kind: string; wrapTie: { server?: { stage: string; liveAt: string }; runner?: { stage: string } } };
-    expect(m).toMatchObject({ kind: "wrapup", wrapForUpdate: "runner", wrapTie: { server: { stage: "live-trial", liveAt: expect.any(String) }, runner: { stage: "queued" } } });
-    // Work is held through the trial as "wrap-up pending".
+    expect(m).toMatchObject({ kind: "wrapup", wrapForUpdate: "runner", wrapTie: { by: "boss-man", server: { stage: "live-trial", liveAt: expect.any(String) }, runner: { stage: "queued" } } });
+    // BOS-3963: the owner's ask got the server update in, so it became Boss Man's own wrap-up for the runner update. Work
+    // starts again in the trial (it was held through all of it before), until the lead time before the trial's end.
+    await c.wake(a);
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+    const h = await getHold(c.db);
+    expect(h).toMatchObject({ handedOverAt: expect.any(String), auto: { startsAt: trialEnd } });
+    c.advance(Date.parse(h!.auto!.tellAt) - c.now().getTime());
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(1); // the run that started in the trial is asked to finish
+    await c.finish(a);
+    // From then on new work is held as "wrap-up pending".
     await c.wake(a);
     expect(await c.scheduler.tick()).toMatchObject({ launched: 0 });
     // The trial ends; the runner request goes to the host and builds.
-    c.advance(15 * MIN);
+    c.advance(AUTO_WRAPUP_TELL_LEAD_MIN * MIN);
     await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
     await c.db.delete(settings).where(eq(settings.key, "self_deploy_runner_due"));
     await report(c.dir, { id: "runner-1", target: "runner", result: "running" }, c.now());
