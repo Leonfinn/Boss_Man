@@ -2275,12 +2275,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       const lines: string[] = [];
       const nextFlagged: Record<string, string> = {};
       for (const e of list) {
-        // Still flagged from an earlier run: keep it (unless it moved), so a ready engagement stays quiet until the 7 days pass.
         const namedAt = flagged[e.id];
         const last = later(later(msgAt.get(e.id), ticketAt.get(e.id)), e.createdAt)!;
+        // Named before? It is named again only once 7 days have passed since it was named, or something moved on it since.
         if (namedAt) {
-          // Something moved since it was named: judge it afresh. Otherwise keep the mark and skip it.
-          if (Date.parse(namedAt) >= last.getTime()) {
+          const namedMs = Date.parse(namedAt);
+          const movedSince = Number.isFinite(namedMs) && last.getTime() > namedMs;
+          if (!movedSince && Number.isFinite(namedMs) && t.getTime() - namedMs < limits.engagementReflagMs) {
             nextFlagged[e.id] = namedAt;
             continue;
           }

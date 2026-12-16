@@ -125,10 +125,10 @@ describe("idle engagements (BOS-4301)", () => {
     expect(wakes.filter((w) => w.reason === "idle engagements")).toHaveLength(0);
   });
 
-  it("names an engagement once and not again within 7 days unless it moved", async () => {
+  it("names an engagement once and not again within 7 days unless it moved, then again after 7 days", async () => {
     const c = await setup();
     const t = new Date("2026-12-16T09:00:00Z");
-    const e = await seedEngagement(c.db, c, { title: "Sign me off", status: "delivered", messageAt: new Date(t.getTime() - 10 * DAY) });
+    await seedEngagement(c.db, c, { title: "Sign me off", status: "delivered", messageAt: new Date(t.getTime() - 10 * DAY) });
 
     const first: Wake[] = [];
     await sweepsAt(c.db, t, first).run(async () => ({ raised: 0 }));
@@ -141,14 +141,31 @@ describe("idle engagements (BOS-4301)", () => {
     await sweepsAt(c.db, t2, second).run(async () => ({ raised: 0 }));
     expect(second.filter((w) => w.reason === "idle engagements")).toHaveLength(0);
 
-    // Something moves on it: a new thread message. Now it is named again on the next daily pass.
-    await c.db.insert(engagementMessages).values({ engagementId: e.id, fromCompanyId: c.requester.id, kind: "message", body: "Still waiting.", createdAt: new Date(t2.getTime() + 1 * DAY) });
+    // After the 7 days, still unchanged: it is named again.
     await clearDailyGate(c.db);
-    const t3 = new Date(t2.getTime() + 8 * DAY);
+    const t3 = new Date(t.getTime() + 8 * DAY);
     const third: Wake[] = [];
     await sweepsAt(c.db, t3, third).run(async () => ({ raised: 0 }));
-    // Its activity is 7 days old by t3, so it is idle again, and it moved since it was named: named again.
-    expect(third.filter((w) => w.reason === "idle engagements").length).toBeGreaterThan(0);
+    expect(third.filter((w) => w.reason === "idle engagements")).toHaveLength(2);
+  });
+
+  it("names an engagement again before 7 days only when something moved on it", async () => {
+    const c = await setup();
+    const t = new Date("2026-12-16T09:00:00Z");
+    const e = await seedEngagement(c.db, c, { title: "Moves", status: "delivered", messageAt: new Date(t.getTime() - 10 * DAY) });
+    const first: Wake[] = [];
+    await sweepsAt(c.db, t, first).run(async () => ({ raised: 0 }));
+    expect(first.filter((w) => w.reason === "idle engagements")).toHaveLength(2);
+
+    // A new thread message two days later, then the daily pass a day after that: it moved, so it is named again.
+    const t2 = new Date(t.getTime() + 2 * DAY);
+    await c.db.insert(engagementMessages).values({ engagementId: e.id, fromCompanyId: c.requester.id, kind: "message", body: "Still waiting.", createdAt: t2 });
+    // Idle time must be 3+ days again: a message 4 days old by t3.
+    await clearDailyGate(c.db);
+    const t3 = new Date(t2.getTime() + 4 * DAY);
+    const second: Wake[] = [];
+    await sweepsAt(c.db, t3, second).run(async () => ({ raised: 0 }));
+    expect(second.filter((w) => w.reason === "idle engagements")).toHaveLength(2);
   });
 
   it("keeps an engagement quiet until an agreed later date", async () => {
