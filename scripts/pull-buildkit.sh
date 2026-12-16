@@ -10,6 +10,9 @@
 # BOS-3367). This pre-pull retries it the way install-cosign.sh retries its download (BOS-1726); setup-buildx then
 # boots from the cached image.
 #
+# PULL_BUILDKIT_IMAGE names any other image to pull the same way: ci.yml's "Install from the images" step pulls the
+# throwaway registry (registry:2.8.3) through it (BOS-4213: one Docker Hub 500 failed main's CI on 11 Dec 2026).
+#
 # Pinned by tag, not digest: buildx-stable-1 is the moving tag setup-buildx uses by default, and pinning the same
 # tag here keeps the two in step. A genuine "not found" (a wrong tag) still fails, because a retry cannot heal it.
 #
@@ -22,7 +25,9 @@ image="${PULL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}"
 
 # does this attempt's error name a network drop rather than a refusal? <log file>
 transient() {
-  grep -qiE 'EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|dial tcp|no such host|i/o timeout|temporary failure|network is unreachable|Get "https?://[^"]+": ' "$1"
+  # "unexpected HTTP status: 5xx" is the registry itself failing (BOS-4213: Docker Hub answered a Head with 500 while CI
+  # pulled registry:2.8.3). A 4xx is not matched: a wrong tag or no access cannot heal.
+  grep -qiE 'EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|dial tcp|no such host|i/o timeout|temporary failure|network is unreachable|unexpected HTTP status: 5[0-9][0-9]|Get "https?://[^"]+": ' "$1"
 }
 
 errlog="$(mktemp)"

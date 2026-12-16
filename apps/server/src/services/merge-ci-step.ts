@@ -7,12 +7,14 @@ import { ticketRef, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS }
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
+import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { CHECK_AGAIN } from "./decisions.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
+import { activeCiPause, ciPauseGate, raiseCiPauseCard } from "./ci-token-pause.js";
+import { ensurePauseHold } from "./review-holds.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
 import { mergeHolds, touchesScope } from "./review-holds.js";
@@ -63,7 +65,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         const ciToken = await deps.gitCiToken?.(t.companyId).catch(() => undefined);
         await ensureCiIdentityCard(db, t.companyId, ciToken);
         // BOS-2345: with that token granted, the gate's Actions writes (the one flake retry, re-run, cancel) go out with it first.
-        if (ciToken) target = { ...target, actionsToken: ciToken };
+        // BOS-4238: a refusal of that token as suspended, blocked or revoked is kept as a pause, and GIT_TOKEN never stands in for it.
+        if (ciToken) target = { ...target, actionsToken: ciToken, pause: ciPauseGate(db, t.companyId) };
         resolvedCi = target;
       }
     }
@@ -174,7 +177,14 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     const target = resolvedCi;
     const cancel = (token: string): Promise<CancelAnswer> => deps.gitHosts!.cancelRuns(target.cfg, token, commit).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
-    const { got: last, first } = await withActionsToken(target, cancel, (r) => r.still === 0);
+    // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
+    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null));
+    if (asked.paused) {
+      const sha = commit.slice(0, 12);
+      await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${sha}${because}. ${CI_PAUSED}: GitHub refused the second account's token (${asked.paused.said.slice(0, 120)}), so Boss Man didn't cancel its GitHub run and did not use your own token instead. The run goes on and no longer counts: ignore a GitHub email about ${sha}.` });
+      return;
+    }
+    const { got: last, first } = asked;
     const got: CancelAnswer = first ? { ...last, cancelled: first.cancelled + last.cancelled } : last;
     if (!got.cancelled && got.still === 0) return;
     const sha = commit.slice(0, 12);
@@ -221,6 +231,22 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     }
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: ${why === "access" ? "the git token can't read GitHub Actions runs" : why === "billing" ? "GitHub didn't start CI (billing)" : "GitHub's CI result couldn't be read"} (${message.slice(0, 200)}). ${raised === null ? "It waits on the card already open for this project and starts again when it's answered." : why === "error" ? "The card is with the CEO first." : "It's in the owner's Decisions."}` });
     return { outcome: "check_stuck", delivered: null, detail: { ci: why, message } };
+  };
+  /**
+   * BOS-4238: GitHub refused the second account's token as suspended, blocked or revoked, so its Actions writes are paused
+   * (ci-token-pause.ts) and the owner's token is not used in its place. Nothing failed and nothing was pushed: the ticket stays
+   * approved in "Passed, held" until the pause ends (a new token ends it sooner), the owner has the pause's one card, and the
+   * ticket says plainly that GitHub CI is paused.
+   */
+  const ciPaused = async (said: string): Promise<LandOnceResult> => {
+    const p = await activeCiPause(db, t.companyId);
+    // A pause that ended just now still holds this attempt for a few minutes, so the retry doesn't land on the same call.
+    const until = p?.until ?? new Date(Date.now() + 10 * 60_000);
+    if (p) await raiseCiPauseCard(db, t.companyId, p);
+    const { added } = await ensurePauseHold(db, ticketId, until, `${CI_PAUSED}: GitHub refused the second account's token, so this merge starts again by itself when the pause ends.`);
+    if (added) await lineEvent(db, t, { event: "hold_started", hold: "review_hold", note: `${CI_PAUSED}: GitHub refused the second account's token`.slice(0, 200) });
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: ${CI_PAUSED}. GitHub refused the second account's token (${said.slice(0, 160)}), so Boss Man stopped using it and does not use your own token instead. The merge is held and starts again by itself after about ${until.toISOString().slice(0, 16).replace("T", " ")} UTC, or when a new second-account token is granted. It's in your Decisions.` });
+    return { outcome: "check_stuck", delivered: null, detail: { ci: "paused", said } };
   };
   // BOS-1733 (CI fix 2): GitHub failed in named tests this branch doesn't change. The decision table (ci-flake.ts) says
   // whether to try; then the gate runs those tests once more on the exact merge commit, as a merge-kind job on the same
@@ -519,6 +545,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Not merged: GitHub CI ran out of time (${what})${o.rerunTried ? " on its first run and on its one re-run" : ""}; no test failed. ${o.rerunTried ? "The merge card is with the CEO first." : "It's in your Decisions."}` });
         return { outcome: "check_stuck", delivered: null, detail: { ci: "timed_out", jobs: o.jobs.map((j) => ({ name: j.name, limitMinutes: j.limitMinutes ?? null })) } };
       }
+      case "paused":
+        return ciPaused(o.said);
       case "refused":
         return ciCard("access", o.message);
       case "error":
