@@ -1018,3 +1018,54 @@ describe("merge train: idle slots are counted once (BOS-4013)", () => {
     expect(tr.facts().emptySeatSince).toBeNull(); // held on purpose: not an empty-seat stall
   });
 });
+
+// BOS-4336: on 16 Dec a cancel_merge then a retry_merge 11 to 16 s later put a second landing of the same ticket in the train
+// while the stopped one was still running; the stopped one's exit (`finally { leave }`) then removed the new one's place.
+// BOS-4303 then waited for a head turn for ever; BOS-4258's flaky re-run threw "is not in the merge train".
+describe("merge train: each landing holds its place under its own attempt (BOS-4336)", () => {
+  it("a stopped attempt's leave keeps the place a newer attempt of the same ticket took over", () => {
+    const tr = train(2);
+    tr.join("t", { priority: 1, place: 1, attempt: "old" });
+    expect(tr.seated("t")).toBe(true);
+    expect(tr.attemptOf("t")).toBe("old");
+    // The retry joins while the stopped landing hasn't noticed its stop yet: it takes the place over, afresh.
+    tr.join("t", { priority: 1, place: 1, attempt: "new" });
+    expect(tr.attemptOf("t")).toBe("new");
+    // The stopped landing sees its stop and leaves: the new attempt keeps its place.
+    tr.leave("t", "old");
+    expect(tr.attemptOf("t")).toBe("new");
+    expect(tr.seated("t")).toBe(true);
+    // ...so the flaky re-run still finds it (BOS-4258's gate_fault), and it is the head that can land (BOS-4303).
+    prep(tr, "t", "main1", "c1");
+    tr.failed("t");
+    expect(() => tr.rerun("t")).not.toThrow();
+    expect(tr.isHead("t")).toBe(true);
+    // Its own leave does give the place up.
+    tr.leave("t", "new");
+    expect(tr.attemptOf("t")).toBeUndefined();
+    expect(tr.size).toBe(0);
+  });
+
+  it("holds for an attempt still waiting for a seat too; a leave naming no attempt still empties the place", () => {
+    const tr = train(1);
+    tr.join("a", { priority: 1, place: 1, attempt: "a1" });
+    tr.join("t", { priority: 1, place: 2, attempt: "old" });
+    expect(tr.isWaiting("t")).toBe(true);
+    tr.join("t", { priority: 1, place: 2, attempt: "new" });
+    tr.leave("t", "old");
+    expect(tr.isWaiting("t")).toBe(true);
+    expect(tr.attemptOf("t")).toBe("new");
+    tr.leave("t");
+    expect(tr.attemptOf("t")).toBeUndefined();
+  });
+
+  it("joining again under the same attempt keeps its seat and what it prepared", () => {
+    const tr = train(2);
+    tr.join("t", { priority: 1, place: 1, attempt: "x" });
+    expect(tr.seated("t")).toBe(true);
+    prep(tr, "t", "main1", "c1");
+    tr.join("t", { priority: 1, place: 1, attempt: "x" });
+    expect(tr.seated("t")).toBe(true);
+    expect(tr.list()[0]).toMatchObject({ ticketId: "t", commit: "c1", attempt: "x" });
+  });
+});

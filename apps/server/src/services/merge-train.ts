@@ -37,6 +37,8 @@ export type TrainMember = {
   quick: number;
   /** BOS-2360: GitHub CI on this member's prepared commit (only while CI gating is on; "none" otherwise). Reset on every prepare. */
   ci: TrainCi;
+  /** BOS-4336: the merge attempt (landing) that holds this place; null when the caller named none. See `join` and `leave`. */
+  attempt?: string | null;
 };
 
 /**
@@ -117,7 +119,7 @@ export class MergeTrain {
   /** Seated members, head first. */
   private members: TrainMember[] = [];
   /** Joined but not seated yet. */
-  private waiting = new Map<string, { priority: number; place: number; seq: number; headOnly: boolean; passed: number; clash: TrainClash | null }>();
+  private waiting = new Map<string, { priority: number; place: number; seq: number; headOnly: boolean; passed: number; clash: TrainClash | null; attempt?: string | null }>();
   /** BOS-1515 stall clocks, kept by track() after every change and on each read. */
   private emptySince: number | null = null;
   private busySince: number | null = null;
@@ -184,9 +186,17 @@ export class MergeTrain {
    * ticket whose merge on the tickets ahead wasn't clean (a conflict with one that may never land) is seated only as the head,
    * on main alone, where its result is the real one. It keeps its place; later tickets may take free seats past it a few
    * times (see admit), then it holds the line until the train ahead has drained.
+   *
+   * BOS-4336: `attempt` names the landing that joins. A place still held by another attempt of the same ticket (one the CEO
+   * stopped, whose landing hasn't noticed yet) is given up first, as `leave` does, and this attempt joins afresh; that older
+   * landing's own `leave` then changes nothing (see there). Before, the train was keyed by ticket only: on 16 Dec a retry 11 to
+   * 16 s after a cancel_merge joined, then the stopped landing's exit removed the new attempt's place, and it waited for ever
+   * (BOS-4303) or failed with "is not in the merge train" (BOS-4258).
    */
-  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null; fixesMain?: boolean }) {
-    if (this.index(ticketId) < 0 && !this.waiting.has(ticketId)) this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null });
+  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null; fixesMain?: boolean; attempt?: string }) {
+    const held = this.attemptOf(ticketId);
+    if (at.attempt !== undefined && held !== undefined && held !== at.attempt) this.leave(ticketId);
+    if (this.index(ticketId) < 0 && !this.waiting.has(ticketId)) this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null, attempt: at.attempt ?? null });
     if (at.fixesMain) this.fixFirst(ticketId);
     this.track();
   }
@@ -216,12 +226,12 @@ export class MergeTrain {
     for (const m of others) {
       if (m.commit) this.lose(m.commit);
       // A negative seq sorts a displaced member before later joiners with the same tier and place, in its old seat order.
-      this.waiting.set(m.ticketId, { priority: m.priority, place: m.place, seq: -1e9 + this.seq++, headOnly: false, passed: 0, clash: null });
+      this.waiting.set(m.ticketId, { priority: m.priority, place: m.place, seq: -1e9 + this.seq++, headOnly: false, passed: 0, clash: null, attempt: m.attempt ?? null });
       this.bumped.add(m.ticketId);
     }
     if (w) {
       this.waiting.delete(ticketId);
-      this.members = [{ ticketId, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" }];
+      this.members = [{ ticketId, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none", attempt: w.attempt ?? null }];
       this.seenSince.add(ticketId);
     } else {
       // Already seated: it keeps what it prepared. Off the head, its base was a displaced member's commit, now lost, so it is
@@ -406,7 +416,7 @@ export class MergeTrain {
       }
       const w = this.waiting.get(next)!;
       this.waiting.delete(next);
-      this.members.push({ ticketId: next, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" });
+      this.members.push({ ticketId: next, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none", attempt: w.attempt ?? null });
       this.seenSince.add(next);
     }
   }
@@ -621,8 +631,15 @@ export class MergeTrain {
   /**
    * Leaves without landing (sent back, an error, the ticket left review, the switch was turned off for it). Its commit is lost, so
    * the member behind is stale. Safe to call twice, and for a ticket that is only waiting.
+   *
+   * BOS-4336: with `attempt`, only that attempt's place is given up: a ticket whose place a newer attempt already holds (see
+   * `join`) keeps it, and the call changes nothing.
    */
-  leave(ticketId: string) {
+  leave(ticketId: string, attempt?: string) {
+    if (attempt !== undefined) {
+      const held = this.attemptOf(ticketId);
+      if (held !== undefined && held !== attempt) return;
+    }
     this.waiting.delete(ticketId);
     this.seenSince.add(ticketId);
     this.bumped.delete(ticketId);
@@ -637,6 +654,17 @@ export class MergeTrain {
 
   get size() {
     return this.members.length + this.waiting.size;
+  }
+
+  /**
+   * BOS-4336: the attempt that holds this ticket's place, seated or waiting: its id, null for a place joined without one, and
+   * undefined when the ticket is not in the train at all.
+   */
+  attemptOf(ticketId: string): string | null | undefined {
+    const m = this.members[this.index(ticketId)];
+    if (m) return m.attempt ?? null;
+    const w = this.waiting.get(ticketId);
+    return w ? (w.attempt ?? null) : undefined;
   }
 
   /** BOS-4010: true while this ticket has joined and waits for a seat (not seated, not left). */

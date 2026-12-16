@@ -17,7 +17,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, settings, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
-import { resetTrains } from "../src/services/merge-train.js";
+import { resetTrains, trainFor } from "../src/services/merge-train.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -532,4 +532,52 @@ describe("merge train landings (BOS-1366)", () => {
       expect(await c.events(a, "restacked")).toEqual([]);
     }
   });
+});
+
+// BOS-4336 (16 Dec 17:31 to 18:08): a retry_merge 11 to 16 s after a cancel_merge joined while the stopped landing still ran;
+// the stopped one's exit then removed the new landing's place. BOS-4303's landing passed its check and then waited for a head
+// turn it could never get, for 34 minutes, while retry_merge answered "already being checked and merged".
+describe("merge train landings: a landing that no longer holds its place (BOS-4336)", () => {
+  const trainOf = async (c: Awaited<ReturnType<typeof setup>>, id: string) => {
+    const [row] = await c.db.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, id));
+    return trainFor(row!.projectId, 3).train;
+  };
+
+  it("its place gone with no newer attempt holding it: it ends with the reason once its check is back, not waiting for ever", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const tr = await trainOf(c, a);
+    // What the stopped landing's exit did to BOS-4303's place: removed it, naming no attempt (the old code's leave).
+    tr.leave(a);
+    const stop = c.runJobs(() => false);
+    const out = await c.outcome(a);
+    stop();
+    expect(out, "ended, not left running").toBeDefined();
+    expect(out).not.toBe("merged");
+    expect(c.git.pushes).toEqual([]);
+    const said = await c.db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, a));
+    expect(said.some((r) => r.kind === "merge_failed" && r.summary.includes("lost its place in the merge queue"))).toBe(true);
+  }, 30_000);
+
+  it("a newer attempt of the same ticket holds the place: the older landing stops quietly and leaves that place alone", async () => {
+    const c = await setup();
+    const a = await c.ticket("A");
+    await c.approve(a);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 1)).toBe(true);
+    const tr = await trainOf(c, a);
+    tr.join(a, { priority: 1, place: 1, attempt: "newer" });
+    const stop = c.runJobs(() => false);
+    const out = await c.outcome(a);
+    stop();
+    expect(out).toBeDefined();
+    expect(out).not.toBe("merged");
+    expect(c.git.pushes).toEqual([]);
+    // The older landing's exit kept the newer attempt's place: it is still in the train under that attempt.
+    expect(tr.attemptOf(a)).toBe("newer");
+    const said = await c.db.select({ kind: activity.kind, summary: activity.summary }).from(activity).where(eq(activity.ticketId, a));
+    expect(said.some((r) => r.summary.includes("lost its place"))).toBe(false);
+    tr.leave(a, "newer");
+  }, 30_000);
 });

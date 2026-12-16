@@ -9,6 +9,7 @@ import { openPglite, type Db } from "../src/db/client.js";
 import { activity, agents, companies, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
 import { registerDecisionTools } from "../src/mcp-decisions.js";
 import { cancelMerge, claimLanding, land, retryMerge, startLanding } from "../src/services/merge-land.js";
+import { otherMergeControls } from "../src/services/merge-control-log.js";
 import { LOCK_RETRY_ATTEMPTS, ReviewError, ReviewHeldError, setLockRetryBase } from "../src/services/review-common.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
 
@@ -227,6 +228,43 @@ describe("cancelMerge: the owner or CEO stops an attempt in place (BOS-3542)", (
     const t = await s.ticket("review");
     s.landings.set(t.id, { state: "running", startedAt: "now" });
     await expect(cancelMerge.call(s.self, s.ctx, t.id, { by: "someone", companyId: "00000000-0000-4000-8000-000000000000" })).rejects.toThrow(/No such ticket/);
+  });
+});
+
+// BOS-4336: on 16 Dec one CEO run retried merges at 17:31, another stopped 13 at 17:34, a third put them back at 17:42, none
+// knowing of the others. Each retry_merge and cancel_merge now records its run, and the answer lists the other runs' actions.
+describe("otherMergeControls: a CEO run sees the merge-queue actions of its other runs (BOS-4336)", () => {
+  it("lists another run's retry and the owner's stop, not this run's own, nor anything older than the window", async () => {
+    const s = await setup();
+    const [ceo] = await s.db.insert(agents).values({ companyId: s.co.id, name: "Boss", role: "ceo", agentKind: "claude" }).returning();
+    const a = await s.ticket("review");
+    const b = await s.ticket("review");
+    await s.approve(a.id);
+    await s.approve(b.id);
+    s.self.startLanding = async () => ({ state: "running", startedAt: "now", command: null, startedBy: "the CEO" });
+    const runOne = randomUUID();
+    const runTwo = randomUUID();
+    await retryMerge.call(s.self, s.ctx, a.id, { byAgentId: ceo!.id, companyId: s.co.id, causedByRunId: runOne });
+    s.landings.set(b.id, { state: "running", startedAt: "now" });
+    await cancelMerge.call(s.self, s.ctx, b.id, { by: "the CEO (Boss)", byAgentId: ceo!.id, companyId: s.co.id, runId: runTwo });
+    await cancelMerge.call(s.self, s.ctx, b.id, { by: "the owner", byAgentId: null, companyId: s.co.id });
+    // An action from an hour ago is no longer current.
+    await s.db.insert(activity).values({ companyId: s.co.id, agentId: ceo!.id, ticketId: a.id, kind: "merge_cancelled", summary: "old", detail: { runId: runOne }, at: new Date(Date.now() - 60 * 60_000) });
+
+    const forTwo = await otherMergeControls(s.db, s.co.id, runTwo);
+    expect(forTwo).toMatch(/^Merge-queue actions by other runs or the owner in the last 30 minutes/);
+    const lines = forTwo.split("\n").slice(1);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^- \d\d:\d\d UTC T-1: another CEO run started the merge again$/);
+    expect(lines[1]).toMatch(/^- \d\d:\d\d UTC T-2: the owner stopped the merge attempt$/);
+
+    // Run one sees run two's stop and the owner's, not its own retry.
+    const forOne = (await otherMergeControls(s.db, s.co.id, runOne)).split("\n").slice(1);
+    expect(forOne.map((l) => l.replace(/^- \d\d:\d\d UTC /, ""))).toEqual(["T-2: another CEO run stopped the merge attempt", "T-2: the owner stopped the merge attempt"]);
+
+    // Another company's actions are never listed: nothing there, so an empty answer and the tool adds nothing.
+    const [otherCo] = await s.db.insert(companies).values({ name: `Co ${randomBytes(4).toString("hex")}` }).returning();
+    expect(await otherMergeControls(s.db, otherCo!.id, runOne)).toBe("");
   });
 });
 
