@@ -542,6 +542,9 @@ function ProjectCard({ p, go, agents, onStar, starBusy, onChanged, stats }: { p:
             project. It used to draw on the first active project card only (BOS-3719), which hid it on the card the owner
             was actually looking at. */}
         {open && <CostRepairReadout p={p} />}
+        {/* BOS-4302: archiving used to be findable only at the bottom of the board's Config tab; the same section is
+            here, where the owner looks. The server still refuses while the project has open tasks, inline. */}
+        {open && <ArchiveProject p={p} onChanged={onChanged} />}
         <GithubWatch projectId={p.id} />
       </div>
     </div>
