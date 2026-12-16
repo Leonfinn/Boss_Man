@@ -1054,12 +1054,14 @@ describe("the main-CI watcher", () => {
       await c.service.run();
       expect((await c.failingTickets()).filter((t) => t.title.endsWith("Run tests"))).toHaveLength(2);
 
-      // 2. Cancelled fix ticket must not suppress an older commit's failure on Typecheck.
+      // 2. Cancelled fix ticket must not suppress an older commit's failure on Typecheck,
+      // and a different check with no matching fixed ticket (Lint) still opens a ticket as today.
       c.gh.compare[`${sha("a")}...${sha("b")}`] = { status: "ahead", commits: [{ sha: sha("b"), message: "Merge", parents: [sha("a")] }], files: [] };
       c.gh.runs.unshift(run(931, "failure", sha("a"), { createdAt: "2026-12-16T17:47:09Z", updatedAt: "2026-12-16T18:35:00Z" }));
-      c.gh.jobs[931] = [job("check", [["Typecheck", "failure"]])];
+      c.gh.jobs[931] = [job("check", [["Typecheck", "failure"], ["Lint", "failure"]])];
       await c.service.run();
       expect((await c.failingTickets()).filter((t) => t.title.endsWith("Typecheck"))).toHaveLength(2);
+      expect((await c.failingTickets()).filter((t) => t.title === "Main's CI is failing: CI / check / Lint")).toHaveLength(1);
 
       // 3. After main goes green, a newer commit sha("c") after the fix sha("b") breaking Run tests must open a fresh ticket.
       c.gh.runs.unshift(run(932, "success", sha("b"), { createdAt: "2026-12-16T18:40:00Z", updatedAt: "2026-12-16T18:45:00Z" }));
