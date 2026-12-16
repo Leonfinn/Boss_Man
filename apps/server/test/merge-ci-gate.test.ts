@@ -175,7 +175,7 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; afterGatePassMs?: number } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; afterGatePassMs?: number; /** BOS-4254: the runner's push (phase "publish") fails with this text, as workspace.ts words it. */ publishError?: string } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
@@ -225,6 +225,7 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
           else reply(c, a);
         }
         else if (c.phase === "prepare") reply(c, opts.prepares?.length ? opts.prepares.shift() : { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN });
+        else if (c.phase === "publish" && opts.publishError) queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: false, error: opts.publishError }));
         else if (c.phase === "publish") reply(c, { status: "published", branch: `bossman-ci/${c.ticketId}`, commit: c.commit, hasWorkflows: opts.workflows !== false });
         else if (c.phase === "unpublish") reply(c, { status: "unpublished", branch: `bossman-ci/${c.ticketId}` });
         else if (c.phase === "finish" && opts.finishes?.length) reply(c, opts.finishes.shift());
@@ -749,6 +750,67 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
       // The date is gone (BOS-4238, review round 1: cleared, not moved to now, so a hold that still waits on something shows no date).
       expect((await holdView(c.db, c.ticket.id))?.releaseAt ?? null).toBeNull();
+    });
+  });
+
+  // BOS-4254: the runner's push of the merge copy is refused as the second account being suspended. The wording is the live text
+  // Brains recorded on 11 Dec from the 15 refused pushes (our records cut it before git's status line), so no status is in it.
+  describe("BOS-4254: the runner's push is refused as the second account being suspended", () => {
+    const PUSH_SUSPENDED = "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Your account is suspended. Please visit https://support.github";
+    const pausedCards = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
+    const open = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
+
+    it("starts the pause and the one owner card, holds the merge, sends nothing back, and calls GitHub with no token", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
+      // Nothing reached GitHub, so there is no copy to delete: no unpublish with the refused token.
+      expect(c.merges()).toEqual(["prepare", "publish"]);
+      expect(c.gh.state.writeAuth).toEqual([]);
+      expect(c.gh.state.cancels).toEqual([]);
+      const said = (await c.events()).find((e) => /GitHub CI is paused/.test(e));
+      expect(said).toContain("Not merged: GitHub CI is paused");
+      expect(said).toContain("Your account is suspended");
+      // One card, the pause's, to the owner: no "merge didn't finish" card for the ticket and no send-back.
+      expect(await open(c)).toEqual([{ dedupeKey: expect.stringContaining(`owner-todo:ci-token-paused:${c.company.id}:`) }]);
+      expect(await pausedCards(c)).toEqual([expect.objectContaining({ tier: "owner", status: "open" })]);
+      expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toHaveLength(1);
+      const held = await holdView(c.db, c.ticket.id);
+      expect(held).toMatchObject({ system: true, releaseAt: expect.any(String) });
+      expect(held!.reason).toContain("GitHub CI is paused");
+    });
+
+    it("a push refusal then a re-run refusal in the same episode is one card", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED }));
+      await landingEnds(c);
+      await pauseCiToken(c.db, c.company.id, { status: 401, said: "Bad credentials (made-up)" });
+      expect(await pausedCards(c)).toHaveLength(1);
+    });
+
+    it("the same text with git's own 'returned error: 403' line after it is read the same way", async () => {
+      const c = (ctx = await setup({ publishError: `${PUSH_SUSPENDED}\nfatal: unable to access 'https://github.com/leon/site.git/': The requested URL returned error: 403` }));
+      expect(await landingEnds(c)).toMatchObject({ outcome: "check_stuck" });
+      expect(await open(c)).toEqual([{ dedupeKey: expect.stringContaining("owner-todo:ci-token-paused:") }]);
+    });
+
+    it.each([
+      ["a plain 'Permission to ... denied' 403 (a missing permission, not the account)", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: Permission to leon/site.git denied to ci-user.\nfatal: unable to access 'https://github.com/leon/site.git/': The requested URL returned error: 403"],
+      ["a workflow-scope refusal", "Couldn't push the merge commit to bossman-ci/6d1f for the git host's CI: remote: error: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/ci.yml` without `workflow` scope"],
+      ["Boss Man's own secrets-scan refusal that quotes the words", "Not pushed to GitHub: the secrets scan found something in the branch.\nYour account is suspended"],
+    ])("%s: no pause, no pause card; the ticket gets its own merge card as before", async (_n, error) => {
+      // The gate's own check runs beside the push (queue: true), so a push that throws ends the attempt once that check has too.
+      const c = (ctx = await setup({ publishError: error, queue: true }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "failed" });
+      expect(await pausedCards(c)).toEqual([]);
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
+      expect(await open(c)).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
+    });
+
+    it("with no second account's token the owner's own token pushed: the refusal is the owner's account, so no pause and the merge card stays", async () => {
+      const c = (ctx = await setup({ publishError: PUSH_SUSPENDED, noCiToken: true, queue: true }));
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "failed" });
+      expect(await pausedCards(c)).toEqual([]);
+      expect((await open(c)).map((d) => d.dedupeKey)).toContain(`merge-stuck:${c.ticket.id}`);
     });
   });
 

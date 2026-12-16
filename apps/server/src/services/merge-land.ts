@@ -14,6 +14,7 @@ import { record } from "./activity.js";
 import { leftLineSince, lineEvent, recordCancelled, type FailReason } from "./merge-line.js";
 import { recordFailedAttempt } from "./merge-failures.js";
 import { mainMoved } from "./merge-train.js";
+import { foldFromOpenCards } from "./ci-token-pause.js";
 import { openHold, releaseReadyHolds } from "./review-holds.js";
 import { carriedTitles } from "./merge-queue.js";
 import { INFRA_RETRY_ATTEMPTS, INFRA_RETRY_BASE_MS, isSignoffPending, landingText, LOCK_RETRY_ATTEMPTS, LOCK_RETRY_BASE_MS, LOCK_RETRY_TEXT, MERGE_ACTIVITY_MS, ReviewError, ReviewHeldError, SETTLE_FREE_TRIES, SignoffPendingError, type LandingStatus, type LandOptions } from "./review-common.js";
@@ -376,6 +377,9 @@ export async function gitRetryWait(ctx: Pick<ReviewCtx, "db" | "phases" | "beatN
 export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: string): Promise<string[]> {
   const { db, deps } = ctx;
   if (deps.isLeader && !deps.isLeader()) return [];
+  // BOS-4254: merge cards open for a push GitHub refused as the second account being suspended close into the one pause card, and
+  // their merges are held on it, before the holds are read. Only the sweep's and a merge's own pass (no ticket named) does this.
+  if (!ticketId) await foldFromOpenCards(db, async (companyId) => !!(await deps.gitCiToken?.(companyId).catch(() => undefined)));
   return releaseReadyHolds(db, (id) => this.startLanding(id, "Boss Man (what this merge waited on is merged and live)"), ticketId);
 }
 
