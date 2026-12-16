@@ -36,10 +36,10 @@ import { watchCiTokenGrant } from "./services/ci-identity-card.js";
 import { AnswerError, UPDATE_RUNNERS, clearOwnerTodo, decisionsService, setDecisionSettledListener, setOwnerTodoFacts } from "./services/decisions.js";
 import { githubWatchService, WATCH_TOKEN_ENV } from "./services/github-watch.js";
 import { markOwnerOpened, recentClosedNotices } from "./services/closed-notice.js";
-import { getHold, holdBlocksStarts, maintenanceService } from "./services/maintenance.js";
+import { checkHoldWait, getHold, maintenanceService } from "./services/maintenance.js";
 import { serverCeo, serverCompany } from "./services/server-company.js";
 import { runnerBusy, runnerChecks, serverWaitChecks, updateCheckMarks, updateWaitCountsRun, workerChecks } from "./services/runner-busy.js";
-import { activeWaits, checkCountingWaits, runnerHoldWait } from "./services/update-waits.js";
+import { activeWaits, checkCountingWaits } from "./services/update-waits.js";
 import { runnerWatchService } from "./services/runner-watch.js";
 import { runnerReportService } from "./services/runner-report.js";
 import { createErrorBuffer, logCompany, logMessage } from "./services/error-buffer.js";
@@ -465,11 +465,8 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2786: a wrap-up (the owner's or Boss Man's own) is its own row, which blocks every runner check as its message to
     // agents says ("no new checks either"); it used to be read through runnerCardHold, which leaves a wrap-up out, so merge
     // and quick checks kept starting during one.
-    drainPending: async () => {
-      const h = await getHold(db);
-      if (!h || !holdBlocksStarts(h, opts.now?.() ?? new Date())) return null;
-      return h.kind === "wrapup" ? "wrapup" : runnerHoldWait(h);
-    },
+    // BOS-3963: asked as "checks" (maintenance.ts checkHoldWait), so Boss Man's own wrap-up keeps checks held from its start.
+    drainPending: checkHoldWait(db, () => opts.now?.() ?? new Date()),
     scanList: () => privateDetails.forRunner(),
     scanListWarning,
     send: (id, c) => runners.send(id, c),
@@ -1429,6 +1426,7 @@ export async function buildApp(opts: AppOptions) {
   const mainCi = mainCiService(db, {
     gitHosts,
     gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN,
+    gitCiToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_CI_TOKEN,
     createTicket: (projectId, input) => work.createTicket(projectId, input),
     // BOS-3247: main failing at the same workflow, job and step as an open shared-check fault joins that fault.
     joinFault: (p) => joinMainCiFailure(db, { fault: (kind, f) => ledger.found(kind, f) }, p),
@@ -2054,7 +2052,7 @@ export async function buildApp(opts: AppOptions) {
       // keys. Picking a purpose clears anything the owner set before, which the screen has already shown them.
       const purposePatch =
         purpose !== undefined
-          ? { purpose, purposeToggles: presetToggles(purpose) }
+          ? { purpose, purposeToggles: { ...presetToggles(purpose), mergeTrain: await checkQueueSvc.train() } } // BOS-3941: the merge train is a server-wide switch a purpose doesn't change, so the stored flag keeps what is really on
           : purposeToggles !== undefined
             ? { purposeToggles: mergeToggles((await db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, id)))[0]?.t ?? null, purposeToggles) }
             : {};
@@ -2088,7 +2086,7 @@ export async function buildApp(opts: AppOptions) {
       const [c] = await db.update(companies).set(patch).where(eq(companies.id, id)).returning();
       if (!c) return reply.code(404).send({ error: "not_found" });
       // Picking or changing the purpose fills the toggles, so record the purpose and what it turned on or off.
-      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles), detail: { purpose } });
+      if (purpose !== undefined && purpose !== before?.purpose) await record(db, { companyId: id, kind: "settings", summary: presetChangeLine(purpose, before?.purposeToggles, before?.purpose, await checkQueueSvc.train()), detail: { purpose } });
       // BOS-3264: a company that has just picked its purpose gets the starter regular jobs of the roles it already has.
       if (purpose !== undefined && !before?.purpose) await starterJobs.ensure(id).catch((e) => app.log.warn(`Starter regular jobs for ${id}: ${e instanceof Error ? e.message : String(e)}`));
       if (purposeToggles !== undefined && purpose === undefined) await record(db, { companyId: id, kind: "settings", summary: `Owner changed purpose toggles: ${Object.keys(purposeToggles).join(", ")}`, detail: { purposeToggles } });
@@ -2117,7 +2115,9 @@ export async function buildApp(opts: AppOptions) {
       // Retired agents (R62) only show on the Agents page, so they can't be given new work.
       const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
-      return rows.map((c) => ({ ...c, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
+      const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
+      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.

@@ -2,11 +2,13 @@
 // and what happened to every job. The runner runs the jobs; nothing here touches a lock file or a process.
 //
 // Rules the tests pin down:
-//  - serving order (see `serving`): jobs fixing main first, then the merge holding the landing turn, then merge jobs that have
-//    waited MERGE_STARVE_MS (BOS-3940), then pre-review jobs that have waited QUICK_STARVE_MS, then (on machines with two or more slots) seated merge train members, then the "with the merges"
-//    group (every merge job, and any pre-review job moved to front), then the other pre-review jobs (BOS-3932: a waiting merge
-//    check starts before any waiting pre-review check, whatever its age or urgency); inside a group, moved to front first, then
-//    tier (urgent, ordinary, background lane until it ages), then oldest. A slot is kept for a waiting quick check (`admits`);
+//  - serving order (see `serving`): jobs fixing main first, then main re-runs, the merge holding the landing turn, gate re-runs,
+//    then jobs explicitly moved to the front (BOS-4083), then merge jobs that have waited MERGE_STARVE_MS (BOS-3940; alternating
+//    turns with starved pre-review checks on one-slot machines, BOS-4083), then pre-review jobs that have waited QUICK_STARVE_MS,
+//    then (on machines with two or more slots) seated merge train members, then the "with the merges" group (every merge job, and
+//    any pre-review job moved to front), then the other pre-review jobs (BOS-3932: a waiting merge check starts before any waiting
+//    pre-review check, whatever its age or urgency); inside a group, tier (urgent, ordinary, background lane until it ages), then
+//    oldest. A slot is kept for a waiting quick check (`admits`);
 //  - while a project's main is red only jobs fixing main run (merge jobs of other tickets wait, they don't fail); pre-review jobs keep running;
 //  - a passed job on the same tree satisfies a request of equal or narrower scope, so the same tree is never checked twice;
 //  - a job never leaves the queue without a recorded reason (stuck / cancelled / re-queued all carry one).
@@ -19,7 +21,7 @@ import { checkFailureFacts, checkLogFacts, firstFailingLine, FULL_LOG_RETENTION_
 import { stageLine } from "./check-stage-line.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { WAIT_RULES, blocksClass } from "./update-waits.js";
-import { agedTier, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
+import { agedTier, frontWaiting, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
@@ -40,6 +42,11 @@ export const CHECK_QUEUE_MODE_KEY = "check_queue_mode";
 export const DEFAULT_CHECK_SLOTS = 1;
 /** Why a queued job was cancelled when a newer request of the same ticket replaced it: not a failure, the newer job is the live one. */
 export const SUPERSEDED_TEXT = "A newer commit of this ticket was queued for checking, so this older request was dropped.";
+/**
+ * BOS-3983: why a merge-train member's check was cancelled when the fix for a red main took the train first. Like
+ * SUPERSEDED_TEXT, not the ticket's doing: the job lends its place and "Move to front" to the ticket's next merge job.
+ */
+export const FIX_FIRST_TEXT = "The fix for the broken main lands first, so this merge waits for a place again and its check was stopped.";
 /**
  * Upper bound for check_slots. The runner enforces its own slot count (BOSSMAN_CHECK_SLOTS) on every job too (BOS-805), so a
  * check_slots above it only means jobs wait in the runner's line: the effective limit is the smaller of the two. The server
@@ -267,8 +274,9 @@ export function checkQueue(db: Db) {
     const keepAll = !!mark?.p1 && !!mark.urgent;
     const states = keepAll ? ["queued", "running", "passed", "cancelled", "failed", "stuck"] : ["queued", "running", "passed", "cancelled"];
     const earlier = (await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, states as Array<CheckJob["state"]>)))).filter(
-      // A cancel lends its place only when it was the "newer commit" drop (main moved or a restart); a deliberate cancel does not.
-      (j) => keepAll || j.state === "queued" || j.state === "running" || (j.endedAt && j.endedAt.getTime() >= since && (j.state === "passed" || j.reason === SUPERSEDED_TEXT)),
+      // A cancel lends its place only when it was the "newer commit" drop (main moved or a restart) or the move back for a red
+      // main's fix (BOS-3983); a deliberate cancel does not.
+      (j) => keepAll || j.state === "queued" || j.state === "running" || (j.endedAt && j.endedAt.getTime() >= since && (j.state === "passed" || j.reason === SUPERSEDED_TEXT || j.reason === FIX_FIRST_TEXT)),
     );
     let at: Date | null = null;
     let front: { at: Date; by: string | null } | null = null;
@@ -418,8 +426,8 @@ export function checkQueue(db: Db) {
     // BOS-3940: while a merge check that can run now has itself waited MERGE_STARVE_MS, the starved pre-review checks no longer
     // rank above the merges: every merge goes first, in its usual order, then they do. So a pre-review backlog more than an hour
     // deep can't keep every merge out of every slot for hours (7 Dec, 02:12-04:50), and it ends as soon as the merges have gone.
-    // `mergeLate` is set below, once the train's held-back merges are known.
-    const lift = (j: CheckJob) => (starved(j) && !mergeLate ? 2 : trainFirst && seatOf.has(j.id) ? 1 : 0);
+    // `mergeLateCompanies` is set below, once the train's held-back merges are known.
+    const lift = (j: CheckJob) => (starved(j) && !mergeLateCompanies.has(j.companyId) ? 2 : trainFirst && seatOf.has(j.id) ? 1 : 0);
     const views = new Map<string, ReturnType<typeof trainView>>();
     if (queued.some((j) => j.kind === "merge" && !j.fixesMain) && (await train())) for (const j of queued) if (j.kind === "merge" && !views.has(j.projectId)) views.set(j.projectId, trainView(j.projectId));
     const marks = await tiers([...new Set([...queued.map((j) => j.ticketId), ...[...views.values()].flatMap((v) => v?.seated ?? [])])]);
@@ -463,16 +471,42 @@ export function checkQueue(db: Db) {
     // own tier and place, and spent up to 14 of the turn's 25 minutes waiting for a slot (18 Nov). The turn is in memory
     // in this process, the one that runs the landings and serves the queue.
     const turn = (j: CheckJob) => j.kind === "merge" && landingTurns.holds(j.projectId, j.ticketId);
-    // Only on a machine with two or more slots (`trainFirst`): there the slots−1 long-job reserve keeps a slot for quick checks.
-    // On a one-slot machine a chain of merges could each wait 30 minutes behind the one before, so the starved quick check keeps
-    // its place first and the two take turns, as BOS-3743 set it up.
-    const mergeLate = trainFirst && queued.some((j) => j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS);
+    // On a machine with two or more slots (`trainFirst`), the slots−1 long-job reserve keeps a slot for quick checks, so any
+    // servable merge aged >= MERGE_STARVE_MS lifts merges ahead of starved pre-review checks (BOS-3940).
+    // BOS-4083: on a one-slot machine (`!trainFirst`), keeping `mergeLate` off forever let a >= QUICK_STARVE_MS pre-review
+    // backlog starve every merge indefinitely (10 Dec: 4 merges waited 101-207 min while quick checks ran back-to-back). Instead,
+    // once a company has both a >= MERGE_STARVE_MS merge and a >= QUICK_STARVE_MS pre-review check waiting, alternate turns using
+    // its most recently started check: after a pre-review check starts, the next turn goes to a merge; once a merge starts, the
+    // next turn returns to a starved pre-review check, so neither side starves.
+    const lateMergeCompanies = new Set<string>();
+    for (const j of queued) {
+      if (j.kind === "merge" && !j.fixesMain && !trainHeld.has(j.id) && !red.has(j.projectId) && now.getTime() - j.queuedAt.getTime() >= MERGE_STARVE_MS) {
+        lateMergeCompanies.add(j.companyId);
+      }
+    }
+    const mergeLateCompanies = new Set<string>();
+    if (trainFirst) {
+      for (const cid of lateMergeCompanies) mergeLateCompanies.add(cid);
+    } else if (lateMergeCompanies.size) {
+      for (const cid of lateMergeCompanies) {
+        if (!queued.some((j) => j.companyId === cid && starved(j))) continue;
+        const [last] = await db
+          .select({ kind: checkJobs.kind })
+          .from(checkJobs)
+          .where(and(eq(checkJobs.companyId, cid), isNotNull(checkJobs.startedAt)))
+          .orderBy(desc(checkJobs.startedAt), sql`${checkJobs.endedAt} desc nulls first`)
+          .limit(1);
+        if (last?.kind === "pre_review") mergeLateCompanies.add(cid);
+      }
+    }
     // BOS-2453: the gate's re-run of the test files GitHub CI failed is part of a merge already under way, and small (only the
     // named files), so it starts next after a fix for main and the landing turn, whatever the ticket's own tier. It used to rank
     // at the ticket's tier (read from the ticket, so a background-lane merge's re-run was tier 2): BOS-2365's waited 45 minutes
     // on 24 Nov, hit the re-run's time limit and sent the ticket back. A red main still holds it back like any merge.
     // BOS-3567: a re-run on main's tip of a test two tickets failed decides whether main is broken, and every ticket failing that
     // test waits on its answer, so it starts first, below only a fix for a red main. It is small (the named files only).
+    // BOS-4083: explicit Move to front (`frontAt`, or a seated train block's latest `frontAt`) ranks ahead of `lift` (starved
+    // pre-review checks and seated train members), while staying below fixesMain, isMainRerun, landing turn and isGateRerun.
     const order = queued
       .filter((j) => !(red.has(j.projectId) && j.kind === "merge" && !j.fixesMain) && !trainHeld.has(j.id))
       .sort((a, b) => {
@@ -483,9 +517,9 @@ export function checkQueue(db: Db) {
           Number(isMainRerun(b)) - Number(isMainRerun(a)) ||
           Number(turn(b)) - Number(turn(a)) ||
           Number(isGateRerun(b)) - Number(isGateRerun(a)) ||
+          kb.front - ka.front ||
           lift(b) - lift(a) ||
           Number(withMerges(b)) - Number(withMerges(a)) ||
-          kb.front - ka.front ||
           ka.tier - kb.tier ||
           ka.at - kb.at ||
           ka.seat - kb.seat ||
@@ -542,12 +576,14 @@ export function checkQueue(db: Db) {
   /**
    * BOS-1516: "Move to front" for a ticket still waiting for a merge train seat. It has no check job to mark yet, so the move is
    * made on the train: the ticket is seated ahead of every other waiting ticket (below a merge-line fix). True when it moved,
-   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in tier). Nothing is skipped: it
+   * false when it isn't waiting for a seat (not joined yet, already seated, or already first in line). Nothing is skipped: it
    * still runs its whole check once seated.
+   * BOS-3879: the move is made with the train's `front` (not `retier(0)`), because an urgent ticket is already tier 0 and the
+   * old tier-only raise found nothing to change, so the CEO's prioritise_merge said "nothing to move" for it (BOS-3859, BOS-3873).
    */
   async function moveSeatWaiter(companyId: string, ticketId: string, by: string, reason?: string, now = new Date()): Promise<boolean> {
     const [t] = await db.select({ projectId: tickets.projectId }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, companyId)));
-    if (!t || !retierWaiting(t.projectId, ticketId, 0)) return false;
+    if (!t || !frontWaiting(ticketId)) return false;
     await record(db, { companyId, ticketId, kind: "reorganised", summary: `${by} moved this merge to the front of the merge line${reason ? `: ${reason}` : ""}`, detail: { by, reason: reason ?? null, where: "train" }, at: now });
     return true;
   }

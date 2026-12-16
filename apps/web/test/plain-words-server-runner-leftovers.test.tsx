@@ -24,6 +24,12 @@ describe("Settings → Updates → Server health: the biggest parts of the datab
     expect(line.textContent).toMatch(/^Biggest parts of the database now: decision cards 0 MB, runs 0 MB, check records 0 MB, runner messages 0 MB, notifications 0 MB\.$/);
   });
 
+  it("BOS-3476: shows each part's change in 7 days when a week-old reading names it, and nothing when it does not", () => {
+    cleanup();
+    render(<BiggestTables tables={[{ name: "runs", bytes: 3 * 1024 ** 3, weekAgoBytes: 2 * 1024 ** 3 }, { name: "decisions", bytes: 1024 ** 3, weekAgoBytes: null }]} />);
+    expect(screen.getByTestId("health-tables").textContent).toMatch(/^Biggest parts of the database now: runs 3\.0 GB \(\+1\.0 GB in 7 days\), decision cards 1\.0 GB\.$/);
+  });
+
   it("a table with no worded name falls back to 'other records'", () => {
     expect(tableWords("some_new_table")).toBe("other records");
     cleanup();
