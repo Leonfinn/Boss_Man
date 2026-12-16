@@ -15,9 +15,9 @@ import { alertNoBlocker } from "./no-blocker-alert.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
-import { activity, agents, checkJobs, companies, decisions, engagementMessages, engagements, keyResults, milestones, notifications, objectives, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
-import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LET_CEO_DECIDE, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import type { AlertInput } from "./alert-ladder.js";
+import { activity, agents, checkJobs, companies, decisions, engagementMessages, engagements, keyResults, milestones, notifications, objectives, reviewHolds, reviewHoldWaits, reviewRequests, runnerEvents, runners, runs, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../db/schema.js";
+import { CANCEL_RUN, ceoFirstMergeNote, CHASE, DROP, KEEP_WAITING, LEAVE_IT, raiseMergeStuck, REASSIGN, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
+import type { AlertInput, Ladder } from "./alert-ladder.js";
 import { accountUsedUp, heldWords } from "./account-used-up.js";
 import type { alertClearing } from "./alert-clearing.js";
 import { raiseDueGoalChecks } from "./goal-check.js";
@@ -50,7 +50,8 @@ import { CARRY_ON_NOTE, IDLE_AGENTS_REASON, IDLE_SLOT_REASON, MISSED_REASON, NOT
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { PLAN_GRACE_MS, planHoldsAlerts } from "./ceo-plan.js";
 import { GIT_RETRY_NOTE } from "./git-transport-fault.js";
-import { checkPassedSince } from "./merge-line.js";
+import { checkPassedSince, MERGE_LINE_KIND } from "./merge-line.js";
+import { BANNER_FAULT_KINDS } from "./line-faults.js";
 import { waitingForSeat } from "./merge-train.js";
 import type { LineFound } from "./stuck-line-rules.js";
 import { startForRegularJobs } from "./stuck-ledger.js";
@@ -245,6 +246,132 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     return unreportedAfterMerge(criteria, b.stateNote).length > 0 && !failedAfterMerge(criteria, b.stateNote).length;
   };
 
+  /** Merge-queue attempt failure reasons caused by a gate, transport or host fault rather than a code problem (BOS-4286). */
+  const GATE_FAULT_REASONS = new Set(["git_transport", "git_transport_retried", "gate_fault", "lock_timeout", "restart"]);
+  /** Company-level stuck-work fault kinds that mean merges are blocked by a shared gate fault (BOS-4286). */
+  const SHARED_GATE_FAULT_KINDS = [...BANNER_FAULT_KINDS, "merge-failures"] as const;
+
+  /**
+   * BOS-4286: approved blockers in review that are held only by an active merge pause, a shared gate fault,
+   * or a merge-gate push refusal / transport fault (works on today's origin/main without BOS-4238/BOS-4254).
+   * Batched into O(1) queries so the sweep stays constant-query per live dependency count (BOS-409).
+   */
+  async function approvedHeldByGateOrPause(reviewBlockers: Array<{ id: string; companyId: string }>, t: Date): Promise<Set<string>> {
+    if (!reviewBlockers.length) return new Set();
+    const reviewIds = reviewBlockers.map((b) => b.id);
+    const allReviews = await db.select().from(reviewRequests).where(inArray(reviewRequests.ticketId, reviewIds));
+    const byTicket = new Map<string, Array<typeof reviewRequests.$inferSelect>>();
+    for (const r of allReviews) {
+      const list = byTicket.get(r.ticketId);
+      if (list) list.push(r);
+      else byTicket.set(r.ticketId, [r]);
+    }
+    const approvedAt = new Map<string, Date>();
+    for (const [id, rows] of byTicket) {
+      const round = Math.max(...rows.map((r) => r.round));
+      const latest = rows.filter((r) => r.round === round);
+      if (!latest.length || evaluate(latest) !== "passed") continue;
+      const decided = latest.reduce<Date | null>((m, r) => (r.decidedAt && (!m || r.decidedAt > m) ? r.decidedAt : m), null);
+      approvedAt.set(id, decided ?? new Date(0));
+    }
+    const approvedIds = [...approvedAt.keys()];
+    if (!approvedIds.length) return new Set();
+
+    const openSignoffs = new Set(
+      (await db
+        .select({ ticketId: sql<string>`${decisions.context}->>'ticketId'` })
+        .from(decisions)
+        .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, inArray(sql`${decisions.context}->>'ticketId'`, approvedIds))))
+        .map((r) => r.ticketId),
+    );
+    const openHolds = await db.select().from(reviewHolds).where(and(eq(reviewHolds.status, "open"), inArray(reviewHolds.ticketId, approvedIds)));
+    const manualHoldTickets = new Set(openHolds.filter((h) => h.reviewerAgentId !== null).map((h) => h.ticketId));
+    const candidates = approvedIds.filter((id) => !openSignoffs.has(id) && !manualHoldTickets.has(id));
+    if (!candidates.length) return new Set();
+
+    const maint = await getHold(db);
+    if (maint && holdBlocksStarts(maint, t, "checks")) return new Set(candidates);
+
+    const candidateSet = new Set(candidates);
+    const systemHolds = openHolds.filter((h) => h.reviewerAgentId === null && candidateSet.has(h.ticketId));
+    const holdTicketById = new Map(systemHolds.map((h) => [h.id, h.ticketId] as const));
+    const systemDecisionHeld = new Set(
+      systemHolds.length
+        ? (await db
+            .select({ holdId: reviewHoldWaits.holdId })
+            .from(reviewHoldWaits)
+            .innerJoin(decisions, eq(decisions.id, reviewHoldWaits.blockerDecisionId))
+            .where(and(inArray(reviewHoldWaits.holdId, systemHolds.map((h) => h.id)), eq(decisions.status, "open"))))
+            .flatMap((r) => {
+              const tid = holdTicketById.get(r.holdId);
+              return tid ? [tid] : [];
+            })
+        : [],
+    );
+
+    const companyByTicket = new Map(reviewBlockers.map((b) => [b.id, b.companyId] as const));
+    const candidateCompanies = [...new Set(candidates.map((id) => companyByTicket.get(id)!))];
+    const pausedCompanies = new Set(
+      (await db.select({ id: companies.id }).from(companies).where(and(inArray(companies.id, candidateCompanies), eq(companies.paused, true)))).map((c) => c.id),
+    );
+    const faultOrPauseCompanies = new Set(
+      (await db
+        .select({ companyId: decisions.companyId })
+        .from(decisions)
+        .where(
+          and(
+            inArray(decisions.companyId, candidateCompanies),
+            eq(decisions.status, "open"),
+            or(
+              and(
+                sql`(${decisions.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner')`,
+                sql`${decisions.context}->'fault'->>'kind' in (${sql.join(SHARED_GATE_FAULT_KINDS.map((k) => sql`${k}`), sql`, `)})`,
+              ),
+              like(decisions.dedupeKey, "owner-todo:ci-token-paused:%"),
+              like(decisions.dedupeKey, "merge-pause:%"),
+              sql`${decisions.context}->>'type' = 'merge_pause'`,
+            ),
+          ),
+        ))
+        .map((r) => r.companyId),
+    );
+
+    const checkStuckTickets = new Set(
+      (await db
+        .select({ ticketId: sql<string>`${decisions.context}->>'ticketId'` })
+        .from(decisions)
+        .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'check_stuck'`, inArray(sql`${decisions.context}->>'ticketId'`, candidates))))
+        .map((r) => r.ticketId),
+    );
+    const attemptRows = await db
+      .select({ ticketId: activity.ticketId, at: activity.at, reason: sql<string | null>`${activity.detail}->>'reason'` })
+      .from(activity)
+      .where(and(inArray(activity.ticketId, candidates), eq(activity.kind, MERGE_LINE_KIND), sql`${activity.detail}->>'event' = 'attempt_failed'`))
+      .orderBy(desc(activity.at));
+    const latestFailReason = new Map<string, string>();
+    for (const r of attemptRows) {
+      if (!r.ticketId || !r.reason || latestFailReason.has(r.ticketId)) continue;
+      const since = approvedAt.get(r.ticketId);
+      if (since && r.at < since) continue;
+      latestFailReason.set(r.ticketId, r.reason);
+    }
+
+    const suppressed = new Set<string>();
+    for (const id of candidates) {
+      const cid = companyByTicket.get(id)!;
+      if (
+        pausedCompanies.has(cid) ||
+        faultOrPauseCompanies.has(cid) ||
+        systemDecisionHeld.has(id) ||
+        checkStuckTickets.has(id) ||
+        GATE_FAULT_REASONS.has(latestFailReason.get(id) ?? "")
+      ) {
+        suppressed.add(id);
+      }
+    }
+    return suppressed;
+  }
+
   async function staleBlockers(t: Date) {
     // Only live dependencies: the blocked ticket isn't done and no decision stands in for the blocker.
     const deps = await db
@@ -293,12 +420,43 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         : []
       ).map((r) => [r.id, r.at]),
     );
+    const engAnswered = new Map(
+      (engagementIds.length
+        ? await db
+            .select({ id: sql<string>`${decisions.context}->>'blockerEngagementId'`, at: max(decisions.answeredAt) })
+            .from(decisions)
+            .where(and(eq(decisions.kind, "stale_blocker"), eq(decisions.status, "answered"), inArray(sql`${decisions.context}->>'blockerEngagementId'`, engagementIds)))
+            .groupBy(sql`${decisions.context}->>'blockerEngagementId'`)
+        : []
+      ).flatMap((r) => (r.id && r.at ? [[r.id, r.at] as const] : [])),
+    );
+    const reviewBlockers = [...blockers.values()]
+      .filter((b) => b.t.systemState === "review" && !b.t.mergeCommit)
+      .map((b) => ({ id: b.t.id, companyId: b.t.companyId }));
+    const gateHeldBlockers = await approvedHeldByGateOrPause(reviewBlockers, t);
+    const ceoOnlyLadder = (ticketId: string | null): Ladder => ({
+      rung: "ceo",
+      since: t.toISOString(),
+      ticketId,
+      about: [],
+      topRung: "ceo",
+      hops: [{ to: "ceo", at: t.toISOString(), why: "stale-blocker alerts go to the CEO only" }],
+    });
 
     for (const { dep, blocked } of deps) {
-      const ctx: DecisionContext = { type: "stale_blocker", dependencyId: dep.id, blockedTicketId: blocked.id, blockerTicketId: dep.blockerTicketId, blockerEngagementId: dep.blockerEngagementId };
+      const ctx: Extract<DecisionContext, { type: "stale_blocker" }> = {
+        type: "stale_blocker",
+        dependencyId: dep.id,
+        blockedTicketId: blocked.id,
+        blockerTicketId: dep.blockerTicketId,
+        blockerEngagementId: dep.blockerEngagementId,
+        ladder: ceoOnlyLadder(dep.blockerTicketId ?? blocked.id),
+      };
       if (dep.blockerTicketId) {
         const b = blockers.get(dep.blockerTicketId);
         if (!b || b.t.systemState === "done") continue;
+        // BOS-4286: approved work held only by an active merge pause, shared gate fault or gate push refusal is not a stale blocker.
+        if (gateHeldBlockers.has(b.t.id)) continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
         // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
@@ -321,7 +479,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           header: `"${b.t.title}" (${who}) has blocked`,
           titles: [blocked.title],
           idle,
-          options: [CHASE, REASSIGN, LET_CEO_DECIDE, DROP],
+          options: [CHASE, REASSIGN, LEAVE_IT, DROP],
           // Nobody to chase means it needs an owner.
           recommended: b.t.assigneeAgentId || b.t.assignedToOwner ? CHASE : REASSIGN,
           companyId: blocked.companyId,
@@ -330,7 +488,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       } else if (dep.blockerEngagementId) {
         const e = blockerEngagements.get(dep.blockerEngagementId);
         if (!e || e.status === "signed_off") continue;
-        const idle = t.getTime() - later(e.createdAt, msgActivity.get(e.id))!.getTime();
+        const idle = t.getTime() - later(later(e.createdAt, msgActivity.get(e.id)), engAnswered.get(e.id))!.getTime();
         if (idle < limits.staleAfterMs) continue;
         const key = `engagement:${e.id}`;
         const one = stale.get(key);
@@ -344,7 +502,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           header: `The engagement "${e.title}" (${e.status.replace("_", " ")}) has blocked`,
           titles: [blocked.title],
           idle,
-          options: [CHASE, LET_CEO_DECIDE, DROP],
+          options: [CHASE, LEAVE_IT, DROP],
           recommended: e.status === "rejected" ? DROP : CHASE,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
@@ -381,8 +539,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       }
       liveKeys.add(key);
       fresh.delete(key);
-      if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended) {
-        await db.update(decisions).set({ question: e.question, options: e.options, recommendedOption: e.recommended, context: e.ctx }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      const existingLadder = (d.context as { ladder?: Ladder } | null)?.ladder;
+      const needsLadder = !existingLadder || existingLadder.rung !== "ceo" || existingLadder.topRung !== "ceo";
+      if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended || needsLadder) {
+        const ladder: Ladder = existingLadder ? { ...existingLadder, rung: "ceo", topRung: "ceo" } : e.ctx.ladder!;
+        await db.update(decisions).set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder } }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
     for (const [key, e] of fresh) {
