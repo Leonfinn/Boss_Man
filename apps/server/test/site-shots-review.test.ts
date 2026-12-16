@@ -237,10 +237,11 @@ describe("BOS-4147: reviewer must open all site screenshots before approving", (
     for (const id of ids) expect(refused1).toContain(`open_attachment id="${id}"`);
 
     // approved_hold is also refused before opening.
+    const futureHoldDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
     const refusedHold = textOf(
       await revClient.callTool({
         name: "review",
-        arguments: { action: "submit", ticketId: t.id, verdict: "approved_hold", holdReason: "Wait for tomorrow", holdUntil: "2026-12-12", summary: "Looks good. New words: none" },
+        arguments: { action: "submit", ticketId: t.id, verdict: "approved_hold", holdReason: "Wait for tomorrow", holdUntil: futureHoldDate, summary: "Looks good. New words: none" },
       }),
     );
     expect(refusedHold).toContain("haven't opened all of its per-engine screenshots yet");
