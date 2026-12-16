@@ -292,7 +292,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!deps.gitHosts || !deps.gitToken || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase)
       throw new ReviewError(409, "Couldn't check whether this branch carries other tickets' unmerged work: Boss Man doesn't know this project's git host or has no git token. Nothing was merged.");
     const { t: fresh, defaultBranch, repoUrl } = await ticketWithRepo(t.id);
-    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase);
+    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase, fresh.projectId);
     const viaHost = deps.gitHosts;
     // The commit the host reviewed each other open ticket's pull request at.
     const theirs: Array<{ ticketId: string; head: string }> = [];

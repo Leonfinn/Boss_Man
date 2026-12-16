@@ -201,6 +201,7 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
 
     const res = await calls.prune({ now });
     expect(res.deleted).toBe(2);
+    expect(res.bytes).toBeGreaterThan(0);
 
     const left = await ctx.db.select().from(githubCallCounts).where(eq(githubCallCounts.companyId, ctx.mine.company.id));
     expect(left.map((r) => r.kind).sort()).toEqual(["cancel", "read"]);
@@ -248,6 +249,13 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
       await calls.record({ companyId: ctx.mine.company.id, projectId: ctx.mine.project.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "refused" });
     }
     expect(await cardsOfKind("github_calls_refused")).toHaveLength(1);
+
+    // Even if the CEO answers the card, another refused call in the same hour (hour 10) does not raise a duplicate card.
+    await ctx.decisions.answer(refusedCards[0]!.id, "Got it");
+    clock = new Date("2026-12-12T10:50:00.000Z");
+    await calls.record({ companyId: ctx.mine.company.id, projectId: ctx.mine.project.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "refused" });
+    expect(await cardsOfKind("github_calls_refused")).toHaveLength(1);
+    clock = new Date("2026-12-12T11:10:00.000Z");
 
     // 2. Table size ceiling (20 MB): under ceiling raises nothing; over 20 MB raises 1 CEO card, once only.
     const under = await calls.prune({ now: clock });
