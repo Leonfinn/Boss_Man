@@ -1659,6 +1659,14 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
     expect(await autoRows()).toHaveLength(1);
   });
 
+  /** BOS-4304: a ticket parked until tomorrow whose reason names another ticket by reference; that ticket was marked done 30 minutes ago. Nothing links the two. */
+  const parkedOnDone = async (title: string, state: "blocked" | "backlog") => {
+    const [co] = await ctx.db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, ctx.companyId));
+    const other = await ctx.ticket({ title: "The other ticket", systemState: "done", stateChangedAt: ctx.ago(30) });
+    const parked = await ctx.ticket({ title, systemState: state, stateChangedAt: ctx.ago(600), blockedUntil: new Date(ctx.now().getTime() + 24 * H), blockedUntilReason: `Re-check once ${co!.prefix}-${other.number} is dealt with` });
+    return { other, parked, ref: `${co!.prefix}-${other.number}` };
+  };
+
   // One fixture per fixed-step rule: what makes the flag, who the step reaches, and the action kind written on the flag.
   type Case = { rule: string; make: () => Promise<unknown>; target: () => string; reason: string; kind: string };
   const reviewerOf = { id: "" };
@@ -1693,6 +1701,14 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
       target: () => ctx.dev.id,
       reason: WATCHDOG_REWAKE_REASON,
       kind: "nudge",
+    },
+    {
+      // BOS-4304: parked until tomorrow, naming a ticket that has since been marked done, with no link between them.
+      rule: "wait_already_ended",
+      make: () => parkedOnDone("Parked on the other ticket", "blocked"),
+      target: () => ctx.dev.id,
+      reason: WATCHDOG_REWAKE_REASON,
+      kind: "rewake",
     },
     {
       rule: "stale_review",
@@ -1734,6 +1750,51 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
       expect(await autoRows()).toHaveLength(1);
       expect(await ctx.smWakes()).toHaveLength(0);
     });
+
+  // BOS-4304: the wake says what ended, on Backlog as well as Blocked (Backlog had no rule at all before).
+  for (const state of ["blocked", "backlog"] as const)
+    it(`wait_already_ended (${state}): the assignee is told which ticket ended, and a link or a fresh note takes it away`, async () => {
+      await ctx.switchOn({ fixedSteps: true });
+      const { parked, ref } = await parkedOnDone("Parked", state);
+      await ctx.watchdog.run();
+      const [w, ...more] = await rewakes(ctx.dev.id);
+      expect(more).toHaveLength(0);
+      expect(w).toMatchObject({ ticketId: parked.id });
+      expect(w!.note).toContain(`${ref} has been marked done`);
+      expect(w!.note).toContain("only a deadline");
+      expect(await ctx.smWakes()).toHaveLength(0);
+      // The assignee re-parks it with a note written after the other ticket ended: the flag clears.
+      await ctx.db.update(tickets).set({ stateNote: `Checked ${ref}; still waiting for the vendor.`, stateNoteAt: ctx.now() }).where(eq(tickets.id, parked.id));
+      ctx.advance(15);
+      await ctx.watchdog.run();
+      expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, parked.id)))[0]!.status).not.toBe("open");
+    });
+
+  it("wait_already_ended: a wait that is linked is left to the release notice, and an open hold is left alone", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const { other, parked } = await parkedOnDone("Linked", "blocked");
+    await ctx.db.insert(ticketDependencies).values({ blockedTicketId: parked.id, blockerTicketId: other.id });
+    await ctx.watchdog.run();
+    expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, parked.id))).map((f) => f.rule)).not.toContain("wait_already_ended");
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+  });
+
+  it("wait_already_ended: a question card on the ticket answered after it was parked wakes the assignee; one answered before does not", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const parked = await ctx.ticket({ title: "Parked on a card", systemState: "blocked", stateChangedAt: ctx.ago(600), blockedUntil: new Date(ctx.now().getTime() + 24 * H), blockedUntilReason: "Waiting for the owner's reply" });
+    const card = (answeredAt: Date) =>
+      ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Which host?", options: ["A", "B"], recommendedOption: "A", status: "answered", answer: "A", answeredAt, createdAt: ctx.ago(700), context: { type: "question", ticketId: parked.id } }).returning();
+    const [before] = await card(ctx.ago(650));
+    await ctx.watchdog.run();
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+    await ctx.db.delete(decisions).where(eq(decisions.id, before!.id));
+    await card(ctx.ago(20));
+    await ctx.watchdog.run();
+    const [w, ...more] = await rewakes(ctx.dev.id);
+    expect(more).toHaveLength(0);
+    expect(w).toMatchObject({ ticketId: parked.id });
+    expect(w!.note).toContain("a question card on it was answered");
+  });
 
   it("owner_decision_waiting: nothing for anyone but the owner's one reminder", async () => {
     await ctx.switchOn({ fixedSteps: true });

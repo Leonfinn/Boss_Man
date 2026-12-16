@@ -26,6 +26,7 @@ import { agentWipHold, busyAgentIds, queuedBehindByTicket, readWipLimits } from 
 import { heldTicketIds, pendingQuickCheck } from "./review-holds.js";
 import { overlapHoldBlockers } from "./overlap-hold.js";
 import { activeRows, evaluate as evaluateReviews, latestRows, REVIEW_REASON } from "./review-kinds.js";
+import { endedWaitsByTicket } from "./park-waits.js";
 import { openBlockers, ticketBlockerFinished } from "./ticket-links.js";
 import { backtest } from "./watchdog-backtest.js";
 import { buildSummary } from "./watchdog-summary.js";
@@ -122,6 +123,7 @@ const SUGGEST: Record<WatchdogRule, string> = {
   stale_review: "chase_review",
   stale_blocked: "nudge the assignee to unblock it or say what it waits on",
   blocked_until_passed: "nudge the assignee: the time it was waiting for has passed",
+  wait_already_ended: "wake the assignee: what it was parked for has already ended",
   review_loop: "escalate to the CEO, or raise_decision if only the owner can settle it",
   check_line_backed_up: "nothing to do on the ticket: tell the CEO the check line is backed up, once",
   owner_decision_waiting: "nothing: Boss Man reminds the owner",
@@ -143,6 +145,8 @@ function fixedStepNote(rule: WatchdogRule, d: Trip["detail"]) {
       return `Boss Man's watchdog: this ticket has been blocked with no movement for ${idle}. Unblock it, or say what it waits on (a waits-on link, or a date).`;
     case "blocked_until_passed":
       return `Boss Man's watchdog: the time this ticket was blocked until${d.blockedUntil ? ` (${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC)` : ""} has passed. Pick it up, or set its state saying what it still waits on.`;
+    case "wait_already_ended":
+      return `Boss Man's watchdog: this ticket is parked${d.blockedUntil ? ` until ${d.blockedUntil.slice(0, 16).replace("T", " ")} UTC` : ""}, but what its note names has already ended: ${d.ended ?? "a ticket or card it names"}. The date is only a deadline, so pick it up now, or set its state saying what it still waits on (link it with update_ticket waitsOn, so you are woken when it ends).`;
     default:
       return `Boss Man's watchdog: ${WATCHDOG_RULE_LABEL[rule]} (${idle}).`;
   }
@@ -552,7 +556,19 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const { hold } = await agentWipHold(db, r);
       if (hold && hold.scope !== "agent") startHeld.add(r.id);
     }
+    // BOS-4304: tickets parked until a date still ahead whose words name a ticket or card that has since ended and that nothing links.
+    // One that something still holds (an open link or card) is that hold's to judge, so it is left out.
+    const stillHeld = new Set(holds.filter((h) => !h.resolved).map((h) => h.blockedTicketId));
+    const parkedAt = (r: (typeof rows)[number]) => Math.max(r.stateChangedAt.getTime(), r.stateNoteAt?.getTime() ?? 0);
+    const waitEnded = await endedWaitsByTicket(
+      db,
+      companyId,
+      rows
+        .filter((r) => (r.systemState === "blocked" || r.systemState === "backlog") && r.blockedUntil && r.blockedUntil.getTime() > now().getTime() && !stillHeld.has(r.id))
+        .map((r) => ({ id: r.id, parkedAt: new Date(parkedAt(r)), text: `${r.blockedUntilReason ?? ""}\n${r.stateNote ?? ""}` })),
+    );
     const snapTickets: SnapTicket[] = rows.map((r) => ({
+      waitEnded: waitEnded.get(r.id),
       queuedBehind: queuedBehind.get(r.id),
       heldBehind: heldBehind.get(r.id),
       startHeld: startHeld.has(r.id),

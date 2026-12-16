@@ -43,6 +43,7 @@ All limits are in settings. A rule never trips while a run works on the ticket; 
 | `stale_review` | in review with no movement for `reviewHours`, not counting run time on the ticket |
 | `stale_blocked` | blocked for `blockedHours` with no open holder and no "blocked until" date |
 | `blocked_until_passed` | past `blocked_until` + `blockedUntilGraceHours` |
+| `wait_already_ended` | Blocked or Backlog, parked until a date still ahead, with an assignee, no open hold and no live run, and its reason or state note names a ticket of the company that was merged or marked done since it was parked, or a question card on it was answered since. Waits that are linked are left out (the release notice, BOS-742, tells the assignee). Backlog is looked at for this rule only (BOS-4304) |
 | `review_loop` | sent back more than `reviewBounces` times; due again on each further send-back |
 | `owner_decision_waiting` | an open owner decision has held it for `ownerDecisionHours`; Boss Man reminds the owner once and the Scrum Master is never woken |
 
@@ -56,8 +57,8 @@ All limits are in settings. A rule never trips while a run works on the ticket; 
 
 ## Fixed steps Boss Man takes itself (BOS-3448)
 
-Nine of the twelve rules have one fixed step, so no agent is woken just to take it (BOS-3438 design 9.3). The first time such a flag comes due, the sweep takes the step itself and writes it on the flag (`watchdog_actions`, no actor, `after.auto: true`). The table is `FIXED_STEP` in `watchdog-rules.ts`:
-- `run_crashed`, `idle_agent`, `unstarted`: wake the assignee (reason `watchdog re-wake`), logged as `rewake`;
+Ten of the thirteen rules have one fixed step, so no agent is woken just to take it (BOS-3438 design 9.3). The first time such a flag comes due, the sweep takes the step itself and writes it on the flag (`watchdog_actions`, no actor, `after.auto: true`). The table is `FIXED_STEP` in `watchdog-rules.ts`:
+- `run_crashed`, `idle_agent`, `unstarted`, `wait_already_ended`: wake the assignee (reason `watchdog re-wake`), logged as `rewake`; for `wait_already_ended` the wake says what ended (BOS-4304);
 - `stale_in_progress`, `stale_blocked`, `blocked_until_passed`: nudge the assignee with the rule's own line, logged as `nudge`;
 - `stale_review`: chase every pending reviewer, logged as `chase_review`;
 - `check_line_backed_up`: one note to the CEO for all such flags in the sweep, logged as one `nudge` row with every flag on it (`after.flagIds`).
