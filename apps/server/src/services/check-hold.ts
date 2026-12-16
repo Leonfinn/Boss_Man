@@ -14,7 +14,7 @@ import { checkQueue, type CheckJob } from "./check-queue.js";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { agentLimitHold } from "./agent-wip.js";
-import { WorkError } from "./ticket-links.js";
+import { holdInReady } from "./ready-hold-send-back.js";
 import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 
@@ -76,15 +76,8 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
       const moved = await systemMoveTicket(db, { ticketId, from: ["review"], to: "in_progress", reason: `Boss Man: ${why.slice(0, 200)}`, now: now(), stateNote: inProgressNote.slice(0, 480) });
       return moved ? { ticket: moved, held: false } : null;
     }
-    const at = now();
-    const note = `${why.split("\n")[0]} It is waiting in Ready because ${hold.reason.replace(/^Waiting: /, "").replace(/; starts when one finishes\.$/, "")}; it starts when there is room, and its agent is woken then.`;
-    try {
-      const { ticket } = await moveTicket(db, ticketId, "ready", { from: ["review"], note: `Boss Man: ${why.slice(0, 200)} (its agent is at the limit, so it waits in Ready)`, overLimit: true, internal: true, now: at, fields: { wipHeldAt: at, stateNote: note.slice(0, 480), stateNoteAt: at } });
-      return { ticket, held: true };
-    } catch (e) {
-      if (e instanceof WorkError && (e.status === 409 || e.status === 404)) return null;
-      throw e;
-    }
+    const ticket = await holdInReady(db, ticketId, why, hold, now());
+    return ticket ? { ticket, held: true } : null;
   }
 
   async function bounce(ticketId: string, job: CheckJob | null): Promise<boolean> {

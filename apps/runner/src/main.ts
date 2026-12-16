@@ -15,7 +15,7 @@ import { readToolchain } from "./toolchain.js";
 import { CheckJobs } from "./check-jobs.js";
 import { DiskGuard, levelsFromEnv } from "./disk-guard.js";
 import { folderMeter, folderPaths } from "./disk-folders.js";
-import { Journal } from "./journal.js";
+import { JOURNAL_MAX_BYTES, Journal } from "./journal.js";
 import { DEFAULT_VACUUM_TIMEOUT_MS, keepDaysFrom, opencodeDataHomes, pruneOpencodeSessions } from "./opencode-prune.js";
 import { RunnerConnection } from "./connection.js";
 import { hostBootAt, markStopped, previousExit } from "./restart-info.js";
@@ -47,8 +47,10 @@ const token = safeRunnerToken(env);
 
 const dataDir = env.BOSSMAN_RUNNER_DATA ?? "/home/node/runner-data";
 mkdirSync(dataDir, { recursive: true });
-const journal = new Journal(path.join(dataDir, "journal.jsonl"));
 const log = (m: string) => console.log(`[runner] ${m}`);
+// BOS-4101: the journal holds at most 5 MB of unsent events; what the server hasn't taken by then is dropped, oldest first.
+const journal = new Journal(path.join(dataDir, "journal.jsonl"), undefined, undefined, (dropped, kept) =>
+  log(`journal over its ${JOURNAL_MAX_BYTES / 1048576} MB limit while the server hasn't taken the events: dropped the ${dropped} oldest, ${Math.round(kept / 1024)} KB kept`));
 // How the last process ended, read before anything else can fail (BOS-594).
 const restart = { previousExit: previousExit(dataDir), hostBootAt: hostBootAt() };
 if (restart.previousExit) log(`previous runner process: ${restart.previousExit === "stopped" ? "stopped from outside" : "ended without being stopped (crash or out of memory)"}`);

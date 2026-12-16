@@ -6,14 +6,24 @@ import { JournalEntry, type RunnerEvent } from "@boss-man/shared";
 
 type State = { lastSeq: number; ackedUpTo: number };
 
+/**
+ * BOS-4101: the most unsent events the journal keeps (5 MB). While the server is away nothing is acknowledged, so
+ * without a limit the file grows for as long as the outage lasts. Past the limit the oldest events are dropped (the
+ * newest are the ones worth sending), and the reconnect already copes with a server asking for events compacted away.
+ */
+export const JOURNAL_MAX_BYTES = 5 * 1024 * 1024;
+
 export class Journal {
   private entries: JournalEntry[] = [];
   private state: State = { lastSeq: 0, ackedUpTo: 0 };
   private readonly statePath: string;
+  private bytes = 0; // size of the unacked entries as written to the file
 
   constructor(
     private readonly path: string,
     private readonly compactEvery = 500,
+    private readonly maxBytes = JOURNAL_MAX_BYTES,
+    private readonly onDrop?: (dropped: number, keptBytes: number) => void,
   ) {
     this.statePath = `${path}.state.json`;
     if (existsSync(this.statePath)) this.state = JSON.parse(readFileSync(this.statePath, "utf8")) as State;
@@ -30,6 +40,8 @@ export class Journal {
       }
     }
     this.entries = this.entries.filter((e) => e.seq > this.state.ackedUpTo);
+    this.bytes = this.entries.reduce((n, e) => n + lineBytes(e), 0);
+    this.enforceLimit();
   }
 
   get lastSeq() {
@@ -51,8 +63,30 @@ export class Journal {
     }
     this.state.lastSeq = entry.seq;
     this.entries.push(entry);
+    this.bytes += lineBytes(entry);
     this.saveState();
+    this.enforceLimit();
     return entry;
+  }
+
+  /**
+   * Past the limit, drops the oldest unsent entries down to 80% of it (so the file is rewritten once per megabyte
+   * of new events, not on every append), always keeping the newest entry. What is dropped counts as acknowledged:
+   * ackedUpTo moves up to it, which is what the reconnect reads to say "some events can't be replayed".
+   */
+  private enforceLimit() {
+    if (this.bytes <= this.maxBytes || this.entries.length <= 1) return;
+    const target = Math.floor(this.maxBytes * 0.8);
+    let drop = 0;
+    let bytes = this.bytes;
+    while (drop < this.entries.length - 1 && bytes > target) bytes -= lineBytes(this.entries[drop++]!);
+    const last = this.entries[drop - 1]!;
+    this.entries = this.entries.slice(drop);
+    this.bytes = bytes;
+    this.state.ackedUpTo = Math.max(this.state.ackedUpTo, last.seq);
+    this.saveState();
+    this.compact();
+    this.onDrop?.(drop, bytes);
   }
 
   /** Entries the server hasn't stored yet. */
@@ -65,6 +99,7 @@ export class Journal {
     this.state.ackedUpTo = Math.min(upTo, this.state.lastSeq);
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => e.seq > this.state.ackedUpTo);
+    this.bytes = this.entries.reduce((n, e) => n + lineBytes(e), 0);
     this.saveState();
     if (before - this.entries.length > 0 && (this.entries.length === 0 || before >= this.compactEvery)) this.compact();
   }
@@ -84,6 +119,7 @@ export class Journal {
   rebase(serverSeq: number) {
     if (serverSeq <= this.state.lastSeq) return;
     this.entries = this.entries.map((e, i) => ({ ...e, seq: serverSeq + 1 + i }));
+    this.bytes = this.entries.reduce((n, e) => n + lineBytes(e), 0);
     this.state = { lastSeq: serverSeq + this.entries.length, ackedUpTo: serverSeq };
     this.compact();
     this.saveState();
@@ -96,3 +132,6 @@ export class Journal {
     renameSync(tmp, this.path);
   }
 }
+
+/** The bytes one entry takes in the journal file (its JSON and the newline). */
+const lineBytes = (e: JournalEntry) => Buffer.byteLength(JSON.stringify(e)) + 1;
