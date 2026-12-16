@@ -102,7 +102,21 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true };
+/** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
+export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
+/**
+ * BOS-4238: what a refusal of an Actions write by the second account's token means. "stopped": the account or its token is
+ * gone (401, or 403 saying suspended, revoked, bad credentials, or a blocked, disabled, flagged or locked account/user/token),
+ * so the owner's own token must never be tried in its place. "other": a missing permission or collaborator seat, which is what
+ * the fall back to GIT_TOKEN (BOS-2345) was written for. Wording GitHub gives for a suspension is not yet confirmed from a real
+ * refusal, so a 403 with other words stays "other" (the old fall back); a 401 is always "stopped".
+ */
+const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
+export function actionsRefusalKind(status: number | undefined, message: string): "stopped" | "other" {
+  if (status === 401) return "stopped";
+  return status === 403 && STOPPED_WORDS.test(message) ? "stopped" : "other";
+}
 /** The refusal in plain words, with GitHub's own status and message (redacted, cut) so the cause is on record. */
 export function rerunRefusal(status: number, message: string): string {
   const said = redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
@@ -111,7 +125,7 @@ export function rerunRefusal(status: number, message: string): string {
   return `GitHub refused to re-run the failed jobs (${status ? `HTTP ${status}` : "no answer"}: ${said})`;
 }
 /** BOS-2301: what cancelling a commit's unfinished runs did. `still` null: the runs couldn't be read, so it isn't known. */
-export type CancelAnswer = { cancelled: number; still: number | null; refused?: string };
+export type CancelAnswer = { cancelled: number; still: number | null; refused?: string; /** BOS-4238: GitHub's status and own words for the refusal, so a refused account can be told from a missing permission. */ status?: number; said?: string };
 /** BOS-2301: a refused cancel in plain words, with GitHub's own status and message (redacted, cut). */
 export function cancelRefusal(status: number, message: string): string {
   const said = redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
@@ -435,6 +449,15 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       return !!res?.ok;
     },
 
+    /** BOS-4238: the same re-run, with GitHub's status and own words kept (a refused account is not a missing permission). */
+    async rerunRunAnswer(cfg: GitHostConfig, token: string, runId: number): Promise<RerunAnswer> {
+      if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run a run" };
+      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) } }));
+      if (res.ok) return { ok: true };
+      const said = saidOf(messageOf(res.json, res.status));
+      return { ok: false, status: res.status, said, why: rerunRefusal(res.status, messageOf(res.json, res.status)) };
+    },
+
     /**
      * BOS-2301: cancels every Actions run on a commit that hasn't finished, for a merge copy the gate stopped waiting for
      * (needs Actions: Read and write). `still`: runs left going, with `refused` saying why in GitHub's own words (status and
@@ -444,11 +467,12 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       if (cfg.kind !== "github") return { cancelled: 0, still: null, refused: "only GitHub's runs can be cancelled" };
       const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`).catch(() => null);
       const all = (res?.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-      if (!res?.ok || !Array.isArray(all)) return { cancelled: 0, still: null, refused: `couldn't read the runs on ${sha.slice(0, 8)} (${res ? `HTTP ${res.status}` : "no answer"})` };
+      if (!res?.ok || !Array.isArray(all)) return { cancelled: 0, still: null, refused: `couldn't read the runs on ${sha.slice(0, 8)} (${res ? `HTTP ${res.status}` : "no answer"})`, ...(res ? { status: res.status, said: saidOf(messageOf(res.json, res.status)) } : {}) };
       const open = all.filter((r) => (r.head_sha === undefined || r.head_sha === sha) && r.status !== "completed" && Number(r.id) > 0);
       let cancelled = 0;
       let still = 0;
       let refused: string | undefined;
+      let refusal: { status: number; said: string } | undefined;
       for (const r of open) {
         const c = await call(cfg, token, "POST", `/actions/runs/${Number(r.id)}/cancel`).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) } }));
         if (c.ok) cancelled++;
@@ -456,9 +480,10 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         else if (c.status !== 409) {
           still++;
           refused ??= cancelRefusal(c.status, messageOf(c.json, c.status));
+          refusal ??= { status: c.status, said: saidOf(messageOf(c.json, c.status)) };
         }
       }
-      return refused ? { cancelled, still, refused } : { cancelled, still };
+      return refused ? { cancelled, still, refused, ...(refusal ?? {}) } : { cancelled, still };
     },
 
     /**
@@ -550,7 +575,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       if (!runId) return { ok: false, why: "GitHub named no workflow run to re-run" };
       const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) } }));
       if (res.ok) return { ok: true };
-      return { ok: false, status: res.status, why: rerunRefusal(res.status, messageOf(res.json, res.status)) };
+      return { ok: false, status: res.status, said: saidOf(messageOf(res.json, res.status)), why: rerunRefusal(res.status, messageOf(res.json, res.status)) };
     },
 
     /**
