@@ -511,11 +511,11 @@ export async function checkChangedCommands({ changed, dist, repoRoot = root, top
 }
 
 /**
- * check-quick's branch check (BOS-4138): the problems in the pages a branch changed, less the placeholders those pages
- * already had at the merge base. `reportFn(key)` runs the same check on "now" and on "base" (the merge base): a page that
- * already had `<host-ip>` (BOS-4137/4209 still fix those) is not the branch's fault, so it passes; a NEW placeholder, or any
- * dead address, fails. The whole site is still checked for every placeholder by the build and the site tests, and every
- * address live by publish-site.sh, before anything is published.
+ * check-quick's branch check (BOS-4138): the placeholder problems in the pages a branch changed, less the ones those pages
+ * already had at the merge base. `reportFn(key)` runs the same (offline) check on "now" and on "base" (the merge base): a
+ * page that already had `<host-ip>` (BOS-4137/4209 still fix those) is not the branch's fault, so it passes; a NEW
+ * placeholder fails. This is offline by design; the whole site, every address and release file, is checked live by
+ * publish-site.sh before anything is published.
  */
 export async function checkCommitsWithoutNewPlaceholders({ changed, reportFn } = {}) {
   if (!fileList(changed).length) return [];
