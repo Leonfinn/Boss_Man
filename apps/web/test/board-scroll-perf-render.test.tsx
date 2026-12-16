@@ -200,7 +200,6 @@ async function runTracedSwipe(
     (window as unknown as { __perfLog?: typeof log }).__perfLog = log;
   });
 
-  const traceDone = new Promise<void>((resolve) => cdp.once("Tracing.tracingComplete", () => resolve()));
   // BOS-4341: a previous swipe's tracingComplete can arrive after its trace has stopped, so a later Tracing.start
   // saw "Tracing has already been started" under load. Retry only that one case.
   for (let attempt = 1; ; attempt++) {
@@ -216,6 +215,9 @@ async function runTracedSwipe(
       await new Promise((r) => setTimeout(r, 250 * attempt));
     }
   }
+  // Registered after Tracing.start succeeds, so a retry's Tracing.end (which also fires tracingComplete) can't resolve
+  // this before the real trace is flushed.
+  const traceDone = new Promise<void>((resolve) => cdp.once("Tracing.tracingComplete", () => resolve()));
   // Let Chromium flush the trace start and hit-test tree before starting touch input.
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
@@ -302,8 +304,11 @@ async function runTracedSwipe(
   let maxWorkWallDuringSwipeMs = 0;
   const cpuMs = (ev: TraceEvent) => (ev.tdur ?? ev.dur ?? 0) / 1000;
   const wallMs = (ev: TraceEvent) => (ev.dur ?? 0) / 1000;
+  // Every board-work event in the trace, so paintStats/layerizeStats/funcStats (and the log's totalPaints) still count
+  // the scrollend repaints after the swipe-end mark. The swipe window below is applied only to the during-swipe figures
+  // (BOS-4341 review: applying it to everything silently dropped the scrollend repaints the "<= 4 paints" check relies on).
   const workEvents = traceChunks.filter(
-    (ev) => ev.ph === "X" && (ev.tdur ?? ev.dur ?? 0) > 0 && ev.name && BOARD_WORK_EVENTS.has(ev.name) && ev.ts !== undefined && ev.ts >= swipeStartTs && ev.ts <= swipeEndTs,
+    (ev) => ev.ph === "X" && (ev.tdur ?? ev.dur ?? 0) > 0 && ev.name && BOARD_WORK_EVENTS.has(ev.name) && ev.ts !== undefined,
   );
 
   for (const ev of workEvents) {
@@ -314,6 +319,8 @@ async function runTracedSwipe(
     if (ms > cur.maxMs) cur.maxMs = ms;
     byName.set(ev.name!, cur);
 
+    const duringSwipe = ev.ts! >= swipeStartTs && ev.ts! <= swipeEndTs;
+    if (!duringSwipe) continue;
     if (ev.name === "Paint") {
       paintsDuringSwipe++;
       paintMsDuringSwipe += ms;
