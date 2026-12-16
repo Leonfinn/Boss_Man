@@ -138,7 +138,8 @@ describe("every run keeps its wake reason, ticket runs included", () => {
     clock = null;
     const hist = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "history", from: "2026-11-30", to: "2026-12-02" } }))) as Array<{ id: string; wakeReason: string | null; ticket: string | null }>;
     for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(hist.find((r) => r.id === id)).toMatchObject({ wakeReason: reason, ticket: expect.stringMatching(/\d+$/) });
-    const wakeRows = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "wakes", from: "2026-11-30" } }))).wakes as Array<{ reason: string; runId: string | null }>;
+    // The wake rows are stamped by the database's own clock (created_at defaultNow), not the test's injected clock, so they fall at real "now" rather than 2026-12-01. Read them with a window around now.
+    const wakeRows = JSON.parse(textOf(await reader.callTool({ name: "runs", arguments: { action: "wakes", from: new Date(Date.now() - 86_400_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() } }))).wakes as Array<{ reason: string; runId: string | null }>;
     for (const [id, reason] of [[byNudge, "nudge"], [byCheck, "check due"], [byLedger, "idle slot"]] as const) expect(wakeRows.find((w) => w.runId === id)).toMatchObject({ reason });
     await reader.close();
   });
