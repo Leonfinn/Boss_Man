@@ -176,6 +176,48 @@ describe("no known value is left as a placeholder, and no command is changed by 
     expect(badPlaceholders(before).length).toBeGreaterThan(0);
   });
 
+  // BOS-4137: `--host <host-ip>` pasted as shown is a shell redirect ("syntax error near unexpected token newline"), and a release
+  // lookup cut off by `grep -m1` printed "curl: (23)". The one-command install line must paste as it stands.
+  const installLines = (text: string) => text.split("\n").filter((l) => l.includes("install-images.sh") && l.includes("| bash"));
+  // Any <...> on the line (after --host, after --dir, anywhere) pastes as a shell redirect; a variable the reader has not set pastes as nothing.
+  const pastesBroken = (l: string) => /<[^<>]*>/.test(l) || /--host\s+\$\{?[A-Za-z_]/.test(l);
+  for (const { file, text } of files) {
+    it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
+      const bad = installLines(text).flatMap((l) => [
+        ...(pastesBroken(l) ? [`${file}: the install command has a <placeholder> or a variable the reader has not set, so it breaks when pasted: ${l}`] : []),
+        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so it reads the whole release list: ${l}`]),
+        // BOS-4137: grep -m1 quits on the first match and curl, still writing the 53 KB answer, prints "curl: (23)". Let grep read it all.
+        ...(/grep -m1/.test(l) ? [`${file}: the release lookup uses grep -m1, which cuts curl off and prints "curl: (23)": ${l}`] : []),
+      ]);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("install line rule: a pasted placeholder fails, the machine's own address passes", () => {
+    const lookup = 'curl -fsSL "https://x/$(curl -fsS "https://api.github.com/repos/o/r/releases?per_page=1" | grep tag | head -n 1)/install-images.sh" | bash -s --';
+    expect(pastesBroken(`${lookup} --host <host-ip>`)).toBe(true);
+    expect(pastesBroken(`${lookup} --dir /mnt/<your pool>/boss-man`)).toBe(true);
+    expect(pastesBroken(`${lookup} --host $MY_IP`)).toBe(true);
+    expect(pastesBroken(`${lookup} --host "$(hostname -I | cut -d ' ' -f 1)"`)).toBe(false);
+    expect(pastesBroken(`${lookup} --dir "$PWD/boss-man"`)).toBe(false);
+  });
+
+  // BOS-4137 (infra review): the TrueNAS guide's own "Run in the TrueNAS shell" blocks pasted `cd <your pool>` and
+  // `mkdir -p <your pool>/boss-man`, the same syntax error as `--host <host-ip>`. A cd or mkdir the reader pastes names a real folder.
+  const pathCommandsWithPlaceholder = (text: string) => commandLines(text).filter(({ cmd }) => /^(cd|mkdir)\b/.test(cmd) && /<[^<>]*>/.test(cmd));
+  for (const { file, text } of files) {
+    it(`${file}: no cd or mkdir command in a code block has a <placeholder>`, () => {
+      const bad = pathCommandsWithPlaceholder(text).map(({ line, cmd }) => `${file}:${line}: "${cmd}" breaks when pasted: say the pool's name in a sentence instead`);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("cd/mkdir rule: a placeholder fails, a real folder name passes", () => {
+    expect(pathCommandsWithPlaceholder("```\ncd <your pool>\n```\n").length).toBe(1);
+    expect(pathCommandsWithPlaceholder("```\nmkdir -p <your pool>/boss-man && cd <your pool>/boss-man\n```\n").length).toBe(1);
+    expect(pathCommandsWithPlaceholder("```\nmkdir -p boss-man && cd boss-man\n```\n")).toEqual([]);
+  });
+
   it("repeat rule: 'repeat with' after a Run block fails, a plain sentence passes", () => {
     const fails = "```sh Run on the host\ncurl -sS http://x/api/health\n```\n\nRepeat with `curl -sS http://y/api/health` when the port is 3100.\n";
     expect(repeatProse(fails).map((r) => r.line)).toEqual([5]);
