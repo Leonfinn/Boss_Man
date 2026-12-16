@@ -118,6 +118,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         return { passed: false, text: `GitHub CI was still running after ${Math.round(timing.ceilingMs / 60_000)} minutes${o.waiting.length ? ` (${o.waiting.join(", ")})` : ""}. Ask again with request_check later, or tell the CEO.` };
       case "not_found":
         return { passed: false, text: `GitHub could not find the pushed branch to read its CI runs (${o.message}). Ask again with request_check; if it keeps happening, tell the CEO.` };
+      case "paused":
+        // The pre-review target has no second account (its re-runs use GIT_TOKEN alone), so this isn't reached from run(); kept so the switch stays complete (BOS-4238).
+        return { passed: false, text: `GitHub CI is paused: GitHub refused the second account's token (${o.said}). That is the account, not your code. Ask again with request_check later; if it keeps happening, tell the CEO.` };
       case "refused":
         return { passed: false, text: `Boss Man can't read GitHub's CI runs for this project (${o.message}). That is the git token's access, not your code: tell the CEO, or mark the job not applicable with a reason if it truly doesn't apply.` };
       case "error":

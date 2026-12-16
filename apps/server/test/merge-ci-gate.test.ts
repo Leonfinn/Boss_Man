@@ -22,6 +22,7 @@ import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
 import { ciBranchBatcher } from "../src/services/merge-status.js";
+import { pauseCiToken } from "../src/services/ci-token-pause.js";
 import { setLockRetryBase } from "../src/services/review.js";
 import { landingTurns } from "../src/services/landing-turn.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
@@ -90,6 +91,9 @@ function fakeGitHub() {
     /** BOS-2301: "cancel this run" requests, and the status GitHub answers them with. */
     cancels: [] as string[],
     cancelStatus: 202,
+    /** BOS-4238: the token each Actions write (re-run, re-run of failed jobs, cancel) came with, in order; and what GitHub answers the second account's token ("made-up-ci-token-value") with, when set (made-up wording). */
+    writeAuth: [] as string[],
+    ciWriteRefusal: null as { status: number; message: string } | null,
     /** BOS-3542: commits whose Actions runs GitHub answers "Not Found" for (a lost or never-seen merge copy). */
     notFound: new Set<string>(),
     /** BOS-3952: the CI workflow's recent runs on main (`/actions/workflows/ci.yml/runs?branch=main`), as minutes each took. Empty: GitHub answers 404. */
@@ -100,6 +104,17 @@ function fakeGitHub() {
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
+    // BOS-4238: the token of every Actions write is kept, and the second account's token can be refused (suspended, revoked, ...).
+    if (init?.method === "POST" && /\/actions\/runs\/\d+\/(rerun|rerun-failed-jobs|cancel)$/.test(url)) {
+      const auth = String((init.headers as Record<string, string> | undefined)?.authorization ?? "");
+      state.writeAuth.push(auth);
+      if (state.ciWriteRefusal && auth === "Bearer made-up-ci-token-value") {
+        if (/\/cancel$/.test(url)) state.cancels.push(url);
+        else if (/\/rerun-failed-jobs$/.test(url)) state.failedReruns.push(url);
+        else state.reruns.push(url);
+        return json(state.ciWriteRefusal.status, { message: state.ciWriteRefusal.message });
+      }
+    }
     // BOS-1749: the CI branches on the repo (name -> commit time), listed and deleted by the sweep.
     if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
     const commit = /\/git\/commits\/([0-9a-f]{40})/.exec(url);
@@ -676,6 +691,101 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect((await c.events()).some((e) => /GitHub cancelled the run/.test(e))).toBe(true);
     expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
+  });
+
+  // BOS-4238: GitHub refused the second account's token (GIT_CI_TOKEN) as suspended, blocked or revoked. The owner's own token
+  // (GIT_TOKEN) must not stand in for it. All GitHub wording below is MADE UP: no real refusal text has been recorded.
+  describe("BOS-4238: the second account's token is refused as suspended", () => {
+    const CI_AUTH = "Bearer made-up-ci-token-value";
+    const OWNER_AUTH = "Bearer github-token-value";
+    const pausedCards = (c: NonNullable<typeof ctx>) => c.db.select({ dedupeKey: decisions.dedupeKey, status: decisions.status, tier: decisions.tier, question: decisions.question }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
+
+    it("a cancelled run's re-run refused with 401: GIT_TOKEN is never used, the ticket is held (not sent back) and says GitHub CI is paused, and the owner has one card", async () => {
+      const c = (ctx = await setup());
+      c.gh.state.ci = (sha) => (sha === MERGE ? cancelledRun() : green());
+      c.gh.state.ciWriteRefusal = { status: 401, message: "Bad credentials (made-up)" };
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
+      // The one write went out with the second account's token and nothing with the owner's.
+      expect(c.gh.state.writeAuth).toEqual([CI_AUTH]);
+      expect(c.gh.state.writeAuth).not.toContain(OWNER_AUTH);
+      const said = (await c.events()).find((e) => /GitHub CI is paused/.test(e));
+      expect(said).toContain("Not merged: GitHub CI is paused");
+      expect(said).toContain("does not use your own token instead");
+      expect(said).not.toMatch(/failed|can't re-run/i);
+      // No send-back, no merge-stuck card: one card, the pause's, to the owner.
+      expect(await c.db.select().from(wakes).where(eq(wakes.agentId, c.worker.id))).toEqual([]);
+      const open = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"));
+      expect(open).toHaveLength(1);
+      expect(open[0]!.dedupeKey).toContain(`owner-todo:ci-token-paused:${c.company.id}:`);
+      const [card] = await pausedCards(c);
+      expect(card!.tier).toBe("owner");
+      expect(card!.question).toContain("Bad credentials (made-up)");
+      expect(card!.question).toContain("will not use your own token");
+      // The ticket is "Passed, held" until the pause ends; the push never happened, so nothing was published beyond the first copy.
+      const held = await holdView(c.db, c.ticket.id);
+      expect(held).toMatchObject({ system: true, releaseAt: expect.any(String) });
+      expect(held!.reason).toContain("GitHub CI is paused");
+    });
+
+    it("the same 403 'account suspended' on the cancel of an abandoned merge copy: nothing more is asked, and the ticket says why", async () => {
+      const c = (ctx = await setup());
+      c.gh.state.ciWriteRefusal = { status: 403, message: "Sorry. Your account was suspended. (made up)" };
+      const approveThenLeaveRun = async () => {
+        c.gh.state.ci = (sha) => (sha === MERGE ? running() : green());
+        await c.req("POST", `/api/tickets/${c.ticket.id}/review`, { verdict: "approved" });
+        await vi.waitFor(() => expect(c.gh.reads.get(MERGE) ?? 0).toBeGreaterThan(0), { timeout: 5_000 });
+        await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, c.ticket.id));
+      };
+      await approveThenLeaveRun();
+      await vi.waitFor(async () => expect((await c.events()).join("\n")).toContain("GitHub CI is paused"), { timeout: 5_000 });
+      expect(c.gh.state.writeAuth).toEqual([CI_AUTH]);
+      expect((await c.events()).join("\n")).toContain("did not use your own token instead");
+      expect(await pausedCards(c)).toHaveLength(1);
+    });
+
+    it("a plain permission refusal (403 'not accessible') still falls back to GIT_TOKEN, as BOS-2345 wrote it, with no pause and no card", async () => {
+      const c = (ctx = await setup({ queue: true }));
+      c.gh.state.ci = (sha, nth) => (sha === MERGE ? (nth < 2 ? cancelledRun() : green()) : green());
+      c.gh.state.ciWriteRefusal = { status: 403, message: "Resource not accessible by personal access token" };
+      expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+      expect(c.gh.state.writeAuth).toEqual([CI_AUTH, OWNER_AUTH]);
+      expect(await pausedCards(c)).toEqual([]);
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
+    });
+
+    it("while the pause is on a merge pushes nothing and asks GitHub for nothing, and a second ticket adds no second card", async () => {
+      const c = (ctx = await setup());
+      await pauseCiToken(c.db, c.company.id, { status: 401, said: "Bad credentials (made-up)" });
+      const before = c.gh.calls.length;
+      expect(await landingEnds(c)).toMatchObject({ state: "finished", outcome: "check_stuck" });
+      expect(c.merges()).toEqual(["prepare"]);
+      // No read of the merge copy's runs, no re-run, no cancel (the one read of main's own recent runs is the wait budget, GIT_TOKEN's read).
+      expect(c.gh.calls.slice(before).filter((u) => /\/actions\/runs/.test(u))).toEqual([]);
+      expect(c.gh.state.writeAuth).toEqual([]);
+      expect((await c.events()).join("\n")).toContain("GitHub CI is paused");
+      // A second refusal inside the same pause (another ticket, the main-CI watcher) does not raise a second card.
+      await pauseCiToken(c.db, c.company.id, { status: 401, said: "Bad credentials (made-up)" });
+      expect(await pausedCards(c)).toHaveLength(1);
+    });
+
+    it("a new second-account token ends the pause: the row and the card go, and the hold's date comes forward so the merge starts again", async () => {
+      const c = (ctx = await setup());
+      c.gh.state.ci = (sha) => (sha === MERGE ? cancelledRun() : green());
+      c.gh.state.ciWriteRefusal = { status: 401, message: "Bad credentials (made-up)" };
+      await landingEnds(c);
+      expect(await pausedCards(c)).toEqual([expect.objectContaining({ status: "open" })]);
+      // The pause is six hours: the hold's date is well past a minute from now.
+      const aMinuteOn = Date.now() + 60_000;
+      expect(Date.parse((await holdView(c.db, c.ticket.id))!.releaseAt!)).toBeGreaterThan(aMinuteOn);
+      // The owner replaces the second account's token with a new value (a rotation changes what the grant gives).
+      const listed = (await c.req("GET", "/api/secrets")).json() as Array<{ id: string; name: string }>;
+      const ciSecret = listed.find((s) => s.name === "GitHub CI")!;
+      expect((await c.req("PUT", `/api/secrets/${ciSecret.id}/value`, { value: "made-up-new-ci-token" })).statusCode).toBe(200);
+      await vi.waitFor(async () => expect((await pausedCards(c))[0]!.status).toBe("answered"), { timeout: 5_000 });
+      expect(await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`)).toEqual([]);
+      // The date is gone (BOS-4238, review round 1: cleared, not moved to now, so a hold that still waits on something shows no date).
+      expect((await holdView(c.db, c.ticket.id))?.releaseAt ?? null).toBeNull();
+    });
   });
 
   it("BOS-3114: a job cut off at its time limit twice: a card saying it ran out of time on GitHub, naming the limit, with no 'cancelled' wording", async () => {
