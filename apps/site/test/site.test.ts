@@ -83,7 +83,11 @@ describe("build", () => {
     expect(hero).toContain('<button class="promo-play" type="button" aria-label="Play the silent loop"></button>');
     // "Watch the full video" is a real control on the site, not a link to GitHub, and it does not claim sound: the
     // promo video has no audio track. The length is measured from docs/promo/facts.json (BOS-3694), not typed by hand.
-    expect(hero).toContain('Watch the full video. <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    // The line beside it introduces the button without saying "the full video" a second time (BOS-4135).
+    expect(hero).toContain('Prefer the whole thing? <button class="promo-watch" type="button" aria-controls="promo">Play the full video (1 minute 4 seconds)</button>');
+    // The visible caption says "the full video" once (the button); it used to say it twice, as did the intro line.
+    const caption = hero.match(/<figcaption[^>]*promo-caption[^>]*>([\s\S]*?)<\/figcaption>/)?.[1] ?? "";
+    expect(caption.match(/full video/gi)?.length).toBe(1);
     expect(hero).toContain('aria-label="The full Boss Man promo video, 1 minute 4 seconds long."');
     expect(hero).not.toMatch(/with sound/i);
     expect(hero).not.toMatch(/github\.com/);

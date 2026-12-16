@@ -320,6 +320,8 @@ Check it worked: the message says "The token can read and push to the repo." If 
 
 Only the two pushes to `bossman-ci/*` use it; everything else keeps `GIT_TOKEN`. Without it nothing changes: the pushes use `GIT_TOKEN` and its owner gets the emails. Agents never see either token. The other way is to mute those emails on the owner's account: GitHub, Settings > Notifications > System > Actions, choose "Don't notify". That also mutes real failures of the owner's own pushes.
 
+If GitHub refuses the second account's token as suspended, blocked or revoked (a 401, or a 403 that says so), Boss Man stops using that token for six hours and does not use your own `GIT_TOKEN` in its place to re-run or cancel GitHub checks, so your own account is not put at the same risk. You get one card saying what GitHub said, merges that wait for GitHub CI are held and say "GitHub CI is paused", and Boss Man's own checks carry on. Granting a new token ends the pause at once. A refusal that only says the token lacks the Actions permission (or the account is not a collaborator yet) still falls back to `GIT_TOKEN`, as before.
+
 ## 10. Wizard steps "Checks before merging" and "What pays for the CEO"
 
 **Checks before merging.** Boss Man looks at the repo through the runner and proposes what runs before work merges. Under **Before merging, Boss Man will**, choose one. If the list is the standard one, choose **Re-detect** now that the runner and git token work.
