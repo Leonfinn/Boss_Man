@@ -94,7 +94,6 @@ describe("idle engagements (BOS-4301)", () => {
     expect(provWakes).toHaveLength(1);
     expect(pass.idleEngagements).toEqual({ woken: 2 });
     const note = reqWakes[0]!.note!;
-    const note = reqWakes[0]!.note!;
     expect(note).toMatch(/Deploy v1\.4/);
     expect(note).toMatch(/10 days idle/);
     // The requester's move on a delivery: sign it off.
