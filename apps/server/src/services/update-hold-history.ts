@@ -2,10 +2,12 @@
 // (why it ran long, which swap tries failed, how it ended) can be audited after a server restart. Every write is
 // best-effort: a failed audit write is logged and never stalls an update. One leader runs the drain, so a plain
 // read-then-write of the row's lists is safe.
-import { desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { updateHolds } from "../db/schema.js";
 
+/** BOS-4330: the kind of a server update's hold row (deploy-wait.ts); the runner drain's rows are update, settings, wrapup or building. */
+export const SERVER_HOLD_KIND = "server";
 export const EVENTS_CAP = 200;
 export const KEEP_ROWS = 200;
 export const KEEP_DAYS = 90;
@@ -78,17 +80,22 @@ export function updateHoldHistory(db: Db, now: () => Date, log?: (m: string) => 
         await db.update(updateHolds).set({ swapTries: [...row.swapTries, item].slice(-EVENTS_CAP) }).where(eq(updateHolds.id, row.id));
       }),
     /** The hold's end: stamped, with the final swapped/failed maps, then old rows pruned. */
-    close: (since: string, how: { ok: boolean; title: string; body: string; swapped?: Record<string, string>; failed?: Record<string, string> }) =>
+    close: (since: string, how: { ok: boolean; title: string; body: string; swapped?: Record<string, string>; failed?: Record<string, string>; kind?: string; reason?: string }) =>
       safe("end", async () => {
         const set = { endedAt: now(), endOk: how.ok, endTitle: how.title, endBody: how.body.slice(0, 1000), finalState: { swapped: how.swapped, failed: how.failed } };
-        await db.insert(updateHolds).values({ startedAt: new Date(since), kind: "update", reason: "", ...set }).onConflictDoUpdate({ target: updateHolds.startedAt, set });
+        await db.insert(updateHolds).values({ startedAt: new Date(since), kind: how.kind ?? "update", reason: how.reason ?? "", ...set }).onConflictDoUpdate({ target: updateHolds.startedAt, set });
         await db.delete(updateHolds).where(lt(updateHolds.startedAt, new Date(now().getTime() - KEEP_DAYS * 86_400_000)));
         await db.delete(updateHolds).where(sql`${updateHolds.id} in (select id from update_holds order by started_at desc offset ${KEEP_ROWS})`);
       }),
-    /** With no live hold, a row still open belongs to a hold that went without an end (a restart): close it. */
-    closeOrphans: () =>
+    /**
+     * With no live hold, a row still open belongs to a hold that went without an end (a restart): close it. BOS-4330: the
+     * runner drain and the server update's wait each keep their own rows (kind SERVER_HOLD_KIND for the server's), and each
+     * closes only its own: the drain, finding no runner hold, must not close a server update's row that is still on.
+     */
+    closeOrphans: (which: "server" | "runner" = "runner") =>
       safe("orphans", async () => {
-        await db.update(updateHolds).set({ endedAt: now(), endOk: false, endTitle: LOST_TITLE }).where(isNull(updateHolds.endedAt));
+        const mine = which === "server" ? eq(updateHolds.kind, SERVER_HOLD_KIND) : ne(updateHolds.kind, SERVER_HOLD_KIND);
+        await db.update(updateHolds).set({ endedAt: now(), endOk: false, endTitle: LOST_TITLE }).where(and(isNull(updateHolds.endedAt), mine));
       }),
     list: (limit = 20): Promise<HoldRecord[]> => db.select().from(updateHolds).orderBy(desc(updateHolds.startedAt)).limit(Math.min(Math.max(limit, 1), 100)),
   };

@@ -16,7 +16,12 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
-import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
+
+/**
+ * The settings key of a server update's wait (deploy-wait.ts). Defined here, not in deploy-wait-hold.ts, so the soft hold
+ * can take its end from `serverWaitOf` below without an import cycle (BOS-4330); deploy-wait-hold.ts re-exports it.
+ */
+export const DEPLOY_WAIT_KEY = "deploy_wait";
 
 /** What can be started while an update waits. The same list names what a wait counts and what its hold stops. */
 export type WorkClass = "agent-run" | "chat" | "update-alert" | "quick-check-runner" | "quick-check-worker" | "merge-check" | "full-check" | "merge-landing";
@@ -195,7 +200,22 @@ export function describeWait(kind: WaitKind, since: string, detail?: string, end
 }
 
 /** The shape of the two settings rows this reads; only the fields it needs. */
-type DeployWaitRow = { phase?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
+export type DeployWaitRow = { phase?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
+
+/**
+ * BOS-4330: the wait a server update's row is in now, when it began and when it ends, from WAIT_RULES. The one place this is
+ * worked out: activeWaits (Settings, server_status updateWaits) and the soft hold's `until` (the merge queue banner, runLimits)
+ * both read it. On 16 Dec the banner said 20:42 (the start plus the soft hold's 3-hour cap) while updateWaits said the same
+ * wait went ahead at 18:42 (its own 60 minutes).
+ */
+export function serverWaitOf(deploy: DeployWaitRow): { kind: WaitKind; since: string; endsAt: string } | null {
+  if (!deploy.approvedAt) return null;
+  const kind: WaitKind = deploy.phase === "sent" ? "server-build" : deploy.phase === "window" ? "server-window" : deploy.phase === "handover" ? "server-handover" : "server-quiet";
+  // The window's own end is the trial's end; it began endMin before that.
+  if (kind === "server-window" && deploy.windowUntil) return { kind, since: plus(deploy.windowUntil, -WAIT_RULES[kind].endMin), endsAt: new Date(Date.parse(deploy.windowUntil)).toISOString() };
+  const since = kind === "server-build" ? (deploy.sentAt ?? deploy.approvedAt) : kind === "server-handover" ? (deploy.handoverSince ?? deploy.approvedAt) : deploy.approvedAt;
+  return { kind, since, endsAt: plus(since, WAIT_RULES[kind].endMin) };
+}
 type HoldRow = { kind?: string; since?: string; deadline?: string; swapWhenDoneAt?: string; force?: boolean; ignoreChecks?: boolean; swapWhenDone?: boolean; wrapSince?: string; forUpdate?: string; settleSince?: string; launcherDownSince?: string };
 
 /** A running check as the drain's words name it: its ticket reference and what kind of check it is. */
@@ -250,11 +270,10 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   const deploy = rows.find((r) => r.key === DEPLOY_WAIT_KEY)?.value as DeployWaitRow | undefined;
   const hold = rows.find((r) => r.key === "maintenance")?.value as HoldRow | undefined;
   const out: ActiveWait[] = [];
-  if (deploy?.approvedAt) {
+  const server = deploy ? serverWaitOf(deploy) : null;
+  if (deploy && server) {
     const why = deploy.quiet?.why?.join("; ");
-    const kind: WaitKind = deploy.phase === "sent" ? "server-build" : deploy.phase === "window" ? "server-window" : deploy.phase === "handover" ? "server-handover" : "server-quiet";
-    const since = kind === "server-build" ? (deploy.sentAt ?? deploy.approvedAt) : kind === "server-window" ? (deploy.windowUntil ? plus(deploy.windowUntil, -WAIT_RULES["server-window"].endMin) : deploy.approvedAt) : kind === "server-handover" ? (deploy.handoverSince ?? deploy.approvedAt) : deploy.approvedAt;
-    out.push(describeWait(kind, since, kind === "server-quiet" ? why : undefined));
+    out.push(describeWait(server.kind, server.since, server.kind === "server-quiet" ? why : undefined, server.endsAt));
   }
   if (hold?.since) {
     if (hold.kind === "wrapup" || hold.wrapSince) out.push(describeWait("wrapup", hold.wrapSince ?? hold.since, hold.forUpdate === "none" || !hold.forUpdate ? "no update is waiting, so it lifts by itself" : `for the ${hold.forUpdate} update`));

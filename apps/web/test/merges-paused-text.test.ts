@@ -50,4 +50,19 @@ describe("pausedText", () => {
     );
     expect(pausedText(p)).not.toContain("slot");
   });
+
+  // BOS-4330: on 16 Dec the owner saw "since 17:42 ... by 20:42" for an update they did not recognise; the banner now says who
+  // started it, and for a wait that goes ahead at its end (the quiet wait), that it goes ahead then.
+  it("names who started it and says the update goes ahead at the end it gives", () => {
+    const p = paused({ startedBy: "the owner (alex), Deploy on the update card for 996d01a4", goesAhead: true });
+    expect(pausedText(p)).toBe(
+      `Paused for a server update since ${clock(p.since)}, started by the owner (alex), Deploy on the update card for 996d01a4; it goes ahead by ${clock(p.until)} at the latest, and new checks start once it is done.`,
+    );
+  });
+
+  it("carries startedBy and goesAhead through from the server's verdict", async () => {
+    const { pausedSummary } = await import("../src/components/MergesStuckBanner");
+    const s = pausedSummary({ line: { state: "paused", reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner", goesAhead: true, inUse: 3, slots: 5 } });
+    expect(s).toEqual({ reason: "a server update", since: "2026-12-16T17:42:18Z", until: "2026-12-16T18:42:18Z", startedBy: "the owner", goesAhead: true, inUse: 3, slots: 5 });
+  });
 });

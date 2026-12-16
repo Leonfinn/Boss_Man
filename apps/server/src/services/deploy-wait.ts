@@ -17,7 +17,8 @@ import { AnswerError, CANCEL_UPDATE, KEEP_WAITING_MORE, UPDATE_NOW_ANYWAY, markD
 import type { NotifyInput } from "./notifications.js";
 import type { Available, DeployStatus, Headroom } from "./self-deploy.js";
 import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-wait-hold.js";
-import { WAIT_RULES } from "./update-waits.js";
+import { WAIT_RULES, serverWaitOf } from "./update-waits.js";
+import { SERVER_HOLD_KIND, updateHoldHistory } from "./update-hold-history.js";
 import { stampCardEnd } from "./card-end.js";
 import { serverCompany } from "./server-company.js";
 
@@ -83,7 +84,20 @@ export type DeployWait = {
   quiet?: Quiet;
   /** BOS-2862: opened by the wait itself for a server trial the host reported with no wait row (see adoptTrial). */
   adopted?: boolean;
+  /**
+   * BOS-4330: who or what started this update, in plain words ("the owner (alex), Deploy on the update card for 996d01a4").
+   * Shown on the merge queue banner and kept on the hold record. On 16 Dec a hold began at 17:42 that the owner did not
+   * recognise, and nothing on screen or in holdRecords said what started it.
+   */
+  startedBy?: string;
 };
+
+/** BOS-4330: the words a wait gives when the caller named nobody (an older caller, a test). */
+export function startedByWords(origin: "approve" | "hand", by?: string | null, via?: string | null, commit?: string): string {
+  const who = by && by !== "the owner" ? `the owner (${by})` : "the owner";
+  const how = via ?? (origin === "hand" ? `"make room first" on the to-do to apply ${commit ? short(commit) : "the update"} by hand` : `Deploy on the update card${commit ? ` for ${short(commit)}` : ""}`);
+  return `${who}, ${how}`;
+}
 
 /** BOS-2862: the last server deploy whose trial already had its hold (`<to_commit>@<ended>`), so a lifted hold isn't opened again. */
 export const TRIAL_SEEN_KEY = "deploy_wait_trial_seen";
@@ -135,7 +149,19 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const [row] = await db.select().from(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
     return (row?.value as DeployWait | undefined) ?? null;
   }
-  const save = (w: DeployWait) => db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: w }).onConflictDoUpdate({ target: settings.key, set: { value: w } });
+  // BOS-4330: every server update wait keeps a hold record (update_holds, kind "server") from its start to its end, saying
+  // who or what started it; before, only the runner drain wrote one, so server_status holdRecords had no row for this hold.
+  const history = updateHoldHistory(db, now, deps.log);
+  const holdReason = (w: DeployWait) => `server update to ${short(w.commit)}, started by ${w.startedBy ?? (w.adopted ? "the host deployer (an update put live with no wait)" : startedByWords(w.origin, null, null, w.commit))}`;
+  const saveRaw = (w: DeployWait) => db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: w }).onConflictDoUpdate({ target: settings.key, set: { value: w } });
+  /** Saves the wait and keeps its hold record in step: created on the first save, its end time moved with each phase. */
+  const save = async (w: DeployWait) => {
+    await saveRaw(w);
+    const stage = serverWaitOf(w);
+    await history.upsert({ kind: SERVER_HOLD_KIND, reason: holdReason(w), since: w.approvedAt, deadline: stage?.endsAt ?? w.deadline, minutes: stage ? WAIT_RULES[stage.kind].endMin : w.minutes });
+    const phase = w.phase === "sent" ? `Sent to the host${w.override ? " without waiting for a quiet machine" : ""}` : w.phase === "window" ? `Live; trial until ${(w.windowUntil ?? "").slice(11, 16)} UTC` : w.phase === "handover" ? "Trial over; handing over to the runner update" : "Waiting for a quiet machine";
+    await history.event(w.approvedAt, phase);
+  };
 
   async function withdrawCards() {
     const open = await db
@@ -150,7 +176,9 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
 
   /** Ends the wait: the row goes, any open card goes, and what was parked starts again. `note` is only for ends self-deploy doesn't report itself. */
   async function end(why: string, note?: Omit<NotifyInput, "companyId" | "link">) {
+    const was = await get();
     await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+    if (was?.approvedAt) await history.close(was.approvedAt, { ok: note?.level !== "page", title: `Server update hold ended: ${why}`, body: note ? `${note.title}. ${note.body}` : "", kind: SERVER_HOLD_KIND, reason: holdReason(was) });
     await withdrawCards();
     deps.log?.(`deploy wait ended: ${why}`);
     if (note) await deps.notify({ companyId: null, link: "#/settings", ...note });
@@ -294,7 +322,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const until = await deps.trialUntil();
     if (!until || Date.parse(until) <= now().getTime()) return null;
     const live = Number.isFinite(Date.parse(s.ended)) ? s.ended : now().toISOString();
-    const w: DeployWait = { decisionId: s.id || `trial:${s.to_commit}`, commit: s.to_commit, fromCommit: s.from_commit, approvedAt: live, phase: "window", deadline: until, minutes: WAIT_MINUTES, origin: "hand", windowUntil: until, adopted: true };
+    const w: DeployWait = { decisionId: s.id || `trial:${s.to_commit}`, commit: s.to_commit, fromCommit: s.from_commit, approvedAt: live, phase: "window", deadline: until, minutes: WAIT_MINUTES, origin: "hand", windowUntil: until, adopted: true, startedBy: `the host deployer, which put ${short(s.to_commit)} live while no wait was on; Boss Man opened this trial hold itself` };
     await save(w);
     await markSeen(s);
     deps.log?.(`deploy wait: ${short(s.to_commit)} is live in its trial with no wait; merge checks are held until ${until}`);
@@ -316,7 +344,8 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
      * waits); otherwise the wait starts and the owner is told what it waits for. A send failure throws, with no
      * wait left behind, so the decision reopens as before. // leader-only
      */
-    async begin(input: { decisionId: string; commit: string; fromCommit: string; origin?: "approve" | "hand"; thenRunners?: boolean }): Promise<DeployWait> {
+    async begin(input: { decisionId: string; commit: string; fromCommit: string; origin?: "approve" | "hand"; thenRunners?: boolean; /** BOS-4330: who answered, as the answer path knows it (the owner's username), and from where. */ by?: string | null; via?: string | null }): Promise<DeployWait> {
+      const startedBy = startedByWords(input.origin ?? "approve", input.by, input.via, input.commit);
       const have = await get();
       if (have) {
         if (have.decisionId === input.decisionId) return have;
@@ -324,7 +353,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         // An earlier approval still waiting for quiet is replaced by this newer one: it keeps its place in the wait, and
         // the host deploys the newest checked commit from the approved one either way (BOS-753).
         if (have.phase === "waiting" && have.origin === "approve" && (input.origin ?? "approve") === "approve") {
-          const next: DeployWait = { ...have, decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, ...(have.thenRunners || input.thenRunners ? { thenRunners: true } : {}) };
+          const next: DeployWait = { ...have, decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, startedBy: `${startedBy} (it replaced the waiting approval for ${short(have.commit)}${have.startedBy ? `, started by ${have.startedBy}` : ""})`, ...(have.thenRunners || input.thenRunners ? { thenRunners: true } : {}) };
           await save(next);
           await stampCardEnd(db, have.decisionId, { result: "replaced", message: `Replaced by a newer approval for ${short(input.commit)}`, by: input.decisionId }, now());
           deps.log?.(`deploy wait: approval for ${short(input.commit)} replaces the waiting one for ${short(have.commit)}`);
@@ -336,7 +365,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         throw new AnswerError(`Not sent: the update to ${short(have.commit)} ${where}. Boss Man takes one server update at a time, so this card stays open: answer it again once that one has finished (Settings → Server and runner → Updates shows it).`);
       }
       const t = now();
-      const w: DeployWait = { decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, approvedAt: t.toISOString(), phase: "waiting", deadline: new Date(t.getTime() + WAIT_MINUTES * 60_000).toISOString(), minutes: WAIT_MINUTES, origin: input.origin ?? "approve", ...(input.thenRunners ? { thenRunners: true } : {}) };
+      const w: DeployWait = { decisionId: input.decisionId, commit: input.commit, fromCommit: input.fromCommit, approvedAt: t.toISOString(), phase: "waiting", deadline: new Date(t.getTime() + WAIT_MINUTES * 60_000).toISOString(), minutes: WAIT_MINUTES, origin: input.origin ?? "approve", startedBy, ...(input.thenRunners ? { thenRunners: true } : {}) };
       const q = await measure();
       if (q.ready && w.origin === "approve") {
         await save({ ...w, quiet: q });
@@ -344,6 +373,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           return await sendNow({ ...w, quiet: q }, false);
         } catch (err) {
           await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
+          await history.close(w.approvedAt, { ok: false, title: "Server update hold ended: the request could not be written for the host", body: (err as Error).message, kind: SERVER_HOLD_KIND, reason: holdReason(w) });
           throw err;
         }
       }
@@ -363,7 +393,11 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     /** One pass, every few seconds. // leader-only */
     async step(): Promise<DeployWait | null> {
       let w = await get();
-      if (!w) return adoptTrial();
+      if (!w) {
+        // BOS-4330: no wait, so a server hold record still open lost its end (the row went another way): close it.
+        await history.closeOrphans("server");
+        return adoptTrial();
+      }
       const t = now();
       // BOS-2058: every phase has its own end (update-waits.ts), not one 3-hour cap that threw the update away. Past the
       // expected end the CEO is woken once (never the owner); past the end the update goes ahead, or, where going ahead is

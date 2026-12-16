@@ -1129,7 +1129,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       }
       if (!h) {
         // BOS-2408: no live hold, so a record still open is one that lost its end (a restart): close it, don't leave it open.
-        await history.closeOrphans();
+        await history.closeOrphans("runner");
         // BOS-2786: a runner update queued behind a trial gets Boss Man's own wrap-up, so the host is quiet when the trial
         // ends without the owner pressing anything. The same wrap-up as the owner's button: same hold, tie and ends.
         await autoWrap();

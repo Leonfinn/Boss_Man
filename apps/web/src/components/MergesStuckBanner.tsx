@@ -16,20 +16,31 @@ export type MergeLine =
   | { state: "stuck"; cause: string; title: string; reason: string; fix: string; others: number }
   | { state: "over_capacity"; waiting: number; inQueue?: number; covered?: number; unreliable?: EstimateUnreliable | null; etaMinutes: number | null; etaAt?: string | null; lastLandedAt: string | null; advice: string | null }
   | { state: "held_behind_fix"; held: number; fixes: HeldFix[]; since: string | null }
-  | { state: "paused"; reason: string; since: string; until: string; inUse: number; slots: number };
+  | { state: "paused"; reason: string; since: string; until: string; startedBy?: string; goesAhead?: boolean; inUse: number; slots: number };
 
-/** R44: new checks are paused on purpose (a server update). */
-export type PausedSummary = { reason: string; since: string; until: string; inUse: number; slots: number };
+/**
+ * R44: new checks are paused on purpose (a server update). BOS-4330: `until` is when the wait it is in now ends (the same
+ * time server_status updateWaits gives), `startedBy` who or what started it, and `goesAhead` that the update goes ahead then.
+ */
+export type PausedSummary = { reason: string; since: string; until: string; startedBy?: string; goesAhead?: boolean; inUse: number; slots: number };
 
 /** The deliberate pause, or null: only the server's "paused" verdict counts. */
 export function pausedSummary(view: Pick<MergeHealthView, "line"> | null | undefined): PausedSummary | null {
   const l = view?.line;
-  return l?.state === "paused" ? { reason: l.reason, since: l.since, until: l.until, inUse: l.inUse, slots: l.slots } : null;
+  return l?.state === "paused" ? { reason: l.reason, since: l.since, until: l.until, ...(l.startedBy ? { startedBy: l.startedBy } : {}), ...(l.goesAhead ? { goesAhead: true } : {}), inUse: l.inUse, slots: l.slots } : null;
 }
 
-/** "Paused for a server update since 08:52; new checks start once it is done, by 11:52 at the latest." */
+/**
+ * "Paused for a server update since 08:52; new checks start once it is done, by 11:52 at the latest." BOS-4330: with who
+ * started it ("…since 17:42, started by the owner (alex), Deploy on the update card for 996d01a4; …"), and for a wait that
+ * goes ahead at its end, "it goes ahead by 18:42 at the latest, and new checks start once it is done." The server's
+ * pausedHead (merge-line-health.ts) words it the same.
+ */
 export function pausedText(p: PausedSummary): string {
-  return `Paused for ${p.reason} since ${clock(p.since)}; new checks start once it is done, by ${clock(p.until)} at the latest.`;
+  const by = p.startedBy ? `, started by ${p.startedBy}` : "";
+  return p.goesAhead
+    ? `Paused for ${p.reason} since ${clock(p.since)}${by}; it goes ahead by ${clock(p.until)} at the latest, and new checks start once it is done.`
+    : `Paused for ${p.reason} since ${clock(p.since)}${by}; new checks start once it is done, by ${clock(p.until)} at the latest.`;
 }
 
 /** BOS-1800: what the pause waits for, so the owner need not ask whether to stop the running checks. */

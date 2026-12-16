@@ -96,7 +96,8 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  startDrain: () => maintenance.start({ kind: "settings" }),
+  // BOS-4330: the hold's reason says which runner was off its plan and by how much.
+  startDrain: (why) => maintenance.start({ kind: "settings", reason: why }),
 });
 const bg = createBackground(
   [
