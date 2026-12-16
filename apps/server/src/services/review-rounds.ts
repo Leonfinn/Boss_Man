@@ -10,7 +10,7 @@ import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type Migr
 import { agents, decisions, reviewRequests, runners, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { RunnerGone } from "./runners.js";
+import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
@@ -34,7 +34,11 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
   try {
-    return await deps.runners.request<WorkspaceDiff>(runner.id, (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, ...(range === "last_turn" ? { range } : { baseRef: defaultBranch }) }));
+    return await deps.runners.request<WorkspaceDiff>(
+      runner.id,
+      (requestId) => ({ type: "workspace.diff", requestId, projectId: t.projectId, ticketId, ...(range === "last_turn" ? { range } : { baseRef: defaultBranch }) }),
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+    );
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
@@ -107,7 +111,11 @@ export async function migrations(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) return { needed: null, reason: "The company has no runner, so there was nothing to compare." };
   try {
-    return await deps.runners.request<MigrationsResult>(runner.id, (requestId) => ({ type: "workspace.migrations", requestId, projectId: t.projectId, ticketId, target: defaultBranch, others }));
+    return await deps.runners.request<MigrationsResult>(
+      runner.id,
+      (requestId) => ({ type: "workspace.migrations", requestId, projectId: t.projectId, ticketId, target: defaultBranch, others }),
+      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+    );
   } catch (err) {
     return { needed: null, reason: `I couldn't check the migration numbers: ${(err as Error).message}` };
   }
