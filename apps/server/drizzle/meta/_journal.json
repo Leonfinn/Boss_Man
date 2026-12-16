@@ -1594,8 +1594,15 @@
     {
       "idx": 246,
       "version": "7",
-      "when": 1797072462285,
-      "tag": "0246_thin_apocalypse",
+      "when": 1797105299850,
+      "tag": "0246_minor_night_thrasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 247,
+      "version": "7",
+      "when": 1797463877626,
+      "tag": "0247_thin_sir_ram",
       "breakpoints": true
     }
   ]

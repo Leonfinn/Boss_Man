@@ -214,7 +214,7 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
 
   it("criterion 2: pushes, branch deletes, re-runs and cancels all go through the same limiter", async () => {
     const clock = fakeClock(Date.UTC(2025, 0, 15, 14, 0, 0));
-    const limiter = githubWriteLimiter({ defaultCap: 4, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    const limiter = githubWriteLimiter({ defaultCap: 5, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
     cleanups.push(() => limiter.close());
 
     const calls: string[] = [];
@@ -240,10 +240,11 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     await unpublishCiBranch(limiter, { token: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }, sendRunner, { projectId: "p1", ticketId: "t1", target: "main" });
     // 3. Branch delete via GitHub API
     expect(await hosts.deleteCiBranch(CFG, "tok", "bossman-ci/t2", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
-    // 4. Workflow re-run via GitHub API
+    // 4. Workflow re-run via GitHub API (boolean + BOS-4238 detailed answer)
     expect(await hosts.rerunRun(CFG, "tok", 42, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
+    expect(await hosts.rerunRunAnswer(CFG, "tok", 43, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toEqual({ ok: true });
 
-    // 5. Cancel (5th write on cap=4) must wait for the next hour and run then!
+    // 5. Cancel (6th write on cap=5) must wait for the next hour and run then!
     let cancelDone = false;
     const cancelP = hosts.cancelRuns(CFG, "tok", "abc123", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }).then((r) => {
       cancelDone = true;
@@ -270,11 +271,12 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(calls).toContain("RUNNER unpublish");
     expect(calls).toContain("DELETE https://api.github.com/repos/example-org/example-repo/git/refs/heads/bossman-ci/t2");
     expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/42/rerun");
+    expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/43/rerun");
     expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/99/cancel");
     expect(calls).toContain("POST https://api.github.com/repos/example-org/example-repo/actions/runs/77/rerun-failed-jobs");
 
     const stats = limiter.stats24h();
-    expect(stats.byToken[0]?.counts).toEqual({ push: 1, branch_delete: 2, rerun: 2, cancel: 1 });
+    expect(stats.byToken[0]?.counts).toEqual({ push: 1, branch_delete: 2, rerun: 3, cancel: 1 });
   });
 
   it("criterion 2 guard: fails if any server file makes a GitHub write bypassing the limiter", () => {

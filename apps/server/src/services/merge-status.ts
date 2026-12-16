@@ -15,6 +15,7 @@ import { ciBudgetWaitWords } from "./github-write-limiter.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
+import { clearPauseDates } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -670,6 +671,12 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
 export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
   const { db } = ctx;
   await db.insert(settings).values({ key: WAIT_FOR_CI_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
+  // BOS-4238: the "GitHub CI is paused" card offers this as a way out. A merge it already holds keeps the pause's date, so the date
+  // goes now and those merges start again on Boss Man's own check (the gate skips GitHub's run while this is off).
+  if (!on) {
+    await clearPauseDates(db).catch(() => 0);
+    void this.releaseHolds().catch(() => undefined);
+  }
   return on;
 }
 

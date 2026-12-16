@@ -1757,7 +1757,7 @@ export async function buildApp(opts: AppOptions) {
       const sendMerge = (build: (requestId: string) => Extract<import("@boss-man/shared").RunnerCommand, { type: "workspace.merge" }>) =>
         runners.request<MergeResult>(runner.id, build, MERGE_WAIT_MS);
       return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token, ...(actionsToken ? { actionsToken } : {}), companyId: t.companyId, projectId: t.projectId },
+        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token, companyId: t.companyId, projectId: t.projectId },
         prepare: () => sendMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: "GitHub CI before review", phase: "prepare" })),
         publish: async (commit, needsMainWorkflows) => {
           // Read again at send time: the runner may have reconnected without the feature since the context was built.

@@ -284,6 +284,9 @@ export const runnerEvents = pgTable(
     uniqueIndex("runner_events_runner_seq").on(t.runnerId, t.seq),
     // A run's transcript is read by the run id inside the event (R43).
     index("runner_events_run").on(sql`(${t.payload}->>'runId')`, t.seq),
+    // BOS-4258: the cost-repair quota check reads the resumed-session events only before the quota cutoff (20 Nov); without
+    // this the readout scanned every runner event of the last 60 days on each open of the owner's panel.
+    index("runner_events_type_time").on(t.type, t.occurredAt),
   ],
 );
 
