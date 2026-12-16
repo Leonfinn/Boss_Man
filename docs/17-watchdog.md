@@ -43,7 +43,7 @@ All limits are in settings. A rule never trips while a run works on the ticket; 
 | `stale_review` | in review with no movement for `reviewHours`, not counting run time on the ticket |
 | `stale_blocked` | blocked for `blockedHours` with no open holder and no "blocked until" date |
 | `blocked_until_passed` | past `blocked_until` + `blockedUntilGraceHours` |
-| `wait_already_ended` | Blocked or Backlog, parked until a date still ahead, with an assignee, no open hold and no live run, and its reason or state note names a ticket of the company that was merged or marked done since it was parked, or a question card on it was answered since. Waits that are linked are left out (the release notice, BOS-742, tells the assignee). Backlog is looked at for this rule only (BOS-4304) |
+| `wait_already_ended` | Blocked or Backlog, parked until a date still ahead, with an assignee, no open hold, no live run and no queued wake for it, and its reason or state note names a ticket of the company that was merged or marked done since it was parked, or a question card on it was answered since. Waits that are linked are left out (the release notice, BOS-742, tells the assignee). Backlog is looked at for this rule only (BOS-4304) |
 | `review_loop` | sent back more than `reviewBounces` times; due again on each further send-back |
 | `owner_decision_waiting` | an open owner decision has held it for `ownerDecisionHours`; Boss Man reminds the owner once and the Scrum Master is never woken |
 
