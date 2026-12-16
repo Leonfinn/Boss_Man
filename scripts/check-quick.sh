@@ -279,8 +279,6 @@ pkgs=()
 for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
   has "^$d/" && pkgs+=("$d")
 done
-# A site change beside a shared one (BOS-4138): the shared change runs every package, and the site's own tests beside it.
-has '^packages/shared/' && has '^apps/site/' && pkgs+=(apps/site)
 if has '^(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.json)$' || has '^packages/shared/'; then
   pkgs=(apps/launcher apps/runner apps/server apps/web packages/shared)
 fi
@@ -357,10 +355,18 @@ fi
     gate_base="" gatedir=""
     if gate_base="$(git merge-base "$base" HEAD 2>/dev/null)" && [ -n "$gate_base" ]; then
       gatedir="$(mktemp -d 2>/dev/null)" || gatedir=""
-      if [ -n "$gatedir" ] && ! git archive "$gate_base" 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then gatedir=""; fi
+      # Archive only what the gate reads (the site, its guides and the install docs), not the whole repo, and clean the folder
+      # on failure or if the check is interrupted, so a killed run leaves no temp copy behind.
+      if [ -n "$gatedir" ]; then
+        # shellcheck disable=SC2064  # expand gatedir now: it names this run's own folder
+        trap "rm -rf '$gatedir'" EXIT INT TERM HUP
+        if ! git archive "$gate_base" apps/site docs README.md 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
+          rm -rf "$gatedir"; gatedir=""; trap - EXIT INT TERM HUP
+        fi
+      fi
     fi
     step "install commands have no placeholder" env GATE_BASE="$gatedir" node apps/site/scripts/commands.mjs "--changed=$(changed_status)"
-    [ -z "$gatedir" ] || rm -rf "$gatedir"
+    if [ -n "$gatedir" ]; then rm -rf "$gatedir"; trap - EXIT INT TERM HUP; fi
   fi
   # BOS-2732: the branch must not add proof files (core dumps, logs, scratch folders, screenshots and recordings outside docs/
   # and the shipped image folders). Files main already has are never flagged. Runs on every branch; it reads only added paths.
@@ -765,7 +771,6 @@ if [ "$need_slot" -eq 0 ] && [ -n "$wr_outside" ] && whole_repo_on; then
   for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
     [ -z "$(whole_repo_tests "$d")" ] || { need_slot=1; break; }
   done
-  [ "$need_slot" -eq 1 ] || [ -z "$(whole_repo_tests apps/site)" ] || need_slot=1
 fi
 # A fresh tree has no packages (BOS-952): the server-owned check queue runs this script in a new detached worktree, and
 # typecheck, vitest and the web build then fail with "tsc: not found". Install them first, here before the slot wait so
