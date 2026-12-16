@@ -15,7 +15,7 @@ import { checkWorkersService } from "./services/check-workers.js";
 import { checkQueue } from "./services/check-queue.js";
 import { getHold } from "./services/maintenance.js";
 import { backfillEventSubscriptions } from "./services/event-subscriptions.js";
-import { runCostRepairOnce } from "./services/cost-repair.js";
+import { backfillReadoutExtras, runCostRepairOnce } from "./services/cost-repair.js";
 import { repriceRunsOnSourceChange, repriceUnpricedRunsOnce } from "./services/cost-check.js";
 import { repairRunSourcesOnce } from "./services/run-source-repair.js";
 import { recordTakeover, takeoverCause } from "./services/merge-line.js";
@@ -192,6 +192,10 @@ const bg = createBackground(
     { name: "failure signatures prune", everyMs: Number(env.BOSSMAN_FAILURE_SIGNATURES_PRUNE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => pruneFailureSignatures(db, { days: failureSignaturesDays(env.BOSSMAN_FAILURE_SIGNATURES_DAYS), stop: () => leader.role() !== "leader" }) },
     // Deleted wiki pages are removed for good once they have waited 30 days in the Deleted pages list (BOS-2197). // leader-only
     { name: "deleted wiki pages purge", everyMs: Number(env.BOSSMAN_WIKI_PURGE_MS ?? 24 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_RUNNER_EVENTS_PRUNE_FIRST_MS ?? 15 * 60_000), run: () => wiki.purgeDeleted() },
+    // BOS-4268: the Cost correction readout's step-0 audit/quota. Recomputed at start on a server whose stored figures lack
+    // them (an older build wrote the months without the scans) so the owner's open only reads them; cheap once stored (a
+    // stored row is read and returns). A short first pass so a start-time failure is retried soon, not a day later. // leader-only
+    { name: "cost repair readout backfill", everyMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_MS ?? 6 * 3_600_000), firstAfterMs: Number(env.BOSSMAN_COST_REPAIR_FIGURES_FIRST_MS ?? 60_000), run: () => backfillReadoutExtras(db).then(() => undefined) },
   ],
   (err, name) => app.log.error({ err }, `${name} failed`),
 );
