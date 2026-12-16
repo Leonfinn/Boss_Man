@@ -16,13 +16,13 @@ const browser = await launch(poseAsWebkit ? { engine: "webkit" } : {});
 const server = browser ? await startVite() : null;
 const can = !!(browser && server);
 const engine = poseAsWebkit ? "webkit" : "chromium";
-const shot = (name: string) => path.join(out, `${name}-${engine}.png`);
 afterAll(async () => {
   await browser?.close();
   await server?.close();
 });
 
-const out = process.env.BOSSMAN_SCRATCH;
+const out = process.env.BOSSMAN_SCRATCH ?? "";
+const shot = (name: string) => path.join(out, `${name}-${engine}.png`);
 const mk = (id: string, name: string, extra: object = {}) => ({ id, companyId: "c1", name, repoUrl: null, defaultBranch: "main", verifyCommand: null, deepVerifyCommand: null, landing: "merge", gitHost: null, gitApiBase: null, starred: false, ticketCostCapMicros: null, monthlyCapMicros: null, archivedAt: null, ...extra });
 const projects = [mk("p1", "Development"), mk("p2", "Website"), mk("p3", "Old site", { archivedAt: "2026-12-01T10:00:00.000Z" })];
 const presets = { detected: [], standard: [], none: { id: "none", label: "Nothing", command: null, plain: "No check.", needs: [] }, tools: null, error: null };
