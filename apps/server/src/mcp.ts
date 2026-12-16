@@ -826,9 +826,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
     "engagement",
     {
       description:
-        "Work on an engagement between your company and another. action: list (your company's engagements, newest first, 50 at a time; before: an id from the list for older ones), view (status, terms and the last 20 thread messages; all: true for the whole thread), message, and the lifecycle steps. As the provider: accept, reject, counter (with changed terms), deliver (summary plus refs). As the requester: accept_counter, withdraw, sign_off, request_revision. Never put credentials in an engagement.",
+        "Work on an engagement between your company and another. action: list (your company's engagements, newest first, 50 at a time; before: an id from the list for older ones), view (status, terms and the last 20 thread messages; all: true for the whole thread), message, and the lifecycle steps. As the provider: accept, reject, counter (with changed terms), deliver (summary plus refs). As the requester: accept_counter, withdraw, sign_off, request_revision. Either side: quiet (quietUntil, a YYYY-MM-DD day at most 30 days ahead; both sides agree the engagement needs nothing until then, so the idle-engagement check stays quiet on it). Never put credentials in an engagement.",
       inputSchema: {
-        action: z.enum(["list", "view", "accept", "reject", "counter", "accept_counter", "withdraw", "message", "deliver", "sign_off", "request_revision"]),
+        action: z.enum(["list", "view", "accept", "reject", "counter", "accept_counter", "withdraw", "message", "deliver", "sign_off", "request_revision", "quiet"]),
         engagementId: z.string().uuid().optional(),
         before: z.string().uuid().optional(),
         all: z.boolean().optional(),
@@ -839,6 +839,7 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         deliverables: z.string().max(2000).optional(),
         acceptanceCriteria: z.array(z.string().min(1)).max(10).optional(),
         budgetCapUsd: z.number().positive().optional(),
+        quietUntil: z.string().optional(),
       },
     },
     async (input) => {
@@ -851,9 +852,9 @@ function registerRunTools(server: McpServer, db: Db, { decisions, engagements, d
         }
         if (!input.engagementId) return fail("Give the engagementId.");
         if (input.action === "view") return text(JSON.stringify(await engagements.view(input.engagementId, scope.companyId, input.all)));
-        const needs = (field: "message" | "summary") => (input[field] ? null : fail(`The ${input.action.replace("_", " ")} action needs a ${field}.`));
+        const needs = (field: "message" | "summary" | "quietUntil") => (input[field] ? null : fail(`The ${input.action.replace("_", " ")} action needs a ${field}.`));
         const missing =
-          input.action === "counter" || input.action === "message" || input.action === "request_revision" ? needs("message") : input.action === "deliver" ? needs("summary") : null;
+          input.action === "counter" || input.action === "message" || input.action === "request_revision" ? needs("message") : input.action === "deliver" ? needs("summary") : input.action === "quiet" ? needs("quietUntil") : null;
         if (missing) return missing;
         const result = await engagements.act(input.engagementId, { companyId: scope.companyId, agentId: scope.agentId, runId: scope.runId }, input as EngagementAction);
         return text(`${result.note} The engagement is now ${result.engagement.status.replace("_", " ")}.`);
