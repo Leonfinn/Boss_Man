@@ -118,8 +118,6 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 10 December 2026
 
-**In image 0.1.0-beta.5**
-
 **In image 0.1.0-beta.6**
 
 - Board: in the Blocked lane, a ticket waiting on another ticket now says where that ticket really is: "approved, waiting to merge", "being checked" or "in review". Before, it always said "(in review)". The "Waits on" line on the ticket page uses the same words.
