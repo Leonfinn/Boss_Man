@@ -225,7 +225,11 @@ export function curlTarget(line) {
 export function downloadTarget(line) {
   if (/\bcurl\b/.test(line)) return curlTarget(line);
   const pwsh = /\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b/i.exec(line);
-  if (pwsh) return shellWord(line.slice(pwsh.index + pwsh[0].length).replace(/^\s+/, ""));
+  if (pwsh) {
+    // `Invoke-WebRequest -Uri URL` names the address after `-Uri`; the aliases (`irm`, `iwr`) take it directly.
+    const rest = line.slice(pwsh.index + pwsh[0].length).replace(/^\s+/, "").replace(/^-Uri\s+/i, "");
+    return shellWord(rest);
+  }
   const wget = /\bwget\b/.exec(line);
   if (wget) {
     // `wget -q -O file URL`: step over the flags (and `-O`/`--output-document`'s value) to the address, like curlTarget.

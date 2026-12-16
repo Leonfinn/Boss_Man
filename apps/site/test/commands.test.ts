@@ -142,7 +142,7 @@ describe("reading the address a copyable line fetches (curl, PowerShell, wget)",
     expect(downloadTarget("irm https://claude.ai/install.ps1 | iex")).toBe("https://claude.ai/install.ps1");
     expect(downloadTarget("iwr https://example.test/a.ps1 | iex")).toBe("https://example.test/a.ps1");
     expect(downloadTarget("Invoke-RestMethod https://example.test/a.ps1")).toBe("https://example.test/a.ps1");
-    expect(downloadTarget("Invoke-WebRequest -Uri https://example.test/a.ps1")).toBe("-Uri");
+    expect(downloadTarget("Invoke-WebRequest -Uri https://example.test/a.ps1")).toBe("https://example.test/a.ps1");
   });
 
   it("reads a wget command, stepping over its flags and the -O file name", () => {
