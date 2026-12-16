@@ -599,4 +599,21 @@ remove_third
 [ -z "$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P3"; docker volume ls -q --filter "name=^${P3}_")" ] && ok "restore drill: the third install was removed, nothing of it left" || bad "restore drill: the third install left something behind"
 
 call DELETE /runners/smoke >/dev/null 2>&1 || true
+
+# BOS-4285 (BOS-1225 criterion 7, BOS-1226 criteria 15-17): real blue/green swap under a request loop, blue/green spec parity
+# with compose, and real updater self-update against the local registry. Same opt-in rule as INSTALL_HELPER_MOVE above: on by
+# default for a local registry (so GitHub's pre-review run exercises it on both amd64 and arm64), INSTALL_UPDATER_LIVE=0 opts out,
+# INSTALL_UPDATER_LIVE=1 forces it for another pushable registry. Runs last before cleanup so guide_removal also proves clean removal
+# after a swap and updater self-update.
+case "${INSTALL_UPDATER_LIVE:-auto}:$reg_host" in
+  0:*) run_updater_live=0 ;;
+  auto:localhost:*|auto:127.0.0.1:*|auto:localhost/*|auto:127.0.0.1/*) run_updater_live=1 ;;
+  auto:*) run_updater_live=0 ;;
+  *) run_updater_live=1 ;;
+esac
+if [ "$run_updater_live" = 1 ]; then
+  echo "--- updater live swap and self-update (BOS-4285: BOS-1225#7, BOS-1226#15-17)"
+  scripts/updater-live.sh "$P" "$T/run.env" || bad "updater live swap and self-update"
+fi
+
 exit "$fail"

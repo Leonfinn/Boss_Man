@@ -16,7 +16,7 @@ export const NEXT_SUFFIX = "-next";
 export const OLD_SUFFIX = "-old";
 
 /** The one place a /handover request is matched with what the old updater is waiting for. */
-export type HandoverGate = { expecting: { digest: string; run: () => Promise<void> } | null };
+export type HandoverGate = { expecting: { digest: string; run: (beforeNetworkSwap?: () => Promise<void>) => Promise<void> } | null };
 export const newGate = (): HandoverGate => ({ expecting: null });
 
 const IMAGE_DIGEST = /@(sha256:[0-9a-f]{64})$/;
@@ -64,7 +64,7 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
     }, cfg.swap.handoverCallSeconds * 1000);
     gate.expecting = {
       digest: entry.digest,
-      run: async () => {
+      run: async (beforeNetworkSwap?: () => Promise<void>) => {
         done = true;
         clearTimeout(timer);
         // Any daemon error before the swap settles the wait as "error", so the move never hangs in updating-updater.
@@ -75,9 +75,6 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
           await docker.rename(self, oldName);
           renamed = true;
           await docker.rename(nextName, self);
-          await docker.disconnect(cfg.swap.selfNetwork, self);
-          // BOS-2804: the container's own name and the name the server dials (`updater`), which stay apart once the name follows the project.
-          await docker.connect(cfg.swap.selfNetwork, self, [...new Set([self, cfg.swap.selfAlias])]);
         } catch (e) {
           if (renamed) await docker.rename(oldName, self).catch(() => undefined);
           await docker.setRestartUnlessStopped(self).catch(() => undefined);
@@ -85,6 +82,16 @@ export async function selfUpdate(d: SwapDeps, release: Release, pending: { versi
           throw e;
         }
         state.update({ stage: "idle", nextUpdater: null, pending, ...(pending ? {} : { report: { level: "info", text: `The updater itself was updated to ${release.version}.`, at: new Date().toISOString(), acknowledged: false } }) });
+        // Send the 200 handover reply BEFORE touching selfNetwork (BOS-4285): POST /handover arrived over selfNetwork,
+        // so disconnecting `self` before sending 200 severs the live TCP socket and leaves updater-next retrying until timeout.
+        await beforeNetworkSwap?.();
+        try {
+          await docker.disconnect(cfg.swap.selfNetwork, self);
+          // BOS-2804: the container's own name and the name the server dials (`updater`), which stay apart once the name follows the project.
+          await docker.connect(cfg.swap.selfNetwork, self, [...new Set([self, cfg.swap.selfAlias])]);
+        } catch (e) {
+          console.error(`[updater] attaching network alias after handover failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
         resolve("called");
       },
     };
@@ -120,7 +127,7 @@ export async function callHandover(cfg: Config & { swap: NonNullable<Config["swa
 export const postHandover = (host: string, port: number, key: string, digest: string): Promise<boolean> =>
   new Promise((resolve) => {
     const body = JSON.stringify({ digest });
-    const req = http.request({ host, port, method: "POST", path: "/handover", timeout: 20_000, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {
+    const req = http.request({ host, port, method: "POST", path: "/handover", timeout: 20_000, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" } }, (res) => {
       res.resume();
       res.on("end", () => resolve(res.statusCode === 200));
     });

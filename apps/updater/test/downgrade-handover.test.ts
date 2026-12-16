@@ -95,7 +95,7 @@ describe("test 11: the updater hands over to the next updater", () => {
         req.on("error", reject);
         req.end(body);
       });
-    return { ...s, exited, post };
+    return { ...s, exited, post, port };
   }
 
   test("the new updater calls in: names are swapped, the old one will not restart and exits, the result is recorded", async () => {
@@ -197,5 +197,28 @@ describe("test 11: the updater hands over to the next updater", () => {
     expect(s.state.get()).toMatchObject({ stage: "idle", pending: { version: "0.2.0", serverDigest: sha("7") } });
     // No backup, migration or colour yet.
     expect(s.daemon.calls.some((c) => c.path.includes("/exec") || c.path.includes("create?name=server-") || c.path.includes("migrate"))).toBe(false);
+  });
+
+  test("BOS-4285: the 200 handover response reaches the new updater before its selfNetwork interface is disconnected", async () => {
+    const s = await start();
+    let disconnectedAtResponse: boolean | null = null;
+    const port = (s.port);
+    s.daemon.onStart = (name) => {
+      if (name !== "updater-next") return;
+      const body = JSON.stringify({ digest: sha("4") });
+      const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/handover", headers: { authorization: `Bearer ${KEY}`, "content-length": Buffer.byteLength(body), connection: "close" } }, (res) => {
+        expect(res.statusCode).toBe(200);
+        // Check while the HTTP response is open, before closing our side of the socket.
+        disconnectedAtResponse = s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect");
+        res.resume();
+      });
+      req.end(body);
+    };
+    await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
+    await vi.waitFor(() => expect(s.exited).toEqual([0]));
+    expect(disconnectedAtResponse).toBe(false);
+    // After the response is sent, the alias is still attached before exit.
+    expect(s.daemon.calls.some((c) => c.path === "/networks/test_updater/disconnect")).toBe(true);
+    expect(s.daemon.find("updater")!.networks["test_updater"]).toEqual(["updater"]);
   });
 });

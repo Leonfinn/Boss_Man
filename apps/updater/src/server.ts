@@ -81,13 +81,34 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
           const dg = parsed && typeof parsed === "object" ? (parsed as { digest?: unknown }).digest : undefined;
           if (!e || dg !== e.digest) return send(res, 409, { error: "not_expected" });
           deps.gate!.expecting = null;
+          let replied = false;
+          const sendOk = () =>
+            new Promise<void>((resolve) => {
+              replied = true;
+              const text = JSON.stringify({ handedOver: true });
+              const sock = res.req.socket;
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(fallback);
+                sock?.destroy();
+                resolve();
+              };
+              // Wait for the client to finish reading 200 and close its end (or 250 ms fallback) before disconnecting selfNetwork.
+              const fallback = setTimeout(finish, 250);
+              if (sock && !sock.destroyed) sock.once("end", finish);
+              res.shouldKeepAlive = true;
+              res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+              res.end(text);
+            });
           try {
-            await e.run();
+            await e.run(sendOk);
           } catch {
-            return send(res, 500, { error: "handover_failed" });
+            if (!replied) return send(res, 500, { error: "handover_failed" });
           }
-          send(res, 200, { handedOver: true });
-          // The answer is out: this updater's job is done. Its restart policy is "no", so Docker leaves it stopped.
+          if (!replied) send(res, 200, { handedOver: true });
+          // The answer is out and the new updater holds its alias: this updater's job is done. Its restart policy is "no", so Docker leaves it stopped.
           setTimeout(() => exit(0), 200);
           return;
         }
