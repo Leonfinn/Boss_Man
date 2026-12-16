@@ -10,7 +10,7 @@ t="$(mktemp -d)"; holder=""; trap '[ -z "$holder" ] || kill "$holder" 2>/dev/nul
 fail() { echo "FAIL: $*"; exit 1; }
 
 repo="$t/repo"; mkdir -p "$repo/scripts" "$t/bin"
-cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$repo/scripts/"
+cp "$here/check-quick.sh" "$here/check-all.sh" "$here/check-slot.sh" "$here/check-guards.sh" "$here/install-packages.sh" "$here/test-shell.sh" "$here/check-awk.sh" "$here/shell-tests-for-changes.sh" "$here/related-tests-count.mjs" "$here/route-tests.mjs" "$here/web-browser-tests.mjs" "$repo/scripts/"
 cat >"$repo/scripts/check-shell.sh" <<'S'
 #!/usr/bin/env bash
 echo "check-shell" >>"$LOG"
@@ -42,6 +42,8 @@ fi
 if [[ "${1:-}" == *related-tests-count.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 # BOS-3411: so does the route pick (route-tests.mjs).
 if [[ "${1:-}" == *route-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
+# BOS-4294: and the web browser pick (web-browser-tests.mjs).
+if [[ "${1:-}" == *web-browser-tests.mjs ]]; then exec "$REAL_NODE" "$@"; fi
 echo "node $*" >>"$LOG"
 # REAL_TEST_LINES=1 (BOS-3007): the ratchet runs for real, so its verdict on the merged tree is the script's own.
 if [ -n "${REAL_TEST_LINES:-}" ] && [[ "$1" == *check-test-lines.mjs ]]; then exec "$REAL_NODE" "$@"; fi
@@ -357,6 +359,48 @@ g checkout -q -B dedupe2 origin/main; commit apps/web/src/lib/once-only-web.ts
 run 0 "a web change whose related run reaches a browser test" env BOSSMAN_MERGE_CHECK=1
 logged "pnpm --filter @boss-man/web exec vitest related --run src/lib/once-only-web.ts" "dedupe: web related run"
 logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-twice-browser.test.ts" "dedupe: a browser test is never left out"
+
+# BOS-4294 (BOS-4291 F1): a web change runs only the browser tests it can reach. A render test runs when it imports a changed file
+# (or one that imports it), names a changed file by name (the style sheet it reads), or mounts the whole app (real-page) while a
+# file under src/ changed. A browser test that reaches none of them stays out, and the log says how many. A change the pick cannot
+# tie to files (vite.config.ts, a setup file under test/) runs all of them; CHECK_QUICK_BROWSER_ALL=1 does too.
+g checkout -q main
+wr apps/web/src/lib/render-a.ts 'export const a = 1;'
+wr apps/web/src/lib/render-b.ts 'export const b = 1;'
+wr apps/web/src/styles.css 'body { margin: 0; }'
+wr apps/web/test/zz-render-a.test.ts 'import { a } from "../src/lib/render-a"; import { chromium } from "playwright"; it("x", () => [a, chromium]);'
+wr apps/web/test/zz-render-b.test.ts 'import { b } from "../src/lib/render-b"; import { chromium } from "playwright"; it("x", () => [b, chromium]);'
+wr apps/web/test/zz-render-css.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8"); it("x", () => [css, chromium]);'
+wr apps/web/vitest.config.ts 'export default {};'
+g add -A; g commit -q -m "render tests"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B browser1 origin/main; commit apps/web/src/lib/render-a.ts
+run 0 "a web change reaches one render test" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-twice-browser.test.ts" "browser pick: the importer and the whole-app tests run"
+notlogged "zz-render-b.test.ts" "browser pick: a render test of another file stays out"
+notlogged "zz-render-css.test.ts" "browser pick: a style-sheet test stays out when no style sheet changed"
+wrt "INFO  browser tests (apps/web): 3 of 5 run; the change cannot reach the other 2" "browser pick: the log says how many it left out"
+g checkout -q -B browser2 origin/main; commit apps/web/src/styles.css
+run 0 "a style sheet change" env BOSSMAN_MERGE_CHECK=1
+logged "test/shell-layout.test.ts test/zz-render-css.test.ts" "browser pick: the test that reads the style sheet runs"
+notlogged "zz-render-a.test.ts" "browser pick: a render test that never reads the style sheet stays out"
+g checkout -q -B browser3 origin/main; commit apps/web/vitest.config.ts
+run 0 "a web config change" env BOSSMAN_MERGE_CHECK=1
+logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: a change it cannot tie to files runs every browser test"
+! grep -q "INFO  browser tests (apps/web)" "$t/out" || fail "browser pick: no narrowing line when everything runs: $(cat "$t/out")"
+g checkout -q -B browser4 origin/main; commit apps/web/src/lib/render-a.ts
+run 0 "all browser tests on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_BROWSER_ALL=1
+logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: CHECK_QUICK_BROWSER_ALL=1 runs every browser test"
+# A browser test is still run for a package it reads by path when that package changes: only apps/web's own change is narrowed.
+g checkout -q main
+wr apps/web/test/zz-reads-server.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; readFileSync(new URL("../../server/src/app.ts", import.meta.url)); it("x", () => chromium);'
+g add -A; g commit -q -m "browser test that reads the server"; g update-ref refs/remotes/origin/main HEAD
+g checkout -q -B browser5 origin/main; commit apps/server/src/other.ts
+run 0 "a server change at the gate" env BOSSMAN_MERGE_CHECK=1
+logged "pnpm --filter @boss-man/web exec vitest run test/zz-reads-server.test.ts" "browser pick: a browser test that reads the changed package runs"
+notlogged "zz-render-a.test.ts" "browser pick: a server change reaches no render test"
+g checkout -q -B browser6 origin/main; commit apps/web/src/lib/render-b.ts
+run 0 "a web change, the server-reading browser test" env BOSSMAN_MERGE_CHECK=1
+notlogged "zz-reads-server.test.ts" "browser pick: a browser test is not run for a web change it cannot reach"
 
 # BOS-2334: a shared change runs the other packages' tests that use the names it exports. BOS-2327 changed OWNER_TABS in
 # packages/shared/src/owner-controls.ts; the server's owner-screens test reaches it through its owner-screens service,
