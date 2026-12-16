@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { companies, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
+import { createCiStop, publishAndWait } from "../src/services/ci-publish.js";
 import { dataHealthService } from "../src/services/data-health.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
 import {
@@ -423,5 +424,81 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     const view = await mq.get(co!.id);
     expect(view.waiting).toHaveLength(1);
     expect(view.waiting[0]?.label).toBe("waiting for GitHub budget, next slot at 14:30 UTC");
+  });
+
+  it("stops a queued CI publish immediately when the merge stops, without pushing or spending a slot", async () => {
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 16, 0, 0));
+    const limiter = githubWriteLimiter({ defaultCap: 1, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+
+    // Fill the 1-write cap for GIT_CI_TOKEN.
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN" }, async () => "first");
+
+    let published = 0;
+    const waits: Array<GithubWriteWait | null> = [];
+    const stop = createCiStop();
+    const waitP = publishAndWait(
+      {
+        hosts: {
+          ciStatus: async () => ({ state: "passed", waiting: [], failed: [], billing: false }),
+          workflowRuns: async () => [],
+          rerunRun: async () => true,
+        },
+        target: { cfg: CFG, token: "tok", actionsToken: "ci-tok" },
+        timing: { pollMs: 5, graceMs: 100, ceilingMs: 1_000, retryMs: 5 },
+        publish: (commit) =>
+          publishCiBranch(
+            limiter,
+            { token: "GIT_CI_TOKEN", onWait: (w) => waits.push(w), signal: stop.signal },
+            async () => {
+              published++;
+              return { status: "published", branch: "bossman-ci/t1", commit, hasWorkflows: true };
+            },
+            { projectId: "p1", ticketId: "t1", target: "main", commit },
+          ),
+        announce: async () => undefined,
+      },
+      { commit: "deadbeef", tree: "tree1", targetSha: "mainsha" },
+      stop,
+    );
+    await clock.flush();
+    expect(waits).toEqual([{ nextSlotAt: Date.UTC(2025, 0, 15, 17, 0, 0), position: 1 }]);
+    expect(limiter.stats24h().queued).toBe(1);
+
+    // Local check fails or merge restacks -> stop.stopped = true aborts the queued wait at once.
+    stop.stopped = true;
+    expect(await waitP).toEqual({ kind: "stopped" });
+    expect(published).toBe(0);
+    expect(waits.at(-1)).toBeNull();
+    expect(limiter.stats24h().queued).toBe(0);
+    expect(limiter.stats24h().total).toBe(1);
+  });
+
+  it("does not immediately time out on ciAfterGatePassMs when the local check passed during a budget wait", async () => {
+    const stop = createCiStop();
+    // Simulate the local gate check having passed 50 minutes BEFORE the budget slot opened and the push ran.
+    stop.ownPassedAt = Date.now() - 50 * 60_000;
+    let polls = 0;
+    const out = await publishAndWait(
+      {
+        hosts: {
+          ciStatus: async (_cfg, _tok, sha) => {
+            if (sha === "mainsha") return { state: "passed", waiting: [], failed: [], billing: false };
+            polls++;
+            return polls === 1 ? { state: "pending", waiting: ["check"], failed: [], billing: false } : { state: "passed", waiting: [], failed: [], billing: false };
+          },
+          workflowRuns: async () => [],
+          rerunRun: async () => true,
+        },
+        target: { cfg: CFG, token: "tok", actionsToken: "ci-tok" },
+        timing: { pollMs: 5, graceMs: 1_000, ceilingMs: 60_000, retryMs: 5, afterGatePassMs: 30_000 },
+        publish: async (commit) => ({ status: "published", branch: "bossman-ci/t2", commit, hasWorkflows: true }),
+        announce: async () => undefined,
+      },
+      { commit: "cafebabe", tree: "tree2", targetSha: "mainsha" },
+      stop,
+    );
+    expect(out).toEqual({ kind: "passed" });
+    expect(polls).toBe(2);
   });
 });

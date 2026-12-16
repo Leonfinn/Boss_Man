@@ -79,7 +79,23 @@ export const timedOutJobs = (jobs: CiRun[]) =>
  * push a fresh copy meanwhile: on 21 Nov that swallowed two of BOS-2196's failures and gave three red runs for one fault.
  * `why` (set with `stopped` by the side that stopped) says in a few words why, for the ticket.
  */
-export type CiStop = { stopped: boolean; undecided?: boolean; why?: string; /** BOS-3542: when the gate's own check of this merge passed (ms); the wait then has CI_AFTER_GATE_PASS_MS left. */ ownPassedAt?: number };
+export type CiStop = { stopped: boolean; undecided?: boolean; why?: string; /** BOS-3542: when the gate's own check of this merge passed (ms); the wait then has CI_AFTER_GATE_PASS_MS left. */ ownPassedAt?: number; /** BOS-4241: aborts synchronously when `stopped` is set true, so queued budget waits release at once without pushing a dropped commit. */ signal?: AbortSignal };
+
+/** BOS-4241: creates a CiStop whose `signal` aborts as soon as `stopped` is set to true. */
+export function createCiStop(): CiStop {
+  const ac = new AbortController();
+  let stopped = false;
+  return {
+    get stopped() {
+      return stopped;
+    },
+    set stopped(v: boolean) {
+      stopped = v;
+      if (v && !ac.signal.aborted) ac.abort();
+    },
+    signal: ac.signal,
+  };
+}
 
 /** The runner answered the publish with something other than "published". */
 export class CiPublishError extends Error {}
@@ -110,8 +126,8 @@ export async function withActionsToken<R>(target: CiTarget, call: (token: string
  * BOS-2345: rerun-failed-jobs with the Actions token. A refusal names each token tried, by its secret's name (never its
  * value), with GitHub's own status and message, the second account's first.
  */
-export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number): Promise<RerunAnswer> {
-  const { got, first } = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs(target.cfg, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId }), (r) => r.ok);
+export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number, signal?: AbortSignal): Promise<RerunAnswer> {
+  const { got, first } = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs(target.cfg, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) }), (r) => r.ok);
   if (got.ok) return got;
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
@@ -179,13 +195,15 @@ export const RERUN_REFUSED = "the git token can't re-run GitHub jobs (it needs A
  * BOS-3114: re-runs the runs whose jobs ran out of time: their failed and cancelled jobs only where GitHub allows it (less
  * GitHub time than the whole run), else the whole run. True when GitHub accepted every one.
  */
-async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[]): Promise<boolean> {
+async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[], stop: CiStop): Promise<boolean> {
   const runIds = [...new Set(jobs.map((j) => j.runId).filter((id): id is number => !!id))];
   if (!runIds.length) return false;
   for (const id of runIds) {
-    const failedOnly = deps.hosts.rerunFailedJobs ? (await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id)).ok : false;
+    if (stop.stopped) return false;
+    const failedOnly = deps.hosts.rerunFailedJobs ? (await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id, stop.signal)).ok : false;
     if (failedOnly) continue;
-    if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId }), Boolean)).got) return false;
+    if (stop.stopped) return false;
+    if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId, ...(stop.signal ? { signal: stop.signal } : {}) }), Boolean)).got) return false;
   }
   return true;
 }
@@ -196,7 +214,15 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   // Asked on the target's head before anything is pushed, so a token that can't read Actions runs costs no CI run.
   const probe = await readCi(deps.hosts, deps.target, prep.targetSha, stop, deps.timing);
   if ("kind" in probe) return probe;
-  const pub = await deps.publish(prep.commit);
+  if (stop.stopped) return { kind: "stopped" };
+  let pub: MergeResult;
+  try {
+    pub = await deps.publish(prep.commit);
+  } catch (err) {
+    if (stop.stopped) return { kind: "stopped" };
+    throw err;
+  }
+  if (stop.stopped) return { kind: "stopped" };
   if (pub.status !== "published") throw new CiPublishError(`The runner answered the CI publish with "${pub.status}"; nothing was merged.`);
   if (!pub.hasWorkflows) return { kind: "no_workflows" };
   // BOS-2300: the pre-review push may be a rebuilt commit (main's workflows); GitHub's run is on the commit pushed.
@@ -234,9 +260,11 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         // BOS-2082: GitHub's own answer is kept, so a refusal says whether it was the token's permission or something else.
         let refused: string | null = runIds.length ? null : "GitHub named no workflow run to re-run";
         for (const id of runIds) {
-          const r = await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id);
+          if (stop.stopped) return { kind: "stopped" };
+          const r = await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id, stop.signal);
           if (!r.ok) refused ??= r.why;
         }
+        if (stop.stopped) return { kind: "stopped" };
         const accepted = refused === null;
         await deps.announceFlakeRetry?.({ files: a.files, ...(a.slow ? { slow: a.slow } : {}) }, accepted, refused ?? undefined);
         if (!accepted) return { kind: "failed", status: s, why: refused ?? RERUN_REFUSED };
@@ -254,7 +282,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         if (newer) return { kind: "superseded", newerSha: newer.headSha };
         const runs = s.cancelled!.map((r) => r.name);
         if (rerunAt !== null) return { kind: "cancelled", runs, rerunTried: true };
-        if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, mine.id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId }), Boolean)).got) return { kind: "cancelled", runs, rerunTried: false };
+        if (!(await withActionsToken(deps.target, (token, tokenName) => deps.hosts.rerunRun(deps.target.cfg, token, mine.id, { tokenName, companyId: deps.target.companyId, projectId: deps.target.projectId, ...(stop.signal ? { signal: stop.signal } : {}) }), Boolean)).got) return stop.stopped ? { kind: "stopped" } : { kind: "cancelled", runs, rerunTried: false };
         rerunAt = Date.now();
         await deps.announceRerun?.(pushed);
       }
@@ -263,7 +291,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (s.state === "timed_out" && !(timeoutAt !== null && Date.now() - timeoutAt < deps.timing.pollMs * 3)) {
         const jobs = s.timedOut ?? [];
         if (timeoutAt !== null) return { kind: "timed_out", jobs, rerunTried: true };
-        if (!(await rerunTimedOut(deps, jobs))) return { kind: "timed_out", jobs, rerunTried: false };
+        if (!(await rerunTimedOut(deps, jobs, stop))) return stop.stopped ? { kind: "stopped" } : { kind: "timed_out", jobs, rerunTried: false };
         timeoutAt = Date.now();
         await deps.announceRerun?.(pushed, jobs);
       }
@@ -273,7 +301,8 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       // the first run had (BOS-3114: before, a 50-minute cut-off plus its re-run passed the 90-minute ceiling).
       // BOS-3542: the gate's own check of this merge passed, and GitHub still has not finished: only this long more, whatever
       // was retried, so a stale "running" run can't hold the seat for the rest of the ceiling.
-      if (stop.ownPassedAt !== undefined && Date.now() - stop.ownPassedAt >= ciAfterGatePassMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
+      // BOS-4241: when the push waited in the hourly budget queue until after the local check passed, count from the push (`since`), not the earlier `ownPassedAt`.
+      if (stop.ownPassedAt !== undefined && Date.now() - Math.max(stop.ownPassedAt, since) >= ciAfterGatePassMs(deps.timing)) return { kind: "timeout", waiting: s.waiting, capped: true };
       // BOS-4011: a re-run of a cancelled run restarts the count too (BOS-3670: a re-run started 53 minutes in was bounced at
       // 90 minutes from the first push, with its own jobs 37 minutes in).
       if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0, rerunAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };

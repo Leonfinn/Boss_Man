@@ -22,7 +22,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
 import { COVERED_WHY, type CiStepParts, type Early } from "./merge-ci-step.js";
-import type { CiOutcome, CiStop } from "./ci-publish.js";
+import { createCiStop, type CiOutcome, type CiStop } from "./ci-publish.js";
 import { GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { gitRetryWait } from "./merge-land.js";
 
@@ -641,7 +641,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
      */
     type TrainCiEnd = { kind: "ok" } | { kind: "restack" } | { kind: "early"; early: Early } | { kind: "stopped" } | { kind: "error"; err: unknown };
     const trainCi = (prep: Prepared, ownStop: CiStop) => {
-      const ciStop: CiStop = { stopped: false };
+      const ciStop = createCiStop();
       const side: { end: TrainCiEnd | null } = { end: null };
       let finished = false;
       const behind = () => {
