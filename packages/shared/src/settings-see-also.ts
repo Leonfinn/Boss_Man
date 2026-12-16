@@ -51,7 +51,7 @@ export const SETTINGS_SUBJECTS = [
   {
     subject: "Money",
     places: [
-      { page: "funding", section: "budgets-h", sectionLabel: "Budgets" },
+      { page: "funding", section: "budgets-h", sectionLabel: "Caps per project" },
       { route: "projects", label: "Projects" },
     ],
   },

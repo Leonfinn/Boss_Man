@@ -6,11 +6,14 @@
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Settings } from "../src/pages/Settings";
+import { stubFetchByUrl } from "./stub-fetch";
 
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOSS", nextTicketNumber: 1, agents: [], projects: [] } as never;
 
 beforeEach(() => {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } })));
+  // The Secrets tab only embeds what is passed in and fetches nothing, so no route is needed; a request it does make
+  // is refused and named rather than answered with a made-up shape (BOS-2451).
+  stubFetchByUrl({});
 });
 afterEach(() => {
   cleanup();

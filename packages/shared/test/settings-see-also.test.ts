@@ -46,4 +46,10 @@ describe("settings see also", () => {
       for (const p of s.places) expect("page" in p || "route" in p).toBe(true);
     }
   });
+
+  it("names a Funding section by what that page renders, not its old id word (BOS-3712)", () => {
+    // The Money subject points at Funding's budgets-h section, whose heading Funding.tsx renders as "Caps per project".
+    const funding = (SETTINGS_SUBJECTS.find((s) => s.subject === "Money")!).places.find((p) => "page" in p && p.page === "funding");
+    expect(funding).toMatchObject({ section: "budgets-h", sectionLabel: "Caps per project" });
+  });
 });

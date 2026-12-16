@@ -9,7 +9,8 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SeeAlso } from "../src/components/SeeAlso";
-import type { SettingsPageId } from "@boss-man/shared";
+import { SETTINGS_SUBJECTS, type SettingsPageId } from "@boss-man/shared";
+import { contentEdgeProblems } from "./content-edge";
 
 const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
@@ -20,14 +21,16 @@ const LABELS: Record<string, string> = {
 };
 const labelOf = (id: SettingsPageId) => LABELS[id] ?? id;
 
-let reviews = "";
-let watchdog = "";
-let secrets = "";
+// Every Settings page that holds a subject, built once. `team` has five links and is the longest line, so the phone
+// loop over all of them is what proves the wrap holds for the hardest case (BOS-3552).
+const pageIds = [...new Set(
+  SETTINGS_SUBJECTS.flatMap((s) => s.places.filter((p) => "page" in p).map((p) => p.page)),
+)] as SettingsPageId[];
+
+const built = new Map<SettingsPageId, string>();
 beforeAll(async () => {
   const { render } = await import("@testing-library/react");
-  reviews = render(<SeeAlso page="reviews" companyId="c1" labelOf={labelOf} />).container.innerHTML;
-  watchdog = render(<SeeAlso page="watchdog" companyId="c1" labelOf={labelOf} />).container.innerHTML;
-  secrets = render(<SeeAlso page="secrets" companyId="c1" labelOf={labelOf} />).container.innerHTML;
+  for (const id of pageIds) built.set(id, render(<SeeAlso page={id} companyId="c1" labelOf={labelOf} />).container.innerHTML);
 });
 
 afterAll(async () => {
@@ -74,7 +77,7 @@ const shotPath = async (name: string) => (scratch ? (await import("node:path")).
 // Two Settings pages that hold a subject, captured at the owner's two widths. "before" is the page's top without the
 // See also line (as it was); "after" is the same top with the line, so the pair shows what the owner gains. Read the
 // line inside the test body, after beforeAll has built it.
-const pageHtml = (pageId: string) => (pageId === "reviews" ? reviews : watchdog);
+const pageHtml = (pageId: SettingsPageId) => built.get(pageId) ?? "";
 const twoPageIds = ["reviews", "watchdog"] as const;
 
 const doc = (inner: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}
@@ -104,22 +107,22 @@ const devices = [
 
 describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)", () => {
   it("builds the Reviews line with its section links and screen, and an empty line for Secrets", () => {
-    expect(reviews).toContain("See also:");
-    expect(reviews).toContain("Team and CEO → What the CEO can do without asking");
-    expect(reviews).toContain("Purpose and toggles → Toggles");
-    expect(reviews).toContain("#/projects");
-    expect(secrets).toBe("");
+    expect(pageHtml("reviews")).toContain("See also:");
+    expect(pageHtml("reviews")).toContain("Team and CEO → What the CEO can do without asking");
+    expect(pageHtml("reviews")).toContain("Purpose and toggles → Toggles");
+    expect(pageHtml("reviews")).toContain("#/projects");
+    expect(pageHtml("secrets")).toBe("");
     // The Watchdog page shares stalled runs and alerts with Team and Notifications.
-    expect(watchdog).toContain("See also:");
-    expect(watchdog).toContain("Team and CEO → Run time limit");
-    expect(watchdog).toContain("Notifications");
+    expect(pageHtml("watchdog")).toContain("See also:");
+    expect(pageHtml("watchdog")).toContain("Team and CEO → Run time limit");
+    expect(pageHtml("watchdog")).toContain("Notifications");
   });
 
   for (const d of devices) {
     it(`${d.name}: the line and its links fit the page without overflow`, async () => {
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
-        await page.setContent(doc(reviews), { waitUntil: "load" });
+        await page.setContent(doc(pageHtml("reviews")), { waitUntil: "load" });
         const m = (await page.evaluate(read)) as ReturnType<typeof read>;
         expect(m.shown).toBe(true);
         expect(m.insidePage).toBe(true);
@@ -133,6 +136,27 @@ describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)
       }
     }, 30_000);
   }
+
+  // Every Settings page that holds a subject, at phone width: the line wraps inside the page's content edge rather
+  // than touching or crossing its padding (BOS-3552, DR-075). "team" has 5 links, the worst case for wrapping.
+  it("every Settings page's line sits inside its content edge at 390px", async () => {
+    const page = await browser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+    try {
+      for (const id of pageIds) {
+        const html = pageHtml(id);
+        if (!html) continue;
+        await page.setContent(doc(`<h1 class="set-title">${LABELS[id] ?? id}</h1>${html}`), { waitUntil: "load" });
+        expect(await page.evaluate(contentEdgeProblems, { boxSelector: '[data-testid="see-also"]' }), `${id} at 390px`).toEqual([]);
+        const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+        expect(m.shown, `${id} shows a line`).toBe(true);
+        expect(m.pageScroll, `${id} page does not scroll sideways`).toBeLessThanOrEqual(1);
+        const path = await shotPath(`${id}-phone-390`);
+        if (path) await page.screenshot({ path, fullPage: true });
+      }
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
 
   for (const pageId of twoPageIds) {
     for (const d of devices.filter((x) => ["safari-1550", "phone-390"].includes(x.name))) {
