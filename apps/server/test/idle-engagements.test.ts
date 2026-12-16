@@ -105,6 +105,27 @@ describe("idle engagements (BOS-4301)", () => {
     expect(await c.db.select().from(decisions)).toHaveLength(0);
   });
 
+  it("several idle engagements in one company make exactly one CEO wake that lists them all", async () => {
+    const c = await setup();
+    const t = new Date("2026-12-16T09:00:00Z");
+    await seedEngagement(c.db, c, { title: "Delivered one", status: "delivered", messageAt: new Date(t.getTime() - 5 * DAY) });
+    await seedEngagement(c.db, c, { title: "Requested one", status: "requested", messageAt: new Date(t.getTime() - 9 * DAY) });
+    await seedEngagement(c.db, c, { title: "In progress one", status: "in_progress", messageAt: new Date(t.getTime() - 4 * DAY) });
+    const wakes: Wake[] = [];
+    await sweepsAt(c.db, t, wakes).run(async () => ({ raised: 0 }));
+    const reqWakes = wakes.filter((w) => w.agentId === c.reqCeo.id && w.reason === "idle engagements");
+    expect(reqWakes).toHaveLength(1);
+    const note = reqWakes[0]!.note!;
+    expect(note).toMatch(/Delivered one/);
+    expect(note).toMatch(/Requested one/);
+    expect(note).toMatch(/In progress one/);
+    // Age and a suggested next step for each: the requested one is the other company's move to answer, or ours to withdraw.
+    expect(note).toMatch(/9 days idle/);
+    expect(note).toMatch(/to respond, or withdraw it/);
+    // One card would go to the owner: there is none.
+    expect(await c.db.select().from(decisions)).toHaveLength(0);
+  });
+
   it("does not list an engagement with activity inside the last 3 days", async () => {
     const c = await setup();
     const t = new Date("2026-12-16T09:00:00Z");
