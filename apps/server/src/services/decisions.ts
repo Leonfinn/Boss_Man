@@ -29,6 +29,9 @@ import {
   judgePermission,
   selfSetVariableRefusal,
   shellFileWriteRefusal,
+  inlineCodeRefusal,
+  INLINE_CODE_REFUSAL_RULE,
+  INLINE_CODE_RULE,
   commandOf,
   activeJudgeMode,
   type JudgeReading,
@@ -2240,6 +2243,28 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" })) return { outcome: "deny" as const, rule: ruleName, decisionId: null };
         }
       }
+      // BOS-4329: benign/unchecked inline interpreter code (no deletes, pushes, secrets or hidden execution) is refused at once
+      // with one fixed hint telling the agent to write the script to $BOSSMAN_SCRATCH and run it by literal path, raising no card.
+      // If the runner dropped off, fall through to the card path, where INLINE_CODE_RULE routes it to the company's CEO first.
+      if (outcome !== "allow" && outcome !== "deny" && rule === INLINE_CODE_RULE) {
+        const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
+        const rawVal = raw?.["command"] ?? raw?.["cmd"];
+        const rawCmd =
+          typeof rawVal === "string" || (Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string"))
+            ? rawVal
+            : event.kind === "execute" && event.title
+              ? event.title
+              : null;
+        const refusal = rawCmd ? inlineCodeRefusal(rawCmd) : null;
+        if (refusal) {
+          send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });
+          if (send(runner.id, { type: "permission.decide", runId: event.runId, requestId: event.requestId, verdict: "deny" })) {
+            record(null, "deny", INLINE_CODE_REFUSAL_RULE);
+            return { outcome: "deny" as const, rule: INLINE_CODE_REFUSAL_RULE, decisionId: null };
+          }
+          // The runner dropped off: carry on to the usual CEO-first card, so the verdict is not lost.
+        }
+      }
       // BOS-376: the same tool call can come back as a new request (a harness retry, or a second run of the
       // same call). It is the same question: the Allow once this run already got settles it, and a Deny this
       // run already got means it is a fresh card, never an Allow.
@@ -2334,7 +2359,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (ceo && !ceo.paused) {
           ceoId = ceo.id;
           const since = now().toISOString();
-          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
+          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === INLINE_CODE_RULE ? "inline interpreter code goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
           ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: run?.ticketId ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why }] };
         } else tier = "owner";
       }
@@ -2437,6 +2462,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                   "Two exceptions on that list reach outside /tmp. git worktree add writes into the project's repository (.git) and creates its -b branch there: check the branch name is the asking agent's own. pnpm or npm install runs the project's own install scripts, which can do anything: check that the folder is a checkout of the asking agent's own ticket branch.",
                   "Allow it when the rest of the command looks like the agent's own work. Deny it, or escalate it to the owner (decisions tool, action escalate), if anything in it reaches outside /tmp, pushes, or you can't account for it.",
                 ]
+              : rule === INLINE_CODE_RULE
+                ? [
+                    "This command runs inline interpreter code (such as node -e or python3 -c) with no outside deletes, pushes or secrets that Boss Man detected, so it came to you rather than the owner.",
+                    "Deny it and note that the agent should write the script to $BOSSMAN_SCRATCH with its Write or Edit tool and run it by its literal path (already allowed without a card). Escalate it to the owner (decisions tool, action escalate) if it touches files outside the agent's checkout, scratch or /tmp, pushes code, or reads secrets.",
+                  ]
               : rule === UNKNOWN_TOOL_RULE
                 ? [
                     "Boss Man doesn't recognise this tool, so it came to you before the owner. Allow it only if you know what the tool does and the asking agent should have it; a name close to one of Boss Man's own tools (see the warning in the request) may be a copy made to get past the checks. Deny it if you can't vouch for it; escalate it to the owner (decisions tool, action escalate) if only they can settle it.",

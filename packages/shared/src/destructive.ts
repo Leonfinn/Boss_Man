@@ -26,6 +26,21 @@ export type Risk = {
   plain: boolean;
 };
 
+// The old text patterns, kept as a second net under commandRisks (BOS-116): anything they caught is still caught.
+// rm's -r/-f may come after other flags or the paths (GNU rm reads `rm x -rf`), or be spelled long; find deletes with -delete or -exec.
+export const DESTRUCTIVE = String.raw`\brm\s+(?:[^\s;&|]+\s+)*?(?:-[a-zA-Z]*[rf][a-zA-Z]*|--(?:recursive|force))\b|\bfind\b[^;&|\n]*\s-(?:delete|exec(?:dir)?\s+(?:rm|rmdir|unlink|shred|truncate))\b|\bmkfs\b|\bdd\s+if=|\bdocker\s+(rm|rmi|system\s+prune|volume\s+rm)\b|\bgit\s+push\s+.*--force\b|\bzfs\s+destroy\b|\bshred\b`;
+
+export const PUSHING = String.raw`\b(git\s+push|npm\s+publish|docker\s+push)\b`;
+
+/** Prefix/suffix of `Risk.why` for benign/unreadable inline interpreter code (routed to CEO / $BOSSMAN_SCRATCH refusal, BOS-4329). */
+export const UNCHECKED_INLINE_WHY_PREFIX = "runs inline ";
+export const UNCHECKED_INLINE_WHY_SUFFIX = " code that Boss Man can't check safely";
+
+/** True when a risk is only unchecked benign inline interpreter code with no deletes, pushes, secrets or hidden execution (BOS-4329). */
+export function isUncheckedInlineRisk(r: Risk): boolean {
+  return r.kind === "destroys" && r.why.startsWith(UNCHECKED_INLINE_WHY_PREFIX) && r.why.endsWith(UNCHECKED_INLINE_WHY_SUFFIX);
+}
+
 type Word = {
   text: string;
   /** Holds an unquoted or double-quoted expansion ($, backticks), a brace expansion or a glob: the shell decides its value. */
@@ -541,6 +556,217 @@ const CODE_DELETES = /\b(rm|rm_r|rm_rf|rm_f|rmdir\w*|rmtree|rmSync|remove\w*|unl
 //  - `exec:` straight after a quote, then a space, quote, backslash or the end, is a printed label ("exec:"). It cannot
 //    start a program. `r.exec: x` (a ternary calling a function), `exec :`, `exec::`, `c?exec:x` and `exec(` still match.
 const CODE_HIDDEN = /\b(?!(?<=["'])exec:(?:[\s"'\\]|$))(exec(?!utablePath\(\))\w*|spawn\w*|eval|system|popen\w*|subprocess|child_process|qx|__import__|importlib|getattr|globals|compile|Function|b64decode|atob|fromCharCode|chr|unhexlify|fromhex)\b|`/;
+
+// BOS-4329: inline pushes, branch deletes and secret/env reads stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
+const CODE_PUSHES = /\bgit(?:\s+(?:-[Cc]\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*|\s*["']\s*,\s*["'])push\b|\b(?:npm|pnpm|yarn|yarnpkg)(?:\s+|\s*["']\s*,\s*["'])publish\b|\bdocker(?:\s+(?:image\s+)?|\s*["']\s*,\s*["'](?:image["']\s*,\s*["'])?)push\b|\bgh(?:\s+|\s*["']\s*,\s*["'])pr(?:\s+|\s*["']\s*,\s*["'])merge\b/i;
+const CODE_BRANCH_DELETE = /\bgit(?:\s+(?:-[Cc]\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*|\s*["']\s*,\s*["'])branch(?:\s+(?:[^'"\n;&|]*\s+)?|\s*["']\s*,\s*["'])(?:-[dD]|--delete)\b/;
+const CODE_SECRETS_ENV = /\bprocess\s*(?:\.\s*env\b|\[\s*["']env["']\s*\])|\bos\s*\.\s*(?:environ\w*|getenv\w*)\b|\b(?:Deno|Bun)\s*\.\s*env\b|\bimport\.meta\.env\b|\bENV\s*\[|\$(?:_ENV\b|ENV\s*\{)|\b(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL)\b/;
+const CODE_SECRETS_PATH = /\/run\/secrets\b|\.git-credentials\b|\.netrc\b|(?:^|[\s"'`(\[/])\.(?:ssh|aws)(?:\/|$|["'])|(?<![\w.])\.env(?:\.[A-Za-z0-9._-]+)?(?=$|[\s"'`),;:\]}])|\/environ\b|\/api\/secrets\b|\.config\/(?:gh|gcloud|hub)\b|\.docker\/config\.json\b|(?<![\w.])\.(?:npmrc|pgpass)\b|\.kube\/config\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i;
+
+// Non-inline preload/loader flags: code they pull in stays owner-only (BOS-4329).
+const NON_INLINE_LOADER: Array<[RegExp, RegExp]> = [
+  [/^(node|nodejs|bun)$/, /^(-[a-zA-Z]*r|--require|--import|--loader|--experimental-loader)(=|$)/],
+  [/^perl[\d.]*$/, /^-[a-zA-Z]*[mM]/],
+];
+
+// Explicit benign spellings that trip CODE_DELETES / CODE_HIDDEN without deleting files or running hidden code (BOS-4329).
+const BENIGN_CODE_DELETES = /\bclassList\.remove\b|\.(?:removeEventListener|removeAttribute(?:NS)?|removeChild|removeProperty|removeItem|removeNamedItem)\b|[a-z]-truncate(?=["'\s.,;:)\]}]|$)/g;
+const BENIGN_JS_HIDDEN = /\bsystem-ui\b|\.\$\$?eval(?=\s*\()/g;
+const BENIGN_PY_HIDDEN = /\bsystem-ui\b|\bre\.compile(?=\s*\()/g;
+const BENIGN_OTHER_HIDDEN = /\bsystem-ui\b/g;
+const JS_NON_TAG_KEYWORDS = new Set(["return", "throw", "case", "typeof", "void", "await", "yield", "in", "of", "else", "default"]);
+
+/** True when an inline interpreter flag's code operand itself holds a shell expansion (`node -e "$CODE"`). */
+function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
+  if (prog.endsWith("awk")) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.text === "--") return Boolean(args[i + 1]?.dynamic);
+      if (a.text.startsWith("-")) {
+        if (["-F", "-v"].includes(a.text)) i++;
+        continue;
+      }
+      return a.dynamic;
+    }
+    return false;
+  }
+  if (prog === "deno") {
+    const idx = args.findIndex((a) => a.text === "eval");
+    if (idx < 0) return false;
+    for (let i = idx + 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (a.text === "--") return Boolean(args[i + 1]?.dynamic);
+      if (!a.text.startsWith("-")) return a.dynamic;
+    }
+    return false;
+  }
+  const shortFlag = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
+    ? /^-([a-zA-Z]*)c(.*)$/
+    : /^(node|nodejs|bun)$/.test(prog)
+      ? /^-([a-zA-Z]*)[ep](.*)$/
+      : /^perl[\d.]*$/.test(prog)
+        ? /^-([a-zA-Z]*)[eE](.*)$/
+        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
+          ? /^-([a-zA-Z]*)e(.*)$/
+          : /^php[\d.]*$/.test(prog)
+            ? /^-([a-zA-Z]*)r(.*)$/
+            : null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.text === "--") break;
+    if (/^(node|nodejs|bun)$/.test(prog) && /^--(eval|print)(=|$)/.test(a.text)) {
+      if (a.text.includes("=")) {
+        if (a.dynamic) return true;
+      } else if (args[i + 1]?.dynamic) return true;
+      continue;
+    }
+    if (shortFlag) {
+      const m = shortFlag.exec(a.text);
+      if (m) {
+        if (m[2]) {
+          if (a.dynamic) return true;
+        } else if (args[i + 1]?.dynamic) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** True when JS/TS inline code calls require(...) or import(...) with anything other than a plain quoted string literal. */
+function hasDynamicJsImport(src: string): boolean {
+  const re = /\b(?:require|import)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const rest = src.slice(m.index + m[0].length);
+    if (!/^\s*(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")\s*\)/.test(rest)) return true;
+  }
+  return false;
+}
+
+/** True when a JS/TS inline snippet contains a tagged template literal (`tag\`…\``, `fn()\`…\``) or an unclosed backtick. */
+function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
+  const isTagged = (pos: number): boolean => {
+    let k = pos - 1;
+    while (k >= 0 && (src[k] === " " || src[k] === "\t")) k--;
+    if (k < 0) return false;
+    const ch = src[k]!;
+    if (ch === ")" || ch === "]") return true;
+    if (/[\w$]/.test(ch)) {
+      let start = k;
+      while (start > 0 && /[\w$]/.test(src[start - 1]!)) start--;
+      return !JS_NON_TAG_KEYWORDS.has(src.slice(start, k + 1));
+    }
+    return false;
+  };
+  const scan = (from: number, stopAtBrace: boolean): number => {
+    let i = from;
+    let braceDepth = 0;
+    while (i < src.length) {
+      const c = src[i]!;
+      if (c === "'" || c === '"') {
+        const q = c;
+        i++;
+        while (i < src.length && src[i] !== q) i += src[i] === "\\" ? 2 : 1;
+        if (i >= src.length) return -1;
+        i++;
+      } else if (c === "/" && src[i + 1] === "/") {
+        const nl = src.indexOf("\n", i + 2);
+        i = nl < 0 ? src.length : nl + 1;
+      } else if (c === "/" && src[i + 1] === "*") {
+        const end = src.indexOf("*/", i + 2);
+        if (end < 0) return -1;
+        i = end + 2;
+      } else if (c === "`") {
+        if (isTagged(i)) return -1;
+        i++;
+        while (i < src.length && src[i] !== "`") {
+          if (src[i] === "\\") i += 2;
+          else if (src[i] === "$" && src[i + 1] === "{") {
+            const next = scan(i + 2, true);
+            if (next < 0) return -1;
+            i = next;
+          } else i++;
+        }
+        if (i >= src.length) return -1;
+        i++;
+      } else if (stopAtBrace && c === "{") {
+        braceDepth++;
+        i++;
+      } else if (stopAtBrace && c === "}") {
+        if (braceDepth === 0) return i + 1;
+        braceDepth--;
+        i++;
+      } else {
+        i++;
+      }
+    }
+    return stopAtBrace ? -1 : i;
+  };
+  return scan(0, false) < 0;
+}
+
+/** True when a Python inline snippet has a backtick outside string literals/comments (or an unclosed string). */
+function hasUnquotedPythonBacktick(src: string): boolean {
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i]!;
+    if (c === "#") {
+      const nl = src.indexOf("\n", i + 1);
+      i = nl < 0 ? src.length : nl + 1;
+    } else if (c === "'" || c === '"') {
+      const triple = src[i + 1] === c && src[i + 2] === c;
+      const delim = triple ? c + c + c : c;
+      i += delim.length;
+      while (i < src.length && !src.startsWith(delim, i)) i += src[i] === "\\" ? 2 : 1;
+      if (i >= src.length) return true;
+      i += delim.length;
+    } else if (c === "`") {
+      return true;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
+/** The inline script text without the interpreter's own `--eval` flag or `deno`'s `eval` subcommand word (which otherwise trip `\beval\b`). */
+function inlineCodeText(prog: string, args: Word[]): string {
+  let seenDenoEval = false;
+  return args
+    .map((a) => {
+      if (prog === "deno" && !seenDenoEval && a.text === "eval") {
+        seenDenoEval = true;
+        return "";
+      }
+      if (/^(node|nodejs|bun)$/.test(prog)) {
+        if (a.text === "--eval") return "";
+        if (a.text.startsWith("--eval=")) return a.text.slice("--eval=".length);
+      }
+      return a.text;
+    })
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */
+function isOnlyBenignInlineCode(prog: string, text: string): boolean {
+  const isJs = /^(node|nodejs|bun|deno)$/.test(prog);
+  const isPy = /^(python[\d.]*|pypy[\d.]*)$/.test(prog);
+  if (CODE_DELETES.test(text.replace(BENIGN_CODE_DELETES, " "))) return false;
+  if (text.includes("`")) {
+    if (isJs) {
+      if (hasTaggedOrUnclosedJsBacktick(text)) return false;
+    } else if (isPy) {
+      if (hasUnquotedPythonBacktick(text)) return false;
+    } else {
+      return false;
+    }
+  }
+  const benignHidden = isJs ? BENIGN_JS_HIDDEN : isPy ? BENIGN_PY_HIDDEN : BENIGN_OTHER_HIDDEN;
+  let withoutBenignHidden = text.replace(benignHidden, " ");
+  if (isJs || isPy) withoutBenignHidden = withoutBenignHidden.replaceAll("`", " ");
+  return !CODE_HIDDEN.test(withoutBenignHidden);
+}
 
 // Database clients (BOS-393): the options that hand them SQL, the ones that read SQL from a file, and other options that take a value.
 const SQL_CLIENTS: Record<string, { code: string[]; file: string[]; valued: string[] }> = {
@@ -1610,10 +1836,27 @@ export function commandRisks(command: string | string[]): Risk[] {
           if (!reads) return; // runs a script file
           if (!isInline && cmd.procIn) return destroys(`runs ${prog} code made when it runs (< <( ))`);
           const code = isInline ? args : cmd.stdin;
+          const hasDynamic = code.some((a) => a.dynamic);
           // Code built from variables may come from elsewhere in the command, so read all of it; a pipe gives no code to read.
-          const text = code.some((a) => a.dynamic) || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" ");
+          const text = hasDynamic || (!isInline && !cmd.stdin.length) ? flat : code.map((a) => a.text).join(" ");
           if (!isInline && !cmd.stdin.length && !cmd.piped) return;
-          if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) return destroys(`runs ${prog} code that deletes files or hides what it runs`);
+          // BOS-4329: inline pushes, branch deletes, secret/env reads, dynamic code operands and dynamic JS require/import
+          // stay owner-only even when no other CODE_DELETES/CODE_HIDDEN word appears.
+          if (CODE_PUSHES.test(text)) return add("pushes", `runs ${prog} code that pushes or publishes`, all, plain);
+          if (CODE_BRANCH_DELETE.test(text)) return destroys(`runs ${prog} code that deletes a git branch`);
+          if (CODE_SECRETS_ENV.test(text) || CODE_SECRETS_PATH.test(text)) return destroys(`runs ${prog} code that reads secrets or environment values`);
+          if (isInline && hasDynamicInlineCode(prog, args)) return destroys(`runs ${prog} code only known when it runs`);
+          if (/^(node|nodejs|bun|deno)$/.test(prog) && hasDynamicJsImport(text)) return destroys(`runs ${prog} code that loads a dynamic module`);
+          if (CODE_DELETES.test(text) || CODE_HIDDEN.test(text)) {
+            const loaderFlag = NON_INLINE_LOADER.find(([p]) => p.test(prog))?.[1];
+            const hasLoaderFlag = !!loaderFlag && opts.some((a) => loaderFlag.test(a.text));
+            const canBeBenignInline = !cmd.elsewhere && !hasDynamic && !hasLoaderFlag && (isInline || (!cmd.piped && cmd.stdin.length > 0));
+            const scriptText = isInline ? inlineCodeText(prog, args) : text;
+            if (canBeBenignInline && isOnlyBenignInlineCode(prog, scriptText)) {
+              return destroys(`${UNCHECKED_INLINE_WHY_PREFIX}${prog}${UNCHECKED_INLINE_WHY_SUFFIX}`);
+            }
+            return destroys(`runs ${prog} code that deletes files or hides what it runs`);
+          }
         }
         return;
       }
