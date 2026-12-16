@@ -10,7 +10,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkWorkers, projects } from "../src/db/schema.js";
 
-let ctx: Awaited<ReturnType<typeof setup>> | undefined;
+let ctx: { app: { close: () => Promise<unknown> }; close: () => Promise<unknown> } | undefined;
 afterEach(async () => {
   await ctx?.app.close();
   await ctx?.close();
@@ -103,7 +103,9 @@ function sharingLauncher() {
   return { fetch, calls, st };
 }
 
-async function setup<F extends { fetch: typeof globalThis.fetch; calls: string[] } = ReturnType<typeof fakeLauncher>>(make: () => F = fakeLauncher as unknown as () => F) {
+const setup = () => setupWith(fakeLauncher);
+
+async function setupWith<F extends { fetch: typeof globalThis.fetch; calls: string[] }>(make: () => F) {
   const fake = make();
   const keyFile = path.join(mkdtempSync(path.join(tmpdir(), "bm-key-")), "key");
   writeFileSync(keyFile, `${KEY}\n`);
@@ -191,7 +193,7 @@ describe("Agents at once sizes the runners (BOS-1498)", () => {
   it("a lowered setting with a check worker taking both kinds keeps the runner's check memory, and Settings says why it is under its need (BOS-4348)", async () => {
     // 16 Dec 2026: Boss Man Co has a code project and a check worker taking both kinds. A lowered setting moved the runner off its
     // kept size; the server sent checks: false, so the launcher sized it for agents alone (13 GB) while it still ran 3 checks.
-    const c = (ctx = await setup(sharingLauncher));
+    const c = (ctx = await setupWith(sharingLauncher));
     const companyId = ((await c.req("GET", "/api/companies")).json() as { id: string }[])[0]!.id;
     await c.db.insert(projects).values({ companyId, name: "Code", repoUrl: "https://example.com/app.git" });
     for (let i = 0; i < 12; i++) await c.db.insert(agents).values({ companyId, name: `Agent ${i}`, role: "worker", agentKind: "claude" });
