@@ -82,6 +82,10 @@ const api: Record<string, unknown> = {
 
 // Each case: the page's hash, how wide, and the names of the wrappers that must show up. "Features" is checked at 660 px,
 // just over the 640 px line where the page swaps its table for cards: on a real phone it has no table to scroll.
+// A wrapper is waited for by its NAME, compared in the page, never by pasting the name into a selector: two of the Runs
+// names ("Finished runs" and, with a comma, "Why runs started, last 7 days") cannot go inside `[aria-label="…"]`, and
+// the old wait built from them could never match, so it "timed out" after 15 s on every machine (BOS-4340). The details
+// inside details > summary each draw their table on the first frame; the wait below is for the wrapper itself.
 const CASES: Array<{ page: string; hash: string; width: number; names: string[]; open?: string }> = [
   { page: "Runs", hash: "#/runs", width: 390, names: ["Runs in progress", "Finished runs", "Waiting run starts", "Why runs started, last 7 days"], open: "details > summary" },
   { page: "Agents", hash: "#/agents?recordSort=name", width: 390, names: ["Team record"] },
@@ -114,17 +118,18 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
                 if (b && b.getAttribute("aria-expanded") !== "true") b.click();
               }
             }, c.open);
-            opened = await page.evaluate((n: string) => !!document.querySelector(`.table-wrap[aria-label="${n}"]`), c.names[c.names.length - 1]);
+            opened = await page.evaluate((n: string) => Array.from(document.querySelectorAll(".table-wrap")).some((w) => w.getAttribute("aria-label") === n), c.names[c.names.length - 1]);
             if (!opened) await page.waitForTimeout(250);
           }
         }
         for (const name of c.names) {
           try {
-            await page.waitForSelector(`.table-wrap[aria-label="${name}"]`, { timeout: 15_000 });
+            await page.waitForFunction((n: string) => Array.from(document.querySelectorAll(".table-wrap")).some((w) => w.getAttribute("aria-label") === n), name, { timeout: 15_000 });
           } catch (e) {
             // Say what the page did show, so a failure is not just "timed out".
             const shown = await page.evaluate(() => document.body.innerText.slice(0, 600));
-            throw new Error(`${name} never appeared on ${c.hash}: ${(e as Error).message.split("\n")[0]}. The page showed: ${shown} | console: ${errors.join(" | ").slice(0, 600)}`);
+            const named = await page.evaluate(() => Array.from(document.querySelectorAll(".table-wrap")).map((w) => w.getAttribute("aria-label")).join(" | "));
+            throw new Error(`${name} never appeared on ${c.hash}: ${(e as Error).message.split("\n")[0]}. Wrappers on the page: ${named}. The page showed: ${shown} | console: ${errors.join(" | ").slice(0, 600)}`);
           }
         }
         const wraps: Array<{ name: string | null; role: string | null; tab: string | null; overflows: boolean }> = await page.evaluate(() =>
