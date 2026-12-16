@@ -1763,6 +1763,11 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
       expect(w!.note).toContain(`${ref} has been marked done`);
       expect(w!.note).toContain("only a deadline");
       expect(await ctx.smWakes()).toHaveLength(0);
+      // The Scrum Master's log lists the step with the ticket and what ended.
+      const [step] = await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.ticketId, parked.id));
+      expect(step).toMatchObject({ kind: "rewake", actorAgentId: null, targetAgentId: ctx.dev.id });
+      const lines = await ctx.db.select().from(activity).where(and(eq(activity.ticketId, parked.id), eq(activity.kind, "watchdog")));
+      expect(lines.map((l) => l.summary).join("\n")).toContain(`${ref} has been marked done`);
       // The assignee re-parks it with a note written after the other ticket ended: the flag clears.
       await ctx.db.update(tickets).set({ stateNote: `Checked ${ref}; still waiting for the vendor.`, stateNoteAt: ctx.now() }).where(eq(tickets.id, parked.id));
       ctx.advance(15);
