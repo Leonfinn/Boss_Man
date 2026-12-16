@@ -25,6 +25,8 @@ import type { ReviewSelf } from "./review.js";
 import { ciStep } from "./merge-ci-step.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { ensureSystemHold, failedQuickCheck } from "./review-holds.js";
+import { agentLimitHold } from "./agent-wip.js";
+import { holdInReady } from "./ready-hold-send-back.js";
 import { CHECK_MAIN_FAULT_KIND, failingTestFiles } from "./main-rerun.js";
 import { redCovers } from "./main-rot.js";
 import { mergeRounds } from "./merge-rounds.js";
@@ -53,7 +55,7 @@ export type MergeAttempt = {
   inReview: () => Promise<boolean>;
   leftReview: () => Promise<boolean>;
   ask: <T>(build: (requestId: string) => Parameters<ReviewCtx["deps"]["runners"]["send"]>[1], timeoutMs: number) => Promise<T>;
-  sendBack: (text: string, reason: string, what?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
+  sendBack: (text: string, reason: string, what?: string, checkFailed?: string) => Promise<Awaited<ReturnType<ReviewCtx["tellAgent"]>>>;
   keepBounce: (text: string) => Promise<void>;
   whileActive: <T>(work: () => Promise<T>) => Promise<T>;
   readDiff: () => Promise<WorkspaceDiff | null>;
@@ -128,12 +130,26 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
       throw new ReviewError(409, (err as Error).message);
     }
   };
+  /** BOS-4086: moves the ticket from review to Ready, held, when its assignee is at the In progress limit. Null: it has room, is urgent, or is no longer in review. */
+  const holdAtLimit = async (failing: string) => {
+    const [now] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+    const hold = now?.systemState === "review" ? await agentLimitHold(db, now) : null;
+    if (!hold) return null;
+    const line = failing.replace(/\s+/g, " ").trim().replace(/\.$/, "");
+    return (await holdInReady(db, ticketId, `The review was approved, but ${line}, so nothing was merged.`, hold, new Date())) ? hold : null;
+  };
   // `what`: one line for the CEO when this ticket holds the merge line (R32); defaults to the reason.
-  const sendBack = async (text: string, reason: string, what?: string) => {
-    await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
+  // BOS-4086: `checkFailed` is set only by the check-failure send-backs (the quick check, the gate's own check, GitHub's CI on the
+  // merge copy): one line naming the failing step. When the assignee already holds its limit of In progress tickets, such a
+  // ticket goes to Ready, held, with that line in its note and nobody is woken now (the idle-slot sweep wakes the agent when a
+  // slot frees, BOS-4062). With room, or urgent, or for any other reason (a clash, nothing changed, a head that moved), it goes
+  // to In progress and the agent is woken as before.
+  const sendBack = async (text: string, reason: string, what?: string, checkFailed?: string) => {
+    const held = checkFailed ? await holdAtLimit(checkFailed) : null;
+    if (!held) await deps.work.updateTicket(ticketId, { state: "in_progress", overLimit: true, internal: true });
     // BOS-3889: a priority ticket sent back only for a clash with main keeps its place in the line for up to 4 hours.
     await markRemergePending(db, ticketId, reason);
-    const delivered = await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
+    const delivered = held ? "not woken now: its assignee is at the limit of In progress tickets, so it waits in Ready and the assignee is woken with it when a slot frees" : await tellAgent({ ...t, systemState: "in_progress" }, text, reason, causedByRunId);
     await tellCeoLineHolderSentBack(db, deps.fault, t, what ?? reason);
     return delivered;
   };
@@ -231,7 +247,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const failed = pinHead ? await failedQuickCheck(db, ticketId, pinHead).catch(() => null) : null;
   if (failed && pinHead) {
     const tail = failed.logTail ? `\n\nEnd of the log:\n${failed.logTail.slice(-1500)}` : "";
-    const delivered = await sendBack(`The review was approved, but the quick check of ${pinHead.slice(0, 8)} failed (${failed.reason ?? "no reason recorded"}), so nothing was merged and no merge copy went to GitHub. Fix it, commit, and move the ticket back to review.${tail}`, "quick check failed", `its quick check of ${pinHead.slice(0, 8)} failed`);
+    const delivered = await sendBack(`The review was approved, but the quick check of ${pinHead.slice(0, 8)} failed (${failed.reason ?? "no reason recorded"}), so nothing was merged and no merge copy went to GitHub. Fix it, commit, and move the ticket back to review.${tail}`, "quick check failed", `its quick check of ${pinHead.slice(0, 8)} failed`, `its quick check of ${pinHead.slice(0, 8)} failed (${(failed.reason ?? "no reason recorded").slice(0, 200)})`);
     await keepBounce(`Boss Man sent this back before merging: the quick check of ${pinHead.slice(0, 8)} failed (${(failed.reason ?? "no reason recorded").slice(0, 300)}). No merge copy was pushed.`);
     return { outcome: "verify_failed", delivered, detail: { quickCheck: failed.id, commit: pinHead } };
   }
@@ -392,7 +408,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     // The failing lines come from the whole kept log when there is one: the tail often starts after the failure.
     const whole = v.keptLog ? ((await queue.readLog(t.companyId, ticketId, v.keptLog.jobId).catch(() => null))?.log ?? null) : null;
     await keepBounce(gateBounceRecord({ command, why, output: whole ?? v.output, jobId: v.keptLog?.jobId, ticketId }));
-    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
+    const delivered = await sendBack(`The review was approved, but the check \`${command}\` ${why}, so the ticket can't be merged yet. Fix it, then move the ticket back to review. If the failure isn't caused by your branch (the same step fails on main, or the check itself is broken), don't change your code: tell the CEO, who marks the ticket fixing the check (update_ticket fixesMergeCheck), then move this ticket back to review on the same commit; its approvals and sign-off are kept and it waits, held, for that fix.${facts ? `\n\nWhat failed: ${facts}.` : ""}\n\nLast output:\n${v.output.slice(-4000)}${v.keptLog ? `\n\n${fullLogPointer(v.keptLog.jobId, v.keptLog.ticketId, v.keptLog.chars)}` : ""}${loop.circular ? DIFFERENT_APPROACH(loop.count) : ""}`, "verify failed", `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`, `the gate's check \`${command}\` ${why}${facts ? ` (${facts})` : ""}`);
     return { outcome: "verify_failed", delivered, detail: v };
   };
   // BOS-316 (DR-003): the merged result is checked by a job in the check queue, not inside the merge request. Since BOS-1503
