@@ -254,6 +254,29 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(now.why).toMatch(/less than the 28 GB this company's 11 agents at once and 3 checks need/);
   });
 
+  it("on a busy shared host, the runner that takes checks fits its agents plus each check slot at the measured peak, beside the others (BOS-4348, infra review)", () => {
+    // BOS-4203's busy-host case for this change: three companies (Boss Man Co with 11 agents and 3 checks), staging's two runners
+    // counted idle, other containers at their limits, the server and database with none, network guards on, and no kept size.
+    const host = 41_995_321_344;
+    const needs = (checks: boolean) => ({ "boss-man-co": { agents: 11, checks }, "stainbeck-homelab": { agents: 2, checks: true }, holidayhours: { agents: 2, checks: false } });
+    const cfg = (checks: boolean): LauncherConfig => ({ ...base, requestedSlots: 3, requestedAgents: 11, hostMemoryBytes: host, companies: needs(checks) });
+    const slugs = Object.keys(needs(true)).sort();
+    const { budget, sizes } = planMemory(cfg(true), slugs, dec10Others);
+    expect(budget!.guardBytes).toBe(3 * NETGUARD_MEMORY_BYTES);
+    const busy = sizes["boss-man-co"]!;
+    expect(busy.slots).toBeGreaterThanOrEqual(1);
+    // Every check slot it is given fits at the measured 4.7 GB beside its 11 agents, so three agents and its checks don't meet a kill.
+    expect(2 * GIB + 11 * GIB + busy.slots * MEASURED_CHECK_BYTES).toBeLessThanOrEqual(busy.memoryBytes);
+    expect(oneBusy("boss-man-co", sizes, dec10Others, budget!.guardBytes)).toBeLessThanOrEqual(host - budget!.reserveBytes);
+    // The other code company keeps its own check; the company with no code gets none (2 + 2 GB, raised to the 6 GB a runner with an agent should have).
+    expect(sizes["stainbeck-homelab"]!.memoryBytes).toBeGreaterThanOrEqual(2 * GIB + 2 * GIB + MEASURED_CHECK_BYTES);
+    expect(sizes.holidayhours!.memoryBytes).toBe(6 * GIB);
+    // The old input (checks: false for Boss Man Co) on the same host: 13 GB, no room for the checks the dispatcher still gave it.
+    const was = planMemory(cfg(false), slugs, dec10Others).sizes["boss-man-co"]!;
+    expect(was.memoryBytes).toBe(13 * GIB);
+    expect(2 * GIB + 11 * GIB + MEASURED_CHECK_BYTES).toBeGreaterThan(was.memoryBytes);
+  });
+
   it("says the machine is over when running runners still have their old, larger limits, though the plan fits (infra review)", () => {
     const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB };
     const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);

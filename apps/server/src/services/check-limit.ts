@@ -166,7 +166,7 @@ const agentsWord = (k: number) => `${k} ${k === 1 ? "agent" : "agents"}`;
 /**
  * BOS-2802: leads with what the machine can run ("This machine can run 4 agents at once"), explains a check once, and says what to
  * change when the saved settings don't fit. `checksHere` is false when this company has no check to run on its runner (no code
- * project, or a check worker takes them all): then checks are not counted at all. Null when the launcher didn't send the
+ * project; BOS-4348: a check worker no longer counts, see checksRunHere): then checks are not counted at all. Null when the launcher didn't send the
  * machine's limit (an older one, or before it has the agents number): the caller falls back to the launcher's own line.
  */
 function capacityLine(lc: LauncherChecks, checksHere: boolean): string | null {
