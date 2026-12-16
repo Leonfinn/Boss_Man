@@ -443,10 +443,10 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     const host = (status: number, body: unknown) => gitHostService({ fetch: (async () => json(status, body)) as unknown as typeof fetch });
     // GitHub's answer to a fine-grained token with Actions: Read-only.
     const perm = await host(403, { message: "Resource not accessible by personal access token" }).rerunFailedJobs(cfg("github"), "t", 9);
-    expect(perm).toEqual({ ok: false, status: 403, why: "the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
+    expect(perm).toEqual({ ok: false, status: 403, said: "Resource not accessible by personal access token", why: "the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
     // Anything else is not blamed on the token.
     const other = await host(409, { message: "This workflow is already running" }).rerunFailedJobs(cfg("github"), "t", 9);
-    expect(other).toEqual({ ok: false, status: 409, why: "GitHub refused to re-run the failed jobs (HTTP 409: This workflow is already running)" });
+    expect(other).toEqual({ ok: false, status: 409, said: "This workflow is already running", why: "GitHub refused to re-run the failed jobs (HTTP 409: This workflow is already running)" });
     expect(rerunRefusal(0, "fetch failed")).toBe("GitHub refused to re-run the failed jobs (no answer: fetch failed)");
   });
 
@@ -478,7 +478,7 @@ describe("CI on a commit for the merge gate (BOS-1070, read through Actions sinc
     // A run that finished between the read and the cancel (409) is not left going.
     expect(await host((id) => (id === 1 ? 409 : 202), runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 1, still: 0 });
     // Actions: Read-only: refused, and the refusal names the permission and GitHub's own words.
-    expect(await host(() => 403, runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 0, still: 2, refused: "the git token can't cancel GitHub runs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token" });
+    expect(await host(() => 403, runs).cancelRuns(cfg("github"), "t", SHA)).toEqual({ cancelled: 0, still: 2, refused: "the git token can't cancel GitHub runs (it needs Actions: Read and write); GitHub answered 403: Resource not accessible by personal access token", status: 403, said: "Resource not accessible by personal access token" });
     // The runs can't be read: unknown, not "nothing to cancel".
     expect(await host(() => 202, 401).cancelRuns(cfg("github"), "t", SHA)).toMatchObject({ cancelled: 0, still: null });
     // Nothing still going: nothing to do.

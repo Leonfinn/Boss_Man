@@ -5,6 +5,7 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { decisions } from "../db/schema.js";
+import { clearCiPause } from "./ci-token-pause.js";
 import { clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 
 export const ciIdentityKey = (companyId: string) => `owner-todo:ci-identity:${companyId}`;
@@ -35,7 +36,7 @@ export const CI_TOKEN_ENV = "GIT_CI_TOKEN";
 
 /**
  * Closes the card as soon as GIT_CI_TOKEN is granted, instead of at the next merge that waits for GitHub's checks.
- * A revoked grant (no value left) leaves the card as it is. Never throws.
+ * A revoked grant (no value left) leaves that card as it is, and ends a "GitHub CI is paused" pause (BOS-4238). Never throws.
  */
 export function watchCiTokenGrant(
   secrets: { onGrantChange(l: (c: { companyId: string; envName: string }) => void): void; grantedValue(companyId: string, envName: string): Promise<string | null> },
@@ -46,7 +47,15 @@ export function watchCiTokenGrant(
     void (async () => {
       try {
         const value = await secrets.grantedValue(companyId, CI_TOKEN_ENV);
-        if (value) await ensureCiIdentityCard(db, companyId, value);
+        if (value) {
+          await ensureCiIdentityCard(db, companyId, value);
+          // BOS-4238: a new token ends a pause after GitHub refused the old one, and closes that card.
+          await clearCiPause(db, companyId);
+        } else {
+          // BOS-4238: the second-account token was taken away: nothing is paused any more (every call then uses the one token), so the
+          // pause card and the holds it placed end now, not at the pause's own time. The identity card is left as it is (see above).
+          await clearCiPause(db, companyId, "removed");
+        }
       } catch {
         // The merge-time clear in ciStep is the backstop.
       }
