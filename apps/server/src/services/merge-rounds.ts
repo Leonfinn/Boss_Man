@@ -678,33 +678,43 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
        * pushes nothing and writes no ci_wait_started: the watch above lands it on that member's pass (ci_covered). While it is the
        * last member and no check of its stack has started, it waits too. True: push now; false: the wait was stopped (covered,
        * restacked or the attempt ended).
+       * The member's GitHub wait marker (ctx.ciWaits: Merges tab, mergeState, server_status, the update quiet check) is set only
+       * once the member it rides on has pushed (its run is pending or passed): before that nothing is on GitHub for it, and its
+       * own check's phase is the true one. Leaving the deferral (hold or push) puts its train state back to "none".
        */
       const planCi = async (): Promise<boolean> => {
-        let rides: string | null = null;
+        let shown: string | null = null;
         let since = 0;
+        const hide = () => {
+          if (shown !== null) ctx.ciWaits.delete(ticketId);
+          shown = null;
+        };
         try {
           for (;;) {
-            if (ciStop.stopped) return false;
+            // A copy that handed over (blue/green) never pushes: the server now in charge has its own train and pushes for it.
+            if (ciStop.stopped || (deps.isLeader && !deps.isLeader())) return false;
             const plan = train.ciPlan(ticketId);
-            if (plan.kind === "push") return true;
-            if (plan.kind === "defer") {
+            if (plan.kind !== "defer") {
+              train.ciUndefer(ticketId);
+              hide();
+              if (plan.kind === "push") return true;
+            } else {
               train.ciState(ticketId, prep.commit, "deferred");
-              if (plan.to !== rides) {
-                const first = rides === null;
-                rides = plan.to;
+              const pushed = train.ciOf(plan.to);
+              if (pushed !== "pending" && pushed !== "passed") hide();
+              else if (plan.to !== shown) {
+                const first = since === 0;
                 if (first) since = Date.now();
+                shown = plan.to;
                 const ref = await refOf(plan.to);
                 ctx.ciWaits.set(ticketId, { since, waiting: [], rides: ref });
-                if (first) await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI for this merge rides on ${ref}'s run: ${ref} is stacked on this one in the merge train, so its merge copy holds this change, and its pass lets this one land too. This merge pushes a copy of its own only if that run fails or ${ref} leaves the train. Nothing to do.` }).catch(() => undefined);
+                if (first) await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI for this merge rides on ${ref}'s run: ${ref} is stacked on this one in the merge queue, so its merge copy holds this change, and its pass lets this one land too. This merge pushes a copy of its own only if that run fails or ${ref} leaves the merge queue. Nothing to do.` }).catch(() => undefined);
               }
-            } else if (rides !== null) {
-              rides = null;
-              ctx.ciWaits.delete(ticketId);
             }
             await pause();
           }
         } finally {
-          if (rides !== null) ctx.ciWaits.delete(ticketId);
+          hide();
         }
       };
       const done = (async (): Promise<TrainCiEnd> => {

@@ -517,6 +517,41 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     tr.ciState("c", "C", "passed");
     expect(tr.ciCoveredBy("a")).toEqual({ ticketId: "c", commit: "C" });
     expect(tr.ciCleared("b")).toBe(true);
+    // Covered by that pass, they are passed seats that should land: the stuck-line rules (passed-not-landed) see them again.
+    expect(tr.facts().ciDeferred).toEqual([]);
+  });
+
+  it("a member that stops deferring (hold or push) is no longer listed as deferred", () => {
+    const tr = three();
+    tr.ciState("a", "A", "deferred");
+    tr.ciState("b", "B", "deferred");
+    expect(tr.facts().ciDeferred).toEqual(["a", "b"]);
+    tr.ciUndefer("b");
+    expect(tr.facts().ciDeferred).toEqual(["a"]);
+    expect(tr.ciOf("b")).toBe("none");
+    // Only a deferral is undone: a pending run stays pending.
+    tr.ciState("c", "C", "pending");
+    tr.ciUndefer("c");
+    expect(tr.ciOf("c")).toBe("pending");
+  });
+
+  it("a deferred member counts against the unproven cap until the pass behind covers it", () => {
+    const clock = { t: 0 };
+    const tr = new MergeTrain({ seats: () => 4, now: () => clock.t, unprovenCap: () => 2 });
+    for (const [id, place] of [["a", 1], ["b", 2]] as const) {
+      tr.join(id, { priority: 1, place });
+      tr.seated(id);
+    }
+    tr.prepared("a", { base: "m", commit: "A", tree: "tA", onMain: true });
+    tr.prepared("b", { base: "A", commit: "B", tree: "tB" });
+    tr.passed("a");
+    tr.passed("b");
+    tr.ciState("a", "A", "deferred");
+    tr.ciState("b", "B", "pending");
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(false);
+    tr.ciState("b", "B", "passed");
+    expect(tr.seated("c")).toBe(true);
   });
 
   it("the last fails on GitHub: the one ahead of it is now the last and pushes its own; the head still defers to it", () => {

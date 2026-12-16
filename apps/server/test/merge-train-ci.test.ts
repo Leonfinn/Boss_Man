@@ -15,7 +15,9 @@ vi.hoisted(() => {
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, checkResults, decisions, projects, settings, tickets } from "../src/db/schema.js";
+import { createLeader } from "../src/leader.js";
+import { trainSeatList } from "../src/services/stuck-line-reconcile.js";
+import { activity, checkJobs, checkResults, decisions, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
@@ -158,12 +160,17 @@ function fakeGitHub(git: ReturnType<typeof fakeGit>) {
  * served (BOS-3983): a queued job starts only when the real queue serves it (its status order, which is servable(): a red main
  * holds back every merge job without fixesMain). parkJobs: these tickets' queued merge jobs are left queued.
  */
-async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean; afterGatePassMs?: number; served?: boolean; parkJobs?: (who: string) => boolean } = {}) {
+async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean; afterGatePassMs?: number; served?: boolean; parkJobs?: (who: string) => boolean; leader?: boolean } = {}) {
   resetTrains();
   const git = fakeGit();
   const gh = fakeGitHub(git);
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, ciTiming: { pollMs: 10, graceMs: 2_000, ceilingMs: 20_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  // BOS-4239: with `leader`, a test hands over (`lead.on = false`, the blue/green switch on this copy) and `promote` starts the
+  // copy now in charge on the same database: a fresh process, so a fresh train, resuming the approved merges (DR-026).
+  const lead = { on: true };
+  const appOpts = { db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, ciTiming: { pollMs: 10, graceMs: 2_000, ceilingMs: 20_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } };
+  const built = await buildApp({ ...appOpts, ...(opts.leader ? { leader: { ...createLeader(), isLeader: () => lead.on } } : {}) });
+  const others: Array<Awaited<ReturnType<typeof buildApp>>> = [];
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -180,11 +187,11 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
   const names = new Map<string, string>(); // ticket id -> A, B, C
   /** BOS-3192: the runner's next answer to this ticket's merge call of this phase is this error (a git host blip), once each. */
   const faults: Array<{ who: string; phase: string; error: string }> = [];
-  built.runners.connect(
+  const connect = (b: typeof built) => b.runners.connect(
     reg.runnerId,
     (c: RunnerCommand) => {
       const requestId = (c as { requestId: string }).requestId;
-      const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
+      const reply = (data: unknown) => queueMicrotask(() => b.runners.resolveReply({ requestId, ok: true, data }));
       if (c.type === "workspace.diff") reply(DIFF);
       if (c.type === "workspace.carried") reply({ carried: [] });
       if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
@@ -195,7 +202,7 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
         const f = faults.findIndex((y) => y.who === who && y.phase === (x.phase ?? ""));
         if (f >= 0) {
           const { error } = faults.splice(f, 1)[0]!;
-          queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error }));
+          queueMicrotask(() => b.runners.resolveReply({ requestId, ok: false, error }));
         } else if (x.phase === "publish") {
           gh.publish(x.commit!, who);
           reply({ status: "published", branch: `bossman-ci/${x.ticketId}`, commit: x.commit, hasWorkflows: true });
@@ -206,6 +213,15 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
     },
     ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
   );
+  connect(built);
+  /** BOS-4239: the copy now in charge after a hand-over, on the same database and runner, with a fresh train. */
+  const promote = async () => {
+    resetTrains();
+    const b = await buildApp(appOpts);
+    others.push(b);
+    connect(b);
+    return b;
+  };
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
   // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted (merge-train-landing.test.ts tests the real one).
   await db.insert(settings).values({ key: "merge_train_unproven_cap", value: 20 });
@@ -227,6 +243,10 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
   const approve = async (id: string) => {
     const res = await req("POST", `/api/tickets/${id}/review`, { verdict: "approved" });
     expect(res.statusCode).toBe(202);
+  };
+  /** A passed review round, as reviewers leave it: what the Merges tab's waiting list and a promotion's resume read. */
+  const reviewed = async (id: string) => {
+    await db.insert(reviewRequests).values({ ticketId: id, kind: "code", reviewerAgentId: worker.id, round: 1, seq: 0, status: "approved", decidedAt: new Date() });
   };
   const outcome = async (id: string) => {
     let out: string | undefined;
@@ -259,10 +279,13 @@ async function setup(opts: { slots?: number; holdJobs?: (who: string) => boolean
   const allEvents = async (event: string) => (await db.select({ detail: activity.detail }).from(activity).where(eq(activity.kind, "merge_line"))).map((r) => r.detail as Record<string, unknown>).filter((d) => d.event === event);
   const summaries = async (id: string) => (await db.select({ summary: activity.summary }).from(activity).where(eq(activity.ticketId, id))).map((r) => r.summary ?? "");
   const stateOf = async (id: string) => (await db.select({ s: tickets.systemState }).from(tickets).where(eq(tickets.id, id)))[0]?.s;
-  const out = { app: built.app, close, stopJobs: async () => {
+  const out = { app: built.app, close: async () => {
+    for (const b of others) await b.app.close();
+    await close();
+  }, stopJobs: async () => {
     stopped = true;
     await jobLoop;
-  }, db, git, gh, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, serverStatus: built.serverStatus, faults };
+  }, db, git, gh, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, serverStatus: built.serverStatus, faults, req, lead, promote, reviewed };
   ctx = out;
   return out;
 }
@@ -451,7 +474,8 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     for (const id of ids.slice(0, 4)) {
       expect(await ciWaits(c, id)).toBe(0);
       expect(await c.events(id, "ci_covered")).toEqual([expect.objectContaining({ by: ids[4], commit: eCommit })]);
-      expect((await c.summaries(id)).some((s) => /rides on .*'s run/.test(s))).toBe(true);
+      // (The "rides on E's run" note is written only while E's run is under way; here it passes on its first read, so a member
+      // may be covered before it ever saw that run pending. The test below waits on a run that is still going.)
     }
     expect(await ciWaits(c, ids[4]!)).toBe(1);
     expect(c.gh.state.cancels).toEqual([]);
@@ -507,6 +531,80 @@ describe("merge train: one GitHub push per stack (BOS-4239)", () => {
     release = true;
     expect(await c.outcome(a)).toBe("merged");
     expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["A"]);
+  }, 60_000);
+
+  // Rod's and Dougal's review: a seat that stops deferring must not stay "deferred", or the stuck-line reconcile skips it
+  // (seat-no-check, passed-not-landed) though nobody runs GitHub for it.
+  it("the member behind leaves: the member ahead stops being listed as deferred for the stuck-line reconcile", async () => {
+    let release = false;
+    const c = await setup({ parkJobs: () => !release });
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await approveInOrder(c, [a, b]);
+    const deferred = async () => (await trainSeatList(c.db)).filter((s) => s.ciDeferred).map((s) => c.names.get(s.ticketId));
+    expect(await c.waitFor(async () => (await deferred()).includes("A"))).toBe(true);
+    await c.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, b));
+    expect(await c.outcome(b)).not.toBe("merged");
+    // Old code: A stayed "deferred" with nothing behind it.
+    expect(await c.waitFor(async () => (await deferred()).length === 0)).toBe(true);
+    release = true;
+    expect(await c.outcome(a)).toBe("merged");
+  }, 60_000);
+
+  // Dougal's review: before, every member ahead showed "waiting for GitHub CI" on the Merges tab (and counted in server_status
+  // and the update quiet check) as soon as it was prepared, while nothing was on GitHub yet.
+  it("the member ahead shows a GitHub wait only once the member behind has pushed, and names that member's run", async () => {
+    let release = false;
+    let holdB = true;
+    const c = await setup({ parkJobs: () => !release, holdJobs: (who) => who === "B" && holdB });
+    let bDone = false;
+    c.gh.state.ci = (_has, who) => (who === "B" && !bDone ? "running" : "passed");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    for (const id of [a, b]) await c.reviewed(id);
+    await approveInOrder(c, [a, b]);
+    type Queue = { running: Array<{ ticketId: string; ci?: { rides?: string } }>; waiting: Array<{ ticketId: string; state: string; label: string }> };
+    const queue = async () => (await c.req("GET", `/api/companies/${c.companyId}/merge-queue`)).json() as Queue;
+    const onGitHub = async () => {
+      const q = await queue();
+      return [...q.waiting.filter((w) => w.state === "waiting_for_ci").map((w) => w.ticketId), ...q.running.filter((r) => r.ci).map((r) => r.ticketId)];
+    };
+    // Both checks wait for a slot: nothing is on GitHub, and no ticket says it waits for it.
+    expect(await c.waitFor(async () => (await trainSeatList(c.db)).some((s) => s.ciDeferred))).toBe(true);
+    expect(c.gh.pushed.size).toBe(0);
+    expect(await onGitHub()).toEqual([]);
+    expect((await c.summaries(a)).some((s) => /rides on/.test(s))).toBe(false);
+    // A's check passes, B's starts and B pushes: A now waits on B's run, and says so.
+    release = true;
+    expect(await c.waitFor(async () => (await queue()).waiting.some((w) => w.ticketId === a && w.state === "waiting_for_ci"))).toBe(true);
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["B"]);
+    const label = (await queue()).waiting.find((w) => w.ticketId === a)!.label;
+    expect(label).toMatch(/^waiting for GitHub CI on [A-Z]+-\d+'s run, which includes this change, /);
+    expect((await c.summaries(a)).some((s) => /rides on [A-Z]+-\d+'s run: .* in the merge queue/.test(s))).toBe(true);
+    bDone = true;
+    holdB = false;
+    expect(await c.outcome(a)).toBe("merged");
+    expect(await c.outcome(b)).toBe("merged");
+  }, 60_000);
+
+  // Rod's review (BOS-3955 rule 2): a hand-over partway through the new waits (A deferring, B holding for a check to start).
+  it("a server hand-over while the stack waits to push: the old server pushes nothing, the new one lands the stack with one push", async () => {
+    let release = false;
+    const c = await setup({ leader: true, parkJobs: () => !release });
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    for (const id of [a, b]) await c.reviewed(id);
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await trainSeatList(c.db)).some((s) => s.ciDeferred))).toBe(true);
+    c.lead.on = false;
+    // The old copy's attempts end, leaving the merges to the copy now in charge.
+    expect(await c.outcome(a)).toBeDefined();
+    expect(await c.outcome(b)).toBeDefined();
+    expect(c.gh.pushed.size).toBe(0);
+    const next = await c.promote();
+    expect((await next.sweeps.resumeMergesOnPromotion(new Date())).started).toBe(2);
+    release = true;
+    expect(await c.waitFor(async () => (await c.stateOf(a)) === "done" && (await c.stateOf(b)) === "done", 30_000)).toBe(true);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B"]);
+    expect([...c.gh.pushed.values()].map((p) => p.who)).toEqual(["B"]);
+    expect(c.gh.state.cancels).toEqual([]);
   }, 60_000);
 
   it("one at a time (train off): nothing is pushed while the merge check waits for a slot; one push once it starts", async () => {

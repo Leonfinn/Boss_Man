@@ -368,14 +368,22 @@ export class MergeTrain {
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
       failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
-      ciDeferred: this.members.filter((m) => m.ci === "deferred").map((m) => m.ticketId),
+      // A deferred member already covered by the pass behind it has its proof: it is a passed seat that should land, so the
+      // stuck-line rules (passed-not-landed) see it again.
+      ciDeferred: this.members.filter((m) => this.deferredOpen(m)).map((m) => m.ticketId),
     };
+  }
+
+  /** BOS-4239: a member that rides on the run of a member behind it and isn't covered by a pass yet. */
+  private deferredOpen(m: TrainMember): boolean {
+    return m.ci === "deferred" && !this.ciCleared(m.ticketId);
   }
 
   /** BOS-3859: seated members that haven't proven themselves: their own check hasn't passed, or GitHub's run is pending or failed. */
   private unproven(): number {
-    // BOS-4239: a deferred member's GitHub proof is still to come (on the run of the member behind), so it counts as a pending one.
-    return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed" && m.ci !== "deferred")).length;
+    // BOS-4239: a deferred member's GitHub proof is still to come (on the run of the member behind), so it counts as a pending
+    // one until that run passes and covers it.
+    return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed" && !this.deferredOpen(m))).length;
   }
 
   /**
@@ -600,6 +608,21 @@ export class MergeTrain {
   ciState(ticketId: string, commit: string, state: Exclude<TrainCi, "none">) {
     const m = this.members[this.index(ticketId)];
     if (m && m.commit === commit) m.ci = state;
+  }
+
+  /**
+   * BOS-4239: the member no longer rides on the run of a member behind it (ciPlan moved to hold or push): back to "none", so
+   * the stuck-line rules and the BOS-3859 cap read it as a member with no GitHub run, not one covered by another's.
+   */
+  ciUndefer(ticketId: string) {
+    const m = this.members[this.index(ticketId)];
+    if (m && m.ci === "deferred") m.ci = "none";
+  }
+
+  /** BOS-4239: GitHub CI on a member's current commit, for the members ahead deciding whether its run is under way. */
+  ciOf(ticketId: string): TrainCi | null {
+    const m = this.members[this.index(ticketId)];
+    return m ? m.ci : null;
   }
 
   /**
