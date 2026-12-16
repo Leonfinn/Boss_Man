@@ -132,11 +132,16 @@ async function openFoldable(height: number): Promise<Page> {
   return page;
 }
 
-type TraceEvent = { name?: string; cat?: string; ph?: string; ts?: number; dur?: number; args?: Record<string, unknown> };
+type TraceEvent = { name?: string; cat?: string; ph?: string; ts?: number; dur?: number; tdur?: number; args?: Record<string, unknown> };
 
-// 50 ms on the owner's host and at the merge gate (fixed board frames measure 6-15 ms, max JS callback 1-7 ms).
+// 50 ms on the owner's host and at the merge gate (fixed board frames measure 6-15 ms thread CPU, max JS callback 1-7 ms).
 // GitHub's shared runners read 2.5-5x slower, so CI gets 150 ms: still well below the 400-566 ms Board re-render
 // on right-edge crossing (and 0 active-swipe Paints is an exact count, not a wall-clock limit).
+//
+// BOS-4341: the frame budget counts THREAD CPU time (`tdur`), not wall-clock (`dur`). Wall-clock includes OS scheduler
+// wait, so one normal frame stretched past 50 ms on a busy host (74% CPU wait) and flaked the merge gate on an
+// unrelated PR (measured 59.2 ms wall-clock for a frame that cost a few ms of CPU). The real cause BOS-4121 fixed
+// burns hundreds of ms of CPU in one frame, which `tdur` still catches on any host load.
 const LIMIT_MS = process.env.GITHUB_ACTIONS === "true" ? 150 : 50;
 
 const BOARD_WORK_EVENTS = new Set([
@@ -196,10 +201,21 @@ async function runTracedSwipe(
   });
 
   const traceDone = new Promise<void>((resolve) => cdp.once("Tracing.tracingComplete", () => resolve()));
-  await cdp.send("Tracing.start", {
-    categories: "devtools.timeline,blink.user_timing,disabled-by-default-devtools.timeline.frame",
-    transferMode: "ReportEvents",
-  });
+  // BOS-4341: a previous swipe's tracingComplete can arrive after its trace has stopped, so a later Tracing.start
+  // saw "Tracing has already been started" under load. Retry only that one case.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await cdp.send("Tracing.start", {
+        categories: "devtools.timeline,blink.user_timing,disabled-by-default-devtools.timeline.frame",
+        transferMode: "ReportEvents",
+      });
+      break;
+    } catch (e) {
+      if (attempt >= 3 || !/already been started/i.test(String((e as Error)?.message))) throw e;
+      await cdp.send("Tracing.end").catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 250 * attempt));
+    }
+  }
   // Let Chromium flush the trace start and hit-test tree before starting touch input.
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
@@ -271,51 +287,48 @@ async function runTracedSwipe(
   const swipeStartTs = traceChunks.find((ev) => ev.name === "bos4121:swipe-start")?.ts ?? 0;
   const swipeEndTs = traceChunks.find((ev) => ev.name === "bos4121:swipe-end")?.ts ?? Infinity;
 
-  // Sum board-code trace work per 16.67 ms animation frame window (from trace timestamps, independent of host jitter).
+  // The frame budget is the most expensive SINGLE board-work event's CPU time during the swipe (BOS-4341). Summing by
+  // 16.67 ms frame window measured CPU but still flaked: on a crowded host one frame's 37 cheap scroll events (each
+  // 1-5 ms CPU) pile into one bucket, and the frame budget is about one long task blocking the frame, which is what
+  // BOS-4121's full-document repaint was (a single 488-958 ms Paint). Wall-clock is logged beside it for context.
   const byName = new Map<string, { count: number; totalMs: number; maxMs: number }>();
-  const perFrameWork = new Map<number, number>();
-  const perFrameWorkDuringSwipe = new Map<number, number>();
   let paintsDuringSwipe = 0;
   let paintMsDuringSwipe = 0;
   let maxFuncDuringSwipeMs = 0;
-  // Keep only top-level board-work events (skip nested FunctionCall inside EventDispatch by tracking intervals).
-  const workEvents = traceChunks
-    .filter((ev) => ev.ph === "X" && (ev.dur ?? 0) > 0 && ev.name && BOARD_WORK_EVENTS.has(ev.name) && ev.ts !== undefined)
-    .sort((a, b) => a.ts! - b.ts! || b.dur! - a.dur!);
+  let maxWorkDuringSwipeMs = 0;
+  let maxWorkDuringSwipeName = "";
+  // Wall-clock only for the log line below, so a busy host is visible in the log without failing the check.
+  let maxFuncWallDuringSwipeMs = 0;
+  let maxWorkWallDuringSwipeMs = 0;
+  const cpuMs = (ev: TraceEvent) => (ev.tdur ?? ev.dur ?? 0) / 1000;
+  const wallMs = (ev: TraceEvent) => (ev.dur ?? 0) / 1000;
+  const workEvents = traceChunks.filter(
+    (ev) => ev.ph === "X" && (ev.tdur ?? ev.dur ?? 0) > 0 && ev.name && BOARD_WORK_EVENTS.has(ev.name) && ev.ts !== undefined && ev.ts >= swipeStartTs && ev.ts <= swipeEndTs,
+  );
 
-  let coveredUntil = -1;
   for (const ev of workEvents) {
-    const ms = ev.dur! / 1000;
+    const ms = cpuMs(ev);
     const cur = byName.get(ev.name!) ?? { count: 0, totalMs: 0, maxMs: 0 };
     cur.count++;
     cur.totalMs += ms;
     if (ms > cur.maxMs) cur.maxMs = ms;
     byName.set(ev.name!, cur);
 
-    const inSwipe = ev.ts! >= swipeStartTs && ev.ts! <= swipeEndTs;
-    if (inSwipe && ev.name === "Paint") {
+    if (ev.name === "Paint") {
       paintsDuringSwipe++;
       paintMsDuringSwipe += ms;
     }
-    if (inSwipe && ev.name === "FunctionCall" && ms > maxFuncDuringSwipeMs) {
-      maxFuncDuringSwipeMs = ms;
+    if (ev.name === "FunctionCall") {
+      if (ms > maxFuncDuringSwipeMs) maxFuncDuringSwipeMs = ms;
+      if (wallMs(ev) > maxFuncWallDuringSwipeMs) maxFuncWallDuringSwipeMs = wallMs(ev);
     }
-
-    const end = ev.ts! + ev.dur!;
-    if (ev.ts! < coveredUntil && end <= coveredUntil) continue; // nested inside a parent event already counted
-    const effStart = Math.max(ev.ts!, coveredUntil);
-    const effMs = Math.max(0, (end - effStart) / 1000);
-    coveredUntil = Math.max(coveredUntil, end);
-    const bucket = Math.floor(effStart / 16_667);
-    perFrameWork.set(bucket, (perFrameWork.get(bucket) ?? 0) + effMs);
-    if (inSwipe) {
-      perFrameWorkDuringSwipe.set(bucket, (perFrameWorkDuringSwipe.get(bucket) ?? 0) + effMs);
+    if (ms > maxWorkDuringSwipeMs) {
+      maxWorkDuringSwipeMs = ms;
+      maxWorkDuringSwipeName = ev.name!;
+      maxWorkWallDuringSwipeMs = wallMs(ev);
     }
   }
 
-  const maxFrameWorkMs = perFrameWork.size ? Math.max(...perFrameWork.values()) : 0;
-  const maxFrameWorkDuringSwipeMs = perFrameWorkDuringSwipe.size ? Math.max(...perFrameWorkDuringSwipe.values()) : 0;
-  const framesOverLimitDuringSwipe = [...perFrameWorkDuringSwipe.values()].filter((v) => v > LIMIT_MS);
   const paintStats = byName.get("Paint") ?? { count: 0, totalMs: 0, maxMs: 0 };
   const layerizeStats = byName.get("Layerize") ?? { count: 0, totalMs: 0, maxMs: 0 };
   const funcStats = byName.get("FunctionCall") ?? { count: 0, totalMs: 0, maxMs: 0 };
@@ -323,12 +336,13 @@ async function runTracedSwipe(
   return {
     ...data,
     maxDt: dts.length ? Math.max(...dts) : 0,
-    maxFrameWorkMs: Number(maxFrameWorkMs.toFixed(1)),
-    maxFrameWorkDuringSwipeMs: Number(maxFrameWorkDuringSwipeMs.toFixed(1)),
-    framesOverLimitDuringSwipe: framesOverLimitDuringSwipe.map((v) => Number(v.toFixed(1))),
+    maxWorkDuringSwipeMs: Number(maxWorkDuringSwipeMs.toFixed(1)),
+    maxWorkDuringSwipeName,
+    maxWorkWallDuringSwipeMs: Number(maxWorkWallDuringSwipeMs.toFixed(1)),
     paintsDuringSwipe,
     paintMsDuringSwipe: Number(paintMsDuringSwipe.toFixed(1)),
     maxFuncDuringSwipeMs: Number(maxFuncDuringSwipeMs.toFixed(1)),
+    maxFuncWallDuringSwipeMs: Number(maxFuncWallDuringSwipeMs.toFixed(1)),
     paintStats,
     layerizeStats,
     funcStats,
@@ -384,15 +398,15 @@ describe.skipIf(!browser || !server)("BOS-4121: Board scroll performance at the 
         // Sideways touch swipe across the columns (from left edge all the way to right edge).
         const horiz = await runTracedSwipe(page, cdp, { xDistance: -600, yDistance: 0, settleMs: 500 });
         process.stderr.write(
-          `[BOS-4121 1667x${height} HORIZ] finalLeft=${horiz.finalLeft}/${horiz.maxLeft}, finalBarLeft=${horiz.finalBarLeft}, boardScrolls=${horiz.boardScrolls.length}, barScrolls=${horiz.barScrolls.length}, swipePaints=${horiz.paintsDuringSwipe} (${horiz.paintMsDuringSwipe}ms), totalPaints=${horiz.paintStats.count} (${horiz.paintStats.totalMs.toFixed(1)}ms), layerize=${horiz.layerizeStats.totalMs.toFixed(1)}ms, maxFunc=${horiz.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${horiz.maxFrameWorkDuringSwipeMs}ms, swipeOverLimit=${JSON.stringify(horiz.framesOverLimitDuringSwipe)}\n`,
+          `[BOS-4121 1667x${height} HORIZ] finalLeft=${horiz.finalLeft}/${horiz.maxLeft}, finalBarLeft=${horiz.finalBarLeft}, boardScrolls=${horiz.boardScrolls.length}, barScrolls=${horiz.barScrolls.length}, swipePaints=${horiz.paintsDuringSwipe} (${horiz.paintMsDuringSwipe}ms), totalPaints=${horiz.paintStats.count} (${horiz.paintStats.totalMs.toFixed(1)}ms), layerize=${horiz.layerizeStats.totalMs.toFixed(1)}ms, maxFuncCpu=${horiz.funcStats.maxMs.toFixed(1)}ms (wall ${horiz.maxFuncWallDuringSwipeMs}ms), swipeMaxFrameCpu=${horiz.maxWorkDuringSwipeName} ${horiz.maxWorkDuringSwipeMs}ms (wall ${horiz.maxWorkWallDuringSwipeMs}ms)\n`,
         );
 
         expect(horiz.finalLeft, "sideways swipe must move the columns").toBeGreaterThan(500);
         // On broken main: ~40 full-document Paints (376-958 ms) DURING the active swipe. With the fix: 0 during the swipe, at most 4 at scrollend.
         expect(horiz.paintsDuringSwipe, `sideways swipe must not repaint the document during the active swipe (got ${horiz.paintsDuringSwipe} paints, ${horiz.paintMsDuringSwipe} ms)`).toBe(0);
         expect(horiz.paintStats.count, `sideways swipe must not repaint more than once at scrollend (got ${horiz.paintStats.count} paints, ${horiz.paintStats.totalMs.toFixed(1)} ms)`).toBeLessThanOrEqual(4);
-        expect(horiz.framesOverLimitDuringSwipe, `sideways swipe had board-code frame(s) > ${LIMIT_MS} ms during scroll: ${JSON.stringify(horiz.framesOverLimitDuringSwipe)}`).toEqual([]);
-        expect(horiz.maxFuncDuringSwipeMs, `sideways swipe had a >${LIMIT_MS} ms JS callback during scroll (e.g. Board re-render on right-edge): ${horiz.maxFuncDuringSwipeMs} ms`).toBeLessThan(LIMIT_MS);
+        expect(horiz.maxWorkDuringSwipeMs, `sideways swipe had a board-code ${horiz.maxWorkDuringSwipeName} of ${horiz.maxWorkDuringSwipeMs} ms CPU (wall ${horiz.maxWorkWallDuringSwipeMs} ms), over the ${LIMIT_MS} ms frame budget`).toBeLessThan(LIMIT_MS);
+        expect(horiz.maxFuncDuringSwipeMs, `sideways swipe had a >${LIMIT_MS} ms JS callback CPU time during scroll (e.g. Board re-render on right-edge): ${horiz.maxFuncDuringSwipeMs} ms CPU (${horiz.maxFuncWallDuringSwipeMs} ms wall)`).toBeLessThan(LIMIT_MS);
 
         // Once the swipe settles, SidewaysBar catches up to the board's scroll position.
         await page.waitForFunction(
@@ -434,11 +448,11 @@ describe.skipIf(!browser || !server)("BOS-4121: Board scroll performance at the 
       try {
         const vert = await runTracedSwipe(vPage, vCdp, { xDistance: 0, yDistance: -350, settleMs: 400 });
         process.stderr.write(
-          `[BOS-4121 1667x${height} VERT ] finalY=${vert.finalY}, swipePaints=${vert.paintsDuringSwipe}, totalPaints=${vert.paintStats.count} (${vert.paintStats.totalMs.toFixed(1)}ms), maxFunc=${vert.funcStats.maxMs.toFixed(1)}ms, swipeMaxFrame=${vert.maxFrameWorkDuringSwipeMs}ms, swipeOverLimit=${JSON.stringify(vert.framesOverLimitDuringSwipe)}\n`,
+          `[BOS-4121 1667x${height} VERT ] finalY=${vert.finalY}, swipePaints=${vert.paintsDuringSwipe}, totalPaints=${vert.paintStats.count} (${vert.paintStats.totalMs.toFixed(1)}ms), maxFuncCpu=${vert.funcStats.maxMs.toFixed(1)}ms (wall ${vert.maxFuncWallDuringSwipeMs}ms), swipeMaxFrameCpu=${vert.maxWorkDuringSwipeName} ${vert.maxWorkDuringSwipeMs}ms (wall ${vert.maxWorkWallDuringSwipeMs}ms)\n`,
         );
         expect(vert.finalY, "vertical swipe must scroll the page").toBeGreaterThan(200);
         expect(vert.paintsDuringSwipe, "vertical swipe must not repaint during scroll").toBe(0);
-        expect(vert.framesOverLimitDuringSwipe, `vertical swipe had board-code frame(s) > ${LIMIT_MS} ms: ${JSON.stringify(vert.framesOverLimitDuringSwipe)}`).toEqual([]);
+        expect(vert.maxWorkDuringSwipeMs, `vertical swipe had a board-code ${vert.maxWorkDuringSwipeName} of ${vert.maxWorkDuringSwipeMs} ms CPU (wall ${vert.maxWorkWallDuringSwipeMs} ms), over the ${LIMIT_MS} ms frame budget`).toBeLessThan(LIMIT_MS);
       } finally {
         await vCdp.detach().catch(() => undefined);
         await vPage.close();
