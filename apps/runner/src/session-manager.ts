@@ -473,6 +473,14 @@ export class SessionManager {
       .catch((err) => this.opts.emit({ type: "runner.log", level: "warn", message: `Couldn't release the workspace for ticket ${spec.ticketId}: ${String((err as Error)?.message ?? err)}` }));
   }
 
+  /**
+   * BOS-4305 test seam: the tickets whose copy a release has already been asked to free but is still kept because a run
+   * works them. Empty once the last such run has ended and the release has gone out.
+   */
+  releasesHeldBack(): string[] {
+    return [...this.pendingReleases.keys()];
+  }
+
   /** BOS-4305: the releases whose last run on their ticket has just ended. A ticket a run has taken up again is left to that run. */
   private flushPendingReleases() {
     for (const [ticketId, spec] of [...this.pendingReleases]) {

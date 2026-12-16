@@ -97,9 +97,9 @@ describe("a release waits for the run that is working the ticket (BOS-4305)", ()
     expect(h.events.find((e) => e.type === "run.workspace")).toMatchObject({ ticketId: h.ticketId, branch: `bossman/${h.ticketId}`, created: true });
     expect(existsSync(path.join(h.dir, ".git"))).toBe(true);
 
-    // The server's release arrives mid-run: the checkout must stay, so the run's next command can still work.
+    // The server's release arrives mid-run: it is held back, the checkout stays, so the run's next command can still work.
     h.manager.handle({ type: "workspace.release", projectId: h.projectId, ticketId: h.ticketId });
-    await new Promise((r) => setTimeout(r, 150));
+    expect(h.manager.releasesHeldBack()).toContain(h.ticketId);
     expect(existsSync(path.join(h.dir, ".git"))).toBe(true);
     expect(h.events.some((e) => e.type === "run.ended")).toBe(false);
 
@@ -116,7 +116,7 @@ describe("a release waits for the run that is working the ticket (BOS-4305)", ()
     const h = start(true);
     await waitFor(() => h.events.some((e) => e.type === "run.started"));
     h.manager.handle({ type: "workspace.release", projectId: h.projectId, ticketId: h.ticketId });
-    await new Promise((r) => setTimeout(r, 150));
+    expect(h.manager.releasesHeldBack()).toContain(h.ticketId);
     expect(existsSync(path.join(h.dir, ".git"))).toBe(true);
 
     // A second run for the same ticket starts before the first ends: it has the copy now. When the first ends, the older
@@ -134,11 +134,11 @@ describe("a release waits for the run that is working the ticket (BOS-4305)", ()
       mcpToken: "bm_sess_test2",
       workspace: { projectId: h.projectId, ticketId: h.ticketId, repoUrl: h.repo, baseRef: "main" },
     });
-    await waitFor(() => h.events.filter((e) => e.type === "run.started").length >= 1);
+    await waitFor(() => h.events.filter((e) => e.type === "run.started").length >= 2);
     h.releaseTurn();
     await h.ended;
-    // The first run has ended; the copy is still there for the second run, which has it now (the pending release was dropped).
-    await new Promise((r) => setTimeout(r, 150));
+    // The first run has ended; its held release is dropped (the second run has the copy now), so nothing is deleted.
+    await waitFor(() => h.manager.releasesHeldBack().length === 0);
     expect(existsSync(path.join(h.dir, ".git"))).toBe(true);
     h.manager.shutdown();
   }, 60_000);
