@@ -3,9 +3,10 @@
 // owner's own token, which owns the repo and could be locked the same way. Now such a refusal pauses the second account's token
 // for CI_TOKEN_PAUSE_MS, makes no call with either token meanwhile, and raises one card to the owner. The pause is a row in
 // `settings` (kept across restarts and the blue/green swap), never memory. ci-publish.ts reads it through CiPauseGate.
-import { eq } from "drizzle-orm";
+import { and, eq, gte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { settings } from "../db/schema.js";
+import { activity, settings } from "../db/schema.js";
+import { record } from "./activity.js";
 import type { ActionsRefusal, CiPauseGate, CiPauseState } from "./ci-publish.js";
 import { clearOwnerTodo, raiseOwnerTodo } from "./decisions.js";
 import { saidOf } from "./git-hosts.js";
@@ -109,11 +110,48 @@ export async function clearCiPause(db: Db, companyId: string, why: "granted" | "
   }
 }
 
+/** BOS-4265: the activity row kept when the owner's token was used after a refusal Boss Man did not read as a suspension. */
+export const CI_TOKEN_FALLBACK_KIND = "ci_token_fallback";
+/** One row per distinct wording in this window, so a refusal that repeats on every poll writes no flood. */
+export const CI_TOKEN_FALLBACK_DEDUPE_MS = 6 * 60 * 60_000;
+
+/**
+ * BOS-4265: GitHub refused the second account's token, Boss Man did not read it as stopped (BOS-4238: actionsRefusalKind) and
+ * is about to use GIT_TOKEN. Writes GitHub's status and words (redacted, cut to 200 characters: saidOf) to the activity log, once
+ * per distinct wording per 6 hours, so GitHub's real wording for a suspension is on record the first time it is not matched.
+ * The summary keeps the part the reader needs first (the activity summary is cut at 300 characters); `detail` holds all of it.
+ * Never throws: a recording problem must not stop a merge.
+ */
+export async function recordCiTokenFallback(db: Db, companyId: string, refusal: ActionsRefusal | null, what: string, now: Date = new Date()): Promise<boolean> {
+  try {
+    const status = refusal?.status;
+    const said = refusal ? saidOf(refusal.said) : "";
+    const wording = status !== undefined || said ? `${status !== undefined ? `HTTP ${status}` : "no status"}: ${said || "no words"}` : "GitHub's words were not kept";
+    const [seen] = await db
+      .select({ id: activity.id })
+      .from(activity)
+      .where(and(eq(activity.companyId, companyId), eq(activity.kind, CI_TOKEN_FALLBACK_KIND), gte(activity.at, new Date(now.getTime() - CI_TOKEN_FALLBACK_DEDUPE_MS)), sql`${activity.detail}->>'wording' = ${wording}`))
+      .limit(1);
+    if (seen) return false;
+    await record(db, {
+      companyId,
+      kind: CI_TOKEN_FALLBACK_KIND,
+      summary: `GitHub refused the second account's token (${wording.slice(0, 110)}), so Boss Man used GIT_TOKEN to ${what}. It did not read this as a suspension. Check githubstatus.com for an incident at this time.`,
+      detail: { status: status ?? null, said, wording, what },
+      at: now,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The pause as ci-publish.ts reads and writes it for one company (CiTarget.pause). */
 export function ciPauseGate(db: Db, companyId: string): CiPauseGate {
   return {
     active: () => activeCiPause(db, companyId),
     mark: (refusal) => pauseCiToken(db, companyId, refusal),
     recovered: () => clearCiPause(db, companyId, "recovered"),
+    fellBack: async (refusal, what) => void (await recordCiTokenFallback(db, companyId, refusal, what)),
   };
 }

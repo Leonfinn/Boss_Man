@@ -40,11 +40,16 @@ function fakeGitHub(ciRefusal: Refusal, state: CiStatus) {
   return { hosts, calls, tokensUsed: () => calls.map((c) => c.token) };
 }
 
-function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: boolean } = {}) {
+function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: boolean; fellBackThrows?: boolean } = {}) {
   let state = initial;
   const marks: ActionsRefusal[] = [];
   const events: string[] = [];
+  const fallbacks: Array<{ refusal: ActionsRefusal | null; what: string }> = [];
   const gate: CiPauseGate = {
+    fellBack: async (refusal, what) => {
+      fallbacks.push({ refusal, what });
+      if (opts.fellBackThrows) throw new Error("activity log is down");
+    },
     active: async () => state,
     mark: async (r) => {
       marks.push(r);
@@ -53,7 +58,7 @@ function fakeGate(initial: CiPauseState | null = null, opts: { markThrows?: bool
     },
     recovered: async () => void events.push("recovered"),
   };
-  return { gate, marks, events };
+  return { gate, marks, events, fallbacks };
 }
 
 async function wait(target: CiTarget, hosts: PublishDeps["hosts"], extra: Partial<PublishDeps> = {}) {
@@ -231,6 +236,66 @@ describe("BOS-4238: a host that keeps no status (the boolean rerunRun) keeps the
     const got = await rerunRunWith(hosts, { cfg, token: "main-token", actionsToken: "ci-token", pause: fakeGate().gate }, 7);
     expect(used).toEqual(["ci-token", "main-token"]);
     expect(got).toEqual({ ok: true });
+  });
+});
+
+// BOS-4265: when the owner's token is used after a refusal that was not read as a suspension, GitHub's status and words are recorded.
+describe("BOS-4265: the fall back puts GitHub's refusal on record", () => {
+  it("a 404 from the second account, then GIT_TOKEN: one record with the status and words, and GIT_TOKEN is used as before", async () => {
+    const gh = fakeGitHub({ status: 404, said: "Not Found" }, failed);
+    const g = fakeGate();
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(gh.tokensUsed()).toEqual(["ci-token", "main-token"]);
+    expect(r.outcome.kind).toBe("passed");
+    expect(g.fallbacks).toEqual([{ refusal: { status: 404, said: "Not Found" }, what: "re-run failed jobs" }]);
+  });
+
+  it("a 403 about the permission is recorded, and the whole-run re-run says it is a re-run", async () => {
+    const gh = fakeGitHub(NO_PERMISSION, cancelled);
+    const g = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toEqual([{ refusal: NO_PERMISSION, what: "re-run" }]);
+  });
+
+  it("a 403 that says suspended pauses and records no fall back: GIT_TOKEN is never used", async () => {
+    const gh = fakeGitHub(SUSPENDED, failed);
+    const g = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toEqual([]);
+    expect(gh.tokensUsed()).toEqual(["ci-token"]);
+  });
+
+  it("nothing is recorded when the second account's token worked, or when there is no second account's token", async () => {
+    const ok = fakeGate();
+    await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: ok.gate }, fakeGitHub(null, failed).hosts as never);
+    const none = fakeGate();
+    await wait({ cfg, token: "main-token", pause: none.gate }, fakeGitHub(null, failed).hosts as never);
+    expect(ok.fallbacks).toEqual([]);
+    expect(none.fallbacks).toEqual([]);
+  });
+
+  it("a refusal with no status (a host that keeps none) is recorded with no words", async () => {
+    const hosts = { rerunRun: async (_c: GitHostConfig, token: string) => token === "main-token" };
+    const g = fakeGate();
+    await rerunRunWith(hosts, { cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, 7);
+    expect(g.fallbacks).toEqual([{ refusal: null, what: "re-run" }]);
+  });
+
+  it("a record that fails (the activity log is down) does not stop the call: GIT_TOKEN's answer is returned", async () => {
+    const gh = fakeGitHub({ status: 404, said: "Not Found" }, failed);
+    const g = fakeGate(null, { fellBackThrows: true });
+    const r = await wait({ cfg, token: "main-token", actionsToken: "ci-token", pause: g.gate }, gh.hosts as never);
+    expect(g.fallbacks).toHaveLength(1);
+    expect(gh.tokensUsed()).toEqual(["ci-token", "main-token"]);
+    expect(r.outcome.kind).toBe("passed");
+  });
+
+  it("a record that throws before it returns a promise does not stop the call either", async () => {
+    const gate: CiPauseGate = { active: async () => null, mark: async () => {}, fellBack: () => { throw new Error("sync failure"); } };
+    const used: string[] = [];
+    const r = await withActionsToken({ cfg, token: "main-token", actionsToken: "ci-token", pause: gate }, async (t) => (used.push(t), t === "main-token"), Boolean, () => ({ status: 404, said: "Not Found" }));
+    expect(used).toEqual(["ci-token", "main-token"]);
+    expect(r.got).toBe(true);
   });
 });
 

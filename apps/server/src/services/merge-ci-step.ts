@@ -150,7 +150,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     const cancel = (token: string): Promise<CancelAnswer> => deps.gitHosts!.cancelRuns(ci!.cfg, token, commit).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
-    const asked = await withActionsToken(ci!, cancel, (r) => r.still === 0, (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null));
+    const asked = await withActionsToken(ci!, cancel, (r) => r.still === 0, (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null), "cancel");
     if (asked.paused) {
       const sha = commit.slice(0, 12);
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${sha}${because}. ${CI_PAUSED}: GitHub refused the second account's token (${asked.paused.said.slice(0, 120)}), so Boss Man didn't cancel its GitHub run and did not use your own token instead. The run goes on and no longer counts: ignore a GitHub email about ${sha}.` });

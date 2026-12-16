@@ -102,7 +102,14 @@ export type ActionsRefusal = { status?: number; said: string };
 /** BOS-4238: the second account's token is paused until `until`, after GitHub refused it with `said`. */
 export type CiPauseState = { said: string; until: Date; status?: number };
 /** BOS-4238: the stored pause, as ci-publish.ts sees it (the database stays out of this file). */
-export type CiPauseGate = { active(): Promise<CiPauseState | null>; mark(refusal: ActionsRefusal): Promise<void>; /** The second account's token worked: an earlier pause is over (its card and holds close). */ recovered?(): Promise<void> };
+export type CiPauseGate = { active(): Promise<CiPauseState | null>; mark(refusal: ActionsRefusal): Promise<void>; /** The second account's token worked: an earlier pause is over (its card and holds close). */ recovered?(): Promise<void>;
+  /**
+   * BOS-4265: the second account's token was refused for a reason that is not read as "stopped", and the owner's GIT_TOKEN is
+   * about to be used instead. Records GitHub's status and words (`null`: none were kept) so a wrongly read suspension is found
+   * and fixed from what GitHub really said. `what` names the call ("re-run", "cancel"). Never changes what happens next.
+   */
+  fellBack?(refusal: ActionsRefusal | null, what: string): Promise<void>;
+};
 /** BOS-4238: how a paused answer starts, wherever it is said (ticket notes, the flake retry's refusal, the main-CI note). */
 export const CI_PAUSED = "GitHub CI is paused";
 export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the second account's token (${said}), so Boss Man made no call with it and none with the owner's token`;
@@ -119,7 +126,7 @@ export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the sec
  * old fall back. With no second account's token, GIT_TOKEN is the only token and nothing here applies.
  */
 export type ActionsResult<R> = { got: R; first?: R; paused?: undefined } | { paused: { said: string }; first?: R; got?: undefined };
-export async function withActionsToken<R>(target: CiTarget, call: (token: string) => Promise<R>, ok: (r: R) => boolean, refusal: (r: R) => ActionsRefusal | null): Promise<ActionsResult<R>> {
+export async function withActionsToken<R>(target: CiTarget, call: (token: string) => Promise<R>, ok: (r: R) => boolean, refusal: (r: R) => ActionsRefusal | null, what = "an Actions write"): Promise<ActionsResult<R>> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
   if (!ci) return { got: await call(target.token) };
   const held = await target.pause?.active().catch(() => null);
@@ -135,6 +142,13 @@ export async function withActionsToken<R>(target: CiTarget, call: (token: string
     await target.pause?.mark(why).catch(() => undefined);
     return { paused: { said: why.said }, first };
   }
+  // BOS-4265: the owner's token is about to be used after a refusal that was not read as a suspension: put GitHub's words on
+  // record first. A recording problem is swallowed; it never stops the call.
+  try {
+    await target.pause?.fellBack?.(why, what);
+  } catch {
+    // Not recorded: the call goes on.
+  }
   return { got: await call(target.token), first };
 }
 
@@ -146,7 +160,7 @@ const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null => (r.ok ? null :
  * value), with GitHub's own status and message, the second account's first. BOS-4238: a paused answer (`paused: true`) says so.
  */
 export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number): Promise<RerunAnswer> {
-  const r = await withActionsToken(target, (token) => hosts.rerunFailedJobs(target.cfg, token, runId), (a) => a.ok, rerunRefusalOf);
+  const r = await withActionsToken(target, (token) => hosts.rerunFailedJobs(target.cfg, token, runId), (a) => a.ok, rerunRefusalOf, "re-run failed jobs");
   return answerOf(r);
 }
 
@@ -156,7 +170,7 @@ export async function rerunRunWith(hosts: Pick<Hosts, "rerunRun" | "rerunRunAnsw
     if (hosts.rerunRunAnswer) return hosts.rerunRunAnswer(target.cfg, token, runId);
     return (await hosts.rerunRun(target.cfg, token, runId)) ? { ok: true } : { ok: false, why: "GitHub refused the re-run" };
   };
-  return answerOf(await withActionsToken(target, ask, (a) => a.ok, rerunRefusalOf));
+  return answerOf(await withActionsToken(target, ask, (a) => a.ok, rerunRefusalOf, "re-run"));
 }
 
 function answerOf(r: ActionsResult<RerunAnswer>): RerunAnswer {

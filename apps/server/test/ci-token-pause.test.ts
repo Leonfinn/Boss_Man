@@ -9,7 +9,8 @@ import { secretsService } from "../src/services/secrets.js";
 import { SCREEN_DIFFERENT_OPTION } from "../src/services/steps.js";
 import { ownerTodoFixKey } from "../src/services/decisions.js";
 import { watchCiTokenGrant } from "../src/services/ci-identity-card.js";
-import { CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard } from "../src/services/ci-token-pause.js";
+import { CI_TOKEN_FALLBACK_DEDUPE_MS, CI_TOKEN_FALLBACK_KIND, CI_TOKEN_PAUSE_MS, activeCiPause, ciPauseCardKey, ciPauseGate, clearCiPause, pauseCiToken, raiseCiPauseCard, recordCiTokenFallback } from "../src/services/ci-token-pause.js";
+import { activity } from "../src/db/schema.js";
 
 async function withCompany<T>(slug: string, body: (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => Promise<T>) {
   const { db, close } = await openPglite();
@@ -188,6 +189,67 @@ describe("a new token ends the pause", () => {
       while ((await activeCiPause(db, id)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
       expect(await activeCiPause(db, id)).toBeNull();
       expect((await cards(db, id))[0]!.status).toBe("answered");
+    });
+  });
+});
+
+// BOS-4265: the activity row written when the owner's token is used after a refusal that was not read as a suspension.
+describe("the fall back record (BOS-4265)", () => {
+  const rows = (db: Awaited<ReturnType<typeof openPglite>>["db"], companyId: string) => db.select().from(activity).where(eq(activity.companyId, companyId));
+  const t0 = new Date("2026-12-16T10:00:00Z");
+
+  it("one row with GitHub's status and words, once for the same wording twice in a window, again after 6 hours, and twice for two wordings", async () => {
+    await withCompany("fallback-a", async (db, id) => {
+      const gate = ciPauseGate(db, id);
+      expect(await recordCiTokenFallback(db, id, { status: 404, said: "Not Found" }, "cancel", t0)).toBe(true);
+      expect(await recordCiTokenFallback(db, id, { status: 404, said: "Not Found" }, "re-run", new Date(t0.getTime() + 60_000))).toBe(false);
+      expect(await rows(db, id)).toHaveLength(1);
+      // A different wording is its own row.
+      expect(await recordCiTokenFallback(db, id, { status: 403, said: "Resource not accessible by personal access token" }, "re-run", new Date(t0.getTime() + 120_000))).toBe(true);
+      expect(await rows(db, id)).toHaveLength(2);
+      // Past the window the same wording is written again.
+      expect(await recordCiTokenFallback(db, id, { status: 404, said: "Not Found" }, "cancel", new Date(t0.getTime() + CI_TOKEN_FALLBACK_DEDUPE_MS + 1))).toBe(true);
+      const all = await rows(db, id);
+      expect(all).toHaveLength(3);
+      expect(all.every((r) => r.kind === CI_TOKEN_FALLBACK_KIND && r.agentId === null && r.ticketId === null)).toBe(true);
+      const first = all.find((r) => (r.detail as { wording: string }).wording === "HTTP 404: Not Found")!;
+      expect(first.detail).toMatchObject({ status: 404, said: "Not Found", what: "cancel" });
+      expect(first.summary).toContain("HTTP 404: Not Found");
+      expect(first.summary).toContain("GIT_TOKEN");
+      expect(first.summary).toContain("githubstatus.com");
+      // The gate's own hook writes the same row (a different company has its own).
+      await gate.fellBack!({ status: 500, said: "Server Error" }, "cancel");
+      expect(await rows(db, id)).toHaveLength(4);
+    });
+  });
+
+  it("keeps GitHub's words redacted and cut to 200 characters, and the whole summary within what an activity row keeps", async () => {
+    await withCompany("fallback-b", async (db, id) => {
+      const token = `ghp_${"D".repeat(36)}`;
+      await recordCiTokenFallback(db, id, { status: 403, said: `Something new ${token} ${"y".repeat(400)}` }, "re-run failed jobs", t0);
+      const [row] = await rows(db, id);
+      expect(JSON.stringify(row)).not.toContain(token);
+      expect((row!.detail as { said: string }).said.length).toBeLessThanOrEqual(200);
+      expect(row!.summary.length).toBeLessThanOrEqual(300);
+      expect(row!.summary).toContain("githubstatus.com");
+    });
+  });
+
+  it("a refusal with no status or words says so, and the same again is not written twice", async () => {
+    await withCompany("fallback-c", async (db, id) => {
+      expect(await recordCiTokenFallback(db, id, null, "re-run", t0)).toBe(true);
+      expect(await recordCiTokenFallback(db, id, null, "cancel", new Date(t0.getTime() + 1_000))).toBe(false);
+      const [row] = await rows(db, id);
+      expect(row!.summary).toContain("GitHub's words were not kept");
+    });
+  });
+
+  it("is per company, and a failing database does not throw", async () => {
+    await withCompany("fallback-d", async (db, id) => {
+      const [other] = await db.insert(companies).values({ name: "Other Co", slug: "fallback-d-other" } as never).returning();
+      await recordCiTokenFallback(db, id, { status: 404, said: "Not Found" }, "cancel", t0);
+      expect(await recordCiTokenFallback(db, other!.id, { status: 404, said: "Not Found" }, "cancel", t0)).toBe(true);
+      expect(await recordCiTokenFallback(db, "not-a-company-id", { status: 404, said: "Not Found" }, "cancel", t0)).toBe(false);
     });
   });
 });
