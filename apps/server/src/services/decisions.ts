@@ -4335,6 +4335,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // Linked tickets the card never moved (BOS-919: one in review keeps its state): not released, but still
       // the ticket the answer is about, so the asker is woken on it and its assignee hears the answer too.
       let kept: Array<typeof tickets.$inferSelect> = [];
+      // BOS-4304: a linked ticket parked until a date still ahead is not released by the answer (the date holds it), but it is
+      // the ticket the answer is about: the asker is woken on it, not with no ticket at all. Never in `kept`, which a refusal sends back.
+      let parkedAhead: Array<typeof tickets.$inferSelect> = [];
       if (freed.length > 0) {
         await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
         for (const f of freed) {
@@ -4343,6 +4346,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
         const rest = [...new Set(freed.map((f) => f.ticketId))].filter((tid) => !unblocked.some((u) => u.id === tid));
         if (rest.length) kept = await db.select().from(tickets).where(and(inArray(tickets.id, rest), eq(tickets.systemState, "review")));
+        const parkedIds = rest.filter((tid) => !kept.some((k) => k.id === tid));
+        if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
       if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && answer !== TODO_FAILED) {
@@ -4368,7 +4373,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // The agent that asked is woken with the answer (on the ticket it blocked, if any).
       // A rule proposal answered with a button needs nothing more from the CEO.
       if (wake && d.kind === "question" && d.raisedByAgentId && (ctx.type !== "rule_proposal" || ownWords) && !(ctx.type === "lesson_replace" && ownWords)) {
-        let onTicket: { id: string } | undefined = [...unblocked, ...kept].find((t) => t.assigneeAgentId === d.raisedByAgentId) ?? unblocked[0] ?? kept[0];
+        let onTicket: { id: string } | undefined = [...unblocked, ...kept, ...parkedAhead].find((t) => t.assigneeAgentId === d.raisedByAgentId) ?? unblocked[0] ?? kept[0] ?? parkedAhead[0];
         // BOS-3922: a CEO's reading on a criterion card records no verdict, so the merged ticket stays held in Blocked on its
         // unreported check and nothing above names it (unblocked and kept are empty). The raiser still holds it and must
         // report the criterion from that reading, so it is woken on the ticket the card blocked. The same holds for the

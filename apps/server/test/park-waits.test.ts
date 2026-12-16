@@ -48,7 +48,8 @@ async function setup() {
   };
   const park = async (c: Client, ticketId: string, state: "blocked" | "backlog", extra: Record<string, unknown>) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state, ...extra } }));
-  return { db, company, worker, ticket, put, row, refOf, links, mcp, park };
+  const answer = (id: string, text: string) => req("POST", `/api/decisions/${id}/answer`, { answer: text });
+  return { db, company, worker, ticket, put, row, refOf, links, mcp, park, answer };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -101,6 +102,19 @@ describe("a date park links what its note names (BOS-4304)", () => {
     const reply = await c.park(await c.mcp(c.worker.id), t.id, "blocked", { summary: "Parked.", blocked_until: inDays(1), blocked_reason: "Waiting for the owner's answer" });
     expect(reply).toContain(`Linked: it now waits on the open card ${card!.id}`);
     expect((await c.links(t.id)).map((l) => l.blockerDecisionId)).toEqual([card!.id]);
+  });
+
+  it("answering that card wakes the assignee on the ticket while its date is still ahead", async () => {
+    const c = await setup();
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress" });
+    const [card] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which host?", options: ["A", "B"], recommendedOption: "A", raisedByAgentId: c.worker.id, context: { type: "question", ticketId: t.id } }).returning();
+    expect(await c.park(await c.mcp(c.worker.id), t.id, "blocked", { summary: "Parked.", blocked_until: inDays(2), blocked_reason: "Waiting for the owner's answer" })).toContain("Linked:");
+    await c.db.delete(wakes).where(eq(wakes.ticketId, t.id));
+    expect((await c.answer(card!.id, "A")).statusCode).toBe(200);
+    const woken = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
+    expect(woken.map((w) => w.agentId)).toContain(c.worker.id);
+    expect((await c.row(t.id)).blockedUntil!.getTime()).toBeGreaterThan(Date.now());
   });
 
   it("leaves alone a ticket that is already merged or done, the ticket's own reference, another prefix, and a park with no date", async () => {
