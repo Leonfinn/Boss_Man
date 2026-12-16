@@ -49,16 +49,23 @@ type Browser = {
   close: () => Promise<void>;
 };
 
-async function launch(): Promise<Browser | null> {
-  let chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> };
+async function launch(engine: "chromium" | "webkit"): Promise<Browser | null> {
+  let pw: { chromium: { launch: (opts?: { executablePath?: string }) => Promise<Browser> }; webkit: { launch: (opts?: { executablePath?: string }) => Promise<Browser> } };
   try {
-    chromium = createRequire(import.meta.url)("playwright").chromium;
+    pw = createRequire(import.meta.url)("playwright");
   } catch {
     return null;
   }
+  if (engine === "webkit") {
+    try {
+      return await pw.webkit.launch();
+    } catch {
+      return null;
+    }
+  }
   for (const executablePath of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined]) {
     try {
-      return await chromium.launch(executablePath ? { executablePath } : {});
+      return await pw.chromium.launch(executablePath ? { executablePath } : {});
     } catch {
       // try the next one
     }
@@ -66,9 +73,14 @@ async function launch(): Promise<Browser | null> {
   return null;
 }
 
-const browser = await launch();
+// The public website changes are checked in Safari's engine as well as Chrome (standing rule), so every device run is
+// repeated on WebKit. Each engine is skipped, not failed, when it is not installed.
+const engines = [
+  { id: "chromium" as const, browser: await launch("chromium") },
+  { id: "webkit" as const, browser: await launch("webkit") },
+];
 afterAll(async () => {
-  await browser?.close();
+  for (const e of engines) await e.browser?.close();
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
@@ -105,7 +117,9 @@ const devices = [
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
-describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)", () => {
+const running = engines.filter((e) => e.browser);
+
+describe.skipIf(running.length === 0)("the See also line renders on the real page (BOS-3725)", () => {
   it("builds the Reviews line with its section links and screen, and an empty line for Secrets", () => {
     expect(pageHtml("reviews")).toContain("See also:");
     expect(pageHtml("reviews")).toContain("Team and CEO → What the CEO can do without asking");
@@ -119,69 +133,75 @@ describe.skipIf(!browser)("the See also line renders on the real page (BOS-3725)
   });
 
   for (const d of devices) {
-    it(`${d.name}: the line and its links fit the page without overflow`, async () => {
-      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
-      try {
-        await page.setContent(doc(pageHtml("reviews")), { waitUntil: "load" });
-        const m = (await page.evaluate(read)) as ReturnType<typeof read>;
-        expect(m.shown).toBe(true);
-        expect(m.insidePage).toBe(true);
-        expect(m.linksInside).toBe(true);
-        expect(m.linkCount).toBeGreaterThanOrEqual(2);
-        expect(m.pageScroll).toBeLessThanOrEqual(1);
-        const path = await shotPath(d.name);
-        if (path) await page.screenshot({ path, fullPage: true });
-      } finally {
-        await page.close();
+    it(`${d.name}: the line and its links fit the page without overflow (Chromium and WebKit)`, async () => {
+      for (const e of running) {
+        const page = await e.browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+        try {
+          await page.setContent(doc(pageHtml("reviews")), { waitUntil: "load" });
+          const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+          expect(m.shown, `${e.id} shows a line`).toBe(true);
+          expect(m.insidePage, `${e.id} line inside page`).toBe(true);
+          expect(m.linksInside, `${e.id} links inside page`).toBe(true);
+          expect(m.linkCount).toBeGreaterThanOrEqual(2);
+          expect(m.pageScroll, `${e.id} page not scrolling sideways`).toBeLessThanOrEqual(1);
+          const path = await shotPath(`${d.name}-${e.id}`);
+          if (path) await page.screenshot({ path, fullPage: true });
+        } finally {
+          await page.close();
+        }
       }
-    }, 30_000);
+    }, 60_000);
   }
 
   // Every Settings page that holds a subject, at phone width: the line wraps inside the page's content edge rather
   // than touching or crossing its padding (BOS-3552, DR-075). "team" has 5 links, the worst case for wrapping.
-  it("every Settings page's line sits inside its content edge at 390px", async () => {
-    const page = await browser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
-    try {
-      for (const id of pageIds) {
-        const html = pageHtml(id);
-        if (!html) continue;
-        await page.setContent(doc(`<h1 class="set-title">${LABELS[id] ?? id}</h1>${html}`), { waitUntil: "load" });
-        expect(await page.evaluate(contentEdgeProblems, { boxSelector: '[data-testid="see-also"]' }), `${id} at 390px`).toEqual([]);
-        const m = (await page.evaluate(read)) as ReturnType<typeof read>;
-        expect(m.shown, `${id} shows a line`).toBe(true);
-        expect(m.pageScroll, `${id} page does not scroll sideways`).toBeLessThanOrEqual(1);
-        const path = await shotPath(`${id}-phone-390`);
-        if (path) await page.screenshot({ path, fullPage: true });
+  it("every Settings page's line sits inside its content edge at 390px (Chromium and WebKit)", async () => {
+    for (const e of running) {
+      const page = await e.browser!.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+      try {
+        for (const id of pageIds) {
+          const html = pageHtml(id);
+          if (!html) continue;
+          await page.setContent(doc(`<h1 class="set-title">${LABELS[id] ?? id}</h1>${html}`), { waitUntil: "load" });
+          expect(await page.evaluate(contentEdgeProblems, { boxSelector: '[data-testid="see-also"]' }), `${id} at 390px on ${e.id}`).toEqual([]);
+          const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+          expect(m.shown, `${id} shows a line on ${e.id}`).toBe(true);
+          expect(m.pageScroll, `${id} page does not scroll sideways on ${e.id}`).toBeLessThanOrEqual(1);
+          const path = await shotPath(`${id}-phone-390-${e.id}`);
+          if (path) await page.screenshot({ path, fullPage: true });
+        }
+      } finally {
+        await page.close();
       }
-    } finally {
-      await page.close();
     }
-  }, 60_000);
+  }, 120_000);
 
   for (const pageId of twoPageIds) {
     for (const d of devices.filter((x) => ["safari-1550", "phone-390"].includes(x.name))) {
       it(`${pageId} at ${d.name}: before (no line) and after (with the line)`, async () => {
-        const html = pageHtml(pageId);
-        const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
-        try {
-          const heading = `<h1 class="set-title">${LABELS[pageId] ?? pageId}</h1><p class="muted">Settings</p>`;
-          const before = await shotPath(`${pageId}-${d.name}-before`);
-          if (before) {
-            await page.setContent(doc(heading), { waitUntil: "load" });
-            await page.screenshot({ path: before, fullPage: true });
+        for (const e of running) {
+          const html = pageHtml(pageId);
+          const page = await e.browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+          try {
+            const heading = `<h1 class="set-title">${LABELS[pageId] ?? pageId}</h1><p class="muted">Settings</p>`;
+            const before = await shotPath(`${pageId}-${d.name}-before-chromium`);
+            if (before && e.id === "chromium") {
+              await page.setContent(doc(heading), { waitUntil: "load" });
+              await page.screenshot({ path: before, fullPage: true });
+            }
+            await page.setContent(doc(heading + html), { waitUntil: "load" });
+            const m = (await page.evaluate(read)) as ReturnType<typeof read>;
+            expect(m.shown).toBe(true);
+            expect(m.insidePage).toBe(true);
+            expect(m.linksInside).toBe(true);
+            expect(m.pageScroll).toBeLessThanOrEqual(1);
+            const after = await shotPath(`${pageId}-${d.name}-after-${e.id}`);
+            if (after) await page.screenshot({ path: after, fullPage: true });
+          } finally {
+            await page.close();
           }
-          await page.setContent(doc(heading + html), { waitUntil: "load" });
-          const m = (await page.evaluate(read)) as ReturnType<typeof read>;
-          expect(m.shown).toBe(true);
-          expect(m.insidePage).toBe(true);
-          expect(m.linksInside).toBe(true);
-          expect(m.pageScroll).toBeLessThanOrEqual(1);
-          const after = await shotPath(`${pageId}-${d.name}-after`);
-          if (after) await page.screenshot({ path: after, fullPage: true });
-        } finally {
-          await page.close();
         }
-      }, 30_000);
+      }, 60_000);
     }
   }
 });
