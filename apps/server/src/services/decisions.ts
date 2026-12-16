@@ -4347,6 +4347,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const rest = [...new Set(freed.map((f) => f.ticketId))].filter((tid) => !unblocked.some((u) => u.id === tid));
         if (rest.length) kept = await db.select().from(tickets).where(and(inArray(tickets.id, rest), eq(tickets.systemState, "review")));
         const parkedIds = rest.filter((tid) => !kept.some((k) => k.id === tid));
+        // watching: no (a Watching ticket waits on what it watches, not on a card; only a ticket parked by hand until a date is named)
         if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
