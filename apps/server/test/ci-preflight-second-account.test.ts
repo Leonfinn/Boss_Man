@@ -7,9 +7,9 @@ import type { MergeResult, WorkspaceDiff } from "@boss-man/shared";
 import { openPglite } from "../src/db/client.js";
 import { agents, checkJobs, checkResults, companies, projects, runners, settings, tickets } from "../src/db/schema.js";
 import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, ciPreflightService, preflightTarget } from "../src/services/ci-preflight.js";
-import { OWNER_TOKEN_SKIP, publishAndWait, withActionsToken, type CiStatus, type CiTarget } from "../src/services/ci-publish.js";
+import { OWNER_TOKEN_SKIP, publishAndWait, withActionsToken, type CiTarget } from "../src/services/ci-publish.js";
 import { activeCiPause, ciPauseGate, pauseCiToken } from "../src/services/ci-token-pause.js";
-import type { GitHostConfig, RerunAnswer } from "../src/services/git-hosts.js";
+import type { CiStatus, GitHostConfig, RerunAnswer } from "../src/services/git-hosts.js";
 
 const shared = openPglite();
 afterAll(async () => (await shared).close());

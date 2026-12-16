@@ -132,9 +132,9 @@ export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the sec
  */
 export type ActionsResult<R> =
   | { got: R; first?: R; paused?: undefined; skipped?: undefined; /** BOS-4255: `got` is the second account's own answer: the owner's token was not tried. */ secondOnly?: true }
-  | { paused: { said: string }; first?: R; got?: undefined; skipped?: undefined }
+  | { paused: { said: string }; first?: R; got?: undefined; skipped?: undefined; secondOnly?: undefined }
   /** BOS-4255: `ownerTokenNeverWrites` and no second account's token to write with: no call was made, `why` says so. */
-  | { skipped: { why: string }; paused?: undefined; got?: undefined; first?: undefined };
+  | { skipped: { why: string }; paused?: undefined; got?: undefined; first?: undefined; secondOnly?: undefined };
 /** BOS-4255: the words for a write that was not made because the owner's token never makes it. */
 export const OWNER_TOKEN_SKIP = "no re-run was asked of GitHub: it needs the second account's token (GIT_CI_TOKEN), and Boss Man does not use the owner's own token for it";
 export async function withActionsToken<R>(target: CiTarget, call: (token: string) => Promise<R>, ok: (r: R) => boolean, refusal: (r: R) => ActionsRefusal | null): Promise<ActionsResult<R>> {
