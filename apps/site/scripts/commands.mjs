@@ -46,35 +46,52 @@ const UNCLOSED_SUB = /\$\(/g;
 
 // The placeholders the site and docs still carry today, each owned by the ticket that removes it. The gate refuses every
 // NEW one outright, but publishes while these exact ones are fixed, so the website is not held hostage to another ticket's
-// work. An entry is exactly "<page> <placeholder>" as the check names it, e.g. "/guides/install-on-linux <host-ip>" or
-// "docs/35-install-from-images.md <namespace>". Publishing is still refused for any dead URL, and for any placeholder that
-// is not listed here. When a ticket removes one, delete its line.
+// work. This is a recorded STOPGAP (BOS-4138's spec: "if one is ever needed it is recorded on the ticket"): every entry is
+// the pre-existing debt of BOS-4137/BOS-4209, fixed by the ticket named beside each line.
 //
-// BOS-4138 records this list on its ticket as the one exception the spec allows ("if one is ever needed it is recorded on
-// the ticket"): every entry is the pre-existing debt of BOS-4137/BOS-4209, fixed by the ticket named beside each line.
+// An entry is scoped to the exact pending LINE, not the whole page: `line` is the command line as the check reads it, with
+// its indentation trimmed. So the 11 Dec `--host <host-ip>` cannot be smuggled in by putting it in some other command on an
+// exempt page: only a block that really carries that pending line passes, and only for the placeholder on it. `placeholder`
+// is the one that line still has. A block that gains a second placeholder fails for that new one (placeholdersIn reports
+// every one), and a differently-worded `<host-ip>` line fails. When a ticket removes a placeholder, delete its line; the
+// ratchet test in commands-gate.test.ts fails while a line no longer matches the real site, so a stale entry cannot linger
+// and re-allow a fixed block.
 export const RECORDED_PLACEHOLDERS = [
-  "/guides/install-boss-man <host-ip>", // BOS-4209: the .env heredoc's BOSSMAN_BIND
-  "/guides/install-on-linux <host-ip>", // BOS-4209: the ssh line
-  "/guides/install-on-linux <your user name>", // BOS-4209: the ssh line
-  "/guides/install-on-proxmox <host-ip>", // BOS-4209: the ssh line
-  "/guides/install-on-proxmox <your user name>", // BOS-4209: the ssh line
-  "docs/00-first-time-install.md <host-ip>", // BOS-4209
-  "docs/00-first-time-install.md <repo-https-url>", // BOS-4209
-  "docs/00-first-time-install.md <repo-ssh-url>", // BOS-4209
-  "docs/35-install-from-images.md <host-ip>", // BOS-4209
-  "docs/35-install-from-images.md <namespace>", // BOS-4209
-  "docs/35-install-from-images.md <your user name>", // BOS-4209
+  { page: "/guides/install-boss-man", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc's BOSSMAN_BIND
+  { page: "/guides/install-on-linux", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "/guides/install-on-linux", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "/guides/install-on-proxmox", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "/guides/install-on-proxmox", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc
+  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
+  { page: "docs/00-first-time-install.md", placeholder: "<your BOSSMAN_HOST_PORT, 3100 unless you changed it>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
+  { page: "docs/00-first-time-install.md", placeholder: "<repo-https-url>", line: "git clone <repo-https-url> $B/src" }, // BOS-4209
+  { page: "docs/00-first-time-install.md", placeholder: "<repo-ssh-url>", line: 'git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src' }, // BOS-4209
+  { page: "docs/35-install-from-images.md", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "docs/35-install-from-images.md", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
+  { page: "docs/35-install-from-images.md", placeholder: "<namespace>", line: "BOSSMAN_REGISTRY=docker.io/<namespace>" }, // BOS-4209
 ];
 
-/** The "<page> <placeholder>" key of a placeholder problem, or "" when `problem` is not one (a dead URL, say). */
-export function recordedKey(problem) {
-  const m = /^(\S+): .* has a placeholder "([^"]+)"/.exec(problem);
-  return m ? `${m[1]} ${m[2]}` : "";
+// The lines of a block with their indentation trimmed, so a recorded `line` matches a block indented inside a list.
+const blockLines = (block) => (block ?? "").split("\n").map((l) => l.trim());
+
+// A placeholder problem carries the block it came from, so the recorded list can be scoped to that exact block. Everything
+// else (a dead URL) is a plain line with no block, and is never dropped by the recorded list.
+const isPlaceholderProblem = (problem) => !!problem.block;
+
+/** The line the gate prints for a problem: a placeholder problem names its page, command and the placeholder; anything else
+ *  (a dead-URL line) is already the full line and passes through. */
+export function problemText(problem) {
+  if (typeof problem === "string") return problem;
+  const where = problem.label ? `the command labelled "${problem.label}"` : "a copyable command";
+  return `${problem.page}: ${where} has a placeholder "${problem.placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`;
 }
 
-/** `problems` with the recorded pending placeholders dropped: a dead URL or a new placeholder is never dropped. */
+/** `problems` with the recorded pending placeholders dropped: a dead URL or a new placeholder is never dropped, and a
+ *  recorded entry only drops the placeholder on a block that really carries its exact pending line. */
 export function withoutRecorded(problems) {
-  return problems.filter((p) => !RECORDED_PLACEHOLDERS.includes(recordedKey(p)));
+  return problems.filter((p) => !isPlaceholderProblem(p) || !RECORDED_PLACEHOLDERS.some((r) =>
+    r.page === p.page && r.placeholder === p.placeholder && blockLines(p.block).includes(r.line)));
 }
 
 /** Every copyable code block in a built HTML page: { label, text }, from each `<pre ...><code>...</code></pre>` with a Copy button. */
@@ -134,18 +151,28 @@ export function downloadLinksFromMarkdown(markdown) {
   return out;
 }
 
-/** The first placeholder in `command`, or "" when it has none (a reader could paste it as it is). */
-export function placeholderIn(command) {
-  const angle = badAnglePlaceholders(command);
-  if (angle.length) return `<${angle[0]}>`;
+/** Every placeholder in `command`, each once, in the order it appears, or [] when it has none (a reader could paste it as
+ *  it is). All of them, not just the first: a block that already carries a recorded pending placeholder (BOS-4209) must
+ *  still report a NEW one added later in the same block, or the recorded entry would mask it. */
+export function placeholdersIn(command) {
+  const out = [];
+  const found = [];
+  for (const m of command.matchAll(ANGLE)) found.push({ at: m.index, text: `<${m[1]}>` });
   for (const p of READER_PLACEHOLDERS) {
-    const m = p.pattern.exec(command);
-    if (m) return m[0];
+    const re = new RegExp(p.pattern.source, p.pattern.flags.includes("g") ? p.pattern.flags : `${p.pattern.flags}g`);
+    for (const m of command.matchAll(re)) found.push({ at: m.index, text: m[0] });
   }
   for (const m of command.matchAll(UNCLOSED_SUB)) {
-    if (!command.slice(m.index).includes(")")) return "$(";
+    if (!command.slice(m.index).includes(")")) found.push({ at: m.index, text: "$(" });
   }
-  return "";
+  for (const { text } of found.sort((a, b) => a.at - b.at)) if (!out.includes(text)) out.push(text);
+  return out;
+}
+
+/** The first placeholder in `command`, or "" when it has none. Kept for callers that want one string; the gate reports
+ *  every one through placeholdersIn. */
+export function placeholderIn(command) {
+  return placeholdersIn(command)[0] ?? "";
 }
 
 // The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, which
@@ -342,6 +369,12 @@ export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
   }
 }
 
+/** A placeholder problem for every placeholder in one copyable block, each once, carrying the block so the recorded list can
+ *  be scoped to its exact pending line. */
+function placeholderProblems(page, block) {
+  return placeholdersIn(block.text).map((placeholder) => ({ page, label: block.label, placeholder, block: block.text }));
+}
+
 /** Checks one URL answers 200 now. Returns "" when it does, or a short reason. */
 export async function urlProblem(url, { fetchImpl = fetch } = {}) {
   try {
@@ -377,8 +410,7 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
   let tagVar = null;
   for (const block of blocks ?? []) {
     const where = block.label ? `the command labelled "${block.label}"` : "a copyable command";
-    const placeholder = placeholderIn(block.text);
-    if (placeholder) problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
+    problems.push(...placeholderProblems(page, block));
     const name = /\b([A-Za-z_]\w*)=\$\([^)]*\/releases\b/.exec(block.text)?.[1];
     const lookup = name ? releaseLookupIn(block.text) : "";
     for (const { url, tag, file, unresolved } of await fetchedUrls(block.text, { latestTag: tagFor, tagVar })) {
@@ -395,7 +427,7 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
     const problem = await asking(link.url);
     if (problem) problems.push(`${page}: the download link "${link.text || link.url}" points at "${link.url}", which ${problem}`);
   }
-  return problems;
+  return problems.map(problemText);
 }
 
 /** The built HTML files of the pages a changed file feeds, from the build's own record of each page's sources
@@ -448,14 +480,22 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
     ...commandFilesFromRepo(repoRoot).map(({ page, file }) => ({ page, blocks: codeBlocksFromMarkdown(readFileSync(file, "utf8")) })),
   ];
   for (const { page, blocks } of pages) {
-    for (const block of blocks) {
-      const placeholder = placeholderIn(block.text);
-      if (!placeholder) continue;
-      const where = block.label ? `the command labelled "${block.label}"` : "a copyable command";
-      problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
-    }
+    for (const block of blocks) problems.push(...placeholderProblems(page, block));
   }
-  return withoutRecorded(problems);
+  return withoutRecorded(problems).map(problemText);
+}
+
+/** Every placeholder problem (unfiltered by the recorded list) in the built site, README.md and the install guides, as
+ *  { page, placeholder, label, block }. Used by the ratchet test to prove each recorded entry still matches the real site,
+ *  so a fixed placeholder's line cannot stay behind and re-allow it. */
+export function placeholderProblemsOnSite({ dist = path.join(root, "apps/site/dist"), repoRoot = root } = {}) {
+  const pages = [
+    ...pagesFromBuiltSite(dist).map(({ page, blocks }) => ({ page, blocks })),
+    ...commandFilesFromRepo(repoRoot).map(({ page, file }) => ({ page, blocks: codeBlocksFromMarkdown(readFileSync(file, "utf8")) })),
+  ];
+  const out = [];
+  for (const { page, blocks } of pages) for (const block of blocks) out.push(...placeholderProblems(page, block));
+  return out;
 }
 
 /**
@@ -465,9 +505,9 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
  * changed file feeds a page the build does not record (the build script, a template), so a new kind of change is never
  * quietly skipped.
  */
-export async function checkChangedCommands({ changed, dist, repoRoot = root, topRoot = root, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
+export async function checkChangedCommands({ changed, dist, repoRoot = root, topRoot = root } = {}) {
   if (!fileList(changed).length) return [];
-  return changedProblems({ files: fileList(changed), dist, repoRoot, topRoot, fetchImpl, latestTag });
+  return changedProblems({ files: fileList(changed), dist, repoRoot, topRoot });
 }
 
 /**
@@ -489,14 +529,24 @@ export async function checkCommitsWithoutNewPlaceholders({ changed, reportFn } =
   });
 }
 
-// The changed paths from `git diff --name-status` lines ("A\tpath", "M\tpath"), in order.
-const fileList = (changed) => (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean).map((l) => (l.split("\t")[1] ?? "").trim()).filter(Boolean);
+// The changed paths from `git diff --name-status` lines ("A\tpath", "M\tpath", "R100\told\tnew"), in order. A rename names
+// two paths: the new one is what a reader sees now, so it is the one checked (the old no longer exists).
+const fileList = (changed) => (changed ?? "").split("\n").map((l) => l.trim()).filter(Boolean)
+  .map((l) => (l.split("\t").slice(1).filter(Boolean).pop() ?? "").trim()).filter(Boolean);
+
+// The checkout to read for check-quick's two runs: "now" is this repo; "base" is the merge-base copy in GATE_BASE. `null`
+// means there is no base to read (an empty GATE_BASE): the caller then reports nothing for it, so the now-run's problems all
+// count as new (fail safe) rather than the branch's own pages being read as "base" and hiding a new placeholder.
+export function gateRoot(key, base, nowRoot = root) {
+  if (key === "base") return base ? base : null;
+  return nowRoot;
+}
 
 // The work checkChangedCommands does, kept apart from its signature: that lets the pre-review check call it OUTSIDE the
 // module's top-level await, so Node does not warn "unsettled top-level await" when the process exits straight after the
 // verdict (the build it runs loads this module again for its own CLI guard, and that second load keeps the pending await).
 // `files` are repo paths; with `repoRoot` they are read from another checkout too (the merge base), and the site built there.
-async function changedProblems({ files, dist, repoRoot = root, topRoot = root, fetchImpl, latestTag }) {
+async function changedProblems({ files, dist, repoRoot = root, topRoot = root }) {
   // Built into a folder of this run's own (TMPDIR is set on a check), so two checks never share a build.
   const distDir = dist ?? path.join(process.env.TMPDIR || tmpdir(), `bossman-commands-${process.pid}`);
   const problems = [];
@@ -509,26 +559,21 @@ async function changedProblems({ files, dist, repoRoot = root, topRoot = root, f
       for (const { page, blocks } of pagesFromBuiltSite(distDir)) {
         const file = page === "/" ? "index.html" : `${page.replace(/^\//, "")}.html`;
         if (wanted && !wanted.has(file)) continue;
-        for (const block of blocks) {
-          const placeholder = placeholderIn(block.text);
-          if (!placeholder) continue;
-          const where = block.label ? `the command labelled "${block.label}"` : "a copyable command";
-          problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
-        }
+        for (const block of blocks) problems.push(...placeholderProblems(page, block));
       }
     }
-    // README and the install docs only when the branch changed them (their web addresses are checked live by publish-site.sh).
+    // README and the install docs only when the branch changed them. Their web addresses and release files are checked live
+    // by publish-site.sh, so this branch check is offline: it reads a placeholder only, never opening an address.
     const docsFiles = new Set(files.filter((f) => f === "README.md" || /^docs\/.*install.*\.md$/i.test(f)));
-    const urlResults = new Map();
     for (const { page, file } of commandFilesFromRepo(repoRoot)) {
       const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
       if (!docsFiles.has(rel)) continue;
-      problems.push(...(await checkPage(page, { blocks: codeBlocksFromMarkdown(readFileSync(file, "utf8")), links: [], fetchImpl, latestTag, urlResults })));
+      for (const block of codeBlocksFromMarkdown(readFileSync(file, "utf8"))) problems.push(...placeholderProblems(page, block));
     }
   } finally {
     if (!dist) rmSync(distDir, { recursive: true, force: true });
   }
-  return [...new Set(withoutRecorded(problems))];
+  return [...new Set(withoutRecorded(problems).map(problemText))];
 }
 
 /**
@@ -536,17 +581,19 @@ async function changedProblems({ files, dist, repoRoot = root, topRoot = root, f
  * `dist` defaults to apps/site/dist; `repoRoot` to the repo this module lives in.
  */
 export async function checkCommands({ dist = path.join(root, "apps/site/dist"), repoRoot = root, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
-  const problems = checkCommandPlaceholders({ dist, repoRoot });
+  // The placeholder part is done, and scoped to the recorded pending lines, by checkCommandPlaceholders below; so checkPage
+  // runs for the addresses only, and its placeholder lines (unfiltered) are not added again.
+  const problems = [...checkCommandPlaceholders({ dist, repoRoot })];
   const urlResults = new Map();
+  const addresses = async (page, opts) => problems.push(...(await checkPage(page, opts)).filter((p) => !/ has a placeholder /.test(p)));
   for (const { page, blocks, links } of pagesFromBuiltSite(dist)) {
-    problems.push(...(await checkPage(page, { blocks, links, fetchImpl, latestTag, urlResults })));
+    await addresses(page, { blocks, links, fetchImpl, latestTag, urlResults });
   }
   for (const { page, file } of commandFilesFromRepo(repoRoot)) {
     const text = readFileSync(file, "utf8");
-    problems.push(...(await checkPage(page, { blocks: codeBlocksFromMarkdown(text), links: downloadLinksFromMarkdown(text), fetchImpl, latestTag, urlResults })));
+    await addresses(page, { blocks: codeBlocksFromMarkdown(text), links: downloadLinksFromMarkdown(text), fetchImpl, latestTag, urlResults });
   }
-  // A placeholder is reported once: drop the copy checkPage makes when it is also offline-checked above.
-  return [...new Set(withoutRecorded(problems))];
+  return [...new Set(problems)];
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -565,7 +612,9 @@ function cli(argv) {
   const placeholdersOnly = argv.includes("--placeholders-only");
   const repoOnly = argv.includes("--repo-only");
   const changedArg = argv.find((a) => a.startsWith("--changed="));
-  const dist = argv.find((a) => !a.startsWith("--")) ?? path.join(root, "apps/site/dist");
+  // A positional dist path is used as given. `--changed=` without one builds into a temp folder of its own (below), never
+  // into the repo's apps/site/dist, so a pre-review check leaves the checkout untouched.
+  const dist = argv.find((a) => !a.startsWith("--")) ?? (changedArg ? undefined : path.join(root, "apps/site/dist"));
   const report = (problems) => {
     if (problems.length) {
       console.error(problems.map((p) => "- " + p).join("\n"));
@@ -580,11 +629,18 @@ function cli(argv) {
   };
   if (changedArg) {
     // check-quick's branch check: read the pages now, and at the merge base (GATE_BASE, that copy's own checkout), and fail
-    // only a placeholder or dead address the branch ADDED. The base run reads that checkout's docs; the release-tag lookup
-    // is this branch's, so a base page's download is resolved the same way the branch's is.
+    // only a placeholder the branch ADDED. It is offline: no address is opened here (publish-site.sh checks those live).
+    // When GATE_BASE is empty (check-quick could not export the merge base), there is no base to compare against, so the
+    // comparison would read the branch's own pages as "base" and silently pass every new placeholder. In that case there is
+    // no known baseline, so the base run reports nothing on its side (the branch check fails SAFE: every now-problem counts as
+    // new, never dropped). See gateRoot.
     const changed = changedArg.slice("--changed=".length);
-    const base = process.env.GATE_BASE;
-    const atBase = async (key) => ({ key, problems: await changedProblems({ files: fileList(changed), dist: key === "base" ? undefined : dist, repoRoot: key === "base" ? base : root, topRoot: key === "base" ? base : root, fetchImpl: fetch, latestTag: githubLatestTag }) });
+    const base = process.env.GATE_BASE ?? "";
+    const atBase = async (key) => {
+      const atRoot = gateRoot(key, base);
+      if (atRoot === null) return { key, problems: [] };
+      return { key, problems: await changedProblems({ files: fileList(changed), dist: key === "base" ? undefined : dist, repoRoot: atRoot, topRoot: atRoot }) };
+    };
     checkCommitsWithoutNewPlaceholders({ changed, reportFn: atBase }).then(report);
     return;
   }

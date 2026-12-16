@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,13 +126,13 @@ describe("the publish gate over a built site", () => {
 });
 
 describe("the publish gate over the real site, README and install docs", () => {
-  // BOS-4138: the gate refuses every `<...>` except the RECORDED_PLACEHOLDERS it drops (the old sanctioned ones on main:
+  // BOS-4138: the gate refuses every `<...>` except the RECORDED_PLACEHOLDERS it drops (the old pending ones on main:
   // `<host-ip>`, `<your user name>`, `<namespace>`, `<repo-…-url>`). Rewriting those is the install-guide tickets' work
-  // (BOS-4137, BOS-4209 and the docs they touch), not the gate's, and the gate drops exactly them so the site stays
-  // publishable while they are fixed. Every other line, page and document is still checked, and the day a guide is fixed its
-  // line can leave RECORDED_PLACEHOLDERS. docs/06 (this ticket's page) is fixed, so it is not on the list and is checked here.
-  const { RECORDED_PLACEHOLDERS, recordedKey } = commandsModule;
-  const pending = (problem: string) => RECORDED_PLACEHOLDERS.includes(recordedKey(problem));
+  // (BOS-4137, BOS-4209 and the docs they touch), not the gate's, and the gate drops exactly those pending LINES so the site
+  // stays publishable while they are fixed. Every other line, page and document is still checked, and the day a guide is
+  // fixed its line leaves RECORDED_PLACEHOLDERS (the ratchet below fails while a stale line stays). docs/06 (this ticket's
+  // page) is fixed, so it is not on the list and is checked here.
+  const { RECORDED_PLACEHOLDERS, placeholderProblemsOnSite } = commandsModule;
 
   // The real site and repo, so a broken command added to a real guide fails here before it can reach a reviewer or a publish.
   // The network is stubbed from the real content: every address the built site names answers 200, and the release lookup
@@ -150,7 +150,40 @@ describe("the publish gate over the real site, README and install docs", () => {
     // Fail-case: the recorded list is exact, so a placeholder on a page it does not list is still refused.
     const { dist: fixtureDist, repo: fixtureRepo } = fixture({ page: pageWith("Run on the machine", esc("mkdir -p <your pool>/boss-man")) });
     const again = checkCommandPlaceholders({ dist: fixtureDist, repoRoot: fixtureRepo });
-    expect(again.some((p) => p.includes("<your pool>") && !pending(p))).toBe(true);
+    expect(again.some((p) => p.includes("<your pool>"))).toBe(true);
+  });
+
+  it("the recorded pending lines are all still on the real site, and none is stale (the ratchet)", () => {
+    // Every RECORDED_PLACEHOLDERS entry names one pending line on one page or doc. This proves, from the real built site and
+    // the real docs, that each entry still matches a real block: so once BOS-4209 fixes a placeholder, the entry no longer
+    // matches and this test fails, forcing its line to be deleted. The gate could otherwise keep re-allowing a fixed block.
+    const dist = path.join(tmp, "ratchet-dist");
+    build({ outDir: dist, siteUrl: "", portalUrl: "" });
+    const real = placeholderProblemsOnSite({ dist, repoRoot: root });
+    const linesOf = (block: string) => block.split("\n").map((l) => l.trim());
+    for (const entry of RECORDED_PLACEHOLDERS) {
+      const hit = real.some((p) => p.page === entry.page && p.placeholder === entry.placeholder && linesOf(p.block).includes(entry.line));
+      expect(hit, `stale recorded placeholder: no block on ${entry.page} carries a ${entry.placeholder} on the line "${entry.line}" any more; delete its RECORDED_PLACEHOLDERS line`).toBe(true);
+    }
+  });
+
+  it("a recorded page still refuses a new placeholder in the same block, or the 11 Dec command on another command", async () => {
+    // The recorded entry is scoped to its exact pending line, not the page or the placeholder everywhere. So a block that
+    // already carries the recorded ssh line and gains a NEW placeholder is refused; and the 11 Dec `--host <host-ip>` put in
+    // some other command on the same page is refused too. Both are what would let a broken command publish unnoticed.
+    const dist = path.join(tmp, "real-scope");
+    build({ outDir: dist, siteUrl: "", portalUrl: "" });
+    const page = path.join(dist, "guides", "install-on-linux.html");
+    const original = readFileSync(page, "utf8");
+    try {
+      // The 11 Dec command as its own block on the exempt page: not the recorded ssh line, so it must be refused.
+      const smuggled = `${original.replace("</body>", `<div class="g-code"><p class="g-code-label">Run on the machine</p><pre tabindex="0" role="region" aria-label="x"><code>${esc(INSTALL)} -s -- --host &lt;host-ip&gt;</code></pre><button type="button" data-copy aria-label="Copy">Copy</button></div></body>`)}`;
+      writeFileSync(page, smuggled);
+      const problems = checkCommandPlaceholders({ dist, repoRoot: root });
+      expect(problems, problems.join("\n")).toEqual(expect.arrayContaining([expect.stringMatching(/^\/guides\/install-on-linux.*<host-ip>/)]));
+    } finally {
+      writeFileSync(page, original);
+    }
   });
 
   it("the offline placeholder check bites on real-shaped input (failure case)", async () => {

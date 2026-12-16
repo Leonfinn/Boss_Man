@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,8 +13,10 @@ import {
   downloadLinksFromHtml,
   downloadLinksFromMarkdown,
   fetchedUrls,
+  gateRoot,
   githubLatestTag,
   placeholderIn,
+  placeholdersIn,
   releaseLookupIn,
   urlProblem,
 } from "../scripts/commands.mjs";
@@ -68,6 +69,14 @@ describe("placeholders in a copyable command", () => {
     expect(placeholderIn(`cut -d '"' -f 4`)).toBe("");
     expect(placeholderIn("V=$(curl -fsS https://x) && echo $V")).toBe("");
     expect(placeholderIn("curl -fsS https://github.com/Leonfinn/Boss_Man/releases/download/$V/images.env")).toBe("");
+  });
+
+  it("names EVERY placeholder in a command, not just the first (so a recorded one cannot mask a new one)", () => {
+    // The gate must report each placeholder: a block that already carries a recorded pending one (BOS-4209) and gains a
+    // NEW one later in the same block has to fail for the new one, or the recorded entry would hide it.
+    expect(placeholdersIn("ssh <your user name>@<host-ip> && echo <new-placeholder>")).toEqual(["<your user name>", "<host-ip>", "<new-placeholder>"]);
+    expect(placeholdersIn("BOSSMAN_BIND=<host-ip>\nX=YOUR_TOKEN")).toEqual(["<host-ip>", "YOUR_TOKEN"]);
+    expect(placeholdersIn("echo hi")).toEqual([]);
   });
 });
 
@@ -179,6 +188,19 @@ describe("a page passes only when every command and link works", () => {
     expect(problem).toContain("<host-ip>");
   });
 
+  it("reports every placeholder in one block, so a new one after a recorded one is not masked", async () => {
+    const { fetchImpl } = network({});
+    const problems = await checkPage("/guides/install", {
+      blocks: [{ label: "Run it", text: "ssh <your user name>@<host-ip> && export TOKEN=YOUR_TOKEN" }],
+      fetchImpl,
+      latestTag: async () => "",
+    });
+    expect(problems).toHaveLength(3);
+    expect(problems.some((p) => p.includes("<your user name>"))).toBe(true);
+    expect(problems.some((p) => p.includes("<host-ip>"))).toBe(true);
+    expect(problems.some((p) => p.includes("YOUR_TOKEN"))).toBe(true);
+  });
+
   it("checks a download in a later block that uses the tag variable an earlier block set", async () => {
     // The guide's own shape: block 1 sets V from the release lookup, block 2 downloads that release's signature file. The
     // tag has to carry across the blocks, or a missing .sigstore.json would publish.
@@ -241,12 +263,14 @@ describe("the changed-files gate check-quick runs", () => {
   const root = path.resolve(path.dirname(here), "../../..");
   const dist = path.join(path.dirname(here), "..", "test-dist");
   const check = checkChangedCommands;
-  afterAll(() => rmSync(dist, { recursive: true, force: true }));
+  const made: string[] = [];
+  const tempRepo = (prefix: string) => { const dir = mkdtempSync(path.join(tmpdir(), prefix)); made.push(dir); return dir; };
+  afterAll(() => { rmSync(dist, { recursive: true, force: true }); for (const dir of made) rmSync(dir, { recursive: true, force: true }); });
   it("checks a changed install doc (not the site) and names a NEW placeholder, while the recorded ones pass", async () => {
     // docs/35's placeholders are all RECORDED (BOS-4209 fixes them), so a branch that only touches the doc passes the
     // changed-files check: that is the point of the recorded list, or no docs-only branch could ever go to review.
     // A NEW placeholder in a changed doc is still refused, naming the doc and the placeholder.
-    const repo = mkdtempSync(path.join(tmpdir(), "changed-doc-"));
+    const repo = tempRepo("changed-doc-");
     mkdirSync(path.join(repo, "docs"), { recursive: true });
     writeFileSync(path.join(repo, "docs", "35-install-from-images.md"), "```sh Run it\ncurl -fsS http://<my-server>:3100/api/ready\n```\n");
     const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist, repoRoot: repo });
@@ -255,11 +279,30 @@ describe("the changed-files gate check-quick runs", () => {
     );
   }, 30000);
 
+  it("checks a changed doc offline: a real https curl URL in it makes no network call at all", async () => {
+    // The branch check runs inside check-quick.sh, which may have no network and must not hit GitHub's rate limit. A changed
+    // doc with a live-looking address must be read for placeholders only, never fetched: a spy on global fetch must see zero
+    // calls. (Live URL checks are publish-site.sh's work, not this one's.)
+    const repo = tempRepo("changed-offline-");
+    mkdirSync(path.join(repo, "docs"), { recursive: true });
+    writeFileSync(path.join(repo, "docs", "35-install-from-images.md"), `\`\`\`sh Run it\ncurl -fsSL "https://github.com/o/r/releases/download/v1.2.3/install-images.sh" | bash\n\`\`\`\n`);
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; throw new Error("the branch check must not open the network"); }) as unknown as typeof fetch;
+    try {
+      const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist, repoRoot: repo });
+      expect(problems).toEqual([]);
+      expect(calls).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }, 30000);
+
   it("reads the built pages a changed shared guide block feeds, and not the other pages", async () => {
     // A shared block is a .md, so no related test picks it; this is what check-quick runs for such a change. A new
     // placeholder put in the block must be reported on a page the block is included in, which proves those pages were built
     // and read (the block feeds the three host install pages, not, say, the FAQ).
-    const topRoot = mkdtempSync(path.join(tmpdir(), "changed-block-"));
+    const topRoot = tempRepo("changed-block-");
     cpSync(path.join(root, "apps", "site"), path.join(topRoot, "apps", "site"), { recursive: true });
     // The build reads a little from the repo root and docs/ too (CHANGELOG.md, docs/promo/facts.json), so copy those as well.
     cpSync(path.join(root, "docs"), path.join(topRoot, "docs"), { recursive: true });
@@ -274,8 +317,19 @@ describe("the changed-files gate check-quick runs", () => {
 
   it("says nothing when no tracked command file changed", async () => {
     expect(await check({ changed: "M\tscripts/check-quick.sh", dist })).toEqual([]);
-    expect(typeof execFileSync).toBe("function");
   });
+
+  it("reads the NEW path of a renamed install doc, not the old one git diff --name-status names first", async () => {
+    // git prints a rename as "R100\told\tnew". Only the new path exists now, so the new path is what must be checked (the old
+    // path would read as a missing file and hide a placeholder added by the rename).
+    const repo = tempRepo("changed-rename-");
+    mkdirSync(path.join(repo, "docs"), { recursive: true });
+    writeFileSync(path.join(repo, "docs", "36-install-from-images.md"), "```sh Run it\ncurl -fsS http://<my-server>:3100/api/ready\n```\n");
+    const problems = await check({ changed: "R100\tdocs/35-install-from-images.md\tdocs/36-install-from-images.md", dist, repoRoot: repo });
+    expect(problems, problems.join("\n")).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^docs\/36-install-from-images\.md.*<my-server>/)]),
+    );
+  }, 30000);
 });
 
 describe("check-quick's branch check: a placeholder the branch ADDED, never one main already had", () => {
@@ -295,5 +349,13 @@ describe("check-quick's branch check: a placeholder the branch ADDED, never one 
   it("always fails a dead address, even on a page that already faulted on main", async () => {
     const dead = '/guides/x: the download link "the file" points at "https://example.test/gone.zip", which HTTP 404';
     expect(await run([at("/guides/x", "<host-ip>")], [at("/guides/x", "<host-ip>"), dead])).toEqual([dead]);
+  });
+
+  it("reads the branch's pages for `now` and GATE_BASE for `base`, and nothing for `base` when GATE_BASE is empty", () => {
+    // An empty GATE_BASE (check-quick could not export the merge base) must not be read as cwd: that would make base equal
+    // now and silently drop every new placeholder. It returns null, so the caller reports nothing for base (fail safe).
+    expect(gateRoot("base", "/tmp/gate-base", "/now")).toBe("/tmp/gate-base");
+    expect(gateRoot("now", "/tmp/gate-base", "/now")).toBe("/now");
+    expect(gateRoot("base", "", "/now")).toBeNull();
   });
 });
