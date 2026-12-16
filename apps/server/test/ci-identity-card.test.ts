@@ -28,6 +28,13 @@ describe("ensureCiIdentityCard", () => {
       expect(steps).toContain("scopes repo and workflow");
       expect(steps).toContain("Why classic");
       expect(steps).toContain("No expiration");
+      // BOS-4315: the second account is hardened before its token is made, and the token's end date is a choice.
+      expect(steps).toContain("Primary email address");
+      expect(steps).toContain("Enable two-factor authentication");
+      expect(steps).toContain("Save your recovery codes");
+      expect(steps).toContain("add a passkey there");
+      expect(steps).toContain("pick 90 days");
+      expect(steps).toContain("Ends on");
       expect(steps).not.toContain("Fine-grained tokens. Repository access");
       expect(JSON.stringify(open[0])).not.toMatch(/ghp_|github_pat_/);
 
