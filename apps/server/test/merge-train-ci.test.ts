@@ -15,8 +15,9 @@ vi.hoisted(() => {
 import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, checkJobs, checkResults, decisions, projects, settings, tickets } from "../src/db/schema.js";
+import { activity, checkJobs, checkResults, decisions, projects, reviewRequests, settings, tickets } from "../src/db/schema.js";
 import { checkQueue, FIX_FIRST_TEXT } from "../src/services/check-queue.js";
+import { createLeader } from "../src/leader.js";
 import { resetTrains } from "../src/services/merge-train.js";
 import { overlapHold } from "../src/services/overlap-hold.js";
 import { holdView } from "../src/services/review-holds.js";
@@ -156,7 +157,11 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
   const git = fakeGit();
   const gh = fakeGitHub(git);
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, ciTiming: { pollMs: 10, graceMs: 2_000, ceilingMs: 20_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) } });
+  const master = { version: 1, key: randomBytes(32) };
+  const ciTiming = { pollMs: 10, graceMs: 2_000, ceilingMs: 20_000, retryMs: 5, ...(opts.afterGatePassMs ? { afterGatePassMs: opts.afterGatePassMs } : {}) };
+  let lead = { on: true };
+  const mkApp = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: gh.fetch, leader: { ...createLeader(), isLeader: () => lead.on }, ciTiming });
+  let built = await mkApp();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -173,32 +178,34 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
   const names = new Map<string, string>(); // ticket id -> A, B, C
   /** BOS-3192: the runner's next answer to this ticket's merge call of this phase is this error (a git host blip), once each. */
   const faults: Array<{ who: string; phase: string; error: string }> = [];
-  built.runners.connect(
-    reg.runnerId,
-    (c: RunnerCommand) => {
-      const requestId = (c as { requestId: string }).requestId;
-      const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
-      if (c.type === "workspace.diff") reply(DIFF);
-      if (c.type === "workspace.carried") reply({ carried: [] });
-      if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
-      if (c.type === "workspace.merge") {
-        const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
-        const who = names.get(x.ticketId)!;
-        git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
-        const f = faults.findIndex((y) => y.who === who && y.phase === (x.phase ?? ""));
-        if (f >= 0) {
-          const { error } = faults.splice(f, 1)[0]!;
-          queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error }));
-        } else if (x.phase === "publish") {
-          gh.publish(x.commit!, who);
-          reply({ status: "published", branch: `bossman-ci/${x.ticketId}`, commit: x.commit, hasWorkflows: true });
-        } else if (x.phase === "unpublish") reply({ status: "unpublished", branch: `bossman-ci/${x.ticketId}` });
-        else reply(x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase));
-      }
-      return true;
-    },
-    ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
-  );
+  const connectRunner = (runners: typeof built.runners) =>
+    runners.connect(
+      reg.runnerId,
+      (c: RunnerCommand) => {
+        const requestId = (c as { requestId: string }).requestId;
+        const reply = (data: unknown) => queueMicrotask(() => runners.resolveReply({ requestId, ok: true, data }));
+        if (c.type === "workspace.diff") reply(DIFF);
+        if (c.type === "workspace.carried") reply({ carried: [] });
+        if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
+        if (c.type === "workspace.merge") {
+          const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
+          const who = names.get(x.ticketId)!;
+          git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
+          const f = faults.findIndex((y) => y.who === who && y.phase === (x.phase ?? ""));
+          if (f >= 0) {
+            const { error } = faults.splice(f, 1)[0]!;
+            queueMicrotask(() => runners.resolveReply({ requestId, ok: false, error }));
+          } else if (x.phase === "publish") {
+            gh.publish(x.commit!, who);
+            reply({ status: "published", branch: `bossman-ci/${x.ticketId}`, commit: x.commit, hasWorkflows: true });
+          } else if (x.phase === "unpublish") reply({ status: "unpublished", branch: `bossman-ci/${x.ticketId}` });
+          else reply(x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase));
+        }
+        return true;
+      },
+      ["carried-check", "check-jobs", "merge-base", "merge-pin", "ci-publish"],
+    );
+  connectRunner(built.runners);
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
   // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted (merge-train-landing.test.ts tests the real one).
   await db.insert(settings).values({ key: "merge_train_unproven_cap", value: 20 });
@@ -252,10 +259,20 @@ async function setup(opts: { slots?: number; train?: boolean; holdJobs?: (who: s
   const allEvents = async (event: string) => (await db.select({ detail: activity.detail }).from(activity).where(eq(activity.kind, "merge_line"))).map((r) => r.detail as Record<string, unknown>).filter((d) => d.event === event);
   const summaries = async (id: string) => (await db.select({ summary: activity.summary }).from(activity).where(eq(activity.ticketId, id))).map((r) => r.summary ?? "");
   const stateOf = async (id: string) => (await db.select({ s: tickets.systemState }).from(tickets).where(eq(tickets.id, id)))[0]?.s;
-  const out = { app: built.app, close, stopJobs: async () => {
+  const restart = async () => {
+    lead.on = false;
+    expect(await waitFor(() => built.review.runningMerges().length === 0, 10_000)).toBe(true);
+    await built.app.close();
+    resetTrains();
+    lead = { on: true };
+    built = await mkApp();
+    connectRunner(built.runners);
+    return built;
+  };
+  const out = { get app() { return built.app; }, close, stopJobs: async () => {
     stopped = true;
     await jobLoop;
-  }, db, git, gh, req, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, serverStatus: built.serverStatus, faults };
+  }, db, git, gh, req, ticket, approve, outcome, waitFor, names, events, allEvents, summaries, stateOf, companyId: company.id, projectId: project.id, workerId: worker.id, get serverStatus() { return built.serverStatus; }, faults, restart };
   ctx = out;
   return out;
 }
@@ -699,6 +716,11 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     const c = await setup({ slots: 1, holdJobs: (who) => who === "A" && !releaseA });
     c.gh.state.ci = () => "running";
     const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    // Record passed review rows so resumeMergesOnPromotion (which resumes approved review_requests after a restart) picks up A then B.
+    await c.db.insert(reviewRequests).values([
+      { ticketId: a, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 120_000) },
+      { ticketId: b, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000) },
+    ]);
     await approveInOrder(c, [a]);
     // B joins the merge queue while wait_for_ci is true and waits for the single slot.
     await c.approve(b);
@@ -792,5 +814,46 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.gh.state.cancels).toEqual([]);
     expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
+  }, 60_000);
+
+  // BOS-3955 (restart rule): a server restart partway through a merge-queue / GitHub CI wait after wait_for_ci is unticked
+  // resumes both the in-flight head and the queued waiter with wait_for_ci = false, zero new bossman-ci pushes, and lands both.
+  it("server restart partway through the wait after untick: resumed attempts read wait_for_ci = false, push no bossman-ci, and land on Boss Man's own check", async () => {
+    let releaseA = false;
+    const c = await setup({ slots: 1, holdJobs: (who) => who === "A" && !releaseA });
+    c.gh.state.ci = () => "running";
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    // Record passed review rows so resumeMergesOnPromotion (which resumes approved review_requests after a restart) picks up A then B.
+    await c.db.insert(reviewRequests).values([
+      { ticketId: a, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 120_000) },
+      { ticketId: b, kind: "code", reviewerAgentId: c.workerId, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60_000) },
+    ]);
+    await approveInOrder(c, [a]);
+    await c.approve(b);
+    // A has pushed bossman-ci and entered GitHub CI wait while its own check runs; B is queued waiting for the single merge slot.
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1 && (await c.events(b, "hold_started")).some((e) => e.hold === "train"))).toBe(true);
+    expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "A")).toHaveLength(1);
+    expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toEqual([]);
+
+    // Owner unticks "Wait for GitHub CI before merging" while A's own check is still running and B is still waiting in the queue.
+    expect((await c.req("PUT", "/api/settings/wait-for-ci", { on: false })).json()).toEqual({ on: false });
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_ended")).length === 1)).toBe(true);
+
+    // Server restarts partway through the wait: old instance stops, in-memory train resets, new instance boots on the same DB.
+    const next = await c.restart();
+    const resumed = await next.sweeps.resumeMergesOnPromotion(new Date());
+    expect(resumed.started).toBe(2);
+
+    // Release A's running check job; both A (resumed head) and B (resumed waiter) land on Boss Man's own check alone.
+    releaseA = true;
+    expect(await c.waitFor(async () => (await c.stateOf(a)) === "done" && (await c.stateOf(b)) === "done", 20_000)).toBe(true);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B"]);
+    // Zero new bossman-ci pushes or CI waits after untick/restart (A keeps only its pre-untick push; B has zero).
+    expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "A")).toHaveLength(1);
+    expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toEqual([]);
+    expect(await c.events(a, "ci_wait_started")).toHaveLength(1);
+    expect(await c.events(b, "ci_wait_started")).toEqual([]);
+    expect(c.gh.state.cancels).toEqual([]);
+    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
   }, 60_000);
 });

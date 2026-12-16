@@ -309,6 +309,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         // BOS-2082: GitHub's own answer is kept, so a refusal says whether it was the token's permission or something else.
         let refused: string | null = runIds.length ? null : "GitHub named no workflow run to re-run";
         for (const id of runIds) {
+          if (stop.stopped) return { kind: "stopped" };
           const r = await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id);
           // BOS-4238: the second account's token is paused: nothing more is asked of GitHub, and the merge is held, not sent back.
           if (!r.ok && r.paused) return { kind: "paused", said: r.said ?? r.why };
@@ -331,6 +332,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         if (newer) return { kind: "superseded", newerSha: newer.headSha };
         const runs = s.cancelled!.map((r) => r.name);
         if (rerunAt !== null) return { kind: "cancelled", runs, rerunTried: true };
+        if (stop.stopped) return { kind: "stopped" };
         const again = await rerunRunWith(deps.hosts, deps.target, mine.id);
         if (!again.ok && again.paused) return { kind: "paused", said: again.said ?? again.why };
         if (!again.ok) return { kind: "cancelled", runs, rerunTried: false };
@@ -342,6 +344,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (s.state === "timed_out" && !(timeoutAt !== null && Date.now() - timeoutAt < deps.timing.pollMs * 3)) {
         const jobs = s.timedOut ?? [];
         if (timeoutAt !== null) return { kind: "timed_out", jobs, rerunTried: true };
+        if (stop.stopped) return { kind: "stopped" };
         const again = await rerunTimedOut(deps, jobs);
         if (typeof again === "object") return { kind: "paused", said: again.paused };
         if (!again) return { kind: "timed_out", jobs, rerunTried: false };
