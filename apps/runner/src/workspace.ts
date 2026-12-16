@@ -23,7 +23,7 @@
 // the clone itself is provisioned, so ignored local files like .env never leak in.
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createReadStream, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -315,7 +315,6 @@ export class Workspaces {
   ticketDir = (ticketId: string) => path.join(this.root, "tickets", ticketId);
   /** A ticket's kept scratch (BOSSMAN_SCRATCH): proofs and check logs that outlive the runner and /tmp. */
   scratchDir = (ticketId: string) => path.join(this.root, "scratch", ticketId);
-  mergeCheckDir = (ticketId: string) => path.join(this.root, "merge-checks", ticketId);
   reviewDir = (ticketId: string) => path.join(this.root, "reviews", ticketId);
   patchFile = (ticketId: string) => path.join(this.root, "patches", `${ticketId}.patch`);
 
@@ -1976,10 +1975,9 @@ export class Workspaces {
    * worktree can't be touched. If the target moved meanwhile, the push is rejected and the
    * merge is tried once more.
    */
-  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, checks: { commands: string[]; timeoutMs?: number } | null = null, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
+  async merge(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined> = {}, phase: MergePhase | null = null, pin?: string, expectTree?: string, scanList?: string): Promise<MergeResult> {
     if (phase?.phase === "publish" || phase?.phase === "unpublish") return this.ciPublish(spec, secrets, phase, scanList);
     if (phase) return this.mergePhase(spec, target, message, secrets, phase, pin);
-    if (checks?.commands.length) return this.mergeChecked(spec, target, message, secrets, checks.commands, checks.timeoutMs ?? VERIFY_TIMEOUT_MS, expectTree, pin);
     const auth = gitAuthEnv(secrets);
     return this.withRepoLock(spec.projectId, async () => {
       const repo = this.repoDir(spec.projectId);
@@ -2029,7 +2027,7 @@ export class Workspaces {
       if (existsSync(path.join(ticketDir, ".git"))) {
         const dirty = await this.uncommitted(repo, ticketDir);
         if (dirty) return dirty;
-        // Both phases sync, like mergeChecked: finish then sees a commit made since prepare as a changed tree (main_moved).
+        // Both phases sync: finish then sees a commit made since prepare as a changed tree (main_moved).
         if (isClone(ticketDir)) await this.syncBranch(repo, ticketDir, spec.ticketId);
       }
       // finish with expectBase: tryMerge's own fetch tells whether main is still at that base; anything else is main_moved
@@ -2186,93 +2184,6 @@ export class Workspaces {
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-  }
-
-  /**
-   * Merges like merge(), but checks the merge commit itself before pushing it (BOS-313, F6).
-   * Two branches that each pass alone can break the target together, so the check runs on a
-   * temporary detached clone of the commit that will be pushed, and exactly that commit is
-   * pushed. The repo lock is held only to build and to push, not during the check. If the target
-   * moved meanwhile, the merge is built again: an unchanged merged tree keeps the earlier check,
-   * a changed one is checked again (three checks at most, then main_moved so the caller retries).
-   */
-  private async mergeChecked(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, target: string, message: string, secrets: Record<string, string | undefined>, commands: string[], timeoutMs: number, expectTree?: string, pin?: string): Promise<MergeResult> {
-    const auth = gitAuthEnv(secrets);
-    const repo = this.repoDir(spec.projectId);
-    const branch = `refs/heads/${branchFor(spec.ticketId)}`;
-    const base = this.mergeCheckDir(spec.ticketId);
-    // A leftover from a run that died is cleared once, up front. Each round then gets its own folder, so a stray
-    // process from an earlier round can never write into the tree a later round checks.
-    rmSync(base, { recursive: true, force: true });
-    let dir = base;
-    let checked: { commit: string; tree: string; targetSha: string; branchSha: string } | null = null;
-    let checkedMs = 0;
-    let checks = 0;
-    // A push that failed against this target sha. If the target is still there next round, the push was refused for good.
-    let refused: { targetSha: string; stderr: string } | null = null;
-    for (let round = 0; round < 8; round++) {
-      // Build the merge commit under the lock; push it at once if its tree is already checked.
-      const built = await this.withRepoLock(spec.projectId, async (): Promise<MergeResult | { status: "check"; commit: string; tree: string; targetSha: string; branchSha: string }> => {
-        const ticketDir = this.ticketDir(spec.ticketId);
-        if (existsSync(path.join(ticketDir, ".git"))) {
-          const dirty = await this.uncommitted(repo, ticketDir);
-          if (dirty) return dirty;
-          if (isClone(ticketDir)) await this.syncBranch(repo, ticketDir, spec.ticketId);
-        }
-        const tried = await this.tryMerge(repo, branch, target, auth);
-        if (tried.status !== "clean") return tried;
-        const moved = pinMoved(tried.branchSha, pin);
-        if (moved) return moved;
-        // Same journal rule as the plain merge (BOS-360): a refused branch builds and pushes nothing.
-        const gitIn = (args: string[]) => this.gitCode(args, { cwd: repo });
-        const problems = journalProblems(await journalAt(gitIn, tried.targetSha), await journalAt(gitIn, tried.tree), Date.now(), target);
-        if (problems.length) return { status: "migration_journal" as const, problems };
-        if (refused && refused.targetSha === tried.targetSha) throw new Error(`Couldn't push the merge to ${target}: ${refused.stderr.slice(0, 500)}`);
-        // Only the tree the git host's CI passed may land (BOS-1070); a different one goes back to be published again.
-        if (expectTree && tried.tree !== expectTree) return { status: "main_moved" as const };
-        const commit = await this.git(["commit-tree", tried.tree, "-p", tried.targetSha, "-p", tried.branchSha, "-m", message], { cwd: repo, env: this.authorEnv() });
-        if (!checked || tried.tree !== checked.tree) {
-          dir = path.join(base, `${round}-${Date.now().toString(36)}`);
-          mkdirSync(base, { recursive: true });
-          await this.makeClone(repo, dir, commit, null);
-          return { status: "check", commit, tree: tried.tree, targetSha: tried.targetSha, branchSha: tried.branchSha };
-        }
-        // Same parents as the checked commit: push that very commit. Otherwise the same tree on new parents;
-        // the record still names the commit the check really ran on.
-        const same = checked.targetSha === tried.targetSha && checked.branchSha === tried.branchSha;
-        const toPush = same ? checked.commit : commit;
-        const pushed = await this.pushOrigin(repo, toPush, target, auth);
-        if (pushed.code === 0) return { status: "merged", commit: toPush, checked: { sha: checked.commit, tree: tried.tree, ms: checkedMs }, ...(tried.renamed ? { renamed: tried.renamed } : {}) };
-        // Rejected: either the target moved again, or the push is refused for good (protected branch, bad token,
-        // hook). The next round tells them apart: if the target sha is unchanged, it throws git's message.
-        refused = { targetSha: tried.targetSha, stderr: pushed.stderr };
-        return { status: "check", commit: "", tree: "", targetSha: "", branchSha: "" };
-      });
-      if (built.status !== "check") return built;
-      if (!built.commit) continue;
-      if (checks >= 3) {
-        this.dropMergeCheck(dir, base);
-        return { status: "main_moved" };
-      }
-      checks++;
-      try {
-        for (const command of commands) {
-          const result = await this.runCheck(dir, command, timeoutMs);
-          checkedMs += result.ms;
-          if (!result.ok) return { status: "check_failed", command, result };
-        }
-      } finally {
-        this.dropMergeCheck(dir, base);
-      }
-      checked = { commit: built.commit, tree: built.tree, targetSha: built.targetSha, branchSha: built.branchSha };
-    }
-    // Main kept moving: nothing was pushed, so the caller retries like a lock wait.
-    return { status: "main_moved" };
-  }
-
-  private dropMergeCheck(dir: string, base: string) {
-    rmSync(dir, { recursive: true, force: true });
-    try { rmdirSync(base); } catch { /* not empty or already gone */ }
   }
 
   /**
