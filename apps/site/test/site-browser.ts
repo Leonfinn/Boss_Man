@@ -15,6 +15,7 @@ export type Box = { x: number; y: number; width: number; height: number };
 export type Page = {
   goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
   evaluate: <T, A = undefined>(fn: (arg: A) => T, arg?: A) => Promise<T>;
+  waitForFunction: <T>(fn: () => T, arg?: unknown, opts?: { timeout?: number }) => Promise<unknown>;
   keyboard: { press: (key: string) => Promise<void> };
   viewportSize: () => { width: number; height: number } | null;
   emulateMedia: (opts: { forcedColors?: "active" | "none"; reducedMotion?: "reduce" | "no-preference" }) => Promise<void>;
@@ -105,7 +106,21 @@ export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number
  * reason, so a green run always drove the engine's real pages.
  */
 export function describeInBrowsers(name: string, body: (browserTest: BrowserTest) => void) {
-  for (const engineName of ["chromium", "webkit"] as const) {
+  describeInEach(["chromium", "webkit"], name, body);
+}
+
+/**
+ * Like `describeInBrowsers`, but for one engine only. Use it for a test that can only run in one engine: the home
+ * page's promo loop plays an mp4 that headless Chromium often refuses, so its "loop is playing" assertions belong in
+ * WebKit alone (BOS-4135's guard). It still launches through the shared harness, so it never starts its own browser and
+ * shares the missing-browser skip/fail rule.
+ */
+export function describeInOneBrowser(engineName: "chromium" | "webkit", name: string, body: (browserTest: BrowserTest) => void) {
+  describeInEach([engineName], name, body);
+}
+
+function describeInEach(engineNames: ("chromium" | "webkit")[], name: string, body: (browserTest: BrowserTest) => void) {
+  for (const engineName of engineNames) {
     describe(`${label(engineName)}: ${name}`, () => {
       // Start the launch at the group and let it finish before any case runs. Awaiting it only inside each case let the
       // second and third cases of a group read a launch still in flight (the WebKit race: the first case's launch was
