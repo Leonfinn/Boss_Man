@@ -3,14 +3,20 @@
 // the real app (real components and styles.css via Vite) in headless Chromium at the owner's laptop size and at
 // 380px phone width, and takes a screenshot of every state the ticket names: the Archive section on an active card,
 // the server's inline refusal while tasks are open, and an archived project in the Archived fold with Unarchive.
+// The website rules ask for Safari's engine (WebKit) as well as Chrome. Our runners' Chromium is the Playwright package;
+// WebKit is a separate download, so this suite runs twice when PLAYWRIGHT_WEBKIT=1 is set (with
+// PLAYWRIGHT_BROWSERS_PATH pointing at the downloaded build), and says so rather than silently checking Chrome only.
 // Skipped, not failed, where no browser or Vite is installed.
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
 
-const browser = await launch();
+const poseAsWebkit = process.env.PLAYWRIGHT_WEBKIT === "1";
+const browser = await launch(poseAsWebkit ? { engine: "webkit" } : {});
 const server = browser ? await startVite() : null;
 const can = !!(browser && server);
+const engine = poseAsWebkit ? "webkit" : "chromium";
+const shot = (name: string) => path.join(out, `${name}-${engine}.png`);
 afterAll(async () => {
   await browser?.close();
   await server?.close();
@@ -52,7 +58,7 @@ describe.skipIf(!can)("Archive on Settings → Projects cards (BOS-4302)", () =>
         // The section sits inside the page, not off its right edge.
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         expect(overflow).toBeLessThanOrEqual(1);
-        if (out) await page.screenshot({ path: path.join(out, `archive-card-${label}.png`), fullPage: true });
+        if (out) await page.screenshot({ path: shot(`archive-card-${label}`), fullPage: true });
       } finally {
         await page.close();
       }
@@ -76,7 +82,7 @@ describe.skipIf(!can)("Archive on Settings → Projects cards (BOS-4302)", () =>
       await button.click();
       const refusal = page.getByRole("alert").filter({ hasText: "2 open tasks" });
       await refusal.waitFor({ state: "visible", timeout: 10_000 });
-      if (out) await page.screenshot({ path: path.join(out, "archive-card-refused.png"), fullPage: true });
+      if (out) await page.screenshot({ path: shot("archive-card-refused"), fullPage: true });
     } finally {
       await page.close();
     }
@@ -93,7 +99,7 @@ describe.skipIf(!can)("Archive on Settings → Projects cards (BOS-4302)", () =>
       await page.getByRole("button", { name: "Unarchive" }).waitFor({ state: "visible", timeout: 10_000 });
       // An archived project is not drawn as an active card, so the Archive button never shows for it.
       expect(await page.getByRole("button", { name: "Archive Old site" }).count()).toBe(0);
-      if (out) await page.screenshot({ path: path.join(out, "archive-card-archived-fold.png"), fullPage: true });
+      if (out) await page.screenshot({ path: shot("archive-card-archived-fold"), fullPage: true });
     } finally {
       await page.close();
     }
