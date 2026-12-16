@@ -2836,8 +2836,31 @@ export function schedulerService(
       if (!t?.repoUrl) return false;
       // Merged work that still has live checks to show keeps its working copy until it is really done.
       if (t.state !== "done") return false;
+      // BOS-4305: a run still working the ticket keeps its working copy; the release goes once that last run ends.
+      if (await this.activeWorkOn(ticketId)) return false;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
+    },
+
+    /** BOS-4305: a non-chat, non-watch run still live on the ticket, whose working copy a release would delete from under it. */
+    async activeWorkOn(ticketId: string) {
+      const [live] = await db
+        .select({ id: runs.id })
+        .from(runs)
+        .where(and(eq(runs.ticketId, ticketId), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_REASON))))
+        .limit(1);
+      return !!live;
+    },
+
+    /** BOS-4305: a run ended, so the last run on a done ticket may be gone: free that ticket's working copy now. */
+    async releaseFinishedWorkspace(runId: string) {
+      const [run] = await db.select({ ticketId: runs.ticketId, companyId: runs.companyId }).from(runs).where(eq(runs.id, runId));
+      if (!run?.ticketId) return false;
+      const [t] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, run.ticketId));
+      if (t?.state !== "done") return false;
+      // A live run still on it (a review, or another agent's) keeps the copy: its own end asks again.
+      if (await this.activeWorkOn(run.ticketId)) return false;
+      return this.releaseWorkspace(run.ticketId);
     },
 
     /** A ticket went to review: every review its tier requires is requested at once (or in the CEO's order); each reviewer is woken, the CEO if theirs is unavailable, including the mover when they hold a (stand-in) review (BOS-3943, reversing R85's mover-skip). The assignee is still skipped (R85). */
@@ -2987,7 +3010,6 @@ export function schedulerService(
      * and their assignees are woken. Wakes caused by an agent's run carry the chain depth.
      */
     async onTicketDone(ticketId: string, causedByRunId?: string | null) {
-      await this.releaseWorkspace(ticketId);
       // BOS-2309: a run still working this ticket (another agent's, or the old assignee's) is asked to wrap up and free its slot (a request, not a forced end).
       // The runner is found by company, as the steer path does: the runs table records no runner, and a company has one.
       const stillOn = await db
@@ -2998,6 +3020,9 @@ export function schedulerService(
         const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, r.companyId));
         if (runner) deps.runners.send(runner.id, { type: "run.message", runId: r.id, text: FINISHED_TICKET_MESSAGE, interrupt: false });
       }
+      // BOS-4305: the working copy is freed only once no run is still using it (else it was deleted from under a live run):
+      // releaseWorkspace holds it back while one is, and the run.ended handler asks again when that run is over.
+      await this.releaseWorkspace(ticketId);
       // A ticket finishing may make "waiting on it" notes and cards out of date (BOS-123).
       const [finished] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
       if (finished) await ownerActed(db, { companyId: finished.companyId, ticketIds: [ticketId], reason: "a ticket it waited on finished", skipOverlapHeld: true, now: now(), wake: (input) => this.notify(input.agentId, input) });

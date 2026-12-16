@@ -2,16 +2,21 @@
 // clean-up pass. Worktrees of tickets that have been done for a while, or that no longer
 // exist, are released (uncommitted work is kept as a patch and the branch stays), and the
 // owner hears once a day while a company is over its disk cap.
-import { eq, inArray } from "drizzle-orm";
+import { eq, inArray, and, isNull, or, notInArray, ne } from "drizzle-orm";
 import type { DiskReport, RunnerCommand } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, decisions, runners, tickets } from "../db/schema.js";
+import { companies, decisions, runners, runs, tickets } from "../db/schema.js";
 import { dataHealthService, type DockerDf } from "./data-health.js";
 
 export type DiskLimits = { defaultCapBytes: number; retentionDays: number; warnPercent: number; warnBytes: number };
 export const DEFAULT_DISK_LIMITS: DiskLimits = { defaultCapBytes: 20 * 1024 ** 3, retentionDays: 7, warnPercent: 0.1, warnBytes: 5 * 1024 ** 3 };
 
 const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+
+/** BOS-4305: a purpose a chat run reports; it has no tools, so its ticket's copy may be freed under it. */
+const REPLY_PURPOSE = "reply";
+/** BOS-4305: a watch run's origin; it reads only, so a copy may be freed under it too. */
+const WATCH_ORIGIN = "ticket watch";
 
 export function diskService(db: Db, deps: { send: (runnerId: string, command: RunnerCommand) => boolean; limits?: Partial<DiskLimits>; now?: () => Date; dockerDf?: () => Promise<DockerDf | null> }) {
   const limits = { ...DEFAULT_DISK_LIMITS, ...deps.limits };
@@ -32,6 +37,16 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         ? await db.select({ id: tickets.id, companyId: tickets.companyId, state: tickets.systemState, lastActivityAt: tickets.lastActivityAt }).from(tickets).where(inArray(tickets.id, ids))
         : [];
       const byId = new Map(known.map((t) => [t.id, t]));
+      // BOS-4305: a ticket a run is still working keeps its copy; deleting it would break the run's working folder.
+      const busy = new Set(
+        (ids.length
+          ? await db
+              .select({ ticketId: runs.ticketId })
+              .from(runs)
+              .where(and(inArray(runs.ticketId, ids), isNull(runs.endedAt), or(isNull(runs.purpose), notInArray(runs.purpose, ["chat", REPLY_PURPOSE])), or(isNull(runs.origin), ne(runs.origin, WATCH_ORIGIN))))
+          : []
+        ).flatMap((r) => (r.ticketId ? [r.ticketId] : [])),
+      );
       const cutoff = now().getTime() - limits.retentionDays * 86_400_000;
       const released: string[] = [];
       for (const w of report.tickets) {
@@ -39,6 +54,7 @@ export function diskService(db: Db, deps: { send: (runnerId: string, command: Ru
         // A ticket of another company is never touched: the report doesn't get to choose.
         if (t && t.companyId !== runner.companyId) continue;
         if (t && !(t.state === "done" && t.lastActivityAt.getTime() < cutoff)) continue;
+        if (busy.has(w.ticketId)) continue;
         if (deps.send(runner.id, { type: "workspace.release", projectId: w.projectId, ticketId: w.ticketId })) released.push(w.ticketId);
       }
 

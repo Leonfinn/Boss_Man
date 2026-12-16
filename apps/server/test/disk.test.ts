@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, decisions, runners, tickets } from "../src/db/schema.js";
+import { activity, agents, companies, decisions, runners, runs, tickets } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -155,5 +155,27 @@ describe("workspace clean-up and disk caps (R54)", () => {
     await c.report([{ ticketId: theirs.id, bytes: 100 }]);
     expect(c.sent).toEqual([]);
     expect((await c.db.select().from(companies).where(eq(companies.id, other.id)))[0]!.diskCapBytes).toBeNull();
+  });
+
+  // BOS-4305: a clean-up pass never deletes the copy of a ticket a run is still working, old enough or not; a chat run
+  // (no file or shell tools) or a watch run (reads only) doesn't keep the copy. A live work run does.
+  it("keeps a done ticket's workspace while a run is still working it (BOS-4305)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Long done, still running");
+    await c.req("PATCH", `/api/tickets/${t.id}`, { state: "done" });
+    c.advance(8 * DAY);
+    const [agent] = await c.db.select().from(agents).where(eq(agents.companyId, c.company.id));
+
+    // A chat run on the ticket has no workspace, so it doesn't keep the copy: the clean-up releases it.
+    const chatRun = randomUUID();
+    await c.db.insert(runs).values({ id: chatRun, companyId: c.company.id, agentId: agent!.id, ticketId: t.id, purpose: "chat", startedAt: new Date() });
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toContainEqual({ type: "workspace.release", projectId: c.project.id, ticketId: t.id });
+
+    // A live work run does: no release while it lasts.
+    c.sent.length = 0;
+    await c.db.update(runs).set({ purpose: null, origin: null }).where(eq(runs.id, chatRun));
+    await c.report([{ ticketId: t.id, bytes: 2000 }]);
+    expect(c.sent).toEqual([]);
   });
 });

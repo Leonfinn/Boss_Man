@@ -997,6 +997,8 @@ export async function buildApp(opts: AppOptions) {
         .then(() => (event.interrupted || !event.error ? null : runErrorRetries.afterRun(event.runId)))
         // A run that took the owner's message and ended without an answer wakes its agent again (BOS-425).
         .then(() => ownerReplies.afterRunEnded(event.runId))
+        // BOS-4305: the last run on a done ticket is over, so its working copy can be freed now.
+        .then(() => scheduler.releaseFinishedWorkspace(event.runId))
         .then(() => (event.interrupted ? null : scheduler.afterTicketRun(event.runId)))
         .then(() => (event.interrupted ? null : scheduler.afterReviewRun(event.runId)))
         // BOS-3000: the agent's slot is free: its oldest approved-plan Ready ticket starts now.
