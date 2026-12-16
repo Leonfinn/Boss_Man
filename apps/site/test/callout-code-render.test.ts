@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect } from "vitest";
+import { expect } from "vitest";
 import { readGuides } from "../scripts/build.mjs";
 import { renderMarkdown } from "../scripts/markdown.mjs";
 import { describeInBrowsers } from "./site-browser.js";
@@ -61,10 +61,9 @@ describeInBrowsers("Code blocks stay inside their callout on every guide (BOS-30
           drawn += result.drawn;
           expect(result.spills, `${guide.file} at ${width}px`).toEqual([]);
         }
-        // The guides covered above must actually exercise this: a change that drops every callout code block, or hides
-        // them, would otherwise pass by measuring nothing.
+        // Every callout code block must actually draw a box: drawn === sawCode fails if even one is hidden or collapsed.
         expect(sawCode).toBeGreaterThan(0);
-        expect(drawn, "every callout code block draws a box").toBeGreaterThan(0);
+        expect(drawn, "every callout code block draws a box").toBe(sawCode);
       } finally {
         await page.close();
       }

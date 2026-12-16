@@ -66,7 +66,9 @@ async function launchOne(name: "chromium" | "webkit"): Promise<Engine> {
   let reason = "";
   for (const executablePath of name === "chromium" ? CHROMIUM_PATHS : [undefined]) {
     try {
-      const browser = await launcher.launch(name === "chromium" && executablePath ? { executablePath, args: CHROMIUM_ARGS } : undefined);
+      // Chromium needs CHROMIUM_ARGS whether it is this machine's build (an explicit path) or Playwright's own, so the
+      // fallback (no executablePath) must keep them too; WebKit takes no flags at all.
+      const browser = await launcher.launch(name === "chromium" ? (executablePath ? { executablePath, args: CHROMIUM_ARGS } : { args: CHROMIUM_ARGS }) : undefined);
       return { name, browser, reason: "" };
     } catch (error) {
       reason = `no ${name === "webkit" ? "WebKit" : "Chromium"} could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
@@ -130,15 +132,20 @@ function describeInEach(engineNames: ("chromium" | "webkit")[], name: string, bo
       beforeAll(async () => {
         started = await engineOnce(engineName);
         if (!started.browser && !strict) console.warn(`site-browser: rendering in ${label(engineName)} skips on this machine: ${started.reason}`);
-      });
+        // A cold WebKit launch on a slow GitHub runner can run past Vitest's default 10s hook timeout.
+      }, 60_000);
       const browserTest: BrowserTest = (caseName, fn, timeout) =>
         it(
           `${label(engineName)}: ${caseName}`,
-          async () => {
+          async (ctx) => {
             // A missing browser fails at the merge gate and on GitHub CI (strict), so a green run there always drove a
-            // real page; on a developer's machine a missing browser skips every case in the group, never fails them.
+            // real page; on a developer's machine a missing browser SKIPS every case in the group (never passes it as
+            // if it had run), so the report truthfully shows the engine did not render anything here.
             if (!started?.browser) {
-              if (!strict) return;
+              if (!strict) {
+                ctx.skip();
+                return;
+              }
               throw new Error(`rendering in ${label(engineName)} needs a browser: ${started?.reason}`);
             }
             await fn(started.browser, engineName);

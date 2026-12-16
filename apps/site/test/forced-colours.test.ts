@@ -112,6 +112,8 @@ describeInBrowsers("Buttons keep an outline in forced colours (BOS-3800)", (brow
         expect(border!.style, button.label).toBe("solid");
         expect(parseFloat(border!.width), `${button.label} border width (${border!.width})`).toBeGreaterThanOrEqual(2);
         expect(border!.drawn, `${button.label} border is drawn`).toBe(true);
+        expect(border!.box.width, `${button.label} draws a box`).toBeGreaterThan(0);
+        expect(border!.box.height, `${button.label} draws a box`).toBeGreaterThan(0);
       }
     } finally {
       await page.close();
