@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
@@ -237,20 +238,39 @@ describe("the changed-files gate check-quick runs", () => {
   // check-quick hands the branch's `git diff --name-status` lines; only the changed files are built and read. Built into a
   // temp folder and kept, so this tests the checker itself (check-quick passes no dist and cleans it up).
   const here = fileURLToPath(import.meta.url);
+  const root = path.resolve(path.dirname(here), "../../..");
   const dist = path.join(path.dirname(here), "..", "test-dist");
   const check = checkChangedCommands;
   afterAll(() => rmSync(dist, { recursive: true, force: true }));
-  it("checks a changed install doc (not the site) and names its placeholder", async () => {
-    const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist });
-    expect(problems.some((p) => p.startsWith("docs/35-install-from-images.md") && p.includes("<your user name>"))).toBe(true);
-  });
+  it("checks a changed install doc (not the site) and names a NEW placeholder, while the recorded ones pass", async () => {
+    // docs/35's placeholders are all RECORDED (BOS-4209 fixes them), so a branch that only touches the doc passes the
+    // changed-files check: that is the point of the recorded list, or no docs-only branch could ever go to review.
+    // A NEW placeholder in a changed doc is still refused, naming the doc and the placeholder.
+    const repo = mkdtempSync(path.join(tmpdir(), "changed-doc-"));
+    mkdirSync(path.join(repo, "docs"), { recursive: true });
+    writeFileSync(path.join(repo, "docs", "35-install-from-images.md"), "```sh Run it\ncurl -fsS http://<my-server>:3100/api/ready\n```\n");
+    const problems = await check({ changed: "M\tdocs/35-install-from-images.md", dist, repoRoot: repo });
+    expect(problems, problems.join("\n")).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^docs\/35-install-from-images\.md.*<my-server>/)]),
+    );
+  }, 30000);
 
   it("reads the built pages a changed shared guide block feeds, and not the other pages", async () => {
-    // A shared block is a .md, so no related test picks it; this is what check-quick runs for such a change.
-    const problems = await check({ changed: "M\tapps/site/src/guides/_shared/install/get-the-files.md", dist });
-    expect(problems.some((p) => p.startsWith("/guides/install-on-linux"))).toBe(true);
-    expect(problems.some((p) => p.startsWith("/"))).toBe(true);
-  });
+    // A shared block is a .md, so no related test picks it; this is what check-quick runs for such a change. A new
+    // placeholder put in the block must be reported on a page the block is included in, which proves those pages were built
+    // and read (the block feeds the three host install pages, not, say, the FAQ).
+    const topRoot = mkdtempSync(path.join(tmpdir(), "changed-block-"));
+    cpSync(path.join(root, "apps", "site"), path.join(topRoot, "apps", "site"), { recursive: true });
+    // The build reads a little from the repo root and docs/ too (CHANGELOG.md, docs/promo/facts.json), so copy those as well.
+    cpSync(path.join(root, "docs"), path.join(topRoot, "docs"), { recursive: true });
+    cpSync(path.join(root, "CHANGELOG.md"), path.join(topRoot, "CHANGELOG.md"));
+    const block = path.join(topRoot, "apps", "site", "src", "guides", "_shared", "install", "get-the-files.md");
+    writeFileSync(block, readFileSync(block, "utf8") + "\n```sh Run in the boss-man folder\ncurl -fsS http://<my-server>:3100/api/ready\n```\n");
+    const problems = await check({ changed: "M\tapps/site/src/guides/_shared/install/get-the-files.md", dist, topRoot });
+    expect(problems, problems.join("\n")).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^\/guides\/install-on-linux.*<my-server>/)]),
+    );
+  }, 30000);
 
   it("says nothing when no tracked command file changed", async () => {
     expect(await check({ changed: "M\tscripts/check-quick.sh", dist })).toEqual([]);

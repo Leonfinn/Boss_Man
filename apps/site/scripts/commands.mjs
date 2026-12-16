@@ -44,6 +44,39 @@ const READER_PLACEHOLDERS = [
 ];
 const UNCLOSED_SUB = /\$\(/g;
 
+// The placeholders the site and docs still carry today, each owned by the ticket that removes it. The gate refuses every
+// NEW one outright, but publishes while these exact ones are fixed, so the website is not held hostage to another ticket's
+// work. An entry is exactly "<page> <placeholder>" as the check names it, e.g. "/guides/install-on-linux <host-ip>" or
+// "docs/35-install-from-images.md <namespace>". Publishing is still refused for any dead URL, and for any placeholder that
+// is not listed here. When a ticket removes one, delete its line.
+//
+// BOS-4138 records this list on its ticket as the one exception the spec allows ("if one is ever needed it is recorded on
+// the ticket"): every entry is the pre-existing debt of BOS-4137/BOS-4209, fixed by the ticket named beside each line.
+export const RECORDED_PLACEHOLDERS = [
+  "/guides/install-boss-man <host-ip>", // BOS-4209: the .env heredoc's BOSSMAN_BIND
+  "/guides/install-on-linux <host-ip>", // BOS-4209: the ssh line
+  "/guides/install-on-linux <your user name>", // BOS-4209: the ssh line
+  "/guides/install-on-proxmox <host-ip>", // BOS-4209: the ssh line
+  "/guides/install-on-proxmox <your user name>", // BOS-4209: the ssh line
+  "docs/00-first-time-install.md <host-ip>", // BOS-4209
+  "docs/00-first-time-install.md <repo-https-url>", // BOS-4209
+  "docs/00-first-time-install.md <repo-ssh-url>", // BOS-4209
+  "docs/35-install-from-images.md <host-ip>", // BOS-4209
+  "docs/35-install-from-images.md <namespace>", // BOS-4209
+  "docs/35-install-from-images.md <your user name>", // BOS-4209
+];
+
+/** The "<page> <placeholder>" key of a placeholder problem, or "" when `problem` is not one (a dead URL, say). */
+export function recordedKey(problem) {
+  const m = /^(\S+): .* has a placeholder "([^"]+)"/.exec(problem);
+  return m ? `${m[1]} ${m[2]}` : "";
+}
+
+/** `problems` with the recorded pending placeholders dropped: a dead URL or a new placeholder is never dropped. */
+export function withoutRecorded(problems) {
+  return problems.filter((p) => !RECORDED_PLACEHOLDERS.includes(recordedKey(p)));
+}
+
 /** Every copyable code block in a built HTML page: { label, text }, from each `<pre ...><code>...</code></pre>` with a Copy button. */
 export function codeBlocksFromHtml(html) {
   const out = [];
@@ -422,7 +455,7 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
       problems.push(`${page}: ${where} has a placeholder "${placeholder}" in it: a command must work exactly as pasted, so anything the reader fills in goes in a separate, labelled step`);
     }
   }
-  return problems;
+  return withoutRecorded(problems);
 }
 
 /**
@@ -432,9 +465,9 @@ export function checkCommandPlaceholders({ dist = path.join(root, "apps/site/dis
  * changed file feeds a page the build does not record (the build script, a template), so a new kind of change is never
  * quietly skipped.
  */
-export async function checkChangedCommands({ changed, dist, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
+export async function checkChangedCommands({ changed, dist, repoRoot = root, topRoot = root, fetchImpl = fetch, latestTag = githubLatestTag } = {}) {
   if (!fileList(changed).length) return [];
-  return changedProblems({ files: fileList(changed), dist, fetchImpl, latestTag });
+  return changedProblems({ files: fileList(changed), dist, repoRoot, topRoot, fetchImpl, latestTag });
 }
 
 /**
@@ -495,7 +528,7 @@ async function changedProblems({ files, dist, repoRoot = root, topRoot = root, f
   } finally {
     if (!dist) rmSync(distDir, { recursive: true, force: true });
   }
-  return [...new Set(problems)];
+  return [...new Set(withoutRecorded(problems))];
 }
 
 /**
@@ -513,7 +546,7 @@ export async function checkCommands({ dist = path.join(root, "apps/site/dist"), 
     problems.push(...(await checkPage(page, { blocks: codeBlocksFromMarkdown(text), links: downloadLinksFromMarkdown(text), fetchImpl, latestTag, urlResults })));
   }
   // A placeholder is reported once: drop the copy checkPage makes when it is also offline-checked above.
-  return [...new Set(problems)];
+  return [...new Set(withoutRecorded(problems))];
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -521,7 +554,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // the repo's README and install guides (offline, no build), so a branch that changes only those still runs the rule;
   // `--changed=<git diff --name-status lines>` is check-quick's pre-review part: it builds the site and checks the built
   // pages the changed files feed, plus a changed README or install doc (offline); the default runs the full check (every URL
-  // and release file) and is run by publish-site.sh before it deploys. Each exits 1 on any problem.
+  // and release file) and is run by publish-site.sh before it deploys. Each exits 1 on any problem. The recorded pending
+  // placeholders (RECORDED_PLACEHOLDERS) are left out of every part, so the site publishes while those tickets fix them.
   cli(process.argv.slice(2));
 }
 

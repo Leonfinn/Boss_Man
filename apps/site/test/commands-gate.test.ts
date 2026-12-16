@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build } from "../scripts/build.mjs";
-import { checkCommands } from "../scripts/commands.mjs";
+import * as commandsModule from "../scripts/commands.mjs";
+import { checkCommandPlaceholders, checkCommands } from "../scripts/commands.mjs";
 
 // BOS-4138: the publish gate end to end. These run the real checker over a BUILT site (never the source templates) and over
 // the repo's README and install guides, with a stubbed network, so the same result is had on every machine and no real
@@ -125,32 +126,13 @@ describe("the publish gate over a built site", () => {
 });
 
 describe("the publish gate over the real site, README and install docs", () => {
-  // BOS-4138: the gate refuses every `<...>`. Some guide and docs commands on main still carry the old sanctioned
-  // placeholders (`<host-ip>`, `<your user name>`, `<your pool>`, `<namespace>`, `<repo-…-url>`); rewriting them is the
-  // install-guide tickets' work (BOS-4137, BOS-4209 and the docs they touch), not the gate's. They are left out here BY
-  // EXACT PAGE AND PLACEHOLDER, so every other line, every other page and every document is still checked, and the day a
-  // guide is fixed its line drops off this list (a stale entry does not fail the check). This is the honest record of what
-  // the gate would refuse on main today; the real publish runs the gate on a fixed main, and docs/06 (this ticket's page) is
-  // fixed, so it is not on the list and is checked here.
-  const PENDING_GUIDE_PLACEHOLDERS = [
-    "/guides/install-boss-man <host-ip>",
-    "/guides/install-on-linux <host-ip>",
-    "/guides/install-on-linux <your user name>",
-    "/guides/install-on-proxmox <host-ip>",
-    "/guides/install-on-proxmox <your user name>",
-    "/guides/install-on-truenas <your pool>",
-    "docs/00-first-time-install.md <host-ip>",
-    "docs/00-first-time-install.md <repo-https-url>",
-    "docs/00-first-time-install.md <repo-ssh-url>",
-    "docs/35-install-from-images.md <host-ip>",
-    "docs/35-install-from-images.md <namespace>",
-    "docs/35-install-from-images.md <your pool>",
-    "docs/35-install-from-images.md <your user name>",
-  ];
-  const named = (problem: string) => {
-    const m = /^(\S+): .*placeholder "([^"]+)"/.exec(problem);
-    return m ? `${m[1]} ${m[2]}` : "";
-  };
+  // BOS-4138: the gate refuses every `<...>` except the RECORDED_PLACEHOLDERS it drops (the old sanctioned ones on main:
+  // `<host-ip>`, `<your user name>`, `<namespace>`, `<repo-…-url>`). Rewriting those is the install-guide tickets' work
+  // (BOS-4137, BOS-4209 and the docs they touch), not the gate's, and the gate drops exactly them so the site stays
+  // publishable while they are fixed. Every other line, page and document is still checked, and the day a guide is fixed its
+  // line can leave RECORDED_PLACEHOLDERS. docs/06 (this ticket's page) is fixed, so it is not on the list and is checked here.
+  const { RECORDED_PLACEHOLDERS, recordedKey } = commandsModule;
+  const pending = (problem: string) => RECORDED_PLACEHOLDERS.includes(recordedKey(problem));
 
   // The real site and repo, so a broken command added to a real guide fails here before it can reach a reviewer or a publish.
   // The network is stubbed from the real content: every address the built site names answers 200, and the release lookup
@@ -163,20 +145,18 @@ describe("the publish gate over the real site, README and install docs", () => {
       if (/\/releases(\?|$)/.test(url)) return { status: 200, ok: true, json: async () => [{ tag_name: "v9.9.9" }] };
       return { status: 200, ok: true };
     }) as unknown as typeof fetch;
-    const problems = (await checkCommands({ dist, repoRoot: root, fetchImpl })).filter((p) => !PENDING_GUIDE_PLACEHOLDERS.includes(named(p)));
+    const problems = await checkCommands({ dist, repoRoot: root, fetchImpl });
     expect(problems, problems.join("\n")).toEqual([]);
-    // Fail-case: the exclusion really bites, so a placeholder on a page not on the list is still refused.
-    const { checkCommandPlaceholders } = await import("../scripts/commands.mjs");
+    // Fail-case: the recorded list is exact, so a placeholder on a page it does not list is still refused.
     const { dist: fixtureDist, repo: fixtureRepo } = fixture({ page: pageWith("Run on the machine", esc("mkdir -p <your pool>/boss-man")) });
-    const again = checkCommandPlaceholders({ dist: fixtureDist, repoRoot: fixtureRepo }).filter((p) => !PENDING_GUIDE_PLACEHOLDERS.includes(named(p)));
-    expect(again.some((p) => p.includes("<your pool>"))).toBe(true);
+    const again = checkCommandPlaceholders({ dist: fixtureDist, repoRoot: fixtureRepo });
+    expect(again.some((p) => p.includes("<your pool>") && !pending(p))).toBe(true);
   });
 
   it("the offline placeholder check bites on real-shaped input (failure case)", async () => {
     // A built page carrying the shape the guides use, with one unsanctioned placeholder: the offline part must fail it, so
     // a command like the one that broke the shell can never reach a publish merely because the network was fine.
     const { dist, repo } = fixture({ page: pageWith("Run on the machine", esc(`${INSTALL} -s -- --dir /data/<volume-id>`)) });
-    const { checkCommandPlaceholders } = await import("../scripts/commands.mjs");
     const problems = checkCommandPlaceholders({ dist, repoRoot: repo });
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("<volume-id>");
