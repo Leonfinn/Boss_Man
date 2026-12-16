@@ -15,8 +15,15 @@
 //      scripts/related-tests-count.mjs: the pages and components it renders, and the helpers in test/ it uses);
 //   2. its text names a changed file of apps/web by file name: styles.css, which the render tests read with readFileSync and so
 //      never import, or a page or fixture read by path;
-//   3. it mounts the whole app (it imports ./real-page, or opens the built app in dist/) and any file under src/ changed: such a
-//      test reaches every page through App.tsx, so a change to any one of them may show in it;
+//   3. it mounts the whole app (it imports ./real-page, or opens the built app in dist/) and a file under src/ changed that it can
+//      show. Pages are loaded lazily (App.tsx: lazyPage(() => import("./pages/X"))) and a route renders one page, so:
+//        - a changed file that only pages use (the page itself, a component, a helper, found by walking the static imports up to
+//          files nothing imports) is shown only by the routes that render those pages (App.tsx's `page === "route"` branches);
+//          the test is affected when a route it opens (page.goto(".../#route/...")) is one of them;
+//        - a test whose route cannot be read (a goto without a literal #route, a route built at run time, no goto at all) is
+//          affected by any such change;
+//        - a changed file the shell also uses (App.tsx itself, a hook or style the App imports, a file nothing imports) is shown by
+//          every route: every whole-app test is affected;
 //   4. it scans the source folder or the repo file list (readdirSync of src, git ls-files): those tests stay in whatever changes;
 //   5. a shared change exports a name that a web file uses (check-quick's rule for shared code, BOS-2334): that file counts as
 //      changed, so rules 1 to 4 apply to it.
@@ -28,7 +35,7 @@
 // (a package name, a path built at run time) and whose text does not name the file.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { relatedTests } from "./related-tests-count.mjs";
+import { IMPORT, relatedTests, resolve } from "./related-tests-count.mjs";
 
 const WEB = "apps/web";
 const BROWSER = /real-page|playwright|chromium/;
@@ -59,6 +66,103 @@ function walk(dir, out) {
 }
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// `const Board = lazyPage(() => import("./pages/Board"), "Board");` in App.tsx: the component and the file its chunk holds.
+const LAZY = /const\s+(\w+)\s*=\s*lazyPage\(\s*\(\)\s*=>\s*import\(\s*["'](\.{1,2}\/[^"']+)["']/g;
+
+/**
+ * What the pages are, read from App.tsx and the static imports of src/: { lazyFiles, routes (page file -> routes that render it),
+ * importers (file -> files that import it statically, tests and App's lazy imports left out) } or null when App.tsx is not
+ * the shape this reads (then every whole-app test is affected by any src change).
+ */
+function pageMap(web, texts) {
+  const appText = texts.get("src/App.tsx");
+  if (!appText) return null;
+  const abs = (rel) => path.join(web, rel);
+  const known = new Set([...texts.keys()].map(abs));
+  const comps = new Map();
+  const lazySpecs = new Set();
+  for (const m of appText.matchAll(LAZY)) {
+    lazySpecs.add(m[2]);
+    const file = resolve(abs("src/App.tsx"), m[2], known);
+    if (file) comps.set(m[1], path.relative(web, file));
+  }
+  if (comps.size === 0) return null;
+  const routes = new Map([...comps.values()].map((f) => [f, new Set()]));
+  // `page === "board" ? (<Board ...` : the route and the lazy components in the JSX up to the next `page ===` (at most 3000 characters).
+  const marks = [...appText.matchAll(/page === "([a-z0-9-]+)"/g)];
+  marks.forEach((m, i) => {
+    const window = appText.slice(m.index, Math.min(m.index + 3000, marks[i + 1]?.index ?? Infinity));
+    for (const c of window.matchAll(/<([A-Z]\w*)/g)) {
+      const file = comps.get(c[1]);
+      if (file) routes.get(file).add(m[1]);
+    }
+  });
+  // A page no route names is the dashboard, the screen of the empty route.
+  for (const set of routes.values()) if (set.size === 0) set.add("dashboard");
+  const importers = new Map();
+  for (const [rel, text] of texts) {
+    if (!rel.startsWith("src/") || TEST.test(rel)) continue;
+    // An import written in a comment (lazy-page.tsx shows `import("./pages/Board")` in its doc) is no import.
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+    for (const m of code.matchAll(IMPORT)) {
+      if (rel === "src/App.tsx" && lazySpecs.has(m[1])) continue;
+      const target = resolve(abs(rel), m[1], known);
+      if (!target) continue;
+      const key = path.relative(web, target);
+      if (key === rel) continue;
+      if (!importers.has(key)) importers.set(key, new Set());
+      importers.get(key).add(rel);
+    }
+  }
+  return { lazyFiles: new Set(comps.values()), routes, importers };
+}
+
+/** The routes whose screens a changed src file shows, or null when the shell shows it too (every route). */
+function routesShowing(map, file) {
+  const via = new Map([[file, null]]); // file -> the file it was reached from, for the explanation
+  const todo = [file];
+  const out = new Set();
+  while (todo.length) {
+    const f = todo.pop();
+    const up = map.importers.get(f);
+    if (map.lazyFiles.has(f)) for (const r of map.routes.get(f)) out.add(r);
+    if (!up || up.size === 0) {
+      if (!map.lazyFiles.has(f)) {
+        // a root that is not a page: App.tsx, an entry file, a file nothing imports
+        if (process.env.WEB_BROWSER_TESTS_EXPLAIN) {
+          const chain = [];
+          for (let x = f; x; x = via.get(x)) chain.push(x);
+          process.stderr.write(`shell: ${file} is imported by the shell: ${chain.reverse().join(" <- ")}\n`);
+        }
+        return null;
+      }
+      continue;
+    }
+    for (const i of up) {
+      if (via.has(i)) continue;
+      via.set(i, f);
+      todo.push(i);
+    }
+  }
+  return out;
+}
+
+/** The routes a whole-app test opens (`page.goto(".../#board/p1")`), or null when they can't be read from its text. */
+function routesOpened(text) {
+  const lines = text.split("\n");
+  const gotos = lines.filter((l) => /\bgoto\(/.test(l));
+  if (gotos.length === 0) return null;
+  const routes = new Set();
+  for (const l of gotos) {
+    const m = l.match(/#\/?([a-z][a-z0-9-]*)/);
+    if (!m) return null;
+    routes.add(m[1]);
+  }
+  // a route set by hand later (location.hash = "#settings/...") counts too
+  for (const l of lines) if (/\bhash\b|location\.|href\s*=/.test(l)) for (const m of l.matchAll(/#\/?([a-z][a-z0-9-]*)/g)) routes.add(m[1]);
+  return routes;
+}
 
 /**
  * `{ all: true, why }` or `{ tests: Map<file relative to apps/web, why> }`. repoRoot is where apps/web lives; sharedNames is
@@ -129,10 +233,33 @@ export function affectedBrowserTests(repoRoot, changed, { sharedNames } = {}) {
     }
   }
 
-  // 3 and 4.
+  // 3. the whole-app tests: which routes show the changed files.
+  let shown = new Set(); // the routes whose screens a changed src file shows; null: the shell shows one, so every route does
+  if (src.length) {
+    const map = pageMap(web, texts);
+    if (!map) shown = null;
+    else {
+      for (const f of src) {
+        const routes = routesShowing(map, f);
+        if (!routes) {
+          shown = null;
+          break;
+        }
+        for (const r of routes) shown.add(r);
+      }
+    }
+  }
+  // 4. and the tests that scan the source folder.
   for (const [rel, text] of texts) {
     if (!isBrowser.has(rel)) continue;
-    if (src.length && (/from\s+["']\.\/real-page["']/.test(text) || /\bdist\b/.test(text))) add(rel, "mounts the whole app and a file under src/ changed");
+    if (src.length && (/from\s+["']\.\/real-page["']/.test(text) || /\bdist\b/.test(text))) {
+      if (shown === null) add(rel, "mounts the whole app and a file the shell shows changed");
+      else {
+        const opened = routesOpened(text);
+        if (opened === null) add(rel, "mounts the whole app, its route is not readable, and a file under src/ changed");
+        else if ([...opened].some((r) => shown.has(r))) add(rel, `opens a route that shows a changed page (${[...opened].filter((r) => shown.has(r)).join(", ")})`);
+      }
+    }
     if (/readdirSync\([^)]*src|git ls-files/.test(text)) add(rel, "scans the source folder or the file list");
   }
   return { tests };
