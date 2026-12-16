@@ -127,8 +127,13 @@ const decode = (html) => html
   .replace(/<[^>]*>/g, "")
   .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 
-// A download link points at a file: an address whose path ends in a file extension, never an HTML or PHP page.
-const isDownload = (url) => /^https?:\/\/[^?#\s]+\/[^?#\s]*\.[a-z0-9]+(?:[?#].*)?$/i.test(url) && !/\.html?(?:[?#]|$)/i.test(url) && !/\.php(?:[?#]|$)/i.test(url);
+// A download link points at a file: an address whose path ends in a file extension, never an HTML or PHP page. GitHub web
+// routes (`/blob/`, `/releases/tag/`) and a purely numeric suffix (`/releases/tag/v0.1.0-beta.5`) are pages, not files: the
+// extension test alone would take `.5` for a file extension and scrape dozens of GitHub HTML pages on every publish, with
+// every weekly release adding more (a 429 hazard). `(?!.*\.[a-z]{2,})` still allows a real file such as `image.tar.gz`.
+const isDownload = (url) => /^https?:\/\/[^?#\s]+\/[^?#\s]*\.[a-z0-9]+(?:[?#].*)?$/i.test(url)
+  && !/\.html?(?:[?#]|$)/i.test(url) && !/\.php(?:[?#]|$)/i.test(url)
+  && !/\/blob\//i.test(url) && !/\/releases\/tag\//i.test(url) && !/[./]\d+(?:[?#]|$)/.test(url);
 
 /** Every download link (an `<a href>` pointing at a file, not a page) on a built page, with its anchor text. */
 export function downloadLinksFromHtml(html) {
@@ -212,6 +217,28 @@ export function curlTarget(line) {
     if (TAKES_VALUE.has(short[1][short[1].length - 1])) rest = skipWord(rest);
   }
   return shellWord(rest);
+}
+
+// The address a copyable line fetches: `curl`'s argument, or the argument of a Windows PowerShell download (`irm URL | iex`,
+// `iwr URL`) or `wget URL` (BOS-4138: the Windows install command `irm https://claude.ai/install.ps1 | iex` is a copyable
+// command too, and was skipped entirely when only `curl` was read). The first such command on the line wins, as `curl` did.
+export function downloadTarget(line) {
+  if (/\bcurl\b/.test(line)) return curlTarget(line);
+  const pwsh = /\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b/i.exec(line);
+  if (pwsh) return shellWord(line.slice(pwsh.index + pwsh[0].length).replace(/^\s+/, ""));
+  const wget = /\bwget\b/.exec(line);
+  if (wget) {
+    // `wget -q -O file URL`: step over the flags (and `-O`/`--output-document`'s value) to the address, like curlTarget.
+    let rest = line.slice(wget.index + wget[0].length).replace(/^\s+/, "");
+    for (let guard = 0; guard < 100 && rest.startsWith("-"); guard++) {
+      const opt = /^--?[\w-]+(?:=[^\s]+)?(?=\s|$)/.exec(rest);
+      if (!opt) break;
+      rest = rest.slice(opt[0].length).replace(/^\s+/, "");
+      if (/^(?:-O|--output-document)$/.test(opt[0])) rest = skipWord(rest);
+    }
+    return shellWord(rest);
+  }
+  return "";
 }
 
 // The first word of `text` as the shell splits it: a `"..."`/`'...'` value is one word (its own spaces and quotes are
@@ -302,7 +329,7 @@ export async function fetchedUrls(command, { latestTag = async () => "", tagVar 
   const tag = lookup ? await latestTag(lookup) : "";
   const out = [];
   for (const line of command.split("\n")) {
-    const target = curlTarget(line).replace(/[.,;]+$/, "");
+    const target = downloadTarget(line).replace(/[.,;]+$/, "");
     if (!target) continue;
     // The tag inside the address may be a `$(...)` lookup or the `$V` set from one on an earlier line of the same block or
     // an earlier block of the page. Anything left with a `$(...)`, a `$VAR` or `<...>` in it is a placeholder the reader
@@ -355,11 +382,16 @@ const timeout = () => AbortSignal.timeout(NETWORK_TIMEOUT_MS);
 
 /**
  * Default latest-release lookup: the first (newest) release the GitHub API answers, skipping drafts, as the guide's curl finds
- * it. No token: the public list. Returns "" when it does not answer.
+ * it. The public list, authenticated with `GITHUB_TOKEN` when it is set (the GitHub Actions republish job shares a runner IP
+ * whose unauthenticated 60-req/hr limit is easily hit, refusing a publish with HTTP 403); no token means the public path.
+ * The token is sent in a header and never logged. Returns "" when it does not answer.
  */
 export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
   try {
-    const res = await fetchImpl(`${apiUrl}?per_page=10`, { headers: { accept: "application/vnd.github+json" }, signal: timeout() });
+    const headers = { accept: "application/vnd.github+json" };
+    const token = process.env.GITHUB_TOKEN;
+    if (token) headers.authorization = `Bearer ${token}`;
+    const res = await fetchImpl(`${apiUrl}?per_page=10`, { headers, signal: timeout() });
     if (!res.ok) return "";
     const list = await res.json();
     const release = (Array.isArray(list) ? list : []).find((r) => r && !r.draft);
@@ -402,8 +434,11 @@ export async function checkPage(page, { blocks, links = [], fetchImpl = fetch, l
     return urlResults.get(key);
   };
   const asking = async (url) => {
-    if (!urlResults.has(url)) urlResults.set(url, await urlProblem(url, { fetchImpl }));
-    return urlResults.get(url);
+    // A `#fragment` names a place inside the page, never a different address: strip it before caching, so the same link with
+    // two anchors is fetched once, not twice.
+    const key = url.replace(/#.*$/, "");
+    if (!urlResults.has(key)) urlResults.set(key, await urlProblem(key, { fetchImpl }));
+    return urlResults.get(key);
   };
   // The tag variable of an earlier block on this page (`V=$(curl ... /releases ...)`), so a later block's `$V` download
   // is the same release. It is the claim the page makes; whether that release has the file is what the check decides.
@@ -520,13 +555,25 @@ export async function checkChangedCommands({ changed, dist, repoRoot = root, top
 export async function checkCommitsWithoutNewPlaceholders({ changed, reportFn } = {}) {
   if (!fileList(changed).length) return [];
   const baseProblems = (await reportFn?.("base"))?.problems ?? [];
-  return ((await reportFn?.("now"))?.problems ?? []).filter((p) => {
+  const nowProblems = (await reportFn?.("now"))?.problems ?? [];
+  const isBuildFailure = (p) => /^the site build failed /.test(p);
+  const isPlaceholder = (p) => /has a placeholder /.test(p);
+  // A build failure is never a placeholder a page "already had": it means the check could not read the tree. It is always
+  // reported. A failed base build (e.g. GATE_BASE missing a file the build reads) leaves nothing to compare against, so no
+  // placeholder can be shown to be old: every placeholder on the now side then counts as new (fail safe), rather than the
+  // failed base silently hiding them.
+  const buildFailures = [...new Set([...baseProblems.filter(isBuildFailure), ...nowProblems.filter(isBuildFailure)])];
+  const baseFailed = baseProblems.some(isBuildFailure);
+  const newProblems = nowProblems.filter((p) => {
+    if (isBuildFailure(p)) return false; // added above, once
     // A dead address is always the branch's to fix. A placeholder is the branch's only if this page did not already have
-    // exactly that refusal on main (BOS-4137/4209 fix main's).
-    if (!/has a placeholder /.test(p)) return true;
+    // exactly that refusal on main (BOS-4137/4209 fix main's). After a failed base build, nothing is known to be old.
+    if (!isPlaceholder(p)) return true;
+    if (baseFailed) return true;
     const page = p.split(":")[0];
     return !baseProblems.some((b) => b.split(":")[0] === page && b === p);
   });
+  return [...buildFailures, ...newProblems];
 }
 
 // The changed paths from `git diff --name-status` lines ("A\tpath", "M\tpath", "R100\told\tnew"), in order. A rename names

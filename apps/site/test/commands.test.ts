@@ -12,6 +12,7 @@ import {
   curlTarget,
   downloadLinksFromHtml,
   downloadLinksFromMarkdown,
+  downloadTarget,
   fetchedUrls,
   gateRoot,
   githubLatestTag,
@@ -100,6 +101,14 @@ describe("reading copyable blocks and download links", () => {
     expect(downloadLinksFromHtml(html)).toEqual([{ url: "https://example.test/x.tar.gz", text: "the file" }]);
     expect(downloadLinksFromMarkdown("[the file](https://example.test/a.zip) [page](https://example.test/p)")).toEqual([{ url: "https://example.test/a.zip", text: "the file" }]);
   });
+
+  it("does not take a GitHub web page as a download (BOS-4138, Dougal round 2)", () => {
+    // `/blob/...md` and `/releases/tag/v0.1.0-beta.5` are pages, not files: `.5` is a version suffix, not an extension.
+    expect(downloadLinksFromMarkdown("[a doc](https://github.com/o/r/blob/main/docs/06-install-truenas.md#step-2) [release](https://github.com/o/r/releases/tag/v0.1.0-beta.5)")).toEqual([]);
+    // A real release file and a double extension are still taken.
+    expect(downloadLinksFromMarkdown("[file](https://github.com/o/r/releases/download/v1.2.3/images.env)")).toEqual([{ url: "https://github.com/o/r/releases/download/v1.2.3/images.env", text: "file" }]);
+    expect(downloadLinksFromMarkdown("[tarball](https://example.test/app-1.2.3.tar.gz)")).toEqual([{ url: "https://example.test/app-1.2.3.tar.gz", text: "tarball" }]);
+  });
 });
 
 describe("reading the address a curl call fetches", () => {
@@ -128,10 +137,49 @@ describe("reading the address a curl call fetches", () => {
   });
 });
 
+describe("reading the address a copyable line fetches (curl, PowerShell, wget)", () => {
+  it("reads a PowerShell irm/iwr/Invoke-RestMethod command, which curlTarget alone skipped", () => {
+    expect(downloadTarget("irm https://claude.ai/install.ps1 | iex")).toBe("https://claude.ai/install.ps1");
+    expect(downloadTarget("iwr https://example.test/a.ps1 | iex")).toBe("https://example.test/a.ps1");
+    expect(downloadTarget("Invoke-RestMethod https://example.test/a.ps1")).toBe("https://example.test/a.ps1");
+    expect(downloadTarget("Invoke-WebRequest -Uri https://example.test/a.ps1")).toBe("-Uri");
+  });
+
+  it("reads a wget command, stepping over its flags and the -O file name", () => {
+    expect(downloadTarget("wget https://example.test/a.sh")).toBe("https://example.test/a.sh");
+    expect(downloadTarget("wget -q -O file https://example.test/a.sh")).toBe("https://example.test/a.sh");
+    expect(downloadTarget("wget --output-document=file https://example.test/a.sh")).toBe("https://example.test/a.sh");
+  });
+
+  it("still prefers curl when the line has one", () => {
+    expect(downloadTarget("curl -fsSL https://example.test/a.sh | bash")).toBe("https://example.test/a.sh");
+  });
+});
+
 describe("resolving the newest release tag", () => {
   it("uses the first release the API answers, skipping a draft", async () => {
     const fetchImpl = (async () => ({ ok: true, status: 200, json: async () => [{ tag_name: "v0", draft: true }, { tag_name: "v1.2.3" }, { tag_name: "v1.2.2" }] })) as unknown as typeof fetch;
     expect(await githubLatestTag(RELEASE, { fetchImpl })).toBe("v1.2.3");
+  });
+
+  it("sends GITHUB_TOKEN when it is set, and no Authorization header when it is not (BOS-4138, Dougal round 2)", async () => {
+    // The GitHub Actions republish job shares a runner IP; an unauthenticated list hits the 60-req/hr limit and 403s a publish.
+    const headersSeen: Record<string, unknown>[] = [];
+    const fetchImpl = (async (_url: string, init?: { headers?: Record<string, unknown> }) => {
+      headersSeen.push(init?.headers ?? {});
+      return { ok: true, status: 200, json: async () => [{ tag_name: "v1.2.3" }] };
+    }) as unknown as typeof fetch;
+    const had = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = "test-token";
+      expect(await githubLatestTag(RELEASE, { fetchImpl })).toBe("v1.2.3");
+      expect(headersSeen[0].authorization).toBe("Bearer test-token");
+      delete process.env.GITHUB_TOKEN;
+      await githubLatestTag(RELEASE, { fetchImpl });
+      expect(headersSeen[1]).not.toHaveProperty("authorization");
+    } finally {
+      if (had === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = had;
+    }
   });
 
   it("finds the release list a command names", () => {
@@ -224,6 +272,28 @@ describe("a page passes only when every command and link works", () => {
     expect(problem).toContain("/");
     expect(problem).toContain("https://example.test/gone.zip");
     expect(problem).toContain("404");
+  });
+
+  it("fails a dead PowerShell irm download (the Windows install command), which was skipped (BOS-4138, Dougal round 2)", async () => {
+    // On the real site `irm https://claude.ai/install.ps1 | iex` is a copyable command; a 404 there must refuse the publish.
+    const { fetchImpl, asked } = network({});
+    const [problem] = await checkPage("/guides/connect-a-claude-account", {
+      blocks: [{ label: "Run in PowerShell", text: "irm https://claude.ai/install.ps1 | iex" }],
+      fetchImpl,
+      latestTag: async () => "",
+    });
+    expect(asked).toContain("https://claude.ai/install.ps1");
+    expect(problem).toContain("/guides/connect-a-claude-account");
+    expect(problem).toContain("https://claude.ai/install.ps1");
+    expect(problem).toContain("404");
+  });
+
+  it("fetches one address once even when a link carries a different #fragment (BOS-4138, Dougal round 2)", async () => {
+    const { fetchImpl, asked } = network({ "https://example.test/a.tar.gz": 200 });
+    const urlResults = new Map();
+    await checkPage("/a", { links: [{ url: "https://example.test/a.tar.gz#one", text: "" }], fetchImpl, urlResults });
+    await checkPage("/b", { links: [{ url: "https://example.test/a.tar.gz#two", text: "" }], fetchImpl, urlResults });
+    expect(asked).toEqual(["https://example.test/a.tar.gz"]);
   });
 
   it("fails with the release named when the release the command picks has no such file", async () => {
@@ -357,5 +427,14 @@ describe("check-quick's branch check: a placeholder the branch ADDED, never one 
     expect(gateRoot("base", "/tmp/gate-base", "/now")).toBe("/tmp/gate-base");
     expect(gateRoot("now", "/tmp/gate-base", "/now")).toBe("/now");
     expect(gateRoot("base", "", "/now")).toBeNull();
+  });
+
+  it("reports a failed base build instead of dropping it and hiding a new placeholder (BOS-4138, Dougal round 2)", async () => {
+    // A base build that failed (e.g. GATE_BASE missing CHANGELOG.md) returns a build-failure problem, never a placeholder: it
+    // must be surfaced, not filtered out with the placeholder comparison, or the check compares against nothing.
+    const buildFail = "the site build failed while checking command placeholders: ENOENT: no such file or directory, open 'CHANGELOG.md'";
+    const problems = await run([buildFail], [at("/guides/x", "<new-one>")]);
+    expect(problems).toContain(buildFail);
+    expect(problems).toContain(at("/guides/x", "<new-one>"));
   });
 });

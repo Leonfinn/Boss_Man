@@ -355,12 +355,18 @@ fi
     gate_base="" gatedir=""
     if gate_base="$(git merge-base "$base" HEAD 2>/dev/null)" && [ -n "$gate_base" ]; then
       gatedir="$(mktemp -d 2>/dev/null)" || gatedir=""
-      # Archive only what the gate reads (the site, its guides and the install docs), not the whole repo, and clean the folder
-      # on failure or if the check is interrupted, so a killed run leaves no temp copy behind.
+      # Archive only what the gate reads (the site, its guides, the install docs and the changelog the build reads), not the
+      # whole repo, and clean the folder on failure or if the check is interrupted, so a killed run leaves no temp copy behind.
+      # The signal traps exit after cleaning (INT 130, TERM/HUP 143), as scripts/squeeze-test.sh does: without the exit a signal
+      # would be swallowed and the rest of check-quick.sh would keep running. EXIT alone does not, so it is separate.
       if [ -n "$gatedir" ]; then
         # shellcheck disable=SC2064  # expand gatedir now: it names this run's own folder
-        trap "rm -rf '$gatedir'" EXIT INT TERM HUP
-        if ! git archive "$gate_base" apps/site docs README.md 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
+        trap "rm -rf '$gatedir'" EXIT
+        # shellcheck disable=SC2064
+        trap "rm -rf '$gatedir'; exit 130" INT
+        # shellcheck disable=SC2064
+        trap "rm -rf '$gatedir'; exit 143" TERM HUP
+        if ! git archive "$gate_base" apps/site docs README.md CHANGELOG.md 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
           rm -rf "$gatedir"; gatedir=""; trap - EXIT INT TERM HUP
         fi
       fi

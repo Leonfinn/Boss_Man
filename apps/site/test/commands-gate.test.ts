@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build } from "../scripts/build.mjs";
 import * as commandsModule from "../scripts/commands.mjs";
-import { checkCommandPlaceholders, checkCommands } from "../scripts/commands.mjs";
+import { checkCommandPlaceholders, checkCommitsWithoutNewPlaceholders, checkCommands } from "../scripts/commands.mjs";
 
 // BOS-4138: the publish gate end to end. These run the real checker over a BUILT site (never the source templates) and over
 // the repo's README and install guides, with a stubbed network, so the same result is had on every machine and no real
@@ -194,4 +195,34 @@ describe("the publish gate over the real site, README and install docs", () => {
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("<volume-id>");
   });
+
+  it("builds the base from the exact archive check-quick.sh exports, so a missing CHANGELOG.md cannot fail it silently (BOS-4138, Dougal round 2)", async () => {
+    // check-quick.sh archives "apps/site docs README.md CHANGELOG.md" at the merge base and builds it. The build reads
+    // CHANGELOG.md from the repo root unconditionally, so without it the base build fails every time and the branch check
+    // compares against nothing. This proves the exact archive set builds a branch check cleanly, and that leaving CHANGELOG.md
+    // out really does break it (so the archive list is not dead weight and a silent base-build failure is caught).
+    const unpack = (dir: string, withChangelog: boolean) => {
+      mkdirSync(dir, { recursive: true });
+      const paths = ["apps/site", "docs", "README.md", ...(withChangelog ? ["CHANGELOG.md"] : [])];
+      const tarFile = path.join(dir, ".archive.tar");
+      // Stream the archive to a file (it can exceed execFileSync's buffer), then unpack it.
+      execFileSync("sh", ["-c", `git archive HEAD "$@" > "$0"`, tarFile, ...paths], { cwd: root, stdio: ["ignore", "ignore", "ignore"] });
+      execFileSync("tar", ["-xf", tarFile, "-C", dir], { stdio: ["ignore", "ignore", "ignore"] });
+    };
+    const changed = "M\tapps/site/src/guides/install-on-linux.md";
+    const good = path.join(tmp, "archive-good");
+    unpack(good, true);
+    const goodProblems = await commandsModule.checkChangedCommands({ changed, repoRoot: good, topRoot: good });
+    expect(goodProblems, goodProblems.join("\n")).not.toEqual(expect.arrayContaining([expect.stringMatching(/^the site build failed /)]));
+    const bad = path.join(tmp, "archive-bad");
+    unpack(bad, false);
+    const badProblems = await commandsModule.checkChangedCommands({ changed, repoRoot: bad, topRoot: bad });
+    expect(badProblems.some((p) => /^the site build failed /.test(p))).toBe(true);
+    // And that base-build failure is surfaced by the branch check, not hidden.
+    const reported = await checkCommitsWithoutNewPlaceholders({
+      changed,
+      reportFn: async (key) => ({ key, problems: key === "base" ? badProblems : await commandsModule.checkChangedCommands({ changed, repoRoot: good, topRoot: good }) }),
+    });
+    expect(reported.some((p) => /^the site build failed /.test(p))).toBe(true);
+  }, 60000);
 });
