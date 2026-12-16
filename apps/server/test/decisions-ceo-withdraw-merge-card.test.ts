@@ -149,7 +149,7 @@ async function insertCiPauseCard(c: C, opts: { companyId?: string; status?: "ope
       options: ["Done, it's applied", "A step failed"],
       recommendedOption: "Done, it's applied",
       tier: "owner",
-      dedupeKey: opts.dedupeKey ?? `owner-todo:ci-token-paused:${companyId}:2026-12-12T10:00:00.000Z`,
+      dedupeKey: opts.dedupeKey ?? `owner-todo:ci-token-paused:${companyId}:${new Date().toISOString()}`,
       context: { type: "owner_todo", ofDecisionId: "system", steps: ["Rotate GIT_CI_TOKEN."], ownerMustDo: true },
     })
     .returning();
