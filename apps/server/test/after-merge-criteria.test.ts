@@ -449,6 +449,19 @@ describe("after-merge criteria", () => {
     expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("pass");
   });
 
+  // BOS-4264: a "none"-mapped option normally records nothing; with the owner's words saying the problem remains it must
+  // still record a fail. The option's map is the only thing that turns an answer into a verdict (BOS-1155), but the words
+  // overrule it, or a "still wrong" on a "can't tell" option would leave the criterion unreported.
+  it("a none-mapped option whose note says it is still wrong records a fail, and the note says why", async () => {
+    const THREE = ["Pass - the screenshot meets the criterion", "Fail - it doesn't", "I can't tell from this screenshot"];
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, THREE);
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: THREE[2], note: "it's still broken, the warning is the same problem as before" })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("fail");
+    expect(recorded.stateNote).toMatch(/own words say the problem is still there/i);
+  });
+
   // BOS-3922: a criterion card from an agent with no owner steps goes to the CEO first (card 23a84405 asked the owner
   // what the CEO could have settled with a reading). Each of these fails on the old routing, which sent it to the owner.
   describe("a criterion card with no owner steps goes to the CEO first (BOS-3922)", () => {

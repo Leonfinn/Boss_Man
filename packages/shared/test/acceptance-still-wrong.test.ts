@@ -21,6 +21,19 @@ describe("saysStillWrong", () => {
     }
   });
 
+  // BOS-4264 review: "still shows" and "no change" read as passes when the owner is saying the card is right.
+  it("does not fire on a pass that uses the same words as a fail", () => {
+    for (const t of ["Pass, no change needed", "No change required", "it still shows the account name correctly", "still has the right figure", "does it still show it? yes it does", "not right now, all fine"]) {
+      expect(saysStillWrong(t), t).toBe(false);
+    }
+  });
+
+  it("still fires when the owner says it is not right, however they word it", () => {
+    for (const t of ["it's still not right", "not right yet", "it doesn't work", "it does not display the figure", "pass, but it still shows $0", "it still shows the account name correctly. The total still shows $0."]) {
+      expect(saysStillWrong(t), t).toBe(true);
+    }
+  });
+
   it("does not fire when the words are negated", () => {
     for (const t of ["It is no longer wrong", "not wrong now", "no longer shows $0", "it is not broken any more", "not broken"]) {
       expect(saysStillWrong(t), t).toBe(false);

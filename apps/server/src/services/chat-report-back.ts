@@ -85,6 +85,13 @@ async function factsOf(db: Db, t: Due): Promise<{ pages: string[]; followUps: st
 
 const outcomeWords = (t: Due) => (t.systemState === "done" ? (t.outcome === "cancelled" ? "was cancelled" : "is done") : `went to ${t.systemState}`);
 
+/**
+ * BOS-4264: the first line of a "finished" message. When the owner's last answer said the problem is still there, the line
+ * leads with that, so the report never reads as if the problem were solved (on BOS-3970 the ticket closed on "it's changed
+ * but still wrong, the account is $0 at the moment" and was then reported as finished).
+ */
+const appliesStillWrong = (outcome: string, said: string) => `${outcome}, but the owner's last answer on this ticket said it is still not right: "${said}".`;
+
 /** BOS-3690: the option that clears a report card. */
 export const REPORT_CARD_ACK = "Got it";
 
@@ -95,20 +102,40 @@ const closeStamp = (t: typeof tickets.$inferSelect) => t.stateChangedAt.toISOStr
  * BOS-4264: the owner's last answer on this ticket, quoted, when it said the problem is still there. The "is done" card
  * then leads with that, so a "finished" message never hides it (on BOS-3970 the owner answered "it's changed but still
  * wrong, the account is $0 at the moment" and the ticket closed and was reported as finished).
+ * Only the owner's OWN answers count, the newest first: a card the CEO settled or a permission judge allowed is not the
+ * owner looking at it. And only the newest one is read (BOS-4264 review): an owner who said "still wrong", then saw the
+ * fix and answered "looks good", must not have the old complaint quoted on their ticket.
+ * "The owner's last answer" is the last card of any kind they answered on this ticket, not only a criterion card: what
+ * they said last is what they think now, whatever the card was about.
+ * A card answered through a second ticket it also blocked (BOS-1591) is read from the context's alsoBlockedTicketIds too.
  */
-async function lastStillWrongAnswer(db: Db, t: typeof tickets.$inferSelect): Promise<string | null> {
+/** Whether the newest card was answered by the owner (not a CEO's settle, nor a permission judge's allow). */
+const answeredByOwner = (context: unknown): boolean => !((context ?? {}) as { settled?: unknown }).settled;
+
+function answerText(context: unknown, answer: string | null): string {
+  const c = (context ?? {}) as { answerNote?: string | null };
+  return [answer ?? "", c.answerNote ?? ""].join(" ").trim();
+}
+
+/** The owner's own words on the newest answered card about these tickets, when those words say the problem remains. */
+async function lastStillWrongAnswer(db: Db, t: typeof tickets.$inferSelect, ticketIds: string[]): Promise<string | null> {
+  const ids = [...new Set(ticketIds)];
   const rows = await db
     .select({ answer: decisions.answer, context: decisions.context })
     .from(decisions)
-    .where(and(eq(decisions.companyId, t.companyId), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), sql`${decisions.context}->>'ticketId' = ${t.id}`))
+    .where(and(eq(decisions.companyId, t.companyId), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), inArray(sql`(${decisions.context}->>'ticketId')`, ids)))
     .orderBy(desc(decisions.answeredAt))
-    .limit(5);
-  for (const r of rows) {
-    const note = ((r.context ?? {}) as { answerNote?: string | null; settled?: { note?: string | null } }).settled?.note ?? ((r.context ?? {}) as { answerNote?: string | null }).answerNote ?? "";
-    const said = [r.answer ?? "", note].join(" ").trim();
-    if (saysStillWrong(said)) return said.replace(/\s+/g, " ").trim().slice(0, 200);
-  }
-  return null;
+    .limit(200);
+  // The newest owner answer that named one of these tickets, or a card that also held one of them (BOS-1591).
+  const about = (context: unknown) => {
+    const c = (context ?? {}) as { ticketId?: string; alsoBlockedTicketIds?: string[] };
+    return !!c.ticketId && ids.includes(c.ticketId) || (c.alsoBlockedTicketIds ?? []).some((id) => ids.includes(id));
+  };
+  // Answers a CEO or judge settled are not the owner's, so they are skipped rather than counted as the last one.
+  const owner = rows.find((r) => about(r.context) && answeredByOwner(r.context));
+  if (!owner) return null;
+  const said = answerText(owner.context, owner.answer);
+  return saysStillWrong(said) ? said.replace(/\s+/g, " ").trim().slice(0, 200) : null;
 }
 
 /**
@@ -129,9 +156,9 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   const f = await factsOf(db, due);
   // BOS-4264: if the owner's last answer said the problem is still there, the "is done" card says so first, so a
   // "finished" message never hides it.
-  const stillWrong = await lastStillWrongAnswer(db, t);
+  const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
   const parts = [
-    `${due.ref} "${t.title}" ${outcomeWords(due)}.${stillWrong ? ` Note: the owner's last answer on this ticket said it is still not right: "${stillWrong}".` : ""}`,
+    `${due.ref} "${t.title}" ${stillWrong ? appliesStillWrong(outcomeWords(due), stillWrong) : `${outcomeWords(due)}.`}`,
     ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []),
     ...(f.followUps.length ? [`Handed on: ${f.followUps.join("; ")}.`] : []),
   ];
@@ -162,7 +189,10 @@ export async function reportBackSection(db: Db, companyId: string, agentId: stri
   const lines: string[] = [];
   for (const t of due) {
     const f = await factsOf(db, t);
-    lines.push(`- ${t.ref} "${t.title}" ${outcomeWords(t)} (${clock(t.stateChangedAt)}).${t.stateNote ? ` Its note: ${t.stateNote.slice(0, 600)}` : ""}${f.pages.length ? ` Pages it wrote: ${f.pages.join(", ")}.` : ""}${f.followUps.length ? ` Follow-ups opened: ${f.followUps.join("; ")}.` : ""} Link: #/tickets/${t.id}`);
+    const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
+    lines.push(
+      `- ${t.ref} "${t.title}" ${outcomeWords(t)} (${clock(t.stateChangedAt)}).${stillWrong ? ` The owner's last answer on it said it is still not right: "${stillWrong}", so say that plainly, not that it is finished.` : ""}${t.stateNote ? ` Its note: ${t.stateNote.slice(0, 600)}` : ""}${f.pages.length ? ` Pages it wrote: ${f.pages.join(", ")}.` : ""}${f.followUps.length ? ` Follow-ups opened: ${f.followUps.join("; ")}.` : ""} Link: #/tickets/${t.id}`,
+    );
   }
   return [
     "",
@@ -190,7 +220,14 @@ export async function settleReports(db: Db, companyId: string, agentId: string, 
     const cleared = await db.update(tickets).set({ chatReportDueAt: null }).where(and(eq(tickets.id, t.id), eq(tickets.chatReportDueAt, t.chatReportDueAt!))).returning({ id: tickets.id });
     if (!cleared.length || replies.some((r) => named.test(r.text))) continue;
     const f = await factsOf(db, t);
-    const parts = [`${t.ref} "${t.title}" ${outcomeWords(t)} at ${clock(t.stateChangedAt)}.`, ...(f.pages.length ? [`Pages: ${f.pages.join(", ")}.`] : []), ...(f.followUps.length ? [`Follow-ups: ${f.followUps.join("; ")}.`] : []), `Open it: #/tickets/${t.id}`];
+    // BOS-4264: the line Boss Man posts itself says so too when the owner's last answer said the problem remains.
+    const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
+    const parts = [
+      `${t.ref} "${t.title}" ${stillWrong ? appliesStillWrong(`${outcomeWords(t)} at ${clock(t.stateChangedAt)}`, stillWrong) : `${outcomeWords(t)} at ${clock(t.stateChangedAt)}.`}`,
+      ...(f.pages.length ? [`Pages: ${f.pages.join(", ")}.`] : []),
+      ...(f.followUps.length ? [`Follow-ups: ${f.followUps.join("; ")}.`] : []),
+      `Open it: #/tickets/${t.id}`,
+    ];
     await db.insert(ownerChatMessages).values({ companyId, agentId, role: "system", text: `Boss Man: ${parts.join(" ")}`, runId });
     posted++;
   }
