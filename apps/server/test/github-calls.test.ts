@@ -10,7 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, githubCallCounts } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
-import { rerunFailedJobsWith, withActionsToken } from "../src/services/ci-publish.js";
+import { rerunFailedJobsWith, rerunRunWith, withActionsToken } from "../src/services/ci-publish.js";
 import {
   classifyGitPushError,
   classifyGithubHttpResult,
@@ -88,8 +88,12 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
         return auth.includes(ciTok) ? jsonRes({}, 201) : jsonRes({ message: "forbidden" }, 403);
       }
       if (url.includes("/actions/runs/99/rerun") && method === "POST") {
-        // Second account refused -> fallback to GIT_TOKEN succeeds.
-        return auth.includes(ciTok) ? jsonRes({ message: "suspended" }, 403) : jsonRes({}, 201);
+        // Second account lacks permission -> fallback to GIT_TOKEN succeeds.
+        return auth.includes(ciTok) ? jsonRes({ message: "Resource not accessible by personal access token" }, 403) : jsonRes({}, 201);
+      }
+      if (url.includes("/actions/runs/100/rerun") && method === "POST") {
+        // BOS-4238: suspended second account pauses and never falls back to GIT_TOKEN.
+        return auth.includes(ciTok) ? jsonRes({ message: "Your account is suspended" }, 403) : jsonRes({}, 201);
       }
       if (url.includes("/actions/runs?head_sha=deadbeef")) {
         return jsonRes({ workflow_runs: [{ id: 501, head_sha: "deadbeef", status: "in_progress" }] }, 200);
@@ -131,13 +135,22 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
     await hosts.jobAnnotations(cfg, mainTok, 77); // 1 refused (GIT_TOKEN) + 1 ok (anonymous)
     await hosts.workflowRuns(cfg, mainTok, "main").catch(() => undefined); // 1 rate_limited (GIT_TOKEN)
 
-    // 2. Re-run (GIT_CI_TOKEN ok; and GIT_CI_TOKEN refused -> GIT_TOKEN ok)
+    // 2. Re-run (GIT_CI_TOKEN ok; GIT_CI_TOKEN permission refused -> GIT_TOKEN ok; GIT_CI_TOKEN suspended -> paused with no GIT_TOKEN call)
     const target = { cfg, token: mainTok, actionsToken: ciTok };
     await rerunFailedJobsWith(hosts, target, 42); // 1 rerun ok (GIT_CI_TOKEN)
-    await withActionsToken(target, (t, tokenName) => hosts.rerunRun({ ...cfg, tokenName }, t, 99), Boolean); // 1 rerun refused (GIT_CI_TOKEN) + 1 rerun ok (GIT_TOKEN)
+    const fallbackRerun = await rerunRunWith(hosts, target, 99); // 1 rerun refused (GIT_CI_TOKEN) + 1 rerun ok (GIT_TOKEN)
+    expect(fallbackRerun.ok).toBe(true);
+    const pausedRerun = await rerunRunWith(hosts, target, 100); // 1 rerun refused (GIT_CI_TOKEN), paused -> no GIT_TOKEN call
+    expect(pausedRerun.ok).toBe(false);
+    expect(!pausedRerun.ok && pausedRerun.paused).toBe(true);
 
     // 3. Cancel (reads runs with GIT_CI_TOKEN, then cancels run 501 with GIT_CI_TOKEN)
-    await withActionsToken(target, (t, tokenName) => hosts.cancelRuns({ ...cfg, tokenName }, t, "deadbeef"), (r) => r.still === 0);
+    await withActionsToken(
+      target,
+      (t, tokenName) => hosts.cancelRuns({ ...cfg, tokenName }, t, "deadbeef"),
+      (r) => r.still === 0,
+      (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null),
+    );
 
     // 4. Branch delete (GIT_TOKEN ok)
     await hosts.deleteCiBranch(cfg, mainTok, "bossman-ci/ticket-1");
@@ -172,7 +185,7 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
     expect(find("2026-12-12T10:00:00.000Z", "anonymous", "read", "ok")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_TOKEN", "read", "rate_limited")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_CI_TOKEN", "rerun", "ok")).toBe(1);
-    expect(find("2026-12-12T10:00:00.000Z", "GIT_CI_TOKEN", "rerun", "refused")).toBe(1);
+    expect(find("2026-12-12T10:00:00.000Z", "GIT_CI_TOKEN", "rerun", "refused")).toBe(2);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_TOKEN", "rerun", "ok")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_CI_TOKEN", "read", "ok")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_CI_TOKEN", "cancel", "ok")).toBe(1);
