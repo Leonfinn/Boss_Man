@@ -4,8 +4,8 @@
 //
 // The engines are Playwright's own. This machine's Chromium is tried first, as before, because the runner image and
 // GitHub's runner ship one; Playwright's WebKit is its own build, pinned with the playwright package. A missing browser
-// skips on a developer's machine and fails at the merge gate and on GitHub CI (BOSSMAN_REQUIRE_BROWSER), as before, so
-// a green run there always drove a real page.
+// skips on a developer's machine (and on GitHub's "check" job before this branch's ci.yml is on main) and fails at the
+// merge gate and when BOSSMAN_REQUIRE_BROWSER is set, so a green gate run always drove a real page.
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -40,9 +40,18 @@ const CHROMIUM_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-cra
 // only its registry knows where to find. WebKit has no system build Playwright can drive, so only its own is tried.
 const CHROMIUM_PATHS: (string | undefined)[] = ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", undefined];
 
-// A missing browser: skip on a developer's machine, but never at the merge gate, on GitHub CI, or when
-// BOSSMAN_REQUIRE_BROWSER is set — there a missing browser fails the check, so a green run always measured the pages.
-export const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER || process.env.CI);
+// A missing browser: skip on a developer's machine, but never at the merge gate or when BOSSMAN_REQUIRE_BROWSER is
+// set, so a green gate run always measured the pages.
+//
+// `CI` on its own is NOT strict (BOS-4146). GitHub's own "check" job before review runs the checkouts' workflows from
+// main (BOS-2300), so a branch's ci.yml that installs WebKit has not run yet; on main that job ships Chromium only, and
+// requiring WebKit there failed every branch that touched the site tests. The merge gate runs on the runner image, which
+// has WebKit at /ms-playwright, so it carries BOSSMAN_MERGE_CHECK and stays strict. Once this branch's ci.yml is on main,
+// its "check" job installs WebKit and asserts it launches before the tests, so the WebKit cases run there too.
+export function isStrict(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.BOSSMAN_MERGE_CHECK || env.BOSSMAN_REQUIRE_BROWSER);
+}
+export const strict = isStrict(process.env);
 
 type Launcher = { launch: (opts?: { executablePath?: string; args?: string[] }) => Promise<Browser> };
 
@@ -103,9 +112,9 @@ export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number
 /**
  * Declares a describe whose every case runs in Chromium and then in WebKit: `describeInBrowsers("…", (browserTest) =>
  * browserTest("…", async (browser) => { … }))`. The case's name is prefixed with the engine ("Chromium: …"), so the
- * test report names the engine that failed. Each case first makes sure its engine can start: a missing browser skips on
- * a developer's machine and fails at the merge gate and on GitHub CI, and the first case in the group fails with the
- * reason, so a green run always drove the engine's real pages.
+ * test report names the engine that failed. Each case first makes sure its engine can start: a missing browser skips
+ * except at the merge gate and when BOSSMAN_REQUIRE_BROWSER is set (strict), where it fails with the reason, so a green
+ * gate run always drove the engine's real pages.
  */
 export function describeInBrowsers(name: string, body: (browserTest: BrowserTest) => void) {
   describeInEach(["chromium", "webkit"], name, body);
@@ -138,9 +147,10 @@ function describeInEach(engineNames: ("chromium" | "webkit")[], name: string, bo
         it(
           `${label(engineName)}: ${caseName}`,
           async (ctx) => {
-            // A missing browser fails at the merge gate and on GitHub CI (strict), so a green run there always drove a
-            // real page; on a developer's machine a missing browser SKIPS every case in the group (never passes it as
-            // if it had run), so the report truthfully shows the engine did not render anything here.
+            // A missing browser fails at the merge gate and when BOSSMAN_REQUIRE_BROWSER is set (strict), so a green run
+            // there always drove a real page; everywhere else (a developer's machine, GitHub's "check" job before this
+            // branch's ci.yml is on main) a missing browser SKIPS every case in the group, never passes it as if it had
+            // run, so the report truthfully shows the engine did not render anything here.
             if (!started?.browser) {
               if (!strict) {
                 ctx.skip();
