@@ -102,7 +102,7 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4255: no call was made: this target never writes with the owner's token and has no second account's token. */ skipped?: true };
 /** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
 export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
 /**

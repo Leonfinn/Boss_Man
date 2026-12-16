@@ -92,7 +92,8 @@ import { holdView } from "./services/review-holds.js";
 import { returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
-import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
+import { ciPreflightService, homeCompanyOnly, preflightTarget, type PreflightHoldState } from "./services/ci-preflight.js";
+import { ciPauseGate } from "./services/ci-token-pause.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
@@ -1743,13 +1744,15 @@ export async function buildApp(opts: AppOptions) {
       // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
       // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
       if (!runner || !runners.can(runner.id, "ci-publish") || !runners.can(runner.id, "ci-publish-scan")) return null;
-      const token = (await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request")).GIT_TOKEN;
+      const env = await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request");
+      const token = env.GIT_TOKEN;
       if (!token) return null;
       const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
       const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
         runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, MERGE_WAIT_MS);
       return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token },
+        // BOS-4255: re-runs here use the second account's token alone (GIT_CI_TOKEN), with the merge's pause, never the owner's GIT_TOKEN.
+        target: preflightTarget({ kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, { token, ...(env.GIT_CI_TOKEN ? { ciToken: env.GIT_CI_TOKEN } : {}) }, ciPauseGate(db, t.companyId)),
         prepare: () => merge("prepare"),
         publish: async (commit, needsMainWorkflows) => {
           // Read again at send time: the runner may have reconnected without the feature since the context was built.
