@@ -35,8 +35,9 @@ export type CompanyNeeds = Record<string, { agents: number; checks: boolean }>;
  * plus the background slots (agentsAtOnce), but never more than the company's unpaused agents (one run each at a time).
  * Checks: checksRunHere for that company. Only companies that have a runner slug are listed. Before this every runner was sized
  * from the one instance-wide number, so a company with 3 agents was given Boss Man Co's 25 GB (8 Dec 2026 outage).
+ * BOS-4348: a check worker no longer clears `checks` (see checksRunHere): the runner takes checks beside it.
  */
-export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[]): Promise<CompanyNeeds> {
+export async function readCompanyNeeds(db: Db, defaults: RunLimits): Promise<CompanyNeeds> {
   const l = await readRunLimits(db, defaults);
   const cap = Math.min(l.company, l.instance);
   const slugRows = await db.select({ key: settings.key, value: settings.value }).from(settings).where(like(settings.key, `${RUNNER_SLUG_KEY}%`));
@@ -47,7 +48,7 @@ export async function readCompanyNeeds(db: Db, defaults: RunLimits, workers: { c
     const companyId = r.key.slice(RUNNER_SLUG_KEY.length);
     // Infra review: a stale or odd slug setting is skipped, so the launcher never refuses the whole list (400) for one row.
     if (typeof r.value !== "string" || !LAUNCHER_SLUG.test(r.value)) continue;
-    const checks = withRepo.has(companyId) && !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === companyId));
+    const checks = withRepo.has(companyId);
     // Each agent has at most one run going, background ones included, so the unpaused agents bound the whole number.
     out[r.value] = { agents: Math.min(cap + l.background, counts.get(companyId) ?? 0, MAX_LAUNCHER_AGENTS), checks };
   }
@@ -185,12 +186,16 @@ function capacityLine(lc: LauncherChecks, checksHere: boolean): string | null {
 
 /**
  * BOS-2802: whether checks run on this machine's runner: some project (of this company, or of any when `companyId` is left out)
- * has a git repo, and no check worker is set up to take all of that company's checks (enabled, takes merges and quick checks).
- * A knowledge-work company has no repo, so it never has a check to run.
+ * has a git repo. A knowledge-work company has no repo, so it never has a check to run.
+ *
+ * BOS-4348: a check worker does not take a company's checks away from its runner. The dispatcher (check-dispatcher.ts pump)
+ * offers queued jobs to the company runner whenever it is connected, beside every worker, so the runner needs its check memory
+ * either way. Counting a worker that takes both kinds as "checks don't run here" sized Boss Man Co's runner at 2 GB + 1 GB an agent
+ * (13 GB) while it ran three full checks at once, and about 10 runs were stopped for memory on 16 Dec 2026.
  */
-export async function checksRunHere(db: Db, workers: { companies: { id: string }[]; enabled: boolean; takes: string }[], companyId?: string): Promise<boolean> {
+export async function checksRunHere(db: Db, companyId?: string): Promise<boolean> {
   const rows = await db.selectDistinct({ companyId: projects.companyId }).from(projects).where(and(isNotNull(projects.repoUrl), companyId ? eq(projects.companyId, companyId) : undefined));
-  return rows.some((r) => !workers.some((w) => w.enabled && w.takes === "both" && w.companies.some((c) => c.id === r.companyId)));
+  return rows.length > 0;
 }
 
 /** BOS-4032: where the leader keeps the launcher's last memory budget, for the alert's closer and server status. */
