@@ -19,7 +19,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
-import { settledCardView, settledCardWake } from "./settled-card-wakes.js";
+import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
@@ -2504,11 +2504,12 @@ export function schedulerService(
         }
         // BOS-3558: a CEO card wake whose cards were all answered since it was queued would only start a run that is told
         // "That decision has already been answered". dropSettledCardWakes() does this when the answer is recorded; this
-        // covers a card closed some other way and a wake queued just after the answer.
+        // covers a card closed some other way and a wake queued just after the answer. BOS-4124: the same for a fault wake
+        // (the fixer's or the CEO's) whose fault card was withdrawn or answered while the wake waited.
         const settledCard = await settledCardWake(db, w);
         if (settledCard) {
           await db.update(wakes).set({ status: "dropped", statusReason: settledCard }).where(eq(wakes.id, w.id));
-          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake for the CEO: ${settledCard}`, at: now() });
+          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: droppedCardWakeSummary(w.reason, settledCard), at: now() });
           result.dropped++;
           continue;
         }
