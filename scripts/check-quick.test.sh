@@ -26,6 +26,8 @@ if [ -n "${FAIL_ONCE:-}" ] && [[ "$*" == *install* ]] && [ ! -e "$FAIL_ONCE" ]; 
 if [ -n "${FAIL_ON:-}" ] && [[ "$*" == *"$FAIL_ON"* ]]; then echo "${FAIL_MSG:-boom}"; exit 1; fi
 # SLOW_ON=<text> (BOS-2219): a matching call prints two finished vitest files, then stays running until check-quick's output
 # ($SLOW_OUT) shows a progress line, so the line is proven to appear while the step still runs. No line in 30 s (SLOW_TRIES tenths): it fails.
+# SUMMARY_ON=<text> (BOS-4296): a matching call prints vitest's closing summary lines (with colour codes), so the file count is proven to be read from it.
+if [ -n "${SUMMARY_ON:-}" ] && [[ "$*" == *"$SUMMARY_ON"* ]]; then printf ' ✓ test/a.test.ts (2 tests) 5ms\n\033[2m      Test Files \033[22m \033[1m\033[32m3 passed\033[39m\033[22m | 1 skipped\033[90m (4)\033[39m\n      Tests  7 passed (7)\n'; exit 0; fi
 if [ -n "${SLOW_ON:-}" ] && [[ "$*" == *"$SLOW_ON"* ]]; then
   printf ' ✓ test/a.test.ts (2 tests) 5ms\n ✓ test/b.test.ts (1 test) 3ms\n'
   for _ in $(seq "${SLOW_TRIES:-300}"); do grep -qF "still running (2 test files done)" "$SLOW_OUT" 2>/dev/null && exit 0; sleep 0.1; done
@@ -104,6 +106,12 @@ grep -qE "^      tests related to @boss-man/web changes: [0-9]+s, still running 
 [ "$(grep -n 'web changes: .*still running' "$t/out" | head -n 1 | cut -d: -f1)" -lt "$(grep -n 'PASS  tests related to @boss-man/web' "$t/out" | cut -d: -f1)" ] || fail "progress before the PASS line: $(cat "$t/out")"
 run 1 "a quiet step that never prints progress fails the stub" env SLOW_ON="vitest related" SLOW_OUT="$t/out" CHECK_QUICK_PROGRESS_SECONDS=600 SLOW_TRIES=30
 grep -q "no progress line while the step ran" "$t/out" || fail "stub must fail without a progress line: $(cat "$t/out")"
+# BOS-4296: a vitest step prints its test-file total (vitest's own, here 4 with 1 skipped) in its own line just before PASS, for the
+# runner's stage record; a step that ran no vitest (the merge step, typecheck) prints none.
+run 0 "a vitest step names how many test files it ran" env SUMMARY_ON="vitest related"
+grep -qxF "check-quick: test files 4" "$t/out" || fail "test files line: $(cat "$t/out")"
+[ "$(grep -c '^check-quick: test files' "$t/out")" -eq 1 ] || fail "only the vitest step names a file count: $(cat "$t/out")"
+[ "$(grep -n '^check-quick: test files 4$' "$t/out" | cut -d: -f1)" -eq "$(( $(grep -n 'PASS  tests related to @boss-man/web' "$t/out" | cut -d: -f1) - 1 ))" ] || fail "file count must be the line just before PASS: $(cat "$t/out")"
 run 1 "screen inventory guard fails" env FAIL_ON=screen-inventory.test
 grep -q "^FAIL  guard: screen inventory" "$t/out" || fail "guard FAIL line: $(cat "$t/out")"
 grep -qF "screen-inventory.txt is out of date" "$t/out" || fail "guard hint names the file: $(cat "$t/out")"
