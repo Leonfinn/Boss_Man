@@ -29,10 +29,13 @@ const refOf = (prefix: string | null, n: number | null) => (prefix && n !== null
  * the assignee and the date stays only the deadline. Returns what was linked, as plain lines for the reply. `link` is the
  * caller's own ticket-link writer; one it refuses (a cycle, a review task) is skipped, never fatal.
  */
-export async function linkParkedWaits(db: Db, input: { companyId: string; ticketId: string; agentId: string | null; text: string; link: (blockerTicketId: string) => Promise<unknown>; now?: () => Date }): Promise<string[]> {
+export type ParkLinks = { lines: string[]; ticketIds: string[]; cardIds: string[] };
+
+export async function linkParkedWaits(db: Db, input: { companyId: string; ticketId: string; agentId: string | null; text: string; link: (blockerTicketId: string) => Promise<unknown>; now?: () => Date }): Promise<ParkLinks> {
   const [own] = await db.select({ number: tickets.number, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, input.ticketId));
-  if (!own) return [];
-  const lines: string[] = [];
+  const made: ParkLinks = { lines: [], ticketIds: [], cardIds: [] };
+  if (!own) return made;
+  const lines = made.lines;
   const numbers = namedTicketNumbers(input.text, own.prefix, own.number).slice(0, PARK_LINK_MAX);
   if (numbers.length) {
     const named = await db
@@ -44,6 +47,7 @@ export async function linkParkedWaits(db: Db, input: { companyId: string; ticket
       if (b.id === input.ticketId || linked.has(b.id) || ticketBlockerFinished({ ticketState: b.state, mergeCommit: b.mergeCommit, until: "merged" })) continue;
       try {
         await input.link(b.id);
+        made.ticketIds.push(b.id);
         lines.push(`Linked: it now waits on ${refOf(own.prefix, b.number)} until merged, because your note names it. The date is only the deadline; remove the link with update_ticket waitsOn remove if it is not what holds this ticket.`);
       } catch {
         // A link the writer refuses (a cycle, a review task) is not made; the note still stands as written.
@@ -60,13 +64,20 @@ export async function linkParkedWaits(db: Db, input: { companyId: string; ticket
       if (have.has(c.id)) continue;
       try {
         await addTicketDependency(db, { companyId: input.companyId, blockedTicketId: input.ticketId, blockerDecisionId: c.id, actor: { type: "agent", agentId: input.agentId }, now: input.now });
+        made.cardIds.push(c.id);
         lines.push(`Linked: it now waits on the open card ${c.id}, so answering it wakes you. The date is only the deadline.`);
       } catch {
         // As above: a refused link is skipped.
       }
     }
   }
-  return lines;
+  return made;
+}
+
+/** Takes back the links linkParkedWaits made (and only those), when the move they were made for is refused. */
+export async function undoParkedLinks(db: Db, ticketId: string, made: Pick<ParkLinks, "ticketIds" | "cardIds">): Promise<void> {
+  if (made.ticketIds.length) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerTicketId, made.ticketIds)));
+  if (made.cardIds.length) await db.delete(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), inArray(ticketDependencies.blockerDecisionId, made.cardIds)));
 }
 
 export type ParkedTicket = { id: string; parkedAt: Date; text: string };
@@ -110,8 +121,9 @@ export async function endedWaitsByTicket(db: Db, companyId: string, parked: Park
       const at = merged ? (b.mergedAt ?? b.stateChangedAt) : b.stateChangedAt;
       if (at.getTime() > p.parkedAt.getTime()) what.push(`${refOf(prefix, n)} has ${done ? "been marked done" : "merged"}`);
     }
-    const linkedCards = new Set(links.filter((l) => l.blocked === p.id && l.card).map((l) => l.card));
-    const answered = cards.filter((c) => c.ticketId === p.id && !linkedCards.has(c.id) && c.answeredAt && c.answeredAt.getTime() > p.parkedAt.getTime());
+    // A linked card's row is deleted when it is answered, so an answered card here is never a linked one still held; the answer
+    // wake went to the assignee, and the rule skips a ticket with a queued or running wake (watchdog-rules `scheduled`).
+    const answered = cards.filter((c) => c.ticketId === p.id && c.answeredAt && c.answeredAt.getTime() > p.parkedAt.getTime());
     if (answered.length) what.push(answered.length === 1 ? "a question card on it was answered" : `${answered.length} question cards on it were answered`);
     if (what.length) out.set(p.id, what.join("; ").slice(0, 300));
   }

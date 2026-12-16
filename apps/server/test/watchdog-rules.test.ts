@@ -213,6 +213,8 @@ describe("watchdog rules (BOS-58)", () => {
       expect(rules([parked({ waitEnded: ended, assigneeAgentId: null })]), `${state}, no assignee`).toEqual([]);
       expect(rules([parked({ waitEnded: ended, withOwner: true })]), `${state}, with owner`).toEqual([]);
       expect(rules([parked({ waitEnded: ended })], [run({ startedAt: ago(5), endedAt: null })]), `${state}, run live`).toEqual([]);
+      // A wake already queued for its assignee (the card's own answer wake) is the wake: no second one (review of BOS-4304).
+      expect(rules([parked({ waitEnded: ended, scheduled: true })]), `${state}, wake queued`).toEqual([]);
       // Something still holds it (an open link or card): that hold is judged on its own.
       expect(rules([parked({ waitEnded: ended })], [], [{ blockedTicketId: "t1", kind: "ticket", holderTicketId: "other", resolved: false }]), `${state}, open hold`).toEqual([]);
       // A date that has passed is blocked_until_passed's (Blocked) and nobody's (Backlog), never this rule's.

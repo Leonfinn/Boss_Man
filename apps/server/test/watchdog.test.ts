@@ -1801,6 +1801,17 @@ describe("Boss Man takes the fixed step itself (BOS-3448)", () => {
     expect(w!.note).toContain("a question card on it was answered");
   });
 
+  it("wait_already_ended: a card answered while the assignee's answer wake is still queued gets no second wake", async () => {
+    await ctx.switchOn({ fixedSteps: true });
+    const parked = await ctx.ticket({ title: "Parked on a linked card", systemState: "blocked", stateChangedAt: ctx.ago(600), blockedUntil: new Date(ctx.now().getTime() + 24 * H), blockedUntilReason: "Waiting for the owner's reply" });
+    await ctx.db.insert(decisions).values({ companyId: ctx.companyId, kind: "question", question: "Which host?", options: ["A", "B"], recommendedOption: "A", status: "answered", answer: "A", answeredAt: ctx.ago(20), createdAt: ctx.ago(700), context: { type: "question", ticketId: parked.id } });
+    // The answer wake the card sent (decisions.ts) is queued: the assignee has not picked it up yet.
+    await ctx.db.insert(wakes).values({ companyId: ctx.companyId, agentId: ctx.dev.id, ticketId: parked.id, reason: "decision answered", status: "queued", priority: 2, causationDepth: 0 });
+    await ctx.watchdog.run();
+    expect(await rewakes(ctx.dev.id)).toHaveLength(0);
+    expect((await ctx.db.select().from(watchdogFlags).where(eq(watchdogFlags.ticketId, parked.id))).map((f) => f.rule)).not.toContain("wait_already_ended");
+  });
+
   it("owner_decision_waiting: nothing for anyone but the owner's one reminder", async () => {
     await ctx.switchOn({ fixedSteps: true });
     const t = await ctx.ticket({ title: "Penpot export", systemState: "blocked", stateChangedAt: ctx.ago(600) });

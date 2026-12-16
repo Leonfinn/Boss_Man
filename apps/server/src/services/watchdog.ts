@@ -558,13 +558,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     }
     // BOS-4304: tickets parked until a date still ahead whose words name a ticket or card that has since ended and that nothing links.
     // One that something still holds (an open link or card) is that hold's to judge, so it is left out.
-    const stillHeld = new Set(holds.filter((h) => !h.resolved).map((h) => h.blockedTicketId));
     const parkedAt = (r: (typeof rows)[number]) => Math.max(r.stateChangedAt.getTime(), r.stateNoteAt?.getTime() ?? 0);
     const waitEnded = await endedWaitsByTicket(
       db,
       companyId,
       rows
-        .filter((r) => (r.systemState === "blocked" || r.systemState === "backlog") && r.blockedUntil && r.blockedUntil.getTime() > now().getTime() && !stillHeld.has(r.id))
+        .filter((r) => (r.systemState === "blocked" || r.systemState === "backlog") && r.blockedUntil && r.blockedUntil.getTime() > now().getTime() && !openHeld.has(r.id))
         .map((r) => ({ id: r.id, parkedAt: new Date(parkedAt(r)), text: `${r.blockedUntilReason ?? ""}\n${r.stateNote ?? ""}` })),
     );
     const snapTickets: SnapTicket[] = rows.map((r) => ({

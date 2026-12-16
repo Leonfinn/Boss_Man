@@ -150,7 +150,8 @@ export function evaluate(snap: Snapshot, s: WatchdogSettings, now: Date): Trip[]
 
     // BOS-4304: parked until a date still ahead, but what the reason or note names has already ended (a ticket merged or done,
     // a card answered): the assignee is woken with what ended, not when the date passes. Nothing links it, or the release notice has it.
-    if ((x.state === "blocked" || x.state === "backlog") && x.waitEnded && x.assigneeAgentId && x.blockedUntil && x.blockedUntil.getTime() > t) {
+    // A queued wake for the assignee on this ticket (the card's own answer wake, say) is that wake already: no second one.
+    if ((x.state === "blocked" || x.state === "backlog") && x.waitEnded && !x.scheduled && x.assigneeAgentId && x.blockedUntil && x.blockedUntil.getTime() > t) {
       add("wait_already_ended", { ended: x.waitEnded, blockedUntil: x.blockedUntil.toISOString(), idleMs: t - since });
       continue;
     }

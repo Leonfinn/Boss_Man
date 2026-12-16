@@ -29,6 +29,7 @@ async function setup() {
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json();
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
+  const colleague = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Colleague" })).json();
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
   const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, company.id));
   const ticket = async (fields: Record<string, unknown> = {}) => (await req("POST", `/api/projects/${project.id}/tickets`, { title: `Work ${randomUUID().slice(0, 4)}`, assigneeAgentId: worker.id, ...fields })).json() as { id: string };
@@ -49,7 +50,7 @@ async function setup() {
   const park = async (c: Client, ticketId: string, state: "blocked" | "backlog", extra: Record<string, unknown>) =>
     textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId, state, ...extra } }));
   const answer = (id: string, text: string) => req("POST", `/api/decisions/${id}/answer`, { answer: text });
-  return { db, company, worker, ticket, put, row, refOf, links, mcp, park, answer };
+  return { db, company, worker, colleague, ticket, put, row, refOf, links, mcp, park, answer };
 }
 
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
@@ -115,6 +116,39 @@ describe("a date park links what its note names (BOS-4304)", () => {
     const woken = await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id));
     expect(woken.map((w) => w.agentId)).toContain(c.worker.id);
     expect((await c.row(t.id)).blockedUntil!.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it("answering a linked card raised by Boss Man or by a colleague wakes the assignee once, on the parked ticket", async () => {
+    // Review of BOS-4304: the wake used to go only to the raiser, so a card Boss Man or someone else raised woke nobody.
+    for (const raisedBy of [null, undefined] as const) {
+      const c = await setup();
+      const t = await c.ticket();
+      await c.put(t.id, { systemState: "in_progress" });
+      const [card] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which host?", options: ["A", "B"], recommendedOption: "A", raisedByAgentId: raisedBy === null ? null : c.colleague.id, context: { type: "question", ticketId: t.id } }).returning();
+      expect(await c.park(await c.mcp(c.worker.id), t.id, "blocked", { summary: "Parked.", blocked_until: inDays(2), blocked_reason: "Waiting for the owner's answer" })).toContain("Linked:");
+      await c.db.delete(wakes).where(eq(wakes.ticketId, t.id));
+      expect((await c.answer(card!.id, "A")).statusCode).toBe(200);
+      const woken = (await c.db.select().from(wakes).where(eq(wakes.ticketId, t.id))).filter((w) => w.agentId === c.worker.id && w.reason === "decision answered");
+      // (A card Boss Man raised also gets its own "checking an old card" re-check when the ticket is parked; that is not the answer wake.)
+      expect(woken.map((w) => w.reason), raisedBy === null ? "raised by Boss Man" : "raised by a colleague").toEqual(["decision answered"]);
+      expect((await c.row(t.id)).blockedUntil!.getTime()).toBeGreaterThan(Date.now());
+      await ctx?.close();
+      ctx = undefined;
+    }
+  });
+
+  it("a park the move then refuses leaves none of the links it made", async () => {
+    const c = await setup();
+    const other = await c.ticket();
+    const t = await c.ticket();
+    await c.put(t.id, { systemState: "in_progress" });
+    const [card] = await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "Which host?", options: ["A", "B"], recommendedOption: "A", context: { type: "question", ticketId: t.id } }).returning();
+    const version = (await c.row(t.id)).version;
+    // A stale expected_version is refused by the move itself, after the links were made.
+    const reply = await c.park(await c.mcp(c.worker.id), t.id, "blocked", { summary: "Parked.", expected_version: version + 5, blocked_until: inDays(1), blocked_reason: `Depends on ${await c.refOf(other.id)}.` });
+    expect(reply).not.toContain("is now blocked");
+    expect(await c.links(t.id)).toEqual([]);
+    expect(card).toBeDefined();
   });
 
   it("leaves alone a ticket that is already merged or done, the ticket's own reference, another prefix, and a park with no date", async () => {

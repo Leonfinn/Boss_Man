@@ -4371,6 +4371,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
       }
+      // BOS-4304: agent:ticket pairs the wakes below already reached, so the parked-ahead loop does not wake them twice.
+      const parkedWoken = new Set<string>();
       // The agent that asked is woken with the answer (on the ticket it blocked, if any).
       // A rule proposal answered with a button needs nothing more from the CEO.
       if (wake && d.kind === "question" && d.raisedByAgentId && (ctx.type !== "rule_proposal" || ownWords) && !(ctx.type === "lesson_replace" && ownWords)) {
@@ -4445,14 +4447,29 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           if (ceo) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket?.id ?? null, note: `${answerNote}\n(${raisedBy?.name ?? "The agent that raised card " + id} has left the company, so the answer comes to you.)` });
         } else if (moved && onTicket) {
           // A released or kept ticket's assignee is already woken below ("unblocked" / "Not your card"); wake only when neither applies.
-          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
+          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) {
+            await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
+            parkedWoken.add(`${assignedNow!.assignee}:${onTicket.id}`);
+          }
           try {
             const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
             if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
           } catch (err) {
             log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
           }
-        } else await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
+        } else {
+          await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
+          if (onTicket?.id) parkedWoken.add(`${d.raisedByAgentId}:${onTicket.id}`);
+        }
+      }
+      // BOS-4304: a ticket parked until a date that this card was linked to hears the answer whoever raised the card (Boss Man, the
+      // CEO, a colleague), like the released and kept tickets below. The date still holds it; the assignee reads the answer and says
+      // in its note whether it carries on. One already woken above (the raiser, or the assignee the hand-over went to) is not woken twice.
+      if (wake && d.kind === "question") {
+        for (const t of parkedAhead) {
+          if (!t.assigneeAgentId || parkedWoken.has(`${t.assigneeAgentId}:${t.id}`)) continue;
+          await wake({ agentId: t.assigneeAgentId, reason: "decision answered", ticketId: t.id, note: `Not your card${d.raisedByAgentId ? "" : " (Boss Man raised it)"}: it was linked to this ticket, which you parked until a date, and you need to act only if the answer changes your work.\nThe card "${d.question}" on this ticket was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}. The ticket stays parked until its date; if the answer frees you, move it on now, and if not, say in its note what you wait for.` });
+        }
       }
       for (const t of unblocked) {
         if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }) });
