@@ -115,13 +115,25 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile --filter @boss-man/web...
-      - name: Playwright and a Chromium
+      - name: Playwright, a Chromium and WebKit
         run: |
           npm install -g --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
           echo "NODE_PATH=$(npm root -g)" >>"$GITHUB_ENV"
+          # BOS-3843: pin where the browsers land and hand that exact folder to the test step. Without an explicit
+          # PLAYWRIGHT_BROWSERS_PATH the install and the launch can disagree: the runner image sets it in ENV, this
+          # job does not, and a WebKit installed into one default while the test launched from another is what made
+          # a WebKit that was installed still read "no WebKit could be launched". This mirrors the worker image's
+          # add-on (apps/runner/Dockerfile), which sets PLAYWRIGHT_BROWSERS_PATH=/ms-playwright at install time.
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >>"$GITHUB_ENV"
           # The tests try /usr/bin/chromium, chromium-browser and google-chrome first (ubuntu-latest
           # ships Chrome); Playwright's own Chromium is the fallback when none is there.
           if [ -x /usr/bin/google-chrome ]; then /usr/bin/google-chrome --version; else playwright install --with-deps chromium; fi
+          playwright install --with-deps webkit
+          # Fail here, naming the browser, if either will not launch at all — so a broken install does not look
+          # like a failing test file three steps later.
+          NODE_PATH="$(npm root -g)" node -e 'require("playwright").webkit.launch().then((b) => b.close()).then(() => console.log("WebKit launches:", require("playwright/package.json").version)).catch((e) => { console.error(e); process.exit(1); });' \
+            || { echo "::error title=WebKit did not launch::playwright install --with-deps webkit did not leave a launchable WebKit"; exit 1; }
       # Tests that load the built page (e.g. wrap-up-layout.test.ts, BOS-988) skip without apps/web/dist.
       - run: pnpm --filter @boss-man/web build
       - name: Web tests in a real browser, none skipped
@@ -428,6 +440,8 @@ jobs:
         run: |
           set -euo pipefail
           # The registry lives only on this runner for this step. Nothing leaves the machine (the runner image holds Claude Code, DR-050).
+          # Pulled first through the shared retry script (BOS-4213): one Docker Hub 500 on the manifest failed a bare docker run.
+          PULL_BUILDKIT_IMAGE=registry:2.8.3 scripts/pull-buildkit.sh
           docker run -d --name bm-local-registry -p 127.0.0.1:5000:5000 registry:2.8.3
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 1; done
           reg=localhost:5000/ci

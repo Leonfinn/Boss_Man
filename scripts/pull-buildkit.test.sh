@@ -21,6 +21,9 @@ printf '%s\n' "$*" >>"$STUB_ARGS"
 if (( count <= STUB_FAILS )); then
   if [[ -n ${STUB_REFUSE:-} ]]; then
     echo "Error response from daemon: pull access denied for moby/buildkit, repository does not exist or may require 'docker login'" >&2
+  elif [[ -n ${STUB_HTTP:-} ]]; then
+    # The line main's CI printed on 11 Dec 2026 (BOS-4213), with the status swapped in.
+    echo "docker: Error response from daemon: Head \"https://registry-1.docker.io/v2/library/registry/manifests/2.8.3\": received unexpected HTTP status: $STUB_HTTP" >&2
   else
     echo "ERROR: Error response from daemon: Head \"https://registry-1.docker.io/v2/moby/buildkit/manifests/buildx-stable-1\": Get \"https://auth.docker.io/token?scope=repository%3Amoby%2Fbuildkit%3Apull\": net/http: TLS handshake timeout" >&2
   fi
@@ -34,7 +37,7 @@ SH
 }
 
 run() {
-  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" bash "$script" ) >"$t/out" 2>&1
+  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" STUB_HTTP="${STUB_HTTP:-}" bash "$script" ) >"$t/out" 2>&1
 }
 
 # A transient failure is retried and the pull then succeeds.
@@ -68,6 +71,19 @@ STUB_REFUSE=1 run && fail "a pull refusal passed"
 [ "$(wc -l <"$t/args")" -eq 1 ] || fail "a refusal was retried: $(wc -l <"$t/args") attempts"
 grep -q "pull access denied" "$t/out" || fail "docker's own error is not shown: $(cat "$t/out")"
 grep -q "was refused" "$t/out" || fail "the refusal message is missing: $(cat "$t/out")"
+
+# Docker Hub answering the manifest request with a 500 is a registry fault that heals: retried (BOS-4213), and the
+# image named by PULL_BUILDKIT_IMAGE (the CI step's registry:2.8.3) is the one pulled.
+mkstub 2
+STUB_HTTP="500 Internal Server Error" PULL_BUILDKIT_IMAGE=registry:2.8.3 run || fail "a 500 from the registry was not retried: $(cat "$t/out")"
+grep -q "registry:2.8.3 is ready" "$t/out" || fail "no success after a 500: $(cat "$t/out")"
+grep -q -- "pull registry:2.8.3" "$t/args" || fail "wrong image pulled: $(cat "$t/args")"
+[ "$(wc -l <"$t/args")" -eq 3 ] || fail "expected 3 attempts after two 500s, got $(wc -l <"$t/args")"
+
+# A 4xx status (not found, forbidden) cannot heal: not retried.
+mkstub 999
+STUB_HTTP="404 Not Found" run && fail "a 404 passed"
+[ "$(wc -l <"$t/args")" -eq 1 ] || fail "a 404 was retried: $(wc -l <"$t/args") attempts"
 
 # A registry that always drops on the network runs out of retries and fails (it is not retried forever).
 mkstub 999
