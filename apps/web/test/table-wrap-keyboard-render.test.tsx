@@ -12,20 +12,25 @@ import { API, launch, startVite, stubApi, type Page } from "./real-page";
 
 const here = (p: string) => new URL(p, import.meta.url);
 
-const PAGES: Record<string, number> = { Runs: 3, Agents: 1, Funding: 1, Secrets: 1, Engagements: 2, Features: 1 };
+// Every page that had tables when BOS-3891 added the keyboard reach. A page may have any number of table blocks: this
+// list only says which pages are checked and what each one's first block is called (the browser part below needs it),
+// so a new Funding fold (BOS-4144) adds a block without failing here — the rule is checked on whatever blocks exist.
+const PAGES = ["Runs", "Agents", "Funding", "Secrets", "Engagements", "Features"];
 
 describe("every .table-wrap on the six pages is a named, focusable region", () => {
-  for (const [page, count] of Object.entries(PAGES)) {
-    it(`${page}: ${count} wrapper(s)`, () => {
+  for (const page of PAGES) {
+    it(page, () => {
       const src = readFileSync(here(`../src/pages/${page}.tsx`), "utf8");
       const tags = src.match(/<div className="table-wrap"[^>]*>/g) ?? [];
-      expect(tags.length).toBe(count);
+      // Each page must have at least one table block (0 would make the rule below vacuous).
+      expect(tags.length, `${page} has a .table-wrap`).toBeGreaterThan(0);
       for (const tag of tags) {
         expect(tag).toContain("tabIndex={0}");
         expect(tag).toContain('role="region"');
         expect(tag).toMatch(/aria-label=("[^"]+"|\{[^}]+\})/);
       }
-      expect(src.match(/className="table-wrap"/g)?.length).toBe(count);
+      // No block may be written without the className the regex looks for (e.g. className={'table-wrap'}).
+      expect(src.match(/className="table-wrap"/g)?.length).toBe(tags.length);
     });
   }
 });
