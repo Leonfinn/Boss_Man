@@ -10,6 +10,8 @@ import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { GitHostError, type GitHostConfig } from "./git-hosts.js";
+import type { CiTarget } from "./ci-publish.js";
+import { classifyGitPushError } from "./github-calls.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -69,7 +71,7 @@ export type MergeAttempt = {
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
   serverChecks: boolean;
-  ci: { cfg: GitHostConfig; token: string } | null;
+  ci: CiTarget | null;
   // Merge train: the check that failed once, then passed its one re-run (a flaky test), named on the landing's result.
   flakyCheck: string | null;
 };
@@ -538,7 +540,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the BOS-1749 sweep, the minute sweep
   // and the merge gate together, at most once every 10 minutes) removes it; before, each merged ticket deleted its own at
   // once, so five merges cost five separate delete requests (and the branch was gone for any rebuild). The pass is asked for
-  // now, so it runs as soon as its window opens. Best effort: the minute sweep runs it too.
+  // now, so it runs as soon as its window opens. Best effort: the minute sweep runs it too. Its deletes are recorded by
+  // git-hosts.deleteCiBranch (BOS-4245) from the project's target config.
   if (ci && m.status === "merged") void this.ciBranchPass()?.catch(() => undefined);
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
@@ -581,7 +584,7 @@ export async function mergePullRequest(this: ReviewSelf, ctx: ReviewCtx, ticketI
   const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestNumber) throw new ReviewError(409, "This ticket has no pull request.");
   if (t.systemState === "done") return { outcome: "merged", delivered: null };
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   // A hand-merge is the same merge as approval's: a branch carrying another open ticket's
   // unmerged work doesn't land here either (BOS-130).
   try {
