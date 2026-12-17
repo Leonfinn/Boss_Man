@@ -151,6 +151,7 @@ export async function retieCheckLinks(db: Db, checkId: string, oldRaw: unknown, 
   const olds = [...new Set(links.map((l) => l.own))].sort((a, b) => a - b);
   const keyOf = (n: number) => (before[n - 1] ? normText(criterionText(before[n - 1]!)) : null);
   const fits = (i: number, key: string) => normText(criterionText(after[i]!)) === key;
+  // not state: locals of one retieCheckLinks call.
   const map = new Map<number, number | null>();
   const claimed = new Set<number>();
   for (const n of olds) {
