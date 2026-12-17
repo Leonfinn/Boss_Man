@@ -963,6 +963,57 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
   });
 
+  it("stays open with its fault plan on a 3-pass plateau and +1 arrivals while still overdue, and closes once the overdue backlog clears (BOS-4122)", async () => {
+    const oldestTicket = await ctx.ticket("Oldest queued check");
+    const oldestJob = await ctx.job(oldestTicket.id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: new Date(clock.getTime() - 65 * MIN) });
+    // Build a growing queue over 6 passes: 1, 1, 1, 2, 3, 4 servable checks.
+    for (const add of [0, 0, 0, 1, 1, 1]) {
+      for (let i = 0; i < add; i++) {
+        await ctx.job((await ctx.ticket(`Queued ${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
+      }
+      await ctx.built.ledger.pass();
+      ctx.advance(1);
+    }
+
+    const opened = await ctx.faultCards("queue-growing");
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatchObject({ forAgentId: ctx.infra.id, status: "open" });
+    expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.infra.id)).toHaveLength(1);
+
+    // Record a fault plan on the open card.
+    const planBy = new Date(clock.getTime() + 60 * MIN);
+    expect(await recordFaultPlan(ctx.db, { companyId: ctx.companyId, decisionId: opened[0]!.id, agentId: ctx.infra.id, plan: "Draining overdue check backlog", by: planBy, now: clock })).toBeNull();
+
+    // Plateau for 6 passes with no new arrivals: alert-clearing must keep the fault and its plan open while oldestMin > 60.
+    for (let i = 0; i < 6; i++) {
+      await ctx.built.ledger.pass();
+      expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(0);
+      ctx.advance(1);
+    }
+
+    // A +1 arrival arrives and plateaus for 3 more passes: must NOT open a second fault, re-wake infra, or drop the plan.
+    await ctx.job((await ctx.ticket("One more arrival")).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
+    for (let i = 0; i < 4; i++) {
+      await ctx.built.ledger.pass();
+      expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(0);
+      ctx.advance(1);
+    }
+
+    const stillOpen = await ctx.faultCards("queue-growing");
+    expect(stillOpen).toHaveLength(1);
+    expect(stillOpen[0]!.id).toBe(opened[0]!.id);
+    expect(stillOpen[0]!.status).toBe("open");
+    expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.infra.id)).toHaveLength(1);
+    const openCtx = stillOpen[0]!.context as { ladder?: { planBy?: string }; items?: Array<{ question: string }> };
+    expect(openCtx.ladder?.planBy).toBe(planBy.toISOString());
+    expect(openCtx.items?.some((i) => i.question.includes("Draining overdue check backlog"))).toBe(true);
+
+    // Once the overdue check starts running, the remaining young checks (<= 60 min) allow the fault to close cleanly.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, oldestJob.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("queue-growing")).filter((c) => c.status === "open")).toHaveLength(0);
+  });
+
   it("while an update hold is the stated cause it folds into that update wait's fault: one card, never the owner", async () => {
     await ctx.db.insert(settings).values({ key: DEPLOY_WAIT_KEY, value: { phase: "waiting", approvedAt: clock.toISOString() } });
     await run([1, 0, 0, 1, 1, 1], 70);
@@ -1274,11 +1325,14 @@ describe("each fault of the line closes by itself when its cause is gone (the ne
     expect(await closer({ mergeStallStanding: () => false }).check()).toBe(1);
   });
 
-  it("queue-growing: closes when the oldest check no longer waits over 60 minutes", async () => {
+  it("queue-growing: stays open while an overdue check waits, and closes when the oldest check no longer waits over 60 minutes (BOS-4122)", async () => {
     const t = await ctx.ticket("Waiting change", { systemState: "in_progress" });
-    await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 90 * MIN) });
+    const j = await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 90 * MIN) });
     await ctx.built.ledger.found("queue-growing", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "The check queue has grown." } });
-    // Readings are empty, so the queue reads "not longer than 3 passes ago": it closes at once, which is the safe side.
+    // Even with empty readings (not currently rising), the overdue check still waits > 60 min so the fault stays open.
+    expect(await closer().check()).toBe(0);
+    // Once the overdue check starts running, the servable queue empties and the fault closes.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, j.id));
     expect(await closer().check()).toBe(1);
   });
 
