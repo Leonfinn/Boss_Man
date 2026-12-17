@@ -19,6 +19,7 @@ export * from "./starter-rules.js";
 export * from "./agent-howto.js";
 export * from "./loops.js";
 export * from "./risk.js";
+export * from "./github-ci.js";
 export * from "./recurrence.js";
 export * from "./notify.js";
 export * from "./workingHours.js";
