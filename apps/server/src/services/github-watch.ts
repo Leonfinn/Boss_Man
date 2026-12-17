@@ -24,6 +24,7 @@ import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.j
 import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
+import { supportAgentFor } from "./feedback-wake.js";
 
 export const WATCH_TOKEN_ENV = "GITHUB_WATCH_TOKEN";
 export const MIN_INTERVAL_MINUTES = 15;
@@ -196,11 +197,6 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     return { json, status: res.status, next: nextUrl && nextUrl.startsWith("https://api.github.com/") ? nextUrl : null };
   }
 
-  /** The agent that triages: the Support agent by template or name; null when the company has none. */
-  async function supportAgent(companyId: string) {
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, role: agents.role, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
-    return team.find((a) => !a.paused && a.template === "support") ?? team.find((a) => !a.paused && /^support\b/i.test(a.name)) ?? null;
-  }
   const ceoOf = async (companyId: string) => (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))))[0] ?? null;
 
   /** Files the candidates; returns how many were new and the ids of those that look like security reports. */
@@ -1014,7 +1010,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
   /** At most one Support wake per pass (and one CEO wake for security reports); counts and ids only, never GitHub text. */
   async function wake(row: WatchRow, out: { created: number; flagged: string[] }) {
     if (!out.created) return;
-    const support = await supportAgent(row.companyId);
+    const support = await supportAgentFor(db, row.companyId);
     const ceo = await ceoOf(row.companyId);
     const target = support ?? ceo;
     if (target) {

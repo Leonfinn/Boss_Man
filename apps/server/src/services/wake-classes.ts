@@ -112,6 +112,9 @@ const WAKE_TABLE = {
   "merge held by a stale card": "scheduled",
   // The GitHub watcher filed new notes (BOS-1393): one wake per pass, never dropped, merged while it waits.
   "github feedback": "scheduled",
+  // BOS-4261: a feedback note was saved (log, log_feedback, portal) and Support is woken to triage it; notes
+  // arriving close together merge into one wake naming every note id. Never dropped.
+  "feedback note": "scheduled",
   // A GitHub post that looks like a security report goes to the CEO at once (BOS-1393).
   "github security": "scheduled",
   // The GitHub watcher opened a ticket for a Dependabot or secret-scanning alert, or can't read them (BOS-1929): once per alert, never dropped.
@@ -279,6 +282,8 @@ const CEO_TREATMENT = {
   "review hold ready": "clock",
   "merge held by a stale card": "clock",
   "github feedback": "clock",
+  // BOS-4261: Support's wake for a new feedback note (never batched by the CEO's batch); the CEO fallback uses "feedback".
+  "feedback note": "immediate",
   "github security": "clock",
   "github security alert": "clock",
   "github secret alert": "clock",
