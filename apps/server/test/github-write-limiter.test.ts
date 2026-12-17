@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { companies, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
-import { createCiStop, publishAndWait, rerunFailedJobsWith } from "../src/services/ci-publish.js";
+import { createCiStop, publishAndWait, rerunFailedJobsWith, type CiTarget } from "../src/services/ci-publish.js";
 import type { GithubCallEvent } from "../src/services/github-calls.js";
 import { dataHealthService } from "../src/services/data-health.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
@@ -617,7 +617,7 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
       checkFailed: async () => ({ outcome: "verify_failed" as const, delivered: null, detail: null }),
       checkPrio: 1,
       serverChecks: false,
-      ci: null,
+      ci: null as CiTarget | null,
       flakyCheck: null,
     };
 
