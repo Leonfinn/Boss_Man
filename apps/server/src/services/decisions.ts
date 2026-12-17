@@ -1451,12 +1451,8 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   // the problem remained. Whatever option or optionVerdicts said, wording that the problem remains records a fail.
   const stillWrong = saysStillWrong(`${answer}\n${d.note ?? ""}`);
   const wrote: string[] = [];
-  // BOS-4264: the tickets a card also held (BOS-1591) get the same verdict. They are read by the card's context on the
-  // tickets it released, which may be more than the one it names. A merged ticket with a criterion still unreported
-  // there takes this fail too, whatever option was pressed.
-  const extra = await cardsLinkedTickets(db, ticketIds);
-  const settleIds = [...new Set([...ticketIds, ...extra])];
-  const rows = await db.select({ id: tickets.id, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, merged: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, settleIds));
+  // ticketIds are the tickets this card released (freed), which already include those it also held (BOS-1591).
+  const rows = await db.select({ id: tickets.id, criteria: tickets.acceptanceCriteria, note: tickets.stateNote, merged: tickets.mergeCommit }).from(tickets).where(inArray(tickets.id, ticketIds));
   // Only a choice the owner made on purpose is a verdict (BOS-1091). A chosen option counts as the raiser
   // said when raising the card (BOS-1155): optionVerdicts maps each option to pass, fail or none. No guessing
   // from the option's words or from which one was recommended: on BOS-753 "Close it on the tests" was
@@ -1470,6 +1466,7 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   const chosen = (d.options ?? []).find((o) => norm(o) === norm(answer));
   let verdict: "pass" | "fail" | null;
+  let freeText = false;
   if (chosen !== undefined) {
     const mapped = Object.entries(d.optionVerdicts ?? {}).find(([o]) => norm(o) === norm(chosen))?.[1];
     // BOS-4264: a "none" option records nothing, unless the owner's words say the problem remains, which records a fail.
@@ -1478,9 +1475,12 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
   } else {
     const bare = /^(pass|passed|fail|failed|yes|no)[.!]?$/i.exec(answer)?.[1]?.toLowerCase();
     verdict = !bare ? null : bare.startsWith("fail") || bare === "no" ? "fail" : "pass";
+    freeText = !bare;
   }
   // BOS-4264: the owner's words say the problem remains, so the answer records a fail whatever the option meant.
-  if (stillWrong) verdict = "fail";
+  // Typed free text on a card not tied to criteria by index keeps the "records no verdict" path below, so a guess
+  // never turns a passing note into a recorded fail (BOS-4264 review).
+  if (stillWrong && (!freeText || (d.criterionIndexes?.length ?? 0) > 0)) verdict = "fail";
   const said = answer.replace(/\s+/g, " ").slice(0, 200);
   for (const r of rows) {
     const criteria = readCriteria(r.criteria);
@@ -1512,17 +1512,6 @@ async function recordOwnerHostChecks(db: Db, d: { question: string; answer: stri
     wrote.push(r.id);
   }
   return wrote;
-}
-
-/**
- * BOS-4264: the other tickets a card holds beside the one it names (BOS-1591), read from the card's context. A card
- * raised with alsoBlockedTicketIds released those tickets too, so when its answer said the problem was still there, its
- * fail belongs on each of them, not only on the one its context names.
- */
-async function cardsLinkedTickets(db: Db, ticketIds: string[]): Promise<string[]> {
-  if (!ticketIds.length) return [];
-  const rows = await db.select({ context: decisions.context }).from(decisions).where(and(eq(decisions.status, "answered"), inArray(sql`(${decisions.context}->>'ticketId')`, ticketIds)));
-  return rows.flatMap((r) => ((r.context ?? {}) as { alsoBlockedTicketIds?: string[] }).alsoBlockedTicketIds ?? []);
 }
 
 export function decisionsService(db: Db, send: Sender, now: () => Date = () => new Date(), isConnected: (runnerId: string) => boolean = () => false, log: (message: string) => void = () => {}, workspaceRoot?: string) {

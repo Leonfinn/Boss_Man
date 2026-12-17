@@ -8,7 +8,7 @@
 //      Boss Man posts a line in the chat itself from the facts. The promise never depends on a run going well.
 // The wake is an ordinary owner_chat wake (same class, same merge into a waiting wake, same recovery after a restart),
 // so a wake queued across a runner swap still fires; the due list is on the ticket row, not in memory.
-import { and, asc, desc, eq, gt, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm";
 import { ASK_A_QUESTION, saysStillWrong, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, ownerChatMessages, runs, tickets, wikiPages } from "../db/schema.js";
@@ -99,43 +99,64 @@ export const REPORT_CARD_ACK = "Got it";
 const closeStamp = (t: typeof tickets.$inferSelect) => t.stateChangedAt.toISOString();
 
 /**
- * BOS-4264: the owner's last answer on this ticket, quoted, when it said the problem is still there. The "is done" card
- * then leads with that, so a "finished" message never hides it (on BOS-3970 the owner answered "it's changed but still
- * wrong, the account is $0 at the moment" and the ticket closed and was reported as finished).
- * Only the owner's OWN answers count, the newest first: a card the CEO settled or a permission judge allowed is not the
- * owner looking at it. And only the newest one is read (BOS-4264 review): an owner who said "still wrong", then saw the
- * fix and answered "looks good", must not have the old complaint quoted on their ticket.
- * "The owner's last answer" is the last card of any kind they answered on this ticket, not only a criterion card: what
- * they said last is what they think now, whatever the card was about.
- * A card answered through a second ticket it also blocked (BOS-1591) is read from the context's alsoBlockedTicketIds too.
+ * Whether a card was answered by the owner herself: not a CEO's settle, a judge's allow, the CEO's handled route,
+ * an auto-settled repeat, the watchdog, or a routine permission card ("Allow once" is not a reading of the fix).
  */
-/** Whether the newest card was answered by the owner (not a CEO's settle, nor a permission judge's allow). */
-const answeredByOwner = (context: unknown): boolean => !((context ?? {}) as { settled?: unknown }).settled;
+const answeredByOwner = (kind: string, context: unknown): boolean => {
+  if (kind === "permission") return false;
+  const c = (context ?? {}) as { settled?: unknown; settledByRepeat?: unknown; advice?: { state?: string }; ladder?: { settledByBossMan?: unknown } };
+  return !c.settled && !c.settledByRepeat && c.advice?.state !== "handled" && !c.ladder?.settledByBossMan;
+};
 
 function answerText(context: unknown, answer: string | null): string {
   const c = (context ?? {}) as { answerNote?: string | null };
   return [answer ?? "", c.answerNote ?? ""].join(" ").trim();
 }
 
-/** The owner's own words on the newest answered card about these tickets, when those words say the problem remains. */
-async function lastStillWrongAnswer(db: Db, t: typeof tickets.$inferSelect, ticketIds: string[]): Promise<string | null> {
+/**
+ * BOS-4264: the owner's own newest answer on each of these tickets, quoted when those words say the problem remains.
+ * The "is done" card then leads with that, so a "finished" message never hides it (on BOS-3970 the owner answered
+ * "it's changed but still wrong, the account is $0 at the moment" and the ticket closed and was reported as finished).
+ * Only the newest one is read (BOS-4264 review): an owner who said "still wrong", then saw the fix and answered
+ * "looks good", must not have the old complaint quoted on their ticket. "The owner's last answer" is the last card of
+ * any kind they answered on this ticket, not only a criterion card: what they said last is what they think now.
+ * One query covers all due tickets; a card that also held a ticket (BOS-1591) counts for it too.
+ */
+async function lastStillWrongAnswers(db: Db, companyId: string, ticketIds: string[]): Promise<Map<string, string>> {
   const ids = [...new Set(ticketIds)];
+  const out = new Map<string, string>();
+  if (!ids.length) return out;
+  const heldArray = sql`ARRAY[${sql.join(ids.map((id) => sql`${id}::text`), sql`, `)}]::text[]`;
   const rows = await db
-    .select({ answer: decisions.answer, context: decisions.context })
+    .select({ answer: decisions.answer, context: decisions.context, kind: decisions.kind })
     .from(decisions)
-    .where(and(eq(decisions.companyId, t.companyId), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), inArray(sql`(${decisions.context}->>'ticketId')`, ids)))
-    .orderBy(desc(decisions.answeredAt))
-    .limit(200);
-  // The newest owner answer that named one of these tickets, or a card that also held one of them (BOS-1591).
-  const about = (context: unknown) => {
-    const c = (context ?? {}) as { ticketId?: string; alsoBlockedTicketIds?: string[] };
-    return !!c.ticketId && ids.includes(c.ticketId) || (c.alsoBlockedTicketIds ?? []).some((id) => ids.includes(id));
-  };
-  // Answers a CEO or judge settled are not the owner's, so they are skipped rather than counted as the last one.
-  const owner = rows.find((r) => about(r.context) && answeredByOwner(r.context));
-  if (!owner) return null;
-  const said = answerText(owner.context, owner.answer);
-  return saysStillWrong(said) ? said.replace(/\s+/g, " ").trim().slice(0, 200) : null;
+    .where(
+      and(
+        eq(decisions.companyId, companyId),
+        eq(decisions.status, "answered"),
+        isNotNull(decisions.answeredAt),
+        ne(decisions.kind, "permission"),
+        or(inArray(sql`(${decisions.context}->>'ticketId')`, ids), sql`(${decisions.context}->'alsoBlockedTicketIds') ?| ${heldArray}`),
+      ),
+    )
+    .orderBy(desc(decisions.answeredAt));
+  // Newest first: the first owner answer about a ticket decides it, so an older complaint never overrides a later "fine".
+  const seen = new Set<string>();
+  for (const r of rows) {
+    if (!answeredByOwner(r.kind, r.context)) continue;
+    const c = (r.context ?? {}) as { ticketId?: string; alsoBlockedTicketIds?: string[] };
+    const about = ids.filter((id) => c.ticketId === id || (c.alsoBlockedTicketIds ?? []).includes(id));
+    if (!about.length) continue;
+    const said = answerText(r.context, r.answer);
+    const wrong = saysStillWrong(said);
+    for (const id of about) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (wrong) out.set(id, said.replace(/\s+/g, " ").trim().slice(0, 200));
+    }
+    if (seen.size === ids.length) break;
+  }
+  return out;
 }
 
 /**
@@ -156,7 +177,7 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
   const f = await factsOf(db, due);
   // BOS-4264: if the owner's last answer said the problem is still there, the "is done" card says so first, so a
   // "finished" message never hides it.
-  const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
+  const stillWrong = (await lastStillWrongAnswers(db, t.companyId, [t.id])).get(t.id) ?? null;
   const parts = [
     `${due.ref} "${t.title}" ${stillWrong ? appliesStillWrong(outcomeWords(due), stillWrong) : `${outcomeWords(due)}.`}`,
     ...(pages.length ? [`The report: ${pages.map((p) => `"${p.title}" (page ${p.slug})`).join(", ")}.`] : []),
@@ -186,10 +207,11 @@ export async function raiseReportCard(db: Db, ticketId: string, now: Date = new 
 export async function reportBackSection(db: Db, companyId: string, agentId: string, before: Date): Promise<string[]> {
   const due = (await dueFor(db, companyId, agentId, before)).slice(0, REPORTS_MAX);
   if (!due.length) return [];
+  const stillWrongByTicket = await lastStillWrongAnswers(db, companyId, due.map((t) => t.id));
   const lines: string[] = [];
   for (const t of due) {
     const f = await factsOf(db, t);
-    const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
+    const stillWrong = stillWrongByTicket.get(t.id) ?? null;
     lines.push(
       `- ${t.ref} "${t.title}" ${outcomeWords(t)} (${clock(t.stateChangedAt)}).${stillWrong ? ` The owner's last answer on it said it is still not right: "${stillWrong}", so say that plainly, not that it is finished.` : ""}${t.stateNote ? ` Its note: ${t.stateNote.slice(0, 600)}` : ""}${f.pages.length ? ` Pages it wrote: ${f.pages.join(", ")}.` : ""}${f.followUps.length ? ` Follow-ups opened: ${f.followUps.join("; ")}.` : ""} Link: #/tickets/${t.id}`,
     );
@@ -208,6 +230,7 @@ export async function reportBackSection(db: Db, companyId: string, agentId: stri
  */
 export async function settleReports(db: Db, companyId: string, agentId: string, startedAt: Date, runId: string | null): Promise<number> {
   const due = await dueFor(db, companyId, agentId, startedAt);
+  const stillWrongByTicket = await lastStillWrongAnswers(db, companyId, due.map((t) => t.id));
   let posted = 0;
   for (const t of due) {
     const replies = await db
@@ -221,7 +244,7 @@ export async function settleReports(db: Db, companyId: string, agentId: string, 
     if (!cleared.length || replies.some((r) => named.test(r.text))) continue;
     const f = await factsOf(db, t);
     // BOS-4264: the line Boss Man posts itself says so too when the owner's last answer said the problem remains.
-    const stillWrong = await lastStillWrongAnswer(db, t, [t.id]);
+    const stillWrong = stillWrongByTicket.get(t.id) ?? null;
     const parts = [
       `${t.ref} "${t.title}" ${stillWrong ? appliesStillWrong(`${outcomeWords(t)} at ${clock(t.stateChangedAt)}`, stillWrong) : `${outcomeWords(t)} at ${clock(t.stateChangedAt)}.`}`,
       ...(f.pages.length ? [`Pages: ${f.pages.join(", ")}.`] : []),
