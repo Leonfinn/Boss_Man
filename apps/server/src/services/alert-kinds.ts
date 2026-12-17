@@ -150,6 +150,14 @@ export const ALERT_KINDS = {
   github_watch: {
     topRung: "owner",
   },
+  // github-calls.ts (BOS-4245): more than 5 GitHub calls refused in one UTC hour. CEO checks token access/suspension.
+  github_calls_refused: {
+    topRung: "ceo",
+  },
+  // github-calls.ts (BOS-4245): github_call_counts passed its 20 MB ceiling after the daily 90-day prune.
+  github_calls_table_size: {
+    topRung: "ceo",
+  },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
   // settles it first, then the CEO; it reaches the owner only if the CEO escalates it.
   looks_stuck: {

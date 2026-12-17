@@ -20,6 +20,7 @@ import { ticketRef, untrusted } from "@boss-man/shared";
 import { agents, companies, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets } from "../db/schema.js";
 import { redact } from "./error-buffer.js";
 import type { AlertInput } from "./alert-ladder.js";
+import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
 
@@ -105,6 +106,8 @@ export type GithubWatchDeps = {
   clearCard: (dedupeKey: string, summary: string) => Promise<unknown>;
   /** BOS-2085 (R54): a security alert row was inserted or closed; the company's open go-live cards go back for a re-check. Failures are logged, never block the pass. */
   alertChanged?: (companyId: string, input: { change: "opened" | "closed"; alert: string }) => Promise<unknown>;
+  /** BOS-4245: records hourly GitHub call counts by secret name, kind and result. */
+  onCall?: (event: GithubCallEvent) => Promise<void> | void;
   log?: (m: string) => void;
 };
 
@@ -132,7 +135,11 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
   const clampInterval = (n: number) => Math.min(MAX_INTERVAL_MINUTES, Math.max(MIN_INTERVAL_MINUTES, Math.round(n)));
 
   /** One GitHub call. The token goes only in the Authorization header. */
-  async function call(ctx: { token: string; limitedUntil: Date | null }, url: string, init?: { method?: string; body?: unknown; soft?: boolean }): Promise<{ json: unknown; status: number; next: string | null }> {
+  async function call(
+    ctx: { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null },
+    url: string,
+    init?: { method?: string; body?: unknown; soft?: boolean },
+  ): Promise<{ json: unknown; status: number; next: string | null }> {
     if (ctx.limitedUntil) throw new WatchError("rate", "GitHub's rate limit is used up", ctx.limitedUntil);
     let res: Response;
     try {
@@ -151,6 +158,11 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
       json = text ? JSON.parse(text) : null;
     } catch {
       json = null;
+    }
+    if (deps.onCall && ctx.companyId) {
+      const msg = json && typeof json === "object" && "message" in json ? String((json as { message: unknown }).message) : "";
+      const result = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg, optionalProbe: !!init?.soft });
+      await Promise.resolve(deps.onCall({ companyId: ctx.companyId, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, kind: "read", result })).catch(() => undefined);
     }
     const remaining = res.headers.get("x-ratelimit-remaining");
     const resetAt = Number(res.headers.get("x-ratelimit-reset")) > 0 ? new Date(Number(res.headers.get("x-ratelimit-reset")) * 1000) : null;
@@ -604,9 +616,9 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     });
   }
 
-  const tokenCtx = async (companyId: string) => {
+  const tokenCtx = async (companyId: string, projectId?: string | null) => {
     const token = await deps.token(companyId);
-    return token ? { token, limitedUntil: null as Date | null } : null;
+    return token ? { token, limitedUntil: null as Date | null, companyId, projectId: projectId ?? null } : null;
   };
 
   /** One alert's details for the reviewer. Named fields only: the alert's `secret` value is never copied, and every GitHub string is redacted and capped. */
@@ -614,7 +626,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     if (!(await alertCaller(agentId, companyId))) return { ok: false, text: "Only the security reviewer and the CEO can read GitHub security alerts." };
     const tg = await targetOf(companyId, ticketId, alert);
     if (typeof tg === "string") return { ok: false, text: tg };
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     const base = `https://api.github.com/repos/${tg.repo}`;
     try {
@@ -705,7 +717,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
       if (ceo) await deps.notify(ceo.id, { ticketId, reason: "alert close needs the CEO", priority: 2, note: `${who.name} wrote the fix on this security-alert ticket and wants to close the alert. Check it and close it yourself with security_alert close.` }).catch(() => undefined);
       return { ok: false, text: "You wrote the fix on this ticket, so the CEO must confirm before the alert is closed. I've asked the CEO to check it and close it." };
     }
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     const comment = `${tg.ref}: ${input.reason}${tg.kind === "secret" ? (input.reason === "revoked" ? `, ${rotation}` : `, checked ${location}`) : `, ${note}`}`.slice(0, 270);
     const url = `https://api.github.com/repos/${tg.repo}/${tg.kind === "secret" ? "secret-scanning" : "dependabot"}/alerts/${tg.n}`;
@@ -771,7 +783,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     return { companyId, projectId: w.projectId, repo: w.repo!, noteId, kind, ghId, number };
   }
 
-  type Ctx = { token: string; limitedUntil: Date | null };
+  type Ctx = { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null };
   type Gql = { data?: Json | null; errors?: Array<{ type?: string; message?: string }> } | null;
   const gql = async (ctx: Ctx, query: string, variables: Json) => {
     const r = await call(ctx, "https://api.github.com/graphql", { method: "POST", body: { query, variables }, soft: true });
@@ -848,7 +860,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     if (input.close && !REPLY_CLOSE_REASONS.includes(input.close)) return { ok: false, text: `close must be one of: ${REPLY_CLOSE_REASONS.join(", ")}.` };
     const tg = await replyTargetOf(companyId, noteId);
     if (typeof tg === "string") return { ok: false, text: tg };
-    const ctx = await tokenCtx(companyId);
+    const ctx = await tokenCtx(companyId, tg.projectId);
     if (!ctx) return { ok: false, text: `No GitHub token is granted to this company as ${WATCH_TOKEN_ENV}.` };
     let where: string;
     try {
@@ -953,7 +965,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     try {
       const token = await deps.token(row.companyId);
       if (!token) throw new WatchError("token", `No token: add a secret and grant it to this company as ${WATCH_TOKEN_ENV}`);
-      const ctx = { token, limitedUntil: null as Date | null };
+      const ctx = { token, limitedUntil: null as Date | null, companyId: row.companyId, projectId: row.projectId };
       if (row.watchIssues) await syncIssues(ctx, row, out);
       if (row.watchDiscussions) await syncDiscussions(ctx, row, out);
       if (row.watchAlerts) await syncAlerts(ctx, row);

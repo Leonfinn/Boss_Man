@@ -27,7 +27,11 @@ image="${PULL_BUILDKIT_IMAGE:-moby/buildkit:buildx-stable-1}"
 transient() {
   # "unexpected HTTP status: 5xx" is the registry itself failing (BOS-4213: Docker Hub answered a Head with 500 while CI
   # pulled registry:2.8.3). A 4xx is not matched: a wrong tag or no access cannot heal.
-  grep -qiE 'EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|dial tcp|no such host|i/o timeout|temporary failure|network is unreachable|unexpected HTTP status: 5[0-9][0-9]|Get "https?://[^"]+": ' "$1"
+  # "unauthorized: incorrect username or password" is the one 4xx that is matched (BOS-4344): every caller pulls before any
+  # `docker login` (publish.yml, release.yml, ci.yml), so no credential is in play and Docker Hub's token service
+  # answering a bad-login error to an anonymous Head is its own fault. On 16 Dec 2026 it failed "Publish images" on
+  # main's f02c7713 (run 49892345998) with that line, in 0 s, with no retry; the run before it failed the same minute.
+  grep -qiE 'unauthorized: incorrect username or password|EOF|(TLS|tls: )?handshake (timeout|failure)|connection (reset|refused)|dial tcp|no such host|i/o timeout|temporary failure|network is unreachable|unexpected HTTP status: 5[0-9][0-9]|Get "https?://[^"]+": ' "$1"
 }
 
 errlog="$(mktemp)"

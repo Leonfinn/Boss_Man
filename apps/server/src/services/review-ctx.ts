@@ -17,6 +17,7 @@ import type { workService } from "./work.js";
 import type { loopGuards } from "./loop-guards.js";
 import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
+import type { GithubCallEvent } from "./github-calls.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
 import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
@@ -73,6 +74,8 @@ export type ReviewDeps = {
     ownerHeld?: (companyId: string, projectId: string | null) => Promise<boolean>;
     /** BOS-2686: a ticket went live (the CEO marked its merge live), so the features it delivers are worked out again. */
     onLive?: (ticketId: string) => Promise<unknown>;
+    /** BOS-4245: records hourly GitHub call counts for runner-executed pushes and branch deletes. */
+    recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
 };
 
 /**
@@ -106,7 +109,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   const phases = new Map<string, "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git">();
   // BOS-1070: a merge waiting for the git host's CI, beside its own check (so not a phase): since when, and the jobs still running.
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
-  const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+  // BOS-4239: `rides` names (BOS-n) the merge-train member behind whose GitHub run this merge rides on; it pushed nothing itself.
+  const ciWaits = new Map<string, { since: number; waiting: string[]; rides?: string }>();
   // BOS-2119 (R43): a merge waiting for another ticket's landing turn, before it re-prepares ("rebuild") or before it pushes
   // a passed check ("push"). It holds no check slot then, so the Merges tab, mergeState and server_status read this one
   // marker for their words. shortcut: in memory like `landings`; the turns it describes are in memory too (DR-026).
@@ -207,13 +211,13 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   }
 
   /** The host and token for a pull request; without either, approval stops with what to set (R59). */
-  async function prTarget(companyId: string, repoUrl: string | null, gitHost: string | null, gitApiBase: string | null): Promise<{ cfg: GitHostConfig; token: string }> {
+  async function prTarget(companyId: string, repoUrl: string | null, gitHost: string | null, gitApiBase: string | null, projectId?: string | null): Promise<{ cfg: GitHostConfig; token: string }> {
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     if (!deps.gitHosts || !a || (gitHost !== "gitea" && gitHost !== "github") || !gitApiBase)
       throw new ReviewError(409, "Boss Man doesn't know this project's git host, so it can't open a pull request. Set the host in the project's settings, or land work by merging.");
     const token = await deps.gitToken?.(companyId);
     if (!token) throw new ReviewError(409, "Grant the company a GIT_TOKEN secret that can push and open pull requests, then approve again.");
-    return { cfg: { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo }, token };
+    return { cfg: { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId, projectId: projectId ?? null, tokenName: "GIT_TOKEN" }, token };
   }
 
   /** The project's open tickets that have a branch of their own, other than this one: candidates to be carried (BOS-130). */
@@ -289,7 +293,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
     if (!deps.gitHosts || !deps.gitToken || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase)
       throw new ReviewError(409, "Couldn't check whether this branch carries other tickets' unmerged work: Boss Man doesn't know this project's git host or has no git token. Nothing was merged.");
     const { t: fresh, defaultBranch, repoUrl } = await ticketWithRepo(t.id);
-    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase);
+    const { cfg, token } = await prTarget(fresh.companyId, repoUrl, gitHost, gitApiBase, fresh.projectId);
     const viaHost = deps.gitHosts;
     // The commit the host reviewed each other open ticket's pull request at.
     const theirs: Array<{ ticketId: string; head: string }> = [];

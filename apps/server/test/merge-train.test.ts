@@ -1,7 +1,7 @@
 // The merge train coordinator (BOS-1366, DR-059): pure rules, no database or runner. Who gets a seat and in what order, where each
 // member prepares, when it is stale, and when a failed check counts against it.
 import { describe, expect, it } from "vitest";
-import { MergeTrain, TRAIN_QUICK_RESTACK_MS, TRAIN_RESTACK_BACKOFF_MAX_MS, TRAIN_RESTACK_BACKOFF_MS, TRAIN_RESTACK_CAP, TRAIN_UNPROVEN_CAP } from "../src/services/merge-train.js";
+import { MergeTrain, TRAIN_CI_DEFER_PREP_MS, TRAIN_QUICK_RESTACK_MS, TRAIN_RESTACK_BACKOFF_MAX_MS, TRAIN_RESTACK_BACKOFF_MS, TRAIN_RESTACK_CAP, TRAIN_UNPROVEN_CAP } from "../src/services/merge-train.js";
 
 // The rules below are about seats, bases and attribution, so these trains turn the unproven cap (BOS-3859) off by making it as big
 // as the seats; the cap has its own describe at the end.
@@ -476,6 +476,138 @@ describe("merge train: GitHub CI coverage (BOS-2360)", () => {
     expect(tr.ciFailure("c")).toBe("wait");
     tr.leave("b");
     expect(tr.ciFailure("c")).toBe("restack");
+  });
+});
+
+// BOS-4239 (amends DR-073 rule 2): who pushes a merge copy to GitHub. Only the last member of an unbroken stack, once a check of
+// the stack has started; the members ahead ride on its run until it fails, leaves or the stack breaks.
+describe("merge train: one GitHub push per stack (BOS-4239)", () => {
+  /** Three members a, b, c in an unbroken stack on main m, nothing pushed and no check started. */
+  const three = (clock = { t: 0 }) => {
+    const tr = train(3, clock);
+    for (const [id, place] of [["a", 1], ["b", 2], ["c", 3]] as const) {
+      tr.join(id, { priority: 1, place });
+      tr.seated(id);
+    }
+    tr.prepared("a", { base: "m", commit: "A", tree: "tA", onMain: true });
+    prep(tr, "b", "A", "B");
+    prep(tr, "c", "B", "C");
+    return tr;
+  };
+  const plans = (tr: MergeTrain) => ["a", "b", "c"].map((id) => tr.ciPlan(id));
+
+  it("the members ahead defer to the last; the last holds until a check of its stack starts, then pushes", () => {
+    const tr = three();
+    expect(plans(tr)).toEqual([{ kind: "defer", to: "c" }, { kind: "defer", to: "c" }, { kind: "hold" }]);
+    // A report for a commit the member no longer has is dropped.
+    tr.checkStarted("a", "OLD");
+    expect(tr.ciPlan("c")).toEqual({ kind: "hold" });
+    tr.checkStarted("a", "A");
+    expect(plans(tr)).toEqual([{ kind: "defer", to: "c" }, { kind: "defer", to: "c" }, { kind: "push" }]);
+  });
+
+  it("a deferring member counts as unproven for the cap and is listed for the stuck-line reconcile", () => {
+    const tr = three();
+    for (const id of ["a", "b"]) {
+      tr.passed(id);
+      tr.ciState(id, id.toUpperCase(), "deferred");
+    }
+    expect(tr.facts().ciDeferred).toEqual(["a", "b"]);
+    expect(tr.ciCleared("a")).toBe(false);
+    tr.ciState("c", "C", "passed");
+    expect(tr.ciCoveredBy("a")).toEqual({ ticketId: "c", commit: "C" });
+    expect(tr.ciCleared("b")).toBe(true);
+    // Covered by that pass, they are passed seats that should land: the stuck-line rules (passed-not-landed) see them again.
+    expect(tr.facts().ciDeferred).toEqual([]);
+  });
+
+  it("a member that stops deferring (hold or push) is no longer listed as deferred", () => {
+    const tr = three();
+    tr.ciState("a", "A", "deferred");
+    tr.ciState("b", "B", "deferred");
+    expect(tr.facts().ciDeferred).toEqual(["a", "b"]);
+    tr.ciUndefer("b");
+    expect(tr.facts().ciDeferred).toEqual(["a"]);
+    expect(tr.ciOf("b")).toBe("none");
+    // Only a deferral is undone: a pending run stays pending.
+    tr.ciState("c", "C", "pending");
+    tr.ciUndefer("c");
+    expect(tr.ciOf("c")).toBe("pending");
+  });
+
+  it("a deferred member counts against the unproven cap until the pass behind covers it", () => {
+    const clock = { t: 0 };
+    const tr = new MergeTrain({ seats: () => 4, now: () => clock.t, unprovenCap: () => 2 });
+    for (const [id, place] of [["a", 1], ["b", 2]] as const) {
+      tr.join(id, { priority: 1, place });
+      tr.seated(id);
+    }
+    tr.prepared("a", { base: "m", commit: "A", tree: "tA", onMain: true });
+    tr.prepared("b", { base: "A", commit: "B", tree: "tB" });
+    tr.passed("a");
+    tr.passed("b");
+    tr.ciState("a", "A", "deferred");
+    tr.ciState("b", "B", "pending");
+    tr.join("c", { priority: 1, place: 3 });
+    expect(tr.seated("c")).toBe(false);
+    tr.ciState("b", "B", "passed");
+    expect(tr.seated("c")).toBe(true);
+  });
+
+  it("the last fails on GitHub: the one ahead of it is now the last and pushes its own; the head still defers to it", () => {
+    const tr = three();
+    tr.checkStarted("a", "A");
+    tr.ciState("c", "C", "pending");
+    tr.ciState("c", "C", "failed");
+    expect(plans(tr).slice(0, 2)).toEqual([{ kind: "defer", to: "b" }, { kind: "push" }]);
+    // Its own check failing does the same.
+    const tr2 = three();
+    tr2.checkStarted("a", "A");
+    tr2.failed("c");
+    expect(tr2.ciPlan("b")).toEqual({ kind: "push" });
+    expect(tr2.ciPlan("c")).toEqual({ kind: "hold" });
+  });
+
+  it("the member behind leaves or restacks: the stack breaks there and the member ahead pushes", () => {
+    const tr = three();
+    tr.checkStarted("a", "A");
+    tr.leave("c");
+    expect(tr.ciPlan("b")).toEqual({ kind: "push" });
+    // b restacks: while it prepares again it still counts (it will be built on A), for TRAIN_CI_DEFER_PREP_MS.
+    const clock = { t: 0 };
+    const tr2 = three(clock);
+    tr2.checkStarted("a", "A");
+    tr2.restack("b");
+    expect(tr2.ciPlan("a")).toEqual({ kind: "defer", to: "b" });
+    clock.t = TRAIN_CI_DEFER_PREP_MS - 1;
+    expect(tr2.ciPlan("a")).toEqual({ kind: "defer", to: "b" });
+    clock.t = TRAIN_CI_DEFER_PREP_MS;
+    expect(tr2.ciPlan("a")).toEqual({ kind: "push" });
+  });
+
+  it("a member behind still on the old commit of the one ahead (about to restack onto it) counts as preparing, for the same limit", () => {
+    const clock = { t: 0 };
+    const tr = three(clock);
+    tr.checkStarted("a", "A");
+    // b is prepared again (as after main moved); c is still built on b's old commit B until the train restacks it.
+    clock.t = 1000;
+    tr.restack("b");
+    prep(tr, "b", "A", "B2");
+    expect(tr.ciPlan("b")).toEqual({ kind: "defer", to: "c" });
+    clock.t = 1000 + TRAIN_CI_DEFER_PREP_MS;
+    expect(tr.ciPlan("b")).toEqual({ kind: "push" });
+  });
+
+  it("a member behind whose run is 'accepted' (no run, known red) covers nobody, so the one ahead pushes its own", () => {
+    const tr = three();
+    tr.checkStarted("a", "A");
+    tr.ciState("c", "C", "accepted");
+    expect(tr.ciPlan("b")).toEqual({ kind: "push" });
+    expect(tr.ciPlan("a")).toEqual({ kind: "defer", to: "b" });
+  });
+
+  it("a ticket not seated pushes, as before", () => {
+    expect(train(1).ciPlan("x")).toEqual({ kind: "push" });
   });
 });
 

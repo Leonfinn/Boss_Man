@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { expandIncludes } from "../scripts/build.mjs";
+import { badAnglePlaceholders } from "../scripts/commands.mjs";
 
 // BOS-2272: every command the website's install guide tells a new user to run must also be a command in the repo's
 // install docs on the same commit. A command changed in docs/ but not on the site fails here, naming the guide line,
@@ -36,16 +37,17 @@ const norm = (s: string, repo: RegExp) => s.trim().replace(repo, "REPO_URL").rep
 // Placeholders allowed in an install command: each is a value only the reader knows. The name is what decides, so
 // `<host-ip>`, `<your BOSSMAN_HOST_PORT, 3100 unless you changed it>` and `<your docker hub account>` all pass.
 // `<this machine>` is not a placeholder: it is a URL in prose, and no install command needs it.
+// BOS-4138: this guide convention is NOT the publish gate's rule. The gate (scripts/commands.mjs) refuses every `<...>`,
+// because a sanctioned name still breaks a copyable command: `<host-ip>` was in the 11 Dec one-command install.
 const PLACEHOLDERS: { pattern: RegExp; reason: string }[] = [
   { pattern: /^host-ip$/, reason: "the machine's address on the reader's own network" },
   { pattern: /^your\b/i, reason: "a value the reader picks (port, account) and the text explains" },
   { pattern: /^namespace$/, reason: "the reader's own Docker Hub namespace, only when they move the images there" },
   { pattern: /^repo-https-url$|^repo-ssh-url$/, reason: "the reader's own copy of the repo (private or mirrored)" },
 ];
-const PLACEHOLDER = /<([^<>]+)>/g;
 
 export function badPlaceholders(cmd: string): string[] {
-  return [...cmd.matchAll(PLACEHOLDER)].map((m) => m[1]).filter((name) => !PLACEHOLDERS.some((p) => p.pattern.test(name)));
+  return badAnglePlaceholders(cmd).filter((name) => !PLACEHOLDERS.some((p) => p.pattern.test(name)));
 }
 
 export function guideCommands(text: string): { line: number; cmd: string }[] {
