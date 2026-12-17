@@ -338,7 +338,7 @@ export async function justPassedMergeIds(ctx: Pick<ReviewCtx, "db" | "landings" 
     .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
     .from(checkJobs)
     .where(and(inArray(checkJobs.ticketId, running), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now - PASS_TO_PUSH_MS))));
-  const passedAt = new Map<string, number>();
+  const passedAt = new Map<string, number>(); // not state: local to this call
   for (const r of rows) if (r.endedAt) passedAt.set(r.ticketId, Math.max(passedAt.get(r.ticketId) ?? 0, r.endedAt.getTime()));
   const out: string[] = [];
   for (const id of justPassedLandings(running, { passedAt: (id) => passedAt.get(id), now })) if (!(await ctx.landingStale(id))) out.push(id);
