@@ -461,7 +461,7 @@ export function skillsService(
           projectId: null,
           tokenName: token ? "GIT_TOKEN" : "anonymous",
           kind: "read",
-          result: classifyGithubHttpResult(res.status, { headers: res.headers }),
+          result: classifyGithubHttpResult(res.status, { headers: res.headers, okStatuses: [404] }),
         })).catch(() => undefined);
       }
       break;

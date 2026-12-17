@@ -23,6 +23,7 @@ export const GITHUB_CALL_REFUSED_HOURLY_LIMIT = 5;
 
 const SAFE_TOKEN_NAME = /^(?:[A-Z][A-Z0-9_]{0,63}|anonymous)$/;
 const RATE_LIMIT_TEXT = /rate limit|secondary rate|abuse detection|too many requests/i;
+const STOPPED_ACCOUNT_TEXT = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
 
 /**
  * Sanitises a token label down to a secret env name (e.g. GIT_TOKEN, GIT_CI_TOKEN, GITHUB_WATCH_TOKEN) or "anonymous".
@@ -48,7 +49,7 @@ export function hourBucket(at: Date): Date {
 /** Classifies a GitHub HTTP response into ok, rate_limited or refused. */
 export function classifyGithubHttpResult(
   status: number,
-  opts: { headers?: Pick<Headers, "get"> | null; message?: string; okStatuses?: readonly number[] } = {},
+  opts: { headers?: Pick<Headers, "get"> | null; message?: string; okStatuses?: readonly number[]; optionalProbe?: boolean } = {},
 ): GithubCallResult {
   const remaining = opts.headers?.get("x-ratelimit-remaining");
   const retryAfter = Number(opts.headers?.get("retry-after"));
@@ -57,6 +58,13 @@ export function classifyGithubHttpResult(
     return "rate_limited";
   }
   if ((status >= 200 && status < 300) || opts.okStatuses?.includes(status)) {
+    return "ok";
+  }
+  // Optional/soft probes (e.g. Checks API reads with an Actions: Read-only token, anonymous fallbacks on private repos,
+  // or disabled GitHub Watch alert feeds) routinely answer 404 or plain 403. Treat those as ok so normal operation doesn't
+  // trip the >5/hour refused-calls CEO alert, while still classifying 401 and 403s naming a suspended/revoked/blocked
+  // account as refused.
+  if (opts.optionalProbe && (status === 404 || (status === 403 && !STOPPED_ACCOUNT_TEXT.test(msg)))) {
     return "ok";
   }
   return "refused";

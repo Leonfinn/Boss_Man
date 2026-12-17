@@ -161,7 +161,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     }
     if (deps.onCall && ctx.companyId) {
       const msg = json && typeof json === "object" && "message" in json ? String((json as { message: unknown }).message) : "";
-      const result = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg });
+      const result = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg, optionalProbe: !!init?.soft });
       await Promise.resolve(deps.onCall({ companyId: ctx.companyId, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, kind: "read", result })).catch(() => undefined);
     }
     const remaining = res.headers.get("x-ratelimit-remaining");

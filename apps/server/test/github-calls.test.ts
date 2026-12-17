@@ -111,8 +111,11 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
         return jsonRes({ number: 7, html_url: "https://github.com/example/repo/pull/7", state: "open" }, 201);
       }
       if (url.includes("/check-runs/77/annotations")) {
-        // Fine-grained token gets 403 -> anonymousGet succeeds.
+        // Fine-grained token gets plain 403 -> anonymousGet succeeds (optional probe: neither is a refusal).
         return auth ? jsonRes({ message: "Resource not accessible" }, 403) : jsonRes([], 200);
+      }
+      if (url.includes("/actions/runs?head_sha=badtoken")) {
+        return jsonRes({ message: "Resource not accessible by personal access token" }, 403);
       }
       if (url.includes("/actions/runs?branch=main")) {
         return jsonRes({ message: "API rate limit exceeded" }, 403, { "x-ratelimit-remaining": "0" });
@@ -131,8 +134,9 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
       tokenName: "GIT_TOKEN",
     };
 
-    // 1. Read (ok + refused + anonymous fallback + rate_limited)
-    await hosts.jobAnnotations(cfg, mainTok, 77); // 1 refused (GIT_TOKEN) + 1 ok (anonymous)
+    // 1. Read (ok + optional probe + real refused + anonymous fallback + rate_limited)
+    await hosts.jobAnnotations(cfg, mainTok, 77); // 1 ok (GIT_TOKEN optional probe) + 1 ok (anonymous)
+    await hosts.ciStatus(cfg, mainTok, "badtoken").catch(() => undefined); // 1 refused (GIT_TOKEN)
     await hosts.workflowRuns(cfg, mainTok, "main").catch(() => undefined); // 1 rate_limited (GIT_TOKEN)
 
     // 2. Re-run (GIT_CI_TOKEN ok; GIT_CI_TOKEN permission refused -> GIT_TOKEN ok; GIT_CI_TOKEN suspended -> paused with no GIT_TOKEN call)
@@ -181,6 +185,7 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
       rows.find((r) => r.hour.toISOString() === hourIso && r.tokenName === tokenName && r.kind === kind && r.result === result)?.count ?? 0;
 
     // Verify all 5 kinds + all 3 results + secret names + hourly bucketing.
+    expect(find("2026-12-12T10:00:00.000Z", "GIT_TOKEN", "read", "ok")).toBe(2); // jobAnnotations optional probe + open() GET /pulls
     expect(find("2026-12-12T10:00:00.000Z", "GIT_TOKEN", "read", "refused")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "anonymous", "read", "ok")).toBe(1);
     expect(find("2026-12-12T10:00:00.000Z", "GIT_TOKEN", "read", "rate_limited")).toBe(1);
@@ -338,5 +343,81 @@ describe("BOS-4245: GitHub call counting, pruning, alerts and export", () => {
       count: 1,
     });
     await c.close();
+  });
+
+  it("does not count expected optional Checks-API probes or 404 lookup reads as refused or raise a CEO card, while 401 and suspended-account 403 still count as refused", async () => {
+    const clock = new Date("2026-12-12T14:15:00.000Z");
+    const calls = githubCallsService(ctx.db, {
+      alert: (input) => ctx.alerts.raise(input),
+      homeCompany: async () => ctx.mine.company.id,
+      now: () => clock,
+    });
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/check-runs/7/annotations")) {
+        return jsonRes({ message: "Resource not accessible by personal access token" }, 403);
+      }
+      if (url.includes("/check-runs/8/annotations")) {
+        return jsonRes({ message: "Your account is suspended" }, 403);
+      }
+      if (url.includes("/check-runs/9/annotations")) {
+        return jsonRes({ message: "Bad credentials" }, 401);
+      }
+      if (url.includes("/actions/workflows/ci.yml/runs") || url.includes("/actions/jobs/7/logs") || url.includes("/actions/runs?head_sha=missing")) {
+        return jsonRes({ message: "Not Found" }, 404);
+      }
+      if (url.includes("/actions/jobs/8/logs")) {
+        return jsonRes({ message: "Resource not accessible by personal access token" }, 403);
+      }
+      return jsonRes({}, 200);
+    };
+
+    const hosts = gitHostService({ fetch: mockFetch, onCall: (e) => calls.record(e) });
+    const cfg: GitHostConfig = {
+      kind: "github",
+      apiBase: "https://api.github.com",
+      owner: "example",
+      repo: "app",
+      companyId: ctx.mine.company.id,
+      projectId: ctx.mine.project.id,
+      tokenName: "GIT_TOKEN",
+    };
+
+    // More than 5 expected optional probes + 404 lookup reads in one hour must not raise a refused-calls CEO card.
+    await hosts.runsOfWorkflow(cfg, "tok", "ci.yml", "main").catch(() => undefined); // 404
+    await hosts.jobAnnotations(cfg, "tok", 7); // 403 (GIT_TOKEN) + 403 (anonymous)
+    await hosts.jobAnnotations(cfg, "tok", 7); // 403 (GIT_TOKEN) + 403 (anonymous)
+    await hosts.jobLog(cfg, "tok", 7).catch(() => undefined); // 404
+    await hosts.ciStatus(cfg, "tok", "missing").catch(() => undefined); // 404
+    await hosts.cancelRuns(cfg, "tok", "missing").catch(() => undefined); // 404
+
+    const refusedBefore = await ctx.db
+      .select()
+      .from(githubCallCounts)
+      .where(and(eq(githubCallCounts.companyId, ctx.mine.company.id), eq(githubCallCounts.result, "refused")));
+    expect(refusedBefore).toEqual([]);
+
+    const cardsBefore = await ctx.db
+      .select()
+      .from(decisions)
+      .where(and(eq(decisions.companyId, ctx.mine.company.id), sql`${decisions.context}->'ladder'->>'kind' = 'github_calls_refused'`));
+    expect(cardsBefore).toHaveLength(0);
+
+    // Real auth/suspension refusals on optional probes and non-optional reads still count as refused.
+    await hosts.jobAnnotations(cfg, "tok", 8); // 403 suspended (refused) + anonymous 403 suspended (refused)
+    await hosts.jobAnnotations(cfg, "tok", 9); // 401 bad credentials (refused) + anonymous 401 (refused)
+    await hosts.jobLog(cfg, "tok", 8).catch(() => undefined); // non-optional 403 (refused)
+    expect(classifyGithubHttpResult(403, { optionalProbe: true, headers: new Headers({ "x-ratelimit-remaining": "0" }) })).toBe("rate_limited");
+    expect(classifyGithubHttpResult(403, { optionalProbe: true, message: "Your account is suspended" })).toBe("refused");
+    expect(classifyGithubHttpResult(401, { optionalProbe: true, message: "Bad credentials" })).toBe("refused");
+    expect(classifyGithubHttpResult(403, { optionalProbe: true, message: "Resource not accessible by personal access token" })).toBe("ok");
+
+    const refusedAfter = await ctx.db
+      .select()
+      .from(githubCallCounts)
+      .where(and(eq(githubCallCounts.companyId, ctx.mine.company.id), eq(githubCallCounts.result, "refused")));
+    const totalRefused = refusedAfter.reduce((s, r) => s + r.count, 0);
+    expect(totalRefused).toBe(5);
   });
 });
