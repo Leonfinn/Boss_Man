@@ -110,11 +110,11 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 6747b33eafebdddd9e2ccb223d31c9549f3b8f75 -->
+<!-- Docs checked up to 723e98ad777a5840a5b047dbfa46dfd5aab7bc59 -->
 
 ## 11 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.6**
 
 - Website: the silent video that loops on the home page now has a **Pause** button, so you can stop it. The button changes to **Play** while the video is paused. Under the video, "Read what the video shows" opens a text version of it. You can now reach the sideways-scrolling roadmap picture with the keyboard. With reduced motion switched on, the video does not play by itself: you see a still picture with a **Play** button, and after you press it the keyboard focus moves to the **Pause** button.
 - Website: the home page's promo video is re-recorded, so its merge queue scene and its "Docs" tab match the app as it is today.
@@ -125,7 +125,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 10 December 2026
 
-**In image 0.1.0-beta.5**
+**In image 0.1.0-beta.6**
 
 - Board: in the Blocked lane, a ticket waiting on another ticket now says where that ticket really is: "approved, waiting to merge", "being checked" or "in review". Before, it always said "(in review)". The "Waits on" line on the ticket page uses the same words.
 - Ticket page: the "Waits on" rows in the side panel no longer squash their label into one letter per line, on a phone or a desktop. A row that waits until the other ticket merges shows that when you hover it. A row that waits until the other ticket is done shows "until done" on one line.
