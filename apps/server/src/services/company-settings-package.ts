@@ -62,6 +62,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
+  "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
 };
 
 /**
