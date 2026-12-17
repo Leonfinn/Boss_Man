@@ -110,4 +110,23 @@ grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
 [ "$(run_gate workflow_dispatch skipped)" = false ] || fail "a hand-started run is always tested"
 [ ! -s "$t/log" ] || fail "a hand-started run must not read any Release run"
 
+# 6. BOS-4350: the install job (one run per architecture, from the matrix) routes Docker Hub pulls through the mirror before
+# anything pulls: the mirror step is there, only for an installable release, and comes before the registry login and
+# before the step that installs from the images (the first pulls of pgvector and caddy).
+inst="$(job install)"
+[ -n "$inst" ] || fail "no install job found"
+mirror_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/use-docker-mirror.sh$' | cut -d: -f1)"
+[ -n "$mirror_line" ] || fail "the install job must run scripts/use-docker-mirror.sh (BOS-4350)"
+[ "$(printf '%s\n' "$mirror_line" | wc -l)" = 1 ] || fail "the install job must run the mirror script once"
+login_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/docker-login.sh$' | cut -d: -f1)"
+pull_line="$(printf '%s\n' "$inst" | grep -n 'scripts/install-images.test.sh' | head -n 1 | cut -d: -f1)"
+[ -n "$login_line" ] || fail "the install job lost its registry login"
+[ -n "$pull_line" ] || fail "the install job lost its install step"
+[ "$mirror_line" -lt "$login_line" ] || fail "the mirror step must come before the registry login"
+[ "$mirror_line" -lt "$pull_line" ] || fail "the mirror step must come before the install from the images"
+printf '%s\n' "$inst" | grep -B3 'run: scripts/use-docker-mirror.sh$' | grep -qF "env.INSTALLABLE == 'yes'" \
+  || fail "the mirror step must run only when the release can be installed"
+printf '%s\n' "$inst" | grep -qx '          - arch: amd64' || fail "the install job lost its amd64 run"
+printf '%s\n' "$inst" | grep -qx '          - arch: arm64' || fail "the install job lost its arm64 run"
+
 echo "install-test-workflow: ok"
