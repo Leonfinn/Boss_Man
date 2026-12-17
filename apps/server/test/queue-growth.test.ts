@@ -202,7 +202,7 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     expect(await queueGrowthOverReason(s.db, s.companyId, t)).toContain(`not over ${OLDEST_WAIT_MIN}`);
   });
 
-  it("triggers on rising servable pre_review and seated merge jobs over 60 min, and closes once wait drops <= 60 min or growth stops", async () => {
+  it("triggers on rising servable pre_review and seated merge jobs over 60 min, stays open on a plateau while overdue, and closes once wait drops <= 60 min", async () => {
     const s = await setup({ train: true });
     let t = new Date("2026-12-10T09:00:00Z");
 
@@ -240,8 +240,9 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     const closeByAge = await queueGrowthOverReason(s.db, s.companyId, t);
     expect(closeByAge).toMatch(/the oldest waiting check has waited \d+ minutes, not over 60/);
 
-    // Re-queue an old servable pre_review (> 60 min) and stop growth: closes via growth stopping.
-    await s.addJob(await s.addTicket(), new Date(t.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
+    // Re-queue an old servable pre_review (> 60 min) and plateau for 3 passes: opening trigger turns false,
+    // but an open fault must stay open while the overdue backlog still stands (BOS-4122).
+    const overdueJob = await s.addJob(await s.addTicket(), new Date(t.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
     for (let i = 0; i < 3; i++) {
       await recordQueueReading(s.db, s.companyId, t);
       t = new Date(t.getTime() + MIN);
@@ -249,7 +250,11 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     const g2 = await queueGrowing(s.db, s.companyId, t);
     expect(g2.oldestMin).toBeGreaterThan(OLDEST_WAIT_MIN);
     expect(g2.growing).toBe(false);
-    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBe("the queue is no longer longer than 3 passes ago");
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Once the overdue pre_review starts running, only <= 60 min checks remain and the closer clears.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, overdueJob.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toMatch(/the oldest waiting check has waited \d+ minutes, not over 60/);
   });
 
   it("ignores queued jobs belonging to other companies", async () => {
@@ -266,6 +271,64 @@ describe("queueNow and queueGrowing: servable queued checks only (BOS-4088)", ()
     });
 
     expect(await queueNow(s.db, s.companyId)).toEqual({ len: 0, oldestQueuedAt: null });
+  });
+});
+
+describe("queueGrowthOverReason: stays open on overdue plateaus and closes when the backlog clears (BOS-4122)", () => {
+  it("stays open across a 6-pass plateau and partial drain while oldestMin > 60, while keeping queueGrowing false", async () => {
+    const s = await setup({ train: false });
+    let t = new Date("2026-12-10T23:56:00Z");
+
+    // Live BOS-4122 shape: 19 waiting checks with oldest at 84 min, plateauing [19,19,19,19,19,19].
+    const jobs: Array<{ id: string }> = [];
+    jobs.push(await s.addJob(await s.addTicket(), new Date(t.getTime() - 84 * MIN), { kind: "pre_review", scope: "quick" }));
+    for (let i = 1; i < 19; i++) {
+      jobs.push(await s.addJob(await s.addTicket(), new Date(t.getTime() - 10 * MIN), { kind: "pre_review", scope: "quick" }));
+    }
+
+    for (let i = 0; i < 6; i++) {
+      await recordQueueReading(s.db, s.companyId, t);
+      t = new Date(t.getTime() + MIN);
+    }
+
+    // Opening trigger is false on a flat plateau, but the closer keeps the open fault open while oldestMin > 60.
+    const flat = await queueGrowing(s.db, s.companyId, t);
+    expect(flat.len).toBe(19);
+    expect(flat.oldestMin).toBe(90);
+    expect(flat.growing).toBe(false);
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Partial drain (19 -> 15) while the 90-min check is still queued: still open.
+    for (let i = 1; i <= 4; i++) {
+      await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, jobs[i]!.id));
+    }
+    await recordQueueReading(s.db, s.companyId, t);
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBeNull();
+
+    // Once the overdue check starts running, remaining checks are 16 min old (<= 60): closes.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: t }).where(eq(checkJobs.id, jobs[0]!.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, t)).toBe("the oldest waiting check has waited 16 minutes, not over 60");
+  });
+
+  it("closes when the servable queue empties even if unservable merge jobs remain", async () => {
+    const s = await setup({ train: true });
+    const now = new Date("2026-12-11T00:30:00Z");
+
+    const seated = await s.addTicket();
+    const waiter = await s.addTicket();
+    const { train } = trainFor(s.projectId, 1);
+    train.join(seated, { priority: 1, place: 1 });
+    train.join(waiter, { priority: 1, place: 2 });
+
+    // Unservable 300-min trainHeld merge stays queued, plus one overdue servable pre_review.
+    await s.addJob(waiter, new Date(now.getTime() - 300 * MIN), { kind: "merge" });
+    const servable = await s.addJob(await s.addTicket(), new Date(now.getTime() - 80 * MIN), { kind: "pre_review", scope: "quick" });
+
+    expect(await queueGrowthOverReason(s.db, s.companyId, now)).toBeNull();
+
+    // Once the servable check starts, no servable checks remain -> closes.
+    await s.db.update(checkJobs).set({ state: "running", startedAt: now }).where(eq(checkJobs.id, servable.id));
+    expect(await queueGrowthOverReason(s.db, s.companyId, now)).toBe("no servable checks wait in the queue");
   });
 });
 

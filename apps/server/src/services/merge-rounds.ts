@@ -13,6 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
+import { classifyGitPushError } from "./github-calls.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
@@ -37,13 +38,19 @@ export async function waitOutFailedSeat(
   ciWaits: Map<string, { since: number; waiting: string[] }>,
   train: Pick<MergeTrain, "ciFailure">,
   ticketId: string,
-  ciStop: { stopped: boolean },
+  ciStop: { stopped: boolean; disabled?: boolean },
   pause: () => Promise<unknown>,
+  ciOff?: () => Promise<boolean>,
 ): Promise<"stopped" | "covered" | "restack" | "stands"> {
   ciWaits.set(ticketId, { since: Date.now(), waiting: [] });
   try {
     for (;;) {
       if (ciStop.stopped) return "stopped";
+      if (ciOff && (await ciOff().catch(() => false))) {
+        ciStop.disabled = true;
+        ciStop.stopped = true;
+        return "stopped";
+      }
       const v = train.ciFailure(ticketId);
       if (v !== "wait") return v;
       await pause();
@@ -74,11 +81,11 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 }
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
-  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
-  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks, ci } = a;
-  const { publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
+  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
+  const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const { ciNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
-  const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase) : null;
+  const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
   // The runner does one git job per repo at a time, so a merge can queue behind other agents' fetches and
   // worktree set-ups before its own fetch and push; two minutes wasn't enough on a busy project. A merge
   // that finishes after this is still safe: trying again finds the branch already merged.
@@ -94,7 +101,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const retargetSwitch = mergeRetarget;
   // Never while CI gating is on (BOS-1070): CI was published for this commit, and a retargeted tree is one CI never ran on.
   // With CI, ciRefreshOn below (BOS-1820) refreshes only a merge whose pass couldn't be carried, and restarts its CI run.
-  const retargetOn = async () => !ci && (await retargetSwitch());
+  const retargetOn = async () => !(await ciNow()) && (await retargetSwitch());
   // BOS-1365: one job per merge. Two jobs on one tree each waited for a slot and a quick merge landed in between. When the
   // deep check differs from the project check, one job runs both (project check first, with FULL_CHECK_NEXT so it skips what
   // the deep check repeats). The deep check is "also", never instead. skipChecks leaves `checks` empty, so nothing is queued.
@@ -103,7 +110,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // carryFrom (BOS-1820) only reaches a runner that announced "merge-refresh" (ciRefreshOn checks that).
   const prepare = (base?: string, carryFrom?: { commit: string; tree: string }) => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "prepare", ...(base ? { base } : {}), ...(carryFrom ? { carryFrom } : {}) }), MERGE_WAIT_MS);
   const whilePushing = <R extends { status: string }>(push: () => Promise<R>) => markPushing(pushing, ticketId, push);
-  const finish = (prep: Prepared, expectBase?: string, carry?: boolean) => whilePushing(() => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "finish", commit: prep.commit, tree: prep.tree, ...(expectBase ? { expectBase } : {}), ...(carry ? { carry: true } : {}) }), MERGE_WAIT_MS));
+  const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
+    try {
+      const res = await run();
+      if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (gitHost === "github" && /couldn't push/i.test(msg)) {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: classifyGitPushError(msg) })).catch(() => undefined);
+      }
+      throw err;
+    }
+  };
+  const finish = (prep: Prepared, expectBase?: string, carry?: boolean) =>
+    whilePushing(() => recordMainPush(() => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "finish", commit: prep.commit, tree: prep.tree, ...(expectBase ? { expectBase } : {}), ...(carry ? { carry: true } : {}) }), MERGE_WAIT_MS)));
   // BOS-1762: carry only to a runner that announced "merge-carry" (an older one's zod would drop it), and only while the
   // owner's switch is on. Read once per attempt.
   const carryOn = deps.runners.can(runner.id, "merge-carry") && (await mergeCarry());
@@ -113,7 +136,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    * the carry lands it with no second GitHub run. Needs the carry itself, a runner that answers prepare's carryFrom, and
    * the owner's merge_retarget switch (Settings → Checks, "Rebuild waiting merges when main moves"), which turns both refreshes off.
    */
-  const ciRefreshOn = async () => !!ci && carryOn && deps.runners.can(runner.id, "merge-refresh") && (await retargetSwitch());
+  const ciRefreshOn = async () => !!(await ciNow()) && carryOn && deps.runners.can(runner.id, "merge-refresh") && (await retargetSwitch());
   const turnCapMs = (await mergeTurnMinutes()) * 60_000;
   const inReviewNow = async (id: string) => (await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, id)))[0]?.state === "review";
   type WaitEnd = { status: "left_review" } | { status: "handed_over" };
@@ -260,7 +283,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const [r] = await db.select({ fix: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
     return !!r?.fix;
   };
-  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
+  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
     for (const command of queuedChecks) {
       {
@@ -286,6 +309,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const started = async (j: typeof job) => {
           if (j.startedAt && j.startedAt.getTime() !== seenStart) {
             seenStart = j.startedAt.getTime();
+            // BOS-4239: the merge train's last member pushes to GitHub once its stack's checks have begun (MergeTrain.ciPlan).
+            o.onStarted?.(prep.commit);
             // BOS-1435: where it runs, so the merge-line record shows a check that ran on a check worker.
             const ranOn = j.workerId ? ((await db.select({ name: checkWorkers.name }).from(checkWorkers).where(eq(checkWorkers.id, j.workerId)))[0]?.name ?? "a check worker") : "company runner";
             await lineEvent(db, t, { event: "check_started", ...line, ranOn }, j.startedAt);
@@ -452,7 +477,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     // BOS-1371: the first round of an adopted merge uses the live job's commit and tree; any trouble falls back to a normal prepare.
     // The train doesn't adopt: it re-prepares, and the same tree reuses the live job through enqueue. Nor does CI gating: an
     // adopted commit was never published, so CI would start from scratch on it anyway, and a normal prepare does that.
-    let adopted = ci ? undefined : opts?.adopt;
+    let adopted = (await ciNow()) ? undefined : opts?.adopt;
     // BOS-1820: the merge a refreshed round moved its queued job to. The next round starts on it without preparing again and
     // isn't counted: nothing was checked or landed, so it is no rebuild and earns no landing turn.
     let refreshed: Prepared | undefined;
@@ -468,10 +493,13 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const wasAdopted = !!adopted;
       adopted = undefined;
       const ref = { prep };
+      // BOS-4239: GitHub gets this merge copy only once its check has started (alongsideCi), so a refresh while it waits for a
+      // slot costs no push.
+      const started = { started: false };
       const r = await alongsideCi(prep, async (stop) => {
-        const end = await runRound(ref, { refresh: retargetOn, ...(refreshes < MAX_CI_REFRESHES ? { ciRefresh: ciRefreshOn } : {}), stop, leftReview });
+        const end = await runRound(ref, { refresh: retargetOn, ...(refreshes < MAX_CI_REFRESHES ? { ciRefresh: ciRefreshOn } : {}), stop, leftReview, onStarted: () => (started.started = true) });
         return end.status === "passed" || end.status === "stopped" ? null : end;
-      });
+      }, started);
       if (r?.status === "refreshed") {
         refreshes++;
         const why = r.prep.carry?.ok === false ? r.prep.carry : { why: "main changed", files: undefined };
@@ -522,10 +550,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // the "check merged result" variant (the runner checking inside this call): with the server queue always on, a merge
   // that has checks goes through serverMerge or the train.
   function plainMerge() {
-    return whileActive(() => whilePushing(() => askMerge(
+    return whileActive(() => whilePushing(() => recordMainPush(() => askMerge(
       (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: gateMergeMessage(t.title, ticketId) }),
       MERGE_WAIT_MS,
-    )));
+    ))));
   }
   /**
    * Merge train (BOS-1366, DR-059): seated in line order with up to one member per check slot, prepared on main plus the
@@ -644,6 +672,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const ciStop: CiStop = { stopped: false };
       const side: { end: TrainCiEnd | null } = { end: null };
       let finished = false;
+      let coveredBy: { ticketId: string; commit: string } | null = null;
       const behind = () => {
         const c = train.ciCoveredBy(ticketId);
         return c && c.ticketId !== ticketId ? c : null;
@@ -652,12 +681,18 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const [n] = await namedTickets([id]).catch(() => []);
         return n?.ref ?? (n ? `"${n.title}"` : "a ticket behind it");
       };
-      // Stops this member's own wait as soon as a pass behind covers it.
+      // Stops this member's own wait as soon as a pass behind covers it, or when "Wait for GitHub CI before merging" is turned off (BOS-4325).
       const watch = (async () => {
         while (!finished && !ciStop.stopped) {
           const c = behind();
           if (c) {
+            coveredBy = c;
             ciStop.why ??= `${COVERED_WHY} ${await refOf(c.ticketId)}'s GitHub run, which holds this change`;
+            ciStop.stopped = true;
+            return;
+          }
+          if (!(await waitForCi().catch(() => true))) {
+            ciStop.disabled = true;
             ciStop.stopped = true;
             return;
           }
@@ -665,21 +700,86 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         }
       })();
       const covered = async (c: { ticketId: string; commit: string }, failed: Extract<CiOutcome, { kind: "failed" }> | null): Promise<TrainCiEnd> => {
+        train.ciState(ticketId, prep.commit, "accepted");
         await ciCovered(prep, { by: c.ticketId, byRef: await refOf(c.ticketId), byCommit: c.commit }, failed);
         return { kind: "ok" };
       };
+      /**
+       * BOS-4239: before pushing, ask the train (ciPlan) on every poll. While a member behind it runs on GitHub for it, this one
+       * pushes nothing and writes no ci_wait_started: the watch above lands it on that member's pass (ci_covered). While it is the
+       * last member and no check of its stack has started, it waits too. True: push now; false: the wait was stopped (covered,
+       * restacked or the attempt ended).
+       * The member's GitHub wait marker (ctx.ciWaits: Merges tab, mergeState, server_status, the update quiet check) is set only
+       * once the member it rides on has pushed (its run is pending or passed): before that nothing is on GitHub for it, and its
+       * own check's phase is the true one. Leaving the deferral (hold or push) puts its train state back to "none".
+       */
+      const planCi = async (): Promise<boolean> => {
+        let shown: string | null = null;
+        let since = 0;
+        const hide = () => {
+          if (shown !== null) ctx.ciWaits.delete(ticketId);
+          shown = null;
+        };
+        try {
+          for (;;) {
+            // A copy that handed over (blue/green) never pushes: the server now in charge has its own train and pushes for it.
+            if (ciStop.stopped || (deps.isLeader && !deps.isLeader())) return false;
+            const plan = train.ciPlan(ticketId);
+            if (plan.kind !== "defer") {
+              train.ciUndefer(ticketId);
+              hide();
+              if (plan.kind === "push") {
+                if (!(await waitForCi().catch(() => true))) {
+                  ciStop.disabled = true;
+                  ciStop.stopped = true;
+                  return false;
+                }
+                return true;
+              }
+            } else {
+              train.ciState(ticketId, prep.commit, "deferred");
+              const pushed = train.ciOf(plan.to);
+              if (pushed !== "pending" && pushed !== "passed") hide();
+              else if (plan.to !== shown) {
+                const first = since === 0;
+                if (first) since = Date.now();
+                shown = plan.to;
+                const ref = await refOf(plan.to);
+                if (ciStop.stopped) return false;
+                ctx.ciWaits.set(ticketId, { since, waiting: [], rides: ref });
+                if (first) await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI for this merge rides on ${ref}'s run: ${ref} is stacked on this one in the merge queue, so its merge copy holds this change, and its pass lets this one land too. This merge pushes a copy of its own only if that run fails or ${ref} leaves the merge queue. Nothing to do.` }).catch(() => undefined);
+              }
+            }
+            await pause();
+          }
+        } finally {
+          hide();
+        }
+      };
       const done = (async (): Promise<TrainCiEnd> => {
-        train.ciState(ticketId, prep.commit, "pending");
         let o: CiOutcome;
         try {
-          // BOS-3192: a network fault on the publish push is retried in place (same commit), so the seat and the seats behind keep theirs.
-          const r = await gitOnce(() => publishAndWait(prep, ciStop), () => ciStop.stopped);
-          o = r === "cancelled" || isGone(r) ? { kind: "stopped" } : r;
+          if (!(await planCi())) o = { kind: "stopped" };
+          else {
+            train.ciState(ticketId, prep.commit, "pending");
+            // BOS-4239: a deferral that ended after this member's own check passed (the member behind failed on GitHub or
+            // left): GitHub's time after the gate's pass counts from this push, not from that pass.
+            if (ciStop.ownPassedAt !== undefined) ciStop.ownPassedAt = Date.now();
+            // BOS-3192: a network fault on the publish push is retried in place (same commit), so the seat and the seats behind keep theirs.
+            const r = await gitOnce(() => publishAndWait(prep, ciStop), () => ciStop.stopped);
+            o = r === "cancelled" || isGone(r) ? { kind: "stopped" } : r;
+          }
         } finally {
           finished = true;
         }
-        const covering = ciStop.why?.startsWith(COVERED_WHY) ? behind() : null;
+        const covering = ciStop.why?.startsWith(COVERED_WHY) ? (behind() ?? coveredBy) : null;
         if (covering) return covered(covering, null);
+        // BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting: mark accepted so unproven counts and
+        // any member behind in ciFailure unblock, and let this member land on Boss Man's own check.
+        if (ciStop.disabled) {
+          train.ciState(ticketId, prep.commit, "accepted");
+          return { kind: "ok" };
+        }
         // Halted (the member restacked, or its own side ended the attempt): this answer is for a commit that won't land, so
         // it is dropped, as alongsideCi drops CI's answer once the gate's own side has ended the attempt.
         if (o.kind === "stopped" || ciStop.stopped) return { kind: "stopped" };
@@ -687,7 +787,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           train.ciState(ticketId, prep.commit, "failed");
           // BOS-3115: publishAndWait cleared this seat's GitHub wait when its own run ended, but it is still waiting on GitHub
           // CI: the runs of the members ahead decide its fate. Say so, not "building the merge copy or pushing".
-          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause);
+          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause, async () => !(await waitForCi()));
+          if (ciStop.disabled) {
+            train.ciState(ticketId, prep.commit, "accepted");
+            return { kind: "ok" };
+          }
           if (v === "stopped") return { kind: "stopped" };
           if (v === "covered") return covered(train.ciCoveredBy(ticketId)!, o);
           if (v === "restack") return { kind: "restack" };
@@ -885,8 +989,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const ref = { prep };
           // BOS-2360: with CI gating, GitHub runs on this member's commit beside its own check; `halt` in `finally` stops
           // the wait whenever this member restacks or its attempt ends without landing.
+          // BOS-4325: re-read wait_for_ci live on every merge slot and restack so unticking the switch never pushes a new CI branch.
           const ownStop: CiStop = { stopped: false };
-          const side = ci ? trainCi(prep, ownStop) : null;
+          const activeCi = await ciNow();
+          const side = activeCi ? trainCi(prep, ownStop) : null;
           let haltWhy = "the merge train prepared it again on a new base";
           /**
            * The member's own side ends the attempt: GitHub's wait stops first (as alongsideCi's `stop`). If GitHub's verdict
@@ -913,13 +1019,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             runRound(ref, {
               // Only the head refreshes on a moved main (BOS-1344): the others are built on the member ahead, not on main.
               // With CI gating retargetOn is off: GitHub runs on this commit.
-              refresh: async () => train.isHead(ticketId) && (await retargetOn()),
+              refresh: async () => train.isHead(ticketId) && (!side || side.end() === "ok") && (await retargetOn()),
               stale: () => train.stale(ticketId),
               // BOS-3983: a fix already seated (the head, or behind members built on the broken main) claims the train when
               // main turns red while its check waits or runs, so nobody new is seated meanwhile.
               poll: claimFix,
               // Only the head retargets, and its refresh prepares on main.
               onRetarget: (f) => train.retargeted(ticketId, { base: f.targetSha, commit: f.commit, tree: f.tree, onMain: true }),
+              onStarted: (c) => train.checkStarted(ticketId, c),
               train: seatOf,
               leftReview,
               ...(side ? { stop: ownStop } : {}),
@@ -1049,8 +1156,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const m1: MergeResult | PushResult | ServerMergeEnd | Early = serverChecks
     ? await whileActive(trainMode ? trainMerge : () => withTurn(serverMerge()))
     : pr
-    ? await whileActive(() => askMerge<PushResult>((requestId) => ({ type: "workspace.push", requestId, projectId: t.projectId, ticketId, target: defaultBranch }), MERGE_WAIT_MS))
-    : ci
+    ? await whileActive(() => recordMainPush(() => askMerge<PushResult>((requestId) => ({ type: "workspace.push", requestId, projectId: t.projectId, ticketId, target: defaultBranch }), MERGE_WAIT_MS)))
+    : (await ciNow())
     ? await whileActive(() => withTurn(unqueuedCiMerge()))
     : await plainMerge();
   return { m1, pr };

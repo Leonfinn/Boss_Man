@@ -19,7 +19,7 @@ import { activity, agentSkills, agents, checkJobs, companies, costEvents, decisi
 import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
-import { settledCardView, settledCardWake } from "./settled-card-wakes.js";
+import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
@@ -34,7 +34,7 @@ import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, holdReaso
 import { createLaneWatch } from "./lane-watch.js";
 import { limitUnderHold, softHold, softHoldReason } from "./deploy-wait-hold.js";
 import { RETRO_DUTY, RETRO_REASON } from "./retro.js";
-import { SCRUM_MASTER_DUTY, WATCHDOG_REASON } from "./watchdog.js";
+import { SCRUM_MASTER_DUTY, WATCHDOG_REASON, WATCHDOG_REWAKE_REASON } from "./watchdog.js";
 import { HARD_STOP, LEAVE_BUDGET, RAISE_BUDGET, unblockedNote } from "./decisions.js";
 import { ownerActed } from "./stale-requests.js";
 import type { fundingService } from "./funding.js";
@@ -218,8 +218,10 @@ const CLOSED_TICKET_REASON = "the ticket was already finished, so there was noth
  * result and a "checking an old card" re-check of its state note. Once the ticket is done each only confirms
  * there is nothing left (the retro's BOS-2129, BOS-2132, BOS-1984), and a closed ticket's booking and note
  * are already cleared or no longer flagged (monitorDue, ownerActed skip done tickets).
+ * BOS-4201 adds WATCHDOG_REWAKE_REASON ("watchdog re-wake") so a watchdog re-wake queued while the ticket was open
+ * is dropped once the ticket is finished.
  */
-const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "event arrived", "check_result", "checking an old card"]);
+const REPLAY_REASONS = new Set(["woken by owner", "nudge", "message", "chased", "assigned", "unblocked", "check due", "event arrived", "check_result", "checking an old card", WATCHDOG_REWAKE_REASON]);
 
 /**
  * Whether this waiting wake has nothing to act on any more (BOS-256): it is a replay, the ticket is
@@ -248,7 +250,7 @@ export const NUDGE_DROPPED_REASON = "nudge dropped";
 const SUPERSEDED_REASONS = [CHECK_RESULT_REASON, "check due", "checking an old card"];
 // Not "event arrived": each one names its own event, and an older unstarted copy is not replaced by a newer, different one.
 /** BOS-1791: wakes that hand a ticket to its assignee; dropped when the ticket was parked or reassigned after they were queued. */
-const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle"]);
+const PARKED_DROP_REASONS = new Set(["assigned", "check due", "event arrived", CHECK_RESULT_REASON, "unblocked", "chased", "idle slot", "idle agents", "spare capacity", "urgent idle", WATCHDOG_REWAKE_REASON]);
 /** BOS-2309: sent to a run still working a ticket that has just finished, and put in the prompt of a run started for a finished ticket. */
 const FINISHED_TICKET_MESSAGE = "Message from Boss Man (ticket finished): this ticket is now done. Unless you owe a review or hold another ticket, record a one-line note, then end your run now: your run slot is needed for other work.";
 const SUPERSEDED_WAKE_REASON = "replaced by a newer wake for the same ticket";
@@ -1186,6 +1188,16 @@ export function schedulerService(
     if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
     const [t] = known !== undefined ? (known ? [{ state: known.systemState, assignee: known.assigneeAgentId }] : []) : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t) return null;
+    // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
+    // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
+    // unassigned/reassigned, launching the queued re-wake only wastes a run.
+    if (w.reason === WATCHDOG_REWAKE_REASON) {
+      if (t.state === "done") return CLOSED_TICKET_REASON;
+      if (t.state === "review" || t.state === "watching") return `the ticket is already in ${t.state}, so there was nothing to do`;
+      if (t.assignee && t.assignee !== w.agentId) return "the ticket was given to another agent, so there was nothing to do";
+      if (!t.assignee || t.state === "backlog") return "the ticket was parked or unassigned, so there was nothing to do";
+      return null;
+    }
     if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
     if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
     return null;
@@ -2499,17 +2511,21 @@ export function schedulerService(
         const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
+          if (w.reason === WATCHDOG_REWAKE_REASON && w.ticketId) {
+            await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake (${parked}) instead of starting a run`, at: now() });
+          }
           await tellNudgeSenders([w.id], parked);
           result.dropped++;
           continue;
         }
         // BOS-3558: a CEO card wake whose cards were all answered since it was queued would only start a run that is told
         // "That decision has already been answered". dropSettledCardWakes() does this when the answer is recorded; this
-        // covers a card closed some other way and a wake queued just after the answer.
+        // covers a card closed some other way and a wake queued just after the answer. BOS-4124: the same for a fault wake
+        // (the fixer's or the CEO's) whose fault card was withdrawn or answered while the wake waited.
         const settledCard = await settledCardWake(db, w);
         if (settledCard) {
           await db.update(wakes).set({ status: "dropped", statusReason: settledCard }).where(eq(wakes.id, w.id));
-          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake for the CEO: ${settledCard}`, at: now() });
+          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: droppedCardWakeSummary(w.reason, settledCard), at: now() });
           result.dropped++;
           continue;
         }
