@@ -67,7 +67,7 @@ function holdPhrase(holds: MergeHold[], waits: Map<string, WaitMeta>, holdRows: 
 
 /** Progress counts for several groups of tickets (feature cards, and each feature's milestones) from one read. */
 export async function progressForGroups(db: Db, groups: Array<{ key: string; tickets: ProgressTicket[] }>): Promise<Map<string, FeatureProgress>> {
-  const byId = new Map<string, ProgressTicket>();
+  const byId = new Map<string, ProgressTicket>(); // not state: local to this one call
   for (const g of groups) for (const t of g.tickets) byId.set(t.id, t);
   const rows = [...byId.values()];
   const ids = rows.map((r) => r.id);
@@ -78,17 +78,17 @@ export async function progressForGroups(db: Db, groups: Array<{ key: string; tic
     ids.length ? db.selectDistinct({ ticketId: runs.ticketId }).from(runs).where(inArray(runs.ticketId, ids)) : Promise.resolve([]),
   ]);
   const withRun = new Set(runRows.map((r) => r.ticketId).filter((id): id is string => !!id));
-  const stages = new Map<string, Stage>();
+  const stages = new Map<string, Stage>(); // not state: local to this one call
   const approvedIds: string[] = [];
   for (const t of rows) {
     const stage = stageOf(t, passed, held, withRun);
     stages.set(t.id, stage);
     if (stage === "approved") approvedIds.push(t.id);
   }
-  const holdsByTicket = new Map<string, MergeHold[]>();
+  const holdsByTicket = new Map<string, MergeHold[]>(); // not state: local to this one call
   for (const id of approvedIds) holdsByTicket.set(id, await mergeHolds(db, id).catch(() => []));
-  const waitIds = new Set<string>();
-  const holdIds = new Set<string>();
+  const waitIds = new Set<string>(); // not state: local to this one call
+  const holdIds = new Set<string>(); // not state: local to this one call
   for (const holds of holdsByTicket.values()) {
     for (const h of holds) {
       if (h.kind === "waits") for (const id of h.ids) waitIds.add(id);
@@ -107,12 +107,12 @@ export async function progressForGroups(db: Db, groups: Array<{ key: string; tic
     ? await db.select({ id: reviewHolds.id, reviewerAgentId: reviewHolds.reviewerAgentId, reviewRequestId: reviewHolds.reviewRequestId, releaseAt: reviewHolds.releaseAt }).from(reviewHolds).where(inArray(reviewHolds.id, [...holdIds]))
     : [];
   const holdRows = new Map<string, HoldMeta>(holdMetaRows.map((r) => [r.id, r]));
-  const phrases = new Map<string, string>();
+  const phrases = new Map<string, string>(); // not state: local to this one call
   for (const [id, holds] of holdsByTicket) {
     const phrase = holdPhrase(holds, waits, holdRows);
     if (phrase) phrases.set(id, phrase);
   }
-  const out = new Map<string, FeatureProgress>();
+  const out = new Map<string, FeatureProgress>(); // not state: local to this one call
   for (const group of groups) {
     const seen = new Set<string>();
     const p: FeatureProgress = { total: group.tickets.length, done: 0, approved: 0, checking: 0, inReview: 0, blocked: 0, building: 0, merged: 0, notStarted: 0 };
