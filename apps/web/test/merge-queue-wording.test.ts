@@ -17,6 +17,9 @@ describe("ciWaitText", () => {
   it("leaves out the colon when no job is named", () => {
     expect(ciWaitText({ minutes: 0, waiting: [] })).toBe("Waiting for GitHub CI, 0 min so far. It merges only once CI passes.");
   });
+  it("a ticket stacked ahead names the run it rides on (BOS-4239)", () => {
+    expect(ciWaitText({ minutes: 4, waiting: [], rides: "APP-12" })).toBe("Waiting for GitHub CI on APP-12's run, which includes this change, 4 min so far. It merges only once that run passes.");
+  });
   it("never shows negative minutes", () => {
     expect(ciWaitText({ minutes: -3, waiting: [] })).toContain(", 0 min so far");
   });

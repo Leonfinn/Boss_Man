@@ -408,7 +408,8 @@ const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many
  */
 export function planChecks(cfg: LauncherConfig, opts: { checks?: boolean } = {}): ChecksPlan {
   const HOST_RESERVE = hostReserveBytes(cfg);
-  // BOS-4032: a company whose checks don't run on its runner (no code project, or a check worker takes them) needs no check memory.
+  // BOS-4032: a company whose checks don't run on its runner (no code project) needs no check memory. BOS-4348: a check worker
+  // does not clear it; the server sends checks: true for every code company, since its runner takes checks beside any worker.
   const slotBytes = opts.checks === false ? 0 : RUNNER_PER_SLOT_BYTES;
   if (cfg.requestedSlots === undefined) {
     const why = `${gb(cfg.memoryBytes)}: ${cfg.envMemoryCap !== undefined ? "set by BOSSMAN_RUNNER_MEMORY in the host's .env" : "the starting size, until Boss Man sends your settings"}.`;

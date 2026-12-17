@@ -106,7 +106,8 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
   const phases = new Map<string, "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git">();
   // BOS-1070: a merge waiting for the git host's CI, beside its own check (so not a phase): since when, and the jobs still running.
   // shortcut: in memory like `landings`, lost on restart, harmless because a restart ends the wait it describes.
-  const ciWaits = new Map<string, { since: number; waiting: string[] }>();
+  // BOS-4239: `rides` names (BOS-n) the merge-train member behind whose GitHub run this merge rides on; it pushed nothing itself.
+  const ciWaits = new Map<string, { since: number; waiting: string[]; rides?: string }>();
   // BOS-2119 (R43): a merge waiting for another ticket's landing turn, before it re-prepares ("rebuild") or before it pushes
   // a passed check ("push"). It holds no check slot then, so the Merges tab, mergeState and server_status read this one
   // marker for their words. shortcut: in memory like `landings`; the turns it describes are in memory too (DR-026).
