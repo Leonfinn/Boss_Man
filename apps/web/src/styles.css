@@ -1073,6 +1073,7 @@ button.preset-card { cursor: pointer; }
 .rm-milestones li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .rm-milestones .rm-pin { margin-left: auto; }
 .rm-milestones .rm-pin select { min-height: 30px; font-size: 12px; }
+.rm-milestones .rm-progress { flex-basis: 100%; font-size: 12px; }
 .rm-grid { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .rm-grid-head, .rm-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) repeat(3, minmax(160px, 1.2fr)); }
 .rm-grid-head { background: var(--ground); font-size: 13px; font-weight: 600; }
