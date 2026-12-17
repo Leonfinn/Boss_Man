@@ -136,7 +136,14 @@ export function checkFailureSentence(v: { exitCode?: number | null; timedOut?: b
 }
 
 /** BOS-1923: one finished step of a check (its name and seconds), read from the check's output as it streams. */
-export type CheckStage = { name: string; seconds: number };
+export type CheckStage = {
+  name: string;
+  seconds: number;
+  /** BOS-4296: the test files a vitest step ran (its "Test Files" total), so a slower check shows more files or slower ones. */
+  files?: number;
+  /** BOS-4296: true for the stage that stands for a related-test step skipped as too broad (files 0). */
+  skipped?: true;
+};
 export const MAX_CHECK_STAGES = 60;
 
 /**
@@ -152,10 +159,24 @@ export function createStageTracker(startMs: number) {
   let mark = startMs;
   let partial = "";
   let slotSeen = false;
-  const add = (name: string, seconds: number) => {
-    if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds });
+  // BOS-4296: check-quick prints "check-quick: test files N" just before the PASS/FAIL line of a vitest step; it belongs to that stage.
+  let pendingFiles: number | null = null;
+  const add = (name: string, seconds: number, extra: { files?: number; skipped?: true } = {}) => {
+    if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds, ...extra });
   };
   const line = (l: string, nowMs: number) => {
+    const filesLine = /^check-quick: test files (\d+)\s*$/.exec(l);
+    if (filesLine) {
+      pendingFiles = Number(filesLine[1]);
+      return;
+    }
+    // BOS-4296: a broad related-test list is skipped ("SKIP related tests: too broad ... (apps/server; ...)"); that is its own
+    // zero-second stage, so a check that ran fewer tests shows why. It does not move the clock.
+    const skip = /^SKIP related tests: too broad .*\(((?:apps|packages)\/[A-Za-z0-9_-]+)[;)]/.exec(l);
+    if (skip) {
+      add(`related tests (${skip[1]})`, 0, { files: 0, skipped: true });
+      return;
+    }
     const full1 = /^check-all: step ([A-Za-z0-9:._-]+) took (\d+)s/.exec(l);
     if (full1) {
       full = true;
@@ -181,7 +202,8 @@ export function createStageTracker(startMs: number) {
     }
     const quick = /^(PASS|FAIL)  (.{1,80}?)(?: \(exit \d+\))?\s*$/.exec(l);
     if (quick) {
-      add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)));
+      add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)), pendingFiles === null ? {} : { files: pendingFiles });
+      pendingFiles = null;
       mark = nowMs;
     }
   };

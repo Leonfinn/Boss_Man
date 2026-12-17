@@ -16,7 +16,7 @@ import { figureText, lineEstimateText, type EstimateUnreliable, type OwnerFigure
 import { filterWords, matchesFilter, searchableText, shownCountText, shownOfTotalText } from "../merge-queue-filter";
 
 type Phase = "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git";
-type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[] }; ranOn?: string | null; statusLine?: StatusLine };
+type RunningNow = { ticketId: string; ref: string | null; title: string; phase: Phase; startedAt: string; startedBy: string; minutes: number; what: "merge_check" | "agent_check"; slot: number; overLimit: boolean; ci?: { minutes: number; waiting: string[]; rides?: string }; ranOn?: string | null; statusLine?: StatusLine };
 export type WaitingState = "waiting_for_seat" | "waiting_for_slot" | "check_failed_retrying" | "needs_you" | "waiting_for_sign_off" | "waiting_for_check_capacity" | "checking" | "waiting_host" | "waiting_for_decision" | "waiting_for_other_ticket" | "held" | "waiting_for_ci" | "waiting_for_turn";
 /** Approved work held by the carried-work guard (BOS-130, BOS-766): the ticket(s) it waits for. */
 type CarriedHold = { ticketId: string | null; ref: string | null; title: string };
@@ -80,7 +80,9 @@ function waited(minutes: number): string {
 }
 
 /** BOS-1070: "Waiting for GitHub CI: images (arm64), check, 12 min so far." */
-export function ciWaitText(ci: { minutes: number; waiting: string[] }): string {
+export function ciWaitText(ci: { minutes: number; waiting: string[]; rides?: string }): string {
+  // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
+  if (ci.rides) return `Waiting for GitHub CI on ${ci.rides}'s run, which includes this change, ${Math.max(0, ci.minutes)} min so far. It merges only once that run passes.`;
   return `Waiting for GitHub CI${ci.waiting.length ? `: ${ci.waiting.join(", ")}` : ""}, ${Math.max(0, ci.minutes)} min so far. It merges only once CI passes.`;
 }
 

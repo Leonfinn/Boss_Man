@@ -11,7 +11,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -114,6 +114,11 @@ step() { # step <label> <command...>
     wait "$pid" || rc=$?
     out="$(cat "$f")"; rm -f "$f"
   fi
+  # BOS-4296: a vitest step says how many test files it ran, in its own line just before PASS/FAIL (the runner's stage record
+  # reads it into check_jobs, so a slower check shows whether it ran more files or slower ones). The count is vitest's own
+  # "Test Files  N passed | M failed (T)" total T; a step that ran no vitest prints no line.
+  n="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *Test Files ' | tail -n 1 | sed -n 's/.*(\([0-9][0-9]*\))[[:space:]]*$/\1/p')" || n=""
+  [ -z "$n" ] || echo "check-quick: test files $n"
   if [ "$rc" -eq 0 ]; then echo "PASS  $label"; else echo "FAIL  $label (exit $rc)"; printf '%s\n' "$out" | tail -n 40 | sed 's/^/      /'; failed=1; fi
 }
 has() { grep -Eq "$1" <<<"$changed"; }
@@ -129,6 +134,13 @@ env_fault=0
 # Before review an author runs every guard at once with scripts/check-guards.sh all (BOS-3095): these list guards plus the
 # test-lines ratchet and the R43/R60 wording lints, which this script runs later (the ratchet, and the wording test among the tests).
 if [ "${CHECK_QUICK_PHASE:-}" != heavy ]; then
+  # BOS-4158: a branch that moves the "Docs checked up to" line to a commit Release cannot use (no green push CI run, an
+  # image not published for both architectures, or workflow files that differ from main's) is refused before it can merge.
+  # It needs the network for GitHub and the registry; when they can't be read it says so and passes, so a flaky network
+  # never blocks a code branch. Run only when this branch changed that line, so an ordinary code branch costs nothing.
+  if has '^CHANGELOG\.md$' && scripts/docs-record-gate.sh record-line-changed "$base"; then
+    step "guard: docs-checked commit can be released" scripts/docs-record-gate.sh check "$base"
+  fi
   if has '^apps/server/src/|^scripts/check-in-memory-state'; then step "in-memory-state lint" node scripts/check-in-memory-state.mjs apps/server/src; fi
   g_wake=0 g_owner=0 g_screen=0
   # The full check that runs next (BOSSMAN_FULL_CHECK_NEXT) starts with these guards itself (check-all.sh), after its own install.
@@ -173,6 +185,8 @@ fi
 #   - it renders the built app in a browser (apps/web only): the file uses real-page, playwright or chromium.
 # Without that, main went red at our gate five times (BOS-1733) on tests that reach the code without importing it.
 # A hand run does not run them (up to about 100 files); CHECK_QUICK_WHOLE_REPO=1 runs them anyway.
+# BOS-4138: apps/site is not in the package list these loops use. Its one whole-repo test (the website's own publish gate)
+# builds the site, so it runs only when a shared guide block changes, not on every site change beside the related tests.
 whole_repo_read='readFileSync|readdirSync|readFile\(|readdir\(|statSync|existsSync|git ls-files'
 # BOS-3360: vitest runs from the package folder, so a read of a literal relative path ("src", "./x", "../web/src") finds the repo
 # too. The server's phone-approve-writers.test.ts (the decision-card writers guard) reads "src" that way and was never picked, so
@@ -183,6 +197,10 @@ whole_repo_relread='(readFileSync|readdirSync|readFile|readdir|statSync|existsSy
 whole_repo_locate="import\\.meta\\.(url|dirname)|__dirname|process\\.cwd\\(\\)|$whole_repo_relread"
 whole_repo_browser='real-page|playwright|chromium'
 whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
+# BOS-4207: queued pre-review checks set both BOSSMAN_MERGE_CHECK=1 and BOSSMAN_PRE_REVIEW_CHECK=1 (BOS-2977).
+# Skip the blanket apps/web browser sweep on pre-review checks (unless CHECK_QUICK_WHOLE_REPO=1); real merge-gate
+# checks and GitHub CI still run the full browser suite.
+pre_review_skip_browser() { [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
 # runner tests read apps/runner/Dockerfile). Which packages a test reads is taken from the package paths its text names (and its
 # helpers' text): "apps/web", "packages/shared", or the relative form "../../web/src". The gate then runs such a test when the
@@ -268,6 +286,10 @@ whole_repo_tests() { # whole_repo_tests <package dir> [<touched dir>...]: its wh
   return 0
 }
 
+# The changed-file status list, for a step that needs to know which kind of change a path is (BOS-4138: a guide's shared
+# block, a doc). It is the same diff as $changed, with git's status letter (A, M, D, R...).
+changed_status() { git diff --name-status "$base"...HEAD; }
+
 # Packages with changed files; a change to the root config (lockfile, tsconfig, package.json) or to shared code touches all of them.
 pkgs=()
 for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
@@ -340,6 +362,34 @@ fi
   # BOS-1549: two guides in docs/ must not share a number, counting pages main added since this branch left it. Runs on
   # every branch (it takes well under a second), since a clash can come from main even when the branch touched no doc.
   step "docs numbers are unique" node scripts/check-doc-numbers.mjs "$base"
+  # BOS-4138: a copyable command in README, an install guide or a site guide must work as pasted. This builds the site and
+  # reads the pages the branch changed, on the branch and at the merge base, and fails only a placeholder or dead address the
+  # branch ADDED: main's pending guide placeholders (BOS-4137/4209 fix those) are not the branch's fault. So a guide page or
+  # shared block runs no related test yet is still checked. Offline; the whole site, every address and release file, is checked
+  # by the site tests and publish-site.sh before a publish.
+  if has '^README\.md$|^docs/.*install.*\.md$|^apps/site/'; then
+    gate_base="" gatedir=""
+    if gate_base="$(git merge-base "$base" HEAD 2>/dev/null)" && [ -n "$gate_base" ]; then
+      gatedir="$(mktemp -d 2>/dev/null)" || gatedir=""
+      # Archive only what the gate reads (the site, its guides, the install docs and the changelog the build reads), not the
+      # whole repo, and clean the folder on failure or if the check is interrupted, so a killed run leaves no temp copy behind.
+      # The signal traps exit after cleaning (INT 130, TERM/HUP 143), as scripts/squeeze-test.sh does: without the exit a signal
+      # would be swallowed and the rest of check-quick.sh would keep running. EXIT alone does not, so it is separate.
+      if [ -n "$gatedir" ]; then
+        # shellcheck disable=SC2064  # expand gatedir now: it names this run's own folder
+        trap "rm -rf '$gatedir'" EXIT
+        # shellcheck disable=SC2064
+        trap "rm -rf '$gatedir'; exit 130" INT
+        # shellcheck disable=SC2064
+        trap "rm -rf '$gatedir'; exit 143" TERM HUP
+        if ! git archive "$gate_base" apps/site docs README.md CHANGELOG.md 2>/dev/null | tar -x -C "$gatedir" 2>/dev/null; then
+          rm -rf "$gatedir"; gatedir=""; trap - EXIT INT TERM HUP
+        fi
+      fi
+    fi
+    step "install commands have no placeholder" env GATE_BASE="$gatedir" node apps/site/scripts/commands.mjs "--changed=$(changed_status)"
+    if [ -n "$gatedir" ]; then rm -rf "$gatedir"; trap - EXIT INT TERM HUP; fi
+  fi
   # BOS-2732: the branch must not add proof files (core dumps, logs, scratch folders, screenshots and recordings outside docs/
   # and the shipped image folders). Files main already has are never flagged. Runs on every branch; it reads only added paths.
   step "no added proof files" node scripts/check-proof-files.mjs "$base"
@@ -604,10 +654,27 @@ without_ran() { # without_ran <package dir> <files>: sets kept (the files no ear
   left_out=$(($(grep -c . <<<"$2" || true) - $(grep -c . <<<"$kept" || true)))
 }
 kept="" left_out=0
+# BOS-4138: a shared guide block (a .md) runs no related test, so this is what puts the website's own gate test in the slot
+# (set outside the phase check, so the heavy phase, in its own process, sees it).
+site_block_guide=0
+if has '^apps/site/src/guides/_shared/'; then site_block_guide=1; fi
 
 if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # Runs inside the check slot (started by check-all.sh below): exits non-zero when a step failed, with no summary line.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
+  web_built_in_heavy=0
+  # BOS-4207: build apps/web once before any browser test runs (related, near, removed-string or whole-repo) so it never
+  # skips when apps/web/dist is missing, and mark the temp file so the outer run does not build apps/web a second time.
+  build_web_for_browser() {
+    [ "$web_built_in_heavy" -eq 0 ] || return 0
+    web_built_in_heavy=1
+    step "build web (before the browser tests)" pnpm --filter @boss-man/web build
+    [ -z "${CHECK_QUICK_WEB_BUILT_MARK:-}" ] || echo 1 >"$CHECK_QUICK_WEB_BUILT_MARK"
+  }
+  has_browser_file() { # has_browser_file <file relative to apps/web>...: true if any named file uses a browser
+    [ "$#" -gt 0 ] || return 1
+    (cd apps/web && grep -qlE "$whole_repo_browser" "$@" </dev/null 2>/dev/null)
+  }
   for d in "${pkgs[@]}"; do
     name="$(node -p "require('./$d/package.json').name")"
     step "typecheck $name" pnpm --filter "$name" typecheck
@@ -622,6 +689,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       near="$(near_tests "$files" "$d" | tail -n +2)"
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       if [ -n "$near" ]; then
+        [ "$d" != apps/web ] || ! has_browser_file $near || build_web_for_browser
         step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
         # shellcheck disable=SC2086
         note_ran "$d" $near
@@ -629,9 +697,14 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       continue
     fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
-    # shellcheck disable=SC2086
     listed="$(node scripts/related-tests-count.mjs --list "$d" $files 2>/dev/null || true)"
+    if [ "$d" = apps/web ]; then
+      web_rel_tests="$({ printf '%s\n' "$listed"; grep -E "$test_file_re" <<<"$files" || true; } | { grep . || true; } | sort -u)"
+      # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+      [ -z "$web_rel_tests" ] || ! has_browser_file $web_rel_tests || build_web_for_browser
+    fi
+    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+    step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
     # shellcheck disable=SC2086
     note_ran "$d" $listed
   done
@@ -644,6 +717,8 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the removed-string step ($d): an earlier step of this check ran them (BOS-3878)"
     [ -n "$files" ] || continue
     name="$(node -p "require('./$d/package.json').name")"
+    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+    [ "$d" != apps/web ] || ! has_browser_file $files || build_web_for_browser
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     # shellcheck disable=SC2086
@@ -665,10 +740,42 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # its setup files apply). Named files, so vitest-guard accepts it inside the slot.
   if whole_repo_on; then
     # BOS-1789: every package is looked at, not only the touched ones: a test that reads a touched package runs too.
+    # BOS-4138: apps/site only when a shared guide block changed (its .md runs no related test, and its own test builds the
+    # real site, which would otherwise run on every site change three times over beside the related ones).
     for d in apps/launcher apps/runner apps/server apps/web packages/shared; do
       [ "${#pkgs[@]}" -gt 0 ] || [ -n "$wr_outside" ] || break
       files="$(whole_repo_tests "$d" "${pkgs[@]}")"
       [ -n "$files" ] || continue
+      if [ "$d" = apps/web ] && pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; then
+        # BOS-4207: on a queued pre-review check touching apps/web or packages/shared, skip the blanket
+        # whole_repo_browser sweep while keeping non-browser path-reading whole-repo tests and any browser
+        # test added or changed by the branch that an earlier step did not already run.
+        # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+        non_browser="$( (cd apps/web && grep -LE "$whole_repo_browser" $files </dev/null 2>/dev/null) || true)"
+        # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+        browser_all="$( (cd apps/web && grep -lE "$whole_repo_browser" $files </dev/null 2>/dev/null) || true)"
+        changed_web_browser=""
+        if [ -n "$browser_all" ]; then
+          ran_web="$(sed -n 's#^apps/web:##p' <<<"$related_ran" | { grep . || true; })"
+          own_web_tests="$(related_files apps/web | { grep -E "$test_file_re" || true; })"
+          if [ -n "$own_web_tests" ]; then
+            changed_web_browser="$(grep -xFf <(printf '%s\n' "$own_web_tests") <<<"$browser_all" || true)"
+            [ -z "$ran_web" ] || [ -z "$changed_web_browser" ] || changed_web_browser="$(grep -vxFf <(printf '%s\n' "$ran_web") <<<"$changed_web_browser" || true)"
+          fi
+          already_or_kept="$({ printf '%s\n' "$ran_web"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+          if [ -n "$already_or_kept" ]; then
+            skipped_browser="$(grep -vxFf <(printf '%s\n' "$already_or_kept") <<<"$browser_all" || true)"
+          else
+            skipped_browser="$browser_all"
+          fi
+          skipped_browser_n="$(grep -c . <<<"$skipped_browser" || true)"
+          if [ "$skipped_browser_n" -gt 0 ]; then
+            echo "SKIP  whole-repo browser tests (apps/web, $skipped_browser_n files): skipped on a pre-review check, the merge gate and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)"
+          fi
+        fi
+        files="$({ printf '%s\n' "$non_browser"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+        [ -n "$files" ] || continue
+      fi
       without_ran "$d" "$files"
       files="$kept"
       [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the whole-repo step ($d): an earlier step of this check ran them (BOS-3878)"
@@ -678,11 +785,15 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test
       # picked only because it names a changed file outside the packages (BOS-2286) needs the build too.
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      if [ "$d" = apps/web ] && { [[ " ${pkgs[*]-} " == *" apps/web "* ]] || (cd apps/web && grep -qlE "$whole_repo_browser" $files); }; then step "build web (before the browser tests)" pnpm --filter @boss-man/web build; fi
+      if [ "$d" = apps/web ] && { { ! pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; } || has_browser_file $files; }; then build_web_for_browser; fi
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     done
   fi
+  # BOS-4138: a shared guide block is a .md, so no related test picks it; the site's own gate test builds the real site and
+  # fails when a block a page pulls in carries a command the reader would fill in. It also runs in a hand run (in the
+  # slot): the step is the same and a hand edit of a shared block is where a broken command is most likely.
+  if [ "$site_block_guide" -eq 1 ]; then step "the website's own publish gate (a shared guide block changed)" pnpm --filter @boss-man/site exec vitest run test/commands-site-gate.test.ts; fi
   return "$failed"
 fi
 
@@ -711,6 +822,8 @@ for d in "${pkgs[@]}" apps/site; do
     fi
   else need_slot=1; fi
 done
+# BOS-4138: a shared guide block (a .md) runs no related test, so this is what puts the website's own gate test in the slot.
+[ "$site_block_guide" -eq 0 ] || need_slot=1
 # BOS-2386: name each test picked for a removed string, and the string that picked it; they run in the slot.
 if [ -n "$removed_tests" ] || [ -n "$removed_notes" ]; then
   echo "INFO  tests that name a string the branch removed or renamed: $(grep -c . <<<"$removed_tests") to run"
@@ -757,10 +870,13 @@ elif { [ "$need_slot" -eq 1 ] || [ "$web_build" -eq 1 ]; } && [ ! -d node_module
     echo "SKIP  typecheck, related tests, web build: the install failed"; need_slot=0 web_build=0
   fi
 fi
+web_built_early=0
 if [ "$need_slot" -eq 1 ]; then
+  web_built_mark="$(mktemp 2>/dev/null || true)"
   # The slot wait streams through, so the agent sees "waiting for a free check slot (place N of M ...)".
   rc=0
-  BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
+  CHECK_QUICK_WEB_BUILT_MARK="$web_built_mark" BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
+  [ -z "$web_built_mark" ] || { [ ! -s "$web_built_mark" ] || web_built_early=1; rm -f "$web_built_mark"; }
   # The heavy phase prints its own PASS/FAIL lines; two outcomes print none, so name them here. Exit 75 means nothing ran
   # (check-all gave up waiting for a slot): check-quick exits 75 too unless another step failed, so the merge gate
   # retries instead of sending an approved ticket back. check-all's own "gave up waiting" line streams through above.
@@ -787,11 +903,7 @@ root_only_files="$(grep -E '^scripts/(host-deployer|host-report)(\.test)?\.sh$' 
 if [ -n "$root_only_files" ]; then
   echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
 fi
-# At the gate the heavy phase already built the web app when apps/web has whole-repo tests (web_built_early).
-web_built_early=0
-if [ "$need_slot" -eq 1 ] && whole_repo_on && [ -n "$(whole_repo_tests apps/web "${pkgs[@]}")" ]; then
-  for d in "${pkgs[@]}"; do [ "$d" != apps/web ] || web_built_early=1; done
-fi
+# If the heavy phase already built apps/web before running browser tests (web_built_early), skip building it again.
 if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
 
 # BOS-2484: the report-only squeeze. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
