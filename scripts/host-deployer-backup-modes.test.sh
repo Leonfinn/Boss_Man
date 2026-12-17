@@ -4,11 +4,21 @@
 # tick (without following symlinks, recursing, touching unrelated files, or acting in a folder
 # another user can write).
 # Run: scripts/host-deployer-backup-modes.test.sh
-set -euo pipefail
+set -Eeuo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-fail() { echo "FAIL: $*"; [[ ! -f $T/out ]] || cat "$T/out"; exit 1; }
+T="$(mktemp -d)"
+last_err=""; failed_loud=""
+trap '[[ $BASHPID != "$$" ]] || last_err="line $LINENO: $BASH_COMMAND"' ERR
+on_exit() {
+  local rc=$?
+  if ((rc != 0)) && [[ -z $failed_loud && -n $last_err ]]; then
+    echo "FAIL: the suite stopped (exit $rc) on $last_err"
+  fi
+  rm -rf "$T"
+}
+trap on_exit EXIT
+fail() { failed_loud=1; echo "FAIL: $*"; [[ ! -f $T/out ]] || cat "$T/out"; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Part A: Every manual backup command in deploy.sh and docs/ creates mode 600
