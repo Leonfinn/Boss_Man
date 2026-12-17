@@ -80,14 +80,18 @@ const api: Record<string, unknown> = {
   "/api/companies/c1/feedback-settings": { demandWeight: 1, ceoTriage: false, portalEnabled: true, portalToken: null, portalTitle: null, portalIntro: null, hasLogo: false, drivers: [], areas: [] },
 };
 
-// Each case: the page's hash, how wide, and the names of the wrappers that must show up. "Features" is checked at 660 px,
+// Each case: the page's hash, how wide, the names of the wrappers that must show up, and (where the last wrapper only
+// renders after a request) the `ready` endpoint whose answer that wrapper waits on. "Features" is checked at 660 px,
 // just over the 640 px line where the page swaps its table for cards: on a real phone it has no table to scroll.
-// A wrapper is waited for by its NAME, compared in the page, never by pasting the name into a selector: two of the Runs
-// names ("Finished runs" and, with a comma, "Why runs started, last 7 days") cannot go inside `[aria-label="…"]`, and
-// the old wait built from them could never match, so it "timed out" after 15 s on every machine (BOS-4340). The details
-// inside details > summary each draw their table on the first frame; the wait below is for the wrapper itself.
-const CASES: Array<{ page: string; hash: string; width: number; names: string[]; open?: string }> = [
-  { page: "Runs", hash: "#/runs", width: 390, names: ["Runs in progress", "Finished runs", "Waiting run starts", "Why runs started, last 7 days"], open: "details > summary" },
+//
+// BOS-4340: each page is a lazy-loaded chunk and Vite transforms it on first visit, so on a busy machine
+// `goto(..., networkidle)` can return while the page is still blank (both 16 Dec failures, and the local squeeze
+// that reproduced it, showed this: "Wrappers on the page:" was empty). The waiting clock below therefore starts only
+// once the page has mounted and drawn its data — we wait for the request the last wrapper needs (`ready`) first — and
+// the per-wrapper wait that follows still catches a real regression (a wrapper that is never drawn, or drawn nameless).
+const CASES: Array<{ page: string; hash: string; width: number; names: string[]; open?: string; ready?: string }> = [
+  // The reasons table only renders after /api/runs/reasons answers (`{reasons.data ? <ReasonSummary/> : null}` in Runs.tsx).
+  { page: "Runs", hash: "#/runs", width: 390, names: ["Runs in progress", "Finished runs", "Waiting run starts", "Why runs started, last 7 days"], open: "details > summary", ready: "/api/runs/reasons" },
   { page: "Agents", hash: "#/agents?recordSort=name", width: 390, names: ["Team record"] },
   { page: "Funding", hash: "#/settings/c1/funding", width: 390, names: ["Caps for companies"] },
   { page: "Secrets", hash: "#/settings/c1/secrets", width: 390, names: ["Recent use of secrets"], open: ".secret-head" },
@@ -104,7 +108,13 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
         const errors: string[] = [];
         page.on("pageerror", (e: Error) => errors.push(e.message));
         await stubApi(page, api);
+        // Register the wait for the request the page needs BEFORE navigating: networkidle can return while the lazy
+        // chunk is still blank, and the request may not have started yet. This is the event, not a fixed sleep: the
+        // wrapper's table cannot render until this answer is in. What it still catches is the whole chain the page
+        // owes — the chunk loading, the component mounting and the request answering — within the 30 s budget.
+        const ready = c.ready ? page.waitForResponse((r: any) => new URL(r.url()).pathname === c.ready, { timeout: 25_000 }) : null;
         await page.goto(`${server!.resolvedUrls.local[0]}${c.hash}`, { waitUntil: "networkidle" });
+        if (ready) await ready;
         if (c.open) {
           // Open every closed <details> / the first secret, so the table inside is drawn. The page may not have drawn
           // the control yet on a slow machine, so open again until it is there; each try only opens what is still closed.
