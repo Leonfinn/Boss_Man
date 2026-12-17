@@ -56,12 +56,12 @@ export function gitTokenActionsProbe(deps: {
     const hit = cache.get(companyId);
     if (hit && now() - hit.at < (deps.ttlMs ?? 600_000)) return hit.value;
     try {
-      const rows = await deps.db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
+      const rows = await deps.db.select({ id: projects.id, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.companyId, companyId));
       const p = rows.find((r) => r.gitHost === "github" && r.repoUrl && r.gitApiBase);
       const addr = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
       const token = await deps.gitToken(companyId);
       if (!p || !addr || !token) return "unknown";
-      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo }, token);
+      const r = await deps.gitHosts.checkAccess({ kind: "github", apiBase: p.gitApiBase!, owner: addr.owner, repo: addr.repo, companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
       if (!r.ok) return "unknown"; // refused or unreachable: the token itself may be the fault, so don't claim anything
       const value = r.canReadChecks ? "yes" : "no";
       cache.set(companyId, { at: now(), value });
