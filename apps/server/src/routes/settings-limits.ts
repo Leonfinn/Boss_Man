@@ -118,7 +118,7 @@ export function settingsLimitsRoutes(
       // BOS-4032 (infra review): the same per-company list the reconciler sends, to a launcher that shares the host (it reports a
       // budget); an older launcher gets the two numbers only. Runners are compared with their own share, by the reconciler's rule.
       const before = await launch.checks();
-      const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits, (await checkWorkers?.list()) ?? []) : undefined;
+      const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits) : undefined;
       await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
       if (lc?.runners.some((r) => runnerOff(r, lc))) {
@@ -154,7 +154,7 @@ export function settingsLimitsRoutes(
           // A lower limit always carries a reason (BOS-1152), also while the launcher has not yet been sent the setting.
           reason: limitReason(slots, lc),
           // BOS-1498: what a runner is given and why, in one line.
-          memoryLine: memoryLine(lc, undefined, await checksRunHere(db, (await checkWorkers?.list()) ?? [])),
+          memoryLine: memoryLine(lc, undefined, await checksRunHere(db)),
           runnerCount: lc.runners.length,
           // BOS-4032: true when the launcher sizes all runners together against the machine (it reports a budget); the panel then
           // shows each company's size, not one runner's limit, and drops the old "not a share of it" warning.
