@@ -425,7 +425,7 @@ export function projectRoutes(
     const token = (await secretsSvc.resolveCompanyEnv(p.companyId, "check")).GIT_TOKEN;
     if (!token) return { ok: false, canPush: false, message: "The company has no GIT_TOKEN yet." };
     try {
-      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo }, token);
+      return await gitHosts.checkAccess({ kind: p.gitHost, apiBase: p.gitApiBase, owner: a.owner, repo: a.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" }, token);
     } catch (err) {
       return { ok: false, canPush: false, message: `Couldn't reach the host: ${(err as Error).message}` };
     }

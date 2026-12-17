@@ -1,5 +1,5 @@
 {
-  "id": "3965cd97-5eda-40ea-aece-f0d8e5387684",
+  "id": "c1085ed3-5081-40d1-a0ae-3fc18e9d211a",
   "prevId": "3b0ee580-a318-48bc-886b-bf150f1ad379",
   "version": "7",
   "dialect": "postgresql",
@@ -5755,6 +5755,126 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.github_call_counts": {
+      "name": "github_call_counts",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "hour": {
+          "name": "hour",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "token_name": {
+          "name": "token_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "result": {
+          "name": "result",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "count": {
+          "name": "count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        }
+      },
+      "indexes": {
+        "github_call_counts_hour_idx": {
+          "name": "github_call_counts_hour_idx",
+          "columns": [
+            {
+              "expression": "hour",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "github_call_counts_company_hour_idx": {
+          "name": "github_call_counts_company_hour_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "hour",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "github_call_counts_company_id_companies_id_fk": {
+          "name": "github_call_counts_company_id_companies_id_fk",
+          "tableFrom": "github_call_counts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "github_call_counts_company_id_project_id_hour_token_name_kind_result_pk": {
+          "name": "github_call_counts_company_id_project_id_hour_token_name_kind_result_pk",
+          "columns": [
+            "company_id",
+            "project_id",
+            "hour",
+            "token_name",
+            "kind",
+            "result"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.github_watches": {
       "name": "github_watches",
       "schema": "",
@@ -8854,13 +8974,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
-        },
-        "github_ci": {
-          "name": "github_ci",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'every_merge'"
         },
         "created_at": {
           "name": "created_at",

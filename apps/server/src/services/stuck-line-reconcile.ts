@@ -21,7 +21,7 @@ export type LineApi = {
   waits: () => Promise<ActiveWait[]>;
 };
 /** The merge train's seated tickets, read on the leader (the train lives in memory there); nothing else here reads it. */
-export type TrainSeat = { companyId: string; projectId: string; ticketId: string; /** BOS-4023: its check failed and the train waits for the seats ahead before charging it. */ failedWaiting?: boolean };
+export type TrainSeat = { companyId: string; projectId: string; ticketId: string; /** BOS-4023: its check failed and the train waits for the seats ahead before charging it. */ failedWaiting?: boolean; /** BOS-4239: its GitHub CI rides on the run of the seat behind it (it pushed nothing). */ ciDeferred?: boolean };
 export type LineDeps = { trainSeats?: () => Promise<TrainSeat[]> };
 
 /** app.ts passes this as `trainSeats`: the seated tickets of every project that has a merge train on this server. */
@@ -32,7 +32,7 @@ export async function trainSeatList(db: Db): Promise<TrainSeat[]> {
     const seated = facts?.seated ?? [];
     if (!seated.length) continue;
     const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, projectId));
-    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId, ...(facts?.failedWaiting?.includes(ticketId) ? { failedWaiting: true } : {}) });
+    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId, ...(facts?.failedWaiting?.includes(ticketId) ? { failedWaiting: true } : {}), ...(facts?.ciDeferred?.includes(ticketId) ? { ciDeferred: true } : {}) });
   }
   return out;
 }
@@ -65,6 +65,9 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     // BOS-4023: a back seat whose check failed waits for the seats ahead before the failure is attributed to it (merge-train.ts
     // `failure`): the train's own design, with the seat ahead's check as the thing in progress. Not a seat with no check.
     if (s.failedWaiting) continue;
+    // BOS-4239: a seat whose GitHub CI rides on the run of the seat behind it has no wait row of its own (it pushed nothing);
+    // that seat's wait has the limits (the 90-minute ceiling card). Not a seat with no check, nor a passed seat failing to land.
+    if (s.ciDeferred) continue;
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.

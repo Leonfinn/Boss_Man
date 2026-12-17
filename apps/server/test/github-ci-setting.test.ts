@@ -246,7 +246,7 @@ async function preflight(githubCi: string) {
     settleHold: async (ticketId) => (settled.push(ticketId), "none" as const),
     releaseHolds: async (ticketId) => void released.push(ticketId),
     // The real context app.ts uses (minus the home-company check): the setting is read in there, not copied here.
-    context: preflightContext({ db, runners: fakeRunners as never, token: async () => "made-up-token", scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000 }),
+    context: preflightContext({ db, runners: fakeRunners as never, env: async () => ({ GIT_TOKEN: "made-up-token" }), githubCalls: { record: async () => undefined }, scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000 }),
   });
   return { db, svc, co: co!.id, project: p!.id, ticket: t!.id, agent: a!.id, publish, wakes, settled, released };
 }
