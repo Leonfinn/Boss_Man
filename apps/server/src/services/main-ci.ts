@@ -13,7 +13,8 @@ import { wakeWatchers } from "./watch-triggers.js";
 import { tellOnce } from "./tell-once.js";
 import { findReleaseManager } from "./release-log.js";
 import { isBackgroundLaneTitle } from "./check-gate.js";
-import { withActionsToken } from "./ci-publish.js";
+import { CI_PAUSED, rerunRunWith } from "./ci-publish.js";
+import { ciPauseGate } from "./ci-token-pause.js";
 import { errorLines, jobTimeLimit, readFailureLog, MAX_LINE, MAX_LINES, type GitHostConfig, type WorkflowJob, type WorkflowRun, type gitHostService } from "./git-hosts.js";
 
 /** The owner's switch: absent means on. Server-wide, like the other background watchers. */
@@ -437,7 +438,7 @@ export function mainCiService(
       setStatus({ state: "no_token", detail: "No git token is set for this company, so main's GitHub CI can't be read." });
       return writeState(p.id, state);
     }
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
     // The old single mark per workflow (before BOS-2468), carried over once: the lowest of them is the new mark.
     const oldSeen = state.low === undefined && state.seen ? Object.entries(state.seen).map(([w, k]) => ({ workflow: w, id: Number(k.split(":")[0]) })).filter((s) => s.id > 0) : [];
     if (oldSeen.length) state.low = Math.min(...oldSeen.map((s) => s.id));
@@ -576,7 +577,17 @@ export function mainCiService(
             await openHiccupTicket(p, state, run, workflow, reason);
           } else if (typeof deps.gitHosts.rerunRun === "function") {
             const actionsToken = await deps.gitCiToken?.(p.companyId);
-            const { got } = await withActionsToken({ cfg, token, ...(actionsToken ? { actionsToken } : {}) }, (t) => deps.gitHosts.rerunRun(cfg, t, run.id), Boolean);
+            // BOS-4238: a refusal of the second account's token as suspended, blocked or revoked pauses it and is never answered with GIT_TOKEN.
+            const answer = await rerunRunWith(deps.gitHosts, { cfg, token, ...(actionsToken ? { actionsToken, pause: ciPauseGate(db, p.companyId) } : {}) }, run.id);
+            const got = answer.ok;
+            if (!answer.ok && answer.paused) {
+              const summary = `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); ${CI_PAUSED} (GitHub refused the second account's token: ${answer.said ?? answer.why}), so no re-run was asked for with either token. Re-run it on GitHub by hand if it matters.`;
+              deps.log?.(`main CI: ${summary}`);
+              await record(db, { companyId: p.companyId, kind: "main_ci_hiccup", summary, detail: { runId: run.id, workflow, event: run.event, conclusion: run.conclusion, url: run.url, action: "rerun_paused" }, at: now() });
+              judged[run.id] = run.attempt;
+              await writeState(p.id, state);
+              continue;
+            }
             reruns[run.id] = count + 1;
             const summary = got
               ? `GitHub hiccup on ${p.defaultBranch} in ${p.name}: "${workflow}" ended as ${run.conclusion} with no failing job (${run.url}); requested a re-run.`

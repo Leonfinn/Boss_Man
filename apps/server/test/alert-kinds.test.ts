@@ -48,6 +48,8 @@ const RAISE_SITES: Array<{ file: string; kind: string; why: string }> = [
   { file: "services/server-health.ts", kind: "server_memory", why: "the server's memory running high or climbing" },
   { file: "services/server-health.ts", kind: "server_freezes", why: "the server freezing again and again" },
   { file: "services/github-watch.ts", kind: "github_watch", why: "the GitHub watcher unable to read the repo (BOS-1393)" },
+  { file: "services/github-calls.ts", kind: "github_calls_refused", why: "more than 5 GitHub calls refused in one hour (BOS-4245)" },
+  { file: "services/github-calls.ts", kind: "github_calls_table_size", why: "github_call_counts over its 20 MB ceiling after daily prune (BOS-4245)" },
 ];
 
 /**
