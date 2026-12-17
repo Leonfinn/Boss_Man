@@ -124,6 +124,7 @@ function answerText(context: unknown, answer: string | null): string {
  */
 async function lastStillWrongAnswers(db: Db, companyId: string, ticketIds: string[]): Promise<Map<string, string>> {
   const ids = [...new Set(ticketIds)];
+  // A per-call local, not state: the in-memory-state lint also matches 2-space indented locals.
   const out = new Map<string, string>();
   if (!ids.length) return out;
   const heldArray = sql`ARRAY[${sql.join(ids.map((id) => sql`${id}::text`), sql`, `)}]::text[]`;
@@ -141,6 +142,7 @@ async function lastStillWrongAnswers(db: Db, companyId: string, ticketIds: strin
     )
     .orderBy(desc(decisions.answeredAt));
   // Newest first: the first owner answer about a ticket decides it, so an older complaint never overrides a later "fine".
+  // A per-call local, not state: forgotten when the call returns.
   const seen = new Set<string>();
   for (const r of rows) {
     if (!answeredByOwner(r.kind, r.context)) continue;
