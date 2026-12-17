@@ -8,6 +8,7 @@ import type { Db } from "../db/client.js";
 import { projects, runners as runnersTable } from "../db/schema.js";
 import type { PreflightContext } from "./ci-preflight.js";
 import { classifyGitPushError, type GithubCallsService } from "./github-calls.js";
+import { parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import type { runnersService } from "./runners.js";
 
 export type PreflightContextDeps = {
@@ -22,6 +23,9 @@ export type PreflightContextDeps = {
   /** Whether the owner has set a private-details list at all (a list that is set but unreadable stops the push). */
   scanListIsSet: () => Promise<boolean>;
   mergeWaitMs: number;
+  /** BOS-4319: a push or branch delete waits while GitHub's rate-limit refusal for the repository is active, and a new refusal is recorded. */
+  githubRateLimit?: Pick<GithubRateLimitGate, "wait" | "record">;
+  now?: () => Date;
 };
 
 type Ticket = { id: string; companyId: string; projectId: string };
@@ -42,8 +46,17 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     const token = env.GIT_TOKEN;
     if (!token) return null;
     const pushTokenName = env.GIT_CI_TOKEN ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+    const repoName = `${repo.owner}/${repo.repo}`;
     const count = (kind: "push" | "branch_delete", result: "ok" | "refused" | "rate_limited") =>
       deps.githubCalls.record({ companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, kind, result }).catch(() => undefined);
+    // BOS-4319: a refusal for going over GitHub's rate limit is remembered per repository; both tokens then wait until GitHub's named time.
+    const refused = async (msg: string, kind: "push" | "branch_delete") => {
+      const result = classifyGitPushError(msg);
+      await count(kind, result);
+      if (result === "rate_limited") {
+        await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, until: parseGitPushRateLimitUntil(msg, deps.now?.()), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+      }
+    };
     const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
     const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
       runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, deps.mergeWaitMs);
@@ -59,25 +72,27 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
         if (!scanList && (await deps.scanListIsSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
         // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
         // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
+        await deps.githubRateLimit?.wait(repoName);
         try {
           const res = await merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
           if (res.status === "published" && res.hasWorkflows) await count("push", "ok");
           return res;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (/couldn't push/i.test(msg)) await count("push", classifyGitPushError(msg));
+          if (/couldn't push/i.test(msg)) await refused(msg, "push");
           throw err;
         }
       },
       mainWorkflows,
       unpublish: async () => {
+        await deps.githubRateLimit?.wait(repoName).catch(() => undefined);
         try {
           const res = await merge("unpublish");
           if (res.status === "unpublished") await count("branch_delete", "ok");
           return res;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (/couldn't delete/i.test(msg)) await count("branch_delete", classifyGitPushError(msg));
+          if (/couldn't delete/i.test(msg)) await refused(msg, "branch_delete");
           throw err;
         }
       },

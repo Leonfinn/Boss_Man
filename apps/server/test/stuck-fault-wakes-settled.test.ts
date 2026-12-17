@@ -118,6 +118,48 @@ describe("a fault wake goes when its fault card closes (BOS-4124)", () => {
     expect(await c.waiting()).toEqual([]);
   });
 
+  it("starts a joined wake with the open fault's note only, and says the closed fault is closed (BOS-4184)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Fix the page");
+    const t1 = await c.trigger(t.id, "Which wording?");
+    const t2 = await c.trigger(t.id, "Which colour?");
+    const a = await c.fault(t.id, t1.id);
+    const b = await c.fault(t.id, t2.id);
+    const head = (id: string) => `Boss Man's stuck-work check found something for you to fix (fault ${id}).`;
+    // Control: the joined note holds both faults' paragraphs, each with its own card text.
+    const [joined] = await c.waiting();
+    expect(joined!.note).toContain(head(a!.id));
+    expect(joined!.note).toContain(head(b!.id));
+    await c.withdraw(t1.id);
+    await c.alerts.sweep();
+    expect(await c.status(a!.id)).toBe("withdrawn");
+    expect(await c.status(b!.id)).toBe("open");
+    await c.scheduler.tick();
+    const start = c.commands.find((x) => x.agentId === c.fixer.id);
+    expect(start).toBeDefined();
+    expect(start!.prompt).toContain(head(b!.id));
+    expect(start!.prompt).not.toContain(head(a!.id));
+    expect(start!.prompt).toContain(`Already closed (fault ${a!.id})`);
+    expect(start!.prompt).not.toContain(`Already closed (fault ${b!.id})`);
+  });
+
+  it("keeps the note as written when every fault in the joined wake is open (BOS-4184)", async () => {
+    const c = (ctx = await setup());
+    const t = await c.ticket("Fix the page");
+    const t1 = await c.trigger(t.id, "Which wording?");
+    const t2 = await c.trigger(t.id, "Which colour?");
+    const a = await c.fault(t.id, t1.id);
+    const b = await c.fault(t.id, t2.id);
+    const [joined] = await c.waiting();
+    await c.scheduler.tick();
+    const start = c.commands.find((x) => x.agentId === c.fixer.id);
+    expect(start).toBeDefined();
+    expect(start!.prompt).toContain(joined!.note!);
+    expect(start!.prompt).not.toContain("Already closed");
+    expect(joined!.note).toContain(a!.id);
+    expect(joined!.note).toContain(b!.id);
+  });
+
   it("drops the CEO's fault wake too, when the fixer was skipped and the card went straight to the CEO", async () => {
     const c = (ctx = await setup());
     const t = await c.ticket("Fix the page");

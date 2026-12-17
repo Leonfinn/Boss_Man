@@ -7,6 +7,7 @@ import { companies, decisions, runners, serverSizeReadings, settings } from "../
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
+import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
 const DAY_MS = 86_400_000;
@@ -57,6 +58,8 @@ export type DataHealth = {
   biggestTables: { name: string; bytes: number; /** BOS-3476: its size 7 days ago; null when no week-old reading names it. */ weekAgoBytes: number | null }[];
   limits: { statementTimeouts: number; poolFull: number; since: "last 24 hours (since the server started if less)" };
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Empty when none. */
+  githubRateLimits: { repo: string; until: string; tokenName: string; status: number }[];
   warnings: string[];
 };
 
@@ -83,6 +86,8 @@ export function dataHealthService(
     runnerFolders?: () => Promise<RunnerFolders[]>;
     /** BOS-3455: what the daily database backups take together, from the backup service's status row (null when it has none). Default: the settings table. */
     backupsBytes?: () => Promise<number | null>;
+    /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on until GitHub's named reset time). Default: the settings table. */
+    githubRateLimits?: () => Promise<Pick<GithubRateLimitEntry, "repo" | "until" | "tokenName" | "status">[]>;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -130,6 +135,10 @@ export function dataHealthService(
         return null;
       }
     });
+  const githubRateLimits =
+    deps.githubRateLimits ??
+    (async () =>
+      (await readActiveGithubRateLimits(db, now())).map(({ repo, until, tokenName, status }) => ({ repo, until, tokenName, status })));
 
   /** The database's ten biggest tables (data and indexes), or none when this database cannot say. The card shows five; the day's ten are kept (BOS-3476). */
   async function biggestTables(): Promise<{ name: string; bytes: number }[]> {
@@ -341,6 +350,7 @@ export function dataHealthService(
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
         slowQueries: await slowQueries(),
+        githubRateLimits: await githubRateLimits().catch(() => []),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),
       };
     },
