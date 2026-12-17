@@ -111,11 +111,25 @@ jobs:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      # The script comes from this workflow's own commit, since a Release call can check out an older one that lacks it.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:scripts/use-docker-mirror.sh" | bash -s
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       # BOS-3366: retried, so one EOF from the registry's token service does not fail the whole publish.
       - name: Log in to ghcr.io
         if: ${{ needs.settings.outputs.ghcr == 'true' }}
@@ -223,11 +237,25 @@ jobs:
           ref: ${{ inputs.sha || github.event.workflow_run.head_sha }}
       # Pull the BuildKit image the builder runs, with retries (BOS-3376), then boot from the cached image so
       # setup-buildx does not fetch it again: one Docker Hub TLS timeout failed a whole run on 2 Dec 2026.
+      # BOS-4344: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed for over an hour. Pull Docker Hub images
+      # (BuildKit, the node base image) through mirror.gcr.io; the daemon falls back to Docker Hub for anything it lacks.
+      # The script comes from this workflow's own commit, since a Release call can check out an older one that lacks it.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        env:
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:scripts/use-docker-mirror.sh" | bash -s
       - name: Pull BuildKit (retries a network drop; BOS-3376)
         run: scripts/pull-buildkit.sh
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1
+          # The builder is a container with its own BuildKit: it does not read the daemon's mirrors (BOS-4344).
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - name: Install cosign v2.4.1 (retries the download, checks a pinned SHA-256; BOS-1726)
         run: scripts/install-cosign.sh v2.4.1
       # BOS-3366: retried, so one EOF from the registry's token service does not fail the whole publish.

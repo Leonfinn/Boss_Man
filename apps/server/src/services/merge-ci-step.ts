@@ -48,8 +48,19 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   // so unticking "Wait for GitHub CI before merging" stops queued, restacking and in-flight merges without a manual restart.
   const ciEligible = !opts?.skipChecks && landing !== "pull_request" && gitHost === "github" && !!deps.gitHosts;
   let resolvedCi: CiTarget | null | undefined; // undefined: not yet resolved; null: runner lacks ci-publish
+  let lastWaitForCi: boolean | undefined;
   const ciNow = async (): Promise<CiTarget | null> => {
-    if (!ciEligible || !(await waitForCi())) {
+    if (!ciEligible) {
+      a.ci = null;
+      return null;
+    }
+    // Transient DB read errors after the initial read keep the last known switch state (never silently dropping CI).
+    const on = await waitForCi().catch((err) => {
+      if (lastWaitForCi === undefined) throw err;
+      return lastWaitForCi;
+    });
+    lastWaitForCi = on;
+    if (!on) {
       a.ci = null;
       return null;
     }
@@ -666,7 +677,10 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   };
   // The gate's own check and the CI wait side by side. Whichever ends the attempt first (a failure) stops the other;
   // its later result is dropped, so the ticket is never sent back twice.
-  const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>): Promise<O | Early | null> => {
+  // BOS-4239: with `started` (a queued merge check), nothing is pushed to GitHub until a runner takes that check (or it passed
+  // on a reused job): a check that waits for a slot may be refreshed onto a newer main first (BOS-1820), and each refresh used
+  // to cost a push whose run was then thrown away. A stop meanwhile (the refresh, a failure, the ticket leaving) pushes nothing.
+  const alongsideCi = async <O extends object>(prep: { commit: string; tree: string; targetSha: string }, own: (stop: CiStop) => Promise<O | null>, started?: { started: boolean }): Promise<O | Early | null> => {
     if (!(await ciNow())) return own({ stopped: false });
     const ciStop: CiStop = { stopped: false };
     const ownStop: CiStop = {
@@ -694,7 +708,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         throw e;
       },
     );
-    const ciP = publishAndWait(prep, ciStop).then((o) => {
+    const ciP = (async (): Promise<CiOutcome> => {
+      while (started && !started.started && !ciStop.stopped && ciStop.ownPassedAt === undefined) await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
+      if (started && ciStop.stopped) return { kind: "stopped" };
+      return publishAndWait(prep, ciStop);
+    })().then((o) => {
       if (ciStops(o)) ownStop.stopped = true;
       return o;
     });
