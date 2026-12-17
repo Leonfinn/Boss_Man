@@ -64,6 +64,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "fault-cap": "a card dedupe key, not a setting",
   "queue-growing": "a stuck-work ledger expectation key, not a setting",
   "quick-check-overdue": "a stuck-work ledger expectation key, not a setting",
+  "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
 };
 
 /**
