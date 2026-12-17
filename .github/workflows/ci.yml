@@ -201,9 +201,11 @@ jobs:
     timeout-minutes: 70
     # A real Postgres for the leader-lock, migrate-lock and db-restart tests (PGlite cannot share locks across connections).
     # Same image as docker-compose.yml: the migrations need pgvector (0036_semantic_wiki.sql).
+    # BOS-4344: pulled through mirror.gcr.io, not Docker Hub: on 16 Dec 2026 every Docker Hub pull on GitHub's runners failed
+    # for over an hour and a service container is started before any step can set up a mirror. Same image and tag as above.
     services:
       postgres:
-        image: pgvector/pgvector:0.8.7-pg17-bookworm
+        image: mirror.gcr.io/pgvector/pgvector:0.8.7-pg17-bookworm
         env:
           POSTGRES_PASSWORD: ci
         ports: ["5432:5432"]
@@ -259,6 +261,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Tailscale sidecar starts, stays up and keeps its state (docs/20-https-tailscale.md)
         run: scripts/rehearse/tailscale.sh
 
@@ -285,6 +289,10 @@ jobs:
     timeout-minutes: 30 # longest green run 19.4 min (amd64; arm64 2.8 min), no build cache
     steps:
       - uses: actions/checkout@v7
+      # BOS-4344: the base images (node, debian), the throwaway registry, Caddy and the database come from Google's mirror
+      # of Docker Hub, with the same tags and digests; the daemon falls back to Docker Hub for anything the mirror lacks.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Build the server image
         run: docker build -f apps/server/Dockerfile --build-arg BOSSMAN_COMMIT=${{ github.sha }} -t boss-man-server:ci .
       - name: Build the runner image
@@ -487,6 +495,8 @@ jobs:
     timeout-minutes: 70 # longest green run 45.0 min (3 Dec 2026); was 45 (cut off 2 of 7 slow runs), 90 before that
     steps:
       - uses: actions/checkout@v7
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4344)
+        run: scripts/use-docker-mirror.sh
       - name: Build the check worker image (no Claude Code, no OpenCode)
         run: docker build -f apps/runner/Dockerfile --build-arg WITH_HARNESS=0 --build-arg RUNNER_ADDONS=agent-browser --build-arg BOSSMAN_IMAGE_VERSION=ci --build-arg BOSSMAN_IMAGE_COMMIT=${{ github.sha }} -t boss-man-check-worker:ci .
       - name: The image has git, pnpm and no agent binaries, and runs as the non-root user
@@ -545,7 +555,7 @@ jobs:
     timeout-minutes: 10 # longest green run 1.1 min
     services:
       registry:
-        image: registry:2
+        image: mirror.gcr.io/library/registry:2 # through the mirror, not Docker Hub (BOS-4344); a service starts before any step
         ports:
           - 5000:5000
     steps:

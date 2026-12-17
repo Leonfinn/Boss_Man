@@ -187,14 +187,26 @@ function copyProject(dir: string): string | null {
   return target.match(/repos\/([^/]+)\.git\/objects$/)?.[1] ?? null;
 }
 
-/** Bytes on disk under a path, without following symlinks. */
-export async function diskUsage(target: string): Promise<number> {
+/**
+ * Bytes on disk under a path, without following symlinks. A file with more than one hard link (pnpm's store links
+ * every package file into each copy's node_modules) is counted once, like `du`: BOS-4189, a tickets folder that
+ * really held 47 GB read 136 GB when every name was counted. `seen` carries the dev:ino pairs already counted:
+ * pass one set to several calls and a shared file is counted in the first call that meets it (the copy that
+ * "carries" it) and not again in the others, so the calls add up to the real use. Without it each call counts
+ * on its own. The ids are bigint, so a large inode number is never rounded into another file's.
+ */
+export async function diskUsage(target: string, seen: Set<string> = new Set()): Promise<number> {
   let total = 0;
   const walk = async (p: string): Promise<void> => {
-    const st = await lstat(p).catch(() => null);
+    const st = await lstat(p, { bigint: true }).catch(() => null);
     if (!st) return;
+    if (!st.isDirectory() && st.nlink > 1n) {
+      const id = `${st.dev}:${st.ino}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+    }
     // Allocated blocks where the platform reports them, so sparse files aren't overcounted.
-    total += typeof st.blocks === "number" ? st.blocks * 512 : st.size;
+    total += typeof st.blocks === "bigint" ? Number(st.blocks) * 512 : Number(st.size);
     if (!st.isDirectory()) return;
     const names = await readdir(p).catch(() => [] as string[]);
     for (const n of names) await walk(path.join(p, n));
@@ -2760,6 +2772,9 @@ export class Workspaces {
     const ticketsDir = path.join(this.root, "tickets");
     const list = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
 
+    // BOS-4189: one set for the whole report, so a hard-linked file (pnpm's store) is counted once however many
+    // copies hold it. A ticket's bytes are its own: a shared file sits in the first copy that meets it.
+    const seen = new Set<string>();
     const tickets: DiskReport["tickets"] = [];
     for (const ticketId of list(ticketsDir)) {
       const dir = path.join(ticketsDir, ticketId);
@@ -2776,7 +2791,7 @@ export class Workspaces {
         }
         continue;
       }
-      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir) });
+      if (UUID.test(ticketId) && UUID.test(projectId)) tickets.push({ ticketId, projectId, bytes: await diskUsage(dir, seen) });
     }
 
     // Scratch (BOSSMAN_SCRATCH, BOS-592) lives on the kept disk and is never the clutter the tmp sweep
@@ -2796,7 +2811,7 @@ export class Workspaces {
         removed.push(ticketId);
         continue;
       }
-      scratch.push({ ticketId, bytes: await diskUsage(dir) });
+      scratch.push({ ticketId, bytes: await diskUsage(dir, seen) });
     }
 
     // A review copy git no longer knows about (its repo pruned it) is only clutter.
@@ -2831,8 +2846,8 @@ export class Workspaces {
       if (now - (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? now) > 3_600_000) rmSync(p, { recursive: true, force: true });
     }
 
-    const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n)) })));
-    const patchesBytes = await diskUsage(path.join(this.root, "patches"));
+    const repos = await Promise.all(list(reposDir).filter((n) => n.endsWith(".git")).map(async (n) => ({ projectId: n.slice(0, -4), bytes: await diskUsage(path.join(reposDir, n), seen) })));
+    const patchesBytes = await diskUsage(path.join(this.root, "patches"), seen);
     const scratchBytes = scratch.reduce((a, s) => a + s.bytes, 0);
     const usedBytes = tickets.reduce((a, t) => a + t.bytes, 0) + repos.reduce((a, r) => a + r.bytes, 0) + patchesBytes + scratchBytes;
     const releaseFailures = [...this.releaseFailures].map(([ticketId, reason]) => ({ ticketId, reason }));
