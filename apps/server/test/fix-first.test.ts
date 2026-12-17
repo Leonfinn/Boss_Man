@@ -258,12 +258,18 @@ describe("main red on GitHub only: the watcher's ticket is main's fix (BOS-4326)
     const marked = await s.ticket({ fixesMergeCheck: true });
     await s.job(marked.id, { kind: "pre_review", minutesAgo: 1 });
 
-    // No failure recorded: nobody is main's fix (the old behaviour, unchanged).
+    // Criterion 3: no failure recorded and the gate green: nobody is main's fix and the order is the old one, unchanged.
     expect(await fixFirstReason(s.db, ciTicket)).toBeNull();
     expect(await fixFirstReason(s.db, marked)).toBeNull();
+    const before = await s.order();
     expect(await syncFixFirst(s.db)).toEqual([]);
+    expect(await s.order()).toEqual(before);
+    expect(before[0]).not.toBe(ciTicket.id);
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "green", gate: "green", github: [] })]);
 
     await failing(s, ciTicket.id);
+    // Criterion 4: server_status checks.main says red, with the GitHub run and its ticket; the gate's own record stays green.
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "red", gate: "green", github: [{ ticketId: ciTicket.id, workflow: "CI", job: "check", step: "Run tests", runs: [RUN] }] })]);
     // merge-rounds asks the same question when it queues the merge job. Before BOS-4326 both were null: the gate saw main green.
     expect(await fixFirstReason(s.db, ciTicket)).toEqual({ why: "ci_ticket", runs: [RUN] });
     expect(await fixFirstReason(s.db, marked)).toEqual({ why: "marked" });
@@ -282,6 +288,7 @@ describe("main red on GitHub only: the watcher's ticket is main's fix (BOS-4326)
 
     // GitHub green again (the watcher drops the failure): the marks go.
     await cleared(s);
+    expect((await s.q.status(s.co)).main).toEqual([expect.objectContaining({ state: "green", github: [] })]);
     expect(await syncFixFirst(s.db)).toEqual([]);
     expect(await s.fixes(ciTicket.id)).toEqual(["merge:false", "pre_review:false"]);
     expect(await s.fixes(marked.id)).toEqual(["pre_review:false"]);

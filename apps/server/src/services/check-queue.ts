@@ -24,6 +24,7 @@ import { WAIT_RULES, blocksClass } from "./update-waits.js";
 import { agedTier, frontWaiting, retierWaiting, setTrainLaneAge, TRAIN_UNPROVEN_CAP, trainView } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { GATE_RERUN_MARK } from "./ci-flake.js";
+import { mainCiFailures } from "./main-ci.js";
 import { failingTestFiles, isMainRerun, MAIN_RED_KIND, MAIN_RERUN_RESULT_KIND, mainRerunFiles, rerunVerdict, sameFile } from "./main-rerun.js";
 
 /** BOS-2453: the merge gate's re-run of the test files GitHub CI failed (gateRerunCommand), which starts at the front. */
@@ -940,7 +941,16 @@ export function checkQueue(db: Db) {
       .slice(0, 5)
       .map((j) => ({ id: j.id, ticketId: j.ticketId, kind: j.kind, state: j.state, reason: j.reason }));
     const mains = await db.select({ id: projects.id, name: projects.name, state: projects.mainState, since: projects.mainStateSince, commit: projects.mainStateCommit }).from(projects).where(eq(projects.companyId, companyId));
-    return { slots: await slots(), running, queued, held, recent, main: mains.map((m) => ({ projectId: m.id, project: m.name, state: m.state, since: m.since, commit: m.commit })) };
+    // BOS-4326: `state` is red while the gate's own check of main failed (`gate`) or GitHub's CI on main is failing (`github`:
+    // the watcher's open failures, each with its ticket and runs). On 16 Dec it said green for hours while three "Main's CI is
+    // failing" tickets were open. Only the gate's red holds merges in this queue; a GitHub red puts its fix first (fix-first.ts).
+    const main = await Promise.all(
+      mains.map(async (m) => {
+        const github = (await mainCiFailures(db, m.id).catch(() => [])).map((o) => ({ ticketId: o.ticketId, workflow: o.workflow, job: o.job ?? null, step: o.step ?? null, runs: o.runs }));
+        return { projectId: m.id, project: m.name, state: m.state === "red" || github.length ? "red" : m.state, gate: m.state, since: m.since, commit: m.commit, github };
+      }),
+    );
+    return { slots: await slots(), running, queued, held, recent, main };
   }
 
   /**

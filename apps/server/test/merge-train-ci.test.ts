@@ -851,6 +851,28 @@ describe("merge train: the fix for a red main lands first, alone (BOS-3983)", ()
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["F", "A", "B"]);
   }, 60_000);
 
+  // BOS-4326 criterion 2, the 16 Dec restacks: the members that were ahead of the fix fail on GitHub (the test it fixes) once it is
+  // in line. Before this each failure ahead restacked BOS-4303 (a new merge copy and a new push each time); now it was taken out
+  // of their stack, so it is prepared once, on main alone, and pushed to GitHub once.
+  it("main red on GitHub only: the members ahead failing on the red test never restack the fix (one merge copy, one push)", async () => {
+    const fPrepared = () => ctx!.git.seen.some((s) => s.phase === "prepare" && s.ticket === "F");
+    const c = await setup({ served: true });
+    c.gh.state.ci = (has) => (has.includes("F") ? "passed" : fPrepared() ? "failed" : "running");
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    const f = await c.ticket("F");
+    await approveOneByOne(c, [a, b]);
+    const key = `main_ci:${c.projectId}`;
+    const open = { "CI / check / Run tests": { ticketId: f, workflow: "CI", runs: ["https://github.com/example/repo/actions/runs/1"], job: "check", step: "Run tests", named: ["test/run-wakes.test.ts"], scope: ["apps/elsewhere/"] } };
+    await c.db.insert(settings).values({ key, value: { status: { state: "failing", detail: "", at: "" }, seen: {}, open } });
+    await c.approve(f);
+    expect(await c.outcome(f)).toBe("merged");
+    expect(c.git.pushes.map((p) => p.ticket)[0]).toBe("F");
+    expect(c.git.seen.filter((s) => s.phase === "prepare" && s.ticket === "F").map((s) => s.base ?? null)).toEqual([null]);
+    expect([...c.gh.pushed.values()].filter((p) => p.who === "F")).toHaveLength(1);
+    expect(await c.events(f, "restacked")).toEqual([]);
+    await c.db.update(settings).set({ value: { status: { state: "green", detail: "", at: "" }, seen: {}, open: {} } }).where(eq(settings.key, key));
+  }, 60_000);
+
   // Dougal's point 4: the fix is already the head (its check running) when main turns red. The member behind it is built on the
   // fix and stays; a ticket already waiting for a seat isn't seated (or prepared) until the fix lands, even when a seat frees.
   // (A ticket approved after the red never reaches the train: the red main holds it before its attempt.)
