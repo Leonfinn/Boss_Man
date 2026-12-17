@@ -438,7 +438,7 @@ export function mainCiService(
       setStatus({ state: "no_token", detail: "No git token is set for this company, so main's GitHub CI can't be read." });
       return writeState(p.id, state);
     }
-    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo };
+    const cfg: GitHostConfig = { kind: p.gitHost as GitHostKind, apiBase: p.gitApiBase, owner: addr.owner, repo: addr.repo, companyId: p.companyId, projectId: p.id, tokenName: "GIT_TOKEN" };
     // The old single mark per workflow (before BOS-2468), carried over once: the lowest of them is the new mark.
     const oldSeen = state.low === undefined && state.seen ? Object.entries(state.seen).map(([w, k]) => ({ workflow: w, id: Number(k.split(":")[0]) })).filter((s) => s.id > 0) : [];
     if (oldSeen.length) state.low = Math.min(...oldSeen.map((s) => s.id));

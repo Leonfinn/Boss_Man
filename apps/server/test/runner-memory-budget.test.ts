@@ -5,7 +5,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, projects, settings } from "../src/db/schema.js";
 import { clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
-import { readCompanyNeeds, RUNNER_MEMORY_ALERT_KEY, runnerBudgetWatch, runnerMemoryFitsReason, runnerMemoryOverText } from "../src/services/check-limit.js";
+import { checksRunHere, readCompanyNeeds, RUNNER_MEMORY_ALERT_KEY, runnerBudgetWatch, runnerMemoryFitsReason, runnerMemoryOverText } from "../src/services/check-limit.js";
 import { RUNNER_SLUG_KEY, type LauncherBudget } from "../src/services/launcher.js";
 
 let db: Awaited<ReturnType<typeof openPglite>>["db"];
@@ -33,26 +33,33 @@ describe("readCompanyNeeds", () => {
   it("sizes each company from its own unpaused agents (never over the run limit plus background slots), and checks only where code is", async () => {
     await company("Big Co", "big-co", 12, { repo: true });
     await company("Small Co", "small-co", 3, { paused: 5 });
-    const id = await company("Worker Co", "worker-co", 2, { repo: true });
     await company("Empty Co", "empty-co", 0);
-    const workers = [{ enabled: true, takes: "both", companies: [{ id }] }];
-    expect(await readCompanyNeeds(db, limits, workers)).toEqual({
+    expect(await readCompanyNeeds(db, limits)).toEqual({
       "big-co": { agents: 6 + 2, checks: true }, // the run limit (6) plus 2 background slots caps its 12 agents
       // Infra review: each agent has one run at a time, so 3 unpaused agents are 3, not 3 + the background slots.
       "small-co": { agents: 3, checks: false }, // paused agents don't count; no code project, no checks
-      "worker-co": { agents: 2, checks: false }, // a check worker takes all its checks
       "empty-co": { agents: 0, checks: false },
     });
+  });
+  it("keeps check memory for a code company that also has a check worker taking both kinds, since its runner still takes checks (BOS-4348)", async () => {
+    // 16 Dec 2026: with the "Truenas" worker taking both kinds, Boss Man Co was sent checks: false and its runner was sized at
+    // 2 GB + 1 GB an agent = 13 GB, while the dispatcher still gave it three full checks at once. Workers no longer enter the need.
+    const id = await company("Worker Co", "worker-co", 2, { repo: true });
+    expect(await readCompanyNeeds(db, limits)).toEqual({ "worker-co": { agents: 2, checks: true } });
+    expect(await checksRunHere(db, id)).toBe(true);
+    expect(await checksRunHere(db)).toBe(true);
+    const other = await company("Words Co", "words-co", 1);
+    expect(await checksRunHere(db, other)).toBe(false); // no code project, still no checks
   });
   it("skips a slug setting the launcher would refuse, so one bad row doesn't block every company's list (infra review)", async () => {
     await company("Good Co", "good-co", 1);
     await company("Odd Co", "Not A Slug!", 1);
-    expect(Object.keys(await readCompanyNeeds(db, limits, []))).toEqual(["good-co"]);
+    expect(Object.keys(await readCompanyNeeds(db, limits))).toEqual(["good-co"]);
   });
   it("uses the owner's saved run limits over the defaults", async () => {
     await company("Big Co", "big-co", 12);
     await db.insert(settings).values({ key: "run_limits", value: { instance: 10, company: 9, background: 0 } });
-    expect((await readCompanyNeeds(db, limits, []))["big-co"]).toEqual({ agents: 9, checks: false });
+    expect((await readCompanyNeeds(db, limits))["big-co"]).toEqual({ agents: 9, checks: false });
   });
 });
 

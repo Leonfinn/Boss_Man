@@ -23,6 +23,7 @@ import { QUICK_CEILING_MIN } from "./check-queue.js";
 import { softHold } from "./deploy-wait-hold.js";
 import { MERGE_LINE_KIND, lastLandingAt, openCiWaits, openCiWaitSince, passedCheckWaitingToLand, seatAheadStillWorking } from "./merge-line.js";
 import { queueGrowthOverReason } from "./queue-growth.js";
+import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 import { activeWaits, blocksClass, readUpdateHoldFloor, type ActiveWait } from "./update-waits.js";
 
 export const LINE_KINDS = [
@@ -313,8 +314,9 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
     ticketOf: async (_db, row) => row.subject,
   },
 
-  // Design A: a running check past its scope's limit plus 10 minutes. The runner stops a check at its limit, restarting the clock
-  // at each PASS/FAIL/SKIP step line and giving up at twice the limit (BOS-2877), so this fires on a runner that did not stop it.
+  // Design A: a running check past twice its scope's limit (the runner's hard cap) plus 10 minutes. The runner stops a check at
+  // its limit, restarting the clock at each PASS/FAIL/SKIP step line and giving up at twice the limit (BOS-2877), so this fires
+  // only on a runner that did not stop it. Its clock is shared with the runner through CHECK_CAP_FACTOR (BOS-4115).
   "check-over-limit": {
     dueAfterMin: 0,
     actByMin: 30,
@@ -335,7 +337,7 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       const ref = refOf(row);
       const limit = typeof ref.limitMin === "number" ? ref.limitMin : null;
       const who = typeof ref.ticketId === "string" ? await ticketTitle(db, ref.ticketId) : "a ticket";
-      return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, past its ${limit}-minute limit by more than ${OVER_LIMIT_GRACE_MIN} minutes (the runner stops a check at twice the limit at most)` : ""}.`;
+      return `The ${str(ref.scope) ?? "full"} ${str(ref.kind) === "merge" ? "merge " : ""}check for ${who} has been running since ${hhmm(row.startedAt)}${limit ? `, still going more than ${OVER_LIMIT_GRACE_MIN} minutes after the ${limit * CHECK_CAP_FACTOR}-minute hard cap at which the runner should have stopped it (twice its ${limit}-minute limit)` : ""}.`;
     },
     clearWhen: (row) => ({ kind: "expectationMet", expectationId: row.id ?? "" }),
     ticketOf: async (_db, row) => str(refOf(row).ticketId) ?? null,

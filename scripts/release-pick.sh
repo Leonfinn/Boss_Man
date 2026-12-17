@@ -127,13 +127,44 @@ cmd_pick() {
   done <<< "$list"
 
   if [ -z "$chosen" ]; then
-    # Green commits exist but none has a docs check: that is a refusal (the run fails, the CEO hears of it), not a quiet skip.
+    # BOS-4158: say the REAL reason each of the newest candidates was turned down (no green CI run, images missing, workflow
+    # files differ from main's), not a blanket "no commit has a recorded docs check" that hid why run #11 (10 Dec 2026)
+    # refused. release-candidate.sh is the one command that judges a commit the way Release needs; it runs here over the
+    # newest commits the walk looked at, so the run page names the reason for each.
     if [ -n "$uncovered" ] && ! { [ -n "$prev" ] && { [ "$uncovered" = "$prev" ] || git merge-base --is-ancestor "$uncovered" "$prev" 2>/dev/null; }; }; then
-      if [ -n "$wf_old" ]; then
-        echo "refuse=Weekly release refused: docs were last checked up to ${wf_old:0:12}, but main's workflow files changed after it, and GitHub refuses a release from a commit whose workflow files differ. The Release Manager must record a docs check (the \"Docs checked up to\" line in CHANGELOG.md) for a main commit from after the workflow change."
-        return 0
+      local real="" reasons_out="" check_sh="${RELEASE_CANDIDATE_SH:-$HERE/release-candidate.sh}"
+      local probe=()
+      # The newest few commits the walk examined, newest first, so the report stays short.
+      mapfile -t probe < <(printf '%s\n' "$list" | head -n "${RELEASE_REFUSE_REPORT:-5}")
+      if [ -x "$check_sh" ] && [ "${#probe[@]}" -gt 0 ]; then
+        local explain_err="" explain_rc=0
+        explain_err="$(mktemp "${TMPDIR:-/tmp}/pick-explain.XXXXXX")" || explain_err=/dev/null
+        # shellcheck disable=SC2086  # one commit per argument; shas have no spaces
+        reasons_out="$("$check_sh" explain "${probe[@]}" 2>"$explain_err")" || explain_rc=$?
+        if [ "$explain_rc" -ge 2 ]; then
+          # explain died (exit 2: a setting missing, a repository it cannot read): say why on the run page rather than
+          # fall silently to the old blanket wording, and keep any line it printed first.
+          say "release-candidate.sh explain failed (exit $explain_rc): $(tr '\n' ' ' <"$explain_err" | head -c 500)"
+        fi
+        [ "$explain_err" = /dev/null ] || rm -f "$explain_err"
       fi
-      echo "refuse=Weekly release refused: no commit since ${tag:-the start} has a recorded docs check (the Release Manager's \"Docs checked up to\" line in CHANGELOG.md is missing or older than a code change). Newest green commit: ${uncovered:0:12}."
+      if [ -n "$reasons_out" ]; then
+        real="$(printf '%s' "$reasons_out" | grep -v ': ok$' | tr '\n' '; ' | sed 's/; $//')"
+      fi
+      local since="${tag:-the start}"
+      local fallback="no commit since $since has a recorded docs check"
+      if [ -n "$wf_old" ]; then
+        # BOS-4158: the workflow-change case is the specific cause and must be named first, whatever the probe could read
+        # (a repository the probe cannot see gives only "could not read ..."; a blank probe must not hide the real cause).
+        fallback="docs were last checked up to ${wf_old:0:12}, but main's workflow files changed after it"
+        if [ -n "$real" ]; then real="$fallback ($real)"; else real="$fallback"; fi
+      elif [ -z "$real" ] || ! printf '%s' "$real" | grep -qvE 'could not read'; then
+        # A probe that could read nothing ("could not read the CI runs", "could not read the images") is not a reason for
+        # people: say plainly that no candidate since the last check has a recorded docs check.
+        real="$fallback"
+      fi
+      local tail=" The Release Manager must record a docs check (the \"Docs checked up to\" line in CHANGELOG.md) for a main commit that scripts/release-candidate.sh newest says can be released (a green push CI run, every image for amd64 and arm64, workflow files equal to main's), then land it on main."
+      echo "refuse=Weekly release refused: $real.$tail"
       return 0
     fi
     echo "skip=Weekly release skipped: no commit on main since the docs check is green with every image published and signed."

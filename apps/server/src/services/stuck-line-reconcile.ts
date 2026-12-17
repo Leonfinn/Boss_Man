@@ -13,6 +13,7 @@ import { lastLandingAt, openCiWaitSince, passedCheckWaitingToLand, seatAheadStil
 import { blocksClass, trackUpdateHoldFloor, WAIT_RULES, type ActiveWait } from "./update-waits.js";
 import { CI_WAIT_OVER_MIN, OVER_LIMIT_GRACE_MIN, ciWaitOver, ciWaitsOf, landingDueFrom, lastMergeCheck, lastProjectCheckEnd, lastNotAFaultAt, lineIsPaused, noLandingHeld, type LineKind } from "./stuck-line-rules.js";
 import { QUEUE_PASSES, lengthGrowing, recordQueueReading, OLDEST_WAIT_MIN } from "./queue-growth.js";
+import { CHECK_CAP_FACTOR } from "@boss-man/shared";
 
 export type LineApi = {
   start: (e: { companyId: string; kind: LineKind; subject: string; ref: unknown; startedAt: Date; dueAt?: Date }) => Promise<void>;
@@ -21,7 +22,7 @@ export type LineApi = {
   waits: () => Promise<ActiveWait[]>;
 };
 /** The merge train's seated tickets, read on the leader (the train lives in memory there); nothing else here reads it. */
-export type TrainSeat = { companyId: string; projectId: string; ticketId: string; /** BOS-4023: its check failed and the train waits for the seats ahead before charging it. */ failedWaiting?: boolean };
+export type TrainSeat = { companyId: string; projectId: string; ticketId: string; /** BOS-4023: its check failed and the train waits for the seats ahead before charging it. */ failedWaiting?: boolean; /** BOS-4239: its GitHub CI rides on the run of the seat behind it (it pushed nothing). */ ciDeferred?: boolean };
 export type LineDeps = { trainSeats?: () => Promise<TrainSeat[]> };
 
 /** app.ts passes this as `trainSeats`: the seated tickets of every project that has a merge train on this server. */
@@ -32,7 +33,7 @@ export async function trainSeatList(db: Db): Promise<TrainSeat[]> {
     const seated = facts?.seated ?? [];
     if (!seated.length) continue;
     const [p] = await db.select({ companyId: projects.companyId }).from(projects).where(eq(projects.id, projectId));
-    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId, ...(facts?.failedWaiting?.includes(ticketId) ? { failedWaiting: true } : {}) });
+    if (p) for (const ticketId of seated) out.push({ companyId: p.companyId, projectId, ticketId, ...(facts?.failedWaiting?.includes(ticketId) ? { failedWaiting: true } : {}), ...(facts?.ciDeferred?.includes(ticketId) ? { ciDeferred: true } : {}) });
   }
   return out;
 }
@@ -77,6 +78,9 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     // BOS-4023: a back seat whose check failed waits for the seats ahead before the failure is attributed to it (merge-train.ts
     // `failure`): the train's own design, with the seat ahead's check as the thing in progress. Not a seat with no check.
     if (s.failedWaiting) continue;
+    // BOS-4239: a seat whose GitHub CI rides on the run of the seat behind it has no wait row of its own (it pushed nothing);
+    // that seat's wait has the limits (the 90-minute ceiling card). Not a seat with no check, nor a passed seat failing to land.
+    if (s.ciDeferred) continue;
     const [hasCheck] = await db.select({ id: checkJobs.id }).from(checkJobs).where(and(eq(checkJobs.ticketId, s.ticketId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
     // A seat whose check passed and which waits for GitHub's CI (BOS-3518) is not a seat with no check: the wait has its own
     // limits (the 90-minute ceiling card, the merge queue's "waiting for GitHub CI" stall), so nothing loses its alarm.
@@ -116,8 +120,8 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     started++;
   }
 
-  // check-over-limit: every running check, due at its start plus its limit plus the grace. The start is the job's own stored
-  // `startedAt`, so the same job is the same row on every pass.
+  // check-over-limit: every running check, due at its start plus twice its scope's limit (the runner's hard cap, BOS-2877) plus
+  // the grace. The start is the job's own stored `startedAt`, so the same job is the same row on every pass.
   const running = await db.select().from(checkJobs).where(eq(checkJobs.state, "running"));
   for (const j of running) {
     if (!j.startedAt) continue;
@@ -128,7 +132,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
       subject: j.id,
       ref: { jobId: j.id, ticketId: j.ticketId, scope: j.scope, kind: j.kind, limitMin },
       startedAt: j.startedAt,
-      dueAt: new Date(j.startedAt.getTime() + (limitMin + OVER_LIMIT_GRACE_MIN) * 60_000),
+      dueAt: new Date(j.startedAt.getTime() + (limitMin * CHECK_CAP_FACTOR + OVER_LIMIT_GRACE_MIN) * 60_000),
     });
     started++;
   }

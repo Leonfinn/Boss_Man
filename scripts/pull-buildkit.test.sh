@@ -21,6 +21,9 @@ printf '%s\n' "$*" >>"$STUB_ARGS"
 if (( count <= STUB_FAILS )); then
   if [[ -n ${STUB_REFUSE:-} ]]; then
     echo "Error response from daemon: pull access denied for moby/buildkit, repository does not exist or may require 'docker login'" >&2
+  elif [[ -n ${STUB_UNAUTH:-} ]]; then
+    # The line main's CI printed on 16 Dec 2026 (BOS-4344): an anonymous pull, before any login.
+    echo "Error response from daemon: Head \"https://registry-1.docker.io/v2/moby/buildkit/manifests/buildx-stable-1\": unauthorized: incorrect username or password" >&2
   elif [[ -n ${STUB_HTTP:-} ]]; then
     # The line main's CI printed on 11 Dec 2026 (BOS-4213), with the status swapped in.
     echo "docker: Error response from daemon: Head \"https://registry-1.docker.io/v2/library/registry/manifests/2.8.3\": received unexpected HTTP status: $STUB_HTTP" >&2
@@ -37,7 +40,7 @@ SH
 }
 
 run() {
-  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" STUB_HTTP="${STUB_HTTP:-}" bash "$script" ) >"$t/out" 2>&1
+  ( PATH="$t/bin:$PATH" PULL_BUILDKIT_PAUSE=0 PULL_BUILDKIT_GAP=0 STUB_REFUSE="${STUB_REFUSE:-}" STUB_HTTP="${STUB_HTTP:-}" STUB_UNAUTH="${STUB_UNAUTH:-}" bash "$script" ) >"$t/out" 2>&1
 }
 
 # A transient failure is retried and the pull then succeeds.
@@ -79,6 +82,18 @@ STUB_HTTP="500 Internal Server Error" PULL_BUILDKIT_IMAGE=registry:2.8.3 run || 
 grep -q "registry:2.8.3 is ready" "$t/out" || fail "no success after a 500: $(cat "$t/out")"
 grep -q -- "pull registry:2.8.3" "$t/args" || fail "wrong image pulled: $(cat "$t/args")"
 [ "$(wc -l <"$t/args")" -eq 3 ] || fail "expected 3 attempts after two 500s, got $(wc -l <"$t/args")"
+
+# Docker Hub answering an anonymous pull with "unauthorized: incorrect username or password" (BOS-4344) is its token
+# service failing, not a credential problem (no login comes before this step): retried until the pull works.
+mkstub 2
+STUB_UNAUTH=1 run || fail "an anonymous-pull unauthorized was not retried: $(cat "$t/out")"
+grep -q "buildx-stable-1 is ready" "$t/out" || fail "no success after an unauthorized: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 3 ] || fail "expected 3 attempts after two unauthorized, got $(wc -l <"$t/args")"
+
+# ...but it is bounded: a registry that keeps answering it runs out of retries and fails.
+mkstub 999
+STUB_UNAUTH=1 run && fail "a permanent unauthorized passed"
+[ "$(wc -l <"$t/args")" -eq 17 ] || fail "expected 17 attempts for a permanent unauthorized, got $(wc -l <"$t/args")"
 
 # A 4xx status (not found, forbidden) cannot heal: not retried.
 mkstub 999
