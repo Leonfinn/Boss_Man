@@ -543,6 +543,12 @@ jobs:
             # test that failed by chance. The job still fails on its exit code; these stay readable on the run's page.
             echo "::warning title=check worker image: first errors::$(grep -E -m4 -A6 'FAIL|Error|error TS' "$clean" | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
             echo "::warning title=check worker image: failed tests::$(grep -E '✗|×' "$clean" | head -40 | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            # BOS-4358: vitest fails a package with every test passing when it caught an unhandled error, and prints that error
+            # at the very end of a long log, after the first-errors note above has used its 4 matches on passing test names. Runs
+            # 49880245781 and 49959318822 both failed that way and the error's text was lost. This note keeps the block: the
+            # header, the error's name and message, its stack, and the line that names the test file and the latest test.
+            unhandled="$(grep -m1 -A40 'Unhandled Errors' "$clean" | grep -v 'node_modules' | tr '\n' '|' | cut -c1-3000 | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+            if [ -n "$unhandled" ]; then echo "::warning title=check worker image: unhandled errors::$unhandled"; fi
           fi
           exit "$rc"
 
