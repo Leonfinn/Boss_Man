@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { expandIncludes } from "../scripts/build.mjs";
-import { badAnglePlaceholders } from "../scripts/commands.mjs";
+import { badAnglePlaceholders, placeholderIn } from "../scripts/commands.mjs";
 
 // BOS-2272: every command the website's install guide tells a new user to run must also be a command in the repo's
 // install docs on the same commit. A command changed in docs/ but not on the site fails here, naming the guide line,
@@ -176,6 +176,16 @@ describe("no known value is left as a placeholder, and no command is changed by 
     // Before BOS-2734 the guide's signature check read `<owner>/<repo>`, so the rule failed on it.
     const before = builtText("install-on-linux.md").replaceAll("Leonfinn/Boss_Man", "<owner>/<repo>");
     expect(badPlaceholders(before).length).toBeGreaterThan(0);
+  });
+
+  // BOS-4210: the publish gate's placeholder rule refuses both the 11 Dec `<host-ip>` and a `<your ...>` blank such as
+  // `<your pool>` in a copyable command (it refuses every `<...>`). The guide's own allowlist still lets a value the text
+  // explains, `<host-ip>` and `<your BOSSMAN_HOST_PORT, ...>`, pass the install-command convention.
+  it("publish gate: <your pool> and <host-ip> are both refused, and the guide allowlist still lets explained values pass", () => {
+    expect(placeholderIn("mkdir -p <your pool>/boss-man && cd <your pool>/boss-man")).toBe("<your pool>");
+    expect(placeholderIn("curl -fsSL https://x | bash -s -- --host <host-ip>")).toBe("<host-ip>");
+    expect(badPlaceholders("BOSSMAN_BIND=<host-ip>")).toEqual([]);
+    expect(badPlaceholders("curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health")).toEqual([]);
   });
 
   // BOS-4137: `--host <host-ip>` pasted as shown is a shell redirect ("syntax error near unexpected token newline"), and a release

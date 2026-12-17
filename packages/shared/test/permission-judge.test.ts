@@ -20,17 +20,25 @@ const want = (c: Case): string => (BOS377_DENY.has(c.id.slice(0, 8)) || BOS706_D
 // each), instead of a fixed number of ms: a fixed limit tuned on a dev machine failed at the merge gate (111 ms against 100) and
 // on GitHub's slower runners. A loaded machine slows both sides together, so the ratio holds; a scan that went quadratic costs
 // 40x or more on these inputs (see "stays fast on a 10,000-char line"), well past the limit. Only the quick tests read it.
+// BOS-4364: time CPU, not wall clock, like BOS-2212. On a crowded check-worker-image run the wall-clock ratio hit 43 against a
+// limit of 40 because the long run lost a time slice the short one fitted between; CPU time leaves out time spent waiting for a CPU.
 const SLOWDOWN_LIMIT = 30;
 function slowdown(run: (cmd: string) => unknown, cmd: string): number {
   const plain = "echo ".repeat(Math.ceil(cmd.length / 5));
   const time = (c: string) => {
-    const t = performance.now();
+    const t = process.cpuUsage();
     run(c);
-    return performance.now() - t;
+    const d = process.cpuUsage(t);
+    return (d.user + d.system) / 1000;
   };
+  // Warm up first (JIT), then alternate the two runs and keep the best of each.
+  for (let i = 0; i < 3; i++) {
+    time(cmd);
+    time(plain);
+  }
   let hostile = Infinity;
   let base = Infinity;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 15; i++) {
     hostile = Math.min(hostile, time(cmd));
     base = Math.min(base, time(plain));
   }
@@ -2043,19 +2051,27 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
   // the plain line takes about 1 ms and the scan 80 ms or more), so it is timed against itself: the same line at two sizes, in
   // turn. Linear work costs 4x, today's quadratic scan 12-20x (measured at 1 and 1/4 size, on a quiet machine and on one CPU
   // shared with busy loops alike), a cubic one 64x; the limit of 40 lets today's scan pass and fails a worse one.
+  // BOS-4364: this uses CPU time, not wall clock, for the same reason as the BOS-2212 speed test. On the check-worker-image job
+  // (run 49985726318, beside other test files on a shared CPU) wall-clock time grew to 43x from scheduler wait, though the same
+  // work cost about 12x in CPU time; the limit of 40 is unchanged and still fails a worse-than-quadratic scan.
   // Once BOS-4347 is fixed this input moves into the list above and this test goes.
   it("reads an unclosed `((` run no worse than quadratically", () => {
     const build = (n: number) => "cat <<'A' " + "((".repeat(Math.round(1500 * n)) + "\n" + "> >(".repeat(Math.round(800 * n)) + "A";
     expect(build(1).length).toBeLessThan(10_000);
     const time = (c: string) => {
-      const t = performance.now();
+      const t = process.cpuUsage();
       judge(c);
-      return performance.now() - t;
+      const d = process.cpuUsage(t);
+      return (d.user + d.system) / 1000;
     };
     // Full size against a quarter (smaller than that is a fraction of a ms, and timer noise swamps the ratio on a busy machine).
+    for (let i = 0; i < 3; i++) {
+      time(build(1));
+      time(build(0.25));
+    }
     let big = Infinity;
     let small = Infinity;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 15; i++) {
       big = Math.min(big, time(build(1)));
       small = Math.min(small, time(build(0.25)));
     }
