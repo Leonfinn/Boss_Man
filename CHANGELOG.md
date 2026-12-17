@@ -112,6 +112,29 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 16 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Board: scrolling no longer stutters on a phone. The sideways scroll bar and the marks for work that is running no longer redraw the whole page at every step of a scroll.
+- Settings → Projects: the **Cost correction** panel opens straight away. Before, it could stop with "Boss Man took too long to answer".
+- Settings → Server and runner: the **Workspace disk** figure now counts a file that several ticket copies share only once, so it shows the space really used. Before, it could read about three times too high, and the warning about the workspace cap could come too early. This takes effect after you update the runners.
+- GitHub: if GitHub refuses the second account's token as suspended, blocked or revoked, Boss Man stops using that token for six hours and does not use your own GitHub token in its place, so your own account is not put at the same risk. You get one card that says what GitHub said. Merges that wait for GitHub's checks are held and say "GitHub CI is paused", and Boss Man's own checks carry on. Granting a new token ends the pause at once.
+- Safari: the **Go to date** box in Chat and a Roadmap milestone's target date now show a focus ring when you reach them with the keyboard, as they do in Chrome and Firefox.
+- Staging: a staging copy now has its own memory limits, 3 GB for its server and 1 GB for its database. If the machine runs short of memory, staging is stopped before your main server and database. An existing staging copy takes the new limits the next time you deploy to it.
+- Website: in Safari, the silent video on the home page shows one scene filling its frame again, and the line under it says "full video" once.
+
+## 12 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Website: the one-command install in the Linux and Proxmox guides can be pasted as it is. It picks the newest release and fills in this machine's address by itself. Before, it could stop with a "not found" error, and the version with `<host-ip>` in it broke when pasted.
+- Settings → Projects: the **Cost correction** panel now shows on any project card you open with **Edit settings**, not only on the first one.
+- Server updates: when a runner update waits until after the trial, agents start work again as soon as the new server is live. Before, they waited through the whole 15-minute trial.
+- Merge queue: while the checks on main are failing, the ticket that fixes them goes first and merges on its own. Work already in the queue steps back and keeps its place.
+- Board: when an approved ticket is sent back for a failed check and its agent already has two tickets in progress, the ticket now goes to Ready with the failing step noted. Before, it went to In progress with no run going.
+- Fewer false alarms: the "check queue is growing" warning no longer fires when one more check joins for a moment, or while a background check is letting ordinary work go first on purpose.
+
 ## 11 December 2026
 
 **In image 0.1.0-beta.6**
