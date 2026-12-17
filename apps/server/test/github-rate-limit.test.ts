@@ -14,12 +14,14 @@ import { classifyGithubHttpResult } from "../src/services/github-calls.js";
 import {
   DEFAULT_RATE_LIMIT_WAIT_MS,
   githubRateLimitService,
+  githubRepoFromUrl,
   MAX_RATE_LIMIT_WAIT_MS,
   parseGithubRateLimitUntil,
   parseGitPushRateLimitUntil,
   readActiveGithubRateLimits,
 } from "../src/services/github-rate-limit.js";
 import { dataHealthService } from "../src/services/data-health.js";
+import { SkillError } from "../src/services/skills.js";
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => {
@@ -80,7 +82,7 @@ async function setupApp(opts: { now?: () => Date; fetch?: typeof fetch } = {}) {
     built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const mine = (await req("POST", "/api/companies", { name: "Acme" })).json() as { company: { id: string }; ceo: { id: string } };
   const project = (await req("POST", `/api/companies/${mine.company.id}/projects`, { name: "App", repoUrl: "https://github.com/example/app" })).json() as { id: string };
-  return { ...built, db, req, companyId: mine.company.id, projectId: project.id };
+  return { ...built, db, req, companyId: mine.company.id, ceoId: mine.ceo.id, projectId: project.id };
 }
 
 describe("BOS-4319: rate-limit header and refusal parsing", () => {
@@ -100,6 +102,12 @@ describe("BOS-4319: rate-limit header and refusal parsing", () => {
     // Git push stderr duration parsing.
     expect(parseGitPushRateLimitUntil("remote: HTTP 429 retry after 45 seconds", now).toISOString()).toBe("2026-12-17T10:00:45.000Z");
     expect(parseGitPushRateLimitUntil("remote: HTTP 429 too many requests", now).getTime()).toBe(now.getTime() + DEFAULT_RATE_LIMIT_WAIT_MS);
+    // GitHub URL repo parsing across REST, raw, web, and non-repo GraphQL/third-party URLs.
+    expect(githubRepoFromUrl("https://api.github.com/repos/example/app/issues")).toBe("example/app");
+    expect(githubRepoFromUrl("https://raw.githubusercontent.com/example/app/abc123/SKILL.md")).toBe("example/app");
+    expect(githubRepoFromUrl("https://github.com/example/app/tree/main/skill")).toBe("example/app");
+    expect(githubRepoFromUrl("https://api.github.com/graphql")).toBeNull();
+    expect(githubRepoFromUrl("https://example.com/repos/example/app")).toBeNull();
   });
 
   it("classifies 429 and 403 rate-limit refusals as rate_limited, distinct from suspended or permission errors", () => {
@@ -395,5 +403,124 @@ describe("BOS-4319 criterion 3: CEO alerted at first refusal, and Health page re
     expect(fetchUrls.length).toBeGreaterThan(0);
     const wAfter = await ctx.githubWatch.get(ctx.projectId);
     expect(wAfter?.status).toBe("ok");
+  });
+
+  it("githubWatch.issueReply honours the repo wait and records rate-limit refusals on GraphQL Discussion calls", async () => {
+    const clock = fakeClock("2026-12-17T10:00:00.000Z");
+    const fetchUrls: string[] = [];
+    let rateLimitGraphql = false;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchUrls.push(url);
+      if (rateLimitGraphql) {
+        return jsonRes({ message: "You have exceeded a secondary rate limit" }, 429, { "retry-after": "180" });
+      }
+      return jsonRes({ data: { node: { id: "D_kwDOExample1", repository: { nameWithOwner: "example/app" } }, addDiscussionComment: { comment: { id: "DC_1" } } } }, 200);
+    };
+    const ctx = await setupApp({ now: clock.now, fetch: mockFetch });
+    const watchVal = ["ghp", "watchGqlValue1234567890abcdef123456"].join("_");
+    const secRes = await ctx.req("POST", "/api/secrets", { name: "Watch token", kind: "generic", value: watchVal, acceptUnusualFormat: true });
+    expect(secRes.statusCode).toBe(201);
+    const { secret } = secRes.json() as { secret: { id: string } };
+    expect((await ctx.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: ctx.companyId, envName: "GITHUB_WATCH_TOKEN" })).statusCode).toBe(201);
+    await ctx.githubWatch.save(ctx.projectId, ctx.companyId, { enabled: true, repo: "example/app", watchIssues: false, watchDiscussions: true, watchAlerts: false });
+
+    const note = await ctx.feedback.createExternalNote(ctx.companyId, {
+      title: "GitHub discussion #7: Question",
+      text: "Discussion #7 by alice\nhttps://github.com/example/app/discussions/7\n\nHello",
+      externalId: "github:example/app:discussion:D_kwDOExample1",
+    });
+    expect(note).toBeTruthy();
+
+    // Active rate-limit wait on example/app until 10:10:00Z must stop the GraphQL call before it hits GitHub.
+    await ctx.githubRateLimit.record({
+      repo: "example/app",
+      companyId: ctx.companyId,
+      projectId: ctx.projectId,
+      tokenName: "GIT_CI_TOKEN",
+      until: new Date("2026-12-17T10:10:00.000Z"),
+      status: 429,
+      said: "Too Many Requests",
+    });
+
+    const blocked = await ctx.githubWatch.issueReply(ctx.companyId, ctx.ceoId, note!.id, { text: "Thanks for reporting this." });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.text).toMatch(/rate limit/i);
+    expect(fetchUrls).toHaveLength(0);
+
+    // Once 10:10:00Z passes, GraphQL is called; a 429 refusal records a new wait on example/app until 10:13:00Z.
+    await clock.advanceTo("2026-12-17T10:10:00.000Z");
+    rateLimitGraphql = true;
+    const limited = await ctx.githubWatch.issueReply(ctx.companyId, ctx.ceoId, note!.id, { text: "Thanks for reporting this." });
+    expect(limited.ok).toBe(false);
+    expect(limited.text).toMatch(/rate limit/i);
+    expect(fetchUrls).toEqual(["https://api.github.com/graphql"]);
+    const active = await ctx.githubRateLimit.active("example/app");
+    expect(active?.until).toBe("2026-12-17T10:13:00.000Z");
+    expect(active?.tokenName).toBe("GITHUB_WATCH_TOKEN");
+
+    // A follow-up call before 10:13:00Z hits nothing.
+    rateLimitGraphql = false;
+    const stillBlocked = await ctx.githubWatch.issueReply(ctx.companyId, ctx.ceoId, note!.id, { text: "Thanks for reporting this." });
+    expect(stillBlocked.ok).toBe(false);
+    expect(fetchUrls).toHaveLength(1);
+  });
+
+  it("skillsService honours active per-repo waits without calling GitHub and records rate-limit refusals with a CEO alert", async () => {
+    const clock = fakeClock("2026-12-17T10:00:00.000Z");
+    const fetchUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      fetchUrls.push(url);
+      return jsonRes({ message: "API rate limit exceeded" }, 429, { "retry-after": "180" });
+    };
+    const ctx = await setupApp({ now: clock.now, fetch: mockFetch });
+    const tokVal = ["ghp", "skillsTokValue1234567890abcdef123456"].join("_");
+    const secRes = await ctx.req("POST", "/api/secrets", { name: "Git token", kind: "generic", value: tokVal, acceptUnusualFormat: true });
+    expect(secRes.statusCode).toBe(201);
+    const { secret } = secRes.json() as { secret: { id: string } };
+    expect((await ctx.req("POST", `/api/secrets/${secret.id}/grants`, { companyId: ctx.companyId, envName: "GIT_TOKEN" })).statusCode).toBe(201);
+
+    // 1. Active rate-limit wait on example/app blocks both api.github.com and raw.githubusercontent.com calls without touching GitHub.
+    await ctx.githubRateLimit.record({
+      repo: "example/app",
+      companyId: ctx.companyId,
+      projectId: ctx.projectId,
+      tokenName: "GIT_CI_TOKEN",
+      until: new Date("2026-12-17T10:10:00.000Z"),
+      status: 429,
+      said: "Too Many Requests",
+    });
+
+    await expect(ctx.skills.fromLink(ctx.companyId, "https://github.com/example/app")).rejects.toThrow(SkillError);
+    await expect(ctx.skills.fetchBytes("https://raw.githubusercontent.com/example/app/main/SKILL.md", { companyId: ctx.companyId })).rejects.toThrow(SkillError);
+    expect(fetchUrls).toHaveLength(0);
+
+    // 2. Once 10:10:00Z passes, skillsService calls GitHub; a 429 refusal records the wait (10:13:00Z) and alerts the CEO.
+    await clock.advanceTo("2026-12-17T10:10:00.000Z");
+    await expect(ctx.skills.fromLink(ctx.companyId, "https://github.com/example/other")).rejects.toThrow(/rate-limiting/);
+    expect(fetchUrls).toEqual(["https://api.github.com/repos/example/other"]);
+    const activeOther = await ctx.githubRateLimit.active("example/other");
+    expect(activeOther?.until).toBe("2026-12-17T10:13:00.000Z");
+    expect(activeOther?.tokenName).toBe("GIT_TOKEN");
+
+    const cards = await ctx.db
+      .select()
+      .from(decisions)
+      .where(
+        and(
+          eq(decisions.companyId, ctx.companyId),
+          sql`${decisions.context}->'ladder'->>'kind' = 'github_rate_limited'`,
+          sql`${decisions.context}->'githubRateLimit'->>'repo' = 'example/other'`,
+        ),
+      );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.tier).toBe("ceo");
+    expect(cards[0]!.question).toContain("example/other");
+    expect(cards[0]!.question).toContain("2026-12-17 10:13 UTC");
+
+    // 3. A follow-up call to example/other before 10:13:00Z is refused locally without hitting GitHub.
+    await expect(ctx.skills.fromLink(ctx.companyId, "https://github.com/example/other")).rejects.toThrow(/rate-limiting/);
+    expect(fetchUrls).toHaveLength(1);
   });
 });

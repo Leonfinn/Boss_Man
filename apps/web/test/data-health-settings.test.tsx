@@ -2,6 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ServerHealth } from "../src/pages/settings/System";
+import { stubFetchByUrl } from "./stub-fetch";
 
 // BOS-2380: Settings → System → Server health shows the disk, the database and its growth, the limit counts and slow queries.
 
@@ -107,19 +108,16 @@ describe("Server health", () => {
   });
 
   it("shows when Boss Man is waiting on a GitHub rate-limit refusal and until when (BOS-4319)", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        json({
-          disk: null,
-          database: { bytes: 1024 ** 2 * 40, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
-          limits: { statementTimeouts: 0, poolFull: 0 },
-          slowQueries: [],
-          githubRateLimits: [{ repo: "example/app", until: "2026-12-17T10:05:00.000Z", tokenName: "GIT_CI_TOKEN", status: 429 }],
-          warnings: [],
-        }),
-      ),
-    );
+    stubFetchByUrl({
+      "/api/data-health": {
+        disk: null,
+        database: { bytes: 1024 ** 2 * 40, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+        limits: { statementTimeouts: 0, poolFull: 0 },
+        slowQueries: [],
+        githubRateLimits: [{ repo: "example/app", until: "2026-12-17T10:05:00.000Z", tokenName: "GIT_CI_TOKEN", status: 429 }],
+        warnings: [],
+      },
+    });
     render(<ServerHealth />);
     await screen.findByTestId("health-github-rate-limit");
     const line = text("health-github-rate-limit");

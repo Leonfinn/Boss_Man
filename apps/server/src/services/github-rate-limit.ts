@@ -75,13 +75,24 @@ export function normalizeGithubRepoKey(repo: string | null | undefined): string 
   return `${parts[0]!.toLowerCase()}/${parts[1]!.toLowerCase()}`;
 }
 
-/** Extracts "owner/repo" from a GitHub REST API URL (e.g. https://api.github.com/repos/owner/repo/...), or null. */
+/** Extracts "owner/repo" from a GitHub URL (api.github.com/repos/owner/repo, github.com/owner/repo, or raw.githubusercontent.com/owner/repo), or null. */
 export function githubRepoFromUrl(url: string): string | null {
   try {
     const u = new URL(url);
-    const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(u.pathname);
-    if (!m) return null;
-    return `${decodeURIComponent(m[1]!)}/${decodeURIComponent(m[2]!)}`;
+    const host = u.hostname.toLowerCase();
+    if (host === "api.github.com") {
+      const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/|$)/.exec(u.pathname);
+      return m ? `${decodeURIComponent(m[1]!)}/${decodeURIComponent(m[2]!)}` : null;
+    }
+    if (host === "raw.githubusercontent.com") {
+      const m = /^\/([^/]+)\/([^/]+)(?:\/|$)/.exec(u.pathname);
+      return m ? `${decodeURIComponent(m[1]!)}/${decodeURIComponent(m[2]!)}` : null;
+    }
+    if (host === "github.com") {
+      const m = /^\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/|$)/.exec(u.pathname);
+      return m ? `${decodeURIComponent(m[1]!)}/${decodeURIComponent(m[2]!)}` : null;
+    }
+    return null;
   } catch {
     return null;
   }

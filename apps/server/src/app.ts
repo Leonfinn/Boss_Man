@@ -25,7 +25,7 @@ import { modelProbeService } from "./services/model-probe.js";
 import { assetPathOf, PRECOMPRESSED_SUFFIX_LIST } from "@boss-man/shared";
 import { gitHostService } from "./services/git-hosts.js";
 import { classifyGitPushError, githubCallsService, type GithubCallsService } from "./services/github-calls.js";
-import { githubRateLimitService, parseGitPushRateLimitUntil } from "./services/github-rate-limit.js";
+import { githubRateLimitService, parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./services/github-rate-limit.js";
 import { setupService } from "./services/setup.js";
 import { starterJobsService } from "./services/starter-jobs.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
@@ -849,10 +849,16 @@ export async function buildApp(opts: AppOptions) {
   const workflow = workflowService(db, { now: opts.now });
   // Read fresh on each import (BOS-1891): a token added or rotated in Settings → Secrets counts at once. With a run, that agent's grant limits apply.
   let githubCallsLate: GithubCallsService | null = null;
+  let githubRateLimitLate: GithubRateLimitGate | null = null;
   const skillsSvc = skillsService(db, {
     fetch: opts.fetch,
     gitToken: async (companyId, runId) => (await secretsSvc.resolveCompanyEnv(companyId, "skill_import", runId)).GIT_TOKEN,
     onCall: (event) => githubCallsLate?.record(event),
+    rateLimit: {
+      active: (repo) => (githubRateLimitLate ? githubRateLimitLate.active(repo) : Promise.resolve(null)),
+      record: (input) => (githubRateLimitLate ? githubRateLimitLate.record(input) : Promise.resolve(null)),
+    },
+    now: opts.now,
   });
   const recovery = recoveryService(db);
   recovery.setWakeHook((w) => scheduler.wake(w));
@@ -1319,6 +1325,7 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     log: (m) => app.log.warn(m),
   });
+  githubRateLimitLate = githubRateLimit;
   app.addHook("onClose", async () => githubRateLimit.close());
   // The GitHub watcher (BOS-1393): main.ts runs runDue() on the leader's timer; the owner's routes save the setting and check now.
   const githubWatch = githubWatchService(db, {
