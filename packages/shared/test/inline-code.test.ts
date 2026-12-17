@@ -21,6 +21,12 @@ describe("inlineCodeRefusal and isBenignInlineOnly (BOS-4329)", () => {
     `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'`,
     "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF",
     ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"],
+    "node -p '`hello ${1+1}`'",
+    "node -e '`ok`'",
+    "node --input-type=module -e '`ok`'",
+    "node --print '`ok`'",
+    "node --print='`ok`'",
+    `node -e 'const r = /"/g; console.log(\`ok\`)'`,
   ])("recognises benign inline shape %j", (cmd) => {
     expect(isBenignInlineOnly(cmd), JSON.stringify(cmd)).toBe(true);
     expect(inlineCodeRefusal(cmd), JSON.stringify(cmd)).toBe(INLINE_CODE_HINT);
@@ -51,6 +57,10 @@ describe("inlineCodeRefusal and isBenignInlineOnly (BOS-4329)", () => {
     "node -e 'console.log(`x`, process.env.SECRET)'",
     "node -e 'fs.rmSync(`/etc/${\"passwd\"}`)'",
     "node -e 'zx.$`rm -rf /`'",
+    "node -e 'zx.$\n`id`'",
+    "node -e 'tag/* */`id`'",
+    "node -e 'zx.$ // !\n`id`'",
+    "node -e 'const r = /\\//; zx.$`id`'",
     "node -e 'import(`child_${\"process\"}`)'",
     `node -e 'eval(atob("YQ=="))'`,
     `node -e 'Function("1")()'`,

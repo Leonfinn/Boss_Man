@@ -574,22 +574,84 @@ const BENIGN_CODE_DELETES = /\bclassList\.remove\b|\.(?:removeEventListener|remo
 const BENIGN_JS_HIDDEN = /\bsystem-ui\b|\.\$\$?eval(?=\s*\()/g;
 const BENIGN_PY_HIDDEN = /\bsystem-ui\b|\bre\.compile(?=\s*\()/g;
 const BENIGN_OTHER_HIDDEN = /\bsystem-ui\b/g;
-const JS_NON_TAG_KEYWORDS = new Set(["return", "throw", "case", "typeof", "void", "await", "yield", "in", "of", "else", "default"]);
+// True JS reserved keywords that cannot be a tag function identifier (in any mode) and allow a template or regex literal after them.
+const JS_NON_TAG_KEYWORDS = new Set(["return", "throw", "case", "typeof", "void", "in", "else", "default"]);
+const JS_STMT_COND_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const JS_REGEX_KEYWORDS = new Set([...JS_NON_TAG_KEYWORDS, "do", "delete", "new", "instanceof"]);
 
-/** True when an inline interpreter flag's code operand itself holds a shell expansion (`node -e "$CODE"`). */
-function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
+/** Extracts the inline code operand word(s) for an interpreter invocation (e.g. `-e`/`-p`/`--eval`/`--print` for node/bun, `-c` for python). */
+function inlineCodeOperands(prog: string, args: Word[]): Word[] {
   if (prog.endsWith("awk")) {
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
-      if (a.text === "--") return Boolean(args[i + 1]?.dynamic);
+      if (a.text === "--") return args[i + 1] ? [args[i + 1]!] : [];
       if (a.text.startsWith("-")) {
         if (["-F", "-v"].includes(a.text)) i++;
         continue;
       }
-      return a.dynamic;
+      return [a];
     }
-    return false;
+    return [];
   }
+  if (prog === "deno") {
+    const idx = args.findIndex((a) => a.text === "eval");
+    if (idx < 0) return [];
+    const out: Word[] = [];
+    let afterDashes = false;
+    for (let i = idx + 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (!afterDashes && a.text === "--") {
+        afterDashes = true;
+        continue;
+      }
+      if (afterDashes || !a.text.startsWith("-")) out.push(a);
+    }
+    return out;
+  }
+  const shortOnly = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
+    ? /^-[a-zA-Z]*c$/
+    : /^(node|nodejs|bun)$/.test(prog)
+      ? /^-[a-zA-Z]*[ep]$/
+      : /^perl[\d.]*$/.test(prog)
+        ? /^-[a-zA-Z]*[eE]$/
+        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
+          ? /^-[a-zA-Z]*e$/
+          : /^php[\d.]*$/.test(prog)
+            ? /^-[a-zA-Z]*r$/
+            : null;
+  const shortJoined = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
+    ? /^-[a-bd-zA-Z]*c(.+)$/s
+    : /^(node|nodejs|bun)$/.test(prog)
+      ? /^-[a-df-oq-zA-Z]*[ep](.+)$/s
+      : /^perl[\d.]*$/.test(prog)
+        ? /^-[a-df-zA-DF-Z]*[eE](.+)$/s
+        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
+          ? /^-[a-df-zA-Z]*e(.+)$/s
+          : /^php[\d.]*$/.test(prog)
+            ? /^-[a-qs-zA-Z]*r(.+)$/s
+            : null;
+  const out: Word[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a.text === "--") break;
+    if (/^(node|nodejs|bun)$/.test(prog) && /^--(eval|print)(=|$)/.test(a.text)) {
+      const eq = a.text.indexOf("=");
+      if (eq >= 0) out.push({ ...a, text: a.text.slice(eq + 1) });
+      else if (args[i + 1]) out.push(args[++i]!);
+      continue;
+    }
+    if (shortOnly?.test(a.text)) {
+      if (args[i + 1]) out.push(args[++i]!);
+      continue;
+    }
+    const m = shortJoined?.exec(a.text);
+    if (m) out.push({ ...a, text: m[1]! });
+  }
+  return out;
+}
+
+/** True when an inline interpreter flag's code operand itself holds a shell expansion (`node -e "$CODE"`). */
+function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
   if (prog === "deno") {
     const idx = args.findIndex((a) => a.text === "eval");
     if (idx < 0) return false;
@@ -600,36 +662,7 @@ function hasDynamicInlineCode(prog: string, args: Word[]): boolean {
     }
     return false;
   }
-  const shortFlag = /^(python[\d.]*|pypy[\d.]*)$/.test(prog)
-    ? /^-([a-zA-Z]*)c(.*)$/
-    : /^(node|nodejs|bun)$/.test(prog)
-      ? /^-([a-zA-Z]*)[ep](.*)$/
-      : /^perl[\d.]*$/.test(prog)
-        ? /^-([a-zA-Z]*)[eE](.*)$/
-        : /^(ruby[\d.]*|lua[\d.]*|luajit)$/.test(prog)
-          ? /^-([a-zA-Z]*)e(.*)$/
-          : /^php[\d.]*$/.test(prog)
-            ? /^-([a-zA-Z]*)r(.*)$/
-            : null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    if (a.text === "--") break;
-    if (/^(node|nodejs|bun)$/.test(prog) && /^--(eval|print)(=|$)/.test(a.text)) {
-      if (a.text.includes("=")) {
-        if (a.dynamic) return true;
-      } else if (args[i + 1]?.dynamic) return true;
-      continue;
-    }
-    if (shortFlag) {
-      const m = shortFlag.exec(a.text);
-      if (m) {
-        if (m[2]) {
-          if (a.dynamic) return true;
-        } else if (args[i + 1]?.dynamic) return true;
-      }
-    }
-  }
-  return false;
+  return inlineCodeOperands(prog, args).some((w) => w.dynamic);
 }
 
 /** True when JS/TS inline code calls require(...) or import(...) with anything other than a plain quoted string literal. */
@@ -643,32 +676,29 @@ function hasDynamicJsImport(src: string): boolean {
   return false;
 }
 
-/** True when a JS/TS inline snippet contains a tagged template literal (`tag\`…\``, `fn()\`…\``) or an unclosed backtick. */
+/**
+ * True when a JS/TS inline snippet contains a tagged template literal (`tag\`…\``, `tag\n\`…\``,
+ * `tag/* *\/\`…\``, `fn()\`…\``) or an unclosed backtick, string, comment or regex literal.
+ */
 function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
-  const isTagged = (pos: number): boolean => {
-    let k = pos - 1;
-    while (k >= 0 && (src[k] === " " || src[k] === "\t")) k--;
-    if (k < 0) return false;
-    const ch = src[k]!;
-    if (ch === ")" || ch === "]") return true;
-    if (/[\w$]/.test(ch)) {
-      let start = k;
-      while (start > 0 && /[\w$]/.test(src[start - 1]!)) start--;
-      return !JS_NON_TAG_KEYWORDS.has(src.slice(start, k + 1));
-    }
-    return false;
-  };
+  const isIdentChar = (ch: string): boolean => /[\w$]/.test(ch) || ch.charCodeAt(0) > 0x7f;
+  type Prev = "op" | "dot" | "kw" | "regex_kw" | "stmt_kw" | "stmt_close" | "brace" | "expr";
   const scan = (from: number, stopAtBrace: boolean): number => {
     let i = from;
     let braceDepth = 0;
+    let prev: Prev = "op";
+    const parenIsStmtCond: boolean[] = [];
     while (i < src.length) {
       const c = src[i]!;
-      if (c === "'" || c === '"') {
+      if (/\s/.test(c)) {
+        i++;
+      } else if (c === "'" || c === '"') {
         const q = c;
         i++;
         while (i < src.length && src[i] !== q) i += src[i] === "\\" ? 2 : 1;
         if (i >= src.length) return -1;
         i++;
+        prev = "expr";
       } else if (c === "/" && src[i + 1] === "/") {
         const nl = src.indexOf("\n", i + 2);
         i = nl < 0 ? src.length : nl + 1;
@@ -676,8 +706,33 @@ function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
         const end = src.indexOf("*/", i + 2);
         if (end < 0) return -1;
         i = end + 2;
+      } else if (c === "/" && prev !== "expr") {
+        // Regex literal: scan until unescaped `/` outside `[...]`, failing closed on newline or EOF.
+        i++;
+        let inClass = false;
+        let closed = false;
+        while (i < src.length) {
+          const rc = src[i]!;
+          if (rc === "\n" || rc === "\r") return -1;
+          if (rc === "\\") {
+            if (i + 1 >= src.length || src[i + 1] === "\n" || src[i + 1] === "\r") return -1;
+            i += 2;
+            continue;
+          }
+          if (rc === "[") inClass = true;
+          else if (rc === "]") inClass = false;
+          else if (rc === "/" && !inClass) {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) return -1;
+        while (i < src.length && /[a-zA-Z]/.test(src[i]!)) i++;
+        prev = "expr";
       } else if (c === "`") {
-        if (isTagged(i)) return -1;
+        if (prev === "expr" || prev === "brace" || prev === "regex_kw" || prev === "stmt_kw") return -1;
         i++;
         while (i < src.length && src[i] !== "`") {
           if (src[i] === "\\") i += 2;
@@ -689,14 +744,49 @@ function hasTaggedOrUnclosedJsBacktick(src: string): boolean {
         }
         if (i >= src.length) return -1;
         i++;
-      } else if (stopAtBrace && c === "{") {
-        braceDepth++;
+        prev = "expr";
+      } else if (c === "(") {
+        parenIsStmtCond.push(prev === "stmt_kw");
+        prev = "op";
         i++;
-      } else if (stopAtBrace && c === "}") {
-        if (braceDepth === 0) return i + 1;
-        braceDepth--;
+      } else if (c === ")") {
+        const isCond = parenIsStmtCond.pop() ?? false;
+        prev = isCond ? "stmt_close" : "expr";
         i++;
+      } else if (c === "]") {
+        prev = "expr";
+        i++;
+      } else if (c === "{") {
+        if (stopAtBrace) braceDepth++;
+        prev = "op";
+        i++;
+      } else if (c === "}") {
+        if (stopAtBrace && braceDepth === 0) return i + 1;
+        if (stopAtBrace) braceDepth--;
+        prev = "brace";
+        i++;
+      } else if ((c === "+" && src[i + 1] === "+") || (c === "-" && src[i + 1] === "-")) {
+        prev = prev === "expr" ? "expr" : "op";
+        i += 2;
+      } else if (c === ".") {
+        if (src[i + 1] === "." && src[i + 2] === ".") {
+          prev = "op";
+          i += 3;
+        } else {
+          prev = "dot";
+          i++;
+        }
+      } else if (isIdentChar(c)) {
+        const start = i;
+        while (i < src.length && isIdentChar(src[i]!)) i++;
+        const word = src.slice(start, i);
+        if (prev === "dot") prev = "expr";
+        else if (JS_NON_TAG_KEYWORDS.has(word)) prev = "kw";
+        else if (JS_STMT_COND_KEYWORDS.has(word)) prev = "stmt_kw";
+        else if (JS_REGEX_KEYWORDS.has(word)) prev = "regex_kw";
+        else prev = "expr";
       } else {
+        prev = "op";
         i++;
       }
     }
@@ -729,23 +819,13 @@ function hasUnquotedPythonBacktick(src: string): boolean {
   return false;
 }
 
-/** The inline script text without the interpreter's own `--eval` flag or `deno`'s `eval` subcommand word (which otherwise trip `\beval\b`). */
+/** The inline script text extracted from the interpreter's code operands, separated by `;` so CLI flags (`-e`, `-p`, `--print`, `--input-type=module`) never look like a JS template tag or trip `\beval\b`. */
 function inlineCodeText(prog: string, args: Word[]): string {
-  let seenDenoEval = false;
-  return args
-    .map((a) => {
-      if (prog === "deno" && !seenDenoEval && a.text === "eval") {
-        seenDenoEval = true;
-        return "";
-      }
-      if (/^(node|nodejs|bun)$/.test(prog)) {
-        if (a.text === "--eval") return "";
-        if (a.text.startsWith("--eval=")) return a.text.slice("--eval=".length);
-      }
-      return a.text;
-    })
-    .filter(Boolean)
-    .join(" ");
+  const operands = inlineCodeOperands(prog, args)
+    .map((w) => w.text)
+    .filter(Boolean);
+  if (operands.length) return operands.join("\n;\n");
+  return args.map((a) => a.text).join(" ");
 }
 
 /** True when CODE_DELETES/CODE_HIDDEN matched ONLY known benign constructs (BOS-4329); everything else fails closed to owner. */

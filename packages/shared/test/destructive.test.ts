@@ -1603,12 +1603,26 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'`,
     // Row 4: Python literal quoted heredoc with re.compile and backticks in string
     "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF",
-    // Row 5: Codex argv shape and other JS runtimes / --eval spelling
+    // Row 5: Codex argv shape and other JS runtimes / --eval / -p / --print spellings
     ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"],
     "node --eval 'console.log(`ok`)'",
     "node --eval='console.log(`ok`)'",
+    "node -p '`hello ${1+1}`'",
+    "node -e '`ok`'",
+    "node --input-type=module -e '`ok`'",
+    "node --print '`ok`'",
+    "node --print='`ok`'",
+    "node -pe '`ok`'",
+    "node -ep '`ok`'",
+    `python3 -c'import re; re.compile(r"\`x\`")'`,
     "bun -e 'console.log(`ok`)'",
+    "bun -p '`ok`'",
     "deno eval 'console.log(`ok`)'",
+    "deno eval --ext=ts '`ok`'",
+    // Regex literals and division beside untagged template literals (Freddy adversarial review)
+    `node -e 'const r = /"/g; console.log(\`ok\`)'`,
+    `node -e 'const x = a / b; console.log(\`ok\`)'`,
+    `node -e 'const r = /https?:\\/\\//; console.log(\`ok\`)'`,
   ])("flags %j as unchecked inline (CEO-first, recommended Deny, never owner)", (c) => {
     const risks = commandRisks(c);
     expect(risks.length, JSON.stringify(c)).toBeGreaterThan(0);
@@ -1674,8 +1688,21 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
     "node -e 'console.log(`x`, \"git push origin main\")'",
     // Row 11: obfuscated / subprocess / tagged template literal / dynamic require/import / dynamic code / non-JS backticks / preload flags
     "node -e 'zx.$`rm -rf /`'",
+    "node -e 'zx.$\n`id`'",
+    "node -e 'tag/* */`id`'",
+    "node -e 'zx.$ // !\n`id`'",
     "node -e 'fn()`id`'",
+    "node -e 'fn()\n`id`'",
+    "node -e 'fn()/* */`id`'",
     "node -e 'tag `id`'",
+    "node -e 'obj.return`id`'",
+    "node -e 'const of = fn; of`id`'",
+    "node -e 'const r = /\\//; zx.$`id`'",
+    "node -e 'if (x) /\\//.test(y); zx.$`id`'",
+    "node -e 'const r = /[//]/; zx.$`id`'",
+    "node -e 'console.log(1)' -e 'fs.rmSync(\"/etc/passwd\")'",
+    "node -p 'eval(1)'",
+    "node --print 'eval(1)'",
     "node -e 'import(`child_${\"process\"}`)'",
     `node -e 'require("child" + "_process")'`,
     `node -e 'require(mod)'`,

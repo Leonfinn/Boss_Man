@@ -2250,11 +2250,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         const raw = event.rawInput && typeof event.rawInput === "object" ? (event.rawInput as Record<string, unknown>) : null;
         const rawVal = raw?.["command"] ?? raw?.["cmd"];
         const rawCmd =
-          typeof rawVal === "string" || (Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string"))
+          Array.isArray(rawVal) && rawVal.every((x) => typeof x === "string")
             ? rawVal
-            : event.kind === "execute" && event.title
-              ? event.title
-              : null;
+            : commandOf(event.rawInput) ?? (event.kind === "execute" && event.title ? event.title : null);
         const refusal = rawCmd ? inlineCodeRefusal(rawCmd) : null;
         if (refusal) {
           send(runner.id, { type: "run.message", runId: event.runId, text: refusal, interrupt: false });

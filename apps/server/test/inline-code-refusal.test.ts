@@ -75,6 +75,10 @@ describe("inline interpreter code refusal and CEO-first fallback (BOS-4329)", ()
       { cmd: `python3 -c 'import re; p = re.compile(r"\`x\`"); print(p.findall(open("a.md").read()))'` },
       { cmd: "python3 - <<'EOF'\nimport re\np = re.compile(r\"x\")\nprint(\"`ok`\")\nEOF" },
       { cmd: ["bash", "-lc", "node --input-type=module -e 'console.log(`ok`)'"] },
+      { cmd: "node -p '`hello ${1+1}`'" },
+      { cmd: "node -e '`ok`'" },
+      { cmd: "node --print '`ok`'" },
+      { cmd: `node -e 'const r = /"/g; console.log(\`ok\`)'` },
       { cmd: HOL_826, kind: "other" },
     ];
     for (const tc of cases) {
@@ -122,6 +126,10 @@ describe("inline interpreter code refusal and CEO-first fallback (BOS-4329)", ()
       "node -e 'console.log(`x`, process.env.SECRET)'",
       "node -e 'fs.rmSync(`/etc/${\"passwd\"}`)'",
       "node -e 'zx.$`rm -rf /`'",
+      "node -e 'zx.$\n`id`'",
+      "node -e 'tag/* */`id`'",
+      "node -e 'zx.$ // !\n`id`'",
+      "node -e 'const r = /\\//; zx.$`id`'",
       "node -e 'import(`child_${\"process\"}`)'",
       `node -e 'eval(atob("YQ=="))'`,
       `node -e "$CODE"`,
