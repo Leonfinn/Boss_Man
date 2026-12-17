@@ -534,7 +534,7 @@ describe("branchHead", () => {
       const host = gitHostService({
         fetch: (async (u: string) => (urls.push(u), json(404, { message: "Branch not found" }))) as unknown as typeof fetch,
         onCall: (e) => void counted.push({ kind: e.kind, result: e.result }),
-        now: () => at,
+        now: () => new Date(at),
       });
       return { host, urls, counted, later: (ms: number) => void (at += ms) };
     };
@@ -571,10 +571,29 @@ describe("branchHead", () => {
     it("does not keep anything but a 404: a refused token is asked again, and a branch that now exists is read", async () => {
       const urls: string[] = [];
       const answers = [json(403, { message: "Bad credentials" }), json(404, { message: "Not Found" }), json(200, { commit: { sha: "c".repeat(40) } })];
-      const host = gitHostService({ fetch: (async (u: string) => (urls.push(u), answers.shift()!)) as unknown as typeof fetch, now: () => 5 });
+      const host = gitHostService({ fetch: (async (u: string) => (urls.push(u), answers.shift()!)) as unknown as typeof fetch, now: () => new Date(5) });
       await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 403 });
       await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
       await expect(host.branchHead(gh, "t", "bossman/t1")).resolves.toBe("c".repeat(40));
+      expect(urls).toHaveLength(3);
+    });
+
+    it("keeps a company's answer to itself: another company's token asks for the same repo and branch", async () => {
+      const { host, urls } = setup();
+      await expect(host.branchHead(gh, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      await expect(host.branchHead({ ...gh, companyId: "c2" }, "t", "bossman/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      expect(urls).toHaveLength(2);
+    });
+
+    it("forgets a kept answer as soon as any call reads the branch (a merge copy pushed since the display poll)", async () => {
+      const urls: string[] = [];
+      const answers = [json(404, { message: "Not Found" }), json(200, { commit: { sha: "d".repeat(40) } })];
+      const host = gitHostService({ fetch: (async (u: string) => (urls.push(u), answers.shift() ?? json(404, { message: "Not Found" }))) as unknown as typeof fetch, now: () => new Date(5) });
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).rejects.toMatchObject({ status: 404 });
+      // A merge decision asks without the shortcut, finds the copy, and the display poll must see it at once.
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1")).resolves.toBe("d".repeat(40));
+      answers.push(json(200, { commit: { sha: "d".repeat(40) } }));
+      await expect(host.branchHead(gh, "t", "bossman-ci/t1", { rememberMissing: true })).resolves.toBe("d".repeat(40));
       expect(urls).toHaveLength(3);
     });
   });
