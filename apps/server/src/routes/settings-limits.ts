@@ -50,9 +50,11 @@ export function settingsLimitsRoutes(
     checkWorkers?: CheckWorkersService;
     /** BOS-2919: Docker's disk use as the host last reported it, for the server health box's Docker line. */
     dockerDf?: () => Promise<DockerDf | null>;
+    /** Clock override for tests (used by data-health, e.g. active GitHub rate-limit waits). */
+    now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -292,7 +294,7 @@ export function settingsLimitsRoutes(
     return { ok: true };
   });
   // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use.
-  const dataHealth = dataHealthService(db, { dockerDf });
+  const dataHealth = dataHealthService(db, { dockerDf, now });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

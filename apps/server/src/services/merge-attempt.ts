@@ -12,6 +12,7 @@ import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { GitHostError, type GitHostConfig } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
 import { classifyGitPushError } from "./github-calls.js";
+import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -540,7 +541,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
   if (ci && m.status === "merged") {
     const tokenName = ci.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-    void ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS)
+    const repoName = ci.cfg.kind === "github" ? `${ci.cfg.owner}/${ci.cfg.repo}` : null;
+    void (repoName && deps.githubRateLimit ? deps.githubRateLimit.wait(repoName).catch(() => undefined) : Promise.resolve())
+      .then(() => ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS))
       .then((res) => {
         if (res.status === "unpublished") {
           return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
@@ -549,7 +552,13 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         if (/couldn't delete/i.test(msg)) {
-          return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: classifyGitPushError(msg) })).catch(() => undefined);
+          const result = classifyGitPushError(msg);
+          return Promise.all([
+            Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result })).catch(() => undefined),
+            result === "rate_limited" && repoName
+              ? deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined)
+              : undefined,
+          ]);
         }
       });
   }

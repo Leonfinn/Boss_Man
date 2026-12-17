@@ -103,5 +103,28 @@ describe("Server health", () => {
     expect(text("health-db")).toContain("1 day ago not available");
     expect(text("health-db")).toContain("growth: not enough history yet");
     expect(text("health-slow")).toContain("No query is running over 60 seconds.");
+    expect(screen.queryByTestId("health-github-rate-limit")).toBeNull();
+  });
+
+  it("shows when Boss Man is waiting on a GitHub rate-limit refusal and until when (BOS-4319)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          disk: null,
+          database: { bytes: 1024 ** 2 * 40, dayAgoBytes: null, weekAgoBytes: null, growthPercent7d: null },
+          limits: { statementTimeouts: 0, poolFull: 0 },
+          slowQueries: [],
+          githubRateLimits: [{ repo: "example/app", until: "2026-12-17T10:05:00.000Z", tokenName: "GIT_CI_TOKEN", status: 429 }],
+          warnings: [],
+        }),
+      ),
+    );
+    render(<ServerHealth />);
+    await screen.findByTestId("health-github-rate-limit");
+    const line = text("health-github-rate-limit");
+    expect(line).toContain("Waiting on GitHub");
+    expect(line).toContain("example/app");
+    expect(line).toContain("2026-12-17 10:05 UTC");
   });
 });

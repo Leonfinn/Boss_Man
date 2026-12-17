@@ -98,7 +98,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export type CiTarget = { cfg: GitHostConfig; token: string; actionsToken?: string; /** BOS-4238: where a refusal of the second account's token is remembered (ci-token-pause.ts); without it a refusal still never reaches GIT_TOKEN. */ pause?: CiPauseGate };
 
 /** BOS-4238: GitHub's answer to the second account's token, as a refusal: its status (when it gave one) and own words. */
-export type ActionsRefusal = { status?: number; said: string };
+export type ActionsRefusal = { status?: number; said: string; /** BOS-4319: rate-limit refusal; never fall back to the other token. */ rateLimited?: boolean };
 /** BOS-4238: the second account's token is paused until `until`, after GitHub refused it with `said`. */
 export type CiPauseState = { said: string; until: Date; status?: number };
 /** BOS-4238: the stored pause, as ci-publish.ts sees it (the database stays out of this file). */
@@ -118,7 +118,7 @@ export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the sec
  * While a pause is active no call is made at all, with either token. A refusal this cannot read (no status) keeps the
  * old fall back. With no second account's token, GIT_TOKEN is the only token and nothing here applies.
  */
-export type ActionsResult<R> = { got: R; first?: R; paused?: undefined } | { paused: { said: string }; first?: R; got?: undefined };
+export type ActionsResult<R> = { got: R; first?: R; rateLimitedCi?: true; paused?: undefined } | { paused: { said: string }; first?: R; got?: undefined; rateLimitedCi?: undefined };
 export async function withActionsToken<R>(
   target: CiTarget,
   call: (token: string, tokenName: "GIT_TOKEN" | "GIT_CI_TOKEN") => Promise<R>,
@@ -135,16 +135,23 @@ export async function withActionsToken<R>(
     return { got: first };
   }
   const why = refusal(first);
-  if (why && actionsRefusalKind(why.status, why.said) === "stopped") {
+  const kind = why ? actionsRefusalKind(why.status, why.said, { rateLimited: why.rateLimited }) : "other";
+  if (kind === "stopped") {
     // A pause that can't be stored still stops here: the owner's token is not the answer to a refused account.
-    await target.pause?.mark(why).catch(() => undefined);
-    return { paused: { said: why.said }, first };
+    await target.pause?.mark(why!).catch(() => undefined);
+    return { paused: { said: why!.said }, first };
+  }
+  if (kind === "rate_limited") {
+    // BOS-4319: a call refused for a rate limit is never sent again with the other account's token (GIT_TOKEN),
+    // and is not a suspended-account pause (BOS-4238).
+    return { got: first, rateLimitedCi: true };
   }
   return { got: await call(target.token, "GIT_TOKEN"), first };
 }
 
 /** BOS-4238: the refusal inside a RerunAnswer. */
-const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null => (r.ok ? null : r.status !== undefined ? { status: r.status, said: r.said ?? r.why } : null);
+const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null =>
+  r.ok ? null : r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.why, ...(r.rateLimited ? { rateLimited: true } : {}) } : null;
 
 /**
  * BOS-2345: rerun-failed-jobs with the Actions token. A refusal names each token tried, by its secret's name (never its
@@ -169,6 +176,7 @@ function answerOf(r: ActionsResult<RerunAnswer>): RerunAnswer {
   if (r.paused) return { ok: false, paused: true, ...(r.first && !r.first.ok && r.first.status ? { status: r.first.status } : {}), said: r.paused.said, why: pausedWhy(r.paused.said) };
   const { got, first } = r;
   if (got.ok) return got;
+  if (r.rateLimitedCi) return { ...got, why: `with the second account's GIT_CI_TOKEN: ${got.why}` };
   const main = `with GIT_TOKEN: ${got.why}`;
   if (!first || first.ok) return { ...got, why: main };
   return { ...got, ...(first.status ? { status: first.status } : {}), why: `with the second account's GIT_CI_TOKEN: ${first.why}; then ${main}` };
@@ -192,6 +200,16 @@ export async function readCi(hosts: Hosts, target: CiTarget, sha: string, stop: 
     try {
       return await hosts.ciStatus(target.cfg, target.token, sha);
     } catch (err) {
+      // BOS-4319: a rate-limited 403/429 is NOT a missing-permission refusal. Wait at the repo rate-limit gate on the next call.
+      if (err instanceof GitHostError && err.rateLimited) {
+        if (stop.stopped) return { kind: "stopped" };
+        if (fails >= 3) return { kind: "error", message: err.message };
+        if (fails > 0 && (!err.retryAt || Date.now() >= err.retryAt.getTime())) {
+          await sleep(timing.retryMs * 2 ** (fails - 1));
+          if (stop.stopped) return { kind: "stopped" };
+        }
+        continue;
+      }
       // BOS-3542: before the push a 404 means the token can't see the repo. After it, the probe has shown the repo is readable,
       // so a 404 is GitHub not finding the pushed copy: no result will ever come, and the wait must not run to its ceiling.
       if (afterPush && err instanceof GitHostError && err.status === 404) return { kind: "not_found", message: err.message };

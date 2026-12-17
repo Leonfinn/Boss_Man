@@ -21,6 +21,7 @@ import { agents, companies, decisions, feedbackNotes, githubAlertTickets, github
 import { redact } from "./error-buffer.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
+import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { record } from "./activity.js";
 import { currentAgents } from "./agents.js";
 
@@ -108,6 +109,8 @@ export type GithubWatchDeps = {
   alertChanged?: (companyId: string, input: { change: "opened" | "closed"; alert: string }) => Promise<unknown>;
   /** BOS-4245: records hourly GitHub call counts by secret name, kind and result. */
   onCall?: (event: GithubCallEvent) => Promise<void> | void;
+  /** BOS-4319: per-repository rate-limit wait gate shared with the rest of the server. */
+  rateLimit?: GithubRateLimitGate;
   log?: (m: string) => void;
 };
 
@@ -136,11 +139,16 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   /** One GitHub call. The token goes only in the Authorization header. */
   async function call(
-    ctx: { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null },
+    ctx: { token: string; limitedUntil: Date | null; companyId?: string; projectId?: string | null; repo?: string | null },
     url: string,
     init?: { method?: string; body?: unknown; soft?: boolean },
   ): Promise<{ json: unknown; status: number; next: string | null }> {
     if (ctx.limitedUntil) throw new WatchError("rate", "GitHub's rate limit is used up", ctx.limitedUntil);
+    const repo = ctx.repo ?? githubRepoFromUrl(url);
+    if (deps.rateLimit && repo) {
+      const held = await deps.rateLimit.active(repo).catch(() => null);
+      if (held) throw new WatchError("rate", "GitHub's rate limit is used up", new Date(held.until));
+    }
     let res: Response;
     try {
       res = await http(url, {
@@ -159,16 +167,20 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     } catch {
       json = null;
     }
+    const msg = json && typeof json === "object" && "message" in json ? String((json as { message: unknown }).message) : "";
+    const callResult = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg, optionalProbe: !!init?.soft });
     if (deps.onCall && ctx.companyId) {
-      const msg = json && typeof json === "object" && "message" in json ? String((json as { message: unknown }).message) : "";
-      const result = classifyGithubHttpResult(res.status, { headers: res.headers, message: msg, optionalProbe: !!init?.soft });
-      await Promise.resolve(deps.onCall({ companyId: ctx.companyId, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, kind: "read", result })).catch(() => undefined);
+      await Promise.resolve(deps.onCall({ companyId: ctx.companyId, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, kind: "read", result: callResult })).catch(() => undefined);
     }
     const remaining = res.headers.get("x-ratelimit-remaining");
     const resetAt = Number(res.headers.get("x-ratelimit-reset")) > 0 ? new Date(Number(res.headers.get("x-ratelimit-reset")) * 1000) : null;
     const retryAfter = Number(res.headers.get("retry-after"));
-    if (res.status === 429 || (res.status === 403 && (retryAfter > 0 || remaining === "0"))) {
-      const at = retryAfter > 0 ? new Date(now().getTime() + retryAfter * 1000) : (resetAt ?? new Date(now().getTime() + 15 * 60_000));
+    if (callResult === "rate_limited") {
+      const hasHeaderTime = retryAfter > 0 || (res.headers.get("retry-after")?.trim() ?? "").length > 0 || (resetAt !== null && resetAt.getTime() > now().getTime());
+      const at = hasHeaderTime ? parseGithubRateLimitUntil(res.headers, now()) : new Date(now().getTime() + 15 * 60_000);
+      if (deps.rateLimit && repo) {
+        await deps.rateLimit.record({ repo, companyId: ctx.companyId ?? null, projectId: ctx.projectId ?? null, tokenName: WATCH_TOKEN_ENV, until: at, status: res.status, said: msg }).catch(() => undefined);
+      }
       throw new WatchError("rate", "GitHub's rate limit is used up", at);
     }
     // A soft call (the alert lists) hands a 403 or 404 back to the caller, which tells "disabled" from "no permission".
@@ -616,9 +628,9 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     });
   }
 
-  const tokenCtx = async (companyId: string, projectId?: string | null) => {
+  const tokenCtx = async (companyId: string, projectId?: string | null, repo?: string | null) => {
     const token = await deps.token(companyId);
-    return token ? { token, limitedUntil: null as Date | null, companyId, projectId: projectId ?? null } : null;
+    return token ? { token, limitedUntil: null as Date | null, companyId, projectId: projectId ?? null, repo: repo ?? null } : null;
   };
 
   /** One alert's details for the reviewer. Named fields only: the alert's `secret` value is never copied, and every GitHub string is redacted and capped. */
@@ -965,7 +977,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
     try {
       const token = await deps.token(row.companyId);
       if (!token) throw new WatchError("token", `No token: add a secret and grant it to this company as ${WATCH_TOKEN_ENV}`);
-      const ctx = { token, limitedUntil: null as Date | null, companyId: row.companyId, projectId: row.projectId };
+      const ctx = { token, limitedUntil: null as Date | null, companyId: row.companyId, projectId: row.projectId, repo: row.repo };
       if (row.watchIssues) await syncIssues(ctx, row, out);
       if (row.watchDiscussions) await syncDiscussions(ctx, row, out);
       if (row.watchAlerts) await syncAlerts(ctx, row);
