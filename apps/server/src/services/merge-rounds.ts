@@ -48,11 +48,14 @@ export async function waitOutFailedSeat(
   ciStop: { stopped: boolean; disabled?: boolean },
   pause: () => Promise<unknown>,
   ciOff?: () => Promise<boolean>,
+  /** BOS-4336: true once this attempt no longer holds the ticket's place: it stops, and leaves the newer attempt's marker alone. */
+  notMine?: () => boolean,
 ): Promise<"stopped" | "covered" | "restack" | "stands"> {
-  ciWaits.set(ticketId, { since: Date.now(), waiting: [] });
+  const marker = { since: Date.now(), waiting: [] };
+  ciWaits.set(ticketId, marker);
   try {
     for (;;) {
-      if (ciStop.stopped) return "stopped";
+      if (ciStop.stopped || notMine?.()) return "stopped";
       if (ciOff && (await ciOff().catch(() => false))) {
         ciStop.disabled = true;
         ciStop.stopped = true;
@@ -63,7 +66,7 @@ export async function waitOutFailedSeat(
       await pause();
     }
   } finally {
-    ciWaits.delete(ticketId);
+    if (ciWaits.get(ticketId) === marker) ciWaits.delete(ticketId);
   }
 }
 
@@ -705,6 +708,13 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       // Stops this member's own wait as soon as a pass behind covers it, or when "Wait for GitHub CI before merging" is turned off (BOS-4325).
       const watch = (async () => {
         while (!finished && !ciStop.stopped) {
+          // BOS-4336: this attempt no longer holds the place (a newer attempt does, or it is gone): its GitHub wait ends now,
+          // so it pushes nothing more and never answers for the newer attempt's member (Dougal's round-1 point 1).
+          if (notMine()) {
+            ciStop.why ??= "the merge attempt no longer holds its place in the merge queue";
+            ciStop.stopped = true;
+            return;
+          }
           const c = behind();
           if (c) {
             coveredBy = c;
@@ -737,14 +747,19 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const planCi = async (): Promise<boolean> => {
         let shown: string | null = null;
         let since = 0;
+        // BOS-4336: the marker this wait set, so it never deletes one a newer attempt of the ticket set meanwhile.
+        let marker: { since: number; waiting: string[]; rides: string } | null = null;
         const hide = () => {
-          if (shown !== null) ctx.ciWaits.delete(ticketId);
+          if (shown !== null && marker && ctx.ciWaits.get(ticketId) === marker) ctx.ciWaits.delete(ticketId);
           shown = null;
+          marker = null;
         };
         try {
           for (;;) {
             // A copy that handed over (blue/green) never pushes: the server now in charge has its own train and pushes for it.
-            if (ciStop.stopped || (deps.isLeader && !deps.isLeader())) return false;
+            // BOS-4336: nor does an attempt whose place a newer one holds, or that lost it: ciPlan reads a ticket that isn't
+            // seated as "push", and ciUndefer and ciState below would act on the newer attempt's member.
+            if (ciStop.stopped || notMine() || (deps.isLeader && !deps.isLeader())) return false;
             const plan = train.ciPlan(ticketId);
             if (plan.kind !== "defer") {
               train.ciUndefer(ticketId);
@@ -766,8 +781,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
                 if (first) since = Date.now();
                 shown = plan.to;
                 const ref = await refOf(plan.to);
-                if (ciStop.stopped) return false;
-                ctx.ciWaits.set(ticketId, { since, waiting: [], rides: ref });
+                if (ciStop.stopped || notMine()) return false;
+                marker = { since, waiting: [], rides: ref };
+                ctx.ciWaits.set(ticketId, marker);
                 if (first) await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `GitHub CI for this merge rides on ${ref}'s run: ${ref} is stacked on this one in the merge queue, so its merge copy holds this change, and its pass lets this one land too. This merge pushes a copy of its own only if that run fails or ${ref} leaves the merge queue. Nothing to do.` }).catch(() => undefined);
               }
             }
@@ -780,7 +796,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       const done = (async (): Promise<TrainCiEnd> => {
         let o: CiOutcome;
         try {
-          if (!(await planCi())) o = { kind: "stopped" };
+          // BOS-4336: read again after planCi's last await (waitForCi), so a place lost or taken over there pushes nothing.
+          if (!(await planCi()) || notMine()) o = { kind: "stopped" };
           else {
             train.ciState(ticketId, prep.commit, "pending");
             // BOS-4239: a deferral that ended after this member's own check passed (the member behind failed on GitHub or
@@ -793,6 +810,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         } finally {
           finished = true;
         }
+        // BOS-4336: an attempt that no longer holds its place has no say: no train state, no GitHub verdict, no send-back. The
+        // attempt now holding it (if any) runs its own GitHub wait.
+        if (notMine()) return { kind: "stopped" };
         const covering = ciStop.why?.startsWith(COVERED_WHY) ? (behind() ?? coveredBy) : null;
         if (covering) return covered(covering, null);
         // BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting: mark accepted so unproven counts and
@@ -808,7 +828,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           train.ciState(ticketId, prep.commit, "failed");
           // BOS-3115: publishAndWait cleared this seat's GitHub wait when its own run ended, but it is still waiting on GitHub
           // CI: the runs of the members ahead decide its fate. Say so, not "building the merge copy or pushing".
-          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause, async () => !(await waitForCi()));
+          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause, async () => !(await waitForCi()), notMine);
+          if (notMine()) return { kind: "stopped" };
           if (ciStop.disabled) {
             train.ciState(ticketId, prep.commit, "accepted");
             return { kind: "ok" };
@@ -821,6 +842,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         // Before ciVerdict, so the members ahead see the pass (or a no-pass landing) at once.
         if (o.kind === "passed") train.ciState(ticketId, prep.commit, "passed");
         else if (o.kind === "known_red" || o.kind === "none" || o.kind === "no_workflows") train.ciState(ticketId, prep.commit, "accepted");
+        if (notMine()) return { kind: "stopped" };
         const v = await ciVerdict(o, prep);
         if (!v) return { kind: "ok" };
         ownStop.why ??= "GitHub CI ended the merge attempt";
