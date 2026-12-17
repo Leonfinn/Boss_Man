@@ -280,6 +280,9 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
       ids.push(t!.id);
       c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, now - 8 * 3_600_000);
     }
+    // BOS-4242: a merged ticket still in Watching (after-merge checks) does not keep its branch either.
+    const [watching] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged, watching", number: 200, systemState: "watching", mergeCommit: "a".repeat(40) } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${watching!.id}`, now - 8 * 3_600_000);
     // One branch of a ticket still open is kept (its ticket hasn't merged); one gone from the table is deleted.
     c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, now - 8 * 3_600_000);
     c.gh.state.ciBranches.set("bossman-ci/00000000-0000-4000-8000-000000000000", now - 8 * 3_600_000);
@@ -290,12 +293,13 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     const first = batch.run(() => c.review.sweepCiBranches());
     const more = [batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches())];
     expect(more.every((p) => p === null)).toBe(true);
-    // Five merged branches and the one whose ticket is gone, in one pass.
-    expect(await first).toEqual({ deletes: 6 });
-    expect(before - deletes()).toBe(6);
+    // Five merged branches, the watching merged ticket's branch and the one whose ticket is gone, in one pass.
+    expect(await first).toEqual({ deletes: 7 });
+    expect(before - deletes()).toBe(7);
     // The open ticket's branch stays; every merged ticket's is gone.
     expect([...c.gh.state.ciBranches.keys()]).toEqual([`bossman-ci/${c.ticket.id}`]);
     expect(ids.every((id) => !c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+    expect(c.gh.state.ciBranches.has(`bossman-ci/${watching!.id}`)).toBe(false);
     // Still inside the window: nothing at all.
     expect(batch.run(() => c.review.sweepCiBranches())).toBeNull();
     // Ten minutes later: a fresh pass, which finds nothing left.

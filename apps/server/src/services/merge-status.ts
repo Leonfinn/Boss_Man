@@ -647,8 +647,9 @@ const ciBranchTicket = (branch: string): string | null => (/^[0-9a-f]{8}-[0-9a-f
  * branches named bossman-ci/ are ever listed or deleted (git-hosts.ts). Repos and tokens come from the projects themselves.
  * BOS-4242: it is also the one place the gate's CI branches are deleted, in one pass (never at each push or merge), so a
  * ticket's branch lives from its first push until it merges or its ticket is gone. A branch is kept while its ticket is open
- * (backlog, ready, in progress, blocked, waiting, review, or merged and only watching its after-merge checks) and while a merge
- * of that ticket is running. A ticket not in the table any more counts as gone, so its branch goes as before.
+ * and unmerged (backlog, ready, in progress, blocked, waiting, review) and while a merge of that ticket is running; a merged
+ * ticket, including one still watching its after-merge checks, has its branch deleted in the next pass. A ticket not in the
+ * table any more counts as gone, so its branch goes as before.
  */
 export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs = 6 * 3_600_000): Promise<{ repos: number; deleted: string[]; failed: number }> {
   const { db, deps, ciWaits, prTarget, landings } = ctx;
@@ -681,14 +682,14 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
 }
 
 /**
- * BOS-4242: is the ticket still open, or is its merge running (or did the server start one and lose it)? `watching` is
- * included: that ticket has merged and its branch is the gate's own, kept until its after-merge checks are reported.
+ * BOS-4242: is the ticket still open and unmerged, or is its merge running (or did the server start one and lose it)? A
+ * merged ticket, including one in `watching` for its after-merge checks, no longer keeps its branch.
  */
 async function ciBranchKeeps(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<boolean> {
-  const [row] = await db.select({ state: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId));
+  const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
   if (!row) return false;
-  if (row.state !== "done") return true;
-  return landings.get(ticketId)?.state === "running";
+  if (landings.get(ticketId)?.state === "running") return true;
+  return row.mergeCommit === null && row.state !== "done";
 }
 
 /** BOS-4242: the longest the gate's CI branches may wait between delete passes; a merge or a push can only bring the next pass forward, never run one of its own. */
