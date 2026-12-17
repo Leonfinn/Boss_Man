@@ -1,14 +1,15 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, isRenderableProfile, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, runLabel, staleNoteWhy, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { ticketBlockerFinished } from "./ticket-links.js";
 import { blockedSplit } from "./go-live-note.js";
-import { activity, agents, decisions, deviceProfiles, engagements, paAnswers, runs, settings, ticketDependencies, tickets } from "../db/schema.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
+import { activity, agents, decisions, deviceProfiles, engagements, features, milestones, objectives, paAnswers, runs, settings, ticketDependencies, tickets } from "../db/schema.js";
 import { runOriginQuery } from "./runs.js";
 import { MERGE_LINE_KIND } from "./merge-line.js";
 import { CHECK_REUSED_KIND } from "./check-request.js";
@@ -123,6 +124,34 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     ];
     const done = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "done"))).orderBy(desc(tickets.lastActivityAt)).limit(10);
     const unassigned = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "ready"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false))).orderBy(asc(tickets.createdAt));
+    // BOS-4385: unassigned Backlog tickets for Now work (a feature in Now, or the nearest open milestone) so they don't sit unseen.
+    const activeObjectives = await db.select({ id: objectives.id }).from(objectives).where(and(eq(objectives.companyId, companyId), eq(objectives.status, "active")));
+    const roadmapMilestones = activeObjectives.length
+      ? await db
+          .select()
+          .from(milestones)
+          .where(inArray(milestones.objectiveId, activeObjectives.map((o) => o.id)))
+          .orderBy(sql`${milestones.targetDate} asc nulls last`, asc(milestones.title))
+      : [];
+    const msTickets = await ticketsOfMilestones(db, roadmapMilestones.map((m) => m.id));
+    const msDone = new Map<string, { total: number; done: number }>();
+    for (const t of msTickets) {
+      const c = msDone.get(t.milestoneId) ?? { total: 0, done: 0 };
+      c.total++;
+      if (t.state === "done") c.done++;
+      msDone.set(t.milestoneId, c);
+    }
+    const nearestMilestoneId = roadmapMilestones.find((m) => {
+      const c = msDone.get(m.id);
+      return !(c && c.total > 0 && c.done === c.total);
+    })?.id ?? null;
+    const backlog = await db
+      .select({ id: tickets.id, title: tickets.title, milestoneId: tickets.milestoneId, featureStatus: features.status, featureHorizon: features.horizon, featureMilestoneId: features.milestoneId })
+      .from(tickets)
+      .leftJoin(features, eq(features.id, tickets.featureId))
+      .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "backlog"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false)))
+      .orderBy(asc(tickets.createdAt));
+    const nowBacklog = backlog.filter((t) => (t.featureStatus != null && featureHorizon({ status: t.featureStatus, horizon: t.featureHorizon }) === "now") || (nearestMilestoneId != null && (t.milestoneId ?? t.featureMilestoneId) === nearestMilestoneId));
     // Sign-off cards whose owner sees a real conflict with a branch ahead in the merge line (BOS-1411): the same
     // line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
     const conflictCards = await db
@@ -157,6 +186,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       ...section("In flight", capped(await flightLines(), 8)),
       ...section("Last done", [...done.map((t) => `- "${one(t.title, 60)}" (${t.outcome ?? "done"}, ${age(t.lastActivityAt)} ago).${noteOf(t)}`), ...(n("done") > done.length ? [MORE(n("done") - done.length)] : [])]),
       ...section("Ready but unassigned", capped(unassigned.map((t) => `- "${one(t.title, 60)}" (${t.id})`), 5)),
+      ...section("Unassigned Backlog for Now work", capped(nowBacklog.map((t) => `- "${one(t.title, 60)}" (${t.id})`), 10)),
       ...section("Changes since the last brief", capped(recent.map(changeLine), 25)),
     ];
   } else {
