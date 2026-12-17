@@ -127,6 +127,12 @@ jobs:
         uses: sigstore/cosign-installer@v3
         with:
           cosign-release: v2.4.1
+      # BOS-4350: the install pulls pgvector and caddy from Docker Hub, which refused GitHub's runners for over an hour on
+      # 16 Dec 2026 (BOS-4344). Pull them through mirror.gcr.io, as ci.yml and release.yml do; the daemon falls back to Docker Hub.
+      # Before anything is started: the script restarts the daemon.
+      - name: Pull Docker Hub images through mirror.gcr.io (BOS-4350)
+        if: ${{ env.INSTALLABLE == 'yes' }}
+        run: scripts/use-docker-mirror.sh
       # Through the shared retry script, as in publish.yml: one EOF from the registry's token service fails a bare login (BOS-3366, BOS-3412).
       - name: Log in to ghcr.io
         if: ${{ env.INSTALLABLE == 'yes' }}
