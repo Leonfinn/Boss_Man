@@ -83,12 +83,24 @@ export const timedOutJobs = (jobs: CiRun[]) =>
  * push a fresh copy meanwhile: on 21 Nov that swallowed two of BOS-2196's failures and gave three red runs for one fault.
  * `why` (set with `stopped` by the side that stopped) says in a few words why, for the ticket.
  */
-export type CiStop = { stopped: boolean; undecided?: boolean; why?: string; /** BOS-3542: when the gate's own check of this merge passed (ms); the wait then has CI_AFTER_GATE_PASS_MS left. */ ownPassedAt?: number };
+export type CiStop = {
+  stopped: boolean;
+  /** BOS-4325: "Wait for GitHub CI before merging" was turned off while waiting (no cancel/delete calls to GitHub). */
+  disabled?: boolean;
+  undecided?: boolean;
+  why?: string;
+  /** BOS-3542: when the gate's own check of this merge passed (ms); the wait then has CI_AFTER_GATE_PASS_MS left. */
+  ownPassedAt?: number;
+};
 
 /** The runner answered the publish with something other than "published". */
 export class CiPublishError extends Error {}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Sleeps up to `ms`, waking early if `stop.stopped` flips (fixed step count so fake-Date tests never spin). */
+async function sleepUntilStop(ms: number, stop: CiStop) {
+  for (let left = ms; left > 0 && !stop.stopped; left -= 1_000) await sleep(Math.min(1_000, left));
+}
 
 /**
  * `token` is the company's GIT_TOKEN, used for every read. `actionsToken` (BOS-2345) is the second account's GIT_CI_TOKEN
@@ -197,7 +209,7 @@ export async function readCi(hosts: Hosts, target: CiTarget, sha: string, stop: 
       if (afterPush && err instanceof GitHostError && err.status === 404) return { kind: "not_found", message: err.message };
       if (err instanceof GitHostError && [401, 403, 404].includes(err.status)) return { kind: "refused", message: err.message };
       if (fails >= 3) return { kind: "error", message: (err as Error).message };
-      await sleep(timing.retryMs * 2 ** fails);
+      await sleepUntilStop(timing.retryMs * 2 ** fails, stop);
       if (stop.stopped) return { kind: "stopped" };
     }
   }
@@ -252,6 +264,7 @@ async function rerunTimedOut(deps: PublishDeps, jobs: CiRun[]): Promise<boolean 
 
 /** Pushes the commit for CI and waits for the run to end. The merge gate and the pre-flight both call it. */
 export async function publishAndWait(deps: PublishDeps, prep: { commit: string; tree: string; targetSha: string }, stop: CiStop): Promise<CiOutcome> {
+  if (stop.stopped) return { kind: "stopped" };
   if (deps.passedTrees?.has(prep.tree)) return { kind: "passed", reused: true };
   // BOS-4238: the second account's token was refused as suspended, blocked or revoked and is paused: no push (the runner pushes
   // with that same token) and no call to GitHub. The merge waits, and says why.
@@ -260,6 +273,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
   // Asked on the target's head before anything is pushed, so a token that can't read Actions runs costs no CI run.
   const probe = await readCi(deps.hosts, deps.target, prep.targetSha, stop, deps.timing);
   if ("kind" in probe) return probe;
+  if (stop.stopped) return { kind: "stopped" };
   const pub = await deps.publish(prep.commit);
   if (pub.status !== "published") throw new CiPublishError(`The runner answered the CI publish with "${pub.status}"; nothing was merged.`);
   // BOS-4238: the runner pushed with the second account's token and GitHub took it, so an earlier pause that ran out (the account
@@ -301,6 +315,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         // BOS-2082: GitHub's own answer is kept, so a refusal says whether it was the token's permission or something else.
         let refused: string | null = runIds.length ? null : "GitHub named no workflow run to re-run";
         for (const id of runIds) {
+          if (stop.stopped) return { kind: "stopped" };
           const r = await rerunFailedJobsWith({ rerunFailedJobs: deps.hosts.rerunFailedJobs }, deps.target, id);
           // BOS-4238: the second account's token is paused: nothing more is asked of GitHub, and the merge is held, not sent back.
           if (!r.ok && r.paused) return { kind: "paused", said: r.said ?? r.why };
@@ -323,6 +338,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
         if (newer) return { kind: "superseded", newerSha: newer.headSha };
         const runs = s.cancelled!.map((r) => r.name);
         if (rerunAt !== null) return { kind: "cancelled", runs, rerunTried: true };
+        if (stop.stopped) return { kind: "stopped" };
         const again = await rerunRunWith(deps.hosts, deps.target, mine.id);
         if (!again.ok && again.paused) return { kind: "paused", said: again.said ?? again.why };
         if (!again.ok) return { kind: "cancelled", runs, rerunTried: false };
@@ -334,6 +350,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (s.state === "timed_out" && !(timeoutAt !== null && Date.now() - timeoutAt < deps.timing.pollMs * 3)) {
         const jobs = s.timedOut ?? [];
         if (timeoutAt !== null) return { kind: "timed_out", jobs, rerunTried: true };
+        if (stop.stopped) return { kind: "stopped" };
         const again = await rerunTimedOut(deps, jobs);
         if (typeof again === "object") return { kind: "paused", said: again.paused };
         if (!again) return { kind: "timed_out", jobs, rerunTried: false };
@@ -352,7 +369,7 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
       if (Date.now() - Math.max(since, flakeAt ?? 0, timeoutAt ?? 0, rerunAt ?? 0) >= deps.timing.ceilingMs) return { kind: "timeout", waiting: s.waiting };
       deps.onWait?.({ since, waiting: s.waiting });
       await deps.touch?.();
-      await sleep(deps.timing.pollMs);
+      await sleepUntilStop(deps.timing.pollMs, stop);
     }
   } finally {
     stop.undecided = false;
