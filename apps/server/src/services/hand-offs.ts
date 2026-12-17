@@ -261,20 +261,10 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
   const [fresh] = await db.select({ criteria: tickets.acceptanceCriteria, note: tickets.stateNote }).from(tickets).where(eq(tickets.id, ticketId));
   const opened: { id: string; ref: string; title: string; assignee: string; carried: string[]; checks: string[]; feature: string | null; joined?: boolean; similar?: { ref: string; id: string } }[] = [];
   for (const [i, f] of followUps.entries()) {
-    // BOS-4172: a follow-up goes through the same similar-title check create_ticket makes. When an open ticket in the
-    // project has a similar title, the follow-up is not opened and the result names that ticket; notDuplicateReason
-    // on the entry overrides it (kept on the new ticket, as create_ticket does).
-    if (!f.notDuplicateReason?.trim()) {
-      const similar = await similarTickets(db, t.companyId, t.projectId, f.title).catch(() => []);
-      const open = similar.find((s) => s.state !== "done" && s.id !== t.id);
-      if (open) {
-        opened.push({ id: open.id, ref: open.ref ?? open.id, title: f.title, assignee: "", carried: criteriaText(followUpCriteria(fresh?.criteria ?? [], fresh?.note, followUps, i)), checks: [], feature: null, similar: { ref: open.ref ?? open.id, id: open.id } });
-        continue;
-      }
-    }
     const suggestion = opts.suggested[i] ? [`**Suggested assignee:** ${opts.suggested[i]} (named by the closing agent; the CEO decides).`, ""] : [];
     const carry = fresh ? followUpCriteria(fresh.criteria, fresh.note, followUps, i) : (f.criteria ?? []);
     // BOS-2855: an open check ticket already carrying every criterion this follow-up would carry takes it instead.
+    // This runs before the similar-title check (BOS-4172) so a same-event check ticket wins, not a "similar title" refusal.
     const joined = fresh ? await foldFollowUpIntoCheck(db, { id: t.id, projectId: t.projectId, criteria: readCriteria(fresh.criteria) }, carry, byAgentId) : null;
     if (joined) {
       const line = `Follow-up "${f.title}" not opened: open check ticket ${joined.ref} (#/tickets/${joined.id}) already carries its criteria and reports them here.`;
@@ -282,6 +272,17 @@ export async function openFollowUps(db: Db, work: Work, ticketId: string, follow
       await db.update(tickets).set({ stateNote: `${(now?.note ?? "").trim()}${now?.note?.trim() ? " " : ""}${line}`.slice(0, 4000) }).where(eq(tickets.id, t.id));
       opened.push({ id: joined.id, ref: joined.ref, title: f.title, assignee: "", carried: criteriaText(carry), checks: [], feature: null, joined: true });
       continue;
+    }
+    // BOS-4172: a follow-up goes through the same similar-title check create_ticket makes. When an open ticket in the
+    // project has a similar title, the follow-up is not opened and the result names that ticket; notDuplicateReason
+    // on the entry overrides it (kept on the new ticket, as create_ticket does).
+    if (!f.notDuplicateReason?.trim()) {
+      const similar = await similarTickets(db, t.companyId, t.projectId, f.title).catch(() => []);
+      const open = similar.find((s) => s.state !== "done" && s.id !== t.id);
+      if (open) {
+        opened.push({ id: open.id, ref: open.ref ?? open.id, title: f.title, assignee: "", carried: criteriaText(carry), checks: [], feature: null, similar: { ref: open.ref ?? open.id, id: open.id } });
+        continue;
+      }
     }
     const ownN = f.criteria?.length ?? 0;
     const carriedN = carry.length - ownN;
