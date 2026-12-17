@@ -115,7 +115,7 @@ grep -q '::warning::' "$t/stdout" || fail "an unreadable job list must warn"
 # before the step that installs from the images (the first pulls of pgvector and caddy).
 inst="$(job install)"
 [ -n "$inst" ] || fail "no install job found"
-mirror_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/use-docker-mirror.sh$' | cut -d: -f1)"
+mirror_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/use-docker-mirror.sh$' | cut -d: -f1 || true)"
 [ -n "$mirror_line" ] || fail "the install job must run scripts/use-docker-mirror.sh (BOS-4350)"
 [ "$(printf '%s\n' "$mirror_line" | wc -l)" = 1 ] || fail "the install job must run the mirror script once"
 login_line="$(printf '%s\n' "$inst" | grep -n 'run: scripts/docker-login.sh$' | cut -d: -f1)"
