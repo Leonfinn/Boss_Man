@@ -1185,7 +1185,12 @@ export function schedulerService(
       if (holder) return `the ticket was given to ${holder}, so there was nothing to do`;
     }
     if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
-    const [t] = known !== undefined ? (known ? [{ state: known.systemState, assignee: known.assigneeAgentId }] : []) : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId));
+    const [t] =
+      known !== undefined
+        ? known
+          ? [{ state: known.systemState, assignee: known.assigneeAgentId, stateChangedAt: known.stateChangedAt }]
+          : []
+        : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t) return null;
     // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
     // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
@@ -1196,6 +1201,14 @@ export function schedulerService(
       if (t.assignee && t.assignee !== w.agentId) return "the ticket was given to another agent, so there was nothing to do";
       if (!t.assignee || t.state === "backlog") return "the ticket was parked or unassigned, so there was nothing to do";
       return null;
+    }
+    // BOS-4204: a check_result wake (such as an earlier pre-review CI failure bounce) queued at or before the ticket
+    // moved to review or watching is stale once the ticket is already back in review/watching; a check_result created
+    // after stateChangedAt (e.g. a check requested while in review) still runs.
+    if (w.reason === CHECK_RESULT_REASON && (t.state === "review" || t.state === "watching")) {
+      if (!t.stateChangedAt || w.createdAt.getTime() <= t.stateChangedAt.getTime()) {
+        return `the ticket is already in ${t.state}, so there was nothing to do`;
+      }
     }
     if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
     if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
@@ -2510,7 +2523,7 @@ export function schedulerService(
         const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
-          if (w.reason === WATCHDOG_REWAKE_REASON && w.ticketId) {
+          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON) && w.ticketId) {
             await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake (${parked}) instead of starting a run`, at: now() });
           }
           await tellNudgeSenders([w.id], parked);

@@ -7,7 +7,7 @@ import { signedInOwner } from "./helpers/owner-session.js";
 import { appCache, sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agents, decisions, fundingQuotaHolds, fundingSources, notifications, nudges, quotaSamples, runners, runTokens, runs, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { hashToken } from "../src/auth.js";
-import { isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
+import { CHECK_RESULT_REASON, isReplyLane, noCheckoutNote, type Limits } from "../src/services/scheduler.js";
 import { WATCHDOG_REWAKE_REASON } from "../src/services/watchdog.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -596,6 +596,62 @@ describe("scheduler", () => {
     expect(ctx.commands.map((cmd) => cmd.agentId).sort()).toEqual([a.id, b.id, c.id].sort());
     const launched = await ctx.db.select().from(wakes);
     expect(launched.filter((w) => w.status === "launched").map((w) => w.ticketId).sort()).toEqual([tReady, tInProgress, tBlocked].sort());
+  });
+
+  it("drops a stale check_result wake queued at or before moving to review or watching, and logs it (BOS-4204)", async () => {
+    ctx = await setup({ agent: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, stateChangedAt: Date) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId: a.id })).json();
+      await ctx.db.update(tickets).set({ systemState: state, stateChangedAt }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const movedAt = new Date(Date.now() - 60_000);
+    const tReviewBefore = await mk("Back in review after old CI bounce", "review", movedAt);
+    const tReviewExact = await mk("Moved to review at same timestamp", "review", movedAt);
+    const tWatchingBefore = await mk("Already watching after old check", "watching", movedAt);
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values([
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tReviewBefore, reason: CHECK_RESULT_REASON, priority: 2, note: "GitHub CI failed. It is back in In progress.", createdAt: new Date(movedAt.getTime() - 120_000) },
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tReviewExact, reason: CHECK_RESULT_REASON, priority: 2, note: "Quick check failed.", createdAt: movedAt },
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tWatchingBefore, reason: CHECK_RESULT_REASON, priority: 2, note: "Old check result.", createdAt: new Date(movedAt.getTime() - 30_000) },
+    ]);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 0, dropped: 3 });
+    expect(ctx.commands).toHaveLength(0);
+    const byTicket = new Map((await ctx.db.select().from(wakes)).map((w) => [w.ticketId, w]));
+    expect(byTicket.get(tReviewBefore)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in review") });
+    expect(byTicket.get(tReviewExact)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in review") });
+    expect(byTicket.get(tWatchingBefore)).toMatchObject({ status: "dropped", statusReason: expect.stringContaining("already in watching") });
+    const droppedActivity = await ctx.db.select().from(activity).where(eq(activity.kind, "wake_dropped"));
+    expect(droppedActivity.map((row) => row.ticketId).sort()).toEqual([tReviewBefore, tReviewExact, tWatchingBefore].sort());
+  });
+
+  it("still launches a fresh check_result wake created after moving to review, and check_result wakes on working states (BOS-4204)", async () => {
+    ctx = await setup({ agent: 5, company: 5, instance: 10 });
+    const a = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer A" })).json();
+    const b = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Engineer B" })).json();
+    const c = (await ctx.req("POST", `/api/companies/${ctx.company.id}/agents`, { name: "Reviewer C" })).json();
+    const movedAt = new Date(Date.now() - 60_000);
+    const mk = async (title: string, state: typeof tickets.$inferInsert.systemState, assigneeAgentId: string) => {
+      const t = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title, assigneeAgentId })).json();
+      await ctx.db.update(tickets).set({ systemState: state, stateChangedAt: movedAt }).where(eq(tickets.id, t.id));
+      return t.id as string;
+    };
+    const tInProgress = await mk("Still in progress", "in_progress", a.id);
+    const tBlocked = await mk("Still blocked", "blocked", b.id);
+    const tReviewFresh = await mk("Check requested in review", "review", a.id);
+    await ctx.db.delete(wakes);
+    await ctx.db.insert(wakes).values([
+      { companyId: ctx.company.id, agentId: a.id, ticketId: tInProgress, reason: CHECK_RESULT_REASON, priority: 2, note: "CI failed.", createdAt: new Date(movedAt.getTime() - 10_000) },
+      { companyId: ctx.company.id, agentId: b.id, ticketId: tBlocked, reason: CHECK_RESULT_REASON, priority: 2, note: "Check passed.", createdAt: new Date(movedAt.getTime() - 10_000) },
+      { companyId: ctx.company.id, agentId: c.id, ticketId: tReviewFresh, reason: CHECK_RESULT_REASON, priority: 2, note: "Reviewer check passed.", createdAt: new Date(movedAt.getTime() + 10_000) },
+    ]);
+
+    expect(await ctx.tick()).toMatchObject({ launched: 3, dropped: 0 });
+    expect(ctx.commands.map((cmd) => cmd.agentId).sort()).toEqual([a.id, b.id, c.id].sort());
+    const launched = await ctx.db.select().from(wakes);
+    expect(launched.filter((w) => w.status === "launched").map((w) => w.ticketId).sort()).toEqual([tInProgress, tBlocked, tReviewFresh].sort());
   });
 
   it("a nudge about a reassigned ticket never wakes the old assignee: refused when sent, dropped when queued, and the booked check is cleared (BOS-2309)", async () => {
