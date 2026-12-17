@@ -946,7 +946,12 @@ export function checkQueue(db: Db) {
     // failing" tickets were open. Only the gate's red holds merges in this queue; a GitHub red puts its fix first (fix-first.ts).
     const main = await Promise.all(
       mains.map(async (m) => {
-        const github = (await mainCiFailures(db, m.id).catch(() => [])).map((o) => ({ ticketId: o.ticketId, workflow: o.workflow, job: o.job ?? null, step: o.step ?? null, runs: o.runs }));
+        // A failed read of the watcher's record is logged and shown as no GitHub failure, so the status itself still answers.
+        const open = await mainCiFailures(db, m.id).catch((err: unknown) => {
+          console.warn(`check status: main CI record for project ${m.id} unreadable: ${err instanceof Error ? err.message : String(err)}`);
+          return [];
+        });
+        const github = open.map((o) => ({ ticketId: o.ticketId, workflow: o.workflow, job: o.job ?? null, step: o.step ?? null, runs: o.runs }));
         return { projectId: m.id, project: m.name, state: m.state === "red" || github.length ? "red" : m.state, gate: m.state, since: m.since, commit: m.commit, github };
       }),
     );

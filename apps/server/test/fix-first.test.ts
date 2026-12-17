@@ -307,6 +307,53 @@ describe("main red on GitHub only: the watcher's ticket is main's fix (BOS-4326)
     expect(woken[0]!.note).toContain(`it is the ticket Boss Man opened for main's failing GitHub CI (${RUN})`);
   });
 
+  // BOS-3955 item: the order at 1, 3 and 5 slots. The watcher's ticket is queued last, behind an older merge, an urgent quick
+  // check and ordinary ones; whatever the free slots, it is the first job started, and (unlike the gate's red, above) the GitHub
+  // red holds no other merge: the older merge check starts in the same claim once there is a second slot.
+  it.each([1, 3, 5])("main red on GitHub only, at %i slot(s): the watcher's ticket starts first and the other merge check is not held", async (n) => {
+    const s = await setup();
+    await s.q.setSlots(n);
+    const merging = await s.ticket();
+    await s.job(merging.id, { kind: "merge", minutesAgo: 90 });
+    const urgent = await s.ticket({ urgent: true });
+    await s.job(urgent.id, { kind: "pre_review", minutesAgo: 30, priority: 0 });
+    for (let i = 0; i < n + 1; i++) await s.job((await s.ticket()).id, { kind: "pre_review", minutesAgo: 20 - i });
+    const ciTicket = await s.ticket();
+    await s.job(ciTicket.id, { kind: "merge", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    await syncFixFirst(s.db);
+
+    const claimed = await s.q.claimNext(null, new Date(), s.co);
+    expect(claimed.length).toBe(n);
+    expect(claimed[0]!.ticketId).toBe(ciTicket.id);
+    if (n > 1) expect(claimed.map((j) => j.ticketId)).toContain(merging.id);
+  });
+
+  // BOS-3955 item: a server restart between the first sync and the second. A GitHub-only red has no start time; its spell key is
+  // the set of open failure tickets (`github:<ids>`), kept in activity, and the marks are on the queued rows, so a fresh
+  // dispatcher over the same database keeps both and doesn't tell the CEO again.
+  it("main red on GitHub only: a restart between syncs keeps the marks and doesn't tell the CEO twice", async () => {
+    const s = await setup();
+    const ciTicket = await s.ticket();
+    await s.job(ciTicket.id, { kind: "pre_review", minutesAgo: 2 });
+    await s.job(ciTicket.id, { kind: "merge", minutesAgo: 1 });
+    await failing(s, ciTicket.id);
+    const woken: string[] = [];
+    const deps = { send: () => false, isConnected: () => false, can: () => false, wake: async (_a: string, w: { ticketId?: string | null }) => (woken.push(w.ticketId!), { id: `w${woken.length}` }) };
+    await checkDispatcher(s.db, deps).pump();
+    expect(woken).toEqual([ciTicket.id]);
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:true", "pre_review:true"]);
+
+    // Restart: the in-memory train is gone, and a new queue and dispatcher are built over the same database.
+    resetTrains();
+    const after = checkDispatcher(s.db, deps);
+    await after.pump();
+    await after.pump();
+    expect(woken).toEqual([ciTicket.id]);
+    expect(await s.fixes(ciTicket.id)).toEqual(["merge:true", "pre_review:true"]);
+    expect((await checkQueue(s.db).list(s.co)).rows.filter((r) => r.state === "waiting").map((r) => r.ticketId)[0]).toBe(ciTicket.id);
+  });
+
   it("while the gate sees main red, only the gate's rule picks the fix", async () => {
     const s = await setup();
     const ciTicket = await s.ticket();

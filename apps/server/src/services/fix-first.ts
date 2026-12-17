@@ -108,7 +108,8 @@ export async function syncFixFirst(db: Db, now = new Date(), tell?: (p: FixFirst
     const states = await db.select({ id: projects.id, s: projects.mainState, since: projects.mainStateSince }).from(projects).where(inArray(projects.id, projectIds));
     const red = new Map(states.filter((p) => p.s === "red").map((p) => [p.id, p.since]));
     // BOS-4326: a project the gate sees green but whose GitHub CI on main is failing (an open main-CI failure) is red for this
-    // ordering too; its spell is the set of open failure tickets, so a new failure is a new spell (told again).
+    // ordering too; its spell is the set of open failure tickets, so a new failure is a new spell (told again). Cost: one
+    // primary-key settings read per project with queued jobs per pump (merge-rounds adds one per merge attempt).
     const ciRed = new Map<string, OpenFailure[]>();
     for (const id of projectIds) {
       if (red.has(id)) continue;
