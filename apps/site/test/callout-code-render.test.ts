@@ -30,7 +30,8 @@ const measure = () => {
     const calloutDrawn = box.width > 0 && box.height > 0 && getComputedStyle(callout).visibility !== "hidden";
     for (const code of callout.querySelectorAll(".g-code")) {
       const cbox = code.getBoundingClientRect();
-      if (calloutDrawn && cbox.width > 0 && cbox.height > 0) drawn += 1;
+      const codeShown = getComputedStyle(code).visibility !== "hidden";
+      if (calloutDrawn && codeShown && cbox.width > 0 && cbox.height > 0) drawn += 1;
       const past = Math.round(cbox.right - box.right);
       if (past > 0) spills.push({ kind, past });
     }

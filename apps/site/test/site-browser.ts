@@ -5,7 +5,8 @@
 // The engines are Playwright's own. This machine's Chromium is tried first, as before, because the runner image and
 // GitHub's runner ship one; Playwright's WebKit is its own build, pinned with the playwright package. A missing browser
 // skips on a developer's machine (and on GitHub's "check" job before this branch's ci.yml is on main) and fails at the
-// merge gate and when BOSSMAN_REQUIRE_BROWSER is set, so a green gate run always drove a real page.
+// merge gate, when BOSSMAN_REQUIRE_BROWSER is set, or (GitHub's "check" job after this merge) when
+// BOSSMAN_REQUIRE_SITE_BROWSER is set, so a green gate run always drove a real page.
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -47,9 +48,11 @@ const CHROMIUM_PATHS: (string | undefined)[] = ["/usr/bin/chromium", "/usr/bin/c
 // main (BOS-2300), so a branch's ci.yml that installs WebKit has not run yet; on main that job ships Chromium only, and
 // requiring WebKit there failed every branch that touched the site tests. The merge gate runs on the runner image, which
 // has WebKit at /ms-playwright, so it carries BOSSMAN_MERGE_CHECK and stays strict. Once this branch's ci.yml is on main,
-// its "check" job installs WebKit and asserts it launches before the tests, so the WebKit cases run there too.
+// its step that installs both engines exports BOSSMAN_REQUIRE_SITE_BROWSER, so the WebKit cases run there too (and fail,
+// not skip, if a launch breaks). It is site-specific because apps/web's tests also read BOSSMAN_REQUIRE_BROWSER, before
+// its build, and would then fail on a missing apps/web/dist in the same check job (BOS-4146 round 2).
 export function isStrict(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.BOSSMAN_MERGE_CHECK || env.BOSSMAN_REQUIRE_BROWSER);
+  return Boolean(env.BOSSMAN_MERGE_CHECK || env.BOSSMAN_REQUIRE_BROWSER || env.BOSSMAN_REQUIRE_SITE_BROWSER);
 }
 export const strict = isStrict(process.env);
 
@@ -113,8 +116,8 @@ export type BrowserTest = (name: string, body: BrowserTestBody, timeout?: number
  * Declares a describe whose every case runs in Chromium and then in WebKit: `describeInBrowsers("…", (browserTest) =>
  * browserTest("…", async (browser) => { … }))`. The case's name is prefixed with the engine ("Chromium: …"), so the
  * test report names the engine that failed. Each case first makes sure its engine can start: a missing browser skips
- * except at the merge gate and when BOSSMAN_REQUIRE_BROWSER is set (strict), where it fails with the reason, so a green
- * gate run always drove the engine's real pages.
+ * except at the merge gate and when BOSSMAN_REQUIRE_BROWSER or BOSSMAN_REQUIRE_SITE_BROWSER is set (strict), where it
+ * fails with the reason, so a green gate run always drove the engine's real pages.
  */
 export function describeInBrowsers(name: string, body: (browserTest: BrowserTest) => void) {
   describeInEach(["chromium", "webkit"], name, body);

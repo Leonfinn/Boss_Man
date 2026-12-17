@@ -20,4 +20,8 @@ describe("isStrict (BOS-4146)", () => {
   it("is strict when a run asks for a browser explicitly", () => {
     expect(isStrict({ BOSSMAN_REQUIRE_BROWSER: "1" })).toBe(true);
   });
+
+  it("is strict when GitHub's check job opts the site tests in after this merge (BOSSMAN_REQUIRE_SITE_BROWSER)", () => {
+    expect(isStrict({ BOSSMAN_REQUIRE_SITE_BROWSER: "1" })).toBe(true);
+  });
 });

@@ -25,7 +25,7 @@ declare global {
 // local HTTP server, exactly as a browser would see it; opening the files directly would load no stylesheet at all.
 // Every case runs in Chromium and in WebKit (BOS-4146): the shared harness in ./site-browser.ts launches each engine's
 // own real browser and reads each page's drawn boxes, so a fault Safari's engine draws (and Chromium does not) fails
-// here. The runner image's webkit add-on (apps/runner/Dockerfile) and GitHub's chromium job both provide them.
+// here. The runner image's webkit add-on (apps/runner/Dockerfile) and GitHub's check job both provide them.
 const WIDTHS = [390, 760, 1440];
 // Anything closer than this is rounding, not a spill (fractional CSS pixels at a non-integer device pixel ratio).
 const TOLERANCE = 1;
