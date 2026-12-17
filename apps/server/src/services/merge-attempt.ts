@@ -9,7 +9,8 @@ import { checkFailureFacts, fullLogPointer, deepChecks, renderTemplate, RISK_TIE
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { GitHostError, type GitHostConfig } from "./git-hosts.js";
+import { GitHostError } from "./git-hosts.js";
+import type { CiTarget } from "./ci-publish.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -69,7 +70,7 @@ export type MergeAttempt = {
   checkFailed: (command: string, v: VerifyResult) => Promise<{ outcome: "verify_failed" | "check_stuck" | "lock_wait"; delivered: string | null; detail: unknown }>;
   checkPrio: number;
   serverChecks: boolean;
-  ci: { cfg: GitHostConfig; token: string } | null;
+  ci: CiTarget | null;
   // Merge train: the check that failed once, then passed its one re-run (a flaky test), named on the landing's result.
   flakyCheck: string | null;
 };
@@ -536,6 +537,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if (m.status === "merged") landingTurns.landed(t.projectId);
   // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
   // BOS-4325: when "Wait for GitHub CI before merging" is off, send zero branch-delete pushes to GitHub.
+  // BOS-4245: dropCiBranch records the branch_delete GitHub call when unpublish runs.
   if (m.status === "merged" && ciParts.hasPushedCi() && (await ctx.waitForCi().catch(() => false))) void ciParts.dropCiBranch();
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
@@ -578,7 +580,7 @@ export async function mergePullRequest(this: ReviewSelf, ctx: ReviewCtx, ticketI
   const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestNumber) throw new ReviewError(409, "This ticket has no pull request.");
   if (t.systemState === "done") return { outcome: "merged", delivered: null };
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   // A hand-merge is the same merge as approval's: a branch carrying another open ticket's
   // unmerged work doesn't land here either (BOS-130).
   try {

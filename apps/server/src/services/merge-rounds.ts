@@ -13,6 +13,7 @@ import { clearMergeCards } from "./decisions.js";
 import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.js";
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
+import { classifyGitPushError } from "./github-calls.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
@@ -84,7 +85,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
   const { ciNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
-  const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase) : null;
+  const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
   // The runner does one git job per repo at a time, so a merge can queue behind other agents' fetches and
   // worktree set-ups before its own fetch and push; two minutes wasn't enough on a busy project. A merge
   // that finishes after this is still safe: trying again finds the branch already merged.
@@ -109,7 +110,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // carryFrom (BOS-1820) only reaches a runner that announced "merge-refresh" (ciRefreshOn checks that).
   const prepare = (base?: string, carryFrom?: { commit: string; tree: string }) => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "prepare", ...(base ? { base } : {}), ...(carryFrom ? { carryFrom } : {}) }), MERGE_WAIT_MS);
   const whilePushing = <R extends { status: string }>(push: () => Promise<R>) => markPushing(pushing, ticketId, push);
-  const finish = (prep: Prepared, expectBase?: string, carry?: boolean) => whilePushing(() => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "finish", commit: prep.commit, tree: prep.tree, ...(expectBase ? { expectBase } : {}), ...(carry ? { carry: true } : {}) }), MERGE_WAIT_MS));
+  const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
+    try {
+      const res = await run();
+      if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (gitHost === "github" && /couldn't push/i.test(msg)) {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: classifyGitPushError(msg) })).catch(() => undefined);
+      }
+      throw err;
+    }
+  };
+  const finish = (prep: Prepared, expectBase?: string, carry?: boolean) =>
+    whilePushing(() => recordMainPush(() => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "finish", commit: prep.commit, tree: prep.tree, ...(expectBase ? { expectBase } : {}), ...(carry ? { carry: true } : {}) }), MERGE_WAIT_MS)));
   // BOS-1762: carry only to a runner that announced "merge-carry" (an older one's zod would drop it), and only while the
   // owner's switch is on. Read once per attempt.
   const carryOn = deps.runners.can(runner.id, "merge-carry") && (await mergeCarry());
@@ -533,10 +550,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // the "check merged result" variant (the runner checking inside this call): with the server queue always on, a merge
   // that has checks goes through serverMerge or the train.
   function plainMerge() {
-    return whileActive(() => whilePushing(() => askMerge(
+    return whileActive(() => whilePushing(() => recordMainPush(() => askMerge(
       (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: gateMergeMessage(t.title, ticketId) }),
       MERGE_WAIT_MS,
-    )));
+    ))));
   }
   /**
    * Merge train (BOS-1366, DR-059): seated in line order with up to one member per check slot, prepared on main plus the
@@ -1139,7 +1156,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   const m1: MergeResult | PushResult | ServerMergeEnd | Early = serverChecks
     ? await whileActive(trainMode ? trainMerge : () => withTurn(serverMerge()))
     : pr
-    ? await whileActive(() => askMerge<PushResult>((requestId) => ({ type: "workspace.push", requestId, projectId: t.projectId, ticketId, target: defaultBranch }), MERGE_WAIT_MS))
+    ? await whileActive(() => recordMainPush(() => askMerge<PushResult>((requestId) => ({ type: "workspace.push", requestId, projectId: t.projectId, ticketId, target: defaultBranch }), MERGE_WAIT_MS)))
     : (await ciNow())
     ? await whileActive(() => withTurn(unqueuedCiMerge()))
     : await plainMerge();

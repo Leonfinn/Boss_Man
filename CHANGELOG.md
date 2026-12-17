@@ -67,17 +67,24 @@ Release step: adding to this file is part of every release (Release Manager, on 
    one). Order: first land the week's What's new entries and labels (step 8), then compare the docs with a main commit
    that already holds them, and record that commit's sha. Since BOS-4112 the image label gate reads the labels from main,
    as this line does, so a code merge after your sha cannot push the release's pick back before the labels; what still
-   matters is that the labels reach main before the weekly run. Record only a commit whose GitHub CI passed and whose
-   images are published (the release ships that commit's images; a commit with none yet stops at the publish step). A
-   pressed Release with
+   matters is that the labels reach main before the weekly run. Record only a commit that Release can actually use: run
+   scripts/release-candidate.sh newest on an up-to-date main. It prints the newest commit that can be released now (a green
+   push CI run, every image published for both architectures, workflow files equal to main's), or the reason each of the
+   newest commits fails; record that commit's sha, or when it prints none, fix the reason it names (no green CI run, an
+   image missing, or workflow files that differ) before recording anything. A branch that moves this line to a commit
+   these three rules turn down is refused before it can merge, so a wrong line is caught where it is written. Write the
+   line and the image labels (step 8) in one change, on the same commit: scripts/docs-record-gate.sh record --label
+   0.1.0-beta.N <sha> writes the line (replacing the old one, never adding a second), refuses a commit Release cannot
+   use, and writes this week's "In image" labels on the same file in the same step, so a label cannot claim a version for
+   work the released commit does not hold; commit both together. A pressed Release with
    the commit box blank takes the same checked commit, or a later docs-only one, which may not have its images yet: so
    when the owner is told to press, give them the checked commit's full sha to type, not a blank box.
    One merge still undoes a check: a change to .github/workflows/ merged after your sha. GitHub refuses a release from a
    commit whose workflow files differ from main's, so the run then stops and asks for a newer check. So on the evening
    before the weekly run, and again just before anyone is told to press Release, run
-   scripts/release-docs-gate.sh newest-covered on an up-to-date main. A sha means the release will take it; a refusal
-   means record the check again on a newer commit (it names the reason). The check is good however many other merges
-   come after it.
+   scripts/release-candidate.sh newest on an up-to-date main. A sha means the release will take it; a refusal means record
+   the check again on a commit the command says can be released (it names the reason for each). The check is good however
+   many other merges come after it.
 
 8. Label the week's entries, so the What's new page says which weekly version has each group of entries (BOS-2840, with the
    label format from 2/3 and the gate from BOS-2841). On every Monday docs-vs-code check (BOS-2667), work out the next
@@ -103,11 +110,11 @@ Check before committing: pnpm --filter @boss-man/site build (it stops on a headi
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->
 
-<!-- Docs checked up to 6747b33eafebdddd9e2ccb223d31c9549f3b8f75 -->
+<!-- Docs checked up to 723e98ad777a5840a5b047dbfa46dfd5aab7bc59 -->
 
 ## 11 December 2026
 
-**Not in an image yet:** comes with the next weekly image (Tuesdays).
+**In image 0.1.0-beta.6**
 
 - Website: the silent video that loops on the home page now has a **Pause** button, so you can stop it. The button changes to **Play** while the video is paused. Under the video, "Read what the video shows" opens a text version of it. You can now reach the sideways-scrolling roadmap picture with the keyboard. With reduced motion switched on, the video does not play by itself: you see a still picture with a **Play** button, and after you press it the keyboard focus moves to the **Pause** button.
 - Website: the home page's promo video is re-recorded, so its merge queue scene and its "Docs" tab match the app as it is today.
@@ -118,7 +125,7 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 ## 10 December 2026
 
-**In image 0.1.0-beta.5**
+**In image 0.1.0-beta.6**
 
 - Board: in the Blocked lane, a ticket waiting on another ticket now says where that ticket really is: "approved, waiting to merge", "being checked" or "in review". Before, it always said "(in review)". The "Waits on" line on the ticket page uses the same words.
 - Ticket page: the "Waits on" rows in the side panel no longer squash their label into one letter per line, on a phone or a desktop. A row that waits until the other ticket merges shows that when you hover it. A row that waits until the other ticket is done shows "until done" on one line.

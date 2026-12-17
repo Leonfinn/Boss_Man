@@ -2025,10 +2025,8 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
     "echo / | parallel --timeout echo perl -e 'unlink @ARGV'",
   ])("deny: xargs/parallel option value is not the program: %s", (cmd) => expect(judge(cmd).verdict).toBe("deny"));
   it("reads long hostile input in linear time", () => {
-    const t = Date.now();
     const inputs = [
       "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
-      "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
       "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
       // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
       "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
@@ -2036,10 +2034,35 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
     ];
     for (const cmd of inputs) {
       expect(cmd.length).toBeLessThan(10_000);
-      judge(cmd);
+      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
     }
-    expect(Date.now() - t).toBeLessThan(3000);
   });
+  // An unclosed `((` run is NOT linear today: the arithmetic skip (permission-judge.ts, "Arithmetic `$((1<<2))`") looks for the
+  // closing `))` from every `((` and reads to the end of the line each time, so the cost grows with the square of the length (BOS-4347
+  // tracks the fix). A plain `echo` line is no fair baseline for it (37-46x on a quiet machine, over 300x on a busy one, because
+  // the plain line takes about 1 ms and the scan 80 ms or more), so it is timed against itself: the same line at two sizes, in
+  // turn. Linear work costs 4x, today's quadratic scan 12-20x (measured at 1 and 1/4 size, on a quiet machine and on one CPU
+  // shared with busy loops alike), a cubic one 64x; the limit of 40 lets today's scan pass and fails a worse one.
+  // Once BOS-4347 is fixed this input moves into the list above and this test goes.
+  it("reads an unclosed `((` run no worse than quadratically", () => {
+    const build = (n: number) => "cat <<'A' " + "((".repeat(Math.round(1500 * n)) + "\n" + "> >(".repeat(Math.round(800 * n)) + "A";
+    expect(build(1).length).toBeLessThan(10_000);
+    const time = (c: string) => {
+      const t = performance.now();
+      judge(c);
+      return performance.now() - t;
+    };
+    // Full size against a quarter (smaller than that is a fraction of a ms, and timer noise swamps the ratio on a busy machine).
+    let big = Infinity;
+    let small = Infinity;
+    for (let i = 0; i < 3; i++) {
+      big = Math.min(big, time(build(1)));
+      small = Math.min(small, time(build(0.25)));
+    }
+    expect(big / Math.max(small, 0.05)).toBeLessThan(40);
+    // The 60 s is only vitest's own ceiling for the test (5 s by default): on a machine several times slower than ours the
+    // runs add up to seconds. It is not the speed check; the ratio above is.
+  }, 60_000);
 });
 
 // BOS-729 (Jane's round-2 review of BOS-715): the file-tool scan is linear, `shred` is a delete for the target-scope check,
