@@ -360,6 +360,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         await db.insert(checkResults).values({ companyId: r.companyId, ticketId: r.ticketId, sha: r.sha, kind: PREFLIGHT_NA_KIND, passed: true, detail: reason.slice(0, 500) });
         await record(db, { companyId: r.companyId, ticketId: r.ticketId, kind: PREFLIGHT_ACTIVITY, summary: `GitHub's CI jobs before review will not run on ${short(r.sha)}: ${reason.slice(0, 300)} The ticket is no longer held for them.` }).catch(() => undefined);
         await Promise.resolve(deps.settleHold?.(r.ticketId)).catch(() => undefined);
+        // BOS-3118: an approval that came while the run was going was held for it; with no run coming, that merge starts now.
+        await Promise.resolve(deps.releaseHolds?.(r.ticketId)).catch(() => undefined);
         released.push(r.ticketId);
       }
       return released;

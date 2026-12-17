@@ -117,7 +117,7 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
     void act.run(async () => {
       const saved = await api<Project>(`/api/projects/${p.id}`, {
         method: "PATCH",
-        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(host === "github" ? { githubCi: form.githubCi } : {}) },
+        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showRepo && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}) },
       });
       setHost(saved.gitHost);
       sv.markSaved();

@@ -93,6 +93,7 @@ import { returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
+import { preflightContext } from "./services/ci-preflight-context.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
@@ -1735,40 +1736,8 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
-    context: homeCompanyOnly(db, async (t) => {
-      const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch, githubCi: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId));
-      const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-      if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
-      // BOS-4243: a project set to "before a release only" or "off" gets no GitHub CI before review: no context means no push,
-      // no hold on the move to review, and no refusal (start, needsHold and reviewRefusal all read null as "can't be used here").
-      if (!usesGithubCi(p.githubCi)) return null;
-      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-      // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
-      // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
-      if (!runner || !runners.can(runner.id, "ci-publish") || !runners.can(runner.id, "ci-publish-scan")) return null;
-      const token = (await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request")).GIT_TOKEN;
-      if (!token) return null;
-      const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
-      const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
-        runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, MERGE_WAIT_MS);
-      return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo }, token },
-        prepare: () => merge("prepare"),
-        publish: async (commit, needsMainWorkflows) => {
-          // Read again at send time: the runner may have reconnected without the feature since the context was built.
-          const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
-          if (needsMainWorkflows && !canSwap) throw new Error("Not pushed to GitHub: this branch edits workflow files and the runner can't push main's workflow files instead.");
-          const scanList = await preflightScanList.forScan();
-          // A list that is set but can't be read is not skipped: the push can't be taken back.
-          if (!scanList && (await privateDetails.isSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
-          // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
-          // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
-          return merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
-        },
-        mainWorkflows,
-        unpublish: () => merge("unpublish"),
-      };
-    }),
+    // BOS-4243: the context (and the project's GitHub CI setting it reads first) lives in ci-preflight-context.ts, where a test drives it.
+    context: homeCompanyOnly(db, preflightContext({ db, runners, token: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, scanList: () => preflightScanList.forScan(), scanListIsSet: () => privateDetails.isSet(), mergeWaitMs: MERGE_WAIT_MS })),
   });
   ciPreflightLate = ciPreflight;
   // BOS-3262: the project's own check, else the repo's script when the branch has it, else none. The runner says "There's
@@ -2669,7 +2638,7 @@ export async function buildApp(opts: AppOptions) {
     };
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
-    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), notify: (n) => notes.notify(n) }, now: opts.now });
+    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });

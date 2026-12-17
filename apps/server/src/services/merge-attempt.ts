@@ -53,6 +53,8 @@ export type MergeAttempt = {
   gitApiBase: TicketRepo["gitApiBase"];
   /** BOS-4243: the project's GitHub CI setting, read with the ticket. */
   githubCi: TicketRepo["githubCi"];
+  /** BOS-4243: the project's full check command; with none, "before a release only" has no full check to run. */
+  deepVerifyCommand: TicketRepo["deepVerifyCommand"];
   touch: () => ReturnType<ReviewCtx["beatNow"]>;
   inReview: () => Promise<boolean>;
   leftReview: () => Promise<boolean>;
@@ -419,7 +421,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const checkPrio = await ticketCheckPriority(db, t); // BOS-1403: urgent/fixesMergeCheck 0, ordinary 1, background lane 2
   const serverChecks = landing !== "pull_request" && checks.length > 0;
 
-  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
+  const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
   const { ci } = attempt;

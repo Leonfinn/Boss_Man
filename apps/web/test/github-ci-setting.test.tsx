@@ -64,6 +64,34 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     expect((screen.getByLabelText("GitHub CI") as HTMLSelectElement).value).toBe("every_merge");
   });
 
+  // Adversarial review: the Board config tab and Setup show only the check fields (only="checks"), read the project once and
+  // keep it. A save there must not send the old GitHub CI value back over a change made in Settings in the meantime.
+  it("a save that leaves the choice alone, or from a row that does not show it, does not send it", async () => {
+    const patched: Array<Record<string, unknown>> = [];
+    stubFetchByUrl({
+      "/api/projects/p1/check-presets": { ...presets, standard: [{ id: "unit", label: "Run the tests", command: "pnpm test", plain: "", needs: [] }] },
+      "/api/projects/p1": (_url: string, init?: RequestInit) => {
+        patched.push(JSON.parse(String(init?.body)));
+        return project();
+      },
+    });
+    render(<ProjectRow p={project()} only="checks" />);
+    expect(screen.queryByLabelText("GitHub CI")).toBeNull();
+    await screen.findAllByRole("option", { name: "Run the tests" });
+    fireEvent.change(screen.getByLabelText(/Before merging, Boss Man will/), { target: { value: "unit" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(patched).toHaveLength(1));
+    expect(patched[0]).not.toHaveProperty("githubCi");
+    cleanup();
+    patched.length = 0;
+    // The full row, with the select left as it was: not sent either.
+    render(<ProjectRow p={project()} />);
+    fireEvent.change(await screen.findByLabelText("Default branch"), { target: { value: "trunk" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(patched).toHaveLength(1));
+    expect(patched[0]).not.toHaveProperty("githubCi");
+  });
+
   it("is not shown for a project that is not on GitHub, and not sent with its save", async () => {
     const patched: Array<Record<string, unknown>> = [];
     stubFetchByUrl({

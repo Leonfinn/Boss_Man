@@ -5,7 +5,7 @@
 import type { FastifyInstance } from "fastify";
 import { and, count, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { GITHUB_CI_MODES, NO_CHECK, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, NO_CHECK, fullCheckAtGate, githubCiMode, STANDARD_CHECKS, SYSTEM_STATES, findCredential, parseRepoUrl, repoUrlAllowed, usdToMicros, type DetectResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, fundingSources, projects, runners as runnersTable, runs as runsTable, secretGrants, settings, tickets } from "../db/schema.js";
 import type { gitHostService } from "../services/git-hosts.js";
@@ -240,7 +240,15 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
-    const [before] = fields.githubCi !== undefined ? await db.select({ githubCi: projects.githubCi }).from(projects).where(eq(projects.id, id)) : [];
+    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined ? await db.select({ githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, id)) : [];
+    // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
+    // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
+    // both directions (choosing it with no command, and clearing the command while it is chosen).
+    if (before) {
+      const nextMode = githubCiMode(fields.githubCi ?? before.githubCi);
+      const nextDeep = fields.deepVerifyCommand !== undefined ? fields.deepVerifyCommand : before.deepVerifyCommand;
+      if (fullCheckAtGate(nextMode) && !nextDeep) return reply.code(409).send({ error: "no_full_check", message: `"${GITHUB_CI_LABELS.before_release.label}" runs the project's full check at every merge, and this project has none. Fill in "For high-risk work, also" (the full check command) first, or choose "${GITHUB_CI_LABELS.off.label}" or "${GITHUB_CI_LABELS.every_merge.label}".` });
+    }
     const [p] = await db
       .update(projects)
       .set({ ...fields, ...(ticketCostCapUsd !== undefined ? { ticketCostCapMicros: ticketCostCapUsd === null ? null : usdToMicros(ticketCostCapUsd) } : {}), ...(monthlyCapUsd !== undefined ? { monthlyCapMicros: monthlyCapUsd === null ? null : usdToMicros(monthlyCapUsd) } : {}) })
@@ -253,7 +261,7 @@ export function projectRoutes(
     const changed = Object.keys(b);
     if (changed.length) await record(db, { companyId: p.companyId, kind: "settings", summary: `Owner changed project ${p.name}: ${changed.join(", ")}` });
     // BOS-4243: leaving "every merge" releases what waited on GitHub and tells the owner what no longer happens.
-    if (fields.githubCi !== undefined && before) await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
+    if (fields.githubCi !== undefined && before && p.gitHost === "github") await githubCiChanged(db, deps.githubCi, p, before.githubCi, fields.githubCi);
     return p;
   });
 

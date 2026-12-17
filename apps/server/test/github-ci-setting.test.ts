@@ -16,6 +16,9 @@ import { openPglite } from "../src/db/client.js";
 import { activity, agents, checkJobs, checkResults, companies, decisions, notifications, projects, runners, settings, tickets, wakes } from "../src/db/schema.js";
 import { CHECK_QUEUE_MODE_KEY } from "../src/services/check-queue.js";
 import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, ciPreflightService } from "../src/services/ci-preflight.js";
+import { preflightContext } from "../src/services/ci-preflight-context.js";
+import { ensurePauseHold, pendingPreflight } from "../src/services/review-holds.js";
+import { reviewHolds } from "../src/db/schema.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue } from "./helpers/queue-runner.js";
 import { signedInOwner } from "./helpers/owner-session.js";
@@ -91,9 +94,8 @@ async function setup(githubCi: "every_merge" | "before_release" | "off", opts: {
   const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };
   const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json() as { id: string };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Site" })).json() as { id: string };
-  const patched = await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git", verifyCommand: "pnpm test", ...(githubCi === "every_merge" ? {} : { githubCi }) });
+  const patched = await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example-org/site.git", verifyCommand: "pnpm test", deepVerifyCommand: "pnpm test:full", ...(githubCi === "every_merge" ? {} : { githubCi }) });
   expect(patched.statusCode).toBe(200);
-  await db.update(projects).set({ deepVerifyCommand: "pnpm test:full" }).where(eq(projects.id, project.id));
   const { secret } = (await req("POST", "/api/secrets", { name: "GitHub", kind: "generic", value: "made-up-token-value" })).json();
   await req("POST", `/api/secrets/${secret.id}/grants`, { companyId: company.id, envName: "GIT_TOKEN" });
   const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
@@ -208,14 +210,17 @@ const cfg = { kind: "github" as const, apiBase: "https://api.example.com", owner
 const imageChange = { path: "apps/runner/Dockerfile", added: 1, removed: 0 };
 const diff = (head: string): WorkspaceDiff => ({ baseCommit: "b", head, tree: `tree-${head}`, commits: [{ sha: head, subject: "x" }], files: [imageChange], diff: "", truncated: false });
 
-/** A preflight service whose context is the one app.ts gives: null for a project that does not use GitHub CI, else a fake host. */
+/**
+ * A preflight service whose context is the real one app.ts gives (preflightContext, ci-preflight-context.ts) over a fake runner:
+ * a project that does not use GitHub CI gets null, any other gets a context whose publish is counted.
+ */
 async function preflight(githubCi: string) {
   const { db } = await shared;
   await db.delete(checkJobs);
   await db.delete(settings);
   await db.insert(settings).values({ key: CHECK_QUEUE_MODE_KEY, value: "server" });
   const [co] = await db.insert(companies).values({ name: `Co ${Math.random()}` }).returning();
-  const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev", githubCi } as never).returning();
+  const [p] = await db.insert(projects).values({ companyId: co!.id, name: "Dev", githubCi, repoUrl: "https://github.com/example-org/example-repo.git", gitHost: "github", gitApiBase: "https://api.example.com" } as never).returning();
   await db.insert(runners).values({ companyId: co!.id, name: "r", tokenHash: `h${Math.random()}` } as never);
   const [a] = await db.insert(agents).values({ companyId: co!.id, name: "A", role: "worker", agentKind: "claude" } as never).returning();
   const [t] = await db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: "T", number: 1, assigneeAgentId: a!.id, systemState: "in_progress" } as never).returning();
@@ -223,19 +228,27 @@ async function preflight(githubCi: string) {
   const publish = vi.fn(async (commit: string): Promise<MergeResult> => ({ status: "published", branch: `bossman-ci/${t!.id}`, commit, hasWorkflows: true }));
   const wakes: Array<{ note: string; reason: string }> = [];
   const settled: string[] = [];
+  const released: string[] = [];
+  // The runner: it can push for CI, and answers each phase of the merge command; a "publish" is what pushes a bossman-ci branch.
+  const fakeRunners = {
+    can: () => true,
+    request: async (_runnerId: string, build: (requestId: string) => { phase?: string; commit?: string }) => {
+      const c = build("req-1");
+      if (c.phase === "prepare") return { status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" };
+      if (c.phase === "publish") return publish(c.commit ?? "");
+      return { status: "unpublished" };
+    },
+  };
   const svc = ciPreflightService(db, {
     hosts: { ciStatus: async () => ({ state: "passed" as const, waiting: [], failed: [] }), failures: async () => [], fileText: async () => null } as never,
     timing: FAST,
     wake: (_agent, w) => void wakes.push(w),
     settleHold: async (ticketId) => (settled.push(ticketId), "none" as const),
-    // The same decision app.ts makes before building a context.
-    context: async (tk) => {
-      const [row] = await db.select({ githubCi: projects.githubCi }).from(projects).where(eq(projects.id, tk.projectId));
-      if (!usesGithubCi(row?.githubCi)) return null;
-      return { target: { cfg, token: "made-up-token" }, prepare: async () => ({ status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" }), publish, unpublish: async () => ({ status: "unpublished" }) };
-    },
+    releaseHolds: async (ticketId) => void released.push(ticketId),
+    // The real context app.ts uses (minus the home-company check): the setting is read in there, not copied here.
+    context: preflightContext({ db, runners: fakeRunners as never, token: async () => "made-up-token", scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000 }),
   });
-  return { db, svc, co: co!.id, project: p!.id, ticket: t!.id, agent: a!.id, publish, wakes, settled };
+  return { db, svc, co: co!.id, project: p!.id, ticket: t!.id, agent: a!.id, publish, wakes, settled, released };
 }
 
 describe("GitHub CI before review with the project's setting (BOS-4243)", () => {
@@ -285,5 +298,65 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     await s.db.insert(checkResults).values({ companyId: s.co, ticketId: s.ticket, sha: "headcommit1", kind: PREFLIGHT_KIND, passed: true, detail: "green" });
     expect(await s.svc.releaseProject(s.project, "x")).toEqual([]);
     expect(await s.svc.releaseProject("00000000-0000-0000-0000-000000000000", "x")).toEqual([]);
+  });
+
+  it("a released run no longer holds an approved ticket's merge, and the merge is started at once (BOS-3118 sibling path)", async () => {
+    const s = await preflight("every_merge");
+    await s.db.insert(checkResults).values({ companyId: s.co, ticketId: s.ticket, sha: "headcommit1", kind: PREFLIGHT_STARTED_KIND, passed: false, detail: "wake" });
+    // The merge reads this: a start with no result holds the approval...
+    expect(await pendingPreflight(s.db, s.ticket)).toMatchObject({ commit: "headcommit1" });
+    expect(await s.svc.releaseProject(s.project, "The project's setting changed.")).toEqual([s.ticket]);
+    // ...and the release ends that hold and wakes the held merge.
+    expect(await pendingPreflight(s.db, s.ticket)).toBeNull();
+    expect(s.released).toEqual([s.ticket]);
+  });
+});
+
+describe("the project's setting needs a full check command for \"before a release only\" (BOS-4243, adversarial review)", () => {
+  it("refuses choosing it with no full check command, and clearing the command while it is chosen, in plain words", async () => {
+    const c = (ctx = await setup("every_merge"));
+    await c.req("PATCH", `/api/projects/${c.project.id}`, { deepVerifyCommand: null });
+    const refused = await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "before_release" });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ error: "no_full_check" });
+    expect(refused.json().message).toContain("For high-risk work, also");
+    // Nothing was saved, and "off" never needs one.
+    expect((await c.db.select().from(projects).where(eq(projects.id, c.project.id)))[0]!.githubCi).toBe("every_merge");
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "off" })).statusCode).toBe(200);
+    // With a command set, it is accepted; clearing the command afterwards is refused.
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "before_release", deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { deepVerifyCommand: null })).statusCode).toBe(409);
+    expect((await c.db.select().from(projects).where(eq(projects.id, c.project.id)))[0]!.deepVerifyCommand).toBe("pnpm test:full");
+  });
+
+  it("a project that has none (set before this rule) is told at the gate that only its usual check ran", async () => {
+    const c = (ctx = await setup("before_release"));
+    await c.db.update(projects).set({ deepVerifyCommand: null }).where(eq(projects.id, c.project.id));
+    const res = (await approveAndWait(c.req, c.ticket.id)).json();
+    expect(res).toMatchObject({ outcome: "merged" });
+    const said = (await c.events()).find((e) => e.startsWith("GitHub CI was not used"));
+    expect(said).toContain("no full check command");
+    expect(said).not.toContain("Boss Man's own full check runs instead");
+    expect(c.githubCalls).toEqual([]);
+  });
+});
+
+describe("leaving every merge while GitHub CI is paused (BOS-4238 sibling path)", () => {
+  it("ends the pause's date on that project's held merges only, and starts them on the new setting at once", async () => {
+    const c = (ctx = await setup("every_merge"));
+    // The first merge is stopped by the refused account (every merge asks GitHub); the pause (BOS-4238) then holds it for 6 hours.
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "check_stuck" });
+    const later = new Date(Date.now() + 6 * 3_600_000);
+    await ensurePauseHold(c.db, c.ticket.id, later, "GitHub CI is paused: test");
+    // Another project of the company keeps its pause: only the project that stopped asking GitHub is released.
+    const other = (await c.req("POST", `/api/companies/${c.company.id}/projects`, { name: "Other" })).json() as { id: string };
+    const otherTicket = (await c.req("POST", `/api/projects/${other.id}/tickets`, { title: "Other work", assigneeAgentId: c.worker.id, state: "review" })).json() as { id: string };
+    await ensurePauseHold(c.db, otherTicket.id, later, "GitHub CI is paused: test");
+    const dateOf = async (ticketId: string) => (await c.db.select().from(reviewHolds).where(and(eq(reviewHolds.ticketId, ticketId), eq(reviewHolds.status, "open"))))[0]?.releaseAt ?? null;
+    expect(await dateOf(c.ticket.id)).not.toBeNull();
+    expect((await c.req("PATCH", `/api/projects/${c.project.id}`, { githubCi: "off" })).statusCode).toBe(200);
+    await vi.waitFor(async () => expect(c.merges()).toContain("finish"), { timeout: 5000 });
+    expect(await dateOf(c.ticket.id)).toBeNull();
+    expect(await dateOf(otherTicket.id)).not.toBeNull();
   });
 });

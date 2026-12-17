@@ -11,12 +11,15 @@ import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
 import { clearOwnerTodo } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
+import { clearPauseDates } from "./review-holds.js";
 
 export type GithubCiChangeDeps = {
   /** ci-preflight's releaseProject: tickets held for a pre-review run that will not start. */
   releasePreflight: (projectId: string, reason: string) => Promise<string[]>;
   /** review's startCiWaiters: approved tickets that waited on an open GitHub CI card. */
   startCiWaiters: (projectId: string) => Promise<void>;
+  /** review's releaseHolds: starts the merges whose hold has nothing left to wait for (a pause's date was just ended). */
+  releaseHolds: () => Promise<unknown>;
   notify: (n: NotifyInput) => Promise<unknown>;
 };
 
@@ -25,7 +28,7 @@ export function githubCiChangeText(projectName: string, to: GithubCiMode): { tit
   const label = GITHUB_CI_LABELS[to].label;
   const instead =
     to === "before_release"
-      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes)."
+      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes each, one at a time, so merges queue behind each other)."
       : "The usual check for each ticket's risk decides instead (the full check only for high and critical work).";
   return {
     title: `GitHub CI for ${projectName} is now "${label}"`,
@@ -49,6 +52,11 @@ export async function githubCiChanged(db: Db, deps: GithubCiChangeDeps, p: { id:
     await clearOwnerTodo(db, `ci-${key}:${p.id}`, `The project's GitHub CI setting is now "${GITHUB_CI_LABELS[now].label}", so Boss Man no longer asks GitHub. Marked done.`).catch(() => undefined);
   }
   await deps.startCiWaiters(p.id).catch(() => undefined);
+  // BOS-4238: while GitHub refuses the second account's token, approved tickets of the project sit in a dated "Passed, held"
+  // (ensurePauseHold, up to 6 hours). The date goes now, and releaseHolds starts those merges on the new setting. Other
+  // projects keep their pause: it is only this project that no longer asks GitHub.
+  await clearPauseDates(db, p.companyId, p.id).catch(() => 0);
+  await deps.releaseHolds().catch(() => undefined);
   const text = githubCiChangeText(p.name, now);
   await deps.notify({ companyId: p.companyId, level: "note", title: text.title, body: text.body, link: "#/settings" }).catch(() => undefined);
 }
