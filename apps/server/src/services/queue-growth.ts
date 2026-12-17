@@ -158,9 +158,18 @@ export async function queueGrowing(db: Db, companyId: string, at: Date, floor: D
   return { growing: lengthGrowing(stored) && oldestMin > OLDEST_WAIT_MIN, len: now.len, oldestMin, before: stored.length >= QUEUE_READINGS_KEPT ? stored[stored.length - 1 - QUEUE_PASSES]!.len : null };
 }
 
-/** The closer and the rule's `met`: why the queue is no longer growing, or null while it still is. */
+/**
+ * The closer and the rule's `met`: why an open `queue-growing` fault is over, or null while the overdue backlog stands (BOS-4122).
+ * Keeps `queueGrowing` as the opening trigger while refusing to close on a 3-pass plateau while servable checks still wait over
+ * `OLDEST_WAIT_MIN`; closes only once the servable queue empties or its oldest wait drops to `OLDEST_WAIT_MIN` or below.
+ * BOS-3992: `floor` (an update hold's end) keeps held time from counting, so the deadline re-anchors after a hold.
+ */
 export async function queueGrowthOverReason(db: Db, companyId: string, at: Date, floor: Date | null = null): Promise<string | null> {
   const g = await queueGrowing(db, companyId, at, floor);
-  if (g.growing) return null;
-  return g.oldestMin <= OLDEST_WAIT_MIN ? `the oldest waiting check has waited ${g.oldestMin} minutes, not over ${OLDEST_WAIT_MIN}` : "the queue is no longer longer than 3 passes ago";
+  if (g.len === 0) return "no servable checks wait in the queue";
+  const oldestMin = Math.max(0, g.oldestMin);
+  if (oldestMin <= OLDEST_WAIT_MIN) {
+    return `the oldest waiting check has waited ${oldestMin} minutes, not over ${OLDEST_WAIT_MIN}`;
+  }
+  return null;
 }
