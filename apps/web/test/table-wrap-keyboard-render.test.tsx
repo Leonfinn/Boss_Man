@@ -104,9 +104,7 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
         if (c.open) {
           // Open every closed <details> / the first secret, so the table inside is drawn. The page may not have drawn
           // the control yet on a slow machine, so open again until it is there; each try only opens what is still closed.
-          // On a loaded CI machine the app can take many seconds to mount, so keep clicking until the LAST named wrapper
-          // is drawn, up to a deadline generous enough for a starved browser (BOS-4242: a 20 s cap flaked on GitHub CI).
-          const deadline = Date.now() + 60_000;
+          const deadline = Date.now() + 20_000;
           let opened = false;
           while (!opened && Date.now() < deadline) {
             await page.evaluate((sel: string) => {
@@ -176,6 +174,6 @@ describe.skipIf(!browser || !server)("the real pages' sideways-scrolling .table-
       } finally {
         await page.close();
       }
-    }, 120_000);
+    }, 60_000);
   }
 });
