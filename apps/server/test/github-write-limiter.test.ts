@@ -20,6 +20,7 @@ import {
   type GithubWriteWait,
 } from "../src/services/github-write-limiter.js";
 import { mergeQueueService } from "../src/services/merge-queue.js";
+import { ciStep } from "../src/services/merge-ci-step.js";
 import { holderPhase, mergeState, runningMerges } from "../src/services/merge-status.js";
 import { reviewContext } from "../src/services/review-ctx.js";
 
@@ -539,5 +540,119 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(await queuedP).toEqual({ ok: true });
     expect(recorded).toHaveLength(2);
     expect(recorded[1]).toEqual({ companyId: "co-1", projectId: "proj-1", tokenName: "GIT_CI_TOKEN", kind: "rerun", result: "ok" });
+  });
+
+  it("cooperates with BOS-4325 live wait_for_ci: turning CI off while queued on write budget aborts cleanly with zero GitHub writes", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 1 }).returning();
+    const [ticket] = await db
+      .insert(tickets)
+      .values({ companyId: co!.id, projectId: proj!.id, title: "Live CI off during budget wait", number: 4325, systemState: "review", risk: "medium" })
+      .returning();
+
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 18, 0, 0));
+    const limiter = githubWriteLimiter({ capForProject: projectCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+
+    // Fill the project's 1/hour GIT_CI_TOKEN write budget so the next publish queues.
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: proj!.id }, async () => "filled");
+
+    let waitForCiOn = true;
+    const runnerAsks: unknown[] = [];
+    const cancelCalls: unknown[] = [];
+    const ctx = reviewContext(db, {
+      runners: { can: () => true } as never,
+      work: {} as never,
+      loops: {} as never,
+      githubWrites: limiter,
+      gitCiToken: async () => "ci-tok",
+      gitHosts: {
+        ciStatus: async () => ({ state: "passed", waiting: [], failed: [], billing: false }),
+        workflowRuns: async () => [],
+        rerunRun: async () => true,
+        cancelRuns: async (...args: unknown[]) => {
+          cancelCalls.push(args);
+          return { cancelled: 0, still: 0 };
+        },
+      } as never,
+    });
+    const customCtx = {
+      ...ctx,
+      waitForCi: async () => waitForCiOn,
+      prTarget: async () => ({ cfg: CFG, token: "main-tok" }),
+      ciTiming: { pollMs: 5, graceMs: 1_000, ceilingMs: 60_000, retryMs: 5, afterGatePassMs: 30_000 },
+    };
+    const attempt = {
+      t: ticket!,
+      ticketId: ticket!.id,
+      opts: undefined,
+      runner: { id: "runner-1" },
+      repoUrl: "https://github.com/example-org/example-repo",
+      defaultBranch: "main",
+      verifyCommand: null,
+      landing: "direct" as const,
+      gitHost: "github" as const,
+      gitApiBase: null,
+      touch: async () => undefined,
+      inReview: async () => true,
+      leftReview: async () => false,
+      ask: async (build: (id: string) => unknown) => {
+        const req = build("req-1");
+        runnerAsks.push(req);
+        return { status: "published", branch: "bossman-ci/t", commit: "deadbeef", hasWorkflows: true };
+      },
+      sendBack: async () => null,
+      keepBounce: async () => undefined,
+      whileActive: async <T>(work: () => Promise<T>) => work(),
+      readDiff: async () => null,
+      changed: null,
+      askMerge: async () => ({ status: "merged", commit: "deadbeef" }),
+      checks: [],
+      combinedCommand: null,
+      named: (c: string) => c,
+      kindOf: () => "verify" as const,
+      timedCheck: async <T>(_c: string, _w: unknown, _s: unknown, _v: unknown, work: () => Promise<T>) => work(),
+      checkFailed: async () => ({ outcome: "verify_failed" as const, delivered: null, detail: null }),
+      checkPrio: 1,
+      serverChecks: false,
+      ci: null,
+      flakyCheck: null,
+    };
+
+    const parts = await ciStep.call({} as never, customCtx as never, attempt as never);
+    // ciNow() preserves companyId/projectId on resolved CiTarget so Actions writes hit the project's hourly cap.
+    expect(attempt.ci?.companyId).toBe(co!.id);
+    expect(attempt.ci?.projectId).toBe(proj!.id);
+
+    // Publish enters the budget wait queue and populates ciBudgetWaits without touching the runner.
+    const stop = createCiStop();
+    const waitP = parts.publishAndWait({ commit: "deadbeef", tree: "tree1", targetSha: "mainsha" }, stop);
+    for (let i = 0; i < 200 && !ctx.ciBudgetWaits.has(ticket!.id); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(ctx.ciBudgetWaits.get(ticket!.id)?.nextSlotAt).toBe(Date.UTC(2025, 0, 15, 19, 0, 0));
+    expect(runnerAsks).toEqual([]);
+    expect(parts.hasPushedCi()).toBe(false);
+
+    // Owner unticks "Wait for GitHub CI before merging": stop.disabled + stop.stopped aborts the queued push immediately
+    // with zero runner pushes, zero cancel calls, zero unpublish calls, and cleared budget wait state.
+    waitForCiOn = false;
+    stop.disabled = true;
+    stop.stopped = true;
+    expect(await waitP).toEqual({ kind: "stopped" });
+    expect(ctx.ciBudgetWaits.has(ticket!.id)).toBe(false);
+    expect(runnerAsks).toEqual([]);
+    expect(cancelCalls).toEqual([]);
+    expect(parts.hasPushedCi()).toBe(false);
+    expect(limiter.stats24h().queued).toBe(0);
+
+    // A subsequent publishAndWait after untick stops immediately without queueing or pushing.
+    const stop2 = createCiStop();
+    expect(await parts.publishAndWait({ commit: "cafebabe", tree: "tree2", targetSha: "mainsha" }, stop2)).toEqual({ kind: "stopped" });
+    expect(stop2.disabled).toBe(true);
+    expect(runnerAsks).toEqual([]);
+    expect(limiter.stats24h().queued).toBe(0);
   });
 });
