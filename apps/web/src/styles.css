@@ -538,6 +538,22 @@ details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; al
 .nowrap { white-space: nowrap; }
 .big { font-family: var(--display); font-weight: 700; font-size: 32px; line-height: 1.15; }
 .big small { font-family: var(--sans); font-size: 15px; font-weight: 500; color: var(--muted); }
+/* The Funding cards' named roll-ups (BOS-4144, design BOS-4131): the app's own fold-out with the key value after the
+   label in muted text. The muted part wraps to its own line under the label when it can't fit, and is never cut. Scoped
+   to .funding-roll-up so the Ticket page's own .fold keeps its larger summary. The ▸ / ▾ arrow comes from .fold. */
+details.funding-roll-up { border-top: 1px solid var(--line); padding-top: 6px; }
+details.funding-roll-up > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; min-height: 32px; padding: 4px 0; }
+details.funding-roll-up > summary .what { color: var(--muted); font-size: 13px; }
+details.funding-roll-up > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8px; padding: 4px 0 6px 1.1em; }
+/* On a phone each fold line is a full 44 px tap row (design BOS-4131 5/7); the shared phone rule is out-specified by the
+   line above, so set it here, keeping the muted value wrapping under the label rather than centred beside it. */
+@media (pointer: coarse), (max-width: 640px) {
+  details.funding-roll-up > summary { min-height: 44px; align-items: center; }
+}
+/* The standing one-line warning at the top of a card (the Google sign-in): a "!" mark and bold words, never colour alone. */
+.card-warning { display: flex; gap: 6px; font-size: 12px; }
+.card-warning::before { content: "!"; flex: none; font-weight: 700; color: var(--amber-ink); }
 @media (max-width: 640px) {
   .card.source-card { padding: 14px 14px; }
   /* A checkbox and its text on the first row, the percentage under it rather than squeezed beside it. */
