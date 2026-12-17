@@ -81,6 +81,8 @@ export type ServerStatusDeps = {
    * line gives the same two figures, so a line waiting on GitHub does not read as "0 merge checks running". Absent: null.
    */
   mergeChecks?: () => { running: number; waitingForGithub: number } | Promise<{ running: number; waitingForGithub: number }>;
+  /** BOS-4386: the banner the owner sees on Decisions for this company's merge line, as one sentence; null when the line shows none (merge-line-health.ts lineBannerText). Absent: null. */
+  mergeLineBanner?: (companyId: string) => Promise<string | null>;
   /** BOS-2119: each project's landing turn on this server: holder, cap, the line in order, and what each waiter shows (merge-status.ts). Absent: null. */
   landingTurns?: (companyId: string) => Promise<unknown>;
   /** R46: free check slots not taking a queued job, each with its reason ("free, not taking X because …"). */
@@ -243,6 +245,8 @@ export function serverStatusSummary(s: ServerStatus): Record<string, unknown> {
     stackWhy: s.stackWhy,
     runLimits: s.runLimits,
     mergeChecks: s.mergeChecks,
+    // BOS-4386: the owner's banner, word for word, so the CEO never tells the owner merges are fine while it says they are stuck.
+    mergeLineBanner: s.mergeLineBanner ?? null,
     mergeTrainOn: s.mergeTrainOn,
     mergeTrain,
     landingTurns: turns.length ? landingTurns : { note: "no project is holding a landing turn (empty while the merge train runs)", read: 'server_status section="mergeTrain"' },
@@ -384,6 +388,7 @@ export function serverStatusService(db: Db, deps: ServerStatusDeps) {
         mergeEstimates: deps.mergeEstimates ? await deps.mergeEstimates(companyId).catch(() => null) : null,
         // BOS-3116: merges running a check beside those waiting on GitHub CI, so "0 running" is never read as "nothing is being checked".
         mergeChecks: deps.mergeChecks ? await Promise.resolve(deps.mergeChecks()).catch(() => null) : null,
+        mergeLineBanner: deps.mergeLineBanner ? await deps.mergeLineBanner(companyId).catch(() => null) : null,
         mergeTrain: deps.mergeTrain ? await deps.mergeTrain(companyId).catch(() => null) : null,
         // BOS-2360: the owner's merge train switch (Settings → Checks), so "is the train on?" is read, not inferred from the records.
         mergeTrainOn: await checkQueue(db).train().catch(() => null),

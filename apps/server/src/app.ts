@@ -781,6 +781,14 @@ export async function buildApp(opts: AppOptions) {
   };
   // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
   const mergeEstimates = mergeEstimateService(db);
+  /**
+   * BOS-4386: the banner the owner sees on Decisions for a company's merge line, from the Merge queue's one verdict, as one sentence.
+   * The CEO's brief and server_status carry it, so the CEO never tells the owner something it contradicts. Called after `mergeQueue` is built.
+   */
+  async function mergeLineBannerOf(companyId: string): Promise<string | null> {
+    const view = await mergeQueue.get(companyId);
+    return view.line ? lineBannerText(view.line, (iso) => `${new Date(iso).toISOString().slice(11, 16)} UTC`) : null;
+  }
   const serverStatus = serverStatusService(db, {
     updateWaits: () => currentUpdateWaits(),
     memory,
@@ -790,6 +798,8 @@ export async function buildApp(opts: AppOptions) {
     mergeEstimates: async (id) => estimateStatus(await mergeEstimates.read(id)),
     // BOS-3116: the same two figures the owner's update line shows, so "0 merge checks running" reads with its GitHub waits beside it.
     mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
+    // BOS-4386: the owner's banner for the merge line, one sentence (read when asked, so `mergeQueue` below is built by then).
+    mergeLineBanner: (id) => mergeLineBannerOf(id),
     holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
     mergeTrain: (id) => mergeTrainStatus(db, id, undefined, (ticketId) => review.seatPhase(ticketId)),
     // BOS-2119: read when server_status is asked, after `review` below is built.
@@ -1606,10 +1616,8 @@ export async function buildApp(opts: AppOptions) {
     return { merges: await mergeQueue.waitingCount(companyId), quickChecks: q?.n ?? 0, ...(want?.owner ? { ownerWaiting: (await decisionsSvc.queueTally({ companyId })).open } : {}) };
   });
   // BOS-4386: the CEO's brief carries the banner the owner sees on Decisions, from the Merge queue's one verdict (same words).
-  setMergeLineBanner(async (companyId) => {
-    const view = await mergeQueue.get(companyId);
-    return view.line ? lineBannerText(view.line, (iso) => `${new Date(iso).toISOString().slice(11, 16)} UTC`) : null;
-  });
+  // The same text goes to server_status (mergeLineBanner), declared where server_status is built.
+  setMergeLineBanner(mergeLineBannerOf);
   // BOS-2058: every update wait that is on, for the owner's screens and the CEO's server_status (one list, update-waits.ts).
   const currentUpdateWaits = async () => {
     const landing = await review.landingWaitFacts().catch(() => ({ since: null, ids: [] as string[], names: [] as string[], endsAt: null }));

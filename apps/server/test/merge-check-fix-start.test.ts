@@ -15,6 +15,7 @@ import { agentWipHold, jumpsLimits } from "../src/services/agent-wip.js";
 import { MERGE_FIX_MARKED_REASON, startMergeCheckFix } from "../src/services/merge-check-fix.js";
 import { workService } from "../src/services/work.js";
 import { lineBannerText } from "../src/services/merge-line-health.js";
+import { serverStatusSummary } from "../src/services/server-status.js";
 import { wakeClass } from "../src/services/wake-classes.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -163,6 +164,10 @@ describe("the CEO's brief carries the banner the owner sees (BOS-4386)", () => {
     expect(banner).not.toMatch(/nobody is working on it/);
     const brief = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
     expect(brief).toContain(`Merge line, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`);
+    // server_status (summary and whole) carries the same sentence.
+    const status = await ctx.serverStatus.status(ctx.co.company.id);
+    expect(status.mergeLineBanner).toBe(banner);
+    expect(serverStatusSummary(status).mergeLineBanner).toBe(banner);
     // Once Kit's run starts, both say who has it and since when.
     await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: fix.id, startedAt: new Date("2026-12-17T14:40:00Z") });
     await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, fix.id));
