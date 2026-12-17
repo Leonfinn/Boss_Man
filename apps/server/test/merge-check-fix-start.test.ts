@@ -12,8 +12,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, companies, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { agentWipHold, jumpsLimits } from "../src/services/agent-wip.js";
-import { MERGE_FIX_MARKED_REASON, startMergeCheckFix } from "../src/services/merge-check-fix.js";
-import { workService } from "../src/services/work.js";
+import { MERGE_FIX_MARKED_REASON, startIdleMergeFixes, startMergeCheckFix } from "../src/services/merge-check-fix.js";
 import { lineBannerText } from "../src/services/merge-line-health.js";
 import { serverStatusSummary } from "../src/services/server-status.js";
 import { wakeClass } from "../src/services/wake-classes.js";
@@ -93,7 +92,6 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
   });
 
   describe("startMergeCheckFix, called by someone who is not the CEO", () => {
-    const work = () => workService(ctx.db);
     const sent: Array<{ agentId: string; reason: string; ticketId?: string | null; priority?: number; note: string }> = [];
     const wake = async (agentId: string, w: { reason: string; note: string; ticketId?: string | null; priority?: number }) => {
       sent.push({ agentId, ...w });
@@ -105,7 +103,7 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
     it("wakes the assignee and the CEO, each once, with high priority", async () => {
       const t = await ctx.ticket();
       await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, t.id));
-      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      const said = await startMergeCheckFix(ctx.db, wake, { ticketId: t.id, byAgentId: null, runId: null });
       expect(said).toBe("It is marked as the fix, moved from Backlog to Ready, Kit was woken to start it now and the CEO was told.");
       expect(sent.map((s) => [s.agentId, s.reason, s.priority])).toEqual([
         [ctx.dev.id, "assigned", 3],
@@ -116,7 +114,7 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
 
     it("with nobody assigned: nothing moves, the CEO is told to assign it", async () => {
       const t = await ctx.ticket({ assigneeAgentId: null });
-      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      const said = await startMergeCheckFix(ctx.db, wake, { ticketId: t.id, byAgentId: null, runId: null });
       expect(said).toMatch(/nobody is assigned/);
       expect((await row(t.id)).systemState).toBe("backlog");
       expect(sent.map((s) => [s.agentId, s.reason])).toEqual([[ctx.co.ceo.id, MERGE_FIX_MARKED_REASON]]);
@@ -125,13 +123,48 @@ describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
     it("with a paused assignee: the CEO is told, the paused agent is not woken", async () => {
       const t = await ctx.ticket();
       await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
-      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      const said = await startMergeCheckFix(ctx.db, wake, { ticketId: t.id, byAgentId: null, runId: null });
       expect(said).toMatch(/Kit is paused/);
       expect(sent.map((s) => s.agentId)).toEqual([ctx.co.ceo.id]);
     });
 
     it("the new wake reason is a waiting-class one, so the CEO's wake is never dropped", () => {
       expect(wakeClass(MERGE_FIX_MARKED_REASON)).toBe("waiting");
+    });
+  });
+
+  describe("the sweep starts a marked fix nothing else covers (Brains)", () => {
+    const sent: Array<{ agentId: string; reason: string }> = [];
+    const wake = async (agentId: string, w: { reason: string }) => {
+      sent.push({ agentId, reason: w.reason });
+    };
+    beforeEach(() => {
+      sent.length = 0;
+    });
+    const NOW = new Date();
+
+    it("a fix created already marked in Backlog, and one sent back to Backlog, are moved to Ready and woken", async () => {
+      const created = await ctx.ticket({ fixesMergeCheck: true });
+      const sentBack = await ctx.ticket({ number: 4382, fixesMergeCheck: true, systemState: "ready" });
+      expect(await startIdleMergeFixes(ctx.db, wake, NOW)).toBe(2);
+      expect((await row(created.id)).systemState).toBe("ready");
+      expect(sent.filter((s) => s.agentId === ctx.dev.id)).toHaveLength(2);
+      expect(sent.filter((s) => s.agentId === ctx.co.ceo.id && s.reason === MERGE_FIX_MARKED_REASON)).toHaveLength(2);
+      expect((await row(sentBack.id)).systemState).toBe("ready");
+    });
+
+    it("leaves alone a fix with a live run, a recent start, no assignee, no mark or past Ready", async () => {
+      const running = await ctx.ticket({ fixesMergeCheck: true });
+      await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: running.id, startedAt: NOW });
+      const lately = await ctx.ticket({ number: 4382, fixesMergeCheck: true });
+      await ctx.db.insert(wakes).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: lately.id, reason: "assigned", status: "queued", priority: 3, createdAt: new Date(NOW.getTime() - 60_000) });
+      await ctx.ticket({ number: 4383, fixesMergeCheck: true, assigneeAgentId: null });
+      await ctx.ticket({ number: 4384 });
+      await ctx.ticket({ number: 4385, fixesMergeCheck: true, systemState: "in_progress" });
+      expect(await startIdleMergeFixes(ctx.db, wake, NOW)).toBe(0);
+      expect(sent).toEqual([]);
+      // A start sent over 15 minutes ago is sent again.
+      expect(await startIdleMergeFixes(ctx.db, wake, new Date(NOW.getTime() + 20 * 60_000))).toBe(1);
     });
   });
 

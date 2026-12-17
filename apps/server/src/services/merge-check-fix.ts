@@ -2,10 +2,11 @@
 // marking it starts it: a ticket in Backlog goes to Ready, its assignee is woken at once (the mark also lets it past the agent's
 // limits, see jumpsLimits in agent-wip.ts), and the CEO is told. Before this, a fix marked while in Backlog was never woken and the
 // red banner on Decisions said "nobody is working on it" for hours (17 Dec, BOS-4381).
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, tickets } from "../db/schema.js";
-import { WorkError, type workService } from "./work.js";
+import { agents, companies, runs, tickets, wakes } from "../db/schema.js";
+import { systemMoveTicket } from "./ticket-transition.js";
+import { openBlockers } from "./ticket-links.js";
 
 /** The wake reason for the CEO; a waiting-class reason in wake-classes.ts. */
 export const MERGE_FIX_MARKED_REASON = "merge fix marked";
@@ -22,7 +23,6 @@ type Wake = (agentId: string, input: { reason: string; note: string; ticketId?: 
  */
 export async function startMergeCheckFix(
   db: Db,
-  work: ReturnType<typeof workService>,
   wake: Wake | undefined,
   input: { ticketId: string; byAgentId: string | null; runId: string | null },
 ): Promise<string> {
@@ -41,14 +41,13 @@ export async function startMergeCheckFix(
   const who = assignee?.name ?? "its assignee";
   let moved = "";
   if (t.systemState === "backlog") {
-    try {
-      await work.updateTicket(t.id, { byAgentId: input.byAgentId ?? undefined, state: "ready", moveReason: "Marked as the fix for the merge check: moved to Ready so its assignee starts at once." });
-      moved = "moved from Backlog to Ready, ";
-    } catch (err) {
-      if (!(err instanceof WorkError)) throw err;
-      await tellCeo(`"${t.title}" is marked as the fix for the merge check but could not be moved out of Backlog: ${err.message} Fix that so ${who} can start it.`);
-      return `It is marked as the fix, but it could not be moved out of Backlog (${err.message}), so ${who} was not woken.`;
+    // Boss Man's own move (it skips the column's limit); the wake below is the start.
+    const to = await systemMoveTicket(db, { ticketId: t.id, from: ["backlog"], to: "ready", reason: "Boss Man: marked as the fix for the merge check, moved to Ready so its assignee starts at once.", now: new Date() });
+    if (!to) {
+      await tellCeo(`"${t.title}" is marked as the fix for the merge check but could not be moved out of Backlog (it changed while it was being moved). Look at it so ${who} can start it.`);
+      return `It is marked as the fix, but it could not be moved out of Backlog, so ${who} was not woken.`;
     }
+    moved = "moved from Backlog to Ready, ";
   }
   if (assignee?.paused) {
     await tellCeo(`"${t.title}" is marked as the fix for the merge check, but ${who} is paused, so nobody will start it. Give it to someone who is not paused.`);
@@ -59,4 +58,34 @@ export async function startMergeCheckFix(
   }
   await tellCeo(`"${t.title}" is marked as the fix for the merge check: ${moved}${who} was woken to start it at once. The banner on Decisions names who has it and since when once their run starts.`);
   return `It is marked as the fix, ${moved}${who} was woken to start it now and the CEO was told.`;
+}
+
+/** A start is not repeated for the same fix within this long (the assignee's wake or the CEO's note was already sent). */
+export const MERGE_FIX_RETRY_MS = 15 * 60_000;
+
+/**
+ * BOS-4386 (Brains): the sweep's own pass, so a fix created already marked, or sent back to Backlog later, is started too (no other
+ * sweep covers Backlog: R82 covers Ready, urgent idle covers In progress). A marked fix still in Backlog or Ready, assigned, open,
+ * with no live run, no open blocker and no start sent in the last 15 minutes gets the same start as the mark does. Returns how many.
+ */
+export async function startIdleMergeFixes(db: Db, wake: Wake, at: Date): Promise<number> {
+  const rows = await db
+    .select({ id: tickets.id })
+    .from(tickets)
+    .innerJoin(companies, eq(companies.id, tickets.companyId))
+    .where(and(eq(tickets.fixesMergeCheck, true), inArray(tickets.systemState, ["backlog", "ready"]), isNull(tickets.mergeCommit), eq(companies.paused, false)));
+  let started = 0;
+  for (const { id } of rows) {
+    const [t] = await db.select({ assignee: tickets.assigneeAgentId, projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, id));
+    if (!t?.assignee) continue;
+    // A live run on it is a start already; a start sent lately (the mark's own, or the last pass) holds off the next.
+    const live = await db.select({ id: runs.id }).from(runs).where(and(eq(runs.ticketId, id), isNull(runs.endedAt))).limit(1);
+    if (live.length) continue;
+    if ((await openBlockers(db, id)).length) continue;
+    const since = new Date(at.getTime() - MERGE_FIX_RETRY_MS);
+    const recent = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.ticketId, id), inArray(wakes.reason, [ASSIGNED_REASON, MERGE_FIX_MARKED_REASON]), gt(wakes.createdAt, since))).limit(1);
+    if (recent.length) continue;
+    if (await startMergeCheckFix(db, wake, { ticketId: id, byAgentId: null, runId: null })) started++;
+  }
+  return started;
 }

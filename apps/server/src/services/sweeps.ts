@@ -24,6 +24,7 @@ import { raiseDueGoalChecks } from "./goal-check.js";
 import { raiseHeldPortalCards } from "./feature-portal.js";
 import { record } from "./activity.js";
 import { agentWipHold, awaitingPlanApprovalSql, busyAgentIds, canStartNow, NEXT_UP_STALE_MS, cantMoveFor, nothingToDoFor, readWipLimits, ticketIsBlocked, wasStarted, WIP_REFUSED_REASON } from "./agent-wip.js";
+import { startIdleMergeFixes } from "./merge-check-fix.js";
 import { blockedHolds, openBlockers, ticketBlockerFinished, ticketBlockerOpenSql, WorkError } from "./ticket-links.js";
 import { checkPriority } from "./check-gate.js";
 import { getHold, holdBlocksStarts } from "./maintenance.js";
@@ -2340,6 +2341,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       // has reset, an agent that has run cleanly since, a ticket that has finished.
       const closedCards = opts.clearAlerts ? await step("close cards", () => opts.clearAlerts!(), undefined) : undefined;
       const urgentIdleResult = held ? { woken: 0 } : await step("urgent idle", () => urgentIdle(t), { woken: 0 });
+      // BOS-4386: a fix for the merge check left in Backlog or Ready with nobody on it is started, as marking it does (no other pass covers Backlog).
+      if (!held) await step("merge fix start", () => startIdleMergeFixes(db, (agentId, w) => opts.wake({ agentId, ...w, ticketId: w.ticketId ?? null } as WakeInput), t), 0);
       // BOS-3263: regular jobs whose next time has come are reopened and their assignee woken; no agent books it.
       // Before the release passes below, so a parked job whose own date has also passed is reopened by its schedule, with its reason.
       if (!held) await step("regular jobs", () => reopenDueRegularJobs(t), { reopened: 0, skipped: 0 });
