@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import { companies, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
-import { createCiStop, publishAndWait } from "../src/services/ci-publish.js";
+import { createCiStop, publishAndWait, rerunFailedJobsWith } from "../src/services/ci-publish.js";
+import type { GithubCallEvent } from "../src/services/github-calls.js";
 import { dataHealthService } from "../src/services/data-health.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
 import {
@@ -502,5 +503,41 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     );
     expect(out).toEqual({ kind: "passed" });
     expect(polls).toBe(2);
+  });
+
+  it("cooperates with BOS-4245 onCall counting: queues over-cap writes without recording aborted ones", async () => {
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 17, 0, 0));
+    const limiter = githubWriteLimiter({ defaultCap: 1, windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+    const recorded: GithubCallEvent[] = [];
+    const hosts = gitHostService({
+      writeLimiter: limiter,
+      onCall: (ev) => {
+        recorded.push(ev);
+      },
+      fetch: (async () => new Response("{}", { status: 201, headers: { "content-type": "application/json" } })) as typeof fetch,
+    });
+    const cfg: GitHostConfig = { ...CFG, companyId: "co-1", projectId: "proj-1" };
+    const target = { cfg, token: "tok", actionsToken: "ci-tok", companyId: "co-1", projectId: "proj-1" };
+
+    // First write consumes the 1/hour GIT_CI_TOKEN slot and records one BOS-4245 call.
+    expect(await rerunFailedJobsWith(hosts, target, 101)).toEqual({ ok: true });
+    expect(recorded).toEqual([{ companyId: "co-1", projectId: "proj-1", tokenName: "GIT_CI_TOKEN", kind: "rerun", result: "ok" }]);
+
+    // Second write queues; aborting it while queued must not hit GitHub or record a BOS-4245 call.
+    const ac = new AbortController();
+    const abortedP = rerunFailedJobsWith(hosts, target, 102, ac.signal);
+    const queuedP = rerunFailedJobsWith(hosts, target, 103);
+    await clock.flush();
+    expect(recorded).toHaveLength(1);
+    ac.abort();
+    expect((await abortedP).ok).toBe(false);
+    expect(recorded).toHaveLength(1);
+
+    // Advancing the hour opens the slot for the remaining queued write and records it once.
+    await clock.advanceTo(clock.now() + HOUR_MS);
+    expect(await queuedP).toEqual({ ok: true });
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1]).toEqual({ companyId: "co-1", projectId: "proj-1", tokenName: "GIT_CI_TOKEN", kind: "rerun", result: "ok" });
   });
 });

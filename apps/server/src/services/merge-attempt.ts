@@ -11,6 +11,7 @@ import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { GitHostError, type GitHostConfig } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
+import { classifyGitPushError } from "./github-calls.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -538,13 +539,26 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
   // The CI branch has done its job (BOS-1070); deleted through the write limiter so the host doesn't collect one per merge. Best effort.
-  if (ci && m.status === "merged")
+  if (ci && m.status === "merged") {
+    const tokenName = ci.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
     void unpublishCiBranch(
       deps.githubWrites,
-      { token: ci.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN", companyId: t.companyId, projectId: t.projectId },
+      { token: tokenName, companyId: t.companyId, projectId: t.projectId },
       (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
       { projectId: t.projectId, ticketId, target: defaultBranch },
-    ).catch(() => undefined);
+    )
+      .then((res) => {
+        if (res.status === "unpublished") {
+          return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/couldn't delete/i.test(msg)) {
+          return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: classifyGitPushError(msg) })).catch(() => undefined);
+        }
+      });
+  }
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
@@ -586,7 +600,7 @@ export async function mergePullRequest(this: ReviewSelf, ctx: ReviewCtx, ticketI
   const { t, repoUrl, defaultBranch, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestNumber) throw new ReviewError(409, "This ticket has no pull request.");
   if (t.systemState === "done") return { outcome: "merged", delivered: null };
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   // A hand-merge is the same merge as approval's: a branch carrying another open ticket's
   // unmerged work doesn't land here either (BOS-130).
   try {

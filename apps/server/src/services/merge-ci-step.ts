@@ -12,6 +12,7 @@ import { ciBudgetWaitWords, publishCiBranch, unpublishCiBranch } from "./github-
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
+import { classifyGitPushError } from "./github-calls.js";
 import { CHECK_AGAIN } from "./decisions.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
 import { activeCiPause, ciPauseGate, raiseCiPauseCard } from "./ci-token-pause.js";
@@ -51,7 +52,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (!deps.runners.can(runner.id, "ci-publish")) {
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: "Waiting for GitHub CI is on, but this company's runner is too old to push the merge for CI, so this merge goes ahead on Boss Man's own check only. Update the runners: Settings → Server and runner → Updates → Build and update runners." });
     } else {
-      ci = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase).catch((err: Error) => {
+      ci = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId).catch((err: Error) => {
         throw new ReviewError(409, `Waiting for GitHub CI is on, but Boss Man can't read GitHub for this project: ${err.message}`);
       });
       // BOS-2285: the gate's CI pushes email whoever's token pushes them; ask once for a second account's token.
@@ -121,7 +122,16 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
               ),
             );
             ciPushed = true;
+            if (res.status === "published" && res.hasWorkflows) {
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: "ok" })).catch(() => undefined);
+            }
             return res;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/couldn't push/i.test(msg)) {
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: classifyGitPushError(msg) })).catch(() => undefined);
+            }
+            throw err;
           } finally {
             ciBudgetWaits.delete(ticketId);
           }
@@ -182,7 +192,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (deps.isLeader && !deps.isLeader()) return;
     const because = why ? ` (${why})` : "";
     const cancel = (token: string, tokenName: "GIT_CI_TOKEN" | "GIT_TOKEN"): Promise<CancelAnswer> =>
-      deps.gitHosts!.cancelRuns(ci!.cfg, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
+      deps.gitHosts!.cancelRuns({ ...ci!.cfg, tokenName }, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
     const asked = await withActionsToken(ci!, cancel, (r) => r.still === 0, (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null));
@@ -203,15 +213,26 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         : `Stopped waiting for GitHub CI on ${sha}${because}. ${going} and no longer counts: ignore a GitHub email about ${sha}. Couldn't cancel: ${got.refused ?? "no reason given"}`;
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary });
   };
-  const dropCiBranch = () =>
-    !ciPushed
-      ? Promise.resolve()
-      : unpublishCiBranch(
-          deps.githubWrites,
-          { token: ci?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN", companyId: t.companyId, projectId: t.projectId },
-          (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
-          { projectId: t.projectId, ticketId, target: defaultBranch },
-        ).then(() => undefined, () => undefined);
+  const dropCiBranch = async () => {
+    if (!ciPushed) return;
+    const tokenName = ci?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+    try {
+      const res = await unpublishCiBranch(
+        deps.githubWrites,
+        { token: tokenName, companyId: t.companyId, projectId: t.projectId },
+        (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
+        { projectId: t.projectId, ticketId, target: defaultBranch },
+      );
+      if (res.status === "unpublished") {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/couldn't delete/i.test(msg)) {
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: classifyGitPushError(msg) })).catch(() => undefined);
+      }
+    }
+  };
   // Other tickets in this project that waited on an open CI card: CI can be read again, so start them.
   const startCiWaiters = () => {
     const held = ciCardWaiting.get(t.projectId);

@@ -136,7 +136,12 @@ export const pausedWhy = (said: string) => `${CI_PAUSED}: GitHub refused the sec
  * old fall back. With no second account's token, GIT_TOKEN is the only token and nothing here applies.
  */
 export type ActionsResult<R> = { got: R; first?: R; paused?: undefined } | { paused: { said: string }; first?: R; got?: undefined };
-export async function withActionsToken<R>(target: CiTarget, call: (token: string, tokenName: GithubTokenName) => Promise<R>, ok: (r: R) => boolean, refusal: (r: R) => ActionsRefusal | null): Promise<ActionsResult<R>> {
+export async function withActionsToken<R>(
+  target: CiTarget,
+  call: (token: string, tokenName: GithubTokenName) => Promise<R>,
+  ok: (r: R) => boolean,
+  refusal: (r: R) => ActionsRefusal | null,
+): Promise<ActionsResult<R>> {
   const ci = target.actionsToken && target.actionsToken !== target.token ? target.actionsToken : null;
   if (!ci) return { got: await call(target.token, "GIT_TOKEN") };
   const held = await target.pause?.active().catch(() => null);
@@ -163,16 +168,17 @@ const rerunRefusalOf = (r: RerunAnswer): ActionsRefusal | null => (r.ok ? null :
  * value), with GitHub's own status and message, the second account's first. BOS-4238: a paused answer (`paused: true`) says so.
  */
 export async function rerunFailedJobsWith(hosts: Required<Pick<Hosts, "rerunFailedJobs">>, target: CiTarget, runId: number, signal?: AbortSignal): Promise<RerunAnswer> {
-  const r = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs(target.cfg, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) }), (a) => a.ok, rerunRefusalOf);
+  const r = await withActionsToken(target, (token, tokenName) => hosts.rerunFailedJobs({ ...target.cfg, tokenName }, token, runId, { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) }), (a) => a.ok, rerunRefusalOf);
   return answerOf(r);
 }
 
 /** BOS-4238: re-runs a whole run with the Actions token; a host that only has the boolean `rerunRun` reports no status, so its refusals keep the old fall back. */
 export async function rerunRunWith(hosts: Pick<Hosts, "rerunRun" | "rerunRunAnswer">, target: CiTarget, runId: number, signal?: AbortSignal): Promise<RerunAnswer> {
   const ask = async (token: string, tokenName: GithubTokenName): Promise<RerunAnswer> => {
+    const cfg = { ...target.cfg, tokenName };
     const meta = { tokenName, companyId: target.companyId, projectId: target.projectId, ...(signal ? { signal } : {}) };
-    if (hosts.rerunRunAnswer) return hosts.rerunRunAnswer(target.cfg, token, runId, meta);
-    return (await hosts.rerunRun(target.cfg, token, runId, meta)) ? { ok: true } : { ok: false, why: "GitHub refused the re-run" };
+    if (hosts.rerunRunAnswer) return hosts.rerunRunAnswer(cfg, token, runId, meta);
+    return (await hosts.rerunRun(cfg, token, runId, meta)) ? { ok: true } : { ok: false, why: "GitHub refused the re-run" };
   };
   return answerOf(await withActionsToken(target, ask, (a) => a.ok, rerunRefusalOf));
 }
