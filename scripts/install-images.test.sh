@@ -485,6 +485,8 @@ p_after="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n
 # removal, so a lost runner or guard is excused only when the first install has another container of the same role (its own launcher/
 # netguard label) now. Every other container (the compose services: server, database, proxy, updater; and anything a helper move never
 # makes) must keep its id. Roles:
+# A container can vanish between the read and this inspect (the second install's removal may have just removed it); the "no such object" error is expected.
+# test-lines-ok: the hidden stderr is the expected "no such object" when a container just vanished; `lost` is the answer, not error output to surface.
 role() { docker inspect --format '{{if index .Config.Labels "boss-man.launcher"}}runner{{else if index .Config.Labels "boss-man.netguard"}}guard{{else}}service{{end}}' "$1" 2>/dev/null || echo lost; }
 # BOS-3945: helper-made roles a move may recreate (runner, guard) are excused when one of that role is back under this install's label.
 p_lost=""
