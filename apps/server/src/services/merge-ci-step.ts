@@ -13,6 +13,7 @@ import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } fro
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
 import { classifyGitPushError } from "./github-calls.js";
+import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { CHECK_AGAIN } from "./decisions.js";
 import { ensureCiIdentityCard } from "./ci-identity-card.js";
 import { activeCiPause, ciPauseGate, raiseCiPauseCard } from "./ci-token-pause.js";
@@ -124,7 +125,9 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         publish: async (commit) => {
           const scanList = await scanListWarning.forScan();
           const ciTokenName = target.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+          const repoName = target.cfg.kind === "github" ? `${target.cfg.owner}/${target.cfg.repo}` : null;
           let budgetAnnouncedAt: number | null = null;
+          if (repoName && deps.githubRateLimit) await whileActive(() => deps.githubRateLimit!.wait(repoName, { signal: stop.signal }));
           try {
             const res = await whileActive(() =>
               publishCiBranch(
@@ -162,7 +165,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (/couldn't push/i.test(msg)) {
-              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result: classifyGitPushError(msg) })).catch(() => undefined);
+              const result = classifyGitPushError(msg);
+              await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, kind: "push", result })).catch(() => undefined);
+              if (result === "rate_limited" && repoName) {
+                await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: ciTokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+              }
             }
             throw err;
           } finally {
@@ -237,7 +244,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
       deps.gitHosts!.cancelRuns({ ...target.cfg, tokenName }, token, commit, { tokenName, companyId: t.companyId, projectId: t.projectId }).catch((err: Error) => ({ cancelled: 0, still: null, refused: err.message.slice(0, 200) }));
     // BOS-2345: the second account's token first; GIT_TOKEN cancels what it left going. Cancelled counts add up.
     // BOS-4238: not when GitHub refused the second account as suspended, blocked or revoked: then nothing more is asked.
-    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined ? { status: r.status, said: r.said ?? r.refused ?? "" } : null));
+    const asked = await withActionsToken(target, cancel, (r) => r.still === 0, (r) => (r.status !== undefined || r.rateLimited ? { status: r.status, said: r.said ?? r.refused ?? "", ...(r.rateLimited ? { rateLimited: true } : {}) } : null));
     if (asked.paused) {
       const sha = commit.slice(0, 12);
       await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${sha}${because}. ${CI_PAUSED}: GitHub refused the second account's token (${asked.paused.said.slice(0, 120)}), so Boss Man didn't cancel its GitHub run and did not use your own token instead. The run goes on and no longer counts: ignore a GitHub email about ${sha}.` });
@@ -259,6 +266,8 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (!ciPushed) return;
     ciPushed = false;
     const tokenName = resolvedCi?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
+    const repoName = resolvedCi?.cfg.kind === "github" ? `${resolvedCi.cfg.owner}/${resolvedCi.cfg.repo}` : null;
+    if (repoName) await deps.githubRateLimit?.wait(repoName).catch(() => undefined);
     try {
       const res = await unpublishCiBranch(
         deps.githubWrites,
@@ -272,7 +281,11 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/couldn't delete/i.test(msg)) {
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: classifyGitPushError(msg) })).catch(() => undefined);
+        const result = classifyGitPushError(msg);
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result })).catch(() => undefined);
+        if (result === "rate_limited" && repoName) {
+          await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+        }
       }
     }
   };

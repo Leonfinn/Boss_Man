@@ -19,6 +19,7 @@ import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import type { GithubWriteLimiter } from "./github-write-limiter.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
 import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
@@ -79,6 +80,8 @@ export type ReviewDeps = {
     githubWrites?: GithubWriteLimiter;
     /** BOS-4245: records hourly GitHub call counts for runner-executed pushes and branch deletes. */
     recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
+    /** BOS-4319: per-repository rate-limit wait gate for GitHub pushes and branch deletes. */
+    githubRateLimit?: GithubRateLimitGate;
 };
 
 /**

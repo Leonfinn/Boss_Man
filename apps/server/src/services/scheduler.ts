@@ -1185,7 +1185,12 @@ export function schedulerService(
       if (holder) return `the ticket was given to ${holder}, so there was nothing to do`;
     }
     if (!w.ticketId || !PARKED_DROP_REASONS.has(w.reason) || fromOwner(w)) return null;
-    const [t] = known !== undefined ? (known ? [{ state: known.systemState, assignee: known.assigneeAgentId }] : []) : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, w.ticketId));
+    const [t] =
+      known !== undefined
+        ? known
+          ? [{ state: known.systemState, assignee: known.assigneeAgentId, stateChangedAt: known.stateChangedAt }]
+          : []
+        : await db.select({ state: tickets.systemState, assignee: tickets.assigneeAgentId, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, w.ticketId));
     if (!t) return null;
     // BOS-4201: a watchdog re-wake only makes sense while the ticket is still in an actionable working state
     // (ready, in_progress, blocked) for its assignee. Once it moves to review, watching, done or backlog, or is
@@ -1196,6 +1201,14 @@ export function schedulerService(
       if (t.assignee && t.assignee !== w.agentId) return "the ticket was given to another agent, so there was nothing to do";
       if (!t.assignee || t.state === "backlog") return "the ticket was parked or unassigned, so there was nothing to do";
       return null;
+    }
+    // BOS-4204: a check_result wake (such as an earlier pre-review CI failure bounce) queued at or before the ticket
+    // moved to review or watching is stale once the ticket is already back in review/watching; a check_result created
+    // after stateChangedAt (e.g. a check requested while in review) still runs.
+    if (w.reason === CHECK_RESULT_REASON && (t.state === "review" || t.state === "watching")) {
+      if (!t.stateChangedAt || w.createdAt.getTime() <= t.stateChangedAt.getTime()) {
+        return `the ticket is already in ${t.state}, so there was nothing to do`;
+      }
     }
     if (!t.assignee && (t.state === "backlog" || t.state === "ready")) return "the ticket was parked or unassigned, so there was nothing to do";
     if (t.assignee && t.assignee !== w.agentId && (t.state === "backlog" || t.state === "ready" || t.state === "in_progress")) return "the ticket was given to another agent, so there was nothing to do";
@@ -2510,7 +2523,7 @@ export function schedulerService(
         const parked = await parkedTicketWake(w, wt);
         if (parked) {
           await db.update(wakes).set({ status: "dropped", statusReason: parked }).where(eq(wakes.id, w.id));
-          if (w.reason === WATCHDOG_REWAKE_REASON && w.ticketId) {
+          if ((w.reason === WATCHDOG_REWAKE_REASON || w.reason === CHECK_RESULT_REASON) && w.ticketId) {
             await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped a "${w.reason}" wake (${parked}) instead of starting a run`, at: now() });
           }
           await tellNudgeSenders([w.id], parked);
@@ -2695,22 +2708,22 @@ export function schedulerService(
         // the reset, or, with no reset known, one wake per account takes the 30-minute probe.
         const usedUpSkip = new Set<string>();
         let usedUpProbe: typeof fundingSources.$inferSelect | null = null;
+        let usedUpFallback = false;
         if (agent?.fundingSourceId && !isChat && !isInfiniteModel(agent.model)) {
           const [own] = await db.select().from(fundingSources).where(eq(fundingSources.id, agent.fundingSourceId));
           const accounts = own ? await accountsFor(db, own) : [];
           const views = accounts.map((a) => ({ a, v: usedUpView(a, t, w) }));
           for (const x of views) if (x.v.state !== "free") usedUpSkip.add(x.a.id);
-          if (accounts.length && usedUpSkip.size === accounts.length) {
-            const probe = views.find((x) => x.v.state === "probe");
-            if (probe) {
-              usedUpProbe = probe.a;
-              usedUpSkip.delete(probe.a.id);
-            } else {
-              const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: typeof fundingSources.$inferSelect; until: Date; resetAt: Date; known: boolean } | null);
-              if (first) {
-                await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
-                continue;
-              }
+          // BOS-4283: probe a higher-priority account whose probe time has passed even when a later fallback is free;
+          // otherwise no run ever retries it and work sticks on the fallback until the fallback runs out too.
+          const firstAvailable = views.find((x) => x.v.state === "free" || x.v.state === "probe");
+          if (firstAvailable?.v.state === "probe") {
+            usedUpProbe = firstAvailable.a;
+          } else if (accounts.length && usedUpSkip.size === accounts.length) {
+            const first = views.reduce((m, x) => (x.v.state === "held" && (!m || x.v.until < m.until) ? { a: x.a, until: x.v.until, resetAt: x.v.resetAt, known: x.v.known } : m), null as { a: typeof fundingSources.$inferSelect; until: Date; resetAt: Date; known: boolean } | null);
+            if (first) {
+              await defer(usedUpReason(first.a.name, first.resetAt, first.known), first.until);
+              continue;
             }
           }
         }
@@ -2778,22 +2791,25 @@ export function schedulerService(
               // High-priority work that skips the hold still lands on a account with room, else the agent's own.
               const chosenId = (picked ?? accounts.find((a) => !usedUpSkip.has(a.id)) ?? source).id;
               onSource = chosenId;
+              usedUpFallback = !!picked || (!holdApplies && accounts.some((a) => !usedUpSkip.has(a.id)));
               // Only ordinary work says which account new runs use. An urgent ticket may pass a
               // threshold that holds everyone else, so it can land on a different account; letting it
               // announce would flip the notice back and forth every pass (BOS-453).
-              if (!urgentTicket?.urgent && picked) await noteActiveAccount(chosenId, pool);
+              if (!urgentTicket?.urgent && picked && !usedUpProbe) await noteActiveAccount(chosenId, pool);
             }
           }
         }
 
         // BOS-3701: the probe of a used-up account with no known reset is taken here, just before the start, so a wake
-        // another hold stops never uses it up. Exactly one wake per account wins it; the rest wait for the next one.
+        // another hold stops never uses it up. Exactly one wake per account wins it; the rest fall back to any free
+        // account (BOS-4283) or wait for the next probe when every account is unavailable.
         if (usedUpProbe) {
-          if (!(await claimProbe(db, usedUpProbe, t))) {
+          if (await claimProbe(db, usedUpProbe, t)) {
+            onSource = usedUpProbe.id;
+          } else if (!usedUpFallback) {
             await defer(usedUpReason(usedUpProbe.name, new Date(t.getTime() + PROBE_MS), false), new Date(t.getTime() + PROBE_MS));
             continue;
           }
-          onSource = usedUpProbe.id;
         }
         const launched = await launch(w, onSource, { agent: !!agent, company: passCompanies.has(w.companyId), runnerId: passRunners.get(w.companyId)?.id ?? null });
         // Past launch()'s early outs a start may have moved the ticket and stamped the agent: read them fresh from here on.

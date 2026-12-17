@@ -53,9 +53,11 @@ export function settingsLimitsRoutes(
     dockerDf?: () => Promise<DockerDf | null>;
     /** BOS-4241: the server's hourly GitHub write limiter, for the Health panel's 24-hour counts. */
     githubWrites?: GithubWriteLimiter;
+    /** Clock override for tests (used by data-health, e.g. active GitHub rate-limit waits). */
+    now?: () => Date;
   },
 ) {
-  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, githubWrites } = deps;
+  const { db, scheduler, checkQueueSvc, launch, maintenance, checks, review, runners, mainCi, checkWorkers, dockerDf, githubWrites, now } = deps;
 
   /** What each risk tier means, in the server's own words, for the help next to every risk picker (R61). */
   // With ?companyId the reviewer and sign-off come from that company's review policy.
@@ -295,7 +297,7 @@ export function settingsLimitsRoutes(
     return { ok: true };
   });
   // BOS-2380: server health for the server health box, read on demand. BOS-2919: with Docker's disk use. BOS-4241: with GitHub write counts.
-  const dataHealth = dataHealthService(db, { dockerDf, githubWrites });
+  const dataHealth = dataHealthService(db, { dockerDf, githubWrites, now });
   owner.get("/api/data-health", async () => dataHealth.read());
   // BOS-2373: each machine's last 7 days of checks (read-only; its own block).
   owner.get("/api/settings/check-workers/stats", async (req) => checkMachineStats(db, new Date(), z.object({ companyId: Uuid.optional() }).parse(req.query).companyId));

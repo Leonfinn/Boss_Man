@@ -93,6 +93,8 @@ type ServerHealthView = {
   /** BOS-4241: last 24 hours' GitHub writes per kind and token from the hourly write limiter. */
   githubWrites?: GithubWriteHealthView;
   slowQueries: { seconds: number; query: string }[];
+  /** BOS-4319: active GitHub rate-limit waits (repositories Boss Man is waiting on and until when). Absent from an older server. */
+  githubRateLimits?: { repo: string; until: string; tokenName?: string; status?: number }[];
   warnings: string[];
 };
 export type GithubWriteHealthView = {
@@ -114,7 +116,29 @@ export type GithubWriteHealthView = {
 type DiskBreakdownView = BreakdownData;
 const healthGb = (b: number | null) => (b === null ? "not available" : b < 1024 ** 3 ? `${(b / 1024 ** 2).toFixed(0)} MB` : `${(b / 1024 ** 3).toFixed(1)} GB`);
 const healthChange = (diff: number) => `${diff < 0 ? "−" : "+"}${healthGb(Math.abs(diff))}`;
+const formatUtcUntil = (iso: string) => {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC` : iso;
+};
 const DAY_MS = 86_400_000;
+
+/** BOS-4319: shows when Boss Man is waiting on a GitHub rate-limit refusal, naming each repository and until when. */
+export function GithubRateLimitLine({ limits }: { limits: ServerHealthView["githubRateLimits"] }) {
+  const rows = limits ?? [];
+  if (!rows.length) return null;
+  return (
+    <li data-testid="health-github-rate-limit" style={{ overflowWrap: "anywhere" }}>
+      <strong>Waiting on GitHub:</strong>{" "}
+      {rows.map((r, i) => (
+        <span key={`${r.repo}:${r.until}`}>
+          {i > 0 ? "; " : ""}
+          rate-limited on {r.repo}, waiting until {formatUtcUntil(r.until)}
+        </span>
+      ))}
+      . Calls to {rows.length === 1 ? "that repository" : "those repositories"} with either token wait until then.
+    </li>
+  );
+}
 
 /** BOS-2487: one row per recorded day with the change from the day before; a day that grew over 10% is marked. */
 export function DbHistory({ history }: { history: { day: string; bytes: number }[] | undefined }) {
@@ -348,6 +372,7 @@ export function ServerHealth() {
             <p key={w} className="error" role="alert">{w}</p>
           ))}
           <ul style={{ fontSize: 14, margin: 0, paddingLeft: 18, minWidth: 0 }}>
+            <GithubRateLimitLine limits={v.githubRateLimits} />
             <li data-testid="health-disk">Data disk: {v.disk ? `${healthGb(v.disk.freeBytes)} free of ${healthGb(v.disk.totalBytes)} (${v.disk.freePercent.toFixed(0)}% free)` : "not available"}<DiskHistory history={v.diskHistory} trend={v.diskTrend} /></li>
             <DiskBreakdown breakdown={v.breakdown} />
             <DockerLine docker={v.docker} />
