@@ -1629,6 +1629,29 @@ describe("scheduler", () => {
       expect(b.id).toBeTruthy();
     });
 
+    it("returns to the first account once its stored 0.99 reset time passes without a fresh quota report (BOS-4283)", async () => {
+      ctx = await setup({ agent: 5 });
+      const alpha = (await ctx.req("POST", "/api/funding-sources", { name: "Plan Alpha", kind: "subscription", provider: "anthropic", fallbackRank: 1 })).json();
+      const sec = (await ctx.req("POST", "/api/secrets", { name: "Plan Beta login", kind: "claude_oauth_token", value: "sk-ant-oat01-abcdefghijklmnop" })).json().secret.id as string;
+      const beta = (await ctx.req("POST", "/api/funding-sources", { name: "Plan Beta", kind: "subscription", provider: "anthropic", fallbackRank: 2, secretId: sec })).json();
+      await ctx.req("PATCH", `/api/agents/${ctx.ceo.id}`, { fundingSourceId: alpha.id });
+      await ctx.req("POST", "/api/quota-samples", { fundingSourceId: alpha.id, claudeMeta: meta(0.99) });
+      await ctx.req("POST", "/api/quota-samples", { fundingSourceId: beta.id, claudeMeta: meta(0.13) });
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      const firstRun = await lastRun();
+      expect(firstRun.fundingSourceId).toBe(beta.id);
+
+      // The stored reset time passes with no new quota report on Plan Alpha: the next run returns to Plan Alpha.
+      await ctx.db.update(quotaSamples).set({ resetsAt: new Date(Date.now() - 60_000) }).where(eq(quotaSamples.fundingSourceId, alpha.id));
+      await ctx.db.update(runs).set({ endedAt: new Date() }).where(eq(runs.id, firstRun.id));
+      await ctx.db.delete(wakes);
+      await ctx.req("POST", `/api/agents/${ctx.ceo.id}/wake`, { priority: 2 });
+      expect(await ctx.tick()).toMatchObject({ launched: 1 });
+      const secondRun = (await ctx.db.select().from(runs)).find((r) => r.id !== firstRun.id)!;
+      expect(secondRun.fundingSourceId).toBe(alpha.id);
+    });
+
     it("refuses a ranked account that is not a Claude subscription", async () => {
       ctx = await setup({ agent: 5 });
       const res = await ctx.req("POST", "/api/funding-sources", { name: "Plain", kind: "api_credit", provider: "anthropic", fallbackRank: 1 });
