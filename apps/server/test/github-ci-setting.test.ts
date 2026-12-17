@@ -265,6 +265,26 @@ describe("GitHub CI before review with the project's setting (BOS-4243)", () => 
     expect(await requests.reviewRefusal(s.co, s.ticket)).toBeNull();
   });
 
+  it("BOS-4319 carried over: a pre-review push waits for an active rate-limit refusal and records a new one", async () => {
+    const s = await preflight("every_merge");
+    const calls: string[] = [];
+    const recorded: Array<{ repo: string; tokenName?: string; status: number }> = [];
+    const refusal = "couldn't push: remote: HTTP 429 too many requests, retry after 30 seconds";
+    const runners = { can: () => true, request: async (_id: string, build: (requestId: string) => { phase?: string }) => {
+      const phase = build("req-1").phase;
+      calls.push(`runner:${phase}`);
+      if (phase === "prepare") return { status: "prepared", commit: "mergecommit1", tree: "mergetree1", targetSha: "mainhead1" };
+      throw new Error(phase === "publish" ? refusal : "couldn't delete: remote: HTTP 429 too many requests");
+    } };
+    const gate = { wait: async (repo: string) => (calls.push(`wait:${repo}`), 0), record: async (i: { repo: string; tokenName?: string; status: number }) => (recorded.push(i), null) };
+    const context = await preflightContext({ db: s.db, runners: runners as never, env: async () => ({ GIT_TOKEN: "made-up-token" }), githubCalls: { record: async () => undefined }, scanList: async () => null, scanListIsSet: async () => false, mergeWaitMs: 1000, githubRateLimit: gate as never })({ id: s.ticket, companyId: s.co, projectId: s.project });
+    await expect(context!.publish("mergecommit1", false)).rejects.toThrow(/429/);
+    await expect(context!.unpublish()).rejects.toThrow(/429/);
+    // Each call asks the gate first (the wait is for the repository), then runs; both refusals are recorded for that repository.
+    expect(calls).toEqual(["wait:example-org/example-repo", "runner:publish", "wait:example-org/example-repo", "runner:unpublish"]);
+    expect(recorded.map((r) => [r.repo, r.tokenName, r.status])).toEqual([["example-org/example-repo", "GIT_TOKEN", 429], ["example-org/example-repo", "GIT_TOKEN", 429]]);
+  });
+
   it("every merge: the same image change does start GitHub's run (the unedited ci-preflight tests cover the rest)", async () => {
     const s = await preflight("every_merge");
     const { checkRequestService } = await import("../src/services/check-request.js");
