@@ -424,7 +424,7 @@ export async function retryHeldBy(this: ReviewSelf, ctx: ReviewCtx, mergedId: st
     const ok = await this.startLanding(h.id, `Boss Man (the ticket it waited for, "${m.title}", has merged)`).then(() => true, () => false);
     if (!ok) continue;
     started.push(h.id);
-    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.` });
+    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.`, detail: { by: "system" } });
   }
   return started;
 }

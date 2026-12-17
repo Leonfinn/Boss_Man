@@ -35,8 +35,10 @@ export async function otherMergeControls(db: Db, companyId: string, runId: strin
   const ids = [...new Set(others.flatMap((r) => (r.agentId ? [r.agentId] : [])))];
   const names = new Map((ids.length ? await db.select({ id: agents.id, name: agents.name, role: agents.role }).from(agents).where(inArray(agents.id, ids)) : []).map((a) => [a.id, a.role === "ceo" ? "another CEO run" : a.name]));
   const lines = others.map((r) => {
-    const who = r.agentId ? (names.get(r.agentId) ?? "an agent") : "the owner";
-    const what = r.kind === "merge_retried" ? "started the merge again" : "stopped the merge attempt";
+    // A row with no agent is the owner's, unless Boss Man wrote it itself (retryHeldBy's restart once a waited-for ticket merged).
+    const system = (r.detail as { by?: unknown } | null)?.by === "system";
+    const who = r.agentId ? (names.get(r.agentId) ?? "an agent") : system ? "Boss Man" : "the owner";
+    const what = r.kind === "merge_retried" ? (system ? "started the merge again by itself (the ticket it waited for merged)" : "started the merge again") : "stopped the merge attempt";
     const ref = ticketRef(r.prefix, r.number) ?? (r.title ? `"${r.title}"` : "a ticket");
     return `- ${hhmm(r.at)} UTC ${ref}: ${who} ${what}`;
   });

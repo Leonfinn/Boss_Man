@@ -8,7 +8,7 @@ import { eq } from "drizzle-orm";
 import { openPglite, type Db } from "../src/db/client.js";
 import { activity, agents, companies, projects, reviewHolds, reviewRequests, tickets } from "../src/db/schema.js";
 import { registerDecisionTools } from "../src/mcp-decisions.js";
-import { cancelMerge, claimLanding, land, retryMerge, startLanding } from "../src/services/merge-land.js";
+import { cancelMerge, claimLanding, land, retryHeldBy, retryMerge, startLanding } from "../src/services/merge-land.js";
 import { otherMergeControls } from "../src/services/merge-control-log.js";
 import { LOCK_RETRY_ATTEMPTS, ReviewError, ReviewHeldError, setLockRetryBase } from "../src/services/review-common.js";
 import type { ReviewCtx } from "../src/services/review-ctx.js";
@@ -265,6 +265,21 @@ describe("otherMergeControls: a CEO run sees the merge-queue actions of its othe
     // Another company's actions are never listed: nothing there, so an empty answer and the tool adds nothing.
     const [otherCo] = await s.db.insert(companies).values({ name: `Co ${randomBytes(4).toString("hex")}` }).returning();
     expect(await otherMergeControls(s.db, otherCo!.id, runOne)).toBe("");
+  });
+
+  // Dougal's round-1 point 3: retryHeldBy's own restart wrote a row with no agent, which read as "the owner started the merge
+  // again". It is Boss Man's, and says why, so the CEO never thinks the owner pressed anything.
+  it("Boss Man's own restart once a waited-for ticket merged is named as Boss Man's, not the owner's", async () => {
+    const s = await setup({ approvedAndWaiting: async () => true });
+    const merged = await s.ticket("review");
+    const held = await s.ticket("review");
+    await s.db.update(tickets).set({ pullRequestNote: `Waiting: its branch also carries "${merged.title}", which has not merged yet.\n${JSON.stringify([merged.title])}` }).where(eq(tickets.id, held.id));
+    s.self.startLanding = async () => ({ state: "running", startedAt: "now", command: null, startedBy: "Boss Man" });
+    expect(await retryHeldBy.call(s.self, s.ctx, merged.id)).toEqual([held.id]);
+    const lines = (await otherMergeControls(s.db, s.co.id, randomUUID())).split("\n").slice(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^- \d\d:\d\d UTC T-2: Boss Man started the merge again by itself \(the ticket it waited for merged\)$/);
+    expect(lines[0]).not.toMatch(/owner/);
   });
 });
 

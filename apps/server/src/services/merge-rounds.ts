@@ -293,7 +293,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const [r] = await db.select({ fix: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
     return !!r?.fix;
   };
-  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
+  const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date }; notMine?: () => boolean }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
     for (const command of queuedChecks) {
       {
@@ -343,6 +343,14 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
           // Handed over during the pause: stop before the left-review cancel, restack or retarget below act on the leader's job.
           if (deps.isLeader && !deps.isLeader()) return { status: "handed_over" };
+          // BOS-4336 (Dougal's round-1 point 2): a merge-train landing whose place a newer attempt holds, or that lost it, ends
+          // its round now, not when the job ends 30-50 min later (retry_merge said "already being checked" all that time). The
+          // job is left running: a newer attempt on the same tree reuses it. The caller's own-place check gives the reason. No
+          // read here: notMine is the train's in-memory record, so this costs nothing while the landing holds its place.
+          if (o.notMine?.()) {
+            await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge attempt no longer holds its place in the merge queue" });
+            return { status: "left_review" };
+          }
           const [row] = await db.select().from(checkJobs).where(eq(checkJobs.id, cur.id));
           if (!row) {
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the check job disappeared from the queue" });
@@ -1080,14 +1088,23 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             runRound(ref, {
               // Only the head refreshes on a moved main (BOS-1344): the others are built on the member ahead, not on main.
               // With CI gating retargetOn is off: GitHub runs on this commit.
-              refresh: async () => train.isHead(ticketId) && (!side || side.end() === "ok") && (await retargetOn()),
-              stale: () => train.stale(ticketId),
+              refresh: async () => !notMine() && train.isHead(ticketId) && (!side || side.end() === "ok") && (await retargetOn()),
+              stale: () => (notMine() ? null : train.stale(ticketId)),
               // BOS-3983: a fix already seated (the head, or behind members built on the broken main) claims the train when
               // main turns red while its check waits or runs, so nobody new is seated meanwhile.
-              poll: claimFix,
+              // BOS-4336: these callbacks act on the train by ticket, so a landing whose place a newer attempt holds makes none
+              // of them: it would claim, retarget or mark the newer attempt's member.
+              poll: async () => {
+                if (!notMine()) await claimFix();
+              },
               // Only the head retargets, and its refresh prepares on main.
-              onRetarget: (f) => train.retargeted(ticketId, { base: f.targetSha, commit: f.commit, tree: f.tree, onMain: true }),
-              onStarted: (c) => train.checkStarted(ticketId, c),
+              onRetarget: (f) => {
+                if (!notMine()) train.retargeted(ticketId, { base: f.targetSha, commit: f.commit, tree: f.tree, onMain: true });
+              },
+              onStarted: (c) => {
+                if (!notMine()) train.checkStarted(ticketId, c);
+              },
+              notMine,
               train: seatOf,
               leftReview,
               ...(side ? { stop: ownStop } : {}),
@@ -1185,6 +1202,12 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           }
           haltWhy = "the merge attempt ended";
           await heldBeforePush();
+          // BOS-4336: heldBeforePush reads the database, so the place is read again after it: a newer attempt that took it over
+          // meanwhile pushes its own commit; this one pushes nothing.
+          {
+            const stop = notMine() ? await goneOrCi() : null;
+            if (stop) return stop;
+          }
           await touch();
           // BOS-3192: a network fault on the push is retried in place: same commit, same expectBase. A push that reached main
           // while its answer was lost then reads main_moved below (BOS-1604's path, as land()'s retry did).
