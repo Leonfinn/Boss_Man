@@ -1239,13 +1239,16 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
         const MERGE3 = "6".repeat(40);
         const TREE3 = "7".repeat(40);
         it("three pushes in a row (main moved twice) never delete the branch: two publishes over it, then one merge", async () => {
+          let prepares = 0;
           const c = (ctx = await setup({
             features: REFRESH,
-            prepares: [
-              { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN },
-              { status: "prepared", commit: MERGE2, tree: TREE2, targetSha: NEW_MAIN, carry: refused },
-              { status: "prepared", commit: MERGE3, tree: TREE3, targetSha: NEW_MAIN, carry: refused },
-            ],
+            // After the newest merge is reached, later refresh polls get the same tree so a slow poll cannot move the job again.
+            prepare: () => {
+              prepares++;
+              if (prepares === 1) return { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN };
+              if (prepares === 2) return { status: "prepared", commit: MERGE2, tree: TREE2, targetSha: NEW_MAIN, carry: refused };
+              return { status: "prepared", commit: MERGE3, tree: TREE3, targetSha: NEW_MAIN, carry: refused };
+            },
             finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE3, tree: TREE3, ms: 0 } }],
             // BOS-4239: nothing is pushed until the check starts, so the job waits while main moves; the test ends it by hand.
             takes: false,
@@ -1261,9 +1264,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           // started and only that one was ever pushed; the one push, the merge that follows and its finish never delete the
           // branch. The branch from the two refreshes that were replaced was never created, so there is no create/delete pair.
           const phases = mergeCmds(c).map((m) => m.phase ?? "");
-          expect(phases.filter((p) => p === "publish")).toHaveLength(1);
+          expect(phases.filter((p) => p === "prepare").length).toBeGreaterThanOrEqual(3);
+          expect(phases.filter((p) => p !== "prepare")).toEqual(["publish", "finish"]);
           expect(phases).not.toContain("unpublish");
-          expect(c.merges()).toEqual(["prepare", "prepare", "prepare", "publish", "finish"]);
         });
 
         it("a red CI goes back and leaves the branch in place (no delete), ready for the next push to move it", async () => {

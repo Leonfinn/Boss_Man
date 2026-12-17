@@ -9,9 +9,8 @@ import { checkFailureFacts, fullLogPointer, deepChecks, renderTemplate, RISK_TIE
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { GitHostError, type GitHostConfig } from "./git-hosts.js";
+import { GitHostError } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
-import { classifyGitPushError } from "./github-calls.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -541,7 +540,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // and the merge gate together, at most once every 10 minutes) removes it; before, each merged ticket deleted its own at
   // once, so five merges cost five separate delete requests (and the branch was gone for any rebuild). The pass is asked for
   // now, so it runs as soon as its window opens. Best effort: the minute sweep runs it too. Its deletes are recorded by
-  // git-hosts.deleteCiBranch (BOS-4245) from the project's target config.
+  // git-hosts.deleteCiBranch (BOS-4245) from the project's target config. BOS-4325: the switch is not read here because no
+  // branch-delete push is sent at merge at all; a leftover branch pushed while the box was on goes in the throttled pass.
   if (ci && m.status === "merged") void this.ciBranchPass()?.catch(() => undefined);
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {

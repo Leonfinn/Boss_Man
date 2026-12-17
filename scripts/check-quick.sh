@@ -114,6 +114,11 @@ step() { # step <label> <command...>
     wait "$pid" || rc=$?
     out="$(cat "$f")"; rm -f "$f"
   fi
+  # BOS-4296: a vitest step says how many test files it ran, in its own line just before PASS/FAIL (the runner's stage record
+  # reads it into check_jobs, so a slower check shows whether it ran more files or slower ones). The count is vitest's own
+  # "Test Files  N passed | M failed (T)" total T; a step that ran no vitest prints no line.
+  n="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^ *Test Files ' | tail -n 1 | sed -n 's/.*(\([0-9][0-9]*\))[[:space:]]*$/\1/p')" || n=""
+  [ -z "$n" ] || echo "check-quick: test files $n"
   if [ "$rc" -eq 0 ]; then echo "PASS  $label"; else echo "FAIL  $label (exit $rc)"; printf '%s\n' "$out" | tail -n 40 | sed 's/^/      /'; failed=1; fi
 }
 has() { grep -Eq "$1" <<<"$changed"; }
