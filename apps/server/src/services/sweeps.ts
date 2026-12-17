@@ -282,6 +282,24 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         ? (await db.select({ id: tickets.checksTicketId }).from(tickets).where(and(inArray(tickets.checksTicketId, ticketIds), ne(tickets.systemState, "done")))).flatMap((r) => (r.id ? [r.id] : []))
         : [],
     );
+    // BOS-4275: a blocker in review that already waits on an open merge card or the owner's sign-off card is held on
+    // purpose, not stalled: chasing it would only wake its assignee, who cannot retry or unblock the merge.
+    const mergeOrSignoffCard = new Set(
+      ticketIds.length
+        ? (
+            await db
+              .select({ ticketId: sql<string>`${decisions.context}->>'ticketId'` })
+              .from(decisions)
+              .where(
+                and(
+                  eq(decisions.status, "open"),
+                  inArray(sql`${decisions.context}->>'type'`, ["check_stuck", "risk_review"]),
+                  inArray(sql`${decisions.context}->>'ticketId'`, ticketIds),
+                ),
+              )
+          ).flatMap((r) => (r.ticketId ? [r.ticketId] : []))
+        : [],
+    );
 
     // A ticket counts as active if it moved recently or an agent is reporting on it.
     const runActivity = new Map(
@@ -299,6 +317,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       if (dep.blockerTicketId) {
         const b = blockers.get(dep.blockerTicketId);
         if (!b || b.t.systemState === "done") continue;
+        // BOS-4275: a blocker in review with an open merge card or owner sign-off card is waiting on that, not stalled.
+        if (b.t.systemState === "review" && mergeOrSignoffCard.has(b.t.id)) continue;
         // BOS-3862: an after-merge check waits by design on the build ticket it checks, until that merges. The build's own waits-on chain is still watched.
         if (blocked.checksTicketId === b.t.id && !b.t.mergeCommit) continue;
         // BOS-4056: merged and watching its own after-merge work is activity, not a stall: free the link instead of flagging it.
