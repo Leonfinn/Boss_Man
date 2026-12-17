@@ -112,6 +112,16 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 17 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Runner memory: if a check worker is set up to take your checks, your runner is now still given memory for checks. Before, Boss Man left that memory out, but the runner still takes checks beside the worker, so it could be sized too small and agent runs were stopped when it ran out of memory. This takes effect after you update the runners.
+- Merge queue: when several approved tickets wait for GitHub CI together, Boss Man now sends one copy to GitHub for the whole batch instead of one for each ticket, and none for a copy it is about to replace, so GitHub runs fewer checks. On the **Merges** tab, a ticket in the batch says it is waiting for GitHub CI on another ticket's run, "which includes this change".
+- Merge queue: unticking **Wait for GitHub CI before merging** (Settings → Server and runner → Limits and checks) now takes effect straight away, with no restart. Merges already in the merge queue stop sending copies to GitHub and stop waiting for GitHub CI, and land on Boss Man's own check. Before, merges that had already started kept waiting for GitHub.
+- Second GitHub account: the setup card and the help for **Merge gate token (second account)** on Settings → Secrets now say what GitHub's Terms ask of a machine account. You create it yourself, give it an email address you read, use it only for automated tasks and keep to one. The card also asks you to say in the account's profile what it is for and who runs it.
+- TrueNAS install guide: the commands that give the feedback portal its own port now work as pasted. You set the NAS's address once, as `NAS_IP`, instead of replacing `<nas-ip>` in each line.
+
 ## 16 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
