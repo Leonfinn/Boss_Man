@@ -15,7 +15,8 @@ import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
-import { fixFirstReason } from "./fix-first.js";
+import { ciRedFix, fixFirstReason } from "./fix-first.js";
+import { mainCiFailures } from "./main-ci.js";
 import { mergeHolds } from "./review-holds.js";
 import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
@@ -253,7 +254,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    */
   const fixesRedMain = async (): Promise<boolean> => {
     const [r] = await db.select({ fix: tickets.fixesMergeCheck, s: projects.mainState }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(eq(tickets.id, ticketId));
-    return !!r?.fix && r.s === "red";
+    if (!r) return false;
+    if (r.s === "red") return r.fix;
+    // BOS-4326: main red on GitHub only (the gate's check of main passed): the ticket for main's failing GitHub CI, or a marked
+    // one, is its fix too. 16 Dec: BOS-4303 was restacked three times behind tickets failing on the test it fixed.
+    return !!ciRedFix({ id: ticketId, fixesMergeCheck: r.fix }, await mainCiFailures(db, t.projectId));
   };
   /** The ticket's fixesMergeCheck mark as it is now (false when it can't be read). */
   const markedFix = async (): Promise<boolean> => {
