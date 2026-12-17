@@ -875,7 +875,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
   });
 
   describe("with the server check queue (DR-003)", () => {
-    const serverMode = (c: Awaited<ReturnType<typeof setup>>) => c.db.insert(settings).values({ key: "check_queue_mode", value: "server" });
+    // Main's setup now pre-seeds this row, so it is an upsert (as the later block's own helper already is).
+    const serverMode = (c: Awaited<ReturnType<typeof setup>>) => c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoUpdate({ target: settings.key, set: { value: "server" } });
     // Plays the dispatcher: ends the next open merge job with the given state.
     const finishJob = async (c: Awaited<ReturnType<typeof setup>>, patch: Record<string, unknown>) => {
       for (let i = 0; i < 100; i++) {
@@ -1242,6 +1243,8 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
               { status: "prepared", commit: MERGE3, tree: TREE3, targetSha: NEW_MAIN, carry: refused },
             ],
             finishes: [{ status: "merged", commit: FINAL, checked: { sha: MERGE3, tree: TREE3, ms: 0 } }],
+            // BOS-4239: nothing is pushed until the check starts, so the job waits while main moves; the test ends it by hand.
+            takes: false,
           }));
           await serverMode(c);
           c.gh.state.ci = (sha) => (sha === MERGE3 ? green() : running());
@@ -1250,11 +1253,13 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           await vi.waitFor(async () => expect((await jobs(c))[0]).toMatchObject({ commit: MERGE3 }), { timeout: 5_000 });
           await finishJob(c, { state: "passed", exitCode: 0 });
           expect((await res).json()).toMatchObject({ outcome: "merged" });
-          // Three pushes over the one branch, no delete between them, and no delete after the merge either (the sweep's).
+          // BOS-4239 + BOS-4242 together: main moved twice while the check waited, so the job took the newest merge before it
+          // started and only that one was ever pushed; the one push, the merge that follows and its finish never delete the
+          // branch. The branch from the two refreshes that were replaced was never created, so there is no create/delete pair.
           const phases = mergeCmds(c).map((m) => m.phase ?? "");
-          expect(phases.filter((p) => p === "publish")).toHaveLength(3);
+          expect(phases.filter((p) => p === "publish")).toHaveLength(1);
           expect(phases).not.toContain("unpublish");
-          expect(c.merges()).toEqual(["prepare", "publish", "prepare", "publish", "prepare", "publish", "finish"]);
+          expect(c.merges()).toEqual(["prepare", "prepare", "prepare", "publish", "finish"]);
         });
 
         it("a red CI goes back and leaves the branch in place (no delete), ready for the next push to move it", async () => {
