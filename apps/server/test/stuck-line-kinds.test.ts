@@ -744,6 +744,21 @@ describe("passed-not-landed: a seat whose check and CI passed and which has not 
     expect(cards[0]!.question).toContain('"Waiting change" passed its merge check at 13:47 UTC and GitHub CI at 13:29 UTC, the merge check ahead of it ended at 14:08 UTC, and has not landed');
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
   });
+
+  it("BOS-4202: a passed-not-landed row is excused after a restart while a seat ahead still waits on GitHub CI", async () => {
+    clock = at(13, 48);
+    const head = await ctx.ticket("Head change");
+    const back = await passedSeat("Waiting behind CI");
+    await ledgerWithSeats([head, back]).pass(); // starts a passed-not-landed row for the back seat, storing `head` ahead of it
+    const [row] = await ctx.db.select().from(expectations).where(and(eq(expectations.kind, "passed-not-landed"), eq(expectations.subject, back.id)));
+    expect(row!.subjectRef).toMatchObject({ ahead: [head.id] });
+    ctx.advance(1); // 13:49: the seat ahead starts its GitHub CI wait.
+    await event(head, clock, { event: "ci_wait_started", commit: "e".repeat(40) });
+    await ctx.restart(); // the train's memory is empty; only the stored row and the seat ahead's open wait remain.
+    ctx.advance(9); // 13:58, past the row's 10-minute deadline (13:57).
+    await ledgerWithSeats([]).pass();
+    expect(await ctx.faultCards("passed-not-landed")).toHaveLength(0);
+  });
 });
 
 // BOS-3674: 5 Dec 15:46. BOS-3635 and BOS-3653 had passed their checks (and GitHub CI) and waited 18 minutes to land behind the front
@@ -946,6 +961,29 @@ describe("seat-no-check: a back seat whose own check/CI ended while a seat ahead
     ctx.advance(1);
     await ledger.pass();
     expect((await ctx.faultCards("seat-no-check")).filter((c) => (c.context as { fault: { key: string } }).fault.key === `seat-no-check:${back.id}`)).toHaveLength(1);
+  });
+
+  it("a stale closed row's stored ahead list does not excuse the head seat: the live seat order decides", async () => {
+    const other = await ctx.ticket("Other change");
+    const seat = await ctx.ticket("Seated change");
+    // 14:00: both seats idle, so the back seat's row is started with `other` stored ahead of it.
+    await ledgerWithSeats([other, seat]).pass();
+    ctx.advance(3); // 14:03: both clocks are due and raise cards.
+    await ledgerWithSeats([other, seat]).pass();
+    const cards = await ctx.faultCards("seat-no-check");
+    expect(cards).toHaveLength(2);
+    for (const c of cards) await ctx.db.update(decisions).set({ status: "answered", answer: "Not a fault", answeredAt: clock }).where(eq(decisions.id, c.id));
+    expect((await rows()).filter((r) => r.subject === seat.id)[0]!.subjectRef).toMatchObject({ ahead: [other.id] });
+    // `other` now works in another attempt (not seated) while `seat` is at the head of the train. The closed row's stale
+    // ahead list must not keep suppressing the head seat's alarm.
+    await ctx.job(other.id, { state: "running", startedAt: clock });
+    ctx.advance(1); // 14:04: a fresh row starts for the head seat, with nothing ahead.
+    await ledgerWithSeats([seat]).pass();
+    expect((await rows()).filter((r) => r.subject === seat.id)).toHaveLength(2);
+    ctx.advance(3); // 14:07, past the fresh row's 3-minute deadline.
+    await ledgerWithSeats([seat]).pass();
+    const open = (await ctx.faultCards("seat-no-check")).filter((c) => c.status === "open" && (c.context as { fault: { key: string } }).fault.key === `seat-no-check:${seat.id}`);
+    expect(open).toHaveLength(1);
   });
 });
 

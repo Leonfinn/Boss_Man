@@ -3,7 +3,7 @@
  * queue for `queue-growing`. The write is idempotent (the unique index on kind, subject and start), so a crash between an
  * event and the next pass loses nothing, and a restart or a takeover keeps every clock: the row, not this function, holds it.
  */
-import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { checkJobs, companies, decisions, expectations, projects, settings, tickets } from "../db/schema.js";
 import { QUICK_CEILING_MIN } from "./check-queue.js";
@@ -40,12 +40,6 @@ export async function trainSeatList(db: Db): Promise<TrainSeat[]> {
 
 /** Stored floor: the last moment a pause (an update hold, a red main) was on for a project. A pause never counts toward no-landing. */
 export const PAUSE_FLOOR_KEY = (projectId: string) => `line_pause_floor:${projectId}`;
-
-/** BOS-3990: the seats ahead stored on a seat-no-check row's ref (an empty array when the row predates this), or null when absent. */
-function storedAhead(ref: unknown): string[] | null {
-  const ahead = (ref as { ahead?: unknown } | undefined)?.ahead;
-  return Array.isArray(ahead) ? (ahead as string[]) : null;
-}
 
 /** An episode of this kind and subject is already open: a row not yet checked, or one whose fault card is still open. */
 async function openEpisode(db: Db, companyId: string, kind: LineKind, subject: string): Promise<boolean> {
@@ -89,13 +83,12 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     if (hasCheck || (await openCiWaitSince(db, s.ticketId, t)) || (await passedCheckWaitingToLand(db, s.ticketId, s.projectId))) continue;
     // BOS-3990: a seat whose own check or GitHub CI ended while a seat ahead still waits on GitHub CI or still runs its check
     // waits for attribution or its turn, not a seat with no check (8 Dec: a back seat's GitHub run failed while the seat ahead's
-    // own run was still going). The clock applies again once no seat ahead is running or waiting. The list of seats ahead comes
-    // from the row started for this seat when the train's order was last seen (it is written below); a row without one reads
-    // the order now, so a first pass after a restart still excuses it, and the row this pass writes keeps it for later.
+    // own run was still going). The clock applies again once no seat ahead is running or waiting. The seats ahead are taken from
+    // the live order now (a previously closed fault row's stored `ahead` list is stale and never consulted), and the rows this
+    // pass starts store the same list so a later pass or a restart can still judge the same seats from stored facts.
     const order = seatsInOrder[s.projectId] ?? [];
-    const [openRow] = await db.select({ subjectRef: expectations.subjectRef }).from(expectations).where(and(eq(expectations.kind, "seat-no-check"), eq(expectations.subject, s.ticketId), isNull(expectations.metAt))).orderBy(desc(expectations.startedAt)).limit(1);
     const index = order.indexOf(s.ticketId);
-    const ahead = storedAhead(openRow?.subjectRef) ?? (index > 0 ? order.slice(0, index) : []);
+    const ahead = index > 0 ? order.slice(0, index) : [];
     if (await seatAheadStillWorking(db, ahead, t)) continue;
     // BOS-3676: a seat whose check passed (and whose CI passed or was not needed) is not a seat with no check: it waits to land,
     // and gets its own kind. Its clock starts at the later of its last pass and the end of the project's last merge check, so a
@@ -107,7 +100,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
       if (await openEpisode(db, s.companyId, "passed-not-landed", s.ticketId)) continue;
       const [had] = await db.select({ id: expectations.id }).from(expectations).where(and(eq(expectations.kind, "passed-not-landed"), eq(expectations.subject, s.ticketId), eq(expectations.startedAt, landingDue))).limit(1);
       if (!had) {
-        await api.start({ companyId: s.companyId, kind: "passed-not-landed", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId }, startedAt: landingDue });
+        await api.start({ companyId: s.companyId, kind: "passed-not-landed", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId, ahead }, startedAt: landingDue });
         started++;
         continue;
       }
@@ -115,8 +108,7 @@ export async function lineReconcile(db: Db, t: Date, api: LineApi, deps: LineDep
     if (await openEpisode(db, s.companyId, "seat-no-check", s.ticketId)) continue;
     // BOS-3990: store the seats ahead on the row itself, so a later pass (even after a restart, when the train is empty) reads
     // the same order this pass judged against, and judges only the seats' own stored facts again.
-    const aheadNow = index > 0 ? order.slice(0, index) : [];
-    await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId, ahead: aheadNow }, startedAt: t });
+    await api.start({ companyId: s.companyId, kind: "seat-no-check", subject: s.ticketId, ref: { ticketId: s.ticketId, projectId: s.projectId, ahead }, startedAt: t });
     started++;
   }
 

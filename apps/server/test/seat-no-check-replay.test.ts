@@ -21,7 +21,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, decisions, expectations, tickets } from "../src/db/schema.js";
+import { agents, checkJobs, decisions, tickets } from "../src/db/schema.js";
 import { record } from "../src/services/activity.js";
 import { MERGE_LINE_KIND, openCiWaitSince, seatAheadStillWorking } from "../src/services/merge-line.js";
 import { stuckLedger } from "../src/services/stuck-ledger.js";
@@ -204,10 +204,6 @@ describe("24h live merge-line replay through seat-no-check (BOS-3990, BOS-3955)"
   it("raises no seat-no-check card for a seat while a seat ahead still runs its check or waits on GitHub CI", async () => {
     const out = await replay();
     const seq = (letter: string) => out.ticketByLetter.get(letter)!;
-    if (process.env.SEAT_REPLAY_DEBUG) {
-      const rows = await ctx.db.select().from(expectations).where(eq(expectations.kind, "seat-no-check"));
-      console.error("SEAT_REPLAY_DEBUG", JSON.stringify({ cards: [...out.cardsByTime], rows: rows.map((r) => ({ subject: r.subject, startedAt: r.startedAt, metAt: r.metAt })) }));
-    }
     // The live rows really are a load window: 5+ merge checks wait at once.
     expect(Math.max(...DEC7_JOBS.filter(([, s]) => s !== null).map(([q]) => DEC7_JOBS.filter(([qq, s, f]) => qq <= q && q < (s ?? f ?? Infinity)).length))).toBeGreaterThanOrEqual(5);
     // The check line is untouched by the replay: only the jobs the rows' check_queued events name exist.

@@ -291,6 +291,12 @@ export const LINE_RULES: Record<LineKind, ExpectRule> = {
       // BOS-3674: a check ahead started after this row and is still working: the seat waits its turn. The reconcile starts a new
       // row clocked from that check's end.
       if (await passedCheckWaitingToLand(db, t.id, t.projectId)) return "it waits to land behind a running check";
+      // BOS-3990 / BOS-4202: a seat ahead still waiting on GitHub CI or still running/queued its check is why this seat's own
+      // check and GitHub CI ended with no new one: it waits for attribution or its turn. The seats ahead were stored on this row
+      // when its clock started, so a restart keeps them. A row written before BOS-3990 carries no `ahead` list; it falls through
+      // to the fault exactly as it did before this change.
+      const ahead = (row.subjectRef as { ahead?: unknown } | undefined)?.ahead;
+      if (Array.isArray(ahead) && ahead.length && (await seatAheadStillWorking(db, ahead as string[], now))) return "it waits for a seat ahead that still runs its check or waits on GitHub CI";
       // A row the line writes after the pass (a restack, an attempt) means the seat moved on; the pass's own rows do not.
       const [moved] = await db
         .select({ id: activity.id })
