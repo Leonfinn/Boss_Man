@@ -264,8 +264,16 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   };
 };
 
-export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void } = {}) {
+/** BOS-4372: how long a display poll keeps GitHub's "no such branch" before asking again. A merge copy (bossman-ci/) is pushed by Boss Man itself, so its answer is kept for less. */
+export const MISSING_BRANCH_MS = 30 * 60_000;
+export const MISSING_CI_BRANCH_MS = 2 * 60_000;
+const MISSING_BRANCHES_MAX = 500;
+
+export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void; now?: () => number } = {}) {
   const http = opts.fetch ?? fetch;
+  const now = opts.now ?? Date.now;
+  // shortcut: branches GitHub answered "not found" for, with when to ask again; safe to lose on restart (the next poll asks once more), at most MISSING_BRANCHES_MAX entries.
+  const missingBranches = new Map<string, number>();
 
   const authHeaders = (cfg: GitHostConfig, token: string): Record<string, string> =>
     cfg.kind === "github"
@@ -808,11 +816,28 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /** The commit a branch points at: GitHub calls it commit.sha, Gitea commit.id. */
-    async branchHead(cfg: GitHostConfig, token: string, branch: string): Promise<string> {
-      const res = await call(cfg, token, "GET", `/branches/${branch.split("/").map(encodeURIComponent).join("/")}`);
+    async branchHead(cfg: GitHostConfig, token: string, branch: string, opts: { rememberMissing?: boolean } = {}): Promise<string> {
+      // BOS-4372: a poll for display (the board, a ticket page, `tickets read`) asks about a branch Boss Man never pushed on
+      // every pass. GitHub's answer ("no such branch", 404) is the same each time until someone pushes, so it is asked once
+      // and the answer kept for MISSING_BRANCH_MS. Only a display poll passes rememberMissing: a merge decision always asks.
+      const key = `${cfg.apiBase}|${cfg.owner}/${cfg.repo}|${branch}`;
+      if (opts.rememberMissing) {
+        const until = missingBranches.get(key);
+        if (until !== undefined && until > now()) throw new GitHostError(404, `Couldn't read branch ${branch}: Not Found (GitHub said so a moment ago, so it was not asked again yet)`);
+        missingBranches.delete(key);
+      }
+      // A 404 is the host's answer to "is there such a branch", not a refusal of the token: it is not counted as refused.
+      const res = await call(cfg, token, "GET", `/branches/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { okStatuses: [404] });
       const c = res.json && !Array.isArray(res.json) ? (res.json.commit as Record<string, unknown> | undefined) : undefined;
       const sha = c?.sha ?? c?.id;
-      if (!res.ok || typeof sha !== "string" || !sha) throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || typeof sha !== "string" || !sha) {
+        if (opts.rememberMissing && res.status === 404) {
+          missingBranches.set(key, now() + (branch.startsWith(CI_BRANCH_PREFIX) ? MISSING_CI_BRANCH_MS : MISSING_BRANCH_MS));
+          // Bounded: past MISSING_BRANCHES_MAX the oldest answer goes (a Map keeps insertion order).
+          if (missingBranches.size > MISSING_BRANCHES_MAX) missingBranches.delete(missingBranches.keys().next().value as string);
+        }
+        throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`);
+      }
       return sha;
     },
 
