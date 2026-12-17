@@ -4,7 +4,7 @@
 // service as `this` (so calls to other methods go through the assembled object, where tests spy on them) and the shared
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, ne, sql } from "drizzle-orm";
-import { deepChecks, fullCheckAtGate, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
+import { deepChecks, fullCheckAtGateOn, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
 import { agents, projects, runners, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
@@ -129,8 +129,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     throw err;
   }
-  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi } = ctx;
-  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGate(githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
+  const { t, defaultBranch, verifyCommand, deepVerifyCommand, repoUrl, githubCi, gitHost } = ctx;
+  const command = repoUrl ? ([verifyCommand, deepChecks(t.risk) || fullCheckAtGateOn(gitHost, githubCi) ? deepVerifyCommand : null].filter(Boolean) as string[]).join(" && ") || null : null;
   const running: LandingStatus = { state: "running", startedAt, command, startedBy: reviewer };
   landings.set(ticketId, running);
   void (async () => {
