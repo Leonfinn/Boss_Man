@@ -37,7 +37,7 @@ import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, plan
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieChecks, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
-import { CARD_CITE_REFUSAL, hostFactRefusal, namesOutsideService, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
+import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
 import { addTicketDependency, blockedHolds, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
 import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
@@ -899,7 +899,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
             const none = noCriteriaOutsideServiceRefusal(own, withCriteria.criteria);
             if (none) return fail(none);
           }
-          if (withCriteria.criteria.some((c) => namesOutsideService(criterionText(c)))) {
+          if (withCriteria.criteria.some((c) => asksOutsideServiceResult(criterionText(c)))) {
             const shots = await db.select({ id: ticketImages.id, createdAt: ticketImages.createdAt }).from(ticketImages).where(eq(ticketImages.ticketId, ticketId));
             const since = live?.liveAt ?? live?.liveMarkedAt ?? live?.mergedAt ?? own?.createdAt ?? null;
             const refusal = outsideServiceEvidenceRefusal(withCriteria.criteria, shots, since, reported ?? "", ownSiteHosts(own?.title, own?.body, withCriteria.criteria.map(criterionText).join("\n")));
