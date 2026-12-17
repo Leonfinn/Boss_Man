@@ -11,7 +11,7 @@
 # Typecheck and vitest are heavy (1-1.5 GB, up to an hour), so they run only while holding the merge gate's one-slot check lock
 # (scripts/check-all.sh does the waiting and prints "waiting for a free check slot (place N ...)"); the gate keeps priority.
 # BOSSMAN_FULL_CHECK_NEXT (set by the merge gate when check-all.sh runs next): only the merge check, migration lint and script tests run.
-# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead.
+# Never skipped in a merge-gate run (BOSSMAN_MERGE_CHECK set without BOSSMAN_PRE_REVIEW_CHECK, BOS-2977). A broad related-test list (over CHECK_QUICK_BROAD_FILES files, default 15, app.ts/main.ts/mcp.ts, or reaching over CHECK_QUICK_BROAD_TESTS tests through imports, default 100, BOS-3145) is skipped unless CHECK_QUICK_FORCE_RELATED=1; its nearest tests (at most CHECK_QUICK_NEAR_MAX, default 30) run instead. Queued pre-review checks (BOSSMAN_PRE_REVIEW_CHECK=1) also skip the blanket apps/web whole-repo browser sweep (BOS-4207) while still running non-browser whole-repo tests and any branch/selected browser tests after building apps/web; the merge gate and GitHub CI run the full browser suite.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 base="${BASE:-origin/main}"
@@ -183,6 +183,10 @@ whole_repo_relread='(readFileSync|readdirSync|readFile|readdir|statSync|existsSy
 whole_repo_locate="import\\.meta\\.(url|dirname)|__dirname|process\\.cwd\\(\\)|$whole_repo_relread"
 whole_repo_browser='real-page|playwright|chromium'
 whole_repo_on() { [ -n "${BOSSMAN_MERGE_CHECK:-}" ] || [ -n "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
+# BOS-4207: queued pre-review checks set both BOSSMAN_MERGE_CHECK=1 and BOSSMAN_PRE_REVIEW_CHECK=1 (BOS-2977).
+# Skip the blanket apps/web browser sweep on pre-review checks (unless CHECK_QUICK_WHOLE_REPO=1); real merge-gate
+# checks and GitHub CI still run the full browser suite.
+pre_review_skip_browser() { [ -n "${BOSSMAN_PRE_REVIEW_CHECK:-}" ] && [ -z "${CHECK_QUICK_WHOLE_REPO:-}" ]; }
 # BOS-1789: a whole-repo test also reads files of another package (the server's owner-control-list.test.ts reads apps/web, the
 # runner tests read apps/runner/Dockerfile). Which packages a test reads is taken from the package paths its text names (and its
 # helpers' text): "apps/web", "packages/shared", or the relative form "../../web/src". The gate then runs such a test when the
@@ -608,6 +612,19 @@ kept="" left_out=0
 if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
   # Runs inside the check slot (started by check-all.sh below): exits non-zero when a step failed, with no summary line.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
+  web_built_in_heavy=0
+  # BOS-4207: build apps/web once before any browser test runs (related, near, removed-string or whole-repo) so it never
+  # skips when apps/web/dist is missing, and mark the temp file so the outer run does not build apps/web a second time.
+  build_web_for_browser() {
+    [ "$web_built_in_heavy" -eq 0 ] || return 0
+    web_built_in_heavy=1
+    step "build web (before the browser tests)" pnpm --filter @boss-man/web build
+    [ -z "${CHECK_QUICK_WEB_BUILT_MARK:-}" ] || echo 1 >"$CHECK_QUICK_WEB_BUILT_MARK"
+  }
+  has_browser_file() { # has_browser_file <file relative to apps/web>...: true if any named file uses a browser
+    [ "$#" -gt 0 ] || return 1
+    (cd apps/web && grep -qlE "$whole_repo_browser" "$@" </dev/null 2>/dev/null)
+  }
   for d in "${pkgs[@]}"; do
     name="$(node -p "require('./$d/package.json').name")"
     step "typecheck $name" pnpm --filter "$name" typecheck
@@ -622,6 +639,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       near="$(near_tests "$files" "$d" | tail -n +2)"
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       if [ -n "$near" ]; then
+        [ "$d" != apps/web ] || ! has_browser_file $near || build_web_for_browser
         step "tests near $name changes ($(grep -c . <<<"$near") files)" pnpm --filter "$name" exec vitest run $near
         # shellcheck disable=SC2086
         note_ran "$d" $near
@@ -629,9 +647,14 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       continue
     fi
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-    step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
-    # shellcheck disable=SC2086
     listed="$(node scripts/related-tests-count.mjs --list "$d" $files 2>/dev/null || true)"
+    if [ "$d" = apps/web ]; then
+      web_rel_tests="$({ printf '%s\n' "$listed"; grep -E "$test_file_re" <<<"$files" || true; } | { grep . || true; } | sort -u)"
+      # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+      [ -z "$web_rel_tests" ] || ! has_browser_file $web_rel_tests || build_web_for_browser
+    fi
+    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+    step "tests related to $name changes" pnpm --filter "$name" exec vitest related --run $files
     # shellcheck disable=SC2086
     note_ran "$d" $listed
   done
@@ -644,6 +667,8 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
     [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the removed-string step ($d): an earlier step of this check ran them (BOS-3878)"
     [ -n "$files" ] || continue
     name="$(node -p "require('./$d/package.json').name")"
+    # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+    [ "$d" != apps/web ] || ! has_browser_file $files || build_web_for_browser
     # shellcheck disable=SC2086  # one argument per file; paths have no spaces
     step "tests naming a string the branch removed ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     # shellcheck disable=SC2086
@@ -669,6 +694,36 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       [ "${#pkgs[@]}" -gt 0 ] || [ -n "$wr_outside" ] || break
       files="$(whole_repo_tests "$d" "${pkgs[@]}")"
       [ -n "$files" ] || continue
+      if [ "$d" = apps/web ] && pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; then
+        # BOS-4207: on a queued pre-review check touching apps/web or packages/shared, skip the blanket
+        # whole_repo_browser sweep while keeping non-browser path-reading whole-repo tests and any browser
+        # test added or changed by the branch that an earlier step did not already run.
+        # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+        non_browser="$( (cd apps/web && grep -LE "$whole_repo_browser" $files </dev/null 2>/dev/null) || true)"
+        # shellcheck disable=SC2086  # one argument per file; paths have no spaces
+        browser_all="$( (cd apps/web && grep -lE "$whole_repo_browser" $files </dev/null 2>/dev/null) || true)"
+        changed_web_browser=""
+        if [ -n "$browser_all" ]; then
+          ran_web="$(sed -n 's#^apps/web:##p' <<<"$related_ran" | { grep . || true; })"
+          own_web_tests="$(related_files apps/web | { grep -E "$test_file_re" || true; })"
+          if [ -n "$own_web_tests" ]; then
+            changed_web_browser="$(grep -xFf <(printf '%s\n' "$own_web_tests") <<<"$browser_all" || true)"
+            [ -z "$ran_web" ] || [ -z "$changed_web_browser" ] || changed_web_browser="$(grep -vxFf <(printf '%s\n' "$ran_web") <<<"$changed_web_browser" || true)"
+          fi
+          already_or_kept="$({ printf '%s\n' "$ran_web"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+          if [ -n "$already_or_kept" ]; then
+            skipped_browser="$(grep -vxFf <(printf '%s\n' "$already_or_kept") <<<"$browser_all" || true)"
+          else
+            skipped_browser="$browser_all"
+          fi
+          skipped_browser_n="$(grep -c . <<<"$skipped_browser" || true)"
+          if [ "$skipped_browser_n" -gt 0 ]; then
+            echo "SKIP  whole-repo browser tests (apps/web, $skipped_browser_n files): skipped on a pre-review check, the merge gate and GitHub CI run them (CHECK_QUICK_WHOLE_REPO=1 runs them anyway)"
+          fi
+        fi
+        files="$({ printf '%s\n' "$non_browser"; printf '%s\n' "$changed_web_browser"; } | { grep . || true; } | sort -u)"
+        [ -n "$files" ] || continue
+      fi
       without_ran "$d" "$files"
       files="$kept"
       [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the whole-repo step ($d): an earlier step of this check ran them (BOS-3878)"
@@ -678,7 +733,7 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test
       # picked only because it names a changed file outside the packages (BOS-2286) needs the build too.
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
-      if [ "$d" = apps/web ] && { [[ " ${pkgs[*]-} " == *" apps/web "* ]] || (cd apps/web && grep -qlE "$whole_repo_browser" $files); }; then step "build web (before the browser tests)" pnpm --filter @boss-man/web build; fi
+      if [ "$d" = apps/web ] && { { ! pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; } || has_browser_file $files; }; then build_web_for_browser; fi
       # shellcheck disable=SC2086  # one argument per file; paths have no spaces
       step "whole-repo tests ($d, $(grep -c . <<<"$files") files)" pnpm --filter "$name" exec vitest run $files
     done
@@ -757,10 +812,13 @@ elif { [ "$need_slot" -eq 1 ] || [ "$web_build" -eq 1 ]; } && [ ! -d node_module
     echo "SKIP  typecheck, related tests, web build: the install failed"; need_slot=0 web_build=0
   fi
 fi
+web_built_early=0
 if [ "$need_slot" -eq 1 ]; then
+  web_built_mark="$(mktemp 2>/dev/null || true)"
   # The slot wait streams through, so the agent sees "waiting for a free check slot (place N of M ...)".
   rc=0
-  BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
+  CHECK_QUICK_WEB_BUILT_MARK="$web_built_mark" BOSSMAN_CHECK_CHILD=1 CHECK_ALL_CHECK_KIND=quick CHECK_ALL_SLOT_COMMAND="CHECK_QUICK_PHASE=heavy '$PWD/scripts/check-quick.sh'" "$PWD/scripts/check-all.sh" || rc=$?
+  [ -z "$web_built_mark" ] || { [ ! -s "$web_built_mark" ] || web_built_early=1; rm -f "$web_built_mark"; }
   # The heavy phase prints its own PASS/FAIL lines; two outcomes print none, so name them here. Exit 75 means nothing ran
   # (check-all gave up waiting for a slot): check-quick exits 75 too unless another step failed, so the merge gate
   # retries instead of sending an approved ticket back. check-all's own "gave up waiting" line streams through above.
@@ -787,11 +845,7 @@ root_only_files="$(grep -E '^scripts/(host-deployer|host-report)(\.test)?\.sh$' 
 if [ -n "$root_only_files" ]; then
   echo "SKIP  root-only cases (first run is GitHub): $(tr '\n' ' ' <<<"$root_only_files" | sed 's/ $//')"
 fi
-# At the gate the heavy phase already built the web app when apps/web has whole-repo tests (web_built_early).
-web_built_early=0
-if [ "$need_slot" -eq 1 ] && whole_repo_on && [ -n "$(whole_repo_tests apps/web "${pkgs[@]}")" ]; then
-  for d in "${pkgs[@]}"; do [ "$d" != apps/web ] || web_built_early=1; done
-fi
+# If the heavy phase already built apps/web before running browser tests (web_built_early), skip building it again.
 if [ "$web_build" -eq 1 ] && [ "$web_built_early" -eq 0 ]; then step "build web" pnpm --filter @boss-man/web build; fi
 
 # BOS-2484: the report-only squeeze. Each new or changed vitest file (web, server, shared, launcher, updater; not the runner, and
