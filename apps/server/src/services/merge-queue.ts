@@ -211,7 +211,7 @@ export type RunningNow = {
   /** True past the limit, so the screen says what happens next. */
   overLimit: boolean;
   /** BOS-1070: waiting for GitHub CI on the merge commit (beside the check): minutes so far, and the jobs still running. */
-  ci?: { minutes: number; waiting: string[] };
+  ci?: { minutes: number; waiting: string[]; /** BOS-4239: it pushed nothing itself; it rides on this ticket's run (BOS-n). */ rides?: string };
   /** BOS-1942: where the merge check runs, from its check job: the check worker's name, or "company runner" for this server; absent when no job is known. */
   ranOn?: string | null;
   /** BOS-1517: the same facts as one line. */
@@ -448,9 +448,11 @@ export function carriedNoteText(note: string | null | undefined): string {
  * BOS-1871: the words for a landing that waits only for GitHub CI on its merge copy, e.g. "waiting for GitHub CI (check), 12 min
  * so far". Written where that wait is decided (the landing's own CI marker), so the screen can't fall through to "next in line".
  */
-export function ciWaitLabel(ci: { minutes: number; waiting: string[]; workflowOnly?: boolean; checkEnd?: MergeCheckEnd }): string {
+export function ciWaitLabel(ci: { minutes: number; waiting: string[]; rides?: string; workflowOnly?: boolean; checkEnd?: MergeCheckEnd }): string {
   const passed = ci.checkEnd === undefined ? "" : ` (${checkEndWords(ci.checkEnd)})`;
-  return `waiting for GitHub CI on its merge copy${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
+  // BOS-4239: a ticket stacked ahead in the merge queue pushes no copy of its own; it lands on the pass of the one behind it.
+  const on = ci.rides ? `on ${ci.rides}'s run, which includes this change` : "on its merge copy";
+  return `waiting for GitHub CI ${on}${ci.waiting.length ? ` (${ci.waiting.join(", ")})` : ""}, ${waitedText(Math.max(0, ci.minutes))} so far${passed}${ci.workflowOnly ? " (workflow change: GitHub runs every job, usually longer)" : ""}`;
 }
 
 /** BOS-2605 (F4): every changed file is under .github/workflows/, which switches on every optional CI job. False for no files. */
@@ -545,7 +547,7 @@ export function mergeQueueService(
   db: Db,
   deps: {
     /** This process's running merges, from the review service's own markers. */
-    runningMerges: () => Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: MergePhase; ci?: { since: string; waiting: string[] }; turn?: TurnWait; pushingSince?: string }>;
+    runningMerges: () => Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: MergePhase; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }>;
     /** The check slot limit: how many merge checks run at once. */
     limit: () => Promise<number>;
     /** The check queue's own slot setting and mode (BOS-316); null when it is not running. */
@@ -738,7 +740,7 @@ export function mergeQueueService(
     const checkStart = new Map<string, Date>();
     // BOS-1871: landings whose check holds no slot (it has ended) but whose wait for GitHub CI is still open. They are
     // not running a check, so they stay out of Running now, but they are not waiting for one either.
-    const ciWait = new Map<string, { since: string; waiting: string[] }>();
+    const ciWait = new Map<string, { since: string; waiting: string[]; rides?: string }>();
     // BOS-2119 (R43): landings waiting for another ticket's landing turn, holding no slot. Like ciWait: under way, not waiting for a check.
     const turnWait = new Map<string, TurnWait>(); // not state: local to this call
     // BOS-1942: where each running merge check runs, from its check job.
@@ -820,7 +822,7 @@ export function mergeQueueService(
           slot,
           overLimit: over,
           ...(ranOnOf.has(l.ticketId) ? { ranOn: ranOnOf.get(l.ticketId) } : {}),
-          ...(l.ci ? { ci: { minutes: mins(t.getTime() - new Date(l.ci.since).getTime()), waiting: l.ci.waiting } } : {}),
+          ...(l.ci ? { ci: { minutes: mins(t.getTime() - new Date(l.ci.since).getTime()), waiting: l.ci.waiting, ...(l.ci.rides ? { rides: l.ci.rides } : {}) } } : {}),
         };
       });
 
@@ -862,7 +864,7 @@ export function mergeQueueService(
           const since = new Date(ci.since);
           const [files] = await db.select({ f: tickets.diffFiles }).from(tickets).where(eq(tickets.id, r.id));
           const checkEnd = (await endedMergeAt(db, [r.id])).get(r.id);
-          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, workflowOnly: workflowOnlyChange(files?.f ?? []), ...(checkEnd !== undefined ? { checkEnd } : {}) });
+          const words = ciWaitLabel({ minutes: mins(t.getTime() - since.getTime()), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}), workflowOnly: workflowOnlyChange(files?.f ?? []), ...(checkEnd !== undefined ? { checkEnd } : {}) });
           sinceOf.set(r.id, since.toISOString());
           waiting.push({
             ticketId: r.id,

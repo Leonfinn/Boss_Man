@@ -78,9 +78,11 @@ export async function landing(this: ReviewSelf, ctx: ReviewCtx, ticketId: string
 }
 
 /** BOS-2605: the one wording of the GitHub CI wait: the Merges tab's tag line, mergeState, server_status's holder and seats. */
-export function ciPhaseWords(sinceMs: number, checkEnd?: MergeCheckEnd): string {
+export function ciPhaseWords(sinceMs: number, checkEnd?: MergeCheckEnd, rides?: string): string {
   const passed = checkEnd === undefined ? "" : ` (${checkEndWords(checkEnd)})`;
-  return `waiting for GitHub CI since ${new Date(sinceMs).toISOString().slice(11, 16)} UTC${passed}`;
+  // BOS-4239: a merge-train member that pushed nothing itself waits on the run of the member behind it.
+  const on = rides ? ` on ${rides}'s run, which includes this change,` : "";
+  return `waiting for GitHub CI${on} since ${new Date(sinceMs).toISOString().slice(11, 16)} UTC${passed}`;
 }
 
 /** BOS-2605: does the ticket's merge check hold a check slot now? Without the server queue (or on an error) it doesn't. */
@@ -109,7 +111,7 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
   const ci = ctx.ciWaits.get(ticketId);
-  if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId))}`;
+  if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId), ci.rides)}`;
   const turn = ctx.turnWaits.get(ticketId);
   if (turn) return `merge ${await turnWaitWords(ctx.db, turn)} (since ${at(new Date(turn.since).toISOString())})`;
   const word = { queued: "queued for a check slot", checking: "checking", merging: "merging", waiting_to_retry: "waiting to try again after the runner restarted", retrying_git: "retrying after a push/fetch failure to the git host" }[l.phase ?? "checking"];
@@ -185,6 +187,9 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     if (err instanceof NoCiCopy) {
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
+      // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
+      const rides = merging ? ctx.ciWaits.get(ticketId)?.rides : undefined;
+      if (rides) return `CI on the merge copy ${err.copy}: not pushed (the merge rides on ${rides}'s GitHub run, which includes this change; it pushes its own only if that run fails or ${rides} leaves the merge queue). The ticket's own branch is never pushed, so there is no CI on it.`;
       return merging
         ? `CI on the merge copy ${err.copy}: not pushed yet (the merge is running and has not reached GitHub). The ticket's own branch is never pushed, so there is no CI on it.`
         : `CI on the merge copy ${err.copy}: no CI copy yet (Boss Man pushes one when a merge or a pre-review check starts). The ticket's own branch is never pushed, so there is no CI on it.`;
@@ -246,7 +251,7 @@ export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = fa
 }
 
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
-export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[] }; turn?: TurnWait; pushingSince?: string }> {
+export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }> {
   const { landings, phases, ciWaits, turnWaits } = ctx;
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
@@ -254,7 +259,7 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
-    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
+    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
   });
 }
 
@@ -265,7 +270,7 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  */
 export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
   const ci = ctx.ciWaits.get(ticketId);
-  if (ci) return ciPhaseWords(ci.since, checkEnd);
+  if (ci) return ciPhaseWords(ci.since, checkEnd, ci.rides);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
   if (ctx.landings.get(ticketId)?.state !== "running") return "no merge running";
   const phase = ctx.phases.get(ticketId) ?? "checking";
