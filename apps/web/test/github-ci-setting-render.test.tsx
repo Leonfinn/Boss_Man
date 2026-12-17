@@ -74,7 +74,7 @@ const rows = GITHUB_CI_MODES.map((m, i) => project(`p${i}`, `Project ${i + 1}`, 
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><section class="card">${renderToStaticMarkup(
   <>
     {rows.map((p) => (
-      <ProjectRow key={p.id} p={p} only="repo" />
+      <ProjectRow key={p.id} p={{ ...p, verifyCommand: "pnpm test", deepVerifyCommand: "pnpm test:full" }} only="checks" />
     ))}
   </>,
 )}</section></main></body></html>`;

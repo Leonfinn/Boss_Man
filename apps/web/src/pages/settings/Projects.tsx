@@ -117,7 +117,7 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
     void act.run(async () => {
       const saved = await api<Project>(`/api/projects/${p.id}`, {
         method: "PATCH",
-        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showRepo && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}) },
+        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showChecks && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}) },
       });
       setHost(saved.gitHost);
       sv.markSaved();
@@ -167,19 +167,6 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
           <option value="pull_request">Open a pull request</option>
         </select>
       </div>
-      {host === "github" && (
-        <div className="field" style={{ gridColumn: "1 / -1" }} data-testid={`github-ci-${p.id}`}>
-          <label htmlFor={`github-ci-${p.id}`}>GitHub CI</label>
-          <select id={`github-ci-${p.id}`} value={form.githubCi} onChange={(e) => setForm({ ...form, githubCi: githubCiMode(e.target.value) })}>
-            {GITHUB_CI_MODES.map((m) => (
-              <option key={m} value={m}>
-                {GITHUB_CI_LABELS[m].label}
-              </option>
-            ))}
-          </select>
-          <small className="muted">{GITHUB_CI_LABELS[form.githubCi].help}</small>
-        </div>
-      )}
       </>)}
       {showChecks && (<>
       <CheckPicker id={`verify-${p.id}`} label="Before merging, Boss Man will" value={form.verifyCommand} onChange={(verifyCommand) => setForm({ ...form, verifyCommand })} presets={presets} />
@@ -192,6 +179,20 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
           </button>
         )}
       </p>
+      {host === "github" && (
+        // Beside the check commands, not the repo address: "Before a release only" needs the full check command filled in above it.
+        <div className="field" style={{ gridColumn: "1 / -1" }} data-testid={`github-ci-${p.id}`}>
+          <label htmlFor={`github-ci-${p.id}`}>GitHub CI</label>
+          <select id={`github-ci-${p.id}`} value={form.githubCi} onChange={(e) => setForm({ ...form, githubCi: githubCiMode(e.target.value) })}>
+            {GITHUB_CI_MODES.map((m) => (
+              <option key={m} value={m}>
+                {GITHUB_CI_LABELS[m].label}
+              </option>
+            ))}
+          </select>
+          <small className="muted">{GITHUB_CI_LABELS[form.githubCi].help}</small>
+        </div>
+      )}
       </>)}
       {!only && agents && <ProjectReviews projectId={p.id} companyId={p.companyId} agents={agents} />}
       <SaveButton {...sv} busy={act.busy} />

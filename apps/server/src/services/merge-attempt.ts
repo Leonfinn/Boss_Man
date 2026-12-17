@@ -543,7 +543,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
   // BOS-4325: when "Wait for GitHub CI before merging" is off, send zero branch-delete pushes to GitHub.
   // BOS-4245: dropCiBranch records the branch_delete GitHub call when unpublish runs.
-  if (m.status === "merged" && ciParts.hasPushedCi() && (await ctx.waitForCi().catch(() => false))) void ciParts.dropCiBranch();
+  if (m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false))) void ciParts.dropCiBranch();
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");

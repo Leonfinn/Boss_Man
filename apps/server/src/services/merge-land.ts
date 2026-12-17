@@ -5,7 +5,7 @@
 // context as `ctx`. review.ts keeps one delegate line per method.
 import { and, eq, ne, sql } from "drizzle-orm";
 import { deepChecks, fullCheckAtGate, githubCiNotUsedLine, usesGithubCi, type WorkspaceDiff } from "@boss-man/shared";
-import { agents, runners, tickets } from "../db/schema.js";
+import { agents, projects, runners, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { GIT_RETRY_CARD_NOTE, GIT_RETRY_NOTE, isGitTransportFault } from "./git-transport-fault.js";
 import { evaluate, latestRows } from "./review-kinds.js";
@@ -144,7 +144,13 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
       url = (r.detail as { url?: string | null } | undefined)?.url ?? null;
       text = landingText(r, { branch: defaultBranch, assignee: a?.name ?? null });
       // BOS-4243: a merge that went ahead without GitHub's run because of the project's setting says so, and why.
-      if (r.outcome === "merged" && ctx.landing !== "pull_request" && ctx.gitHost === "github" && !usesGithubCi(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
+      // The setting is read again here: the owner may have changed it while this merge waited, and the line names the mode in force at the end.
+      if (r.outcome === "merged" && ctx.landing !== "pull_request" && ctx.gitHost === "github") {
+        const [live] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
+        const finalMode = live ? live.value : githubCi;
+        if (!usesGithubCi(finalMode)) text = `${text} ${githubCiNotUsedLine(finalMode)}`;
+        else if (!usesGithubCi(githubCi)) text = `${text} ${githubCiNotUsedLine(githubCi)}`;
+      }
     } catch (err) {
       // A hold found mid-merge (a merge-check fix, waits-on link, holding card, reviewer hold, pending check, or open
       // owner sign-off card added while the check or CI ran, BOS-1173/1643/3888/3925) is a wait, not a failure: say "held"

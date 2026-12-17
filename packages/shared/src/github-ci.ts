@@ -26,11 +26,11 @@ export const GITHUB_CI_LABELS: Record<GithubCiMode, { label: string; help: strin
   },
   before_release: {
     label: "Before a release only",
-    help: "Merges and reviews never wait on GitHub and nothing is sent to it. Every merge runs the project's full check on its own check worker instead (30 to 50 minutes each, one at a time, so merges queue behind each other); it needs the project's full check command to be filled in (the \"For high-risk work, also\" field). GitHub still runs on the default branch after the merge and before a release.",
+    help: "Merges and reviews never wait on GitHub and Boss Man sends it no copy of the work to run CI on first (the merged work still goes to the default branch). Every merge runs the project's full check on its own check worker instead (30 to 50 minutes each, and only as many at once as \"Checks at once\" allows, so merges queue behind each other); it needs the project's full check command to be filled in (the \"For high-risk work, also\" field). GitHub still runs on the default branch after the merge and before a release.",
   },
   off: {
     label: "Off",
-    help: "Merges and reviews never wait on GitHub and nothing is sent to it. The usual check for the ticket's risk decides (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
+    help: "Merges and reviews never wait on GitHub and Boss Man sends it no copy of the work to run CI on first (the merged work still goes to the default branch). The usual check for the ticket's risk decides (the full check only for high and critical work); GitHub still runs on the default branch after the merge and before a release.",
   },
 };
 

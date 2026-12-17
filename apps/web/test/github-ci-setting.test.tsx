@@ -64,6 +64,29 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
     expect((screen.getByLabelText("GitHub CI") as HTMLSelectElement).value).toBe("every_merge");
   });
 
+  // Round 2 (infra and adversarial reviews): the choice sits with the check commands, not the repo address, because "Before a
+  // release only" needs the full check command in "For high-risk work, also": Setup's repo step has no such field, so a pick
+  // there could only end in a refusal naming a field that is not on that screen.
+  it("is on the checks row (Board config, Setup's checks step), not on Setup's repo row, and a change there is sent", async () => {
+    const patched: Array<Record<string, unknown>> = [];
+    stubFetchByUrl({
+      "/api/projects/p1/check-presets": presets,
+      "/api/projects/p1": (_url: string, init?: RequestInit) => {
+        patched.push(JSON.parse(String(init?.body)));
+        return project({ githubCi: "off" });
+      },
+    });
+    render(<ProjectRow p={project()} only="repo" />);
+    expect(screen.queryByLabelText("GitHub CI")).toBeNull();
+    cleanup();
+    render(<ProjectRow p={project()} only="checks" />);
+    const select = (await screen.findByLabelText("GitHub CI")) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "off" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(patched).toHaveLength(1));
+    expect(patched[0]).toMatchObject({ githubCi: "off" });
+  });
+
   // Adversarial review: the Board config tab and Setup show only the check fields (only="checks"), read the project once and
   // keep it. A save there must not send the old GitHub CI value back over a change made in Settings in the meantime.
   it("a save that leaves the choice alone, or from a row that does not show it, does not send it", async () => {
@@ -76,7 +99,7 @@ describe("GitHub CI setting on a project (BOS-4243)", () => {
       },
     });
     render(<ProjectRow p={project()} only="checks" />);
-    expect(screen.queryByLabelText("GitHub CI")).toBeNull();
+    expect(await screen.findByLabelText("GitHub CI")).toBeTruthy();
     await screen.findAllByRole("option", { name: "Run the tests" });
     fireEvent.change(screen.getByLabelText(/Before merging, Boss Man will/), { target: { value: "unit" } });
     fireEvent.click(screen.getByRole("button", { name: /save/i }));

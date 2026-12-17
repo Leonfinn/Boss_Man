@@ -28,7 +28,7 @@ export function githubCiChangeText(projectName: string, to: GithubCiMode): { tit
   const label = GITHUB_CI_LABELS[to].label;
   const instead =
     to === "before_release"
-      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes each, one at a time, so merges queue behind each other)."
+      ? "Every merge now runs the project's full check on its own check worker instead (30 to 50 minutes each, and only as many at once as \"Checks at once\" allows, so merges queue behind each other)."
       : "The usual check for each ticket's risk decides instead (the full check only for high and critical work).";
   return {
     title: `GitHub CI for ${projectName} is now "${label}"`,
@@ -58,5 +58,5 @@ export async function githubCiChanged(db: Db, deps: GithubCiChangeDeps, p: { id:
   await clearPauseDates(db, p.companyId, p.id).catch(() => 0);
   await deps.releaseHolds().catch(() => undefined);
   const text = githubCiChangeText(p.name, now);
-  await deps.notify({ companyId: p.companyId, level: "note", title: text.title, body: text.body, link: "#/settings" }).catch(() => undefined);
+  await deps.notify({ companyId: p.companyId, level: "note", title: text.title, body: text.body, link: "#/projects" }).catch(() => undefined);
 }

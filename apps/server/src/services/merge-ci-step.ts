@@ -3,7 +3,7 @@
 // context as `ctx` and the attempt's setup values as `a`. It sets `a.ci` and returns the CI wait's closures, which
 // landOnce and the merge rounds (merge-rounds.ts) use.
 import { and, eq, gt, inArray, ne } from "drizzle-orm";
-import { fullCheckAtGate, githubCiNotUsedLine, ticketRef, usesGithubCi, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { fullCheckAtGate, githubCiMode, githubCiNotUsedLine, ticketRef, usesGithubCi, type GithubCiMode, type MergeResult, type VerifyResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, projects, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
@@ -51,16 +51,46 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   // BOS-4243: a project set to "before a release only" or "off" never pushes to GitHub or waits on it, whatever the company
   // switch says: `ci` stays null, so every path below that reads it takes its no-GitHub branch, and no second-account card is
   // raised. A locked or refused GitHub account therefore stops nothing for this project. The ticket says so, once per attempt.
-  const projectSkipsGithub = !opts?.skipChecks && landing !== "pull_request" && gitHost === "github" && !usesGithubCi(githubCi);
+  // The setting is re-read live on every call (the attempt's own snapshot `githubCi` is only the first value), so changing it
+  // while a merge is queued, restacking or waiting on a GitHub run takes effect at once, as unticking the company switch does.
+  // A transient DB error keeps the last known mode, as lastWaitForCi does for the switch.
+  const projectMayUseGithub = !opts?.skipChecks && landing !== "pull_request" && gitHost === "github";
+  let lastMode = githubCiMode(githubCi);
+  const projectModeNow = async (): Promise<GithubCiMode> => {
+    try {
+      const [row] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId));
+      if (row) lastMode = githubCiMode(row.value);
+    } catch {
+      // keep the last known mode
+    }
+    return lastMode;
+  };
+  /** Why the last answer of ciWantedNow was "no": the project's setting or the company switch (the note on the ticket names it). */
+  let offBecause: "project" | "switch" = "switch";
+  /**
+   * Whether a GitHub run is still wanted: the project is on "Every merge" and the company switch is on. Every wait loop of the
+   * merge (here, in merge-rounds.ts and after landing) asks this, never the company switch alone. `onError` is what a failed
+   * read of the company switch counts as (the loops carry on waiting, the branch clean-up does not push).
+   */
+  const ciWantedNow = async (onError = true): Promise<boolean> => {
+    if (!usesGithubCi(await projectModeNow())) {
+      offBecause = "project";
+      return false;
+    }
+    const on = await waitForCi().catch(() => onError);
+    if (!on) offBecause = "switch";
+    return on;
+  };
   let projectNoteWritten = false;
   let resolvedCi: CiTarget | null | undefined; // undefined: not yet resolved; null: runner lacks ci-publish
   let lastWaitForCi: boolean | undefined;
   const ciNow = async (): Promise<CiTarget | null> => {
-    if (projectSkipsGithub) {
+    const mode = projectMayUseGithub ? await projectModeNow() : "every_merge";
+    if (projectMayUseGithub && !usesGithubCi(mode)) {
       a.ci = null;
       if (!projectNoteWritten) {
         projectNoteWritten = true;
-        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(githubCi)} ${fullCheckAtGate(githubCi) ? (deepVerifyCommand ? "Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `${githubCiNotUsedLine(mode)} ${fullCheckAtGate(mode) ? (deepVerifyCommand ? "Boss Man's own full check runs instead; GitHub still runs on the default branch after the merge and before a release." : "This project has no full check command, so only its usual check ran: set one under the project's settings, or choose \"Off\". GitHub still runs on the default branch after the merge and before a release.") : "Boss Man's own check decides; GitHub still runs on the default branch after the merge and before a release."}` });
       }
       return null;
     }
@@ -182,7 +212,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         // (no cancel API call, no branch-delete push) and let the merge carry on with Boss Man's own check.
         if (o.kind === "stopped" && stop.disabled) {
           if (ciPushed) {
-            await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${prep.commit.slice(0, 12)} because "Wait for GitHub CI before merging" was turned off; the merge continues on Boss Man's own check. Nothing to do.` });
+            await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Stopped waiting for GitHub CI on ${prep.commit.slice(0, 12)} because ${offBecause === "project" ? "this project's GitHub CI setting was changed away from \"Every merge\"" : "\"Wait for GitHub CI before merging\" was turned off"}; the merge continues on Boss Man's own check. Nothing to do.` });
           }
           return o;
         }
@@ -771,7 +801,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
           return;
         }
         // BOS-4325: "Wait for GitHub CI before merging" turned off mid-wait: stop only the CI wait, not Boss Man's own check.
-        if (!(await waitForCi().catch(() => true))) {
+        if (!(await ciWantedNow())) {
           ciStop.disabled = true;
           ciStop.stopped = true;
           return;
@@ -847,7 +877,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   }
   return null;
   };
-  return { ciNow, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
+  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;
