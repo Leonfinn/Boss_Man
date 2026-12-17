@@ -3,13 +3,13 @@
 // pull request upkeep, the bossman-ci branch sweep and the merge settings' setters. Each is a review service method moved
 // out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests spy
 // on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
-import { and, desc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull } from "drizzle-orm";
 import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job.js";
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
 import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
-import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
+import { agents, checkJobs, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
@@ -18,7 +18,7 @@ import { clearPauseDates } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
-import { LANDING_END_MS, landingsThatCount } from "./update-waits.js";
+import { justPassedLandings, LANDING_END_MS, landingsThatCount, PASS_TO_PUSH_MS } from "./update-waits.js";
 import { landingTurns } from "./landing-turn.js";
 import { checkEndWords, endedMergeAt, runningCheckJobs, turnWaitWords, type MergeCheckEnd, type TurnWait } from "./merge-queue.js";
 
@@ -327,12 +327,31 @@ export async function landingTurnStatus(this: ReviewSelf, ctx: ReviewCtx, compan
 }
 
 /**
+ * BOS-4360: running landings whose merge check passed in the last PASS_TO_PUSH_MS, read from check_jobs (the row the check's
+ * end writes), so a swap that looks between the pass and the gate's next read of it still sees the merge. A stale landing is
+ * left out as in landingMergeIds.
+ */
+export async function justPassedMergeIds(ctx: Pick<ReviewCtx, "db" | "landings" | "landingStale">, now = Date.now()): Promise<string[]> {
+  const running = [...ctx.landings.entries()].filter(([, l]) => l.state === "running").map(([id]) => id);
+  if (!running.length) return [];
+  const rows = await ctx.db
+    .select({ ticketId: checkJobs.ticketId, endedAt: checkJobs.endedAt })
+    .from(checkJobs)
+    .where(and(inArray(checkJobs.ticketId, running), eq(checkJobs.kind, "merge"), eq(checkJobs.state, "passed"), gte(checkJobs.endedAt, new Date(now - PASS_TO_PUSH_MS))));
+  const passedAt = new Map<string, number>();
+  for (const r of rows) if (r.endedAt) passedAt.set(r.ticketId, Math.max(passedAt.get(r.ticketId) ?? 0, r.endedAt.getTime()));
+  const out: string[] = [];
+  for (const id of justPassedLandings(running, { passedAt: (id) => passedAt.get(id), now })) if (!(await ctx.landingStale(id))) out.push(id);
+  return out;
+}
+
+/**
  * BOS-1645: merges in their "merging" phase (past the check: pushing, then recording), per company. A runner swap waits
  * for these: cutting the runner off between push and record leaves main with a merge its ticket doesn't know about.
  */
 export async function landingMergesByCompany(this: ReviewSelf, ctx: ReviewCtx): Promise<Map<string, number>> {
   const { db } = ctx;
-  const ids = await this.landingMergeIds();
+  const ids = [...new Set([...(await this.landingMergeIds()), ...(await justPassedMergeIds(ctx))])];
   const out = new Map<string, number>(); // not state: local to this call
   if (!ids.length) return out;
   const rows = await db.select({ companyId: tickets.companyId }).from(tickets).where(inArray(tickets.id, ids));

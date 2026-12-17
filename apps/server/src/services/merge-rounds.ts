@@ -18,7 +18,7 @@ import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, typ
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
 import { mergeHolds } from "./review-holds.js";
-import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
+import { CHECK_JOB_POLL_MS, checkNeverFinished, checkVerdict, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import type { MergeAttempt } from "./merge-attempt.js";
@@ -647,6 +647,37 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         return call();
       }
     };
+    /**
+     * BOS-4360: the head's push (finish) cut off because the runner went away (a runner update or setting-change recreate) is
+     * tried again here once the runner is back, keeping the seat, the prepared commit and its pass. On 17 Dec 04:49 UTC a
+     * setting-change recreate came 3 s after BOS-4331's full check passed: the throw left the train, the four members behind
+     * restacked, and BOS-4331 waited 51 minutes for a seat and ran its 72-minute check again on a new tree. finish is safe to
+     * repeat: the runner rebuilds the merge from its kept repo, pushes only when main is still the expected base and the
+     * merge still gives the checked tree, and otherwise answers main_moved (restacked below as before). A runner that is not
+     * back within RUNNER_BACK_MS, a copy no longer in charge, or a second loss: thrown as before, and land() retries.
+     */
+    const runnerBackOnce = async <R>(call: () => Promise<R>): Promise<R | Gone> => {
+      try {
+        return await call();
+      } catch (err) {
+        if (!(err instanceof RunnerGone) || (deps.isLeader && !deps.isLeader())) throw err;
+        const phase = phases.get(ticketId);
+        phases.set(ticketId, "waiting_to_retry");
+        await record(db, { companyId: t.companyId, ticketId, kind: "merge_check_lock_wait", summary: `Runner went away while the merge was being pushed (${err.message}); its check passed, so the same checked merge is pushed again once the runner is back, keeping its place. Nothing to do.` });
+        const end = Date.now() + RUNNER_BACK_MS;
+        while (!deps.runners.isConnected(runner.id)) {
+          if (Date.now() >= end) throw err;
+          await new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
+          await touch();
+          const stop = await gone();
+          if (stop) return stop;
+        }
+        const stop = await gone();
+        if (stop) return stop;
+        if (phase) phases.set(ticketId, phase);
+        return call();
+      }
+    };
     /** prepare() through gitOnce; a ticket gone during the wait comes back as its stop, which the caller returns. */
     const prepareOnce = async (base?: string): Promise<MergeResult | Gone> => {
       const r = await gitOnce(() => prepare(base));
@@ -1074,7 +1105,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           await touch();
           // BOS-3192: a network fault on the push is retried in place: same commit, same expectBase. A push that reached main
           // while its answer was lost then reads main_moved below (BOS-1604's path, as land()'s retry did).
-          const fin0 = await gitOnce(() => finish(ref.prep, ref.prep.targetSha));
+          // BOS-4360: a runner lost during the push is waited for and the same push tried again, keeping the seat.
+          const fin0 = await runnerBackOnce(() => gitOnce(() => finish(ref.prep, ref.prep.targetSha)));
           if (fin0 === "cancelled" || isGone(fin0)) return settle(fin0 === "cancelled" ? { status: "left_review" as const } : fin0);
           const fin = fin0;
           if (fin.status === "merged") {

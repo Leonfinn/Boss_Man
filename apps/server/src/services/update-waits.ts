@@ -104,6 +104,22 @@ export function landingsThatCount(ids: string[], facts: { pushingSince: (id: str
   });
 }
 
+/**
+ * BOS-4360: how long a running landing whose merge check has just passed holds a runner swap before its push has begun. The gate
+ * reads the job row every few seconds (CHECK_JOB_POLL_MS) and then starts the push, which landingsThatCount counts. In that gap
+ * nothing counted: on 17 Dec 04:49 UTC a setting-change recreate came 3 s after BOS-4331's full check passed and cut its push
+ * off. Short on purpose: a passed head normally pushes within seconds, and a member behind it, or one waiting for GitHub CI,
+ * stops holding the swap after this (BOS-2479: the swap must not wait on merges its own hold stalls).
+ */
+export const PASS_TO_PUSH_MS = 5 * 60_000;
+/** BOS-4360: the running landings whose merge check passed less than PASS_TO_PUSH_MS ago (passedAt: the job's end, from check_jobs). */
+export function justPassedLandings(ids: string[], facts: { passedAt: (id: string) => number | undefined; now: number }): string[] {
+  return ids.filter((id) => {
+    const at = facts.passedAt(id);
+    return at !== undefined && facts.now - at < PASS_TO_PUSH_MS;
+  });
+}
+
 /** BOS-1982: how long "Swap as soon as these finish" holds, counted from the answer. */
 export const SWAP_WHEN_DONE_CAP_MINUTES = 60;
 /**

@@ -18,6 +18,9 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, settings, tickets } from "../src/db/schema.js";
 import { checkQueue } from "../src/services/check-queue.js";
 import { resetTrains } from "../src/services/merge-train.js";
+import { justPassedMergeIds } from "../src/services/merge-status.js";
+import { PASS_TO_PUSH_MS } from "../src/services/update-waits.js";
+import type { LandingStatus } from "../src/services/review-common.js";
 
 let shared: Awaited<ReturnType<typeof sharedDatabase>>;
 let app: ReturnType<typeof buildApp> | undefined;
@@ -106,7 +109,9 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const git = fakeGit();
   const names = new Map<string, string>(); // ticket id -> A, B, C
-  built.runners.connect(reg.runnerId, (c: RunnerCommand) => {
+  /** BOS-4360: tickets whose next finish finds the runner gone (recreated): nothing is pushed, and it reconnects shortly after. */
+  const dropOnFinish = new Set<string>();
+  const send = (c: RunnerCommand): boolean => {
     const reply = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: true, data }));
     if (c.type === "workspace.diff") reply(DIFF);
     if (c.type === "workspace.carried") reply({ carried: [] });
@@ -122,13 +127,23 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
       const x = c as unknown as { ticketId: string; phase?: string; tree?: string; commit?: string; base?: string; expectBase?: string };
       const who = names.get(x.ticketId)!;
       git.seen.push({ phase: x.phase ?? "", ticket: who, ...(x.base ? { base: x.base } : {}), ...(x.expectBase ? { expectBase: x.expectBase } : {}) });
+      if (x.phase === "finish" && dropOnFinish.delete(who)) {
+        // The runner is recreated before it runs the push: the server sees the socket close, then a new runner connects.
+        queueMicrotask(() => {
+          disconnect();
+          setTimeout(() => (disconnect = built.runners.connect(reg.runnerId, send, feats)), 100);
+        });
+        return true;
+      }
       const out = x.phase === "prepare" ? git.prepare(who, x.base) : git.finish(who, x.commit!, x.tree!, x.expectBase);
       // BOS-1604: the push happened, but the answer never comes back (the runner was updated mid-merge).
       if (x.phase === "finish" && git.cutOff.delete(who)) queueMicrotask(() => built.runners.resolveReply({ requestId: (c as { requestId: string }).requestId, ok: false, error: "The runner restarted." }));
       else reply(out);
     }
     return true;
-  }, opts.features ?? ["carried-check", "check-jobs", "merge-base", "merge-pin"]);
+  };
+  const feats = opts.features ?? ["carried-check", "check-jobs", "merge-base", "merge-pin"];
+  let disconnect = built.runners.connect(reg.runnerId, send, feats);
   await db.insert(settings).values({ key: "check_queue_mode", value: "server" });
   await db.insert(settings).values({ key: "check_slots", value: opts.slots ?? 3 });
   // BOS-3859: these landings are about stacks of three, so the unproven cap is lifted unless a test asks for the real one.
@@ -193,7 +208,7 @@ async function setup(opts: { train?: boolean; features?: string[]; slots?: numbe
   const eventAt = async (id: string, event: string) => (await db.select({ at: activity.at, detail: activity.detail }).from(activity).where(and(eq(activity.ticketId, id), eq(activity.kind, "merge_line"))).orderBy(asc(activity.at))).find((r) => (r.detail as { event: string }).event === event)?.at;
   /** The real server_status service (the wiring in app.ts). */
   const status = async () => (await built.serverStatus.status(company.id)) as { mergeTrain: Array<Record<string, unknown>> | null };
-  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status };
+  return { db, git, ticket, approve, outcome, waitFor, runJobs, runs, names, events, eventAt, status, dropOnFinish, built };
 }
 
 /** Approve in this order, each one once the one before has prepared, so the train's order is the approval order. */
@@ -484,6 +499,45 @@ describe("merge train landings (BOS-1366)", () => {
     // B restacked once (its base A left the train), then landed on main = A.
     expect((await c.events(b, "restacked")).length).toBe(1);
   }, 60_000);
+
+  it("BOS-4360: the runner recreated as the head's push starts: the head keeps its seat and pushes its checked merge once the runner is back; nothing behind restacks or checks again", async () => {
+    // 17 Dec 04:49 UTC: a setting-change recreate came 3 s after BOS-4331's full check passed. Its push failed with "The runner
+    // disconnected while this was running", it left the train, the members behind restacked, and it ran its check again later.
+    const c = await setup();
+    const [a, b] = [await c.ticket("A"), await c.ticket("B")];
+    await approveInOrder(c, [a, b]);
+    expect(await c.waitFor(async () => (await c.db.select().from(checkJobs)).length === 2)).toBe(true);
+    c.dropOnFinish.add("A");
+    const stop = c.runJobs(() => false);
+    expect([await c.outcome(a), await c.outcome(b)]).toEqual(["merged", "merged"]);
+    stop();
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A", "B"]);
+    // A's finish was sent twice (the lost one, then the retry), and A was never prepared again.
+    expect(c.git.seen.filter((s) => s.ticket === "A").map((s) => s.phase)).toEqual(["prepare", "finish", "finish"]);
+    // One check each: the pass A had was used, and B, stacked on A, kept its seat and its check.
+    expect([c.runs.get("A"), c.runs.get("B")]).toEqual([1, 1]);
+    expect(await c.events(b, "restacked")).toEqual([]);
+    expect(await c.events(a, "attempt_failed")).toEqual([]);
+    // The ticket says what happened, in words.
+    const said = await c.db.select({ summary: activity.summary }).from(activity).where(and(eq(activity.ticketId, a), eq(activity.kind, "merge_check_lock_wait")));
+    expect(said.map((s) => s.summary).join("\n")).toMatch(/pushed again once the runner is back/);
+  }, 60_000);
+
+  it("BOS-4360: a running landing whose merge check passed in the last few minutes counts for a runner swap; an older pass, a failed check or a finished landing does not", async () => {
+    const c = await setup();
+    const [a, b, d, e] = [await c.ticket("A"), await c.ticket("B"), await c.ticket("C"), await c.ticket("D")];
+    const [row] = await c.db.select({ companyId: tickets.companyId, projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, a));
+    const now = Date.now();
+    const job = (ticketId: string, state: string, endedMsAgo: number) => ({ companyId: row!.companyId, projectId: row!.projectId, ticketId, kind: "merge", commit: "c".repeat(40), tree: `tree:${ticketId}`, state, endedAt: new Date(now - endedMsAgo) });
+    await c.db.insert(checkJobs).values([job(a, "passed", 3_000), job(b, "passed", PASS_TO_PUSH_MS + 60_000), job(d, "failed", 3_000), job(e, "passed", 3_000)]);
+    const running = { state: "running" as const, startedAt: new Date(now - 60_000).toISOString(), command: null, startedBy: "Sam" };
+    const landings = new Map<string, LandingStatus>([[a, running], [b, running], [d, running], [e, { state: "finished", outcome: "merged", text: "Merged", url: null, finishedAt: new Date(now).toISOString() }]]);
+    expect(await justPassedMergeIds({ db: c.db, landings, landingStale: async () => false }, now)).toEqual([a]);
+    // A stale landing (its ticket went quiet) is left out, as for a push.
+    expect(await justPassedMergeIds({ db: c.db, landings, landingStale: async (id) => id === a }, now)).toEqual([]);
+    // And once its window has passed (a member waiting for its turn, or for GitHub CI), the swap no longer waits on it.
+    expect(await justPassedMergeIds({ db: c.db, landings, landingStale: async () => false }, now + PASS_TO_PUSH_MS)).toEqual([]);
+  });
 
   it("turning the switch off mid-train: members already in it still land on their exact base, a new arrival takes today's path", async () => {
     const c = await setup();

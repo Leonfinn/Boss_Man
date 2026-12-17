@@ -787,7 +787,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     messageDelivered,
 
     /** Turns the hold on. Idempotent: a second call returns the hold that is already on. // leader-only */
-    async start(opts: { reason?: string; minutes?: number; kind?: HoldKind; auto?: AutoWrap } = {}): Promise<Hold> {
+    async start(opts: { reason?: string; minutes?: number; kind?: HoldKind; auto?: AutoWrap; why?: string } = {}): Promise<Hold> {
       const kind = opts.kind ?? "update";
       const have = await getHold(db);
       if (have) {
@@ -834,6 +834,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         if (kind === "settings" && have.kind !== "settings") {
           const up: Hold = { ...have, kind, reason: SETTINGS_REASON, swapped: {} };
           await save(up);
+          // BOS-4360: what asked for the setting change, kept in the update's record (Settings → Updates).
+          if (opts.why) await history.event(up.since, `Setting change asked for during this hold: ${opts.why}`);
           return up;
         }
         // A real update asked for while the owner's wrap-up hold is on (BOS-929): the update takes over, since it
@@ -872,6 +874,9 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const auto = kind === "wrapup" ? opts.auto : undefined;
       const h: Hold = { reason: opts.reason ?? (kind === "settings" ? SETTINGS_REASON : kind === "wrapup" ? (auto ? "Boss Man is wrapping up for the runner update" : forUpdate !== "none" ? `asking agents to wrap up for the ${forUpdate} update` : "asking agents to wrap up") : "runner update"), kind, since: t.toISOString(), deadline: new Date(t.getTime() + minutes * 60_000).toISOString(), minutes, ...(kind === "wrapup" ? { forUpdate, tie, wrapSince: t.toISOString(), ...(auto ? { auto } : {}) } : {}) };
       await save(h);
+      // BOS-4360: on 17 Dec nobody could say which setting the 04:49 recreate applied. The caller says what is off, and it is
+      // kept in the update's record (Settings → Updates) and in the note below.
+      if (opts.why) await history.event(h.since, `Why: ${opts.why}`);
       const said = kind === "settings" ? WRAP_UP_SETTINGS : kind === "wrapup" ? (auto ? WRAP_UP_AUTO : WRAP_UP_ASKED) : WRAP_UP;
       // Boss Man's own wrap-up asks agents to finish only from its tellAt (the wrapup pass in step tells them then).
       const later = !!auto && Date.parse(auto.tellAt) > t.getTime();
@@ -885,7 +890,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           ? `The runner update you queued starts when the server update's trial ends (${fmtTime(new Date(auto.startsAt))}). ${later ? `New checks are held from now. Agents keep working until ${fmtTime(new Date(auto.tellAt))}: then running agents are asked to finish their step and stop cleanly, and new runs are held` : "New runs and checks are held from now, and running agents were asked to finish their step and stop cleanly"}; urgent work and live fixes still start. It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.`
           : kind === "wrapup"
             ? `Every running agent was asked to finish its step and stop cleanly. Nothing new starts in any company until you cancel the wrap-up or the update it was for finishes. Runs still going after ${minutes} minutes are only flagged, never stopped for you.`
-            : `Nothing new starts in any company. Each runner is ${kind === "settings" ? "recreated with the new settings" : "swapped"} as its company goes idle. If runs are still going after ${minutes} minutes, you will be asked.`,
+            : `Nothing new starts in any company. Each runner is ${kind === "settings" ? "recreated with the new settings" : "swapped"} as its company goes idle. If runs are still going after ${minutes} minutes, you will be asked.${opts.why ? ` Why: ${opts.why}` : ""}`,
         link: "#/settings/updates",
       });
       return kind === "wrapup" ? { ...h, wrapSince: h.since, wrapNotRespondingAfter: WRAPUP_NOT_RESPONDING_MINUTES, wrapSent: told } : { ...h, startTold: told };

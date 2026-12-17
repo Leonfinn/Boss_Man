@@ -95,7 +95,8 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  startDrain: () => maintenance.start({ kind: "settings" }),
+  // BOS-4360: the reason (which runner is off its plan, and what) goes into the update's record.
+  startDrain: (why) => maintenance.start({ kind: "settings", why: `Boss Man's once-a-minute runner sizing check found that ${why}` }),
 });
 const bg = createBackground(
   [
