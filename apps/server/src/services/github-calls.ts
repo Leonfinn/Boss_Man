@@ -2,10 +2,11 @@
 // kind (push, branch_delete, rerun, cancel, read) and result (ok, refused, rate_limited). Kept 90 days by a daily prune job.
 // Size ceiling: at most ~24 x 5 x 3 rows a day per project, under 20 MB in total after 90 days. Alerts the CEO when the daily
 // prune finds the table over 20 MB or when refused GitHub calls pass 5 in one UTC hour (once only for the same reason).
-import { and, eq, sql } from "drizzle-orm";
+// The same prune removes the daily CI-account profile answers (github_account_checks, BOS-4316) older than 90 days.
+import { and, eq, lte, sql } from "drizzle-orm";
 import { findCredential } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { companies, decisions, githubCallCounts } from "../db/schema.js";
+import { companies, decisions, githubAccountChecks, githubCallCounts } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
 
 export const GITHUB_CALL_KINDS = ["push", "branch_delete", "rerun", "cancel", "read"] as const;
@@ -203,6 +204,8 @@ export function githubCallsService(db: Db, deps: GithubCallsDeps = {}) {
    */
   async function prune(opts: { days?: number; batch?: number; now?: Date; stop?: () => boolean; maxBatches?: number } = {}): Promise<{
     deleted: number;
+    /** BOS-4316: daily CI-account profile answers older than the retention, removed with the counts. */
+    accountDeleted: number;
     bytes: number | null;
     alerted: boolean;
   }> {
@@ -221,6 +224,15 @@ export function githubCallsService(db: Db, deps: GithubCallsDeps = {}) {
       deleted += n;
       if (n < batch) break;
     }
+
+    // BOS-4316: the daily CI-account profile answers (one row a company and day) are kept 90 days: today and the 89 days
+    // before it, so a company holds at most 90 rows.
+    const accountDeleted = (
+      await db
+        .delete(githubAccountChecks)
+        .where(lte(githubAccountChecks.day, cutoff.toISOString().slice(0, 10)))
+        .returning({ day: githubAccountChecks.day })
+    ).length;
 
     let alerted = false;
     const bytes = await readTableBytes();
@@ -247,7 +259,7 @@ export function githubCallsService(db: Db, deps: GithubCallsDeps = {}) {
         alerted = !!res;
       }
     }
-    return { deleted, bytes, alerted };
+    return { deleted, accountDeleted, bytes, alerted };
   }
 
   return { record, prune, tableSizeBytes: readTableBytes };

@@ -158,6 +158,10 @@ export const ALERT_KINDS = {
   github_calls_table_size: {
     topRung: "ceo",
   },
+  // github-account-watch.ts (BOS-4316): GitHub's public page for the CI account answered 404 or sent the reader away.
+  github_account_hidden: {
+    topRung: "ceo",
+  },
   // sweeps.ts missedWork (BOS-1015): a ticket woken again and again with nothing running on it. The Scrum Master
   // settles it first, then the CEO; it reaches the owner only if the CEO escalates it.
   looks_stuck: {

@@ -2928,3 +2928,27 @@ export const githubCallCounts = pgTable(
     index("github_call_counts_company_hour_idx").on(t.companyId, t.hour),
   ],
 );
+
+/**
+ * BOS-4316: the daily answer to one tokenless read of the CI account's public GitHub profile page (one row per company
+ * and UTC day). GitHub hides suspended or flagged bot accounts (the page answers 404) while their tokens may still push.
+ * Kept 90 days by the same daily prune as github_call_counts: at most 90 rows a company, far under 1 MB.
+ */
+export const githubAccountChecks = pgTable(
+  "github_account_checks",
+  {
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    /** UTC day of the read, as YYYY-MM-DD. */
+    day: date("day", { mode: "string" }).notNull(),
+    /** The account's public login (not a secret). */
+    login: text("login").notNull(),
+    /** visible | hidden | redirected | unclear (a 429, a 5xx or no answer: never alerts). */
+    answer: text("answer").notNull(),
+    /** The HTTP status, or null when no answer came back. */
+    status: integer("status"),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
+    /** The CEO alert for this day has been raised. */
+    alerted: boolean("alerted").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.companyId, t.day] })],
+);
