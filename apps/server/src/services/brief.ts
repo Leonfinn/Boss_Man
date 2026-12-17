@@ -34,6 +34,17 @@ type BriefInput = {
   plain?: boolean;
 };
 
+/**
+ * BOS-4386: the merge line's banner text for a company, as the owner reads it on Decisions (null when the line shows no banner).
+ * The CEO's brief carries it so the CEO never tells the owner merges are fine while the banner says they are stuck.
+ */
+export type MergeLineBanner = (companyId: string) => Promise<string | null>;
+// shortcut: one source per server process, set once by app.ts at start-up; lost on restart, harmless because start-up registers it again.
+let mergeLineBanner: MergeLineBanner | null = null;
+export function setMergeLineBanner(fn: MergeLineBanner | null): void {
+  mergeLineBanner = fn;
+}
+
 export async function buildBrief(db: Db, { companyId, agentId, role, since, now, plain }: BriefInput): Promise<string> {
   const age = (d: Date) => {
     const m = Math.max(0, Math.round((now.getTime() - d.getTime()) / 60_000));
@@ -143,11 +154,13 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     const companyRefused = heldReady.filter((h) => h.scope === "company").length;
     const queueHeld = heldReady.filter((h) => h.scope === "queue");
     const queueWhy = queueHeld[0] ? queueHeld[0].ticket.stateNote?.replace(/\. It starts by itself.*$/, "") : null;
+    const banner = role === "ceo" && mergeLineBanner ? await mergeLineBanner(companyId).catch(() => null) : null;
     body = [
       ...(hold ? [`UPDATE PENDING: Boss Man is waiting for runs to finish so it can update the runners (${hold.reason}, since ${hold.since.slice(0, 16).replace("T", " ")} UTC). No new run starts anywhere until it is done: do not delegate new work or open new tickets for now, finish what is in flight, and leave the rest for after.`, ""] : []),
       // BOS-1636: "blocked" counts real blocks only; merged work waiting for its live check is shown apart.
       // DR-080: "watching" is its own stored state (merged work on its after-merge checks), shown like the others.
       `Tickets: ${["backlog", "ready", "in_progress", "blocked", "watching", "review", "done"].map((s) => `${s} ${s === "blocked" ? blockedNow.blocked : n(s)}`).join(", ")}${blockedNow.liveCheck ? `, merged and waiting for a live check ${blockedNow.liveCheck} (not stuck)` : ""}.`,
+      ...(banner ? [`Merge line, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`] : []),
       ...(companyRefused ? [`At company limit: ${companyRefused} Ready ticket${companyRefused === 1 ? "" : "s"} refused. Agents may sit idle until one in-progress ticket finishes or the owner raises the limit in Settings.`] : []),
       ...(queueHeld.length ? [`New starts held: ${queueHeld.length} Ready ticket${queueHeld.length === 1 ? "" : "s"} wait${queueHeld.length === 1 ? "s" : ""} while the merge line or check queue is long${queueWhy ? ` (${queueWhy.replace(/^Held: /, "")})` : ""}. Finish and merge work in flight; they start by themselves when it is shorter.`] : []),
       ...section("Owner's setup (from the record: say nothing about it that this contradicts)", [...ownerSetupLines(await ownerSetupFacts(db, companyId)), ...(await workerSetupLines(db, companyId).catch(() => []))]),

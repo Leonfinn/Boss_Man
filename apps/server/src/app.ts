@@ -141,7 +141,8 @@ import { SkillError, skillsService } from "./services/skills.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
-import { buildBrief } from "./services/brief.js";
+import { buildBrief, setMergeLineBanner } from "./services/brief.js";
+import { lineBannerText } from "./services/merge-line-health.js";
 import { wikiSemanticService } from "./services/wiki-semantic.js";
 import { bossCostService } from "./services/boss-cost.js";
 import { ownerAnswerEmbedLoop } from "./services/owner-answers.js";
@@ -1603,6 +1604,11 @@ export async function buildApp(opts: AppOptions) {
       .from(checkJobs)
       .where(and(eq(checkJobs.state, "queued"), eq(checkJobs.companyId, companyId), eq(checkJobs.scope, "quick"), ne(checkJobs.kind, "merge")));
     return { merges: await mergeQueue.waitingCount(companyId), quickChecks: q?.n ?? 0, ...(want?.owner ? { ownerWaiting: (await decisionsSvc.queueTally({ companyId })).open } : {}) };
+  });
+  // BOS-4386: the CEO's brief carries the banner the owner sees on Decisions, from the Merge queue's one verdict (same words).
+  setMergeLineBanner(async (companyId) => {
+    const view = await mergeQueue.get(companyId);
+    return view.line ? lineBannerText(view.line, (iso) => `${new Date(iso).toISOString().slice(11, 16)} UTC`) : null;
   });
   // BOS-2058: every update wait that is on, for the owner's screens and the CEO's server_status (one list, update-waits.ts).
   const currentUpdateWaits = async () => {

@@ -1,0 +1,178 @@
+// BOS-4386: marking a ticket as the fix for the merge check starts it. On 17 Dec the fix for main (BOS-4381) was marked while it
+// sat in Backlog, so its assignee was never woken, and the red banner on Decisions said "nobody is working on it" for hours while
+// the CEO told the owner merges were fine. Now the mark moves Backlog to Ready, wakes the assignee at once (over their other
+// work), tells the CEO, and the CEO's brief carries the banner's own words.
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { buildApp } from "../src/app.js";
+import { openPglite } from "../src/db/client.js";
+import { agents, companies, reviewRequests, runs, tickets, wakes } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { agentWipHold, jumpsLimits } from "../src/services/agent-wip.js";
+import { MERGE_FIX_MARKED_REASON, startMergeCheckFix } from "../src/services/merge-check-fix.js";
+import { workService } from "../src/services/work.js";
+import { lineBannerText } from "../src/services/merge-line-health.js";
+import { wakeClass } from "../src/services/wake-classes.js";
+
+let ctx: Awaited<ReturnType<typeof setup>>;
+const clients: Client[] = [];
+
+async function setup() {
+  const { db, close } = await openPglite();
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  await built.app.listen({ host: "127.0.0.1", port: 0 });
+  const base = `127.0.0.1:${(built.app.server.address() as { port: number }).port}`;
+  const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
+  const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
+  const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  const co = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
+  await db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co.company.id));
+  const dev = (await req("POST", `/api/companies/${co.company.id}/agents`, { name: "Kit" })).json() as { id: string };
+  const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
+  const ticket = async (patch: Partial<typeof tickets.$inferInsert> = {}) =>
+    (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: "Fix main CI", number: 4381, systemState: "backlog", assigneeAgentId: dev.id, ...patch }).returning())[0]!;
+  return { ...built, db, close, base, req, co, dev, project, ticket };
+}
+
+beforeEach(async () => {
+  ctx = await setup();
+});
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((c) => c.close()));
+  await ctx.app.close();
+  await ctx.close();
+});
+
+async function agentFor(agentId: string) {
+  const token = await issueRunToken(ctx.db, { companyId: ctx.co.company.id, agentId, runId: randomUUID() });
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+  clients.push(c);
+  return c;
+}
+const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
+const row = async (id: string) => (await ctx.db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
+const wakesFor = async (agentId: string) => (await ctx.db.select().from(wakes)).filter((w) => w.agentId === agentId);
+
+describe("marking a ticket as the merge-check fix starts it (BOS-4386)", () => {
+  it("a fix marked while in Backlog goes to Ready and its assignee is woken at once", async () => {
+    const t = await ctx.ticket();
+    const ceo = await agentFor(ctx.co.ceo.id);
+    const out = textOf(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, fixesMergeCheck: true, reason: "Main is red: this is the fix." } }));
+    expect(out).toMatch(/moved from Backlog to Ready/);
+    expect(out).toMatch(/Kit was woken to start it now/);
+    const after = await row(t.id);
+    expect(after.fixesMergeCheck).toBe(true);
+    expect(after.systemState).toBe("ready");
+    // On the old code the ticket stayed in Backlog and no wake was queued for Kit: this is the 17 Dec fault.
+    const kit = (await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id);
+    expect(kit).toHaveLength(1);
+    expect(kit[0]).toMatchObject({ reason: "assigned", priority: 3 });
+    expect(kit[0]!.note).toMatch(/marked as the fix for the merge check/);
+  });
+
+  it("a fix already in progress is left where it is and nobody is woken", async () => {
+    const t = await ctx.ticket({ systemState: "in_progress" });
+    const ceo = await agentFor(ctx.co.ceo.id);
+    const out = textOf(await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, fixesMergeCheck: true, reason: "Main is red: this is the fix." } }));
+    expect(out).not.toMatch(/woken/);
+    expect((await row(t.id)).systemState).toBe("in_progress");
+    expect((await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id)).toHaveLength(0);
+  });
+
+  it("clearing the mark moves nothing and wakes nobody", async () => {
+    const t = await ctx.ticket({ fixesMergeCheck: true });
+    const ceo = await agentFor(ctx.co.ceo.id);
+    await ceo.callTool({ name: "update_ticket", arguments: { ticketId: t.id, fixesMergeCheck: false, reason: "Not the fix after all." } });
+    expect((await row(t.id)).systemState).toBe("backlog");
+    expect((await wakesFor(ctx.dev.id)).filter((w) => w.ticketId === t.id)).toHaveLength(0);
+  });
+
+  describe("startMergeCheckFix, called by someone who is not the CEO", () => {
+    const work = () => workService(ctx.db);
+    const sent: Array<{ agentId: string; reason: string; ticketId?: string | null; priority?: number; note: string }> = [];
+    const wake = async (agentId: string, w: { reason: string; note: string; ticketId?: string | null; priority?: number }) => {
+      sent.push({ agentId, ...w });
+    };
+    beforeEach(() => {
+      sent.length = 0;
+    });
+
+    it("wakes the assignee and the CEO, each once, with high priority", async () => {
+      const t = await ctx.ticket();
+      await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, t.id));
+      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      expect(said).toBe("It is marked as the fix, moved from Backlog to Ready, Kit was woken to start it now and the CEO was told.");
+      expect(sent.map((s) => [s.agentId, s.reason, s.priority])).toEqual([
+        [ctx.dev.id, "assigned", 3],
+        [ctx.co.ceo.id, MERGE_FIX_MARKED_REASON, 3],
+      ]);
+      expect(sent[1]!.note).toMatch(/Kit was woken to start it at once/);
+    });
+
+    it("with nobody assigned: nothing moves, the CEO is told to assign it", async () => {
+      const t = await ctx.ticket({ assigneeAgentId: null });
+      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      expect(said).toMatch(/nobody is assigned/);
+      expect((await row(t.id)).systemState).toBe("backlog");
+      expect(sent.map((s) => [s.agentId, s.reason])).toEqual([[ctx.co.ceo.id, MERGE_FIX_MARKED_REASON]]);
+    });
+
+    it("with a paused assignee: the CEO is told, the paused agent is not woken", async () => {
+      const t = await ctx.ticket();
+      await ctx.db.update(agents).set({ paused: true }).where(eq(agents.id, ctx.dev.id));
+      const said = await startMergeCheckFix(ctx.db, work(), wake, { ticketId: t.id, byAgentId: null, runId: null });
+      expect(said).toMatch(/Kit is paused/);
+      expect(sent.map((s) => s.agentId)).toEqual([ctx.co.ceo.id]);
+    });
+
+    it("the new wake reason is a waiting-class one, so the CEO's wake is never dropped", () => {
+      expect(wakeClass(MERGE_FIX_MARKED_REASON)).toBe("waiting");
+    });
+  });
+
+  it("the fix starts over the agent's other work: the mark skips the 'Next up' wait an ordinary start has", async () => {
+    const other = await ctx.ticket({ number: 4300, title: "Something else", systemState: "in_progress" });
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: other.id, startedAt: new Date() });
+    const plain = await ctx.ticket({ systemState: "ready" });
+    // Old code: the fix is held as Kit's "Next up" behind the ticket Kit is running, so it waits for that run to finish.
+    expect((await agentWipHold(ctx.db, plain)).hold?.scope).toBe("next_up");
+    const marked = (await ctx.db.update(tickets).set({ fixesMergeCheck: true }).where(eq(tickets.id, plain.id)).returning())[0]!;
+    expect((await agentWipHold(ctx.db, marked)).hold).toBeNull();
+    expect(jumpsLimits({ urgent: false, fixesMergeCheck: true })).toBe(true);
+    expect(jumpsLimits({ urgent: true })).toBe(true);
+    expect(jumpsLimits({ urgent: false })).toBe(false);
+  });
+});
+
+describe("the CEO's brief carries the banner the owner sees (BOS-4386)", () => {
+  it("a stalled fix: the brief has the banner's own words, with who has it and no 'nobody is working on it'", async () => {
+    const fix = await ctx.ticket({ systemState: "ready", fixesMergeCheck: true });
+    for (const [n, title] of [[1, "Held one"], [2, "Held two"]] as const) {
+      const t = await ctx.ticket({ number: 5000 + n, title, systemState: "review" });
+      await ctx.db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", round: 1, status: "approved" });
+    }
+    const view = (await ctx.req("GET", `/api/companies/${ctx.co.company.id}/merge-queue`)).json() as { line: Parameters<typeof lineBannerText>[0] };
+    expect(view.line).toMatchObject({ state: "stuck", cause: "fix_stalled" });
+    const banner = lineBannerText(view.line, (iso) => `${new Date(iso).toISOString().slice(11, 16)} UTC`)!;
+    expect(banner).toMatch(/^Merges are stuck: The fix for main, BOS-4381, has stalled\. /);
+    expect(banner).toMatch(/Kit has it but has not started a run on it yet/);
+    expect(banner).not.toMatch(/nobody is working on it/);
+    const brief = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
+    expect(brief).toContain(`Merge line, the banner the owner sees (say nothing about merges that this contradicts): ${banner}`);
+    // Once Kit's run starts, both say who has it and since when.
+    await ctx.db.insert(runs).values({ companyId: ctx.co.company.id, agentId: ctx.dev.id, ticketId: fix.id, startedAt: new Date("2026-12-17T14:40:00Z") });
+    await ctx.db.update(tickets).set({ systemState: "in_progress" }).where(eq(tickets.id, fix.id));
+    const after = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
+    expect(after).toMatch(/Merges are held: .*BOS-4381 \(being fixed by Kit \(started 14:40 UTC\)\)/);
+    expect(after).not.toMatch(/nobody is working on it/);
+  });
+
+  it("a healthy line adds no merge-line line to the brief", async () => {
+    const brief = ((await ctx.req("GET", `/api/companies/${ctx.co.company.id}/brief`)).json() as { markdown: string }).markdown;
+    expect(brief).not.toMatch(/Merge line, the banner the owner sees/);
+  });
+});

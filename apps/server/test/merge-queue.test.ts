@@ -64,7 +64,14 @@ describe("merge queue screen (BOS-587)", () => {
     await c.db.insert(runs).values({ companyId: c.company.id, agentId: zippy!.id, ticketId: fix.id, startedAt: new Date("2026-11-25T16:05:00Z") });
     expect((await queue(c)).line).toMatchObject({ fixes: [{ stateText: "being fixed by Zippy (started 16:05 UTC)" }] });
     await c.db.update(tickets).set({ systemState: "ready" }).where(eq(tickets.id, fix.id));
-    expect((await queue(c)).line).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 2 });
+    // BOS-4386: assigned and woken but not started: the banner names who has it and never says "nobody is working on it" (17 Dec, BOS-4381).
+    const stalled = (await queue(c)).line as { state: string; cause: string; others: number; reason: string };
+    expect(stalled).toMatchObject({ state: "stuck", cause: "fix_stalled", others: 2 });
+    expect(stalled.reason).toMatch(/Zippy has it but has not started a run on it yet/);
+    expect(stalled.reason).not.toMatch(/nobody is working on it/);
+    // Truly nobody on it: the old words stay, because they are true.
+    await c.db.update(tickets).set({ assigneeAgentId: null }).where(eq(tickets.id, fix.id));
+    expect((await queue(c)).line).toMatchObject({ state: "stuck", cause: "fix_stalled", reason: expect.stringMatching(/it is not started, so nobody is working on it/) });
   });
 
   describe("held behind a fix: the fix's own state (R28)", () => {

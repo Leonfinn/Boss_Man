@@ -47,6 +47,8 @@ const WAKE_TABLE = {
   "line holder sent back": "waiting",
   // Line holder stuck (R40, BOS-1685): a main fix has held the merge line over 2 hours; the CEO picks quarantine or revert, once per fix.
   "line holder stuck": "waiting",
+  // BOS-4386: a ticket was marked as the fix for the merge check: the CEO hears it was moved to Ready and its assignee woken. Never dropped.
+  "merge fix marked": "waiting",
   // BOS-3569: main is red and Boss Man picked a ticket as its fix (its checks now go first); the CEO hears which and why, once per ticket.
   "fix first picked": "waiting",
   // The start brake has no limit and the merge line has grown for an hour (R47): the CEO hears once per stretch. Never dropped.
@@ -231,6 +233,7 @@ const CEO_TREATMENT = {
   "idle check slot": "immediate",
   "line holder sent back": "immediate",
   "line holder stuck": "immediate",
+  "merge fix marked": "immediate",
   "fix first picked": "immediate",
   "merge start brake off": "immediate",
   "nothing startable": "immediate",
