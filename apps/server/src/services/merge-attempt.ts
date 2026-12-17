@@ -9,9 +9,8 @@ import { checkFailureFacts, fullCheckAtGate, fullLogPointer, deepChecks, renderT
 import { checkJobs, checkResults, checkWorkers, runners, ticketMessages, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
-import { GitHostError, type GitHostConfig } from "./git-hosts.js";
+import { GitHostError } from "./git-hosts.js";
 import type { CiTarget } from "./ci-publish.js";
-import { classifyGitPushError } from "./github-calls.js";
 import { latestRows } from "./review-kinds.js";
 import { supersedeSignoffs } from "./decisions.js";
 import { ticketCheckPriority } from "./check-gate.js";
@@ -426,9 +425,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   const attempt: MergeAttempt = { t, ticketId, opts, runner, repoUrl, defaultBranch, verifyCommand, landing, gitHost, gitApiBase, githubCi, deepVerifyCommand, touch, inReview, leftReview, ask, sendBack, keepBounce, whileActive, readDiff, changed, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkFailed, checkPrio, serverChecks, ci: null, flakyCheck: null };
   // BOS-1070: the GitHub CI step (merge-ci-step.ts) sets attempt.ci when this merge waits for GitHub CI.
   const ciParts = await ciStep.call(this, ctx, attempt);
-  const { ci } = attempt;
   const { unqueuedChecks } = ciParts;
-  if (!ci) {
+  if (!attempt.ci) {
     const r = await unqueuedChecks({ stopped: false });
     if (r) return r;
   }
@@ -543,21 +541,9 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
   // The CI branch has done its job (BOS-1070); deleted so the host doesn't collect one per merge. Best effort.
-  if (ci && m.status === "merged") {
-    const tokenName = ci.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-    void ask<MergeResult>((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message: "unpublish", phase: "unpublish" }), MERGE_WAIT_MS)
-      .then((res) => {
-        if (res.status === "unpublished") {
-          return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
-        }
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/couldn't delete/i.test(msg)) {
-          return Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: classifyGitPushError(msg) })).catch(() => undefined);
-        }
-      });
-  }
+  // BOS-4325: when "Wait for GitHub CI before merging" is off, send zero branch-delete pushes to GitHub.
+  // BOS-4245: dropCiBranch records the branch_delete GitHub call when unpublish runs.
+  if (m.status === "merged" && ciParts.hasPushedCi() && (await ctx.waitForCi().catch(() => false))) void ciParts.dropCiBranch();
   // BOS-690 (DR-037): the gate renumbered a clashing migration itself. One line, no wake, no card: nothing for anyone to do.
   if (m.status === "merged" && m.renamed?.length) {
     const names = m.renamed.map((r) => `${r.from} landed as ${r.to}`).join("; ");
