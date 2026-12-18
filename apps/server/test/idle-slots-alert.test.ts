@@ -8,7 +8,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies, decisions, projects, runs, settings, ticketDependencies, tickets, wakes } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
-import { busyAgentIds } from "../src/services/agent-wip.js";
+import { busyAgentIds, setStartHoldCounts } from "../src/services/agent-wip.js";
 import { idleSlotsGoneReason, idleSlotsSweep } from "../src/services/idle-slots-alert.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, type DetectedFault } from "../src/services/stuck-ledger-detectors.js";
 
@@ -32,6 +32,7 @@ beforeEach(async () => {
   ivyId = ivy!.id;
 });
 afterEach(async () => {
+  setStartHoldCounts(null);
   await close();
 });
 
@@ -112,6 +113,24 @@ describe("nothing is running alert", () => {
     await sweep(at(91), raised).run(); // hold lifted: clock starts
     expect((await sweep(at(105), raised).run()).raised).toBe(0);
     expect((await sweep(at(106), raised).run()).raised).toBe(1);
+  });
+
+  // BOS-4284 (seen 13 Dec, BOS-4283): Boss Man's own new-starts hold (BOS-1489) keeps a Ready ticket in Ready on purpose while the
+  // merge queue is over its limit, so it is not waiting for work: the "no work run" finding must not raise a card the CEO can't fix.
+  it("raises nothing while the only Ready ticket is held by the new-starts hold, and raises again once the line is shorter", async () => {
+    await db.update(companies).set({ holdStartsMergesWaiting: 27 }).where(eq(companies.id, companyId));
+    let merges = 29;
+    setStartHoldCounts(async () => ({ merges, quickChecks: 0 }));
+    await addTicket("Held by the line");
+    const raised: Array<Record<string, unknown>> = [];
+    for (const m of [0, 15, 45, 90]) expect((await sweep(at(m), raised).run()).raised).toBe(0);
+    expect(raised).toHaveLength(0);
+    expect(await db.select().from(settings)).toHaveLength(0);
+    // The line is shorter: the ticket is no longer held, so a genuinely idle company still gets its card (control).
+    merges = 20;
+    await sweep(at(91), raised).run(); // clock starts
+    expect((await sweep(at(106), raised).run()).raised).toBe(1);
+    expect(String(raised[0]!.evidence)).toContain("Held by the line");
   });
 
   it("raises nothing when every waiting ticket's agent waits for a used-up account; another agent's ticket still counts", async () => {

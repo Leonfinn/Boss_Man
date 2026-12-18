@@ -5,8 +5,20 @@
 // status checks, permissions) and 409 (conflicts, head out of date) with a message.
 import { strFromU8, unzipSync } from "fflate";
 import { apiBaseFor, parseRepoUrl, redactForModel, type GitHostKind } from "@boss-man/shared";
+import { classifyGithubHttpResult, RATE_LIMIT_TEXT, type GithubCallEvent, type GithubCallKind } from "./github-calls.js";
+import { parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 
-export type GitHostConfig = { kind: GitHostKind; apiBase: string; owner: string; repo: string };
+export type GitHostConfig = {
+  kind: GitHostKind;
+  apiBase: string;
+  owner: string;
+  repo: string;
+  /** BOS-4245: optional metadata for hourly GitHub call counting (never holds a token value). */
+  companyId?: string;
+  projectId?: string | null;
+  /** Secret name of the token used for this call (e.g. "GIT_TOKEN" or "GIT_CI_TOKEN"). */
+  tokenName?: string;
+};
 export type PullRequest = { number: number; url: string; merged: boolean; closed: boolean; mergeCommit: string | null };
 /** What a commit's checks say (R86). GitHub's older commit statuses (not Actions check runs) aren't read. */
 export type CommitChecks = { state: "passed" | "failed" | "pending" | "none"; failing: string[]; total?: number; /** A page for the run: the first failing one, else the first reported (BOS-1418). */ url?: string };
@@ -102,19 +114,40 @@ export function summaryCovered(message: string, named: string[]): boolean {
   });
 }
 /** BOS-2082: GitHub's answer to a re-run of failed jobs; `why` is said on the ticket when it refused. */
-export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string };
+export type RerunAnswer = { ok: true } | { ok: false; status?: number; why: string; /** BOS-4238: GitHub's own words (redacted, cut), kept so a refused account can be told from a missing permission. */ said?: string; /** BOS-4238: no call was made: the second account's token is paused after GitHub refused it as suspended, blocked or revoked. */ paused?: true; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
+/** GitHub's message in one line, redacted and cut (a refusal is quoted on cards and tickets). */
+export const saidOf = (message: string): string => redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
+/**
+ * BOS-4238: what a refusal of an Actions write by the second account's token means. "stopped": the account or its token is
+ * gone (401, or 403 saying suspended, revoked, bad credentials, or a blocked, disabled, flagged or locked account/user/token),
+ * so the owner's own token must never be tried in its place. "rate_limited" (BOS-4319): GitHub answered with a rate-limit
+ * refusal (429, or 403 with rate-limit headers/text), so the call must never be sent again with the other account's token.
+ * "other": a missing permission or collaborator seat, which is what the fall back to GIT_TOKEN (BOS-2345) was written for.
+ * Wording GitHub gives for a suspension is not yet confirmed from a real refusal, so a 403 with other words stays "other"
+ * (the old fall back); a 401 is always "stopped".
+ */
+const STOPPED_WORDS = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
+export function actionsRefusalKind(status: number | undefined, message: string, opts?: { rateLimited?: boolean }): "stopped" | "rate_limited" | "other" {
+  if (opts?.rateLimited || status === 429 || (status === 403 && RATE_LIMIT_TEXT.test(message))) return "rate_limited";
+  if (status === 401) return "stopped";
+  return status === 403 && STOPPED_WORDS.test(message) ? "stopped" : "other";
+}
 /** The refusal in plain words, with GitHub's own status and message (redacted, cut) so the cause is on record. */
-export function rerunRefusal(status: number, message: string): string {
+export function rerunRefusal(status: number, message: string, rateLimited = false): string {
   const said = redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
+  if (rateLimited || status === 429 || (status === 403 && RATE_LIMIT_TEXT.test(message)))
+    return `GitHub rate-limited the re-run (HTTP ${status}: ${said})`;
   if (status === 401 || status === 403 || /not accessible by|must have admin|permission/i.test(message))
     return `the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered ${status}: ${said}`;
   return `GitHub refused to re-run the failed jobs (${status ? `HTTP ${status}` : "no answer"}: ${said})`;
 }
 /** BOS-2301: what cancelling a commit's unfinished runs did. `still` null: the runs couldn't be read, so it isn't known. */
-export type CancelAnswer = { cancelled: number; still: number | null; refused?: string };
+export type CancelAnswer = { cancelled: number; still: number | null; refused?: string; /** BOS-4238: GitHub's status and own words for the refusal, so a refused account can be told from a missing permission. */ status?: number; said?: string; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** BOS-2301: a refused cancel in plain words, with GitHub's own status and message (redacted, cut). */
-export function cancelRefusal(status: number, message: string): string {
+export function cancelRefusal(status: number, message: string, rateLimited = false): string {
   const said = redactForModel(message).replace(/\s+/g, " ").slice(0, 200);
+  if (rateLimited || status === 429 || (status === 403 && RATE_LIMIT_TEXT.test(message)))
+    return `GitHub rate-limited the cancel (HTTP ${status}: ${said})`;
   if (status === 401 || status === 403 || /not accessible by|must have admin|permission/i.test(message))
     return `the git token can't cancel GitHub runs (it needs Actions: Read and write); GitHub answered ${status}: ${said}`;
   return `GitHub refused to cancel the run (${status ? `HTTP ${status}` : "no answer"}: ${said})`;
@@ -156,11 +189,16 @@ export type CompareDetail = { commits: Array<{ sha: string; message: string; par
 /** BOS-1749: every branch the merge gate pushes for CI starts with this (protocol.ts ciBranchFor); the only branches ever deleted. */
 export const CI_BRANCH_PREFIX = "bossman-ci/";
 export class GitHostError extends Error {
+  readonly rateLimited: boolean;
+  readonly retryAt?: Date;
   constructor(
     readonly status: number,
     message: string,
+    opts?: { rateLimited?: boolean; retryAt?: Date },
   ) {
     super(message);
+    this.rateLimited = !!opts?.rateLimited;
+    this.retryAt = opts?.retryAt;
   }
 }
 
@@ -205,7 +243,8 @@ export async function readFailureLog(cfg: GitHostConfig, jobId: number, read: ()
   } catch (e) {
     const status = e instanceof GitHostError ? e.status : 0;
     const why =
-      status === 401 || status === 403 ? "the git token isn't allowed to read job logs"
+      e instanceof GitHostError && e.rateLimited ? "GitHub rate-limited the request"
+      : status === 401 || status === 403 ? "the git token isn't allowed to read job logs"
       : status === 404 || status === 410 ? "GitHub no longer has it (logs expire, or the job was deleted)"
       : status === 413 ? "it is too large to read"
       : `GitHub's answer couldn't be read (${(e instanceof Error ? e.message : String(e)).slice(0, 150)})`;
@@ -239,18 +278,82 @@ const toWorkflowRun = (r: Record<string, unknown>): WorkflowRun => {
   };
 };
 
-export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
+export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: GithubCallEvent) => Promise<void> | void; rateLimit?: GithubRateLimitGate; now?: () => Date } = {}) {
   const http = opts.fetch ?? fetch;
+  const now = opts.now ?? (() => new Date());
+
+  const repoOf = (cfg: GitHostConfig) => `${cfg.owner}/${cfg.repo}`;
 
   const authHeaders = (cfg: GitHostConfig, token: string): Record<string, string> =>
     cfg.kind === "github"
       ? { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" }
       : { authorization: `token ${token}`, accept: "application/json" };
 
-  /** A GET with no token (BOS-1733): a public GitHub repo's annotations and runs need none. */
-  const anonymousGet = (cfg: GitHostConfig, path: string) => call(cfg, null, "GET", path);
+  /** BOS-4319: wait if this GitHub repository is currently rate-limited (with any token); never drops the call. */
+  async function waitRateLimit(cfg: GitHostConfig) {
+    if (!opts.rateLimit || cfg.kind !== "github") return;
+    await opts.rateLimit.wait(repoOf(cfg));
+  }
 
-  async function call(cfg: GitHostConfig, token: string | null, method: string, path: string, body?: unknown) {
+  /** BOS-4245 & BOS-4319: records one GitHub HTTP call by token secret name, kind and result, and enforces repo rate-limit waits. */
+  async function recordCall(
+    cfg: GitHostConfig,
+    token: string | null,
+    kind: GithubCallKind,
+    res: Response,
+    extra: { message?: string; okStatuses?: readonly number[]; optionalProbe?: boolean } = {},
+  ): Promise<{ rateLimited: boolean; retryAt?: Date }> {
+    if (cfg.kind !== "github") return { rateLimited: false };
+    const tokenName = token === null ? "anonymous" : (cfg.tokenName ?? "GIT_TOKEN");
+    const result = classifyGithubHttpResult(res.status, {
+      headers: res.headers,
+      message: extra.message,
+      okStatuses: extra.okStatuses,
+      optionalProbe: extra.optionalProbe,
+    });
+    if (opts.onCall && cfg.companyId) {
+      try {
+        await opts.onCall({ companyId: cfg.companyId, projectId: cfg.projectId ?? null, tokenName, kind, result });
+      } catch {
+        // Counting must never break a GitHub operation.
+      }
+    }
+    if (result === "rate_limited") {
+      const retryAt = parseGithubRateLimitUntil(res.headers, now());
+      if (opts.rateLimit) {
+        try {
+          await opts.rateLimit.record({
+            repo: repoOf(cfg),
+            companyId: cfg.companyId ?? null,
+            projectId: cfg.projectId ?? null,
+            tokenName,
+            until: retryAt,
+            status: res.status,
+            said: extra.message,
+          });
+        } catch {
+          // Recording must never mask the refusal.
+        }
+      }
+      return { rateLimited: true, retryAt };
+    }
+    return { rateLimited: false };
+  }
+
+  /** A GET with no token (BOS-1733): a public GitHub repo's annotations and runs need none. */
+  const anonymousGet = (cfg: GitHostConfig, path: string) => call(cfg, null, "GET", path, undefined, { optionalProbe: true });
+
+  const rlErr = (res: { rateLimited?: boolean; retryAt?: Date }) => (res.rateLimited ? { rateLimited: true, retryAt: res.retryAt } : undefined);
+
+  async function call(
+    cfg: GitHostConfig,
+    token: string | null,
+    method: string,
+    path: string,
+    body?: unknown,
+    meta?: { kind?: GithubCallKind; okStatuses?: readonly number[]; optionalProbe?: boolean },
+  ) {
+    await waitRateLimit(cfg);
     const headers: Record<string, string> = token === null ? { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" } : authHeaders(cfg, token);
     if (body !== undefined) headers["content-type"] = "application/json";
     const res = await http(`${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}${path}`, {
@@ -266,7 +369,9 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
     } catch {
       json = null;
     }
-    return { status: res.status, ok: res.ok, json: json as Record<string, unknown> | Array<Record<string, unknown>> | null };
+    const kind: GithubCallKind = meta?.kind ?? (method === "GET" ? "read" : method === "DELETE" ? "branch_delete" : "push");
+    const rl = await recordCall(cfg, token, kind, res, { message: messageOf(json, res.status), okStatuses: meta?.okStatuses, optionalProbe: meta?.optionalProbe });
+    return { status: res.status, ok: res.ok, json: json as Record<string, unknown> | Array<Record<string, unknown>> | null, rateLimited: rl.rateLimited, retryAt: rl.retryAt };
   }
 
   const messageOf = (json: unknown, status: number) => {
@@ -308,7 +413,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         if (found.ok && Array.isArray(found.json) && found.json[0]) return toPull(found.json[0]);
       }
       const made = await call(cfg, token, "POST", "/pulls", { title: pr.title, head: pr.head, base: pr.base, body: pr.body });
-      if (!made.ok || !made.json || Array.isArray(made.json)) throw new GitHostError(made.status, `The host didn't open the pull request: ${messageOf(made.json, made.status)}`);
+      if (!made.ok || !made.json || Array.isArray(made.json)) throw new GitHostError(made.status, `The host didn't open the pull request: ${messageOf(made.json, made.status)}`, rlErr(made));
       return toPull(made.json);
     },
 
@@ -323,7 +428,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         // Gitea answers 200 with no body; the merge commit is on the pull request.
         return { merged: true, commit: sha ?? (await this.get(cfg, token, number).then((p) => p.mergeCommit, () => null)) };
       }
-      if (res.status === 401 || res.status === 403 || res.status === 404) throw new GitHostError(res.status, `The host refused: ${messageOf(res.json, res.status)}`);
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.rateLimited) throw new GitHostError(res.status, `The host refused: ${messageOf(res.json, res.status)}`, rlErr(res));
       return { merged: false, note: messageOf(res.json, res.status) };
     },
 
@@ -361,9 +466,9 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         const c = await this.checks(cfg, token, sha);
         return { state: c.state, failed: c.failing.map((name) => ({ id: 0, name, url: "" })), waiting: [], billing: false };
       }
-      const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`);
+      const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`, undefined, { okStatuses: [404] });
       const all = (res.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-      if (!res.ok || !Array.isArray(all)) throw new GitHostError(res.status, `Couldn't read the Actions runs on ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !Array.isArray(all)) throw new GitHostError(res.status, `Couldn't read the Actions runs on ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const newest = new Map<string, Record<string, unknown>>();
       for (const r of all) {
         if (r.head_sha !== undefined && r.head_sha !== sha) continue;
@@ -423,16 +528,31 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async jobAnnotations(cfg: GitHostConfig, token: string, jobId: number): Promise<unknown[]> {
       if (cfg.kind !== "github" || !jobId) return [];
-      let res = await call(cfg, token, "GET", `/check-runs/${jobId}/annotations?per_page=50`).catch(() => null);
-      if (res?.status === 401 || res?.status === 403) res = await anonymousGet(cfg, `/check-runs/${jobId}/annotations?per_page=50`).catch(() => null);
+      let res = await call(cfg, token, "GET", `/check-runs/${jobId}/annotations?per_page=50`, undefined, { optionalProbe: true }).catch(() => null);
+      if (!res?.rateLimited && (res?.status === 401 || res?.status === 403)) res = await anonymousGet(cfg, `/check-runs/${jobId}/annotations?per_page=50`).catch(() => null);
       return res?.ok && Array.isArray(res.json) ? res.json : [];
     },
 
     /** Ask GitHub to run a workflow run again (needs Actions: Write). False when it refuses, which the caller reports plainly. */
     async rerunRun(cfg: GitHostConfig, token: string, runId: number): Promise<boolean> {
       if (cfg.kind !== "github") return false;
-      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`).catch(() => null);
+      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" }).catch(() => null);
       return !!res?.ok;
+    },
+
+    /** BOS-4238: the same re-run, with GitHub's status and own words kept (a refused account is not a missing permission). */
+    async rerunRunAnswer(cfg: GitHostConfig, token: string, runId: number): Promise<RerunAnswer> {
+      if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run a run" };
+      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun`, undefined, { kind: "rerun" }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
+      if (res.ok) return { ok: true };
+      const said = saidOf(messageOf(res.json, res.status));
+      return {
+        ok: false,
+        status: res.status,
+        said,
+        why: rerunRefusal(res.status, messageOf(res.json, res.status), res.rateLimited),
+        ...(res.rateLimited ? { rateLimited: true as const, ...(res.retryAt ? { retryAt: res.retryAt } : {}) } : {}),
+      };
     },
 
     /**
@@ -442,23 +562,39 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async cancelRuns(cfg: GitHostConfig, token: string, sha: string): Promise<CancelAnswer> {
       if (cfg.kind !== "github") return { cancelled: 0, still: null, refused: "only GitHub's runs can be cancelled" };
-      const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`).catch(() => null);
+      const res = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`, undefined, { okStatuses: [404] }).catch(() => null);
       const all = (res?.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-      if (!res?.ok || !Array.isArray(all)) return { cancelled: 0, still: null, refused: `couldn't read the runs on ${sha.slice(0, 8)} (${res ? `HTTP ${res.status}` : "no answer"})` };
+      if (!res?.ok || !Array.isArray(all)) {
+        return {
+          cancelled: 0,
+          still: null,
+          refused: `couldn't read the runs on ${sha.slice(0, 8)} (${res ? `HTTP ${res.status}` : "no answer"})`,
+          ...(res ? { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true as const, ...(res.retryAt ? { retryAt: res.retryAt } : {}) } : {}) } : {}),
+        };
+      }
       const open = all.filter((r) => (r.head_sha === undefined || r.head_sha === sha) && r.status !== "completed" && Number(r.id) > 0);
       let cancelled = 0;
       let still = 0;
       let refused: string | undefined;
-      for (const r of open) {
-        const c = await call(cfg, token, "POST", `/actions/runs/${Number(r.id)}/cancel`).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) } }));
+      let refusal: { status: number; said: string; rateLimited?: true; retryAt?: Date } | undefined;
+      for (let i = 0; i < open.length; i++) {
+        const r = open[i]!;
+        const c = await call(cfg, token, "POST", `/actions/runs/${Number(r.id)}/cancel`, undefined, { kind: "cancel", okStatuses: [409] }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
         if (c.ok) cancelled++;
         // 409: GitHub can't cancel it because it has just finished, so nothing of it is left going.
         else if (c.status !== 409) {
+          if (c.rateLimited) {
+            still += open.length - i;
+            refused ??= cancelRefusal(c.status, messageOf(c.json, c.status), true);
+            refusal ??= { status: c.status, said: saidOf(messageOf(c.json, c.status)), rateLimited: true, ...(c.retryAt ? { retryAt: c.retryAt } : {}) };
+            break;
+          }
           still++;
           refused ??= cancelRefusal(c.status, messageOf(c.json, c.status));
+          refusal ??= { status: c.status, said: saidOf(messageOf(c.json, c.status)) };
         }
       }
-      return refused ? { cancelled, still, refused } : { cancelled, still };
+      return refused ? { cancelled, still, refused, ...(refusal ?? {}) } : { cancelled, still };
     },
 
     /**
@@ -470,7 +606,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const refs: Array<{ branch: string; sha: string }> = [];
       for (let page = 1; page <= 5; page++) {
         const res = await call(cfg, token, "GET", `/git/matching-refs/heads/${CI_BRANCH_PREFIX}?per_page=100&page=${page}`);
-        if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't list ${CI_BRANCH_PREFIX} branches: ${messageOf(res.json, res.status)}`);
+        if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't list ${CI_BRANCH_PREFIX} branches: ${messageOf(res.json, res.status)}`, rlErr(res));
         for (const r of res.json) {
           const name = typeof r.ref === "string" ? r.ref.replace(/^refs\/heads\//, "") : "";
           const sha = (r.object as { sha?: unknown } | undefined)?.sha;
@@ -480,7 +616,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       }
       const out: Array<{ branch: string; sha: string; committedAt: number }> = [];
       for (const r of refs) {
-        const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(r.sha)}`);
+        const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(r.sha)}`, undefined, { okStatuses: [404] });
         const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
         // Unreadable commit: treated as old (0), so a branch whose commit can't be read is still cleared.
         out.push({ ...r, committedAt: Number.isFinite(when) ? when : 0 });
@@ -491,7 +627,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
     /** BOS-1749: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. */
     async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<boolean> {
       if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return false;
-      const res = await call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
+      const res = await call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] });
       return res.ok || res.status === 404 || res.status === 422;
     },
 
@@ -505,10 +641,10 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       if (cfg.kind !== "github") return [];
       const out: Array<{ run: CiRun; lines: string[]; billing: boolean; paths: string[] | null; timeoutsOnly?: boolean }> = [];
       for (const run of runs.slice(0, 5)) {
-        let res = run.id ? await call(cfg, token, "GET", `/check-runs/${run.id}/annotations?per_page=50`).catch(() => null) : null;
+        let res = run.id ? await call(cfg, token, "GET", `/check-runs/${run.id}/annotations?per_page=50`, undefined, { optionalProbe: true }).catch(() => null) : null;
         // BOS-1733: a fine-grained token has no Checks permission (BOS-1630), but a public repo's annotations need no token at
         // all, so a refused read is asked once more without it. A private repo answers that with 404, as before.
-        if (run.id && (res?.status === 401 || res?.status === 403)) res = await anonymousGet(cfg, `/check-runs/${run.id}/annotations?per_page=50`).catch(() => null);
+        if (run.id && !res?.rateLimited && (res?.status === 401 || res?.status === 403)) res = await anonymousGet(cfg, `/check-runs/${run.id}/annotations?per_page=50`).catch(() => null);
         if (!res?.ok || !Array.isArray(res.json)) {
           out.push({ run, lines: run.step ? [`failed at step "${run.step}"`] : [], billing: !!run.unstarted, paths: null });
           continue;
@@ -548,9 +684,15 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
     async rerunFailedJobs(cfg: GitHostConfig, token: string, runId: number): Promise<RerunAnswer> {
       if (cfg.kind !== "github") return { ok: false, why: "only GitHub can re-run failed jobs" };
       if (!runId) return { ok: false, why: "GitHub named no workflow run to re-run" };
-      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) } }));
+      const res = await call(cfg, token, "POST", `/actions/runs/${runId}/rerun-failed-jobs`, undefined, { kind: "rerun" }).catch((e: unknown) => ({ status: 0, ok: false, json: { message: String((e as Error)?.message ?? e) }, rateLimited: false, retryAt: undefined }));
       if (res.ok) return { ok: true };
-      return { ok: false, status: res.status, why: rerunRefusal(res.status, messageOf(res.json, res.status)) };
+      return {
+        ok: false,
+        status: res.status,
+        said: saidOf(messageOf(res.json, res.status)),
+        why: rerunRefusal(res.status, messageOf(res.json, res.status), res.rateLimited),
+        ...(res.rateLimited ? { rateLimited: true as const, ...(res.retryAt ? { retryAt: res.retryAt } : {}) } : {}),
+      };
     },
 
     /**
@@ -559,11 +701,11 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async checks(cfg: GitHostConfig, token: string, sha: string): Promise<CommitChecks> {
       const gh = cfg.kind === "github";
-      const res = await call(cfg, token, "GET", gh ? `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100` : `/commits/${encodeURIComponent(sha)}/status`);
-      if (gh && (res.status === 401 || res.status === 403)) {
+      const res = await call(cfg, token, "GET", gh ? `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100` : `/commits/${encodeURIComponent(sha)}/status`, undefined, gh ? { optionalProbe: true } : undefined);
+      if (gh && !res.rateLimited && (res.status === 401 || res.status === 403)) {
         const a = await call(cfg, token, "GET", `/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`);
         const runs = (a.json && !Array.isArray(a.json) ? a.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-        if (!a.ok || !Array.isArray(runs)) throw new GitHostError(a.status, `Couldn't read the Actions runs on ${sha.slice(0, 8)}: ${messageOf(a.json, a.status)}`);
+        if (!a.ok || !Array.isArray(runs)) throw new GitHostError(a.status, `Couldn't read the Actions runs on ${sha.slice(0, 8)}: ${messageOf(a.json, a.status)}`, rlErr(a));
         const bad = runs.filter((r) => r.status === "completed" && FAILED_CONCLUSIONS.includes(String(r.conclusion)));
         const link = [...bad, ...runs].map((r) => r.html_url).find((u): u is string => typeof u === "string" && /^https?:\/\//.test(u));
         const pending = runs.some((r) => r.status !== "completed");
@@ -571,7 +713,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       }
       const body = res.json && !Array.isArray(res.json) ? res.json : null;
       const rows = ((gh ? body?.check_runs : body?.statuses) ?? null) as Array<Record<string, unknown>> | null;
-      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the checks on ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the checks on ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const failingRows = rows.filter((r) => (gh ? ["failure", "timed_out", "cancelled", "startup_failure"].includes(String(r.conclusion)) : ["failure", "error"].includes(String(r.status))));
       const failing = failingRows.map((r) => String(gh ? r.name : r.context));
       const waiting = rows.some((r) => (gh ? r.status !== "completed" : r.status === "pending"));
@@ -589,7 +731,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const res = await call(cfg, token, "GET", `/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, limit))}${page > 1 ? `&page=${page}` : ""}`);
       const body = res.json && !Array.isArray(res.json) ? res.json : null;
       const rows = body?.workflow_runs as Array<Record<string, unknown>> | undefined;
-      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the workflow runs on ${branch}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the workflow runs on ${branch}: ${messageOf(res.json, res.status)}`, rlErr(res));
       return rows.map(toWorkflowRun);
     },
 
@@ -602,12 +744,12 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       if (cfg.kind !== "github") return [];
       const list = await call(cfg, token, "GET", `/actions/workflows?per_page=100`);
       const workflows = (list.json && !Array.isArray(list.json) ? list.json.workflows : null) as Array<Record<string, unknown>> | null;
-      if (!list.ok || !Array.isArray(workflows)) throw new GitHostError(list.status, `Couldn't read the workflows: ${messageOf(list.json, list.status)}`);
+      if (!list.ok || !Array.isArray(workflows)) throw new GitHostError(list.status, `Couldn't read the workflows: ${messageOf(list.json, list.status)}`, rlErr(list));
       const out: WorkflowRun[] = [];
       for (const w of workflows.filter((x) => x.state === undefined || x.state === "active").slice(0, MAX_WORKFLOWS)) {
         const res = await call(cfg, token, "GET", `/actions/workflows/${Number(w.id)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, perWorkflow))}`);
         const rows = (res.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-        if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of workflow ${String(w.name ?? w.id)}: ${messageOf(res.json, res.status)}`);
+        if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of workflow ${String(w.name ?? w.id)}: ${messageOf(res.json, res.status)}`, rlErr(res));
         out.push(...rows.map(toWorkflowRun));
       }
       return out;
@@ -619,9 +761,9 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async runsOfWorkflow(cfg: GitHostConfig, token: string, file: string, branch: string, limit = 10): Promise<WorkflowRun[]> {
       if (cfg.kind !== "github") return [];
-      const res = await call(cfg, token, "GET", `/actions/workflows/${encodeURIComponent(file)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, limit))}`);
+      const res = await call(cfg, token, "GET", `/actions/workflows/${encodeURIComponent(file)}/runs?branch=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(100, limit))}`, undefined, { okStatuses: [404] });
       const rows = (res.json && !Array.isArray(res.json) ? res.json.workflow_runs : null) as Array<Record<string, unknown>> | null;
-      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of ${file}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the runs of ${file}: ${messageOf(res.json, res.status)}`, rlErr(res));
       return rows.map(toWorkflowRun);
     },
 
@@ -631,7 +773,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const res = await call(cfg, token, "GET", `/actions/runs/${runId}/jobs?per_page=100`);
       const body = res.json && !Array.isArray(res.json) ? res.json : null;
       const rows = body?.jobs as Array<Record<string, unknown>> | undefined;
-      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the jobs of run ${runId}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !Array.isArray(rows)) throw new GitHostError(res.status, `Couldn't read the jobs of run ${runId}: ${messageOf(res.json, res.status)}`, rlErr(res));
       return rows.map((j) => ({
         id: Number(j.id),
         name: String(j.name ?? "job"),
@@ -675,12 +817,14 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async jobLog(cfg: GitHostConfig, token: string, jobId: number): Promise<string> {
       if (cfg.kind !== "github") return "";
+      await waitRateLimit(cfg);
       const res = await http(`${cfg.apiBase}/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/jobs/${jobId}/logs`, {
         headers: authHeaders(cfg, token),
         redirect: "follow",
         signal: AbortSignal.timeout(30_000),
       });
-      if (!res.ok) throw new GitHostError(res.status, `Couldn't read the log of job ${jobId}: HTTP ${res.status}`);
+      const rl = await recordCall(cfg, token, "read", res, { okStatuses: [404] });
+      if (!res.ok) throw new GitHostError(res.status, `Couldn't read the log of job ${jobId}: HTTP ${res.status}`, rlErr(rl));
       // A log can be huge: refuse a big download outright and keep only the end of the text, where the error is.
       if (Number(res.headers.get("content-length") ?? 0) > MAX_LOG_DOWNLOAD) throw new GitHostError(413, `The log of job ${jobId} is too large to read`);
       const bytes = new Uint8Array(await res.arrayBuffer());
@@ -713,7 +857,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async commitAnnotations(cfg: GitHostConfig, token: string, sha: string): Promise<CommitAnnotations[]> {
       if (cfg.kind !== "github") return [];
-      const res = await call(cfg, token, "GET", `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`);
+      const res = await call(cfg, token, "GET", `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, undefined, { optionalProbe: true });
       const body = res.json && !Array.isArray(res.json) ? res.json : null;
       const rows = body?.check_runs as Array<Record<string, unknown>> | undefined;
       if (!res.ok || !Array.isArray(rows)) return [];
@@ -722,7 +866,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
         if (!["failure", "timed_out", "cancelled", "startup_failure"].includes(String(row.conclusion))) continue;
         const id = Number(row.id);
         if (!id) continue;
-        const a = await call(cfg, token, "GET", `/check-runs/${id}/annotations?per_page=100`);
+        const a = await call(cfg, token, "GET", `/check-runs/${id}/annotations?per_page=100`, undefined, { optionalProbe: true });
         const list = Array.isArray(a.json) ? a.json : [];
         const lines = list.flatMap((n) => {
           if (!n || typeof n !== "object") return [];
@@ -743,7 +887,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const res = await call(cfg, token, "GET", `/branches/${branch.split("/").map(encodeURIComponent).join("/")}`);
       const c = res.json && !Array.isArray(res.json) ? (res.json.commit as Record<string, unknown> | undefined) : undefined;
       const sha = c?.sha ?? c?.id;
-      if (!res.ok || typeof sha !== "string" || !sha) throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || typeof sha !== "string" || !sha) throw new GitHostError(res.status, `Couldn't read branch ${branch}: ${messageOf(res.json, res.status)}`, rlErr(res));
       return sha;
     },
 
@@ -757,7 +901,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
       const commits: string[] = [];
       for (let page = 0; page < 10; page++) {
         const res = await call(cfg, token, "GET", `/pulls/${number}/commits?per_page=100&page=${page + 1}`);
-        if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read the commits of pull request ${number}: ${messageOf(res.json, res.status)}`);
+        if (!res.ok || !Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read the commits of pull request ${number}: ${messageOf(res.json, res.status)}`, rlErr(res));
         for (const c of res.json) {
           const sha = typeof c.sha === "string" ? c.sha.slice(0, 40) : null;
           if (sha) commits.push(sha);
@@ -771,7 +915,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
     /** The commits one commit adds over another (oldest first), from the host's compare (BOS-130). */
     async compare(cfg: GitHostConfig, token: string, from: string, to: string): Promise<string[]> {
       const res = await call(cfg, token, "GET", `/compare/${encodeURIComponent(from)}...${encodeURIComponent(to)}?per_page=250`);
-      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       // GitHub's compare: commits[].sha. Gitea's own compare endpoint isn't in its REST API, so
       // this only answers for GitHub; elsewhere it fails and the check is left to the runner.
       const rows = Array.isArray(res.json.commits) ? (res.json.commits as Array<Record<string, unknown>>) : [];
@@ -785,7 +929,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async compareDetail(cfg: GitHostConfig, token: string, from: string, to: string): Promise<CompareDetail> {
       const res = await call(cfg, token, "GET", `/compare/${encodeURIComponent(from)}...${encodeURIComponent(to)}?per_page=250`);
-      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't compare ${from.slice(0, 8)} with ${to.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       const rows = Array.isArray(res.json.commits) ? (res.json.commits as Array<Record<string, unknown>>) : [];
       const files = Array.isArray(res.json.files) ? (res.json.files as Array<Record<string, unknown>>) : [];
       return {
@@ -811,7 +955,7 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
      */
     async treePaths(cfg: GitHostConfig, token: string, sha: string): Promise<string[]> {
       const res = await call(cfg, token, "GET", `/git/trees/${encodeURIComponent(sha)}?recursive=1`);
-      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read the tree at ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read the tree at ${sha.slice(0, 8)}: ${messageOf(res.json, res.status)}`, rlErr(res));
       if (res.json.truncated === true) throw new GitHostError(res.status, `GitHub cut the tree at ${sha.slice(0, 8)} short`);
       const rows = Array.isArray(res.json.tree) ? (res.json.tree as Array<Record<string, unknown>>) : [];
       return rows.filter((r) => r.type === "blob" && typeof r.path === "string").map((r) => String(r.path));
@@ -820,14 +964,14 @@ export function gitHostService(opts: { fetch?: typeof fetch } = {}) {
     /** BOS-2438: the text of one file at a ref (a branch or sha), or null when it can't be read (missing, too big, refused). */
     async fileText(cfg: GitHostConfig, token: string, path: string, ref: string): Promise<string | null> {
       if (cfg.kind !== "github") return null;
-      const res = await call(cfg, token, "GET", `/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`).catch(() => null);
+      const res = await call(cfg, token, "GET", `/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`, undefined, { okStatuses: [404] }).catch(() => null);
       if (!res?.ok || !res.json || Array.isArray(res.json) || res.json.encoding !== "base64" || typeof res.json.content !== "string") return null;
       return Buffer.from(res.json.content, "base64").toString("utf8");
     },
 
     async get(cfg: GitHostConfig, token: string, number: number): Promise<PullRequest> {
       const res = await call(cfg, token, "GET", `/pulls/${number}`);
-      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read pull request ${number}: ${messageOf(res.json, res.status)}`);
+      if (!res.ok || !res.json || Array.isArray(res.json)) throw new GitHostError(res.status, `Couldn't read pull request ${number}: ${messageOf(res.json, res.status)}`, rlErr(res));
       return toPull(res.json);
     },
   };

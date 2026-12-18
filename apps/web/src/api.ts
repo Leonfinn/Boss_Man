@@ -140,6 +140,8 @@ export type Project = {
   landing: "merge" | "pull_request";
   gitHost: "github" | "gitea" | null;
   gitApiBase: string | null;
+  /** BOS-4243: whether Boss Man sends this project's work to GitHub for CI: "every_merge", "before_release" or "off". */
+  githubCi?: "every_merge" | "before_release" | "off";
   starred: boolean;
   ticketCostCapMicros: number | null;
   monthlyCapMicros: number | null;
