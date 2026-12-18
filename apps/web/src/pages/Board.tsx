@@ -32,6 +32,7 @@ import { ageShort } from "../age";
 import { yourReviewFirst } from "../board-lane-order";
 import { waitingOnThis, waitingWords } from "../board-waiting";
 import { WorkStands } from "../components/WorkStands";
+import { LiveWorkMark } from "../components/LiveWorkMark";
 import { idleReason, isWorkingNow } from "../idle-reason";
 import { BlockGroups } from "../components/BlockGroups";
 import { WatchLaneHead } from "../components/WatchLaneCounts";
@@ -698,7 +699,15 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
     const n = b.ticketNumber ?? numberOf(b.ticketId!);
     return n ? ticketRef(prefix, n) : null;
   };
-  const waitsFull = blockers.map((b) => `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${b.until ? ` (until ${b.until})` : ""}`).join("; ");
+  // BOS-3636: name the lane the blocker is shown in, in the same words as the Blocked lane's group heading, so a card's
+  // "Waits on BOS-3609 (approved, waiting to merge)" can never read "(in review)" for work that is approved and merging.
+  const blockerLane = (b: (typeof blockers)[number]) =>
+    b.ticketState ? boardLane({ systemState: b.ticketState, reviewStage: b.ticketReviewStage ?? null, waitingOnOwner: b.ticketWaitingOnOwner ?? null }).words : "";
+  const waitsLine = (b: (typeof blockers)[number]) => {
+    const lane = blockerLane(b);
+    return `${refOf(b) ? `${refOf(b)} · ` : ""}${b.ticketTitle ?? "a task"}${lane ? ` (${lane})` : ""}${b.until ? ` (until ${b.until})` : ""}`;
+  };
+  const waitsFull = blockers.map(waitsLine).join("; ");
   const titleCut = useCut(titleRef, t.title, open);
   const noteCut = useCut(noteRef, noteText, open);
   const waitsCut = useCut(waitsRef, waitsFull, open);
@@ -817,6 +826,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
             {blockers.map((b) => (
               <span key={b.ticketId} className="waits-line">
                 <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ? `${refOf(b)} · ` : ""}{b.ticketTitle ?? "a task"}</a>
+                {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 {b.until ? ` (until ${b.until})` : ""}
               </span>
             ))}
@@ -825,12 +835,16 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           <span ref={waitsRef} className="note clamp1" title={hover(waitsCut, waitsFull)}>
             Waits on{" "}
             {blockers.length === 1 ? (
-              <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+              <>
+                <a href={`#/tickets/${blockers[0]!.ticketId}`}>{refOf(blockers[0]!) ? `${refOf(blockers[0]!)} · ` : ""}{blockers[0]!.ticketTitle ?? "a task"}</a>
+                {blockerLane(blockers[0]!) ? ` (${blockerLane(blockers[0]!)})` : ""}
+              </>
             ) : (
               blockers.map((b, i) => (
                 <span key={b.ticketId}>
                   {i > 0 && ", "}
                   <a href={`#/tickets/${b.ticketId}`}>{refOf(b) ?? b.ticketTitle ?? "a task"}</a>
+                  {blockerLane(b) ? ` (${blockerLane(b)})` : ""}
                 </span>
               ))
             )}
@@ -881,12 +895,7 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
           </span>
         </span>
       )}
-      {!!t.working?.length && (
-        <span className="working" role="status">
-          <span className="pulse-dot" aria-hidden="true" />
-          {t.working.join(" and ")}
-        </span>
-      )}
+      <LiveWorkMark variant="card" liveCount={t.working?.length ?? 0} label={t.working?.join(" and ") ?? ""} />
       <div className="row">
         <span className="who" title={who ? `${who.name} (${who.agentKind})` : undefined}>
           {who && <Avatar agent={who} title={`${who.name} (${who.agentKind})`} />}
@@ -913,24 +922,90 @@ export function TicketCard({ sameAs, waiters, t, mine, merging, who, name, prefi
   );
 }
 
+type BoardElSource = {
+  current: HTMLElement | null;
+  subscribe: (fn: (el: HTMLElement | null) => void) => () => void;
+};
+
+/** BOS-2828 / BOS-4121: "More columns to the right" hint, isolated from Board state so scrolling to
+ * the right edge never re-renders the whole Kanban board or shifts layout mid-swipe. */
+function BoardMoreHint({ source }: { source: BoardElSource }) {
+  const [boardEl, setBoardEl] = useState<HTMLElement | null>(() => source.current);
+  useEffect(() => {
+    setBoardEl(source.current);
+    return source.subscribe(setBoardEl);
+  }, [source]);
+  const [state, setState] = useState({ overflows: false, more: false });
+  useEffect(() => {
+    if (!boardEl) {
+      setState((cur) => (cur.overflows || cur.more ? { overflows: false, more: false } : cur));
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const measure = () => {
+      const over = boardEl.scrollWidth - boardEl.clientWidth;
+      const overflows = over > 8;
+      const more = over - boardEl.scrollLeft > 8;
+      setState((cur) => (cur.overflows === overflows && cur.more === more ? cur : { overflows, more }));
+    };
+    const hasScrollEnd = "onscrollend" in window;
+    const onScroll = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; measure(); }, 150);
+    };
+    const onScrollEnd = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      measure();
+    };
+    measure();
+    if (!hasScrollEnd) boardEl.addEventListener("scroll", onScroll, { passive: true });
+    boardEl.addEventListener("scrollend", onScrollEnd, { passive: true });
+    window.addEventListener("resize", measure);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(boardEl);
+    if (boardEl.firstElementChild) ro?.observe(boardEl.firstElementChild);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      if (!hasScrollEnd) boardEl.removeEventListener("scroll", onScroll);
+      boardEl.removeEventListener("scrollend", onScrollEnd);
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [boardEl]);
+  if (!state.overflows) return null;
+  return (
+    <p className="board-more muted" role={state.more ? "note" : undefined} aria-hidden={!state.more || undefined} style={state.more ? undefined : { visibility: "hidden" }}>
+      More columns to the right: scroll sideways →
+    </p>
+  );
+}
+
 export function Board({ companies, projectId, subpage, go, onCompaniesChanged, decisionsOpen }: { companies: Company[]; projectId: string | undefined; subpage?: string; go: (to: string) => void; onCompaniesChanged: () => void; /** The Decisions badge's figure, so the board can say how many open questions hold no task. */ decisionsOpen?: number | null }) {
   // The wheel over the sideways board must scroll the page even when the hand adds a little sideways movement (BOS-1915).
-  const boardScrollRef = useWheelToPage();
-  const hasCode = useHasCode();
-  // BOS-2828: columns that run off the right edge say so, until the owner has scrolled to the last one.
-  const [moreRight, setMoreRight] = useState(false);
-  useEffect(() => {
-    const el = document.querySelector<HTMLElement>(".board-scroll");
-    if (!el) return setMoreRight(false);
-    const measure = () => setMoreRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 8);
-    measure();
-    el.addEventListener("scroll", measure, { passive: true });
-    window.addEventListener("resize", measure);
-    return () => {
-      el.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
+  const wheelToPageRef = useWheelToPage();
+  // Subscribable ref so BoardMoreHint sees .board-scroll mount/unmount without causing extra Board re-renders.
+  const boardElSource = useRef<(BoardElSource & { set: (el: HTMLElement | null) => void }) | null>(null);
+  if (!boardElSource.current) {
+    const listeners = new Set<(el: HTMLElement | null) => void>();
+    const src = {
+      current: null as HTMLElement | null,
+      subscribe(fn: (el: HTMLElement | null) => void) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      set(el: HTMLElement | null) {
+        if (src.current === el) return;
+        src.current = el;
+        for (const fn of listeners) fn(el);
+      },
     };
-  });
+    boardElSource.current = src;
+  }
+  const boardScrollRef = useCallback((el: HTMLElement | null) => {
+    boardElSource.current!.set(el);
+    wheelToPageRef(el);
+  }, [wheelToPageRef]);
+  const hasCode = useHasCode();
   const projects = usePoll(
     async (signal) => (await Promise.all(companies.map((c) => api<Project[]>(`/api/companies/${c.id}/projects`, { signal })))).flat(),
     60_000,
@@ -1490,7 +1565,7 @@ export function Board({ companies, projectId, subpage, go, onCompaniesChanged, d
       )}
       {view === "features" && featureList.length > 0 && !visibleFeatures.length && <p className="muted">No features in the states you have switched on. Switch more states on above.</p>}
       {view === "features" && <FeatureCards features={visibleFeatures} onAddTask={(featureId) => { setNote(null); openForm({ mode: "task", featureId }); }} />}
-      {view !== "features" && moreRight &&<p className="board-more muted" role="note">More columns to the right: scroll sideways →</p>}
+      {view !== "features" && <BoardMoreHint source={boardElSource.current} />}
       {view !== "features" && (
       <div className="board-frame">
       <div className="board-scroll" ref={boardScrollRef}>

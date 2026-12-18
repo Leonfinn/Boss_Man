@@ -39,13 +39,32 @@ export type TrainMember = {
   quick: number;
   /** BOS-2360: GitHub CI on this member's prepared commit (only while CI gating is on; "none" otherwise). Reset on every prepare. */
   ci: TrainCi;
+  /** BOS-4239: its merge check on the current commit has started (a runner took the job). Reset on every prepare. */
+  checkStarted: boolean;
+  /** BOS-4239: since when it has been preparing (seated or restacked, no commit yet); null once prepared. */
+  preparingAt: number | null;
 };
 
 /**
  * BOS-2360: GitHub CI on a member's current commit. "accepted": it may land without a pass of its own (main's known red R40,
  * no workflows, or no run started); it covers nobody. "failed": its run failed and the train hasn't decided whose fault it is.
+ * BOS-4239: "deferred": it pushed nothing of its own; a member behind it, stacked on it, runs on GitHub for it (ciPlan).
  */
-export type TrainCi = "none" | "pending" | "passed" | "accepted" | "failed";
+export type TrainCi = "none" | "pending" | "passed" | "accepted" | "failed" | "deferred";
+
+/**
+ * BOS-4239 (amends DR-073 rule 2): whether a member pushes its merge copy to GitHub now. push: it is the last member of its
+ * unbroken stack and the stack's checks have begun. defer: a member behind it (`to`), stacked on it, runs (or will run) on
+ * GitHub on a tree that holds this change, so its pass covers this one. hold: push nothing yet (its own check failed, or it is
+ * the last member and no check of its stack has started).
+ */
+export type CiPlan = { kind: "push" } | { kind: "defer"; to: string } | { kind: "hold" };
+
+/**
+ * BOS-4239: how long a member still preparing behind counts as the one that will run on GitHub. A prepare takes seconds to a
+ * minute; past this the stack counts as broken (a clash, a slow host) and the member ahead pushes its own.
+ */
+export const TRAIN_CI_DEFER_PREP_MS = 3 * 60_000;
 
 /**
  * BOS-2360: what a member's failed GitHub run means right now. covered: a member behind it, stacked on it, passed, so its change
@@ -55,7 +74,8 @@ export type TrainCi = "none" | "pending" | "passed" | "accepted" | "failed";
 export type CiFailureVerdict = "covered" | "wait" | "restack" | "stands";
 
 /** Why a member has to prepare again: the member ahead left or changed, or main moved outside the train. */
-export type RestackWhy = "ahead_left" | "ahead_changed" | "main_moved";
+/** fix_first (BOS-3983): the member was moved back to waiting so the fix for a red main lands first, on main alone. */
+export type RestackWhy = "ahead_left" | "ahead_changed" | "main_moved" | "fix_first";
 /** As recorded on the merge line: a restack, or the cap reached (the member gave up its seat for land()'s back-off). */
 export type RestackRecord = RestackWhy | "cap";
 
@@ -115,6 +135,16 @@ export type TrainFacts = {
   seeding: boolean;
   /** BOS-1604: since when members have restacked in a loop, faster than a check can run; null when not so. */
   thrashSince: number | null;
+  /**
+   * BOS-4023: seated members whose own check failed and that wait for the seats ahead before the failure is attributed to them
+   * (`failure` is not "stands"). That wait is the train's design, not a seat without a check.
+   */
+  failedWaiting?: string[];
+  /**
+   * BOS-4239: seated members whose GitHub CI rides on the run of a member behind them (ci "deferred"). They have no GitHub wait
+   * of their own; the member they ride on has, with its limits.
+   */
+  ciDeferred?: string[];
 };
 
 export class MergeTrain {
@@ -133,6 +163,14 @@ export class MergeTrain {
   private lost = new Set<string>();
   /** After a restart: tickets to seat first, in their old order, until they've re-joined or the deadline passes. */
   private seed: { order: string[]; until: number } | null = null;
+  /** BOS-3983: the fix for a red main, seated alone as the head; nobody else is seated until it lands or leaves. */
+  private fix: string | null = null;
+  /**
+   * BOS-3983: members moved back to waiting for the fix. Each stays stale ("fix_first"), seated again or not, until its own
+   * landing has dropped what it held (movedBackSeen) or it leaves: a member re-seated before its next poll still holds a
+   * check and a GitHub run on the broken main, and must stop them before it prepares again.
+   */
+  private bumped = new Set<string>();
 
   /** `laneAgeMs`: BOS-1803 background-lane ageing (see agedTier); missing or 0 = no ageing. */
   constructor(private readonly opts: { seats: () => number; now?: () => number; laneAgeMs?: () => number; unprovenCap?: () => number; spare?: () => number }) {}
@@ -181,10 +219,68 @@ export class MergeTrain {
    * on main alone, where its result is the real one. It keeps its place; later tickets may take free seats past it a few
    * times (see admit), then it holds the line until the train ahead has drained.
    */
-  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null }) {
-    if (this.index(ticketId) >= 0 || this.waiting.has(ticketId)) return;
-    this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null });
+  join(ticketId: string, at: { priority: number; place: number; headOnly?: boolean; clash?: TrainClash | null; fixesMain?: boolean }) {
+    if (this.index(ticketId) < 0 && !this.waiting.has(ticketId)) this.waiting.set(ticketId, { priority: at.priority, place: at.place, seq: this.seq++, headOnly: !!at.headOnly, passed: 0, clash: at.clash ?? null });
+    if (at.fixesMain) this.fixFirst(ticketId);
     this.track();
+  }
+
+  /**
+   * BOS-3983: main is red and this ticket fixes it. It becomes the only seated member, the head, prepared on main's tip alone:
+   * every member seated before it was built on the broken main, so each would fail on the same red and force a restack of
+   * whatever sat behind it (4 Dec: BOS-3563 waited in seat 3 behind BOS-3246, whose GitHub run failed only on the test it
+   * fixed). The members it displaces go back to waiting with their tier and place kept (ahead of anyone who joins later at
+   * the same place), and are stale ("fix_first") until seated again, so their landings drop their checks and GitHub runs.
+   * Nobody else is seated until the fix lands or leaves. A second fix while one holds waits at its tier like any other
+   * ticket. True when the train changed.
+   */
+  fixFirst(ticketId: string): boolean {
+    if (this.fix !== null) return false;
+    const i = this.index(ticketId);
+    const w = this.waiting.get(ticketId);
+    if (i < 0 && !w) return false;
+    if (i === 0) {
+      // Already the head, on main: the members behind it were prepared on its commit, which holds the fix, so they are not
+      // built on the broken main and keep their seats. Only admissions stop until it lands (nothing new is seated on a red main).
+      this.fix = ticketId;
+      this.track();
+      return true;
+    }
+    const others = this.members.filter((m) => m.ticketId !== ticketId);
+    for (const m of others) {
+      if (m.commit) this.lose(m.commit);
+      // A negative seq sorts a displaced member before later joiners with the same tier and place, in its old seat order.
+      this.waiting.set(m.ticketId, { priority: m.priority, place: m.place, seq: -1e9 + this.seq++, headOnly: false, passed: 0, clash: null });
+      this.bumped.add(m.ticketId);
+    }
+    if (w) {
+      this.waiting.delete(ticketId);
+      this.members = [this.fresh(ticketId, w)];
+      this.seenSince.add(ticketId);
+    } else {
+      // Already seated: it keeps what it prepared. Off the head, its base was a displaced member's commit, now lost, so it is
+      // stale (ahead_left) and prepares again on main.
+      this.members = this.members.filter((m) => m.ticketId === ticketId);
+    }
+    this.bumped.delete(ticketId);
+    this.fix = ticketId;
+    this.track();
+    return true;
+  }
+
+  /** BOS-3983: the fix for a red main that holds the train alone, or null. */
+  fixHolding(): string | null {
+    return this.fix;
+  }
+
+  /** BOS-3983: this member was moved back for the fix and its landing hasn't dropped what it held on the broken main yet. */
+  movedBack(ticketId: string): boolean {
+    return this.bumped.has(ticketId);
+  }
+
+  /** BOS-3983: the landing has stopped its check and GitHub run on the broken main; from here it prepares like any seat. */
+  movedBackSeen(ticketId: string) {
+    this.bumped.delete(ticketId);
   }
 
   /**
@@ -196,6 +292,28 @@ export class MergeTrain {
     const w = this.waiting.get(ticketId);
     if (!w || priority >= w.priority) return false;
     w.priority = priority;
+    this.track();
+    return true;
+  }
+
+  /**
+   * BOS-3879: "Move to front" for a ticket waiting for a seat. `retier` only lowers a tier, so an urgent ticket (already tier 0)
+   * kept its join order and the move did nothing (BOS-3859, BOS-3873 on 6 Dec). This makes it the very next ticket seated:
+   * the head of the waiting queue's tier (so it goes ahead of it among equal tiers) and a place before every other waiter. A
+   * seated member keeps its seat, and the ticket already first in line (and already at the head's tier) is left as it is.
+   * True when the order changed.
+   */
+  front(ticketId: string): boolean {
+    const w = this.waiting.get(ticketId);
+    if (!w) return false;
+    const order = this.queue();
+    const head = order[0];
+    const headW = head && head !== ticketId ? this.waiting.get(head) : undefined;
+    const tier = headW ? Math.min(w.priority, headW.priority) : w.priority;
+    const place = [...this.waiting.values()].reduce((min, x) => Math.min(min, x.place), w.place) - 1;
+    if (head === ticketId && w.priority <= tier) return false;
+    w.priority = tier;
+    w.place = place;
     this.track();
     return true;
   }
@@ -219,7 +337,8 @@ export class MergeTrain {
   private track() {
     const t = this.now();
     const blocked = [...this.waiting.values()].some((w) => !w.headOnly);
-    const empty = this.seatFree() && blocked && !this.seeding() && !this.capHolds();
+    // BOS-3983: seats left empty while the fix for a red main holds the train alone are the design, not a stall.
+    const empty = this.seatFree() && blocked && !this.seeding() && !this.capHolds() && this.fix === null;
     if (!empty) this.emptySince = null;
     else this.emptySince ??= t;
     if (!this.size) this.busySince = this.thrashSince = null;
@@ -257,6 +376,10 @@ export class MergeTrain {
       noLandingSince,
       seeding: this.seeding(),
       thrashSince: this.thrashSince,
+      failedWaiting: this.members.filter((m) => m.status === "failed" && this.failure(m.ticketId) !== "stands").map((m) => m.ticketId),
+      // A deferred member already covered by the pass behind it has its proof: it is a passed seat that should land, so the
+      // stuck-line rules (passed-not-landed) see it again.
+      ciDeferred: this.members.filter((m) => this.deferredOpen(m)).map((m) => m.ticketId),
     };
   }
 
@@ -270,9 +393,16 @@ export class MergeTrain {
     return needSlot < seats && this.members.length < seats * TRAIN_SEAT_CEILING;
   }
 
+  /** BOS-4239: a member that rides on the run of a member behind it and isn't covered by a pass yet. */
+  private deferredOpen(m: TrainMember): boolean {
+    return m.ci === "deferred" && !this.ciCleared(m.ticketId);
+  }
+
   /** BOS-3859: seated members that haven't proven themselves: their own check hasn't passed, or GitHub's run is pending or failed. */
   private unproven(): number {
-    return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed")).length;
+    // BOS-4239: a deferred member's GitHub proof is still to come (on the run of the member behind), so it counts as a pending
+    // one until that run passes and covers it.
+    return this.members.filter((m) => !(m.status === "passed" && m.ci !== "pending" && m.ci !== "failed" && !this.deferredOpen(m))).length;
   }
 
   /**
@@ -298,6 +428,8 @@ export class MergeTrain {
   private admit() {
     const seats = Math.max(1, this.opts.seats());
     while (this.seatFree() && this.waiting.size) {
+      // BOS-3983: the fix for a red main lands alone first.
+      if (this.fix !== null) return;
       if (this.capHolds()) return;
       if (this.seed && (this.now() >= this.seed.until || this.seed.order.every((id) => !this.wanted(id)))) this.seed = null;
       let next: string | undefined;
@@ -327,9 +459,14 @@ export class MergeTrain {
       }
       const w = this.waiting.get(next)!;
       this.waiting.delete(next);
-      this.members.push({ ticketId: next, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none" });
+      this.members.push(this.fresh(next, w));
       this.seenSince.add(next);
     }
+  }
+
+  /** A newly seated member, preparing from now. */
+  private fresh(ticketId: string, w: { priority: number; place: number }): TrainMember {
+    return { ticketId, priority: w.priority, place: w.place, base: null, commit: null, tree: null, status: "preparing", restacks: 0, rerun: false, preparedAt: null, quick: 0, ci: "none", checkStarted: false, preparingAt: this.now() };
   }
 
   /** Tickets seated (or gone) since the seed: a seeded ticket is waited for only until it has been seated once or left. */
@@ -376,11 +513,15 @@ export class MergeTrain {
    */
   prepared(ticketId: string, p: { base: string; commit: string; tree: string; onMain?: boolean }) {
     if (p.onMain) this.onMain(p.base);
+    // BOS-3983: moved back for a red main's fix while this prepare (or a queued job's retarget) was in flight: the copy is for a
+    // seat it no longer has. Dropped here; stale() says fix_first, and the landing cancels the job and waits for a seat again.
+    if (this.bumped.has(ticketId) || this.index(ticketId) < 0) return;
     const m = this.member(ticketId);
     if (m.commit && m.commit !== p.commit) this.lose(m.commit);
     // A new commit is one GitHub hasn't seen: its CI starts again (a same tree is reused by publishAndWait's passed trees).
     if (m.commit !== p.commit) m.ci = "none";
-    Object.assign(m, { base: p.base, commit: p.commit, tree: p.tree, status: "checking" as const, preparedAt: this.now() });
+    // BOS-4239: a new commit means a new check job (or a retargeted one, queued again).
+    Object.assign(m, { base: p.base, commit: p.commit, tree: p.tree, status: "checking" as const, preparedAt: this.now(), checkStarted: false, preparingAt: null });
   }
 
   /** The check job was moved to a new tree while queued (BOS-1344 retarget): same as a prepare. */
@@ -409,6 +550,7 @@ export class MergeTrain {
 
   /** Why this member must prepare again, or null when its base still holds. */
   stale(ticketId: string): RestackWhy | null {
+    if (this.bumped.has(ticketId)) return "fix_first";
     const i = this.index(ticketId);
     if (i < 0) return null;
     const m = this.members[i]!;
@@ -427,7 +569,7 @@ export class MergeTrain {
     // BOS-1604: a restack sooner than a check could have run counts as quick; a run of them is a loop, not a busy train.
     m.quick = m.preparedAt !== null && this.now() - m.preparedAt < TRAIN_QUICK_RESTACK_MS ? m.quick + 1 : 0;
     if (m.quick >= TRAIN_THRASH_QUICK) this.thrashSince ??= this.now();
-    Object.assign(m, { base: null, commit: null, tree: null, status: "preparing" as const, rerun: false, preparedAt: null, ci: "none" as const });
+    Object.assign(m, { base: null, commit: null, tree: null, status: "preparing" as const, rerun: false, preparedAt: null, ci: "none" as const, checkStarted: false, preparingAt: this.now() });
     m.restacks++;
     return m.restacks <= TRAIN_RESTACK_CAP;
   }
@@ -446,12 +588,16 @@ export class MergeTrain {
   /** BOS-1604: since when members have restacked in a loop (TRAIN_THRASH_QUICK quick restacks in a row); cleared by a landing. */
   private thrashSince: number | null = null;
 
+  // A member moved back to waiting for a red main's fix (BOS-3983) while its check ran is no longer seated: the result is for a
+  // tree that won't land, so it is dropped here and stale() sends the landing back to wait for a seat.
   passed(ticketId: string) {
-    this.member(ticketId).status = "passed";
+    const m = this.members[this.index(ticketId)];
+    if (m && !this.bumped.has(ticketId)) m.status = "passed";
   }
 
   failed(ticketId: string) {
-    this.member(ticketId).status = "failed";
+    const m = this.members[this.index(ticketId)];
+    if (m && !this.bumped.has(ticketId)) m.status = "failed";
   }
 
   /** The one flaky re-run (DR-059 answer 3b) is running: those behind keep waiting on this member. Returns false if it already had it. */
@@ -481,6 +627,21 @@ export class MergeTrain {
   ciState(ticketId: string, commit: string, state: Exclude<TrainCi, "none">) {
     const m = this.members[this.index(ticketId)];
     if (m && m.commit === commit) m.ci = state;
+  }
+
+  /**
+   * BOS-4239: the member no longer rides on the run of a member behind it (ciPlan moved to hold or push): back to "none", so
+   * the stuck-line rules and the BOS-3859 cap read it as a member with no GitHub run, not one covered by another's.
+   */
+  ciUndefer(ticketId: string) {
+    const m = this.members[this.index(ticketId)];
+    if (m && m.ci === "deferred") m.ci = "none";
+  }
+
+  /** BOS-4239: GitHub CI on a member's current commit, for the members ahead deciding whether its run is under way. */
+  ciOf(ticketId: string): TrainCi | null {
+    const m = this.members[this.index(ticketId)];
+    return m ? m.ci : null;
   }
 
   /**
@@ -519,12 +680,67 @@ export class MergeTrain {
     return this.members.slice(0, i).every((m) => this.ciCleared(m.ticketId)) ? "stands" : "wait";
   }
 
+  /** BOS-4239: a runner took this member's merge check on `commit` (a report for a commit it has since replaced is dropped). */
+  checkStarted(ticketId: string, commit: string) {
+    const m = this.members[this.index(ticketId)];
+    if (m && m.commit === commit) m.checkStarted = true;
+  }
+
+  /**
+   * BOS-4239 (amends DR-073 rule 2): push this member's merge copy to GitHub now, defer to a member behind it, or hold. Before,
+   * every member pushed its own copy the moment it was prepared, though a pass on the last member of an unbroken stack covers
+   * every member ahead (ciCoveredBy): 166 of 1,008 GitHub waits on 1 to 11 Dec ended "covered", and a server takeover or a
+   * main move re-seated whole stacks at once, each member pushing (11 Dec 10:13:34 to 10:13:54, five pushes). Now:
+   * 1. its own check failed: hold (the train's failure attribution decides; a re-run makes it "checking" again);
+   * 2. a member behind it in an unbroken stack will run on GitHub for it: defer to the furthest such member. One will when its
+   *    run is pending or passed, or it has pushed nothing yet and neither its check nor its GitHub run failed. A member right
+   *    behind that is still preparing, or still on this member's previous commit (it is about to restack onto this one),
+   *    counts for TRAIN_CI_DEFER_PREP_MS (it will be built on this commit);
+   * 3. otherwise it is the last of its stack: push once any member of that stack has had its check start (the queue serves
+   *    seats head first, so normally the head's), else hold: a push before any check runs is the one a restack wastes.
+   * Read again on every poll, so a member behind that fails on GitHub, leaves or restacks ends the deferral at once and this one
+   * pushes its own (DR-073 rule 4's failure handling then runs as before). A ticket not seated pushes, as before.
+   */
+  ciPlan(ticketId: string): CiPlan {
+    const i = this.index(ticketId);
+    if (i < 0) return { kind: "push" };
+    const m = this.members[i]!;
+    if (m.status === "failed") return { kind: "hold" };
+    let to: string | null = null;
+    for (let j = i + 1; j < this.members.length; j++) {
+      const b = this.members[j]!;
+      const ahead = this.members[j - 1]!;
+      if (!ahead.commit) break;
+      if (b.status === "preparing" && !b.commit) {
+        if (b.preparingAt !== null && this.now() - b.preparingAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
+        break;
+      }
+      if (!b.commit) break;
+      if (b.base !== ahead.commit) {
+        // Still on the commit the member ahead had before it was prepared again (main moved, or one further ahead left): the
+        // train restacks it onto `ahead` on its next poll, so it counts as preparing, from when `ahead` got its new commit.
+        // Seen in the main-moved test: the restacks go one member at a time, and D pushed while E still waited to restack.
+        if (b.status !== "failed" && ahead.preparedAt !== null && this.now() - ahead.preparedAt < TRAIN_CI_DEFER_PREP_MS) to = b.ticketId;
+        break;
+      }
+      // "accepted" covers nobody (it lands with no pass of its own), so it never runs for the members ahead.
+      const runs = b.ci === "pending" || b.ci === "passed" || ((b.ci === "none" || b.ci === "deferred") && b.status !== "failed");
+      if (runs) to = b.ticketId;
+    }
+    if (to) return { kind: "defer", to };
+    let k = i;
+    while (k > 0 && this.members[k]!.base !== null && this.members[k]!.base === this.members[k - 1]!.commit) k--;
+    const begun = this.members.slice(k, i + 1).some((x) => x.checkStarted || x.status === "passed" || x.status === "failed");
+    return begun ? { kind: "push" } : { kind: "hold" };
+  }
+
   /** The head pushed `commit` (its prepared commit): it leaves, and the member behind's base is now main. */
   landed(ticketId: string) {
     const i = this.index(ticketId);
     if (i < 0) return;
     const [m] = this.members.splice(i, 1);
     if (m?.commit) this.onMain(m.commit);
+    if (this.fix === ticketId) this.fix = null;
     this.lastLanding = this.now();
     this.thrashSince = null;
     this.track();
@@ -537,6 +753,8 @@ export class MergeTrain {
   leave(ticketId: string) {
     this.waiting.delete(ticketId);
     this.seenSince.add(ticketId);
+    this.bumped.delete(ticketId);
+    if (this.fix === ticketId) this.fix = null;
     const i = this.index(ticketId);
     if (i >= 0) {
       const [m] = this.members.splice(i, 1);
@@ -624,6 +842,16 @@ export function trainFor(projectId: string, seats: number, laneAgeMs?: number, u
  */
 export function retierWaiting(projectId: string, ticketId: string, priority: number): boolean {
   return trains.get(projectId)?.retier(ticketId, priority) ?? false;
+}
+
+/**
+ * BOS-3879: make a ticket waiting for a seat (in any project's train on this server) the very next one seated, whatever its
+ * tier. The CEO's prioritise_merge and the owner's Move to front use it for a ticket with no check job yet. False when this
+ * server has no train or the ticket isn't waiting for a seat (it hasn't joined, is already seated, or is already first).
+ */
+export function frontWaiting(ticketId: string): boolean {
+  for (const train of trains.values()) if (train.front(ticketId)) return true;
+  return false;
 }
 
 /**

@@ -6,12 +6,26 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, write
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkSite } from "./check.mjs";
+import { checkCommandPlaceholders } from "./commands.mjs";
 import { checkUmami } from "./umami.mjs";
 import { escapeHtml, inline, renderMarkdown } from "./markdown.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export { escapeHtml };
+
+/**
+ * How the promo's length reads in owner-facing text, from the measured facts in docs/promo/facts.json (BOS-3694), never
+ * typed by hand. Round to the nearest second (so 63.14 s is "1 minute 3 seconds"); only whole minutes drop the seconds.
+ */
+export function videoLength(seconds) {
+  const total = Math.max(1, Math.round(Number(seconds)));
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  const plural = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  if (!minutes) return plural(secs, "second");
+  return secs ? `${plural(minutes, "minute")} ${plural(secs, "second")}` : plural(minutes, "minute");
+}
 
 /**
  * No ticket number reaches a guide or page: the site is for users, in plain words, as on the What's new page. The check
@@ -540,13 +554,15 @@ export function installTestText(file) {
   };
 }
 
-export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID } = {}) {
+export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, srcDir = path.join(root, "src"), publicDir = path.join(root, "public"), outDir = path.join(root, "dist"), siteUrl = process.env.SITE_URL ?? "", portalUrl, changelogFile = path.join(root, "..", "..", "CHANGELOG.md"), factsFile = path.join(root, "..", "..", "docs", "promo", "facts.json"), lastModified = gitLastModified, indexNowKey = process.env.INDEXNOW_KEY, umamiScriptUrl = process.env.UMAMI_SCRIPT_URL, umamiWebsiteId = process.env.UMAMI_WEBSITE_ID } = {}) {
   const umami = checkUmami(umamiScriptUrl, umamiWebsiteId);
   siteUrl = siteUrl.replace(/\/+$/, "");
   if (siteUrl && !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(siteUrl)) {
     throw new Error(`SITE_URL must be an https origin such as https://example.com (no path, query or spaces), got "${siteUrl}"`);
   }
   const config = JSON.parse(readFileSync(path.join(srcDir, "site.json"), "utf8"));
+  const facts = JSON.parse(readFileSync(factsFile, "utf8"));
+  if (!(Number(facts?.full?.seconds) > 0)) throw new Error(`${factsFile}: full.seconds is missing, so the promo video's length cannot be shown`);
   const portal = checkPortalUrl(portalUrl ?? process.env.PORTAL_URL ?? config.portalUrl);
   const vars = {
     repo: config.repo,
@@ -554,6 +570,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     licence: config.repo + config.licencePath,
     issues: config.repo + config.issuesPath,
     portal,
+    promoLength: videoLength(facts.full.seconds),
   };
 
   rmSync(outDir, { recursive: true, force: true });
@@ -619,7 +636,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     const file = path.join(outDir, "_headers");
     writeFileSync(file, allowUmamiInHeaders(readFileSync(file, "utf8"), umami.origin));
   }
-  return { outDir, pages: paths };
+  return { outDir, pages: paths, sources };
 }
 
 // Cloudflare Pages sets CF_PAGES; a deploy build without SITE_URL would ship with no canonical links, og:image URL or sitemap.
@@ -635,9 +652,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!process.env.UMAMI_SCRIPT_URL) console.warn("WARNING: UMAMI_SCRIPT_URL and UMAMI_WEBSITE_ID are not set: this build has no visitor statistics");
   // The pre-publish check: a page missing its head tags or the Umami script stops the publish here, before anything is deployed.
   const problems = checkSite(outDir, { siteUrl: (process.env.SITE_URL ?? "").replace(/\/+$/, ""), umami: checkUmami(process.env.UMAMI_SCRIPT_URL, process.env.UMAMI_WEBSITE_ID) });
-  if (problems.length) {
-    console.error(problems.map((p) => "- " + p).join("\n"));
-    console.error(`\nSite check failed: ${problems.length} problem(s)`);
+  // BOS-4138: no copyable command may carry a placeholder the reader must fill in. This part needs no network, so it runs on
+  // every build (and so on every branch); publish-site.sh runs the full check, every URL and release file, before it deploys.
+  const commandProblems = checkCommandPlaceholders({ dist: outDir });
+  if (problems.length || commandProblems.length) {
+    console.error([...problems, ...commandProblems].map((p) => "- " + p).join("\n"));
+    console.error(`\nSite check failed: ${problems.length + commandProblems.length} problem(s)`);
     process.exit(1);
   }
 }

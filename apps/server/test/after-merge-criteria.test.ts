@@ -1087,6 +1087,25 @@ describe("after-merge criteria", () => {
     });
   });
 
+  // BOS-4282: BOS-4252 was a no-code measurement whose criterion only mentioned the GitHub suspension in brackets.
+  describe("outside-service evidence only when the criterion asks for the service's result (BOS-4282)", () => {
+    const BACKGROUND = "A before and after table from our own runner's logs (quick checks did not run during the GitHub suspension) says whether checks stay within the limit";
+    const GITHUB_RESULT = "GitHub shows the workflow run is green";
+    const close = async (id: string, summary: string) => textOf(await (await ctx.agent(ctx.dev.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: id, state: "done", summary } }));
+
+    it("closes a no-code criterion that only mentions GitHub in brackets with a quoted reading", async () => {
+      const t = await ctx.ticket({ noCode: true, assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BACKGROUND] });
+      expect(await close(t.id, '1 pass: "busiest window 8.2 cores vs cap 8, 10.1 before lanes"')).toContain("is now done");
+    });
+
+    it("still refuses a bare pass when the criterion asks for GitHub's own result", async () => {
+      const t = await ctx.ticket({ noCode: true, assigneeAgentId: ctx.dev.id, acceptanceCriteria: [GITHUB_RESULT] });
+      const r = await close(t.id, "1 pass");
+      expect(r).toContain("needs evidence");
+      expect((await ctx.row(t.id)).systemState).not.toBe("done");
+    });
+  });
+
   it("the diff checklist a reviewer reads separates the two kinds", async () => {
     const { db, req, co, dev, project } = ctx;
     await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });

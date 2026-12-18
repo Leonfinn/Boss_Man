@@ -264,8 +264,8 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
 };
 /** Components the Settings page renders that hold no controls of their own (a wrapper), so need no tab above. */
 // JumpLinks is the "on this page" nav, which holds no controls of its own; HTMLHeadingElement is the focused page
-// title's type in the useRef call.
-const SETTINGS_WRAPPERS = new Set(["Section", "JumpLinks", "HTMLHeadingElement", "NoCompany"]);
+// title's type in the useRef call. SeeAlso is the "See also" line (BOS-3725), a nav of links, no controls.
+const SETTINGS_WRAPPERS = new Set(["Section", "JumpLinks", "HTMLHeadingElement", "NoCompany", "SeeAlso"]);
 // Field components (CheckPicker) are FIELD_COMPONENTS in src/services/guard-scan.ts, with the label scanner.
 
 /** Entries no <button> text shows, each with where it comes from; the test checks those sources instead. */
@@ -431,7 +431,7 @@ describe("OWNER_CONTROLS matches the web app", () => {
     ];
     expect(shown.length).toBeGreaterThan(20); // the scan found the headings, so an empty pass can't hide a miss
     // Headings of other screens (a project's brief, an agent's page) are not on a Settings tab: leave those out here.
-    const OTHER = new Set(["New project", "Archive this project", "Archived", "Project brief", "Export", "Your devices"]);
+    const OTHER = new Set(["New project", "Archive this project", "Archived", "Project brief", "Cost correction", "Export", "Your devices"]);
     const missing = shown.filter((h) => !listedSections.includes(h) && !OTHER.has(h) && !h.startsWith("Export "));
     expect(missing, `add each to OWNER_SECTIONS under its tab in packages/shared/src/owner-controls.ts: ${missing.join(" | ")}`).toEqual([]);
   });

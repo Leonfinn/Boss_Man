@@ -50,7 +50,7 @@
 // lookup off the company-wide range), so it survives a server restart. Recording never fails the merge it
 // describes: a write error is swallowed. The rows carry no agent, so the brief and "what did this run do"
 // readers that count an agent's activity never see them; the brief also skips the kind outright.
-import { and, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activity, checkJobs, companies, settings, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -66,8 +66,8 @@ export type MergeLineEvent =
   | { event: "approved"; by: string; reviewerAgentId?: string | null }
   | { event: "attempt"; by: string }
   | { event: "check_queued"; check: string; way: CheckWay; jobId?: string; reused?: boolean; train?: { place: number; ahead: number } }
-  /** Merge train (BOS-1366): prepared again on a new base. ahead_left / ahead_changed / main_moved. */
-  | { event: "restacked"; why: "ahead_left" | "ahead_changed" | "main_moved" | "cap"; restacks: number }
+  /** Merge train (BOS-1366): prepared again on a new base. ahead_left / ahead_changed / main_moved; fix_first (BOS-3983): moved back to wait for the red main's fix. */
+  | { event: "restacked"; why: "ahead_left" | "ahead_changed" | "main_moved" | "fix_first" | "cap"; restacks: number }
   /** Merge train: a failed check that stood got its one re-run on the same tree; `passed` says how the re-run went (a flaky pass). */
   | { event: "rerun"; check: string; passed: boolean | null; failedJobId?: string }
   /** ranOn (BOS-1435): "company runner" or the check worker's name, for a queued check. */
@@ -183,6 +183,8 @@ const SUMMARY: { [K in MergeLineEvent["event"]]: (e: Extract<MergeLineEvent, { e
   restacked: (e) =>
     e.why === "cap"
       ? `Merge line: left the merge train after ${e.restacks} restacks; it tries again later`
+      : e.why === "fix_first"
+      ? "Merge line: moved back to wait, keeping its place, while the fix for the broken main lands first; it is checked again on the fixed main"
       : `Merge line: merge train restacked (${e.why === "main_moved" ? "main moved outside the train" : e.why === "ahead_left" ? "a ticket ahead left the train" : "a ticket ahead was prepared again"})`,
   rerun: (e) => `Merge line: failed check run once more${e.passed === true ? ": passed (a flaky failure)" : e.passed === false ? ": failed again" : ""}`,
   check_started: () => "Merge line: check started",
@@ -270,6 +272,30 @@ export async function openCiWaitSince(db: Db, ticketId: string, now: Date): Prom
 }
 
 /**
+ * BOS-4020: every open wait for GitHub CI of a ticket still in review, across projects: the same test as openCiWaitSince (the
+ * ticket's newest `ci_wait_started` or `ci_wait_ended` row is a start, not older than OPEN_CI_WAIT_MAX_MS), read in one query
+ * for the stuck-work ledger's no-landing clock. `since` is the start row's time.
+ */
+export async function openCiWaits(db: Db, now: Date): Promise<Array<{ ticketId: string; projectId: string; companyId: string; since: Date }>> {
+  const rows = await db
+    .select({ ticketId: activity.ticketId, projectId: tickets.projectId, companyId: tickets.companyId, at: activity.at, detail: activity.detail })
+    .from(activity)
+    .innerJoin(tickets, eq(tickets.id, activity.ticketId))
+    .where(and(eq(activity.kind, MERGE_LINE_KIND), gte(activity.at, new Date(now.getTime() - OPEN_CI_WAIT_MAX_MS)), eq(tickets.systemState, "review"), isNull(tickets.mergedAt), inArray(sql`${activity.detail}->>'event'`, ["ci_wait_started", "ci_wait_ended"])))
+    .orderBy(desc(activity.at));
+  // Rows are newest first, so a ticket's first row is its newest: keep a start row only when it is that one.
+  // not state: a local of this call, built from the rows just read and dropped when it returns
+  const seen = new Set<string>();
+  const open: Array<{ ticketId: string; projectId: string; companyId: string; since: Date }> = [];
+  for (const r of rows) {
+    if (!r.ticketId || !r.projectId || seen.has(r.ticketId)) continue;
+    seen.add(r.ticketId);
+    if ((r.detail as unknown as MergeLineEvent).event === "ci_wait_started") open.push({ ticketId: r.ticketId, projectId: r.projectId, companyId: r.companyId, since: r.at });
+  }
+  return open;
+}
+
+/**
  * BOS-3950: true when the ticket's newest `check_ended` row at or after `since` says passed. After a server restart this is the
  * point where a restarted merge stops being heavy work: its check is done and what is left is the wait for GitHub CI, the push
  * and the landing turn, none of which holds a check slot. A pass from before `since` belongs to the attempt the restart ended,
@@ -306,6 +332,26 @@ export async function passedCheckWaitingToLand(db: Db, ticketId: string, project
     .where(and(eq(checkJobs.projectId, projectId), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
     .limit(1);
   return !!ahead;
+}
+
+/**
+ * True when any of the seats ahead of this one still has its own work running: an open GitHub CI wait, or a merge check
+ * that is queued or running. A seat behind such a member waits for attribution or its turn to land, so it is not a seat
+ * with no check; once every seat ahead is done the wait has nothing ahead to explain it and the deadline applies again.
+ * The ahead list is stored on the seat-no-check and passed-not-landed expectation rows (the train's seat order when the
+ * clock started), so a restart keeps it; each ticket's facts are read from stored rows only.
+ */
+export async function seatAheadStillWorking(db: Db, aheadTicketIds: string[], now: Date): Promise<boolean> {
+  for (const id of aheadTicketIds) {
+    if (await openCiWaitSince(db, id, now)) return true;
+    const [job] = await db
+      .select({ id: checkJobs.id })
+      .from(checkJobs)
+      .where(and(eq(checkJobs.ticketId, id), eq(checkJobs.kind, "merge"), inArray(checkJobs.state, ["queued", "running"])))
+      .limit(1);
+    if (job) return true;
+  }
+  return false;
 }
 
 /** How far back lastLandingAt looks: a line quiet for longer than a day is seeded from its busy time alone. */

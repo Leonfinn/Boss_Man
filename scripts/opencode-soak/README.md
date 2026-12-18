@@ -40,7 +40,14 @@ in 4 starts, still climbing at 5.0, 5.0 and 8.0 GB in 3 more).
   refuses to start without an explicit `--ceiling-mb`. Never run it on a runner with a small memory limit: on the 9 GB
   runner one such start can fill it and take everything else down with it. The numbers in this how-to are already measured; do not repeat them.
 - `--minutes` (default 30) is a time limit.
-- The exit code is 0 even when a stop fired. Read `stopped` in the summary.
+- A stop ends the run within a few seconds at any point, the idle and settle waits included (BOS-4078): the script stops
+  the program, gives up on any open request, writes the summary with `stopped` naming the reason, prints
+  `soak: STOPPED: <reason>` on stderr and exits **4**. Any other error exits 1, a finished run 0, a run that was not
+  started 2 or 3. The summary is written in every case.
+- **Counting memory.** OpenCode 2.x hands its work to a background service (`opencode serve --stdio`). The BOS-4046 runs show
+  it is a child of the started program, in its own process group and session. It does not leave the process tree; it
+  leaves the program's process group, so a signal sent to the group misses it. The soak counts every process whose
+  environment names the run's data folder, whatever its place in the tree, and kills them all when it stops.
 
 ## Other things to know
 
@@ -62,6 +69,26 @@ in 4 starts, still climbing at 5.0, 5.0 and 8.0 GB in 3 more).
   `$XDG_CONFIG_HOME` or `~/.config`, made when it is missing, as on a rebuilt runner), the model probe (its own throwaway
   home, removed after) and the hourly session prune (`<runner-data>/opencode-prune/config`). A new place that starts OpenCode
   must do the same (`prepareOpencodeConfigHome`).
+
+## The unprepared starts, on a machine with room (BOS-4047)
+
+The starts this how-to tells you not to repeat on a runner can be made on a GitHub machine (16 GB), where a runaway
+stops only the job: **Actions > "OpenCode first-start soak (by hand)" > Run workflow**
+(`.github/workflows/opencode-soak.yml`; by hand only). It runs `job.mjs`:
+
+- `fresh`: unprepared starts with no prompt, up to 20, until one passes the stop (14,000 MB, lowered to what the machine has);
+- `overlap`: two starts on one brand-new home, the second 4 minutes after the first (what the 8 Dec kills looked like), each stopped at half the stop;
+- `left-out`: a start in a repo that holds a `.opencode` folder, starts on a half-installed config folder, five starts on 1.19.6;
+- `long`: one session of small turns for 250 minutes on a home an earlier start set up.
+
+Each run is held in a memory limit of its own (`systemd-run --scope`), and the job first proves the limit kills a
+program without taking the job with it. With snapshots on, OpenCode writes a memory snapshot while it holds over 2 GB
+(`OPENCODE_AUTO_HEAP_SNAPSHOT`); `heap-summary.mjs` reads it on the machine and prints the classes holding the most and
+what points at them, never a string's text, and the snapshot is deleted. The repo is public: nothing is uploaded, and
+the result is the job's summary page and the notices on the run's page.
+
+`node scripts/opencode-soak/heap-summary.mjs <file.heapsnapshot>` also reads a snapshot made anywhere else (Node or
+Bun), a piece at a time, so a file of many gigabytes does not have to fit in memory.
 
 ## Project `.opencode` folders
 
