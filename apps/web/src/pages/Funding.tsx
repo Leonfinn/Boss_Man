@@ -226,8 +226,7 @@ function Weeks({ s }: { s: FundingStatus }) {
   const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   const hasData = weeks.some((w) => w.plans.length || w.spendMicros > 0 || w.holds.length);
   return (
-    <details className="weeks">
-      <summary>Last 8 weeks</summary>
+    <Fold stateKey={fundingFoldKey(s.source.id, "last-8-weeks")} label="Last 8 weeks">
       {!hasData ? (
         <p className="muted" style={{ fontSize: 13 }}>Nothing recorded yet. Each reset, week of spend and hold shows here as it happens.</p>
       ) : (
@@ -259,7 +258,7 @@ function Weeks({ s }: { s: FundingStatus }) {
           Download CSV
         </button>
       )}
-    </details>
+    </Fold>
   );
 }
 
@@ -308,7 +307,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
   const list = (title: string, rows: Row[], others: { tokens: Tokens; costMicros: number; share: number; count: number } | null | undefined) => (
     <div>
       <span className="muted">{title}</span>
-      <ul>
+      <ul className="who-rows">
         {rows.map((r, i) => line(r, `${i}`))}
         {others && line({ name: `Everyone else (${others.count})`, ...others }, "others")}
       </ul>
@@ -336,7 +335,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
               <span className="muted" style={{ display: "block", fontSize: 12 }}>
                 {ownerTerm("boss-man-itself")?.meaning}
               </span>
-              <ul>
+              <ul className="who-rows">
                 {w.bossCalls!.map((r) => (
                   <li key={r.caller}>
                     <span>{r.label}</span>

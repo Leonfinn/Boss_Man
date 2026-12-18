@@ -531,8 +531,8 @@ select.fill { width: 100%; min-width: 0; min-height: 40px; padding: 6px 8px; bor
 .by-company li > span.mono { flex: none; }
 /* The four-way token split under a figure (BOS-3593): its own line, wrapping inside the card rather than widening it. */
 /* "Who used it" rows: the name, then the figures at the right, the split on its own line (the name and figure ran together). */
-details.weeks ul:has(> li > .tk-split) { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
-details.weeks ul:has(> li > .tk-split) > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+ul.who-rows { list-style: none; padding: 0; margin: 4px 0 8px; display: flex; flex-direction: column; gap: 4px; }
+ul.who-rows > li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
 .day-split { list-style: none; margin: 0; padding: 0; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
 .tk-split { display: block; flex: 1 0 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
 .nowrap { white-space: nowrap; }
