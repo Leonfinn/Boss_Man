@@ -82,6 +82,23 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
     if (!on) offBecause = "switch";
     return on;
   };
+  /**
+   * BOS-4388: whether the project is on "Before a release only" right now. The attempt's check list was fixed from the setting at
+   * its start; a change to this mode while the merge waits adds the project's full check (merge-rounds.ts).
+   */
+  const fullCheckNow = async (): Promise<string | null> => {
+    if (!fullCheckAtGate(await projectModeNow())) return null;
+    // The command is read live too: the owner may have set it in the same save as the mode (a transient read error keeps the start's).
+    const [row] = await db.select({ v: projects.deepVerifyCommand }).from(projects).where(eq(projects.id, t.projectId)).catch(() => []);
+    return row?.v?.trim() || deepVerifyCommand || null;
+  };
+  /**
+   * BOS-4388: whether the merge copy this attempt pushed may be deleted after landing. A branch that was pushed is deleted
+   * whatever the project's setting says now (leaving it to the sweep keeps a live branch on GitHub for hours); only the company
+   * switch "Wait for GitHub CI before merging" being off stops it (BOS-4325: zero GitHub writes then). An unreadable switch
+   * counts as off.
+   */
+  const branchCleanupWanted = async (): Promise<boolean> => waitForCi().catch(() => false);
   let projectNoteWritten = false;
   let resolvedCi: CiTarget | null | undefined; // undefined: not yet resolved; null: runner lacks ci-publish
   let lastWaitForCi: boolean | undefined;
@@ -890,7 +907,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   }
   return null;
   };
-  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
+  return { ciNow, ciWantedNow, fullCheckNow, branchCleanupWanted, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;

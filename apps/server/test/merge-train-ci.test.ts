@@ -1079,7 +1079,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(await c.outcome(a)).toBe("merged");
     expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
     expect(c.gh.state.cancels).toEqual([]);
-    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
+    // BOS-4388: A's bossman-ci branch was pushed before the setting changed, so landing deletes it (once), whatever the setting says now.
+    expect(c.git.seen.filter((s) => s.phase === "unpublish").map((s) => s.ticket)).toEqual(["A"]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
     const said = await c.summaries(a);
     expect(said.some((s) => /this project's GitHub CI setting was changed away from "Every merge"/.test(s))).toBe(true);
@@ -1109,7 +1110,8 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     expect(c.git.seen.filter((s) => s.phase === "publish" && s.ticket === "B")).toEqual([]);
     expect(await c.events(b, "ci_wait_started")).toEqual([]);
     expect(c.gh.state.cancels).toEqual([]);
-    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
+    // BOS-4388: only A pushed a branch (before the change); B never did, so only A's is deleted.
+    expect(c.git.seen.filter((s) => s.phase === "unpublish").map((s) => s.ticket)).toEqual(["A"]);
   }, 60_000);
 
   it("in single-merge (alongsideCi) mode, changing the project's setting stops only the GitHub CI wait while Boss Man's own check lands", async () => {
@@ -1128,9 +1130,39 @@ describe('unticking "Wait for GitHub CI before merging" mid-flight (BOS-4325)', 
     release = true;
     expect(await c.outcome(a)).toBe("merged");
     expect(c.gh.state.cancels).toEqual([]);
-    // Landing sends no branch-delete push either: the company switch is still on, so only the project's setting says so.
-    expect(c.git.seen.filter((s) => s.phase === "unpublish")).toEqual([]);
+    // BOS-4388: the branch pushed before the change is deleted at landing; the company switch is still on.
+    expect(c.git.seen.filter((s) => s.phase === "unpublish").map((s) => s.ticket)).toEqual(["A"]);
     expect(await c.events(a, "ci_wait_ended")).toEqual([expect.objectContaining({ outcome: "stopped" })]);
+  }, 60_000);
+
+  // BOS-4388: the check list is fixed when an attempt starts. A project changed to "Before a release only" while its merge ran the
+  // quick check and waited on GitHub must still get the full check before it lands, and its pushed branch is deleted.
+  it.each([
+    { name: "the merge queue", train: true },
+    { name: "single-merge mode", train: false },
+  ])("$name: changing the project to Before a release only mid-merge runs the full check before landing and deletes the pushed branch", async ({ train }) => {
+    let release = false;
+    const c = await setup({ train, holdJobs: (who) => who === "A" && !release });
+    c.gh.state.ci = () => "running";
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { deepVerifyCommand: "pnpm test:full" })).statusCode).toBe(200);
+    const a = await c.ticket("A");
+    await c.approve(a);
+    const jobs = async () => (await c.db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, a), eq(checkJobs.kind, "merge"))).orderBy(asc(checkJobs.queuedAt))).map((j) => j.command);
+    expect(await c.waitFor(async () => (await c.events(a, "ci_wait_started")).length === 1)).toBe(true);
+    // Started under "Every merge" on a low-risk ticket: only the quick check is on its list.
+    expect(await jobs()).toEqual(["pnpm test"]);
+
+    expect((await c.req("PATCH", `/api/projects/${c.projectId}`, { githubCi: "before_release" })).statusCode).toBe(200);
+    release = true;
+
+    expect(await c.outcome(a)).toBe("merged");
+    // The full check ran as a second job, and the merge landed only after both.
+    expect(await jobs()).toEqual(["pnpm test", "pnpm test:full"]);
+    expect((await c.summaries(a)).some((s) => /changed to "Before a release only" while this merge was waiting/.test(s))).toBe(true);
+    expect(c.git.pushes.map((p) => p.ticket)).toEqual(["A"]);
+    expect(c.gh.state.cancels).toEqual([]);
+    // The branch pushed under "Every merge" is deleted at landing, once.
+    expect(c.git.seen.filter((s) => s.phase === "unpublish").map((s) => s.ticket)).toEqual(["A"]);
   }, 60_000);
 
   // BOS-3955 (restart rule): a server restart partway through a merge-queue / GitHub CI wait after wait_for_ci is unticked

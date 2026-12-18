@@ -291,8 +291,26 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const [r] = await db.select({ fix: tickets.fixesMergeCheck }).from(tickets).where(eq(tickets.id, ticketId)).catch(() => []);
     return !!r?.fix;
   };
+  /**
+   * BOS-4388: the check list is fixed from the project's GitHub CI setting when the attempt starts (merge-attempt.ts needsDeep).
+   * A project changed to "Before a release only" while this merge already ran its quick check (or waited on a live GitHub run)
+   * would land on the quick check alone, though the owner's note says every merge now runs the full check. So the full check
+   * joins the list here, once, and the merge lands only after it passed. It stays on the list for later rounds of this attempt
+   * (a restack, a rerun) even if the setting is changed back.
+   */
+  let fullCheckAdded = false;
+  const addFullCheckIfSwitched = async (): Promise<void> => {
+    if (fullCheckAdded || !serverChecks) return;
+    const full = await c.fullCheckNow();
+    if (!full || checks.includes(full)) return;
+    fullCheckAdded = true;
+    checks.push(full);
+    queuedChecks.push(full);
+    await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `This project's GitHub CI setting was changed to "Before a release only" while this merge was waiting, so Boss Man's own full check now runs before it lands (it started on the quick check alone). Nothing to do.` }).catch(() => undefined);
+  };
   const runRound = async (ref: { prep: Prepared }, o: { refresh: () => Promise<boolean>; ciRefresh?: () => Promise<boolean>; stale?: () => RestackWhy | null; poll?: () => Promise<void>; onRetarget?: (p: Prepared) => void; onStarted?: (commit: string) => void; train?: () => { place: number; ahead: number } | undefined; stop?: CiStop; leftReview?: () => Promise<boolean>; oom?: { avoid: string; placeAt: Date } }): Promise<RoundEnd> => {
     let lastRefresh = Date.now();
+    // BOS-4388: the for-of below reads queuedChecks' length at every step, so a command added here is run in this same round.
     for (const command of queuedChecks) {
       {
         let prep = ref.prep;
@@ -447,6 +465,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           const chars = await queue.logChars(cur.id).catch(() => null);
           return { status: "check_failed", command, result: { ok: false, exitCode: cur.exitCode, timedOut: /timed out/i.test(cur.reason ?? ""), output: cur.logTail ?? "", ms: cur.startedAt && cur.endedAt ? cur.endedAt.getTime() - cur.startedAt.getTime() : 0, ...(chars ? { keptLog: { jobId: cur.id, chars, ticketId } } : {}) } };
         }
+        // BOS-4388: read after each passed check, so the project's full check is queued next when its setting changed meanwhile.
+        await addFullCheckIfSwitched();
       }
     }
     return { status: "passed" };
