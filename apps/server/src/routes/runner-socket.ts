@@ -153,6 +153,10 @@ export async function runnerSocketRoutes(
           case "reply":
             runners.resolveReply(msg);
             return;
+          case "run.setup":
+            // BOS-4404: a sign of life from a run still setting up; written at once, not behind the event queue.
+            void runners.setupSeen(runner, msg.runId, msg.step).catch((err) => app.log.warn({ err, runnerId: runner.id, runId: msg.runId }, "recording a run's setup step failed"));
+            return;
           case "ping":
             send({ type: "pong" });
             return;

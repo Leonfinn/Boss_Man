@@ -482,7 +482,11 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     for (const r of live) {
       // BOS-4404: measured up to where the server has applied this runner's events, not up to now: a "started" still
       // waiting in our own queue behind other runs' events is not a run the runner never began.
-      if (heard(r.runnerId, t).getTime() - r.run.startedAt.getTime() < limits.neverStartedAfterMs) continue;
+      // BOS-4404: a run whose runner says it is still setting up (run.setup, repeated every 30 s) is slow, not lost: the
+      // silence is measured from its last setup report. The runner's own deadlines end a step that hangs. An older runner
+      // sends no reports, and its runs are judged from launch as before.
+      const lastSign = Math.max(r.run.startedAt.getTime(), r.run.setupAt?.getTime() ?? 0);
+      if (heard(r.runnerId, t).getTime() - lastSign < limits.neverStartedAfterMs) continue;
       if (!opts.isConnected(r.runnerId) || opts.runnerSettling?.(r.runnerId)) continue;
       if (await waitingForRepoLock(r.run.id)) continue;
       if (await endNeverStarted(r.run, r.runnerId, r.bootId, t)) ended++;
@@ -496,7 +500,8 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
    * After `neverStartedRetries` retries of one wake, the CEO is told instead (BOS-480).
    */
   async function endNeverStarted(run: typeof runs.$inferSelect, runnerId: string | null, bootId: string | null, t: Date) {
-    if ((await opts.endRun(run.id, "lost: never started", t)) === false) return false;
+    // BOS-4404: the last setup step the runner reported goes in the outcome, so the next stall is proven from the records.
+    if ((await opts.endRun(run.id, run.setupStep ? `lost: never started (last step: ${run.setupStep})` : "lost: never started", t)) === false) return false;
     // The runner may still be setting the run up (slow, not lost): stop it there, so the retry can't
     // end up running beside it. A runner that doesn't know the run just reports it ended.
     if (runnerId && opts.isConnected(runnerId)) opts.cancelOnRunner?.(runnerId, run.id);

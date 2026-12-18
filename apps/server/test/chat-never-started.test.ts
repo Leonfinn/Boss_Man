@@ -130,6 +130,70 @@ describe("a chat run that never starts (BOS-4404)", () => {
   });
 });
 
+describe("a run the runner says is still setting up (BOS-4404)", () => {
+  it("is left alone while its setup reports are fresh, and once they stop it is lost with the last step named, in the chat too", async () => {
+    const c = await setup();
+    c.connect();
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Hello?" });
+    await c.scheduler.tick();
+    const [run] = await c.db.select().from(runs).where(eq(runs.agentId, c.ceo.id));
+    const [runner] = await c.db.select().from(runners).where(eq(runners.id, c.reg.runnerId));
+    // Opening the session is slow: the runner reports it 2 and 4 minutes in; 5 minutes after launch the run is alive.
+    c.advance(2 * MIN);
+    await c.runners.setupSeen(runner!, run!.id, "tools check", c.clock());
+    c.advance(2 * MIN);
+    await c.runners.setupSeen(runner!, run!.id, "session open", c.clock());
+    c.advance(MIN);
+    expect((await c.sweep()).neverStartedRuns).toBe(0);
+    // The reports stop (the runner went quiet): 3 minutes after the last one it is lost, naming the step.
+    c.advance(3 * MIN);
+    expect((await c.sweep()).neverStartedRuns).toBe(1);
+    const [ended] = await c.db.select({ outcome: runs.outcome, setupStep: runs.setupStep }).from(runs).where(eq(runs.id, run!.id));
+    expect(ended).toEqual({ outcome: "lost: never started (last step: session open)", setupStep: "session open" });
+    const lines = (await c.chat()).filter((m) => m.role === "system");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.text).toContain("last step: session open");
+  });
+
+  it("a run.setup message on the socket is kept on the run at once, even while the event queue is held", async () => {
+    const c = await setup({ listen: true });
+    const port = (c.app.server.address() as { port: number }).port;
+    const ingest = c.runners.ingest.bind(c.runners);
+    // The event queue is held until the end of the test: the setup report must not wait behind it.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    c.runners.ingest = async (...a: Parameters<typeof ingest>) => (await gate, ingest(...a));
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/runner/connect`, { headers: { authorization: `Bearer ${c.reg.token}` } });
+    await new Promise((r) => ws.on("open", r));
+    const welcomed = new Promise((r) => ws.on("message", (raw) => JSON.parse(String(raw)).type === "welcome" && r(null)));
+    ws.send(JSON.stringify({ type: "hello", protocol: PROTOCOL_VERSION, runnerVersion: "test", imageVersion: null, bootId: "boot-1" }));
+    await welcomed;
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Hello?" });
+    await c.scheduler.tick();
+    const [run] = await c.db.select().from(runs).where(eq(runs.agentId, c.ceo.id));
+    ws.send(JSON.stringify({ type: "event", entry: { seq: 1, at: c.clock().toISOString(), event: { type: "runner.log", level: "info", message: "busy" } } }));
+    await waitUntilQueued();
+    ws.send(JSON.stringify({ type: "run.setup", runId: run!.id, step: "agent start" }));
+    const deadline = Date.now() + 10_000;
+    let step: string | null = null;
+    while (step === null) {
+      if (Date.now() > deadline) throw new Error("the setup step was never kept");
+      step = (await c.db.select({ s: runs.setupStep }).from(runs).where(eq(runs.id, run!.id)))[0]!.s;
+      if (step === null) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(step).toBe("agent start");
+    // Let the held event through (the queue counter is shared by every test in this file).
+    const acked = new Promise((r) => ws.on("message", (raw) => JSON.parse(String(raw)).type === "ack" && r(null)));
+    release();
+    await acked;
+    ws.close();
+  });
+});
+
 describe("a run whose 'started' waits in the server's own event queue (BOS-4404)", () => {
   it("is not ended as never started while the runner's earlier events are still being applied", async () => {
     const c = await setup({ listen: true });

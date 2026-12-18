@@ -798,6 +798,18 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       for (const runnerId of [...connected.keys()]) await this.checkAddons(runnerId).catch(() => null);
     },
 
+    /**
+     * BOS-4404: a run still setting up said which step it is on (run.setup). Kept on the run only while it has neither
+     * started nor ended, for the run's own company; the never-started sweep reads it. Not behind the event queue, so a
+     * runner whose events wait there still shows it is alive.
+     */
+    async setupSeen(runner: Runner, runId: string, step: string, at = new Date()) {
+      await db
+        .update(runs)
+        .set({ setupStep: step, setupAt: at })
+        .where(and(eq(runs.id, runId), eq(runs.companyId, runner.companyId), isNull(runs.endedAt), isNull(runs.lastEventAt)));
+    },
+
     /** Delivers a runner's reply to whoever asked. */
     resolveReply(reply: { requestId: string; ok: boolean; data?: unknown; error?: string }) {
       const p = pending.get(reply.requestId);
