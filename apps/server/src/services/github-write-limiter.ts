@@ -203,6 +203,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       b.timer = null;
     }
     const delay = Math.max(1, targetAt - now());
+    if (delay > 2_147_000_000) console.warn("DEBUG github write limiter long wait", { delay, now: now(), targetAt, kind: b.queue[0]?.kind, companyId: b.queue[0]?.companyId, projectId: b.queue[0]?.projectId, used: b.used.length, queued: b.queue.length });
     b.timer = setTimer(() => {
       b.timer = null;
       void drain(b);
