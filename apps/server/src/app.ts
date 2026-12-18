@@ -168,7 +168,7 @@ import { goLiveNote, openUpdateCards } from "./services/go-live-note.js";
 import { checkRequestService, projectCheckCommand } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
 import { retierWaiting, trainFacts } from "./services/merge-train.js";
-import { runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
+import { runnerCaughtUpTo, runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
 import { serverAdminRoutes } from "./routes/server-admin.js";
 import { settingsLimitsRoutes } from "./routes/settings-limits.js";
 import { emailSettingsRoutes } from "./routes/email-settings.js";
@@ -1061,6 +1061,11 @@ export async function buildApp(opts: AppOptions) {
       .then((closed) => (closed ? notes.syncDecisions() : null))
       .catch((err) => app.log.error({ err, companyId: runner.companyId }, "closing a stall alert failed"));
     // A clean run (or the ticket finishing, or the deploy settling) can clear other cards too.
+    // BOS-4404: only when a run ends. This hook is awaited before each event is acknowledged, and one runner's events
+    // are applied one at a time, so a check over every open card on each streamed update put the runner's queue
+    // minutes behind: a run's "started" waited past the never-started limit and a working run was ended as lost.
+    // The sweep (clearAlerts) runs the same check every pass for every other kind of condition.
+    if (event.type !== "run.ended") return;
     await clearing
       .check()
       .then((closed) => (closed ? notes.syncDecisions() : null))
@@ -1161,6 +1166,7 @@ export async function buildApp(opts: AppOptions) {
     wake: (input) => scheduler.notify(input.agentId, input),
     isConnected: (runnerId) => runners.isConnected(runnerId),
     runnerSettling: (runnerId) => runners.isSettling(runnerId, (opts.now ?? (() => new Date()))()),
+    caughtUpTo: runnerCaughtUpTo,
     runnerRestartedAt: (runnerId) => runners.restartedAt(runnerId),
     endRun: (runId, outcome, at, how) => runners.endRun(runId, outcome, at, how),
     // Free run slots go to idle in-progress work (BOS-574, DR-029).
