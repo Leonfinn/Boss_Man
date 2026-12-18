@@ -10,7 +10,7 @@ import { QuickAdd } from "../Board";
 import { StarButton } from "../Agents";
 import { Section, useAction } from "./shared";
 import { buildCsv, download } from "../../csv";
-import { POINTS_EXPLAINED } from "@boss-man/shared";
+import { GITHUB_CI_LABELS, GITHUB_CI_MODES, POINTS_EXPLAINED, githubCiMode } from "@boss-man/shared";
 
 type CheckPreset = { id: string; label: string; command: string | null; plain: string; needs: string[] };
 type Presets = { detected: CheckPreset[]; standard: CheckPreset[]; none: CheckPreset; tools: Record<string, boolean> | null; error: string | null };
@@ -104,7 +104,7 @@ export function ArchiveProject({ p, onChanged }: { p: Project; onChanged: () => 
 export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: "repo" | "checks"; onChanged?: () => void; agents?: Agent[] }) {
   const showRepo = only !== "checks";
   const showChecks = only !== "repo";
-  const [form, setForm] = useState({ name: p.name, capUsd: p.ticketCostCapMicros ? String(p.ticketCostCapMicros / 1e6) : "", monthlyUsd: p.monthlyCapMicros ? String(p.monthlyCapMicros / 1e6) : "", repoUrl: p.repoUrl ?? "", defaultBranch: p.defaultBranch, verifyCommand: p.verifyCommand ?? "", deepVerifyCommand: p.deepVerifyCommand ?? "", landing: p.landing });
+  const [form, setForm] = useState({ name: p.name, capUsd: p.ticketCostCapMicros ? String(p.ticketCostCapMicros / 1e6) : "", monthlyUsd: p.monthlyCapMicros ? String(p.monthlyCapMicros / 1e6) : "", repoUrl: p.repoUrl ?? "", defaultBranch: p.defaultBranch, verifyCommand: p.verifyCommand ?? "", deepVerifyCommand: p.deepVerifyCommand ?? "", landing: p.landing, githubCi: githubCiMode(p.githubCi) });
   const [host, setHost] = useState(p.gitHost);
   const act = useAction();
   const sv = useSaveState(form);
@@ -117,7 +117,7 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
     void act.run(async () => {
       const saved = await api<Project>(`/api/projects/${p.id}`, {
         method: "PATCH",
-        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing },
+        body: { ...(only ? {} : { name: form.name.trim() || p.name, ticketCostCapUsd: form.capUsd ? Number(form.capUsd) : null, monthlyCapUsd: form.monthlyUsd ? Number(form.monthlyUsd) : null }), repoUrl: form.repoUrl || null, defaultBranch: form.defaultBranch, verifyCommand: form.verifyCommand || null, deepVerifyCommand: form.deepVerifyCommand || null, landing: form.landing, ...(showChecks && host === "github" && form.githubCi !== githubCiMode(p.githubCi) ? { githubCi: form.githubCi } : {}) },
       });
       setHost(saved.gitHost);
       sv.markSaved();
@@ -179,6 +179,20 @@ export function ProjectRow({ p, only, onChanged, agents }: { p: Project; only?: 
           </button>
         )}
       </p>
+      {host === "github" && (
+        // Beside the check commands, not the repo address: "Before a release only" needs the full check command filled in above it.
+        <div className="field" style={{ gridColumn: "1 / -1" }} data-testid={`github-ci-${p.id}`}>
+          <label htmlFor={`github-ci-${p.id}`}>GitHub CI</label>
+          <select id={`github-ci-${p.id}`} value={form.githubCi} onChange={(e) => setForm({ ...form, githubCi: githubCiMode(e.target.value) })}>
+            {GITHUB_CI_MODES.map((m) => (
+              <option key={m} value={m}>
+                {GITHUB_CI_LABELS[m].label}
+              </option>
+            ))}
+          </select>
+          <small className="muted">{GITHUB_CI_LABELS[form.githubCi].help}</small>
+        </div>
+      )}
       </>)}
       {!only && agents && <ProjectReviews projectId={p.id} companyId={p.companyId} agents={agents} />}
       <SaveButton {...sv} busy={act.busy} />

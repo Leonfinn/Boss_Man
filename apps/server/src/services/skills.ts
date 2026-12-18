@@ -13,6 +13,7 @@ import type { Db } from "../db/client.js";
 import { hashFiles, scriptFilesOf, sha256 } from "./skill-files.js";
 import { agentSkills, agents, companies, skillProposals, skills } from "../db/schema.js";
 import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.js";
+import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 
@@ -323,8 +324,11 @@ export function skillsService(
     lookup?: (host: string) => Promise<string[]>;
     gitToken?: (companyId: string, runId?: string) => Promise<string | undefined>;
     onCall?: (event: GithubCallEvent) => Promise<void> | void;
+    rateLimit?: Pick<GithubRateLimitGate, "active" | "record">;
+    now?: () => Date;
   } = {},
 ) {
+  const now = deps.now ?? (() => new Date());
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -424,7 +428,16 @@ export function skillsService(
       }
       if (!verdict.ok) throw new SkillError(502, NO_RETRY.has(verdict.code) ? `${u.host} has no address (${verdict.code}); check the link.` : `Couldn't look up ${u.host} (${verdict.code}), so it wasn't fetched. That is a DNS problem on this server, not the link; try again in a minute.`);
       // Checked on every hop: a redirect to any other host (codeload, a CDN, anyone's server) goes without the token.
-      const token = auth?.token && TOKEN_HOSTS.has(u.hostname) && !u.port ? auth.token : null;
+      const isGithubHost = TOKEN_HOSTS.has(u.hostname);
+      const token = auth?.token && isGithubHost && !u.port ? auth.token : null;
+      const ghRepo = isGithubHost ? githubRepoFromUrl(at) : null;
+      if (ghRepo && deps.rateLimit) {
+        const held = await deps.rateLimit.active(ghRepo).catch(() => null);
+        if (held) {
+          const untilText = `${held.until.slice(0, 16).replace("T", " ")} UTC`;
+          throw new SkillError(429, `GitHub is rate-limiting requests to ${held.repo} until ${untilText}. Try again after that.`);
+        }
+      }
       const headers: Record<string, string> = { "user-agent": "Boss-Man", accept: as === "json" ? "application/vnd.github+json" : "*/*", ...(token ? { authorization: `Bearer ${token}` } : {}) };
       // The connection may only use the addresses checked above, even if DNS answers again.
       let dispatcher: Agent | undefined;
@@ -455,14 +468,43 @@ export function skillsService(
         res = undefined;
         continue;
       }
-      if (deps.onCall && auth?.companyId && TOKEN_HOSTS.has(u.hostname)) {
+      let errMsg = "";
+      if (isGithubHost && (res.status === 429 || res.status === 403)) {
+        const raw = await res.text().catch(() => "");
+        try {
+          const parsed = raw ? (JSON.parse(raw) as { message?: unknown }) : null;
+          errMsg = typeof parsed?.message === "string" ? parsed.message : raw.slice(0, 200);
+        } catch {
+          errMsg = raw.slice(0, 200);
+        }
+      }
+      const ghResult = isGithubHost
+        ? classifyGithubHttpResult(res.status, { headers: res.headers, message: errMsg, okStatuses: [404] })
+        : null;
+      if (deps.onCall && auth?.companyId && isGithubHost && ghResult) {
         await Promise.resolve(deps.onCall({
           companyId: auth.companyId,
           projectId: null,
           tokenName: token ? "GIT_TOKEN" : "anonymous",
           kind: "read",
-          result: classifyGithubHttpResult(res.status, { headers: res.headers, okStatuses: [404] }),
+          result: ghResult,
         })).catch(() => undefined);
+      }
+      if (isGithubHost && ghResult === "rate_limited") {
+        const until = parseGithubRateLimitUntil(res.headers, now());
+        if (deps.rateLimit && ghRepo) {
+          await deps.rateLimit.record({
+            repo: ghRepo,
+            companyId: auth?.companyId ?? null,
+            projectId: null,
+            tokenName: token ? "GIT_TOKEN" : "anonymous",
+            until,
+            status: res.status,
+            said: errMsg,
+          }).catch(() => undefined);
+        }
+        const untilText = `${until.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+        throw new SkillError(429, `GitHub is rate-limiting requests from this server until ${untilText}. Try again after that.${auth?.token ? "" : " A git token in Settings → Secrets (GIT_TOKEN) raises GitHub's limit."}`);
       }
       break;
     }
@@ -474,7 +516,7 @@ export function skillsService(
       if (auth?.token) throw new SkillError(404, "Nothing found at that link, or the company's git token can't read that repository: give the token Contents: Read-only on it (GitHub → Settings → Developer settings → Personal access tokens), or check the link.");
       throw new SkillError(404, `Nothing found at that link. If it's a private repository, ${ADD_TOKEN}.`);
     }
-    // GitHub's primary limit is a 403 with x-ratelimit-remaining 0; its secondary limit a 403 or 429 with retry-after.
+    // Non-GitHub host rate limit fallback (GitHub hosts are handled and recorded above).
     if (res.status === 429 || (res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0" || res.headers.has("retry-after")))) {
       await res.body?.cancel().catch(() => {});
       throw new SkillError(429, `GitHub is rate-limiting requests from this server. Try again in an hour.${auth?.token ? "" : " A git token in Settings → Secrets (GIT_TOKEN) raises GitHub's limit."}`);

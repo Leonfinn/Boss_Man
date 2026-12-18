@@ -6,7 +6,7 @@
 // sets `a.flakyCheck`.
 import { and, eq, inArray, ne } from "drizzle-orm";
 import { gateMergeMessage } from "./missed-merges.js";
-import { type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
+import { parseRepoUrl, type MergeResult, type PushResult, VERIFY_ASK_TIMEOUT_MS } from "@boss-man/shared";
 import { checkJobs, checkResults, checkWorkers, projects, tickets } from "../db/schema.js";
 import { RunnerGone } from "./runners.js";
 import { clearMergeCards } from "./decisions.js";
@@ -14,6 +14,7 @@ import { FIX_FIRST_TEXT, MACHINE_RUNNER, SUPERSEDED_TEXT } from "./check-queue.j
 import { record } from "./activity.js";
 import { lastLandingAt, lineEvent, TRAIN_CLASH_FILES } from "./merge-line.js";
 import { classifyGitPushError } from "./github-calls.js";
+import { parseGitPushRateLimitUntil } from "./github-rate-limit.js";
 import { mainGen, setTrainSpare, trainFor, type MergeTrain, type RestackWhy, type TrainClash } from "./merge-train.js";
 import { landingTurns } from "./landing-turn.js";
 import { fixFirstReason } from "./fix-first.js";
@@ -81,9 +82,9 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 }
 
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
-  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, waitForCi, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
+  const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, whileActive, askMerge, checks, combinedCommand, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
-  const { ciNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
+  const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
   // The runner does one git job per repo at a time, so a merge can queue behind other agents' fetches and
@@ -110,7 +111,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
   // carryFrom (BOS-1820) only reaches a runner that announced "merge-refresh" (ciRefreshOn checks that).
   const prepare = (base?: string, carryFrom?: { commit: string; tree: string }) => askMerge((requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId, target: defaultBranch, message, phase: "prepare", ...(base ? { base } : {}), ...(carryFrom ? { carryFrom } : {}) }), MERGE_WAIT_MS);
   const whilePushing = <R extends { status: string }>(push: () => Promise<R>) => markPushing(pushing, ticketId, push);
+  const parsedGithubRepo = gitHost === "github" && repoUrl ? parseRepoUrl(repoUrl) : null;
+  const githubRepoName = parsedGithubRepo ? `${parsedGithubRepo.owner}/${parsedGithubRepo.repo}` : null;
   const recordMainPush = async <R extends MergeResult | PushResult>(run: () => Promise<R>): Promise<R> => {
+    if (githubRepoName) await deps.githubRateLimit?.wait(githubRepoName);
     try {
       const res = await run();
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
@@ -120,7 +124,11 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (gitHost === "github" && /couldn't push/i.test(msg)) {
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: classifyGitPushError(msg) })).catch(() => undefined);
+        const result = classifyGitPushError(msg);
+        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result })).catch(() => undefined);
+        if (result === "rate_limited" && githubRepoName) {
+          await deps.githubRateLimit?.record({ repo: githubRepoName, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
+        }
       }
       throw err;
     }
@@ -681,7 +689,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
         const [n] = await namedTickets([id]).catch(() => []);
         return n?.ref ?? (n ? `"${n.title}"` : "a ticket behind it");
       };
-      // Stops this member's own wait as soon as a pass behind covers it, or when "Wait for GitHub CI before merging" is turned off (BOS-4325).
+      // Stops this member's own wait as soon as a pass behind covers it, or when GitHub CI is turned off for it: the company switch "Wait for GitHub CI before merging" or the project's GitHub CI setting (BOS-4325, BOS-4243).
       const watch = (async () => {
         while (!finished && !ciStop.stopped) {
           const c = behind();
@@ -691,7 +699,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             ciStop.stopped = true;
             return;
           }
-          if (!(await waitForCi().catch(() => true))) {
+          if (!(await ciWantedNow())) {
             ciStop.disabled = true;
             ciStop.stopped = true;
             return;
@@ -729,7 +737,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
               train.ciUndefer(ticketId);
               hide();
               if (plan.kind === "push") {
-                if (!(await waitForCi().catch(() => true))) {
+                if (!(await ciWantedNow())) {
                   ciStop.disabled = true;
                   ciStop.stopped = true;
                   return false;
@@ -787,7 +795,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           train.ciState(ticketId, prep.commit, "failed");
           // BOS-3115: publishAndWait cleared this seat's GitHub wait when its own run ended, but it is still waiting on GitHub
           // CI: the runs of the members ahead decide its fate. Say so, not "building the merge copy or pushing".
-          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause, async () => !(await waitForCi()));
+          const v = await waitOutFailedSeat(ctx.ciWaits, train, ticketId, ciStop, pause, async () => !(await ciWantedNow()));
           if (ciStop.disabled) {
             train.ciState(ticketId, prep.commit, "accepted");
             return { kind: "ok" };
