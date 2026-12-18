@@ -319,7 +319,7 @@ export const OWNER_FIELDS = {
     "Git token", "Name",
     "Editing …", "New funding source", "Kind", "Provider", "Monthly grant (USD)", "Cycle starts on",
     "Reviews for this project", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
   ],
   Decisions: [
     "Harness", "Provider", "Model", "Paid from", "What went wrong (if a step failed)", "Note for", "Paste your output here for",
@@ -362,11 +362,11 @@ export const OWNER_FIELDS = {
   // The project settings (ProjectRow): on a project's Config tab and, for every project, on the Projects page.
   Config: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
   ],
   Projects: [
     "Reviews for this project", "Name", "Cost cap per task (USD)", "Monthly spend cap (USD)", "Git repo", "Default branch",
-    "When work is approved", "Before merging, Boss Man will", "For high-risk work, also",
+    "When work is approved", "GitHub CI", "Before merging, Boss Man will", "For high-risk work, also",
     // The GitHub feedback watcher panel (BOS-1393).
     "Watch this repo", "GitHub repo (owner/name)", "Check every (minutes, at least 15)", "Issues", "Discussions",
     "Skip posts by these GitHub logins (yours, Boss Man's account)",

@@ -11,7 +11,7 @@ import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, featureHori
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
 import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, type RunnerCommand } from "@boss-man/shared";
-import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
+import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret, usesGithubCi } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import type { MasterKey } from "./crypto.js";
 import type { Db } from "./db/client.js";
@@ -95,6 +95,7 @@ import { returnHeldToReview } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
+import { preflightContext } from "./services/ci-preflight-context.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
@@ -1770,77 +1771,10 @@ export async function buildApp(opts: AppOptions) {
     settleHold: async (ticketId) => (await checkHold?.settle(ticketId)) ?? "none",
     // BOS-3118: an approval that came while the run went was held; the run's end starts that merge.
     releaseHolds: (ticketId) => review.releaseHolds(ticketId),
-    context: homeCompanyOnly(db, async (t) => {
-      const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, t.projectId));
-      const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
-      if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
-      const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
-      // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
-      // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
-      if (!runner || !runners.can(runner.id, "ci-publish") || !runners.can(runner.id, "ci-publish-scan")) return null;
-      const env = await secretsSvc.resolveCompanyEnv(t.companyId, "pull_request");
-      const token = env.GIT_TOKEN;
-      if (!token) return null;
-      const pushTokenName = env.GIT_CI_TOKEN ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-      const mainWorkflows = runners.can(runner.id, "ci-publish-main-workflows");
-      const merge = (phase: "prepare" | "publish" | "unpublish", extra: Record<string, unknown> = {}) =>
-        runners.request<MergeResult>(runner.id, (requestId) => ({ type: "workspace.merge", requestId, projectId: t.projectId, ticketId: t.id, target: p.defaultBranch, message: phase === "prepare" ? "GitHub CI before review" : phase === "publish" ? "publish for CI" : "unpublish", phase, ...extra }) as never, MERGE_WAIT_MS);
-      return {
-        target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
-        prepare: () => merge("prepare"),
-        publish: async (commit, needsMainWorkflows) => {
-          // Read again at send time: the runner may have reconnected without the feature since the context was built.
-          const canSwap = runners.can(runner.id, "ci-publish-main-workflows");
-          if (needsMainWorkflows && !canSwap) throw new Error("Not pushed to GitHub: this branch edits workflow files and the runner can't push main's workflow files instead.");
-          const scanList = await preflightScanList.forScan();
-          // A list that is set but can't be read is not skipped: the push can't be taken back.
-          if (!scanList && (await privateDetails.isSet().catch(() => true))) throw new Error("Not pushed to GitHub: the owner's private-details list couldn't be read, so the scan before the push couldn't run in full. Saving the list again in Settings fixes it.");
-          // BOS-2300: the early run always pushes main's workflow files (the branch's are the same unless it edits them), so an
-          // edit to a workflow never reaches GitHub before review. Only a runner that says so honours the field.
-          const repoName = `${repo.owner}/${repo.repo}`;
-          await githubRateLimit.wait(repoName);
-          try {
-            const res = await merge("publish", { commit, ...(scanList ? { scanList } : {}), ...(canSwap ? { mainWorkflows: true } : {}) });
-            if (res.status === "published" && res.hasWorkflows) {
-              await githubCalls.record({ companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, kind: "push", result: "ok" }).catch(() => undefined);
-            }
-            return res;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/couldn't push/i.test(msg)) {
-              const result = classifyGitPushError(msg);
-              await githubCalls.record({ companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, kind: "push", result }).catch(() => undefined);
-              if (result === "rate_limited") {
-                await githubRateLimit.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, until: parseGitPushRateLimitUntil(msg, opts.now?.()), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
-              }
-            }
-            throw err;
-          }
-        },
-        mainWorkflows,
-        unpublish: async () => {
-          const repoName = `${repo.owner}/${repo.repo}`;
-          await githubRateLimit.wait(repoName).catch(() => undefined);
-          try {
-            const res = await merge("unpublish");
-            if (res.status === "unpublished") {
-              await githubCalls.record({ companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, kind: "branch_delete", result: "ok" }).catch(() => undefined);
-            }
-            return res;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/couldn't delete/i.test(msg)) {
-              const result = classifyGitPushError(msg);
-              await githubCalls.record({ companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, kind: "branch_delete", result }).catch(() => undefined);
-              if (result === "rate_limited") {
-                await githubRateLimit.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName: pushTokenName, until: parseGitPushRateLimitUntil(msg, opts.now?.()), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
-              }
-            }
-            throw err;
-          }
-        },
-      };
-    }),
+    // BOS-4243: the context (and the project's GitHub CI setting it reads first) lives in ci-preflight-context.ts, where a test drives it.
+    // BOS-4245: it also counts each push and branch delete per hour and per token name.
+    // BOS-4319: and waits while GitHub's rate-limit refusal for the repository is active.
+    context: homeCompanyOnly(db, preflightContext({ db, runners, env: (companyId) => secretsSvc.resolveCompanyEnv(companyId, "pull_request"), githubCalls, scanList: () => preflightScanList.forScan(), scanListIsSet: () => privateDetails.isSet(), mergeWaitMs: MERGE_WAIT_MS, githubRateLimit, now: opts.now })),
   });
   ciPreflightLate = ciPreflight;
   // BOS-3262: the project's own check, else the repo's script when the branch has it, else none. The runner says "There's
@@ -2741,7 +2675,7 @@ export async function buildApp(opts: AppOptions) {
     };
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
-    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, now: opts.now });
+    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
     spendReportRoutes(owner, db, { now: opts.now });

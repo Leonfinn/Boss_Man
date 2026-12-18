@@ -7,7 +7,7 @@ import { deploysNothing, ticketRef, touchesRunnerCode } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, checkJobs, checkResults, companies, decisions, projects, reviewHolds, reviewHoldWaits, reviewRequests, ticketDependencies, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
-import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
+import { PREFLIGHT_KIND, PREFLIGHT_NA_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { goLiveWaitOf } from "./go-live-wait.js";
 import { mainCiFailures } from "./main-ci.js";
@@ -257,7 +257,8 @@ export const PREFLIGHT_HOLD_MAX_MS = CI_TIMING.ceilingMs + 30 * 60_000;
 export async function pendingPreflight(db: Db, ticketId: string, now: Date = new Date()): Promise<{ id: string; commit: string; at: Date } | null> {
   const [started] = await db.select({ id: checkResults.id, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_STARTED_KIND))).orderBy(desc(checkResults.at)).limit(1);
   if (!started?.sha || now.getTime() - started.at.getTime() > PREFLIGHT_HOLD_MAX_MS) return null;
-  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, PREFLIGHT_KIND), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  const [ended] = await db.select({ at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, ticketId), inArray(checkResults.kind, [PREFLIGHT_KIND, PREFLIGHT_NA_KIND]), eq(checkResults.sha, started.sha))).orderBy(desc(checkResults.at)).limit(1);
+  // BOS-4243: a result row ends the wait, and so does the "not applicable" row a change of the project's GitHub CI setting writes.
   if (ended && ended.at >= started.at) return null;
   return { id: started.id, commit: started.sha, at: started.at };
 }
@@ -354,8 +355,9 @@ export async function ensurePauseHold(db: Db, ticketId: string, until: Date, rea
  * that also waits on a ticket keeps that wait, and one with nothing else left is released by releaseReadyHolds. No other
  * system hold sets a date, so every dated one is a pause's (even one that began as a hold for something else). Returns the count.
  */
-export async function clearPauseDates(db: Db, companyId?: string): Promise<number> {
-  const mine = companyId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, companyId)) : null;
+export async function clearPauseDates(db: Db, companyId?: string, projectId?: string): Promise<number> {
+  // BOS-4243: with a project id only that project's tickets lose the date (its GitHub CI setting moved off "every merge").
+  const mine = projectId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.projectId, projectId)) : companyId ? db.select({ id: tickets.id }).from(tickets).where(eq(tickets.companyId, companyId)) : null;
   const rows = await db
     .update(reviewHolds)
     .set({ releaseAt: null })
