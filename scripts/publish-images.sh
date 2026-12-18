@@ -11,6 +11,9 @@
 #                                              copy the finished multi-arch image from the first prefix to the others
 #                                              by digest, and fail if any copy has a different digest
 #   publish-images.sh digest <reference>       the digest a reference points to, waiting about a minute for a new tag
+#   publish-images.sh digest-if-any <reference>
+#                                              the digest when the reference exists, nothing when the registry says it
+#                                              does not; fails when the registry kept failing (an outage is not "none")
 #   publish-images.sh verify <name> <digest>   in EVERY registry: the signature, the SBOM and the provenance exist
 #   publish-images.sh release-json <version> <commit> <tag>
 #                                              print release.json: each image's digest, and its digest per architecture
@@ -32,7 +35,12 @@
 #   DOCKERHUB_PUBLISH   "true" turns Docker Hub on. Then a docker.io prefix must be listed and DOCKERHUB_USERNAME and
 #                       DOCKERHUB_TOKEN (secrets of the 'publish' environment) must be set, or this fails. Off: docker.io entries are skipped.
 #   COSIGN_IDENTITY_REGEXP  who may have signed (verify). Default: this repository's publish and release workflows.
+#
+# Every registry and Sigstore call goes through retry-external.sh beside this script (BOS-4141): a 429, 5xx, timeout or
+# dropped connection is retried, a refusal (denied, not found, no signature) fails at once.
 set -euo pipefail
+
+RETRY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/retry-external.sh"
 
 die() { echo "publish-images: $*" >&2; exit 1; }
 
@@ -94,7 +102,11 @@ cmd_release_images() {
   [ "${RELEASE_ADDONS:-}" = 1 ] || return 0
   load_prefixes
   first="${prefixes[0]}"
-  if docker buildx imagetools inspect "$first/$ADDONS_IMAGE:$tag" --format '{{json .Manifest}}' >/dev/null 2>&1; then echo "$ADDONS_IMAGE"; fi
+  local rc=0
+  "$RETRY" --label "read $first/$ADDONS_IMAGE:$tag" -- docker buildx imagetools inspect "$first/$ADDONS_IMAGE:$tag" --format '{{json .Manifest}}' >/dev/null 2>&1 || rc=$?
+  # The registry kept failing: say so, never quietly leave a good add-ons image out of the release.
+  [ "$rc" != 75 ] || die "$first/$ADDONS_IMAGE:$tag could not be read: the registry kept failing, so whether the add-ons image exists is unknown"
+  if [ "$rc" = 0 ]; then echo "$ADDONS_IMAGE"; fi
 }
 
 cmd_tag() {
@@ -114,20 +126,45 @@ load_images() { local out; out="$(cmd_images)"; mapfile -t names <<<"$out"; }
 # inspect_retry <reference> <format>: the same read for any `imagetools inspect --format`. The SBOM and provenance
 # formats download attestation blobs from ghcr.io's blob host, which can fail on one request ("failed to copy:
 # httpReadSeeker: failed open", BOS-3988: the Publish images run for e72e16aa, the same code passing the run before).
+# BOS-4141: only a transient fault (retry-external.sh's list) is tried again, and "not found" only for a tag (a
+# reference by digest that is not there will not appear); a refusal such as "denied" fails at once, naming it.
 inspect_retry() {
-  local out try=1 tries="${PUBLISH_READ_TRIES:-12}" step="${PUBLISH_READ_STEP:-5}"
-  until out="$(docker buildx imagetools inspect "$1" --format "$2")"; do
-    [ "$try" -lt "$tries" ] || die "$1 still cannot be read after $tries tries"
+  local out try=1 tries="${PUBLISH_READ_TRIES:-12}" step="${PUBLISH_READ_STEP:-5}" nf=() err
+  case "$1" in *@*) ;; *) nf=(--allow-not-found) ;; esac
+  err="$(mktemp)"
+  until out="$(docker buildx imagetools inspect "$1" --format "$2" 2>"$err")"; do # retry-checked: each failure is classified below
+    cat "$err" >&2
+    if ! "$RETRY" --is-transient "${nf[@]}" "$err"; then
+      rm -f "$err"
+      die "$1 cannot be read, and not on a transient fault (HTTP 429/5xx, a timeout, a dropped connection); not retrying"
+    fi
+    [ "$try" -lt "$tries" ] || { rm -f "$err"; die "$1 still cannot be read after $tries tries"; }
     echo "publish-images: $1 cannot be read yet (try $try of $tries), trying again in ${step}s" >&2
     sleep "$step"
     try=$((try + 1))
   done
+  rm -f "$err"
   printf '%s\n' "$out"
 }
 
 digest_of() { inspect_retry "$1" '{{json .Manifest}}' | jq -r .digest; }
 
 cmd_digest() { digest_of "${1:?image reference}"; }
+
+# <reference>: its digest, or nothing when the registry answers that it is not there (or will not show it). A registry
+# that kept failing on a transient fault is an error: release.yml must never take an outage for "no image" or "new version".
+cmd_digest_if_any() {
+  local ref="${1:?image reference}" out rc=0 err
+  err="$(mktemp)"
+  out="$("$RETRY" --label "read $ref" -- docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>"$err")" || rc=$?
+  if [ "$rc" = 75 ]; then
+    cat "$err" >&2; rm -f "$err"
+    die "$ref could not be read: the registry kept failing, so whether it exists is unknown"
+  fi
+  rm -f "$err"
+  [ "$rc" = 0 ] || return 0
+  echo "$out" | jq -r .digest
+}
 
 cmd_copy() {
   local name="${1:?image name}" tag="${2:?tag}" digest="${3:?digest}" first p got
@@ -137,7 +174,7 @@ cmd_copy() {
   got="$(digest_of "$first/$name:$tag")"
   [ "$got" = "$digest" ] || die "$first/$name:$tag is $got, expected $digest"
   for p in "${prefixes[@]:1}"; do
-    docker buildx imagetools create -t "$p/$name:$tag" "$first/$name@$digest"
+    "$RETRY" --label "copy to $p/$name:$tag" -- docker buildx imagetools create -t "$p/$name:$tag" "$first/$name@$digest"
     got="$(digest_of "$p/$name:$tag")"
     [ "$got" = "$digest" ] || die "$p/$name:$tag has digest $got but $first has $digest. One signed release.json can only cover identical images."
     echo "publish-images: $p/$name:$tag = $digest"
@@ -150,7 +187,7 @@ cmd_verify() {
   load_prefixes
   for p in "${prefixes[@]}"; do
     [ "$(digest_of "$p/$name@$digest")" = "$digest" ] || die "$p/$name does not hold $digest"
-    cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$re" "$p/$name@$digest" >/dev/null \
+    "$RETRY" --label "cosign verify $p/$name" -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp "$re" "$p/$name@$digest" >/dev/null \
       || die "$p/$name@$digest: the signature is missing or not from this repository's workflow"
     for what in SBOM Provenance; do
       out="$(inspect_retry "$p/$name@$digest" "{{json .$what}}")"
@@ -194,12 +231,16 @@ cmd_version_commit() {
   # (a new version). Fails when the images name more than one commit, or one has the tag but no label. BOS-2602: a
   # Release that tagged the images and then failed before the GitHub release is resumed on that commit, not on main's
   # newest one (which would never match the tag, so the re-press was refused with nothing readable to say why).
-  local version="${1:?version}" first name cfg revs found=""
+  local version="${1:?version}" first name cfg revs found="" rc
   load_prefixes
   first="${prefixes[0]}"
   load_images
   for name in "${names[@]}"; do
-    cfg="$(docker buildx imagetools inspect "$first/$name:$version" --format '{{json .Image}}' 2>/dev/null)" || continue
+    rc=0
+    cfg="$("$RETRY" --label "read $first/$name:$version" -- docker buildx imagetools inspect "$first/$name:$version" --format '{{json .Image}}' 2>/dev/null)" || rc=$?
+    # BOS-4141: a registry that kept failing is not "no image has this version" (that would start the version afresh).
+    [ "$rc" != 75 ] || die "$first/$name:$version could not be read: the registry kept failing, so whether $version is already on an image is unknown. Run Release again in a few minutes."
+    [ "$rc" = 0 ] || continue
     [ -n "$cfg" ] || continue
     # One platform: the config itself; several: a map of platform to config. Collect every revision label in either.
     revs="$(echo "$cfg" | jq -r '[.. | objects | .Labels? // empty | objects | .["org.opencontainers.image.revision"] // empty] | unique | .[]')"
@@ -240,7 +281,7 @@ cmd_release_json() {
       got="$(digest_of "$p/$name:$tag")"
       [ "$got" = "$d" ] || die "$name: $p has $got but $first has $d"
     done
-    images+=("$(docker buildx imagetools inspect "$first/$name@$d" --raw \
+    images+=("$("$RETRY" --label "read $first/$name@$d" -- docker buildx imagetools inspect "$first/$name@$d" --raw \
       | jq -c --arg n "$name" --arg d "$d" '{name: $n, digest: $d, platforms: ([.manifests[] | select(.platform.os == "linux" and .platform.architecture != "unknown") | {key: (.platform.os + "/" + .platform.architecture), value: .digest}] | from_entries)}')")
   done
   prefixes_json="$(printf '%s\n' "${prefixes[@]}" | jq -R . | jq -sc .)"
@@ -259,10 +300,11 @@ case "${1:-}" in
   tag) shift; cmd_tag "$@" ;;
   copy) shift; cmd_copy "$@" ;;
   digest) shift; cmd_digest "$@" ;;
+  digest-if-any) shift; cmd_digest_if_any "$@" ;;
   verify) shift; cmd_verify "$@" ;;
   release-json) shift; cmd_release_json "$@" ;;
   resolve-commit) shift; cmd_resolve_commit "$@" ;;
   version-commit) shift; cmd_version_commit "$@" ;;
   workflows-match) shift; cmd_workflows_match "$@" ;;
-  *) sed -n '2,32p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,35p' "$0" >&2; exit 2 ;;
 esac
