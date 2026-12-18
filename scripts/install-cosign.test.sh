@@ -35,12 +35,12 @@ chmod +x "$t/bin/curl"
 run() {
   rm -f "$t/count" "$t/args"; rm -rf "$t/dest"
   ( PATH="$t/bin:$PATH" STUB_COUNT="$t/count" STUB_ARGS="$t/args" COSIGN_ROUND_PAUSE=0 COSIGN_INSTALL_DIR="$t/dest" \
-      GITHUB_PATH= bash "$script" v2.4.1 ) >"$t/out" 2>&1
+      GITHUB_PATH='' bash "$script" v2.4.1 ) >"$t/out" 2>&1
 }
-calls() { cat "$t/count" 2>/dev/null || echo 0; }
+calls() { if [ -f "$t/count" ]; then cat "$t/count"; else echo 0; fi; }
 
 # curl's own retries are for transient errors only: no --retry-all-errors (which retried a 404 for minutes).
-grep -q -- '--retry-all-errors' "$script" && fail "install-cosign.sh still retries every error (--retry-all-errors)"
+grep -qE '^[^#]*--retry-all-errors' "$script" && fail "install-cosign.sh still retries every error (--retry-all-errors)"
 
 # A transient round (503, 429, a timeout) is waited out and tried again; the download then reaches the SHA-256 check.
 for err in 503 429 timeout; do

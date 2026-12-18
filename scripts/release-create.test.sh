@@ -17,7 +17,7 @@ cat >"$t/bin/gh" <<'SH'
 echo "$*" >>"$FAKE/calls"
 case "$1 $2" in
   "release create")
-    n=$(( $(cat "$FAKE/creates" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE/creates"
+    n=0; [ -f "$FAKE/creates" ] && n="$(cat "$FAKE/creates")"; n=$((n + 1)); echo "$n" >"$FAKE/creates"
     if (( n <= CREATE_FAILS )); then
       case "$CREATE_MODE" in
         after-draft) echo draft >"$FAKE/release"; echo "HTTP 502: Bad Gateway (https://uploads.github.com/repos/acme/boss-man/releases/1/assets?name=penpot.yml)" >&2 ;;
@@ -45,7 +45,7 @@ run() { # create v0.1.0-beta.9 with two files, as a pre-release
       VIEW_MODE="${VIEW_MODE:-}" bash "$script" v0.1.0-beta.9 0123456789abcdef0123456789abcdef01234567 "Boss Man 0.1.0-beta.9" \
       "$t/notes.md" yes release.json release.json.sigstore.json ) >"$t/out" 2>&1
 }
-count() { grep -c "^release $1" "$t/fake/calls" 2>/dev/null || true; }
+count() { if [ -f "$t/fake/calls" ]; then grep -c "^release $1" "$t/fake/calls" || true; else echo 0; fi; }
 
 # A clean create: one call, with every file, the flag, the target and the title.
 run || fail "a clean create failed: $(cat "$t/out")"
@@ -59,7 +59,9 @@ grep -q -- '--prerelease' "$t/fake/calls" && fail "a stable release was marked p
 
 # A 503 before anything was made: looked up (not found), created again; one published release in the end.
 CREATE_FAILS=1 CREATE_MODE=before run || fail "a 503 was not retried: $(cat "$t/out")"
-[ "$(count create)" = 2 ] && [ "$(count view)" = 1 ] && [ "$(count upload)" = 0 ] || fail "503: wrong calls: $(cat "$t/fake/calls")"
+[ "$(count create)" = 2 ] || fail "503: expected 2 creates: $(cat "$t/fake/calls")"
+[ "$(count view)" = 1 ] || fail "503: expected 1 view: $(cat "$t/fake/calls")"
+[ "$(count upload)" = 0 ] || fail "503: expected 0 uploads: $(cat "$t/fake/calls")"
 [ "$(cat "$t/fake/release")" = published ] || fail "503: the release is not published"
 
 # A 502 part way through the uploads, after the draft was made: never a second create; every file is uploaded again with
@@ -78,8 +80,11 @@ grep -q "still could not be created after 3 tries" "$t/out" || fail "the give-up
 
 # A refusal (422: the tag already has a release) fails at once with GitHub's words; nothing is uploaded or published.
 CREATE_FAILS=99 CREATE_MODE=refuse run && fail "a 422 passed"
-[ "$(count create)" = 1 ] && [ "$(count view)" = 0 ] && [ "$(count upload)" = 0 ] || fail "a refusal was retried: $(cat "$t/fake/calls")"
-grep -q "already exists" "$t/out" && grep -q "not retrying" "$t/out" || fail "the refusal is not explained: $(cat "$t/out")"
+[ "$(count create)" = 1 ] || fail "a refusal was retried (creates): $(cat "$t/fake/calls")"
+[ "$(count view)" = 0 ] || fail "a refusal called view: $(cat "$t/fake/calls")"
+[ "$(count upload)" = 0 ] || fail "a refusal called upload: $(cat "$t/fake/calls")"
+grep -q "already exists" "$t/out" || fail "the refusal reason is missing: $(cat "$t/out")"
+grep -q "not retrying" "$t/out" || fail "the no-retry line is missing: $(cat "$t/out")"
 
 # When it cannot tell whether an earlier try made the release, it stops rather than risk a second one.
 CREATE_FAILS=1 CREATE_MODE=before VIEW_MODE=error run && fail "an unreadable release state passed"
@@ -88,7 +93,9 @@ grep -q "stopping rather than risk a second release" "$t/out" || fail "the stop 
 
 # Bad usage never calls gh.
 rm -rf "$t/fake"; mkdir -p "$t/fake"
-rc=0; ( env PATH="$t/bin:$PATH" FAKE="$t/fake" bash "$script" v1 sha title notes maybe file ) >/dev/null 2>&1 || rc=$?
-[ "$rc" = 2 ] && [ ! -f "$t/fake/calls" ] || fail "bad usage must exit 2 without calling gh (got $rc)"
+rc=0; ( env PATH="$t/bin:$PATH" FAKE="$t/fake" bash "$script" v1 sha title notes maybe file ) >"$t/out" 2>&1 || rc=$?
+[ "$rc" = 2 ] || fail "bad usage must exit 2, got $rc"
+[ ! -f "$t/fake/calls" ] || fail "bad usage must not call gh"
+grep -q "usage:" "$t/out" || fail "bad usage must print usage: $(cat "$t/out")"
 
 echo "release-create.test.sh: ok"

@@ -68,8 +68,9 @@ printf 'MANIFEST_UNKNOWN: manifest unknown\n' >"$t/log"
 "$script" --is-transient --allow-not-found "$t/log" || fail "--allow-not-found must retry 'manifest unknown'"
 printf 'denied: denied\n' >"$t/log"
 "$script" --is-transient --allow-not-found "$t/log" && fail "--allow-not-found must not retry 'denied'"
-rc=0; "$script" --is-transient "$t/nothing-here" 2>/dev/null || rc=$?
+rc=0; "$script" --is-transient "$t/nothing-here" 2>"$t/err" || rc=$?
 [ "$rc" = 2 ] || fail "a missing log file must be a usage error (2), got $rc"
+grep -q 'cannot read log file' "$t/err" || fail "missing log error not explained: $(cat "$t/err")"
 
 # --- the runner ---------------------------------------------------------------------------------------------------------
 # A stub that fails its first STUB_FAILS calls with STUB_ERROR on stderr (and half-written output on stdout), then prints
@@ -93,7 +94,7 @@ run() { # [retry-external options...] -- runs the stub; stdout to $t/out, stderr
   rm -f "$t/count"
   ( PATH="$t/bin:$PATH" STUB_COUNT="$t/count" RETRY_PAUSE=0 "$script" "$@" ) >"$t/out" 2>"$t/err"
 }
-calls() { cat "$t/count" 2>/dev/null || echo 0; }
+calls() { if [ -f "$t/count" ]; then cat "$t/count"; else echo 0; fi; }
 
 # Two 503s, then success: three calls, and stdout holds only the winning try's output (a caller's "$(...)" stays clean).
 STUB_FAILS=2 STUB_ERROR='HTTP 503: Service Unavailable' run -- stub || fail "two 503s were not retried: $(cat "$t/err")"
@@ -116,19 +117,23 @@ rc=0; STUB_FAILS=99 STUB_ERROR='dial tcp: i/o timeout' run --tries 3 -- stub || 
 grep -q 'still failed after 3 tries' "$t/err" || fail "the give-up line is missing: $(cat "$t/err")"
 # RETRY_TRIES is the default number of tries.
 rc=0; STUB_FAILS=99 STUB_ERROR='502 Bad Gateway' RETRY_TRIES=2 run -- stub || rc=$?
-[ "$rc" = 75 ] && [ "$(calls)" = 2 ] || fail "RETRY_TRIES=2 must give 2 calls, got $(calls) (exit $rc)"
+[ "$rc" = 75 ] || fail "RETRY_TRIES=2 must exit 75, got $rc"
+[ "$(calls)" = 2 ] || fail "RETRY_TRIES=2 must give 2 calls, got $(calls)"
 
 # "Not found" fails at once, unless --allow-not-found.
 rc=0; STUB_FAILS=1 STUB_ERROR='ERROR: ghcr.io/me/x:sha-1: not found' run -- stub || rc=$?
-[ "$rc" = 1 ] && [ "$(calls)" = 1 ] || fail "'not found' without --allow-not-found must fail at once (exit $rc, $(calls) calls)"
+[ "$rc" = 1 ] || fail "'not found' without --allow-not-found must exit 1, got $rc"
+[ "$(calls)" = 1 ] || fail "'not found' without --allow-not-found must fail at once, got $(calls) calls"
 STUB_FAILS=1 STUB_ERROR='ERROR: ghcr.io/me/x:sha-1: not found' run --allow-not-found -- stub || fail "--allow-not-found must retry: $(cat "$t/err")"
 [ "$(calls)" = 2 ] || fail "--allow-not-found: expected 2 calls, got $(calls)"
 
 # --stream: output is let through live (each try's), and a transient fault is still told from a refusal.
 STUB_FAILS=1 STUB_ERROR='unexpected status from PUT request to https://ghcr.io/v2/x: 503 Service Unavailable' run --stream -- stub || fail "--stream must retry a 503"
-grep -q 'partial output of try 1' "$t/out" && grep -q '^result$' "$t/out" || fail "--stream must let every try's output through: $(cat "$t/out")"
+grep -q 'partial output of try 1' "$t/out" || fail "--stream must let try 1's output through: $(cat "$t/out")"
+grep -q '^result$' "$t/out" || fail "--stream must let the winning try's output through: $(cat "$t/out")"
 rc=0; STUB_FAILS=9 STUB_RC=3 STUB_ERROR='ERROR: failed to solve: Dockerfile:3' run --stream -- stub || rc=$?
-[ "$rc" = 3 ] && [ "$(calls)" = 1 ] || fail "--stream: a build error must fail at once with its status (exit $rc, $(calls) calls)"
+[ "$rc" = 3 ] || fail "--stream: a build error must keep its status (3), got $rc"
+[ "$(calls)" = 1 ] || fail "--stream: a build error must fail at once, got $(calls) calls"
 
 # Arguments with spaces reach the command unchanged; the arguments are never printed.
 cat >"$t/bin/argstub" <<'SH'
@@ -157,12 +162,13 @@ cat >"$t/bin/sleep" <<'SH'
 SH
 chmod +x "$t/bin/sleep"
 rm -f "$t/sleeps"
-( PATH="$t/bin:$PATH" STUB_COUNT="$t/count" SLEEP_LOG="$t/sleeps" STUB_FAILS=99 STUB_ERROR='503 Service Unavailable' "$script" --pause 1 -- stub ) >/dev/null 2>&1 || true
+( PATH="$t/bin:$PATH" STUB_COUNT="$t/count" SLEEP_LOG="$t/sleeps" STUB_FAILS=99 STUB_ERROR='503 Service Unavailable' "$script" --pause 1 -- stub ) >"$t/out" 2>"$t/err" || true
 [ "$(tr '\n' ' ' <"$t/sleeps")" = "1 2 4 " ] || fail "waits must double (1 2 4), got: $(tr '\n' ' ' <"$t/sleeps")"
 
 # --- the guard: every outside call in the two workflows and their scripts goes through a retry -------------------------
 # BOS-2300: GitHub's before-review CI runs this branch's tests against MAIN's workflow files, so the workflow checks run
 # only once a file carries retry-external.sh; once it does, a bare outside call is a failure.
+# shellcheck disable=SC2016  # literal $( in regex
 outside='(^|[[:space:]"$(])(docker buildx imagetools|docker pull|cosign verify|gh (release|api))([[:space:]]|$)'
 bare_calls() { # <file>: non-comment lines making an outside call without a retry helper
   grep -nE "$outside" "$1" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'retry-external.sh' | grep -v '::error' | grep -v '# retry-checked' || true
@@ -172,7 +178,8 @@ for wf in publish.yml release.yml; do
   grep -q 'retry-external.sh' "$f" || continue
   bare="$(bare_calls "$f")"
   [ -z "$bare" ] || fail "$wf makes an outside call without scripts/retry-external.sh: $bare"
-  grep -qE '^[^#]*gh release create' "$f" && fail "$wf creates the release with bare gh release create; use scripts/release-create.sh"
+  bare_create="$(grep -nE '^[^#]*gh release create' "$f" | grep -v '::error' || true)"
+  [ -z "$bare_create" ] || fail "$wf creates the release with bare gh release create; use scripts/release-create.sh: $bare_create"
 done
 pub="$wfdir/publish.yml"
 if grep -q 'retry-external.sh' "$pub"; then

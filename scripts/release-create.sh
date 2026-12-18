@@ -58,12 +58,12 @@ for ((i = 1; i <= tries; i++)); do
   [ "$rc" != 0 ] || exit 0
   cat "$err" >&2
   if ! "$RETRY" --is-transient "$err"; then
-    echo "release-create: gh release create was refused, not a transient fault; not retrying" >&2
+    echo "release-create: gh release create was refused, not a transient fault; not retrying" >&2 # retry-checked: log line
     exit "$rc"
   fi
   if ((i < tries)); then
     wait_s=$((pause * (1 << (i - 1))))
-    echo "release-create: gh release create failed on a transient fault (try $i/$tries); checking for a half-made release in ${wait_s}s" >&2
+    echo "release-create: gh release create failed on a transient fault (try $i/$tries); checking for a half-made release in ${wait_s}s" >&2 # retry-checked: log line
     sleep "$wait_s"
   fi
 done
