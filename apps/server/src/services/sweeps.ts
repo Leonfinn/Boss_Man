@@ -181,7 +181,13 @@ const IDLE_STRETCH_KEY = "idle_agents_stretch:";
  */
 /** BOS-3363: the line a hung run's re-queued wake carries; a run started from it is not re-queued a second time. */
 const HUNG_MARK = /\[Boss Man started this again: the earlier run sent nothing for .+ and was stopped as hung\]/;
-const RETRY_MARK = /\n*\[Boss Man started this again: the earlier start never began \(retry (\d+) of \d+\)\]$/;
+// BOS-4404: matched anywhere in the note, not only at its end: a note that joined the wake after the mark hid the count,
+// which then read 0 again and the retries never stopped.
+const RETRY_MARK = /\n*\[Boss Man started this again: the earlier start never began \(retry (\d+) of \d+\)\]/g;
+/** The highest retry count marked in a wake's note (0 for none). */
+export function neverStartedTries(note: string | null | undefined): number {
+  return Math.max(0, ...[...(note ?? "").matchAll(RETRY_MARK)].map((m) => Number(m[1])));
+}
 // After this many nudges in a day the owner is told instead (R82).
 const MISSED_NUDGES_PER_DAY = 2;
 /** The wake that tells an author their branch no longer merges while a review waits (BOS-426). */
@@ -493,7 +499,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const [w] = await db.select().from(wakes).where(eq(wakes.runId, run.id)).limit(1);
     // A deploy's run is not retried: its deploy failed when the run ended, and only a new approval restarts it.
     if (!w || w.deployId || !opts.requeue) return true;
-    const tries = Number(w.note?.match(RETRY_MARK)?.[1] ?? 0);
+    // BOS-4404: a chat run is asked again by the chat's own end hook (chat.ts onRunEnded), with its back-off and its
+    // one line in the chat. Re-queueing it here too made two wakes per lost run, and the chain never ended.
+    if (run.purpose === "chat") return true;
+    const tries = neverStartedTries(w.note);
     if (tries >= limits.neverStartedRetries) {
       await tellCeoNeverStarted(run.companyId, w, runnerId, bootId);
       return true;

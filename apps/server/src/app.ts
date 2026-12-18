@@ -595,6 +595,8 @@ export async function buildApp(opts: AppOptions) {
   const trace = chatTraceService();
   const chat = chatService(db, {
     notify: (agentId, input) => scheduler.notify(agentId, input),
+    // BOS-4404: a chat run that never started is asked again later, not at once.
+    later: (agentId, input, until, why) => scheduler.wake({ ...input, agentId, defer: { until, why } }),
     workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces",
     trace,
     flag: (n) => notes.notify({ ...n, level: "flag" }),
