@@ -56,7 +56,7 @@ export async function startMergeCheckFix(
   if (wake && t.assigneeAgentId !== input.byAgentId) {
     await Promise.resolve(wake(t.assigneeAgentId, { reason: ASSIGNED_REASON, ticketId: t.id, causedByRunId: input.runId, priority: WAKE_PRIORITY, note: `"${t.title}" is now marked as the fix for the merge check: every approved merge waits on it. Start it now, ahead of your other work that is not urgent.` })).catch(() => undefined);
   }
-  await tellCeo(`"${t.title}" is marked as the fix for the merge check: ${moved}${who} was woken to start it at once. The banner on Decisions names who has it and since when once their run starts.`);
+  await tellCeo(`"${t.title}" is marked as the fix for the merge check: ${moved}${who} was woken to start it at once. Once their run starts, the banner on Decisions says who is fixing it and since when.`);
   return `It is marked as the fix, ${moved}${who} was woken to start it now and the CEO was told.`;
 }
 
