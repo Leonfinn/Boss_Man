@@ -8,7 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { clearMergeCards } from "./decisions.js";
@@ -171,6 +171,12 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
   try {
+    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
+    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    const own = await ctx.ticketWithRepo(ticketId, companyId);
+    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+      return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
+    }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
     if (!r) return null;
     const c = r;

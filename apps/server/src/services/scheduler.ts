@@ -172,6 +172,7 @@ export const CARRY_ON_MS = CARRY_ON_MINUTES * 60_000;
 export { CARRY_ON_NOTE } from "./check-wording.js";
 import { CARRY_ON_NOTE, DAILY_WATCH_NOTE } from "./check-wording.js";
 import { describeWait, eventWaitsPass, openWaitFor, type WaitSpec } from "./event-waits.js";
+import { TEST_SHAPES_REVIEW_LINE } from "./hand-offs.js";
 import { RENDER_CHECK_REVIEW_GUIDANCE } from "./render-check-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
@@ -992,7 +993,7 @@ export function schedulerService(
     if (w.reason === REVIEW_REASON) {
       // BOS-3262: the screen-change and Surfaces checks are Boss Man's own repo's; another company's reviewers aren't told to apply them.
       const ownRepo = await serverIsGoLive(db, agent.companyId);
-      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
+      lines.push("", "These tickets are ready for review. Review each one with the review tool (diff, then submit):", TWIN_PATHS_GUIDANCE, TEST_SHAPES_REVIEW_LINE, USABILITY_GATE_GUIDANCE, ...(ownRepo ? [RENDER_CHECK_REVIEW_GUIDANCE, SURFACES_REVIEW_GUIDANCE] : []));
       const copy = await reviewCopy(w);
       if (copy) lines.push(`Your working folder is your own copy of "${copy.title}" as its author left it, uncommitted work included, with its packages installed from the shared store. Read the code around the change and run one related test with \`pnpm vitest run <path/to/that.test.ts>\` there (no permission card) before you give your verdict; nothing you change there reaches the ticket. If the install didn't happen (node_modules is missing or the test command can't find vitest), run \`pnpm install --frozen-lockfile --prefer-offline --store-dir "$(pnpm store path)"\` in that folder first, then run the test. For any other ticket listed, use the review tool's diff and tickets read.`);
     }

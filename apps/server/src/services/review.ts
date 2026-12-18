@@ -117,6 +117,17 @@ export function reviewService(
     reviewStall(...a: Rest<typeof reviewStall>) { return reviewStall.call(this, ctx, ...a); },
     land(...a: Rest<typeof land>) { return land.call(this, ctx, ...a); },
     releaseHolds(...a: Rest<typeof releaseHolds>) { return releaseHolds.call(this, ctx, ...a); },
+    /** BOS-4243: the project's GitHub CI setting changed: approved tickets that waited on an open GitHub CI card start their merge again. */
+    async startCiWaiters(projectId: string): Promise<void> {
+      const held = ctx.ciCardWaiting.get(projectId);
+      if (!held) return;
+      ctx.ciCardWaiting.delete(projectId);
+      for (const id of held) {
+        void ctx.approvedAndWaiting(id)
+          .then((ok) => (ok ? this.startLanding(id, "Boss Man (the project's GitHub CI setting changed)") : undefined))
+          .catch(() => undefined);
+      }
+    },
     passedHead(...a: Rest<typeof passedHead>) { return passedHead.call(this, ctx, ...a); },
     recordLanded(...a: Rest<typeof recordLanded>) { return recordLanded.call(this, ctx, ...a); },
     passedThisHead(...a: Rest<typeof passedThisHead>) { return passedThisHead.call(this, ctx, ...a); },
