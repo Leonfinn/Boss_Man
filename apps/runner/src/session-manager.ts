@@ -13,6 +13,7 @@ import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods,
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
 import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, traceKindOf, TRACE_CLIP, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
+import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
 import { withoutCoreDumps } from "./no-core.js";
@@ -262,7 +263,21 @@ export function infiniteProviderConfig(existing: Record<string, unknown> | undef
   };
 }
 
-export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string): NodeJS.ProcessEnv {
+/**
+ * BOS-4306: Synthetic's current models added to OpenCode's own `synthetic` provider, so one models.dev hasn't
+ * listed yet still runs and shows in the picker. Models the owner set up under that provider are kept as they are.
+ */
+export function syntheticProviderConfig(existing: Record<string, unknown> | undefined, models: SyntheticModelConfig) {
+  if (!Object.keys(models).length) return existing;
+  const providers = (existing ?? {}) as Record<string, { models?: Record<string, unknown> } | undefined>;
+  const own = providers.synthetic && typeof providers.synthetic === "object" ? providers.synthetic : {};
+  return { ...providers, synthetic: { ...own, models: { ...models, ...own.models } } };
+}
+
+/** Synthetic's list for a run or probe that holds a Synthetic key (read earlier by refreshSyntheticModels); none otherwise. */
+export const syntheticModelsFor = (credentials: Record<string, string | undefined>): SyntheticModelConfig => (credentials.SYNTHETIC_API_KEY ? syntheticModelsRead() : {});
+
+export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny", infinite = false, skillsFolder?: string, syntheticModels: SyntheticModelConfig = {}): NodeJS.ProcessEnv {
   let existing: Record<string, unknown> = {};
   try {
     existing = granted ? (JSON.parse(granted) as Record<string, unknown>) : {};
@@ -273,10 +288,13 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
   const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
   const disabled = [...new Set([...((existing.disabled_providers as string[] | undefined) ?? []), "opencode"])];
+  let provider = existing.provider as Record<string, unknown> | undefined;
+  if (infinite) provider = infiniteProviderConfig(provider);
+  provider = syntheticProviderConfig(provider, syntheticModels);
   return {
     OPENCODE_CONFIG_CONTENT: JSON.stringify({
       ...existing,
-      ...(infinite ? { provider: infiniteProviderConfig(existing.provider as Record<string, unknown> | undefined) } : {}),
+      ...(provider ? { provider } : {}),
       // The run's skills folder (BOS-2264): OpenCode reads skills from `skills.paths`. Its own reading of ~/.claude stays off (below),
       // so this folder is the only place the run's skills come from. Paths the owner already granted are kept.
       ...(skillsFolder ? { skills: { ...(existing.skills as object | undefined), paths: [...(((existing.skills as { paths?: string[] } | undefined)?.paths) ?? []), skillsFolder] } } : {}),
@@ -1047,7 +1065,7 @@ export class SessionManager {
       env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
-    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model)));
+    if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
     // BOS-3379: Google's agy never updates itself; a new version is a reviewed change to agy-pin.ts.
     if (cmd.agentKind === "antigravity") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     if (this.opts.coordDir) Object.assign(env, checkQueueEnv(this.opts.coordDir, base.BOSSMAN_CHECK_SLOT));
@@ -1257,6 +1275,8 @@ export class SessionManager {
           await new Promise((r) => setTimeout(r, Math.min(base * 2 ** (attempt - 1), this.opts.secretsRetry?.maxDelayMs ?? 10_000)));
         }
       }
+      // BOS-4306: Synthetic's own list (no key needed to read it), so a model models.dev hasn't listed yet still runs.
+      if (cmd.agentKind === "opencode" && secrets.SYNTHETIC_API_KEY) await refreshSyntheticModels();
       env = this.launchEnv(cmd, secrets);
     } catch (err) {
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't load the company's secrets: ${String(err)}` });
@@ -1322,7 +1342,7 @@ export class SessionManager {
       try {
         skillsDir = writeSkills(path.join(this.opts.skillsRoot ?? path.join(tmpdir(), "bossman-skills"), cmd.runId), cmd.skills);
         // OpenCode takes the folder through its config, the same files Claude gets (BOS-2264).
-        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills")));
+        if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(env.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), path.join(skillsDir, ".claude", "skills"), syntheticModelsFor(env)));
       } catch (err) {
         emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't set up the agent's skills: ${String((err as Error)?.message ?? err)}` });
         return;

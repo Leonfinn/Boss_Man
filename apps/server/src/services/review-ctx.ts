@@ -18,6 +18,7 @@ import type { loopGuards } from "./loop-guards.js";
 import { CI_TIMING, type CiTiming } from "./ci-publish.js";
 import { GitHostError, type GitHostConfig, type gitHostService } from "./git-hosts.js";
 import type { GithubCallEvent } from "./github-calls.js";
+import type { GithubRateLimitGate } from "./github-rate-limit.js";
 import { effectivePolicy } from "./review-policy.js";
 import { evaluate, latestRows, type ReviewRow } from "./review-kinds.js";
 import { ceoFirstMergeNote, fixesLiveHeading, raiseMergeStuck } from "./decisions.js";
@@ -76,6 +77,8 @@ export type ReviewDeps = {
     onLive?: (ticketId: string) => Promise<unknown>;
     /** BOS-4245: records hourly GitHub call counts for runner-executed pushes and branch deletes. */
     recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
+    /** BOS-4319: per-repository rate-limit wait gate for GitHub pushes and branch deletes. */
+    githubRateLimit?: GithubRateLimitGate;
 };
 
 /**
@@ -159,6 +162,7 @@ export function reviewContext(db: Db, deps: ReviewDeps) {
         landing: projects.landing,
         gitHost: projects.gitHost,
         gitApiBase: projects.gitApiBase,
+        githubCi: projects.githubCi,
       })
       .from(tickets)
       .innerJoin(projects, eq(projects.id, tickets.projectId))
