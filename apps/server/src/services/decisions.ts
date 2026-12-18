@@ -4392,6 +4392,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // Linked tickets the card never moved (BOS-919: one in review keeps its state): not released, but still
       // the ticket the answer is about, so the asker is woken on it and its assignee hears the answer too.
       let kept: Array<typeof tickets.$inferSelect> = [];
+      // BOS-4304: a linked ticket parked until a date still ahead is not released by the answer (the date holds it), but it is
+      // the ticket the answer is about: the asker is woken on it, not with no ticket at all. Never in `kept`, which a refusal sends back.
+      let parkedAhead: Array<typeof tickets.$inferSelect> = [];
       if (freed.length > 0) {
         await db.delete(ticketDependencies).where(eq(ticketDependencies.blockerDecisionId, id));
         for (const f of freed) {
@@ -4400,6 +4403,9 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         }
         const rest = [...new Set(freed.map((f) => f.ticketId))].filter((tid) => !unblocked.some((u) => u.id === tid));
         if (rest.length) kept = await db.select().from(tickets).where(and(inArray(tickets.id, rest), eq(tickets.systemState, "review")));
+        const parkedIds = rest.filter((tid) => !kept.some((k) => k.id === tid));
+        // watching: no (a Watching ticket waits on what it watches, not on a card; only a ticket parked by hand until a date is named)
+        if (parkedIds.length) parkedAhead = await db.select().from(tickets).where(and(inArray(tickets.id, parkedIds), inArray(tickets.systemState, ["blocked", "backlog"]), isNotNull(tickets.blockedUntil), sql`${tickets.blockedUntil} > ${now()}`));
       }
       // BOS-2077 (cock-ups F4): the owner's words on a card nobody watches (Boss Man's own, or its tickets are done) go to the CEO.
       if (wake && !extra.settledBy && extra.by !== "ceo" && ctx.type !== "permission" && answer !== TODO_FAILED) {
@@ -4422,10 +4428,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
       }
+      // BOS-4304: agent:ticket pairs the wakes below already reached, so the parked-ahead loop does not wake them twice.
+      const parkedWoken = new Set<string>();
       // The agent that asked is woken with the answer (on the ticket it blocked, if any).
       // A rule proposal answered with a button needs nothing more from the CEO.
       if (wake && d.kind === "question" && d.raisedByAgentId && (ctx.type !== "rule_proposal" || ownWords) && !(ctx.type === "lesson_replace" && ownWords)) {
-        let onTicket: { id: string } | undefined = [...unblocked, ...kept].find((t) => t.assigneeAgentId === d.raisedByAgentId) ?? unblocked[0] ?? kept[0];
+        let onTicket: { id: string } | undefined = [...unblocked, ...kept, ...parkedAhead].find((t) => t.assigneeAgentId === d.raisedByAgentId) ?? unblocked[0] ?? kept[0] ?? parkedAhead[0];
         // BOS-3922: a CEO's reading on a criterion card records no verdict, so the merged ticket stays held in Blocked on its
         // unreported check and nothing above names it (unblocked and kept are empty). The raiser still holds it and must
         // report the criterion from that reading, so it is woken on the ticket the card blocked. The same holds for the
@@ -4496,14 +4504,29 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           if (ceo) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket?.id ?? null, note: `${answerNote}\n(${raisedBy?.name ?? "The agent that raised card " + id} has left the company, so the answer comes to you.)` });
         } else if (moved && onTicket) {
           // A released or kept ticket's assignee is already woken below ("unblocked" / "Not your card"); wake only when neither applies.
-          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
+          if (![...unblocked, ...kept].some((t) => t.id === onTicket!.id)) {
+            await wake({ agentId: assignedNow!.assignee!, reason: "decision answered", ticketId: onTicket.id, note: `Not your card (${raisedBy?.name ?? "another agent"} raised it, and this ticket is yours now): you need to act only if the answer changes your work.\nThe card "${d.question}" was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}${pictures}${reportBack}${ceoReading ? ` ${CRITERION_CEO_ANSWERED}` : ""}` });
+            parkedWoken.add(`${assignedNow!.assignee}:${onTicket.id}`);
+          }
           try {
             const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
             if (ceo && ceo.id !== assignedNow!.assignee) await wake({ agentId: ceo.id, reason: "decision answered", ticketId: onTicket.id, note: `${settled ? `${settled.name} settled` : extra.by === "ceo" ? "The CEO settled" : "The owner answered"} the card "${d.question}" with "${answer}" (card ${id}). ${raisedBy?.name ?? "The agent that raised it"} no longer owns ${assignedNow!.number ? `BOS-${assignedNow!.number}` : "the ticket"}, so they were not woken; its current assignee was, with a "not your card" note. Nothing for you to do unless the answer was meant for someone else.` });
           } catch (err) {
             log(`telling the CEO that the answer to ${id} went to the ticket's assignee failed: ${(err as Error).message}`);
           }
-        } else await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
+        } else {
+          await wake({ agentId: d.raisedByAgentId, reason: "decision answered", ticketId: onTicket?.id ?? null, note: answerNote });
+          if (onTicket?.id) parkedWoken.add(`${d.raisedByAgentId}:${onTicket.id}`);
+        }
+      }
+      // BOS-4304: a ticket parked until a date that this card was linked to hears the answer whoever raised the card (Boss Man, the
+      // CEO, a colleague), like the released and kept tickets below. The date still holds it; the assignee reads the answer and says
+      // in its note whether it carries on. One already woken above (the raiser, or the assignee the hand-over went to) is not woken twice.
+      if (wake && d.kind === "question") {
+        for (const t of parkedAhead) {
+          if (!t.assigneeAgentId || parkedWoken.has(`${t.assigneeAgentId}:${t.id}`)) continue;
+          await wake({ agentId: t.assigneeAgentId, reason: "decision answered", ticketId: t.id, note: `Not your card${d.raisedByAgentId ? "" : " (Boss Man raised it)"}: it was linked to this ticket, which you parked until a date, and you need to act only if the answer changes your work.\nThe card "${d.question}" on this ticket was answered: ${answer}${extra.note ? ` — their note: ${extra.note}` : ""}. The ticket stays parked until its date; if the answer frees you, move it on now, and if not, say in its note what you wait for.` });
+        }
       }
       for (const t of unblocked) {
         if (wake && t.assigneeAgentId && t.assigneeAgentId !== d.raisedByAgentId) await wake({ agentId: t.assigneeAgentId, reason: "unblocked", ticketId: t.id, note: await unblockedNote(db, t.id, { question: d.question, answer, raisedByAgentId: d.raisedByAgentId }) });

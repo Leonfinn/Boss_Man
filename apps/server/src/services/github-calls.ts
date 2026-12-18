@@ -22,7 +22,7 @@ export const GITHUB_CALL_TABLE_CEILING_BYTES = 20 * 1024 * 1024;
 export const GITHUB_CALL_REFUSED_HOURLY_LIMIT = 5;
 
 const SAFE_TOKEN_NAME = /^(?:[A-Z][A-Z0-9_]{0,63}|anonymous)$/;
-const RATE_LIMIT_TEXT = /rate limit|secondary rate|abuse detection|too many requests/i;
+export const RATE_LIMIT_TEXT = /rate limit|secondary rate|abuse detection|too many requests/i;
 const STOPPED_ACCOUNT_TEXT = /suspend|revoked|bad credentials|\b(?:account|user|token)\b[^.]{0,60}\b(?:blocked|disabled|flagged|locked)\b|\b(?:blocked|disabled|flagged|locked)\b[^.]{0,40}\b(?:account|user|token)\b/i;
 
 /**
@@ -52,9 +52,11 @@ export function classifyGithubHttpResult(
   opts: { headers?: Pick<Headers, "get"> | null; message?: string; okStatuses?: readonly number[]; optionalProbe?: boolean } = {},
 ): GithubCallResult {
   const remaining = opts.headers?.get("x-ratelimit-remaining");
-  const retryAfter = Number(opts.headers?.get("retry-after"));
+  const rawRetryAfter = opts.headers?.get("retry-after")?.trim() ?? "";
+  const retryAfterNum = rawRetryAfter ? Number(rawRetryAfter) : NaN;
+  const hasRetryAfter = (Number.isFinite(retryAfterNum) && retryAfterNum > 0) || (rawRetryAfter.length > 0 && Number.isFinite(Date.parse(rawRetryAfter)));
   const msg = opts.message ?? "";
-  if (status === 429 || (status === 403 && (remaining === "0" || retryAfter > 0 || RATE_LIMIT_TEXT.test(msg)))) {
+  if (status === 429 || (status === 403 && (remaining === "0" || hasRetryAfter || RATE_LIMIT_TEXT.test(msg)))) {
     return "rate_limited";
   }
   if ((status >= 200 && status < 300) || opts.okStatuses?.includes(status)) {
