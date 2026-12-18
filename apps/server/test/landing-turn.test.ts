@@ -295,7 +295,7 @@ describe("holderPhase (BOS-2361)", () => {
     expect(ciWaits.size).toBe(0);
   });
 
-  it("stops with disabled=true when wait-for-ci turns off, and fails safe on transient read errors (BOS-4325)", async () => {
+  it("stops with disabled=true when the project's GitHub CI setting leaves Every merge, and fails safe on transient read errors (BOS-4325)", async () => {
     const ciWaits = new Map<string, { since: number; waiting: string[] }>();
     const stop: { stopped: boolean; disabled?: boolean } = { stopped: false };
     let polls = 0;

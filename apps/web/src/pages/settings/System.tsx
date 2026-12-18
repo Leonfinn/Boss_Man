@@ -1318,7 +1318,7 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         <input type="checkbox" data-testid="merge-train" checked={v.train} onChange={(e) => setEdit({ ...v, train: e.target.checked })} />
         <span>
           <strong>Merge approved work in the order it was approved.</strong> <code className="mono">merge train</code>{" "}
-          <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. With "Wait for GitHub CI" on, each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
+          <span className="muted">Up to one approved ticket per check slot is checked on top of the tickets ahead of it, and they land in that order, so a merge landing ahead no longer spoils the long checks behind it. Main still only ever gets exactly what passed its check. For a project whose "GitHub CI" is "Every merge", each one also runs on GitHub, and a GitHub pass on a ticket further back lets the tickets ahead of it land too. Turning it off takes effect for the next merge.</span>
         </span>
       </label>
       {v.train && (d.runnersTooOldForTrain ?? []).length > 0 && (
@@ -1355,43 +1355,18 @@ export function CheckQueueSetting({ companyId }: { companyId?: string } = {}) {
         />
       </div>
       {act.view}
-      <WaitForCiSetting />
+      <GithubCiPerProjectNote />
       <MergeCarrySetting />
     </Section>
   );
 }
 
-/** BOS-1070: the owner's switch for the merge gate waiting on GitHub CI. Off by default. */
-export function WaitForCiSetting() {
-  const view = usePoll((signal) => api<{ on: boolean }>("/api/settings/wait-for-ci", { signal }), 60_000, "wait-for-ci");
-  const act = useAction();
-  const on = view.data?.on;
-  if (on === undefined) return null;
+/** BOS-4370: GitHub CI is chosen for each project; there is no company-wide switch. This line only says where. */
+export function GithubCiPerProjectNote() {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 4 }} data-testid="wait-for-ci">
-      <label style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-        <input
-          type="checkbox"
-          checked={on}
-          disabled={act.busy}
-          onChange={(e) => {
-            const next = e.target.checked;
-            void act.run(async () => {
-              await api("/api/settings/wait-for-ci", { method: "PUT", body: { on: next } });
-              view.reload();
-              return next ? "Saved. Merges now wait for GitHub CI." : "Saved. Merges no longer wait for GitHub CI.";
-            });
-          }}
-        />
-        <span>
-          <strong>Wait for GitHub CI before merging</strong> <span className="tag">GitHub only</span>{" "}
-          <span className="muted">
-            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before. This applies to projects whose "GitHub CI" setting (on the Projects page) is "Every merge"; a project set to "Before a release only" or "Off" never sends anything to GitHub.
-          </span>
-        </span>
-      </label>
-      {act.view}
-    </div>
+    <p style={{ fontSize: 14 }} data-testid="github-ci-per-project">
+      Whether merges wait on GitHub CI is set for each project: press Edit settings next to a project on the <a href="#/projects">Projects page</a> and choose its "GitHub CI".
+    </p>
   );
 }
 

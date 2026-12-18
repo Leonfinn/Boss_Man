@@ -17,7 +17,7 @@ vi.hoisted(() => {
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, checkResults, decisions, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, decisions, projects, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
@@ -197,7 +197,8 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
     const { secret: ciSecret } = (await req("POST", "/api/secrets", { name: "GitHub CI", kind: "generic", value: "made-up-ci-token-value" })).json();
     await req("POST", `/api/secrets/${ciSecret.id}/grants`, { companyId: company.id, envName: "GIT_CI_TOKEN" });
   }
-  if (opts.switchOn !== false) expect((await req("PUT", "/api/settings/wait-for-ci", { on: true })).json()).toEqual({ on: true });
+  // BOS-4370: the project's own "GitHub CI" setting is the only switch; a new project starts on "off". `switchOn: false` keeps that.
+  if (opts.switchOn !== false) expect((await req("PATCH", `/api/projects/${project.id}`, { githubCi: "every_merge" })).statusCode).toBe(200);
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
   const held: Array<() => void> = [];
@@ -829,9 +830,9 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
     expect(await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(eq(decisions.status, "open"))).toEqual([{ dedupeKey: `merge-stuck:${c.ticket.id}` }]);
   });
 
-  it("switch off: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
+  it("project not on Every merge: today's merge, nothing pushed for CI and nothing read from GitHub", async () => {
     const c = (ctx = await setup({ switchOn: false, queue: true }));
-    expect((await c.req("GET", "/api/settings/wait-for-ci")).json()).toEqual({ on: false });
+    expect((await c.db.select({ githubCi: projects.githubCi }).from(projects))).toEqual([{ githubCi: "off" }]);
     expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
     // Prepared, checked as a queued job, then pushed: nothing published for CI.
     expect(c.merges()).toEqual(["prepare", "finish"]);

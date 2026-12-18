@@ -94,7 +94,7 @@ Two settings in the **Checks** box under **Settings → Server and runner → Li
 
 ### Wait for GitHub CI
 
-In the same place, tick **Wait for GitHub CI before merging** to merge only once GitHub CI passes as well as Boss Man's own check. It is off by default and works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
+Whether a merge waits on GitHub CI is chosen for each project, on the **Projects** page: press **Edit settings** next to a GitHub project and set **GitHub CI** to **Every merge** to merge only once GitHub CI passes as well as Boss Man's own check. A new project starts on **Off**. It works for projects on GitHub only. Each merge then uses GitHub Actions minutes, which a private repository pays for. If CI fails, the ticket goes back to the agent with the failing jobs and tests.
 
 ### The merge banner
 

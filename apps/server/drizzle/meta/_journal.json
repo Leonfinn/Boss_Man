@@ -1611,6 +1611,13 @@
       "when": 1797488620031,
       "tag": "0248_github_ci_setting",
       "breakpoints": true
+    },
+    {
+      "idx": 249,
+      "version": "7",
+      "when": 1797614208430,
+      "tag": "0249_fold_wait_for_ci_into_project",
+      "breakpoints": true
     }
   ]
 }
