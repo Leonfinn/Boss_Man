@@ -247,12 +247,12 @@ The CEO can read the same numbers from its server status. It sees only its own c
 
 ## GitHub write budget (CI token)
 
-Boss Man puts every GitHub write the server makes — pushing a `bossman-ci/*` branch, deleting a CI branch, re-running a workflow run or failed jobs, and cancelling an abandoned run — through one rolling hourly limiter per token (`GIT_CI_TOKEN` and `GIT_TOKEN` are counted separately).
+Boss Man puts its four GitHub CI writes — pushing a `bossman-ci/*` branch, deleting a CI branch, re-running a workflow run or failed jobs, and cancelling an abandoned run — through one rolling hourly limiter per token (`GIT_CI_TOKEN` and `GIT_TOKEN` are counted separately). Pushes to the default branch, pull-request creation or merges, and GitHub Watch comments are outside this cap.
 
 - **Default cap:** **40 writes an hour** per token. GitHub's own secondary rate limit is 80 content-generating requests a minute and 500 an hour; 40 an hour keeps Boss Man far below it even during a busy merge queue so automated activity does not trigger account locks.
-- **Over the cap:** writes wait in a FIFO queue until the next slot in the rolling 1-hour window opens. Nothing is dropped or reported as a failure. While a merge push waits for a slot, the merge gate shows **waiting for GitHub budget, next slot at HH:MM UTC**.
+- **Over the cap:** writes wait in a FIFO queue until the next slot in the rolling 1-hour window opens. Nothing is dropped or reported as a failure. While a merge push waits for a slot, the merge gate shows **waiting for GitHub budget, next slot at HH:MM UTC**. The current hour's count is reloaded from the database on restart so a deploy or crash does not reset the budget.
 - **Where to change it:** **Settings → Projects → Edit settings → GitHub writes per hour (CI token)** (1 to 500; leave blank for the default of 40).
-- **Where to see it:** **Settings → Server and runner → Updates → Server health** shows the last 24 hours' write counts per kind (pushes, deletes, re-runs, cancels) and token, along with this hour's use against the cap and any queued writes.
+- **Where to see it:** **Settings → Server and runner → Updates → Server health** shows the last 24 hours' write counts per kind (pushes, deletes, re-runs, cancels) and token (read from the database so they survive restarts), along with this hour's use against the cap and any queued writes.
 
 ## Compression
 

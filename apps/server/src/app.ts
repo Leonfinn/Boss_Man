@@ -1425,7 +1425,9 @@ export async function buildApp(opts: AppOptions) {
     log: (m) => app.log.warn(m),
   });
   // BOS-4241: one hourly write limiter shared by gitHosts (re-runs, cancels, API deletes), the merge gate and pre-flight CI pushes/deletes.
+  // Seeded at boot from `github_call_counts` so a deploy or crash does not reset the rolling hourly budget to 0.
   const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined });
+  await githubWrites.seedFromDb(db).catch((err) => app.log.warn(`github write limiter boot seed failed: ${String(err)}`));
   app.addHook("onClose", async () => githubWrites.close());
   const gitHosts = gitHostService({ fetch: opts.fetch, onCall: (event) => githubCalls.record(event), rateLimit: githubRateLimit, writeLimiter: githubWrites, now: opts.now });
   const gitTokenProbe = gitTokenActionsProbe({ db, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "pull_request")).GIT_TOKEN, now: opts.now });

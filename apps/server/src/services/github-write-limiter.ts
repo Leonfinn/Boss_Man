@@ -1,11 +1,13 @@
-// BOS-4241: one hourly write limiter for every GitHub write the server makes (bossman-ci branch push,
+// BOS-4241: one hourly write limiter for the server's four GitHub CI writes (bossman-ci branch push,
 // branch delete, Actions re-run, Actions cancel), per token. Over the cap, writes wait in a FIFO queue
-// for the next open slot in the rolling 1-hour window rather than failing or dropping. Keeps 24 hours
-// of counts per kind and token for the Server health panel.
+// for the next open slot in the rolling 1-hour window rather than failing or dropping. Seeded at boot
+// from `github_call_counts` (BOS-4245) so restarts do not reset the hourly budget, and the Server health
+// panel reads the last 24 hours per kind and token from `github_call_counts`.
 import type { MergeResult, RunnerCommand } from "@boss-man/shared";
-import { eq } from "drizzle-orm";
+import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { projects } from "../db/schema.js";
+import { githubCallCounts, projects } from "../db/schema.js";
+import { hourBucket } from "./github-calls.js";
 
 /** Default hourly write cap per token (well below GitHub's 500/hour secondary content-generating limit). */
 export const DEFAULT_GITHUB_WRITES_PER_HOUR = 40;
@@ -52,12 +54,20 @@ export type GithubWriteTokenStats = {
 
 export type GithubWriteHealth = {
   windowHours: 24;
-  since: "last 24 hours (since the server started if less)";
+  since: "last 24 hours";
   defaultCap: number;
   total: number;
   queued: number;
   nextSlotAt: string | null;
   byToken: GithubWriteTokenStats[];
+};
+
+/** One hourly bucket read from `github_call_counts` to seed the limiter's rolling 1-hour window at boot. */
+export type GithubWriteSeedRow = {
+  companyId: string;
+  token: GithubTokenName;
+  hourMs: number;
+  count: number;
 };
 
 /** HH:MM in UTC, matching the rest of the merge gate's timestamps. */
@@ -126,6 +136,136 @@ export function projectCapReader(db: Db): (projectId: string) => Promise<number 
   };
 }
 
+function isGithubTokenName(v: string): v is GithubTokenName {
+  return (GITHUB_TOKEN_NAMES as readonly string[]).includes(v);
+}
+
+function isGithubWriteKind(v: string): v is GithubWriteKind {
+  return (GITHUB_WRITE_KINDS as readonly string[]).includes(v);
+}
+
+/**
+ * BOS-4241: reads hourly write counts (push, branch_delete, rerun, cancel) for GIT_CI_TOKEN and GIT_TOKEN
+ * from `github_call_counts` (BOS-4245) covering the rolling 1-hour window, so a server restart keeps the budget.
+ */
+export async function readRecentGithubWriteCounts(db: Db, atMs = Date.now(), windowMs = HOUR_MS): Promise<GithubWriteSeedRow[]> {
+  const fromHour = hourBucket(new Date(atMs - windowMs));
+  const toHour = hourBucket(new Date(atMs));
+  const rows = await db
+    .select({
+      companyId: githubCallCounts.companyId,
+      tokenName: githubCallCounts.tokenName,
+      hour: githubCallCounts.hour,
+      count: sql<number>`coalesce(sum(${githubCallCounts.count}), 0)::int`,
+    })
+    .from(githubCallCounts)
+    .where(
+      and(
+        gte(githubCallCounts.hour, fromHour),
+        lte(githubCallCounts.hour, toHour),
+        inArray(githubCallCounts.tokenName, [...GITHUB_TOKEN_NAMES]),
+        inArray(githubCallCounts.kind, [...GITHUB_WRITE_KINDS]),
+      ),
+    )
+    .groupBy(githubCallCounts.companyId, githubCallCounts.tokenName, githubCallCounts.hour);
+  const out: GithubWriteSeedRow[] = [];
+  for (const r of rows) {
+    if (!isGithubTokenName(r.tokenName)) continue;
+    const count = Number(r.count);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    out.push({ companyId: r.companyId, token: r.tokenName, hourMs: r.hour.getTime(), count });
+  }
+  return out;
+}
+
+/**
+ * BOS-4241: reads the last 24 hours' GitHub write counts per kind and token from `github_call_counts` (survives
+ * restarts) and merges live queue, cap and rolling-hour state from the in-process write limiter when provided.
+ */
+export async function readGithubWriteHealth(
+  db: Db,
+  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h">; atMs?: number; defaultCap?: number } = {},
+): Promise<GithubWriteHealth> {
+  const atMs = opts.atMs ?? Date.now();
+  const toHour = hourBucket(new Date(atMs));
+  const fromHour = new Date(toHour.getTime() - 23 * HOUR_MS);
+  const rows = await db
+    .select({
+      tokenName: githubCallCounts.tokenName,
+      kind: githubCallCounts.kind,
+      total: sql<number>`coalesce(sum(${githubCallCounts.count}), 0)::int`,
+      currentHour: sql<number>`coalesce(sum(case when ${githubCallCounts.hour} = ${toHour} then ${githubCallCounts.count} else 0 end), 0)::int`,
+    })
+    .from(githubCallCounts)
+    .where(
+      and(
+        gte(githubCallCounts.hour, fromHour),
+        lte(githubCallCounts.hour, toHour),
+        inArray(githubCallCounts.tokenName, [...GITHUB_TOKEN_NAMES]),
+        inArray(githubCallCounts.kind, [...GITHUB_WRITE_KINDS]),
+      ),
+    )
+    .groupBy(githubCallCounts.tokenName, githubCallCounts.kind);
+
+  const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number }>();
+  for (const r of rows) {
+    if (!isGithubTokenName(r.tokenName) || !isGithubWriteKind(r.kind)) continue;
+    let entry = dbByToken.get(r.tokenName);
+    if (!entry) {
+      entry = { counts: emptyCounts(), currentHour: 0 };
+      dbByToken.set(r.tokenName, entry);
+    }
+    entry.counts[r.kind] += Math.max(0, Number(r.total) || 0);
+    entry.currentHour += Math.max(0, Number(r.currentHour) || 0);
+  }
+
+  const live = opts.limiter?.stats24h(atMs);
+  const liveByToken = new Map<GithubTokenName, GithubWriteTokenStats>((live?.byToken ?? []).map((r) => [r.token, r]));
+  const defaultCap = live?.defaultCap ?? opts.defaultCap ?? DEFAULT_GITHUB_WRITES_PER_HOUR;
+
+  const byToken: GithubWriteTokenStats[] = [];
+  for (const token of GITHUB_TOKEN_NAMES) {
+    const dbEntry = dbByToken.get(token);
+    const liveEntry = liveByToken.get(token);
+    if (!dbEntry && !liveEntry) continue;
+    const counts = emptyCounts();
+    for (const kind of GITHUB_WRITE_KINDS) {
+      counts[kind] = Math.max(dbEntry?.counts[kind] ?? 0, liveEntry?.counts[kind] ?? 0);
+    }
+    const total = counts.push + counts.branch_delete + counts.rerun + counts.cancel;
+    const lastHour = live ? (liveEntry?.lastHour ?? 0) : (dbEntry?.currentHour ?? 0);
+    const queued = liveEntry?.queued ?? 0;
+    if (total === 0 && lastHour === 0 && queued === 0) continue;
+    byToken.push({
+      token,
+      total,
+      lastHour,
+      cap: liveEntry?.cap ?? defaultCap,
+      queued,
+      nextSlotAt: liveEntry?.nextSlotAt ?? null,
+      counts,
+    });
+  }
+
+  const total = byToken.reduce((s, r) => s + r.total, 0);
+  const queued = byToken.reduce((s, r) => s + r.queued, 0);
+  let earliest: number | null = null;
+  for (const r of byToken) {
+    if (!r.nextSlotAt) continue;
+    const ms = Date.parse(r.nextSlotAt);
+    if (earliest === null || ms < earliest) earliest = ms;
+  }
+  return {
+    windowHours: 24,
+    since: "last 24 hours",
+    defaultCap,
+    total,
+    queued,
+    nextSlotAt: earliest === null ? null : new Date(earliest).toISOString(),
+    byToken,
+  };
+}
+
 export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   const windowMs = opts.windowMs ?? HOUR_MS;
   const historyMs = opts.historyMs ?? DAY_MS;
@@ -140,7 +280,8 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     });
   const clearTimer = opts.clearTimer ?? ((h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>));
 
-  // shortcut: per-token rolling window and wait queue are in memory; lost on restart, harmless because a fresh process starts its own window and 24-hour health view says "since the server started if less".
+  // Rolling 1-hour usage is seeded at boot from `github_call_counts` via `seedFromDb(db)` and the Health card reads
+  // 24-hour counts from `github_call_counts`; only the in-flight wait queue is in memory (callers re-enqueue on restart).
   const buckets = new Map<string, Bucket>();
   const history: HistoryRow[] = [];
 
@@ -203,7 +344,6 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       b.timer = null;
     }
     const delay = Math.max(1, targetAt - now());
-    if (delay > 2_147_000_000) console.warn("DEBUG github write limiter long wait", { delay, now: now(), targetAt, kind: b.queue[0]?.kind, companyId: b.queue[0]?.companyId, projectId: b.queue[0]?.projectId, used: b.used.length, queued: b.queue.length });
     b.timer = setTimer(() => {
       b.timer = null;
       void drain(b);
@@ -263,7 +403,55 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     }
   }
 
+  /**
+   * BOS-4241: seeds each company+token bucket's rolling 1-hour window from hourly counts
+   * (e.g. `github_call_counts` at boot) so a server restart does not reset the budget to 0.
+   */
+  const seed = (rows: GithubWriteSeedRow[], at = now()) => {
+    const cutoff = at - windowMs;
+    const currHourStart = hourBucket(new Date(at)).getTime();
+    const touched = new Set<Bucket>();
+    for (const row of rows) {
+      const rawCount = Math.floor(row.count);
+      if (!Number.isFinite(rawCount) || rawCount <= 0) continue;
+      // Cap per-hour seeded slots at MAX_GITHUB_WRITES_PER_HOUR so a huge DB count cannot blow up memory;
+      // every valid project cap is <= MAX_GITHUB_WRITES_PER_HOUR (500).
+      const n = Math.min(rawCount, MAX_GITHUB_WRITES_PER_HOUR);
+      const b = getBucket(row.token, row.companyId);
+      touched.add(b);
+      if (row.hourMs >= currHourStart) {
+        // Current UTC hour: every write happened in [currHourStart, at], so all n belong to the rolling window.
+        // Spread them across [currHourStart, at] so slots reopen smoothly rather than bursting at the next :00.
+        const span = Math.max(0, at - currHourStart);
+        for (let i = 0; i < n; i++) {
+          const ts = span === 0 ? at : currHourStart + Math.round(((i + 1) * span) / (n + 1));
+          if (ts > cutoff) b.used.push(ts);
+        }
+      } else {
+        // Previous UTC hour: spread across (hourMs, hourMs + HOUR_MS) and keep only the tail inside (cutoff, at].
+        for (let i = 0; i < n; i++) {
+          const ts = row.hourMs + Math.round(((i + 1) * HOUR_MS) / (n + 1));
+          if (ts > cutoff && ts <= at) b.used.push(ts);
+        }
+      }
+    }
+    for (const b of touched) {
+      b.used.sort((a, z) => a - z);
+      pruneUsed(b, at);
+    }
+  };
+
   return {
+    /** Seeds the rolling 1-hour window from hourly count rows (used at boot and in tests). */
+    seed,
+
+    /** Loads the last rolling hour from `github_call_counts` into the limiter's per-token buckets. */
+    async seedFromDb(db: Db, at = now()): Promise<number> {
+      const rows = await readRecentGithubWriteCounts(db, at, windowMs);
+      seed(rows, at);
+      return rows.reduce((s, r) => s + r.count, 0);
+    },
+
     /**
      * Runs `fn` once a slot is available in the token's rolling 1-hour budget.
      * Over the cap, waits in FIFO order and runs in the next open slot (never dropped or failed).
@@ -315,7 +503,6 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     /** Last 24 hours' write counts per kind and token, plus any writes waiting for budget right now. */
     stats24h(at = now()): GithubWriteHealth {
       pruneHistory(at);
-      const hourCutoff = at - windowMs;
       const tokenMap = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; total: number; lastHour: number; cap: number; queued: number; nextSlotAt: number | null }>();
       const ensure = (token: GithubTokenName) => {
         let entry = tokenMap.get(token);
@@ -329,12 +516,12 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         const entry = ensure(row.token);
         entry.counts[row.kind]++;
         entry.total++;
-        if (row.at > hourCutoff) entry.lastHour++;
       }
       for (const b of buckets.values()) {
         pruneUsed(b, at);
-        if (b.queue.length > 0 || tokenMap.has(b.token)) {
+        if (b.used.length > 0 || b.queue.length > 0 || tokenMap.has(b.token)) {
           const entry = ensure(b.token);
+          entry.lastHour += b.used.length;
           entry.cap = b.lastCap;
           entry.queued += b.queue.length;
           const headSlot = b.queue[0]?.nextSlotAt ?? null;
@@ -368,7 +555,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       }
       return {
         windowHours: 24,
-        since: "last 24 hours (since the server started if less)",
+        since: "last 24 hours",
         defaultCap,
         total,
         queued,

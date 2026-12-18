@@ -7,7 +7,7 @@ import { companies, decisions, runners, serverSizeReadings, settings } from "../
 import { limitCounts } from "../db/limit-counts.js";
 import { trackFolders } from "./folder-ceilings.js";
 import { diskBreakdown, foldersOnThisDisk, type DiskBreakdown, type RunnerFolders } from "./disk-breakdown.js";
-import { DEFAULT_GITHUB_WRITES_PER_HOUR, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
+import { DEFAULT_GITHUB_WRITES_PER_HOUR, readGithubWriteHealth, type GithubWriteHealth, type GithubWriteLimiter } from "./github-write-limiter.js";
 import { readActiveGithubRateLimits, type GithubRateLimitEntry } from "./github-rate-limit.js";
 
 export const HEALTH_LIMITS = { warnPercent: 0.1, warnBytes: 5 * 1024 ** 3, growthWarn: 0.5, slowSeconds: 60, diskDaysToFull: 30, diskGrowthWarn: 0.05 };
@@ -354,9 +354,11 @@ export function dataHealthService(
         breakdown,
         biggestTables: tables.slice(0, 5).map((t) => ({ ...t, weekAgoBytes: typeof weekAgoTables?.[t.name] === "number" ? Number(weekAgoTables[t.name]) : null })),
         limits: { ...limitCounts(now().getTime()), since: "last 24 hours (since the server started if less)" },
-        githubWrites: deps.githubWrites
-          ? deps.githubWrites.stats24h(now().getTime())
-          : { windowHours: 24, since: "last 24 hours (since the server started if less)", defaultCap: DEFAULT_GITHUB_WRITES_PER_HOUR, total: 0, queued: 0, nextSlotAt: null, byToken: [] },
+        githubWrites: await readGithubWriteHealth(db, { limiter: deps.githubWrites, atMs: now().getTime() }).catch(() =>
+          deps.githubWrites
+            ? deps.githubWrites.stats24h(now().getTime())
+            : { windowHours: 24 as const, since: "last 24 hours" as const, defaultCap: DEFAULT_GITHUB_WRITES_PER_HOUR, total: 0, queued: 0, nextSlotAt: null, byToken: [] },
+        ),
         slowQueries: await slowQueries(),
         githubRateLimits: await githubRateLimits().catch(() => []),
         warnings: warningsFor(d, bytes, weekAgo, diskWeekAgoUsed, docker, workspaces, breakdown),

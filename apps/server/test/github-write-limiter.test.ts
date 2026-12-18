@@ -4,10 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
-import { companies, projects, reviewRequests, tickets } from "../src/db/schema.js";
+import { companies, githubCallCounts, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createCiStop, publishAndWait, rerunFailedJobsWith, type CiTarget } from "../src/services/ci-publish.js";
-import type { GithubCallEvent } from "../src/services/github-calls.js";
+import { githubCallsService, hourBucket, type GithubCallEvent } from "../src/services/github-calls.js";
 import { dataHealthService } from "../src/services/data-health.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
 import {
@@ -26,6 +26,15 @@ import { reviewContext } from "../src/services/review-ctx.js";
 
 const HOUR_MS = 3_600_000;
 const CFG: GitHostConfig = { kind: "github", apiBase: "https://api.github.com", owner: "example-org", repo: "example-repo" };
+
+/** Polls until `cond()` holds or `timeoutMs` elapses (default 10 s so CI runners under load don't flake). */
+async function waitFor(cond: () => boolean, timeoutMs = 10_000, stepMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) throw new Error(`Timed out after ${timeoutMs} ms waiting for condition`);
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+}
 
 /** Deterministic virtual timer harness so tests never sleep for an hour or depend on wall-clock speed. */
 function fakeClock(startMs = Date.UTC(2025, 0, 15, 10, 0, 0)) {
@@ -342,7 +351,7 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: p!.id }, async () => 2);
     let ran3 = false;
     const p3 = limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: p!.id }, async () => { ran3 = true; return 3; });
-    await clock.flush();
+    await waitFor(() => limiter.stats24h().queued === 1);
     expect(ran3).toBe(false);
     await clock.advanceTo(Date.UTC(2025, 0, 15, 9, 0, 0));
     expect(await p3).toBe(3);
@@ -629,9 +638,7 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     // Publish enters the budget wait queue and populates ciBudgetWaits without touching the runner.
     const stop = createCiStop();
     const waitP = parts.publishAndWait({ commit: "deadbeef", tree: "tree1", targetSha: "mainsha" }, stop);
-    for (let i = 0; i < 200 && !ctx.ciBudgetWaits.has(ticket!.id); i++) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    await waitFor(() => ctx.ciBudgetWaits.has(ticket!.id));
     expect(ctx.ciBudgetWaits.get(ticket!.id)?.nextSlotAt).toBe(Date.UTC(2025, 0, 15, 19, 0, 0));
     expect(runnerAsks).toEqual([]);
     expect(parts.hasPushedCi()).toBe(false);
@@ -654,5 +661,159 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(stop2.disabled).toBe(true);
     expect(runnerAsks).toEqual([]);
     expect(limiter.stats24h().queued).toBe(0);
+  });
+
+  it("criterion 5 (restarts): seeds the rolling 1-hour budget and reads 24-hour Health counts from github_call_counts", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 3 }).returning();
+
+    // Server clock after restart: 2025-01-15 14:20 UTC.
+    const bootAt = Date.UTC(2025, 0, 15, 14, 20, 0);
+    const calls = githubCallsService(db, { now: () => new Date(bootAt) });
+
+    // 25 hours ago (must be excluded from 24-hour Health counts).
+    await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "ok", at: new Date(Date.UTC(2025, 0, 14, 13, 10, 0)) });
+    // 5 hours ago (included in 24-hour Health counts, outside rolling 1-hour budget).
+    for (let i = 0; i < 4; i++) {
+      await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "ok", at: new Date(Date.UTC(2025, 0, 15, 9, 15, 0)) });
+    }
+    for (let i = 0; i < 2; i++) {
+      await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_TOKEN", kind: "rerun", result: "ok", at: new Date(Date.UTC(2025, 0, 15, 9, 20, 0)) });
+    }
+    // Current UTC hour before restart: 3 GIT_CI_TOKEN writes fill the project's cap of 3.
+    await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "ok", at: new Date(Date.UTC(2025, 0, 15, 14, 5, 0)) });
+    await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "branch_delete", result: "ok", at: new Date(Date.UTC(2025, 0, 15, 14, 10, 0)) });
+    await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "cancel", result: "refused", at: new Date(Date.UTC(2025, 0, 15, 14, 15, 0)) });
+    // Reads and non-CI tokens in the same hour must NOT consume write budget or appear on the writes Health card.
+    await db.insert(githubCallCounts).values([
+      { companyId: co!.id, projectId: proj!.id, hour: hourBucket(new Date(bootAt)), tokenName: "GIT_CI_TOKEN", kind: "read", result: "ok", count: 50 },
+      { companyId: co!.id, projectId: proj!.id, hour: hourBucket(new Date(bootAt)), tokenName: "GITHUB_WATCH_TOKEN", kind: "push", result: "ok", count: 10 },
+    ]);
+
+    // Simulate a server restart: brand-new limiter instance seeded from github_call_counts.
+    const clock = fakeClock(bootAt);
+    const restarted = githubWriteLimiter({ capForProject: projectCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => restarted.close());
+    expect(await restarted.seedFromDb(db)).toBe(3);
+
+    // 4th write right after restart must queue (not burst because the process restarted).
+    let ran4 = false;
+    const waits: Array<GithubWriteWait | null> = [];
+    const p4 = restarted.run(
+      { kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: proj!.id, onWait: (w) => waits.push(w) },
+      async () => {
+        ran4 = true;
+        await calls.record({ companyId: co!.id, projectId: proj!.id, tokenName: "GIT_CI_TOKEN", kind: "push", result: "ok", at: new Date(clock.now()) });
+        return "after-wait";
+      },
+    );
+    await waitFor(() => waits.length > 0);
+    expect(ran4).toBe(false);
+    expect(waits[0]?.position).toBe(1);
+    expect(waits[0]!.nextSlotAt).toBeGreaterThan(Date.UTC(2025, 0, 15, 15, 0, 0));
+    expect(waits[0]!.nextSlotAt).toBeLessThanOrEqual(Date.UTC(2025, 0, 15, 15, 20, 0));
+
+    // Health card reads the full last 24 hours from github_call_counts and merges live seeded lastHour + queued state.
+    const healthBefore = await dataHealthService(db, { now: () => new Date(clock.now()), githubWrites: restarted }).read();
+    expect(healthBefore.githubWrites.total).toBe(9);
+    expect(healthBefore.githubWrites.queued).toBe(1);
+    expect(healthBefore.githubWrites.byToken).toEqual([
+      {
+        token: "GIT_CI_TOKEN",
+        total: 7,
+        lastHour: 3,
+        cap: 3,
+        queued: 1,
+        nextSlotAt: new Date(waits[0]!.nextSlotAt).toISOString(),
+        counts: { push: 5, branch_delete: 1, rerun: 0, cancel: 1 },
+      },
+      {
+        token: "GIT_TOKEN",
+        total: 2,
+        lastHour: 0,
+        cap: DEFAULT_GITHUB_WRITES_PER_HOUR,
+        queued: 0,
+        nextSlotAt: null,
+        counts: { push: 0, branch_delete: 0, rerun: 2, cancel: 0 },
+      },
+    ]);
+
+    // Advancing to the reopened slot runs the queued write and records it once without double-counting in Health.
+    await clock.advanceTo(waits[0]!.nextSlotAt);
+    expect(await p4).toBe("after-wait");
+    expect(ran4).toBe(true);
+    const healthAfter = await dataHealthService(db, { now: () => new Date(clock.now()), githubWrites: restarted }).read();
+    expect(healthAfter.githubWrites.total).toBe(10);
+    expect(healthAfter.githubWrites.queued).toBe(0);
+    expect(healthAfter.githubWrites.byToken[0]?.counts).toEqual({ push: 6, branch_delete: 1, rerun: 0, cancel: 1 });
+  });
+
+  it("criterion 5 (restarts across hour boundary): retains previous UTC hour tail when booting shortly after :00", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co" }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 4 }).returning();
+
+    // 4 writes happened in the 13:00 UTC hour, and the server restarts at 14:05 UTC.
+    await db.insert(githubCallCounts).values({
+      companyId: co!.id,
+      projectId: proj!.id,
+      hour: new Date(Date.UTC(2025, 0, 15, 13, 0, 0)),
+      tokenName: "GIT_CI_TOKEN",
+      kind: "push",
+      result: "ok",
+      count: 4,
+    });
+
+    const clock = fakeClock(Date.UTC(2025, 0, 15, 14, 5, 0));
+    const restarted = githubWriteLimiter({ capForProject: projectCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => restarted.close());
+    await restarted.seedFromDb(db);
+
+    // All 4 spread timestamps in (13:00, 14:00) are at 13:12, 13:24, 13:36, 13:48 (> 13:05 cutoff), so the 5th write waits until 14:12.
+    let ran = false;
+    const p = restarted.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: proj!.id }, async () => {
+      ran = true;
+      return "ok";
+    });
+    await waitFor(() => restarted.stats24h().queued === 1);
+    expect(ran).toBe(false);
+    expect(restarted.stats24h().queued).toBe(1);
+
+    await clock.advanceTo(Date.UTC(2025, 0, 15, 14, 12, 0));
+    expect(await p).toBe("ok");
+    expect(ran).toBe(true);
+  });
+
+  it("seeds githubWrites automatically inside buildApp on boot", async () => {
+    const opened = await openPglite();
+    cleanups.push(opened.close);
+    const [co] = await opened.db.insert(companies).values({ name: "BootCo" }).returning();
+    const bootAt = new Date(Date.UTC(2025, 0, 15, 16, 10, 0));
+    await opened.db.insert(githubCallCounts).values({
+      companyId: co!.id,
+      projectId: "",
+      hour: hourBucket(bootAt),
+      tokenName: "GIT_CI_TOKEN",
+      kind: "push",
+      result: "ok",
+      count: 7,
+    });
+
+    const built = await buildApp({
+      db: opened.db,
+      master: { version: 1, key: randomBytes(32) },
+      secureCookies: false,
+      tickOnWake: false,
+      now: () => bootAt,
+    });
+    cleanups.push(() => built.app.close());
+
+    const stats = built.githubWrites.stats24h(bootAt.getTime());
+    expect(stats.byToken).toEqual([
+      expect.objectContaining({ token: "GIT_CI_TOKEN", lastHour: 7 }),
+    ]);
   });
 });
