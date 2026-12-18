@@ -169,7 +169,7 @@ rm -f "$t/sleeps"
 # BOS-2300: GitHub's before-review CI runs this branch's tests against MAIN's workflow files, so the workflow checks run
 # only once a file carries retry-external.sh; once it does, a bare outside call is a failure.
 # shellcheck disable=SC2016  # literal $( in regex
-outside='(^|[[:space:]"$(])(docker buildx imagetools|docker pull|cosign verify|gh (release|api))([[:space:]]|$)'
+outside='(^|[[:space:]"$(])(docker buildx imagetools|docker pull|cosign verify(-blob)?|gh (release|api))([[:space:]]|$)'
 bare_calls() { # <file>: non-comment lines making an outside call without a retry helper
   grep -nE "$outside" "$1" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'retry-external.sh' | grep -v '::error' | grep -v '# retry-checked' || true
 }
