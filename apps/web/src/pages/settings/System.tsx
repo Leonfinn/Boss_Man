@@ -1462,7 +1462,7 @@ export function WaitForCiSetting() {
         <span>
           <strong>Wait for GitHub CI before merging</strong> <span className="tag">GitHub only</span>{" "}
           <span className="muted">
-            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before.
+            Before each merge Boss Man pushes the exact merged result to a bossman-ci/ branch on GitHub and merges only once GitHub CI passes on it, while its own check runs at the same time. A CI failure goes back to the agent with the failing jobs and tests. Each merge uses GitHub Actions minutes, which a private repo pays for. Projects on other git hosts, or whose CI doesn't run on bossman-ci/ branches, merge on Boss Man's own check as before. This applies to projects whose "GitHub CI" setting (on the Projects page) is "Every merge"; a project set to "Before a release only" or "Off" never sends anything to GitHub.
           </span>
         </span>
       </label>

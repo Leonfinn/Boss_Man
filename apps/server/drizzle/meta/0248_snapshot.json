@@ -1,5 +1,5 @@
 {
-  "id": "eadd10be-855b-4922-a8f0-bfb5f22f3730",
+  "id": "6a7aed75-4e91-454b-be1d-143e92ab29a7",
   "prevId": "c1085ed3-5081-40d1-a0ae-3fc18e9d211a",
   "version": "7",
   "dialect": "postgresql",
@@ -8975,11 +8975,12 @@
           "notNull": true,
           "default": true
         },
-        "github_writes_per_hour": {
-          "name": "github_writes_per_hour",
-          "type": "integer",
+        "github_ci": {
+          "name": "github_ci",
+          "type": "text",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "'every_merge'"
         },
         "created_at": {
           "name": "created_at",
