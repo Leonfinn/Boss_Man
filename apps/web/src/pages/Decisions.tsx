@@ -1205,6 +1205,18 @@ export function Decisions({ decisions, companies, loaded, loadError = false, age
                       <div data-testid="plan-owner-summary" className="plan-owner-summary" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--surface-2, rgba(127,127,127,0.1))", fontSize: 15 }}>
                         <p style={{ margin: 0, fontWeight: 600 }}>What it does for you</p>
                         <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.ownerSummary}</p>
+                        {d.context.outcomeLine && (
+                          <p data-testid="plan-outcome-line" style={{ margin: "6px 0 0", fontSize: 14, whiteSpace: "pre-wrap" }}>
+                            <strong>Outcome:</strong> {d.context.outcomeLine}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {/* BOS-4428: warn the approver when the plan's Outcome line looks like a report (card, message, alert, or manual button). */}
+                    {d.context?.outcomeWarning && (
+                      <div data-testid="plan-outcome-warning" className="plan-outcome-warning" style={{ margin: "0 0 8px", padding: "8px 12px", borderRadius: 8, background: "var(--amber-soft, rgba(217,119,6,0.14))", color: "var(--amber-ink, inherit)", fontSize: 14 }}>
+                        <p style={{ margin: 0, fontWeight: 600 }}>Outcome check</p>
+                        <p style={{ margin: "2px 0 0", whiteSpace: "pre-wrap" }}>{d.context.outcomeWarning}</p>
                       </div>
                     )}
                     {d.context?.type === "self_deploy" && d.context.urgent ? (

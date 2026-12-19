@@ -65,8 +65,9 @@ async function setup(opts: { listen?: boolean; answers?: { verify?: (command: st
 
 // BOS-3339: every plan opens with the planner's plain words, or the plan door sends it back.
 const SUMMARY = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.";
-// BOS-3491: and the outcome-first-design skill's Outcome line straight after it.
-const PLAN = `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments under a burst.\n\n1. Read the limiter.\n2. Add the window test.`;
+// BOS-3491 & BOS-4428: the outcome-first-design skill's Outcome line and at least two designs compared.
+const DESIGNS = "Design A (chosen): sliding window in memory.\nDesign B (rejected): fixed bucket with burst spikes.";
+const PLAN = `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments under a burst.\n\n${DESIGNS}\n\n1. Read the limiter.\n2. Add the window test.`;
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
 describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
@@ -129,6 +130,42 @@ describe("the plan door needs a plain-words summary (BOS-3339, DR-086)", () => {
     // The short form for a change the owner does not see is enough.
     await present(c, t.id, `${SUMMARY}\n\nOutcome: no visible change\n\n1. Read the limiter.`, "o2");
     expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(1);
+  });
+
+  it("sends back a plan that compares fewer than two designs, and lets a watch ticket or one-line fix through (BOS-4428)", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    const runId = await present(c, t.id, `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments.\n\n1. Read the limiter.`, "d1");
+    expect(c.sent.map((x) => x.type)).toEqual(["run.message", "permission.decide"]);
+    const text = (c.sent[0] as { text: string }).text;
+    expect(text).toContain("compares fewer than two designs");
+    expect(text).toContain("Single design: watch ticket");
+    expect(text).toContain("Single design: one-line fix");
+    expect(text).toContain("present the plan again with ExitPlanMode");
+    expect(c.sent[1]).toMatchObject({ runId, requestId: "d1", verdict: "deny" });
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
+    const rows = await c.db.select().from(activity).where(and(eq(activity.ticketId, t.id), eq(activity.kind, "plan_summary_refused")));
+    expect(rows.map((r) => r.summary)).toEqual([expect.stringContaining("compares fewer than two designs")]);
+    // Stated way through for a one-line fix passes.
+    await present(c, t.id, `${SUMMARY}\n\nOutcome: When this works, the owner sees fewer slow moments.\nSingle design: one-line fix\n\n1. Fix one line.`, "d2");
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(1);
+  });
+
+  it("flags a report-only Outcome on the card and tells the CEO to check it (BOS-4428)", async () => {
+    const c = await setup();
+    const t = await c.ticket({ planFirst: true });
+    const reportPlan = `${SUMMARY}\n\nOutcome: When this works, the owner sees, on the Agents page and in one CEO card per affected agent, "this model is paid from X, which can't run it: pick Y".\n\n${DESIGNS}\n\n1. Add the card.`;
+    await present(c, t.id, reportPlan, "r-warn");
+    const [d] = await c.db.select().from(decisions).where(eq(decisions.kind, "approval"));
+    expect(d).toBeTruthy();
+    expect(d!.question).toContain("Check the Outcome line before approving");
+    const ctx = d!.context as { outcomeLine?: string; outcomeWarning?: string };
+    expect(ctx.outcomeLine).toContain("one CEO card per affected agent");
+    expect(ctx.outcomeWarning).toMatch(/names a card/i);
+    const [ceoWake] = (await c.db.select().from(wakes)).filter((w) => w.agentId === c.ceo.id);
+    expect(ceoWake?.note).toContain("Outcome:");
+    expect(ceoWake?.note).toContain("Check the Outcome line before approving");
+    expect(ceoWake?.note).toContain("Keep planning");
   });
 
   it("raises the card with the summary stored on it, and tells the CEO the planner's words", async () => {
