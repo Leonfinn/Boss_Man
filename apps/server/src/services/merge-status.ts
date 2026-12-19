@@ -154,12 +154,13 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   let sha: string;
   let copy: string | undefined;
   try {
-    sha = await deps.gitHosts.branchHead(cfg, token, t.branch);
+    // BOS-4372: a display lookup (board, ticket page, `tickets read`): a branch the host answered "not found" for is not asked again for a while.
+    sha = await deps.gitHosts.branchHead(cfg, token, t.branch, { rememberMissing: true });
   } catch (err) {
     if (!ciCopy || !(err instanceof GitHostError) || err.status !== 404) throw err;
     copy = ciBranchFor(t.id);
     try {
-      sha = await deps.gitHosts.branchHead(cfg, token, copy);
+      sha = await deps.gitHosts.branchHead(cfg, token, copy, { rememberMissing: true });
     } catch (err2) {
       if (err2 instanceof GitHostError && err2.status === 404) throw new NoCiCopy(copy);
       throw err2;

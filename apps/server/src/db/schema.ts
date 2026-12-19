@@ -942,6 +942,13 @@ export const runs = pgTable("runs", {
   endedAt: timestamp("ended_at", { withTimezone: true }),
   /** When the runner last reported anything for this run; a long silence is a stall (R32). */
   lastEventAt: timestamp("last_event_at", { withTimezone: true }),
+  /**
+   * BOS-4404: the setup step the runner last said this run was on before it started (run.setup: secrets, workspace, agent
+   * start, tools check, session open, options) and when it said so. The never-started sweep leaves a run alone while these
+   * stay fresh, and names the step when it ends one. Null for a run whose runner sends no setup reports (an older runner).
+   */
+  setupStep: text("setup_step"),
+  setupAt: timestamp("setup_at", { withTimezone: true }),
   outcome: text("outcome"),
   /** When the owner asked to stop the run; the sweep ends it if the runner never confirms. */
   cancelRequestedAt: timestamp("cancel_requested_at", { withTimezone: true }),

@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
 import { antigravityModelGroup, CARRY_ON_MINUTES, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours } from "@boss-man/shared";
 import type { ChapterLaunch } from "./chapters.js";
-import { CHAT_REASON, RUNNER_OFFLINE } from "./chat.js";
+import { CHAT_REASON, RUNNER_OFFLINE, START_RETRY_WHY } from "./chat.js";
 import { dueChatReport, raiseReportCard } from "./chat-report-back.js";
 import { agentHold } from "./fence-default.js";
 import { runCapabilities } from "./run-capabilities.js";
@@ -2033,7 +2033,9 @@ export function schedulerService(
       // A high-priority note ends a quiet-hours or quota-held wait (BOS-227), and so does any note
       // on an urgent ticket (BOS-253): the wait may have been set by the routine work it joined.
       const holds = waiting.statusReason === "quiet hours" || waiting.statusReason === WORKING_HOURS_REASON || waiting.statusReason?.startsWith("subscription ");
-      const release = !!holds && (priority >= limits.highPriority || urgent);
+      // BOS-4404: a new owner message ends a chat start-failure back-off: the owner is waiting now.
+      const ownerChat = input.reason === CHAT_REASON && !input.causedByRunId && waiting.statusReason === START_RETRY_WHY;
+      const release = (!!holds && (priority >= limits.highPriority || urgent)) || ownerChat;
       if (release) notBefore = null;
       // A review line starts "- <ticket id>"; a ticket already listed isn't listed twice.
       const listed = !note || !!waiting.note?.includes(input.reason === REVIEW_REASON ? (note.split(" ")[1] ?? "\0") : note);

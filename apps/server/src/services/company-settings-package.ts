@@ -38,6 +38,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "runner-hand": "how this server's runner is started",
   merge_brake_off: "an alert marker",
   merge_jam: "an alert marker",
+  priority_watch_ceo_told: "when the priority watch last woke this server's CEO, a throttle marker (BOS-4404)",
   ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
