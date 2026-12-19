@@ -459,7 +459,18 @@ function unwrapHead(words: string[]): { name: string; args: string[] } {
   return { name: progBase(words[k]!), args: words.slice(k + 1) };
 }
 
-/** True when a `git` command is a write form of `git config`. */
+/** Non-executing local git config keys matching GitConfigGuard's allowlist (BOS-332, BOS-571). */
+const SAFE_LOCAL_GIT_CONFIG_KEYS = new Set([
+  "user.name",
+  "user.email",
+  "gc.auto",
+  "gc.pruneexpire",
+  "gc.worktreepruneexpire",
+  "gc.reflogexpire",
+  "gc.reflogexpireunreachable",
+]);
+
+/** True when a `git` command is a write form of `git config` targeting global/system/file config or any non-allowlisted key. */
 function isGitConfigWrite(args: string[]): boolean {
   let i = 0;
   while (i < args.length) {
@@ -477,17 +488,21 @@ function isGitConfigWrite(args: string[]): boolean {
   if (args[i] !== "config") return false;
   const rest = args.slice(i + 1);
   if (rest.length === 0) return false;
-  // Git 2.46+ subcommands: `git config set ...`, `git config unset ...`, `git config edit`, `git config rename-section`, `git config remove-section`
+
+  // Git 2.46+ subcommands: `git config set ...`, `git config unset ...`, `git config edit`, etc.
   const sub = rest[0]!;
-  if (sub === "set" || sub === "unset" || sub === "edit" || sub === "rename-section" || sub === "remove-section") return true;
+  if (sub === "edit" || sub === "rename-section" || sub === "remove-section") return true;
   if (sub === "get" || sub === "list") return false;
+  const isSubWrite = sub === "set" || sub === "unset";
+  const scanArgs = isSubWrite ? rest.slice(1) : rest;
 
   let readOnlyFlag = false;
-  let writeFlag = false;
+  let writeFlag = isSubWrite;
+  let nonLocalTarget = false;
   const positional: string[] = [];
   let ended = false;
-  for (let j = 0; j < rest.length; j++) {
-    const a = rest[j]!;
+  for (let j = 0; j < scanArgs.length; j++) {
+    const a = scanArgs[j]!;
     if (!ended && a === "--") {
       ended = true;
       continue;
@@ -497,17 +512,26 @@ function isGitConfigWrite(args: string[]): boolean {
         readOnlyFlag = true;
       } else if (a === "--add" || a === "--unset" || a === "--unset-all" || a === "--replace-all" || a === "--rename-section" || a === "--remove-section" || a === "-e" || a === "--edit") {
         writeFlag = true;
-      } else if (a === "-f" || a === "--file" || a === "--blob" || a === "--type" || a === "--default") {
+        if (a === "--rename-section" || a === "--remove-section" || a === "-e" || a === "--edit") nonLocalTarget = true;
+      } else if (a === "--global" || a === "--system" || a === "--worktree") {
+        nonLocalTarget = true;
+      } else if (a === "-f" || a === "--file" || a.startsWith("--file=")) {
+        nonLocalTarget = true;
+        if (a === "-f" || a === "--file") j++;
+      } else if (a === "--blob" || a === "--type" || a === "--default") {
         j++;
       }
       continue;
     }
     positional.push(a);
   }
-  if (writeFlag) return true;
-  if (readOnlyFlag) return false;
-  // `git config <key> <value>` (2+ positional args) writes to config.
-  return positional.length >= 2;
+  if (!writeFlag && readOnlyFlag) return false;
+  const isWrite = writeFlag || positional.length >= 2;
+  if (!isWrite) return false;
+  if (nonLocalTarget) return true;
+  // Local repo config write: allow only the benign non-executing keys on GitConfigGuard's allowlist (BOS-571).
+  const key = (positional[0] ?? "").toLowerCase();
+  return !SAFE_LOCAL_GIT_CONFIG_KEYS.has(key);
 }
 
 const COPY_MOVE_PROGS = new Set(["cp", "mv", "install", "ln", "rsync"]);

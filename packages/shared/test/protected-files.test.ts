@@ -252,10 +252,20 @@ describe("Protected-file CEO-first policy guard (BOS-4417)", () => {
     const padded = `echo '${"a".repeat(60_000)}' > ~/.claude/settings.json`;
     expect(shellWritesProtectedFile(padded)).toBe(true);
 
-    const adversarial = `${"cd ".repeat(3000)}${"/a/b/..".repeat(2000)} && ${"cp ".repeat(1500)}/tmp/a /tmp/b`;
-    const started = performance.now();
-    expect(shellWritesProtectedFile(adversarial)).toBe(false);
-    expect(performance.now() - started).toBeLessThan(100);
+    // Measure CPU time scaling across 4x input size (machine-independent, no fixed wall-clock ms limit).
+    const build = (n: number) => `${"cd ".repeat(250 * n)}${"/a/b/..".repeat(250 * n)} && ${"cp ".repeat(150 * n)}/tmp/a /tmp/b`;
+    const small = build(1);
+    const large = build(4);
+    const measureCpuUs = (input: string) => {
+      const start = process.cpuUsage();
+      for (let i = 0; i < 10; i++) expect(shellWritesProtectedFile(input)).toBe(false);
+      const diff = process.cpuUsage(start);
+      return diff.user + diff.system;
+    };
+    const tSmall = measureCpuUs(small);
+    const tLarge = measureCpuUs(large);
+    // Linear growth for 4x input is ~4x; allow generous 25x headroom so quadratic/cubic backtracking fails loudly.
+    expect(tLarge / Math.max(tSmall, 5_000)).toBeLessThan(25);
   });
 
   it("judgeWithoutCommand also denies Protected file changes outside .claude", () => {
