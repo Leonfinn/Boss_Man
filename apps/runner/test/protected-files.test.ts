@@ -31,7 +31,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   spawnSync("chmod", ["-R", "u+w", root], { stdio: "ignore" });
-  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* dying Claude subprocess may still flush tmpdir (canary.ts) */ }
 });
 
 function initGitRepo(dir: string) {
