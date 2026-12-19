@@ -20,6 +20,8 @@ import { cut, issueRunToken, TREE_REASON } from "../mcp.js";
 export { TREE_REASON };
 import { record } from "./activity.js";
 import { droppedCardWakeSummary, settledCardView, settledCardWake } from "./settled-card-wakes.js";
+import { AFTER_MERGE_REASON, coveredAfterMergeWake } from "./after-merge-wake.js";
+import { WATCH_TRIGGER_REASON } from "./watch-triggers.js";
 import { CHECK_REPORTED_REASON, reportCheckTicket, reportFoldedChecks } from "./after-merge-check-tickets.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { WATCHING_MOVE_REASON, watchingRule } from "./watching-state.js";
@@ -2014,10 +2016,13 @@ export function schedulerService(
       // BOS-2172: a note sent after its ticket was finished never joins a wake queued before that: the scheduler drops
       // those by their creation time, and the new note (the owner or a colleague writing on a done ticket) must still wake.
       const [closed] = ticketId ? await db.select({ at: tickets.stateChangedAt }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "done"))) : [];
+      // BOS-4355: a "watch trigger" wake and an "after merge" wake for the same ticket on the same go-live update are
+      // the same wake: the second joins the one already waiting instead of starting a second run.
+      const pairedReason = input.reason === AFTER_MERGE_REASON ? WATCH_TRIGGER_REASON : input.reason === WATCH_TRIGGER_REASON ? AFTER_MERGE_REASON : null;
       const [waiting] = await db
         .select()
         .from(wakes)
-        .where(and(eq(wakes.agentId, agentId), eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
+        .where(and(eq(wakes.agentId, agentId), pairedReason ? inArray(wakes.reason, [input.reason, pairedReason]) : eq(wakes.reason, input.reason), ticketId ? eq(wakes.ticketId, ticketId) : isNull(wakes.ticketId), inArray(wakes.status, ["queued", "deferred"]), isNull(wakes.runId), closed ? (closed.at ? gt(wakes.createdAt, closed.at) : sql`false`) : undefined))
         .orderBy(asc(wakes.createdAt))
         .limit(1);
       // A note that joins a wake already waiting never reaches wake(), so the reply lane is offered here too.
@@ -2042,7 +2047,7 @@ export function schedulerService(
       const replaces = wakeClassOf(input) === "scheduled" && input.reason !== WATCH_REASON && input.reason !== TREE_REASON && !!note;
       const [row] = await db
         .update(wakes)
-        .set({ note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
+        .set({ ...(pairedReason ? { reason: WATCH_TRIGGER_REASON } : {}), note: replaces ? note : listed ? waiting.note : [waiting.note, note].filter(Boolean).join(input.reason === REVIEW_REASON ? "\n" : "\n\n"), priority: Math.max(waiting.priority, priority), notBefore, ...(release ? { status: "queued" as const, statusReason: null } : {}) })
         .where(eq(wakes.id, waiting.id))
         .returning();
       if (release && deps.tickOnWake !== false) void this.tick().catch((err) => deps.log?.(`scheduler pass after a wake failed: ${(err as Error).message}`));
@@ -2539,6 +2544,15 @@ export function schedulerService(
         if (settledCard) {
           await db.update(wakes).set({ status: "dropped", statusReason: settledCard }).where(eq(wakes.id, w.id));
           await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: droppedCardWakeSummary(w.reason, settledCard), at: now() });
+          result.dropped++;
+          continue;
+        }
+        // BOS-4355: a queued "after merge" wake adds nothing while an open card on the ticket already covers every
+        // after-merge check still unreported: the owner's answer records them, so don't start a look-only run.
+        const coveredAfterMerge = await coveredAfterMergeWake(db, w);
+        if (coveredAfterMerge) {
+          await db.update(wakes).set({ status: "dropped", statusReason: coveredAfterMerge }).where(eq(wakes.id, w.id));
+          await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: "wake_dropped", summary: `Dropped an "after merge" wake instead of starting a run: ${coveredAfterMerge}`, at: now() });
           result.dropped++;
           continue;
         }
