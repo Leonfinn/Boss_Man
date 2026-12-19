@@ -398,21 +398,28 @@ wr apps/web/test/zz-render-a.test.ts 'import { a } from "../src/lib/render-a"; i
 wr apps/web/test/zz-render-b.test.ts 'import { b } from "../src/lib/render-b"; import { chromium } from "playwright"; it("x", () => [b, chromium]);'
 wr apps/web/test/zz-render-css.test.ts 'import { readFileSync } from "node:fs"; import { chromium } from "playwright"; const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8"); it("x", () => [css, chromium]);'
 wr apps/web/vitest.config.ts 'export default {};'
+# a whole-app test that starts its own Vite server (board-wheel.test.ts and others): no real-page, no dist
+wr apps/web/test/zz-vite.test.ts 'import { chromium } from "playwright"; const vite = await import("vite"); const server = await vite.createServer({}); it("x", () => [chromium, server]);'
 g add -A; g commit -q -m "render tests"; g update-ref refs/remotes/origin/main HEAD
 g checkout -q -B browser1 origin/main; commit apps/web/src/lib/render-a.ts
 run 0 "a web change reaches one render test" env BOSSMAN_MERGE_CHECK=1
-logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-twice-browser.test.ts" "browser pick: the importer and the whole-app tests run"
+logged "pnpm --filter @boss-man/web exec vitest run test/inventory.test.ts test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-twice-browser.test.ts test/zz-vite.test.ts" "browser pick: the importer and the whole-app tests run, the Vite-mounted one too"
 notlogged "zz-render-b.test.ts" "browser pick: a render test of another file stays out"
 notlogged "zz-render-css.test.ts" "browser pick: a style-sheet test stays out when no style sheet changed"
-wrt "INFO  browser tests (apps/web): 3 of 5 run; the change cannot reach the other 2" "browser pick: the log says how many it left out"
+wrt "INFO  browser tests (apps/web): 4 of 6 run; the change cannot reach the other 2" "browser pick: the log says how many it left out"
+# the log lists each test that ran and why (review of BOS-4294: it printed only the count)
+wrt "INFO  browser tests (apps/web) the change can reach, and why:" "browser pick: the log lists the tests"
+wrt "INFO    test/zz-render-a.test.ts: imports a changed file, or is one" "browser pick: the log says why the importer ran"
+wrt "INFO    test/zz-vite.test.ts: mounts the whole app" "browser pick: the log says why the Vite-mounted test ran"
 g checkout -q -B browser2 origin/main; commit apps/web/src/styles.css
 run 0 "a style sheet change" env BOSSMAN_MERGE_CHECK=1
-logged "test/shell-layout.test.ts test/zz-render-css.test.ts" "browser pick: the test that reads the style sheet runs"
-notlogged "zz-render-a.test.ts" "browser pick: a render test that never reads the style sheet stays out"
+logged "test/shell-layout.test.ts test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: a style sheet change runs every browser test"
+wrt "INFO  browser tests (apps/web): all of them run, because apps/web/src/styles.css changed" "browser pick: the log says why a style sheet runs them all"
 g checkout -q -B browser3 origin/main; commit apps/web/vitest.config.ts
 run 0 "a web config change" env BOSSMAN_MERGE_CHECK=1
 logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: a change it cannot tie to files runs every browser test"
-! grep -q "INFO  browser tests (apps/web)" "$t/out" || fail "browser pick: no narrowing line when everything runs: $(cat "$t/out")"
+! grep -q "browser tests (apps/web): [0-9]* of" "$t/out" || fail "browser pick: no narrowing line when everything runs: $(cat "$t/out")"
+wrt "INFO  browser tests (apps/web): all of them run, because apps/web/vitest.config.ts changed" "browser pick: the log says why a config change runs them all"
 g checkout -q -B browser4 origin/main; commit apps/web/src/lib/render-a.ts
 run 0 "all browser tests on request" env BOSSMAN_MERGE_CHECK=1 CHECK_QUICK_BROWSER_ALL=1
 logged "test/zz-render-a.test.ts test/zz-render-b.test.ts test/zz-render-css.test.ts" "browser pick: CHECK_QUICK_BROWSER_ALL=1 runs every browser test"

@@ -29,12 +29,25 @@ function fixture() {
       'import { useThing } from "./hooks";',
       'const PageA = lazyPage(() => import("./pages/PageA"), "PageA");',
       'const PageB = lazyPage(() => import("./pages/PageB"), "PageB");',
+      'const PageG = lazyPage(() => import("./pages/PageG"), "PageG");',
+      'const PageD = lazyPage(() => import("./pages/PageD"), "PageD");',
       "export const App = ({ page }) => (",
-      '  useThing(), page === "alpha" ? <PageA /> : page === "beta" ? <PageB /> : <Dash />',
+      '  useThing(), page === "alpha" ? <PageA /> : page === "beta" ? <PageB /> : page === "gamma" ? (',
+      "    <PageG />",
+      "  ) : (",
+      "    <PageD />",
+      "  )",
       ");",
       "",
     ].join("\n"),
   );
+  // the last route (gamma) is followed by the default branch: its page is the dashboard, not part of gamma
+  w("apps/web/src/pages/PageG.tsx", "export const PageG = 1;\n");
+  w("apps/web/src/pages/PageD.tsx", "export const PageD = 1;\n");
+  w("apps/web/test/walk-g.test.ts", 'import { launch } from "./real-page";\nawait page.goto(`${url}#gamma`);\n');
+  w("apps/web/test/walk-d.test.ts", 'import { launch } from "./real-page";\nawait page.goto(`${url}#dashboard`);\n');
+  // a whole-app test that starts its own Vite server (no real-page, no dist), as board-wheel.test.ts does
+  w("apps/web/test/vite-walk.test.ts", 'import { chromium } from "playwright";\nconst vite = await import("vite");\nconst server = await vite.createServer({});\nawait page.goto(`${server.url}#beta/p1`);\n');
   // the doc comment names a page import; it is no import
   w("apps/web/src/lazy-page.tsx", '/** `lazyPage(() => import("./pages/PageA"), "PageA")` loads the page. */\nexport const lazyPage = 1;\n');
   w("apps/web/src/hooks.ts", "export const useThing = 1;\n");
@@ -78,15 +91,41 @@ test("a changed component reaches its page's render test and the whole-app tests
 
 test("a changed page leaves the other pages' tests out; a test whose route can't be read always runs", () => {
   const got = pick(["apps/web/src/pages/PageB.tsx"]);
-  assert.deepEqual(got, ["test/blind.test.ts", "test/page-b-render.test.tsx", "test/walk-b.test.ts"]);
+  // vite-walk.test.ts starts its own Vite server and opens #beta: it counts as a whole-app test too (review of BOS-4294)
+  assert.deepEqual(got, ["test/blind.test.ts", "test/page-b-render.test.tsx", "test/vite-walk.test.ts", "test/walk-b.test.ts"]);
   assert.ok(!got.includes("test/pure.test.ts"), "a test that is no browser test is never listed here");
 });
 
-test("a file the shell imports is shown on every route, as is the style sheet", () => {
-  const every = ["test/blind.test.ts", "test/built.test.ts", "test/walk-a.test.ts", "test/walk-b.test.ts"];
+test("a file the shell imports is shown on every route", () => {
+  const every = ["test/blind.test.ts", "test/built.test.ts", "test/vite-walk.test.ts", "test/walk-a.test.ts", "test/walk-b.test.ts", "test/walk-d.test.ts", "test/walk-g.test.ts"];
   assert.deepEqual(pick(["apps/web/src/hooks.ts"]), every);
   assert.deepEqual(pick(["apps/web/src/App.tsx"]), every);
-  assert.deepEqual(pick(["apps/web/src/styles.css"]), [...every, "test/css-render.test.ts"].sort());
+});
+
+test("a change to a style sheet runs every browser test", () => {
+  assert.equal(pick(["apps/web/src/styles.css"]), "ALL");
+  assert.equal(pick(["apps/web/src/pages/PageA.tsx", "apps/web/src/other.css"]), "ALL");
+});
+
+test("the default branch of App.tsx is the dashboard, not part of the last route before it", () => {
+  // PageD sits after `) : (` that follows the last `page === "gamma"`: only a test that opens #dashboard (or can't be read) shows it
+  assert.deepEqual(pick(["apps/web/src/pages/PageD.tsx"]), ["test/blind.test.ts", "test/walk-d.test.ts"]);
+  assert.deepEqual(pick(["apps/web/src/pages/PageG.tsx"]), ["test/blind.test.ts", "test/walk-g.test.ts"]);
+});
+
+test("the reasons are explained on stderr, one line per test", () => {
+  const root = fixture();
+  try {
+    mkdirSync(path.join(root, "scripts"), { recursive: true });
+    for (const f of ["web-browser-tests.mjs", "related-tests-count.mjs"]) copyFileSync(path.join(scriptDir, f), path.join(root, "scripts", f));
+    const run = (...args) => spawnSync(process.execPath, [path.join(root, "scripts/web-browser-tests.mjs"), ...args], { encoding: "utf8", env: { ...process.env, WEB_SHARED_NAMES: "", WEB_BROWSER_TESTS_EXPLAIN: "1" } });
+    const r = run("apps/web/src/pages/PageB.tsx");
+    assert.match(r.stderr, /^test\/page-b-render\.test\.tsx: imports a changed file/m);
+    assert.match(r.stderr, /^test\/walk-b\.test\.ts: opens a route that shows a changed page \(beta\)/m);
+    assert.match(run("apps/web/src/styles.css").stderr, /^ALL: apps\/web\/src\/styles\.css changed/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an import written in a comment does not make a page part of the shell", () => {
@@ -97,7 +136,7 @@ test("an import written in a comment does not make a page part of the shell", ()
 test("a changed test is itself affected, and a test-only change leaves the whole-app tests out", () => {
   assert.deepEqual(pick(["apps/web/test/page-b-render.test.tsx"]), ["test/page-b-render.test.tsx"]);
   // a changed helper reaches the tests that import it
-  assert.deepEqual(pick(["apps/web/test/real-page.ts"]), ["test/blind.test.ts", "test/walk-a.test.ts", "test/walk-b.test.ts"]);
+  assert.deepEqual(pick(["apps/web/test/real-page.ts"]), ["test/blind.test.ts", "test/walk-a.test.ts", "test/walk-b.test.ts", "test/walk-d.test.ts", "test/walk-g.test.ts"]);
   // a fixture the tests read by name
   assert.deepEqual(pick(["apps/web/test/fixtures/board.json"]), ["test/board-render.test.ts"]);
 });
@@ -107,7 +146,7 @@ test("a change in another package reaches no browser test of the web", () => {
 });
 
 test("shared code reaches the web files that use a name it exports, and what shows them", () => {
-  assert.deepEqual(pick(["packages/shared/src/risk.ts"], { sharedNames: "RISK_TIERS" }), ["test/blind.test.ts", "test/hold-render.test.ts", "test/page-b-render.test.tsx", "test/walk-b.test.ts"]);
+  assert.deepEqual(pick(["packages/shared/src/risk.ts"], { sharedNames: "RISK_TIERS" }), ["test/blind.test.ts", "test/hold-render.test.ts", "test/page-b-render.test.tsx", "test/vite-walk.test.ts", "test/walk-b.test.ts"]);
   // a name no web file uses reaches nothing
   assert.deepEqual(pick(["packages/shared/src/other.ts"], { sharedNames: "OTHER" }), []);
   // a shared change whose names are not known runs everything
@@ -128,7 +167,7 @@ test("the command line prints ALL, or one file per line", () => {
     for (const f of ["web-browser-tests.mjs", "related-tests-count.mjs"]) copyFileSync(path.join(scriptDir, f), path.join(root, "scripts", f));
     const run = (...args) => spawnSync(process.execPath, [path.join(root, "scripts/web-browser-tests.mjs"), ...args], { encoding: "utf8", env: { ...process.env, WEB_SHARED_NAMES: "" } });
     assert.equal(run("apps/web/vite.config.ts").stdout, "ALL\n");
-    assert.equal(run("apps/web/src/pages/PageB.tsx").stdout, "test/blind.test.ts\ntest/page-b-render.test.tsx\ntest/walk-b.test.ts\n");
+    assert.equal(run("apps/web/src/pages/PageB.tsx").stdout, "test/blind.test.ts\ntest/page-b-render.test.tsx\ntest/vite-walk.test.ts\ntest/walk-b.test.ts\n");
     const none = run("apps/server/src/app.ts");
     assert.equal(none.stdout, "");
     assert.equal(none.status, 0);

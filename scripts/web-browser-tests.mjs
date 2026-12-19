@@ -13,9 +13,10 @@
 // A browser test is affected when:
 //   1. it is a changed file, or it imports a changed file directly or through other files (the import graph of
 //      scripts/related-tests-count.mjs: the pages and components it renders, and the helpers in test/ it uses);
-//   2. its text names a changed file of apps/web by file name: styles.css, which the render tests read with readFileSync and so
-//      never import, or a page or fixture read by path;
-//   3. it mounts the whole app (it imports ./real-page, or opens the built app in dist/) and a file under src/ changed that it can
+//   2. its text names a changed file of apps/web by file name: a page or fixture read by path (a style sheet is no case of this:
+//      any change to one under src/ runs every browser test, below);
+//   3. it mounts the whole app (it imports ./real-page, opens the built app in dist/, or starts a Vite server with
+//      vite.createServer) and a file under src/ changed that it can
 //      show. Pages are loaded lazily (App.tsx: lazyPage(() => import("./pages/X"))) and a route renders one page, so:
 //        - a changed file that only pages use (the page itself, a component, a helper, found by walking the static imports up to
 //          files nothing imports) is shown only by the routes that render those pages (App.tsx's `page === "route"` branches);
@@ -27,6 +28,7 @@
 //   4. it scans the source folder or the repo file list (readdirSync of src, git ls-files): those tests stay in whatever changes;
 //   5. a shared change exports a name that a web file uses (check-quick's rule for shared code, BOS-2334): that file counts as
 //      changed, so rules 1 to 4 apply to it.
+// A change to a style sheet under src/ (styles.css) runs every browser test: it shapes every screen.
 // Everything that cannot be tied to a file runs: a change to the root config, to a shared file that is not source, to apps/web
 // outside src/ and test/ (vite.config.ts, index.html, package.json, public/), or to a file of test/ that no test imports (a
 // setup file) gives `ALL`.
@@ -41,7 +43,10 @@ const WEB = "apps/web";
 const BROWSER = /real-page|playwright|chromium/;
 const TEST = /\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const TS_SOURCE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
-const NEVER_A_NAME = new Set(["index", "main", "api", "types", "util", "utils"]);
+// A test that mounts the whole app: through ./real-page, on the built app in dist/, or on a Vite dev server it starts itself
+// (vite.createServer, board-wheel.test.ts and others).
+const WHOLE_APP = /from\s+["']\.\/real-page["']|\bdist\b|\bcreateServer\s*\(|import\(\s*["']vite["']\s*\)|from\s+["']vite["']/;
+const NEVER_A_NAME =new Set(["index", "main", "api", "types", "util", "utils"]);
 
 function walk(dir, out) {
   let names;
@@ -91,14 +96,27 @@ function pageMap(web, texts) {
   const routes = new Map([...comps.values()].map((f) => [f, new Set()]));
   // `page === "board" ? (<Board ...` : the route and the lazy components in the JSX up to the next `page ===` (at most 3000 characters).
   const marks = [...appText.matchAll(/page === "([a-z0-9-]+)"/g)];
+  // The last route's window must stop where the default branch starts (`) : (` on a line of its own, then the dashboard): that
+  // branch is no part of the last route (BOS-4294 review: Dashboard.tsx was filed under "decisions").
+  const last = marks[marks.length - 1];
+  const fallbackAt = last ? appText.slice(last.index).search(/\n\s*\)\s*:\s*\(\s*\n/) : -1;
+  const fallbackStart = fallbackAt === -1 ? Infinity : last.index + fallbackAt;
   marks.forEach((m, i) => {
-    const window = appText.slice(m.index, Math.min(m.index + 3000, marks[i + 1]?.index ?? Infinity));
+    const end = i + 1 < marks.length ? marks[i + 1].index : fallbackStart;
+    const window = appText.slice(m.index, Math.min(m.index + 3000, end));
     for (const c of window.matchAll(/<([A-Z]\w*)/g)) {
       const file = comps.get(c[1]);
       if (file) routes.get(file).add(m[1]);
     }
   });
-  // A page no route names is the dashboard, the screen of the empty route.
+  // The default branch is the dashboard, the screen of the empty route.
+  if (fallbackStart !== Infinity) {
+    for (const c of appText.slice(fallbackStart, fallbackStart + 3000).matchAll(/<([A-Z]\w*)/g)) {
+      const file = comps.get(c[1]);
+      if (file) routes.get(file).add("dashboard");
+    }
+  }
+  // A page no route names at all is the dashboard too.
   for (const set of routes.values()) if (set.size === 0) set.add("dashboard");
   const importers = new Map();
   for (const [rel, text] of texts) {
@@ -185,6 +203,9 @@ export function affectedBrowserTests(repoRoot, changed, { sharedNames } = {}) {
 
   const other = inWeb.filter((f) => !f.startsWith("src/") && !f.startsWith("test/"));
   if (other.length) return { all: true, why: `${WEB}/${other[0]} changed (build or page config)` };
+  // A style sheet shapes every screen: any change to one runs every browser test (acceptance criterion 1 of BOS-4294).
+  const sheet = inWeb.find((f) => f.startsWith("src/") && /\.(css|scss|sass|less)$/.test(f));
+  if (sheet) return { all: true, why: `${WEB}/${sheet} changed (a style sheet shapes every screen)` };
 
   const tests = new Map();
   const all = walk(path.join(web, "test"), []).concat(walk(path.join(web, "src"), []));
@@ -252,7 +273,7 @@ export function affectedBrowserTests(repoRoot, changed, { sharedNames } = {}) {
   // 4. and the tests that scan the source folder.
   for (const [rel, text] of texts) {
     if (!isBrowser.has(rel)) continue;
-    if (src.length && (/from\s+["']\.\/real-page["']/.test(text) || /\bdist\b/.test(text))) {
+    if (src.length && WHOLE_APP.test(text)) {
       if (shown === null) add(rel, "mounts the whole app and a file the shell shows changed");
       else {
         const opened = routesOpened(text);
