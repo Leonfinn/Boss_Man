@@ -1,0 +1,358 @@
+// BOS-4290: when the owner's sign-off or plan approval ends a hold named in a ticket, plan or card, wake the CEO once
+// and list every place the old hold wording still appears (agent instructions, CEO notes, ticket descriptions and
+// state notes, plans, wiki pages). Detection and matching are plain text: the hold's words and its date.
+import { and, eq, isNull } from "drizzle-orm";
+import { ticketRef } from "@boss-man/shared";
+import type { Db } from "../db/client.js";
+import { activity, agentNotes, agents, companies, tickets, wikiPages } from "../db/schema.js";
+import { record } from "./activity.js";
+
+export const STALE_HOLD_WAKE_REASON = "stale hold wording";
+export const HOLD_WAKE_KIND = "hold_wording_wake";
+
+type HoldDate = { day: number; month: number; year?: number; key: string; text: string };
+
+export type Hold = {
+  key: string;
+  phrase: string;
+  date: HoldDate | null;
+  termPatterns: RegExp[];
+  boundTokens: string[];
+};
+
+export type HoldPlace = {
+  kind: "instructions" | "note" | "ticket" | "plan" | "wiki";
+  id: string;
+  label: string;
+  snippet: string;
+};
+
+export type HoldMatches = { hold: Hold; places: HoldPlace[] };
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+const MONTH_ALT = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "been",
+  "before",
+  "by",
+  "can",
+  "could",
+  "did",
+  "do",
+  "does",
+  "for",
+  "from",
+  "had",
+  "has",
+  "have",
+  "if",
+  "in",
+  "into",
+  "is",
+  "it",
+  "its",
+  "may",
+  "might",
+  "must",
+  "no",
+  "not",
+  "of",
+  "on",
+  "once",
+  "or",
+  "our",
+  "please",
+  "should",
+  "so",
+  "that",
+  "the",
+  "their",
+  "then",
+  "there",
+  "these",
+  "this",
+  "those",
+  "till",
+  "to",
+  "until",
+  "was",
+  "we",
+  "were",
+  "when",
+  "while",
+  "will",
+  "with",
+  "would",
+  "you",
+  "your",
+]);
+const HOLD_TERMS: Array<{ key: string; test: RegExp }> = [
+  { key: "read-only", test: /\bread[\s-]?only\b/i },
+  { key: "do-not-start", test: /\b(?:do not|don't|must not|should not|no)\s+(?:start|begin|work|change|edit|touch|deploy|merge|push)\b/i },
+  { key: "frozen", test: /\b(?:freeze|frozen|freezing)\b/i },
+  { key: "paused", test: /\b(?:paused?|pausing)\b/i },
+  { key: "blocked", test: /\b(?:blocked|blocking)\b/i },
+  { key: "hold", test: /\b(?:hold|holds|holding|held)\b/i },
+  { key: "pending", test: /\b(?:pending|awaiting|await)\b/i },
+  { key: "waiting", test: /\b(?:waiting|wait)\b/i },
+];
+const BOUND_WORD = /\b(?:until|till|pending|awaiting|before|after|once|when|while|waiting\s+(?:for|on))\b/i;
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+const tokenize = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+
+function makeDate(day: number, month: number, year: number | undefined, text: string): HoldDate | null {
+  if (day < 1 || day > 31 || month < 1 || month > 12) return null;
+  return { day, month, year, key: `${year ?? "*"}-${pad(month)}-${pad(day)}`, text: flat(text) };
+}
+
+export function parseHoldDate(text: string): HoldDate | null {
+  let m = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/.exec(text);
+  if (m) {
+    const d = makeDate(Number(m[3]), Number(m[2]), Number(m[1]), m[0]);
+    if (d) return d;
+  }
+  m = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_ALT})\\b(?:\\s*[,-]?\\s*(\\d{4}))?`, "i").exec(text);
+  if (m) {
+    const d = makeDate(Number(m[1]), MONTHS[m[2]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
+    if (d) return d;
+  }
+  m = new RegExp(`\\b(${MONTH_ALT})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:\\s*,?\\s*(\\d{4}))?`, "i").exec(text);
+  if (m) {
+    const d = makeDate(Number(m[2]), MONTHS[m[1]!.toLowerCase()] ?? 0, m[3] ? Number(m[3]) : undefined, m[0]);
+    if (d) return d;
+  }
+  m = /\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/.exec(text);
+  if (m) {
+    let day = Number(m[1]);
+    let month = Number(m[2]);
+    if (month > 12 && day <= 12) [day, month] = [month, day];
+    let year = m[3] ? Number(m[3]) : undefined;
+    if (year !== undefined && year < 100) year += 2000;
+    const d = makeDate(day, month, year, m[0]);
+    if (d) return d;
+  }
+  return null;
+}
+
+function datePatterns(d: HoldDate): RegExp[] {
+  const y = d.year ? String(d.year) : "\\d{4}";
+  const ySuffix = d.year ? `(?:\\s*,?\\s*${d.year})?` : `(?:\\s*,?\\s*${y})?`;
+  return [
+    new RegExp(`\\b${y}-0?${d.month}-0?${d.day}\\b`, "i"),
+    new RegExp(`\\b0?${d.day}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_ALT}\\b${ySuffix}`, "i"),
+    new RegExp(`\\b${MONTH_ALT}\\s+0?${d.day}(?:st|nd|rd|th)?\\b${ySuffix}`, "i"),
+    new RegExp(`\\b0?${d.day}/0?${d.month}(?:/${y})?\\b`, "i"),
+  ];
+}
+
+/** Hold wording a text names: a hold phrase with a date or a bound ("until …", "pending …"). */
+export function findHolds(text: string): Hold[] {
+  const out = new Map<string, Hold>();
+  for (const rawLine of text.split(/\r?\n+/)) {
+    for (const raw of rawLine.split(/(?<=[.!?])\s+/)) {
+      const segment = flat(raw.replace(/^[\s>*•\-–—]+/, ""));
+      if (segment.length < 4) continue;
+      const term = HOLD_TERMS.find((t) => t.test.test(segment));
+      if (!term) continue;
+      const date = parseHoldDate(segment);
+      const bound = BOUND_WORD.exec(segment);
+      if (!date && !bound) continue;
+      const boundText = !date && bound ? segment.slice(bound.index + bound[0].length).slice(0, 160) : "";
+      const boundTokens = boundText ? tokenize(boundText) : [];
+      const phrase = segment.length > 220 ? `${segment.slice(0, 217)}...` : segment;
+      const key = `${term.key}|${date ? date.key : boundTokens.slice(0, 8).join(" ")}`;
+      if (out.has(key)) continue;
+      out.set(key, { key, phrase, date, termPatterns: [term.test], boundTokens });
+    }
+  }
+  return [...out.values()];
+}
+
+export function matchesHold(text: string, hold: Hold): boolean {
+  const hay = flat(text).toLowerCase();
+  if (!hold.termPatterns.some((re) => re.test(hay))) return false;
+  if (hold.date) return datePatterns(hold.date).some((re) => re.test(hay));
+  if (!hold.boundTokens.length) return true;
+  const tokens = new Set(tokenize(hay));
+  const hits = hold.boundTokens.filter((t) => tokens.has(t)).length;
+  return hits >= Math.max(1, Math.ceil(hold.boundTokens.length * 0.6));
+}
+
+function excerpt(text: string, hold: Hold): string {
+  const one = flat(text);
+  if (one.length <= 180) return one;
+  let at = -1;
+  for (const re of hold.termPatterns) {
+    const m = new RegExp(re.source, "i").exec(one);
+    if (m && (at < 0 || m.index < at)) at = m.index;
+  }
+  if (at < 0) at = 0;
+  const start = Math.max(0, at - 60);
+  const end = Math.min(one.length, at + 120);
+  return `${start > 0 ? "…" : ""}${one.slice(start, end)}${end < one.length ? "…" : ""}`;
+}
+
+/** Every place in a company that still carries the hold wording. */
+export async function findHoldPlaces(db: Db, companyId: string, holds: Hold[]): Promise<HoldMatches[]> {
+  if (!holds.length) return holds.map((hold) => ({ hold, places: [] }));
+  const [co, agentRows, noteRows, ticketRows, wikiRows] = await Promise.all([
+    db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, companyId)),
+    db.select({ id: agents.id, name: agents.name, role: agents.role, instructions: agents.instructions }).from(agents).where(eq(agents.companyId, companyId)),
+    db.select({ id: agentNotes.id, agentId: agentNotes.agentId, title: agentNotes.title, text: agentNotes.text, why: agentNotes.why }).from(agentNotes).where(eq(agentNotes.companyId, companyId)),
+    db.select({ id: tickets.id, number: tickets.number, title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(eq(tickets.companyId, companyId)),
+    db.select({ slug: wikiPages.slug, title: wikiPages.title, body: wikiPages.body }).from(wikiPages).where(and(eq(wikiPages.companyId, companyId), isNull(wikiPages.deletedAt))),
+  ]);
+  const prefix = co[0]?.prefix ?? null;
+  const agentById = new Map(agentRows.map((a) => [a.id, a]));
+  type Source = { kind: HoldPlace["kind"]; id: string; label: string; text: string };
+  const sources: Source[] = [];
+  for (const a of agentRows) if (a.instructions?.trim()) sources.push({ kind: "instructions", id: a.id, label: `Agent instructions — ${a.name}`, text: a.instructions });
+  for (const n of noteRows) {
+    const who = agentById.get(n.agentId);
+    const label = `${who?.role === "ceo" ? "CEO note" : `${who?.name ?? "Agent"} note`} — "${n.title}"`;
+    sources.push({ kind: "note", id: n.id, label, text: [n.title, n.text, n.why].filter(Boolean).join("\n") });
+  }
+  for (const t of ticketRows) {
+    const ref = ticketRef(prefix, t.number) ?? t.id.slice(0, 8);
+    if (t.body?.trim()) sources.push({ kind: "ticket", id: `${t.id}:body`, label: `Ticket ${ref} description — "${t.title}"`, text: t.body });
+    if (t.stateNote?.trim()) sources.push({ kind: "ticket", id: `${t.id}:note`, label: `Ticket ${ref} state note — "${t.title}"`, text: t.stateNote });
+    if (t.plan?.trim()) sources.push({ kind: "plan", id: `${t.id}:plan`, label: `Plan on ${ref} — "${t.title}"`, text: t.plan });
+    if (t.ceoPlan?.trim()) sources.push({ kind: "plan", id: `${t.id}:ceo`, label: `CEO plan on ${ref} — "${t.title}"`, text: t.ceoPlan });
+  }
+  for (const p of wikiRows) if (p.body?.trim() || p.title?.trim()) sources.push({ kind: "wiki", id: p.slug, label: `Wiki page — "${p.title}" (${p.slug})`, text: `${p.title}\n${p.body}` });
+
+  return holds.map((hold) => {
+    const seen = new Set<string>();
+    const places: HoldPlace[] = [];
+    for (const s of sources) {
+      if (seen.has(`${s.kind}:${s.id}`)) continue;
+      if (!matchesHold(s.text, hold)) continue;
+      seen.add(`${s.kind}:${s.id}`);
+      places.push({ kind: s.kind, id: s.id, label: s.label, snippet: excerpt(s.text, hold) });
+    }
+    return { hold, places };
+  });
+}
+
+const KIND_HEADING: Record<HoldPlace["kind"], string> = {
+  instructions: "Agent instructions",
+  note: "CEO notes",
+  ticket: "Tickets (descriptions and state notes)",
+  plan: "Plans",
+  wiki: "Wiki pages",
+};
+const KIND_ORDER: HoldPlace["kind"][] = ["instructions", "note", "ticket", "plan", "wiki"];
+
+function wakeNote(who: string, found: HoldMatches[]): string {
+  const total = found.reduce((n, f) => n + f.places.length, 0);
+  const lines = [
+    `${who} ended a hold, but the old hold wording still appears in ${total} place${total === 1 ? "" : "s"}. Clear or update them so agents stop treating owner-approved work as on hold.`,
+    "",
+  ];
+  for (const f of found) {
+    lines.push(`Hold: "${f.hold.phrase}"${f.hold.date ? ` (date: ${f.hold.date.text})` : ""}`);
+    for (const kind of KIND_ORDER) {
+      const places = f.places.filter((p) => p.kind === kind);
+      if (!places.length) continue;
+      lines.push(`${KIND_HEADING[kind]}:`);
+      for (const p of places) lines.push(`- ${p.label}: "${p.snippet}"`);
+    }
+    lines.push("");
+  }
+  lines.push("This note is sent once for this hold wording.");
+  return lines.join("\n").slice(0, 8000);
+}
+
+export type StaleHoldAction = "sign-off" | "plan approval" | "approval";
+
+export type StaleHoldInput = {
+  companyId: string;
+  trigger: { action: StaleHoldAction; ticketId?: string | null; cardTitle?: string | null };
+  texts: Array<string | null | undefined>;
+  wake?: (w: { agentId: string; reason: string; note: string; priority?: number }) => Promise<unknown>;
+  now?: Date;
+};
+
+async function triggerText(db: Db, input: StaleHoldInput): Promise<{ who: string; ticketId: string | null }> {
+  const noun = input.trigger.action === "sign-off" ? "sign-off" : input.trigger.action === "plan approval" ? "approval of the plan" : "approval";
+  if (input.trigger.ticketId) {
+    const [row] = await db
+      .select({ title: tickets.title, number: tickets.number, prefix: companies.ticketPrefix })
+      .from(tickets)
+      .innerJoin(companies, eq(companies.id, tickets.companyId))
+      .where(eq(tickets.id, input.trigger.ticketId));
+    if (row) return { who: `The owner's ${noun} on ${ticketRef(row.prefix, row.number) ?? row.title} "${row.title}"`, ticketId: input.trigger.ticketId };
+  }
+  const title = input.trigger.cardTitle?.split("\n")[0]?.trim();
+  return { who: `The owner's ${noun}${title ? ` of "${title.slice(0, 120)}"` : ""}`, ticketId: input.trigger.ticketId ?? null };
+}
+
+/**
+ * Checks the source text for a named hold and, if any stale copy remains elsewhere in the company, wakes the CEO once
+ * with the list of places. Holds already reported for this company are not reported again.
+ */
+export async function notifyStaleHoldWording(db: Db, input: StaleHoldInput): Promise<{ woke: boolean; holds: HoldMatches[] }> {
+  const holds = findHolds(input.texts.filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n"));
+  if (!holds.length || !input.wake) return { woke: false, holds: [] };
+  const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, input.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
+  if (!ceo) return { woke: false, holds: [] };
+  const prior = await db.select({ detail: activity.detail }).from(activity).where(and(eq(activity.companyId, input.companyId), eq(activity.kind, HOLD_WAKE_KIND)));
+  const done = new Set(prior.map((r) => (r.detail as { key?: unknown } | null)?.key).filter((k): k is string => typeof k === "string"));
+  const fresh = holds.filter((h) => !done.has(h.key));
+  if (!fresh.length) return { woke: false, holds: [] };
+  const found = (await findHoldPlaces(db, input.companyId, fresh)).filter((f) => f.places.length > 0);
+  if (!found.length) return { woke: false, holds: [] };
+  const { who, ticketId } = await triggerText(db, input);
+  const note = wakeNote(who, found);
+  await input.wake({ agentId: ceo.id, reason: STALE_HOLD_WAKE_REASON, note, priority: 2 });
+  for (const f of found) {
+    await record(db, {
+      companyId: input.companyId,
+      ticketId,
+      kind: HOLD_WAKE_KIND,
+      summary: `Told the CEO that ${f.places.length} place${f.places.length === 1 ? "" : "s"} still carry the old hold wording "${f.hold.phrase}"; ${who.charAt(0).toLowerCase()}${who.slice(1)}.`,
+      detail: { key: f.hold.key, phrase: f.hold.phrase, date: f.hold.date?.text ?? null, places: f.places.length },
+      at: input.now ?? new Date(),
+    });
+  }
+  return { woke: true, holds: found };
+}

@@ -115,6 +115,7 @@ import { mergeContext } from "./decision-context.js";
 import { cardInvalidReason, closeCardBySystem, isCheckableCard, hiddenWhileRechecked, holdsLiveRun, RECHECK_AUTHOR_MS, RECHECK_CEO_MS } from "./card-validity.js";
 import { runFolder } from "./run-folder.js";
 import { ensureFaultHold, heldTicketIds } from "./review-holds.js";
+import { notifyStaleHoldWording } from "./hold-wording.js";
 import { runCapabilities } from "./run-capabilities.js";
 
 /**
@@ -3959,6 +3960,23 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       await validate(d, answer, extra);
       if (handOff) return handToCeo(d);
       const ctx = d.context as DecisionContext;
+      // BOS-4290: an owner's sign-off or plan approval may end a hold named in the ticket, plan or card. Read the source
+      // wording now, before answering updates any state note, and check it once the answer has gone through.
+      const ownerDecided = !extra.settledBy && !extra.settledByJudge && extra.by !== "ceo";
+      const planApproved = (ctx as { plan?: boolean }).plan === true && (answer === APPROVE_PLAN || answer === ALLOW);
+      const signoffApproved = ctx.type === "risk_review" && answer === APPROVE_MERGE;
+      const otherApproval = ctx.type === "question" && !(ctx as { plan?: boolean }).plan && /^\s*approve(?:d)?\b/i.test(answer);
+      const holdAction = ownerDecided ? (signoffApproved ? ("sign-off" as const) : planApproved ? ("plan approval" as const) : otherApproval ? ("approval" as const) : null) : null;
+      let holdSource: { ticketId: string | null; texts: string[] } | null = null;
+      if (holdAction) {
+        const sourceCtx = ctx as { ticketId?: string | null; planText?: string | null };
+        const tid = sourceCtx.ticketId ?? null;
+        const [tt] = tid ? await db.select({ title: tickets.title, body: tickets.body, stateNote: tickets.stateNote, plan: tickets.plan, ceoPlan: tickets.ceoPlan }).from(tickets).where(eq(tickets.id, tid)) : [];
+        holdSource = {
+          ticketId: tid,
+          texts: [d.question, sourceCtx.planText, tt?.title, tt?.body, tt?.stateNote, tt?.plan, tt?.ceoPlan].filter((x): x is string => typeof x === "string" && !!x.trim()),
+        };
+      }
       // What came in while the card was open, so every later write keeps it (BOS-376). Once the answer is
       // known each repeat is marked settled, and every later write keeps those marks (so a delivery that
       // fails and is re-sent doesn't lose the audit of what this one answer settled).
@@ -4427,6 +4445,15 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         } catch (err) {
           log(`answering decision ${id} was saved, but handing the owner's note to the CEO failed: ${(err as Error).message}`);
         }
+      }
+      if (holdAction && holdSource && wake) {
+        await notifyStaleHoldWording(db, {
+          companyId: d.companyId,
+          trigger: { action: holdAction, ticketId: holdSource.ticketId, cardTitle: d.question },
+          texts: holdSource.texts,
+          wake: (w) => wake!({ agentId: w.agentId, reason: w.reason, priority: w.priority, note: w.note }),
+          now: now(),
+        }).catch((err) => log(`answering decision ${id} was saved, but checking stale hold wording failed: ${(err as Error).message}`));
       }
       // BOS-4304: agent:ticket pairs the wakes below already reached, so the parked-ahead loop does not wake them twice.
       const parkedWoken = new Set<string>();

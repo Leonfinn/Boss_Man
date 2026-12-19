@@ -399,6 +399,7 @@ describe("wake classes: callers of wake() and notify()", () => {
     "services/secret-scan.ts": NEVER_DROPPED + " (secret scan is scheduled; the match's ticket stays assigned, so a missed wake is picked up by the idle sweeps)",
     "services/run-repeat-watch.ts": CHECKS_OUTCOME + " (run repeating is a waiting reason, sent through tellOnce: a dropped or failed wake leaves the runs unmarked and the next pass tries again)",
     "services/owner-result.ts": NEVER_DROPPED + " (a result for the owner is a waiting reason: the CEO posting an unanswered result is never dropped)",
+    "services/hold-wording.ts": NEVER_DROPPED + " (stale hold wording is a waiting reason)",
   };
 
   it("lists every file that wakes an agent, so a new caller has to say how it handles a drop", () => {
