@@ -479,40 +479,10 @@ p_after="$(docker ps -aq --filter "label=com.bossman.install=$P" | sort | tr '\n
 # The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
 # reads (BOS-2979). So the proof is that every container the first install had is still there with the same id (none removed or recreated by
 # removing the second); a container that only appears is listed, with its name, but is not a fault of the second's removal.
-#
-# The first install's own launcher and updater also recreate its runner and guard in a helper move (BOS-2528): a runner's guard is re-made
-# when it is replaced, and a move recreates the launcher and its guard. That is the install's own machinery, not the second install's
-# removal, so a lost runner or guard is excused only when the first install has another container of the same role (its own launcher/
-# netguard label) now. Every other container (the compose services: server, database, proxy, updater; and anything a helper move never
-# makes) must keep its id. Roles:
-# A container can vanish between the read and this inspect (the second install's removal may have just removed it); the "no such object" error is expected.
-# test-lines-ok: the hidden stderr is the expected "no such object" when a container just vanished; `lost` is the answer, not error output to surface.
-role() { docker inspect --format '{{if index .Config.Labels "boss-man.launcher"}}runner{{else if index .Config.Labels "boss-man.netguard"}}guard{{else}}service{{end}}' "$1" 2>/dev/null || echo lost; }
-# BOS-3945: helper-made roles a move may recreate (runner, guard) are excused when one of that role is back under this install's label.
 p_lost=""
-for id in $p_before; do
-  case " $p_after" in *" $id "*) continue ;; esac
-  r="$(role "$id")"
-  if [ "$r" = runner ] || [ "$r" = guard ]; then
-    have=0
-    for nid in $p_after; do case " $p_before" in *" $nid "*) continue ;; esac; [ "$(role "$nid")" != "$r" ] || have=1; done
-    [ "$have" = 1 ] && continue
-  fi
-  p_lost="$p_lost $id"
-done
-# A new runner or guard that replaced one of the same role above is the install's own helper move, not an extra container: leave it out of
-# the note so it names only a truly extra one (the check or standby kind BOS-2979 asks about).
+for id in $p_before; do case " $p_after" in *" $id "*) ;; *) p_lost="$p_lost $id" ;; esac; done
 p_new=""
-for id in $p_after; do
-  case " $p_before" in *" $id "*) continue ;; esac
-  r="$(role "$id")"
-  if [ "$r" = runner ] || [ "$r" = guard ]; then
-    replaced=0
-    for oid in $p_before; do case " $p_after" in *" $oid "*) continue ;; esac; [ "$(role "$oid")" != "$r" ] || replaced=1; done
-    [ "$replaced" = 1 ] && continue
-  fi
-  p_new="$p_new $id"
-done
+for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
 if [ -n "$p_new" ]; then
   p_new_text="new container(s) of the first install since before the second: $(for id in $p_new; do docker ps -a --filter "id=$id" --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}} {{.Labels}}'; done | tr '\n' ';')"
   echo "note: $p_new_text"
