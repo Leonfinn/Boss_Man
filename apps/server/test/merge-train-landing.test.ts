@@ -550,6 +550,7 @@ describe("merge train landings: a landing that no longer holds its place (BOS-43
   // check was queued: that exit removed the retry's place. The retry's check passed at 17:34:40 and nothing followed for 34
   // minutes, until the next stop at 18:08. The tests below drive that order through the real landing code.
   it("the fixture holds BOS-4303's stranded sequence: stop, retry, old exit, a pass, then 34 minutes of nothing", () => {
+    // test-clock-ok: these times only pick rows out of the recorded 16 Dec fixture; they are never compared with the clock.
     const m = DEC16_LINE.filter((r) => r.who === "M" && r.at >= "2026-12-16T17:30:40Z" && r.at < "2026-12-16T18:10:00Z");
     expect(m.map((r) => r.event)).toEqual(["left", "check_ended", "attempt", "ci_wait_ended", "check_queued", "check_ended", "left", "attempt", "check_queued"]);
     const at = (i: number) => Date.parse(m[i]!.at);
