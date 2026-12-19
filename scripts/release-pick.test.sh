@@ -13,6 +13,12 @@ mkdir -p "$S/bin" "$S/fake/ci" "$S/fake/img" "$S/fake/noarm" "$S/fake/unsigned"
 # --- fakes ------------------------------------------------------------------------------------------------------------
 cat >"$S/bin/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${FAKE_GH_COUNT:-}" ] && [ "$1 $2" = "release list" ]; then
+  n=0; [ -f "$FAKE_GH_COUNT" ] && n="$(cat "$FAKE_GH_COUNT")"
+  n=$((n + 1)); printf '%s\n' "$n" >"$FAKE_GH_COUNT"
+  if [ -n "${FAKE_GH_403:-}" ]; then echo "gh: HTTP 403: Resource not accessible by integration" >&2; exit 1; fi
+  if [ -n "${FAKE_GH_503:-}" ] && (( n <= FAKE_GH_503 )); then echo "gh: HTTP 503: Service Unavailable" >&2; exit 1; fi
+fi
 case "$1 $2" in
   "release list") cat "$FAKE/releases.json" ;;
   "api repos/acme/boss-man/releases/tags/"*) cat "$FAKE/target" ;;
@@ -27,6 +33,7 @@ cat >"$S/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 [ "$1 $2" = "buildx imagetools" ] && [ "$3" = inspect ] || exit 99
 ref="$4"; fmt="${5:-}"
+if [ -n "${FAKE_DOCKER_503:-}" ]; then echo "ERROR: unexpected status from GET request to https://ghcr.io/v2/x: 503 Service Unavailable" >&2; exit 1; fi
 dig() { echo "sha256:$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
 case "$ref" in
   *@*) d="${ref#*@}" ;;
@@ -88,7 +95,7 @@ reset() {
 }
 # A commit that is fully good: CI passed, both images published.
 good() { touch "$S/fake/ci/$1" "$S/fake/img/boss-man-server_$(tagof "$1")" "$S/fake/img/boss-man-launcher_$(tagof "$1")"; }
-pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 field() { echo "$1" | sed -n "s/^$2=//p"; }
 
@@ -147,8 +154,8 @@ out="$(pick)"
 # 7. The depth limit: only the newest RELEASE_PICK_DEPTH commits are looked at (the walk the gate's `candidates` gives
 # when there is no usable docs record; with one, case 11 shows the walk reaching back to it).
 reset; good "$C2"
-out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
-  PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>/dev/null) )"
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" RELEASE_PICK_DEPTH=1 "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in skip=*) ;; *) fail "depth 1 looks only at the head, got: $out" ;; esac
 
 # 8. BOS-2666 docs rule. The head is green with images but has no recorded docs check: the newest covered commit is released.
@@ -185,7 +192,7 @@ L9="$(c9 "docs checked up to X")"
 echo t >"$G9/packages/shared/test/w.test.ts"; H9="$(c9 "test-only head")"
 git -C "$G9" update-ref refs/remotes/origin/main "$H9"
 reset; echo "$R9" >"$S/fake/target"; for c in "$X9" "$L9" "$H9"; do good "$c"; done
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$X9" ] || fail "release #8's shape: the weekly pick should release the checked commit X, got: $out ($(cat "$S/err"))"
 
@@ -195,7 +202,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 mkdir -p "$G9/.github/workflows"; echo "on: push" >"$G9/.github/workflows/release.yml"; W10="$(c9 "workflow change")"
 git -C "$G9" update-ref refs/remotes/origin/main "$W10"
 good "$W10"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "a checked commit older than a workflow change must be refused, got: $out" ;; esac
 [ -z "$(field "$out" sha)" ] || fail "a commit older than a workflow change must never be picked"
@@ -209,7 +216,7 @@ for sha in "$@"; do echo "${sha:0:12}: images missing (no boss-man-server image)
 exit 0
 EOF
 chmod +x "$S/bin/fake-candidate-10b"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_CANDIDATE_SH="$S/bin/fake-candidate-10b" \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_CANDIDATE_SH="$S/bin/fake-candidate-10b" \
   GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme PUBLISH_IMAGES="boss-man-server boss-man-launcher" \
   "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*"workflow files changed after it"*) ;; *) fail "the workflow-change cause must lead even with a probe reason, got: $out" ;; esac
@@ -219,7 +226,7 @@ printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n-
 L10="$(c9 "docs checked up to the workflow change")"
 git -C "$G9" update-ref refs/remotes/origin/main "$L10"
 good "$L10"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$L10" ] || fail "with a check recorded after the workflow change, the newest covered commit is picked, got: $out ($(cat "$S/err"))"
 
@@ -228,7 +235,7 @@ out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_
 # it looked only at the newest 30 and refused.
 for i in $(seq 1 35); do echo "code $i" >"$G9/apps/server/src/a.ts"; good "$(c9 "code merge $i after the check")"; done
 git -C "$G9" update-ref refs/remotes/origin/main "$(git -C "$G9" rev-parse HEAD)"
-out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+out="$( (cd "$G9" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 [ "$(field "$out" sha)" = "$L10" ] || fail "a check 36 merges back must still be picked, got: $out ($(tail -n 3 "$S/err"))"
 
@@ -333,11 +340,35 @@ exit 0
 EOF
 chmod +x "$S/bin/fake-candidate"
 reset; good "$C4"; touch "$S/fake/uncovered/$C4"
-out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" \
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" \
   RELEASE_CANDIDATE_SH="$S/bin/fake-candidate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
   PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )"
 case "$out" in refuse=*) ;; *) fail "run #11's shape should be a refusal, got: $out" ;; esac
 echo "$out" | grep -q "no commit has a recorded docs check" && fail "the refusal must not hide the real reason: $out"
 echo "$out" | grep -q "no green CI run" || fail "the refusal should name a real reason (no green CI run): $out"
+
+# 14. BOS-4141: transient 503 on GitHub is retried; a 403 refusal fails at once; a persistent registry 503 fails loudly
+# rather than silently skipping a good commit.
+reset; good "$C4"
+rm -f "$S/gh.count"
+out="$( (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_503=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err") )" \
+  || fail "a transient 503 on gh release list should be retried: $(cat "$S/err")"
+[ "$(field "$out" sha)" = "$C4" ] || fail "pick after 503 retry should pick $C4, got: $out"
+[ "$(cat "$S/gh.count")" = 2 ] || fail "expected 2 gh release list calls after one 503, got $(cat "$S/gh.count")"
+rm -f "$S/gh.count"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_GH_COUNT="$S/gh.count" FAKE_GH_403=1 RETRY_PAUSE=0 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "a 403 refusal on gh release list must fail"
+fi
+[ "$(cat "$S/gh.count")" = 1 ] || fail "a 403 refusal must not be retried, got $(cat "$S/gh.count") calls"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_DOCKER_503=1 RETRY_PAUSE=0 RETRY_TRIES=2 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "a persistent registry 503 must fail loudly, not skip"
+fi
+grep -q "the registry kept failing" "$S/err" || fail "persistent registry 503 must explain the outage: $(cat "$S/err")"
 
 echo "release-pick.test.sh: ok"
