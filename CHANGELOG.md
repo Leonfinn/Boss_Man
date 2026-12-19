@@ -106,6 +106,14 @@ Release step: adding to this file is part of every release (Release Manager, on 
    main, which is where the label gate reads it (since BOS-4112). You still do nothing by hand after the release: this is
    the one place the label is remembered.
 
+9. Re-check the public known issues page, apps/site/src/guides/known-issues.md, on every Monday docs-vs-code check (step 7)
+   and before any release. Compare each entry with today's code and the internal list, rewrite or drop any that changed, and
+   update the "checked: YYYY-MM-DD" line in its front matter to the day you checked, keeping the "Checked against Boss Man's
+   code on <date>" sentence in the page in step with it. The release docs gate (scripts/release-docs-gate.sh, rule 4)
+   refuses a release when the page is missing, has no valid checked date, or was last checked before the previous release's
+   commit date, so a stale list stops the weekly run instead of reaching the website. Publishing it is step 5, as with the
+   rest of the site.
+
 Check before committing: pnpm --filter @boss-man/site build (it stops on a heading that is not a date, or one out of order).
 Remember to put an empty line after any line you add outside this comment, so the comment's own closing marker still closes it.
 -->

@@ -20,6 +20,10 @@ pnpm --filter @boss-man/site test
 
 After a successful deploy, the publish step runs `node apps/site/scripts/indexnow.mjs --previous <old sitemap>` (before the deploy, `--fetch-previous <file>` saves the live sitemap). It sends only changed pages to IndexNow, retries once, runs the shell command in `INDEXNOW_ON_FAILURE` after a second failure, and always exits 0 so a publish never fails because of it. That command (the publish step supplies it) prints one `RAISE-CEO-TICKET:` line; the publishing agent, whose run the publish happens in, reads it and reports the failure with `create_ticket`. Google reads changes from the sitemap.
 
+## Known issues page
+
+`src/guides/known-issues.md` builds the public `/known-issues` page, linked from the footer on every page and from the install guide. Its first paragraph says when the list was last checked against the code, and its front matter carries the same day as `checked: YYYY-MM-DD` (the build refuses a missing or invalid date). Re-check the list on every Monday docs-vs-code check and before any release: the release docs gate (`scripts/release-docs-gate.sh`, rule 4) refuses a release whose checked date is older than the previous release's commit date. The step is in the release steps comment at the top of `CHANGELOG.md`.
+
 ## Publishing
 
 `scripts/publish-site.sh` is the one publish step (every release ends with it, see the comment at the top of `CHANGELOG.md`). It builds the site from the commit checked out, saves the live sitemap, deploys to Cloudflare Pages, then sends the IndexNow notice — in that order. The notice is best-effort: it never fails the publish. Settings come from the environment, so it works on any host and any Cloudflare account:

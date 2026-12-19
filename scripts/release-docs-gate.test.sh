@@ -39,6 +39,16 @@ echo "Install guide." >"$G/docs/01-install.md"
 echo "Welcome." >"$G/apps/site/src/index.html"
 echo '{"name":"x","description":"A tool","version":"1.0.0-alpha.1"}' >"$G/package.json"
 echo "code 1" >"$G/apps/server/src/a.ts"
+mkdir -p "$G/apps/site/src/guides"
+known_issues() { # $1 = checked date (or empty), $2 = full file text when given
+  if [ -n "${2:-}" ]; then printf '%s' "$2" >"$G/apps/site/src/guides/known-issues.md"; return; fi
+  {
+    printf -- '---\ntitle: Known issues\npath: /known-issues\n'
+    [ -z "${1:-}" ] || printf 'checked: %s\n' "$1"
+    printf -- '---\n\nChecked against Boss Man'\''s code.\n'
+  } >"$G/apps/site/src/guides/known-issues.md"
+}
+known_issues "$(date -u +%F)"
 changelog "" ""
 PREV="$(commit "release 2: the last release")"
 echo "$PREV" >"$S/fake/target"
@@ -237,5 +247,46 @@ out="$(cd "$G" && RELEASE_DOCS_RECORD_REF=refs/remotes/origin/nothing "$GATE" co
   && fail "with no record ref, X2's own tree has no line for X2 and must not be covered"
 echo "$out" | grep -q "docs were last checked up to ${CODE:0:12}" || fail "the fallback reads X2's own line (checked up to CODE): $out"
 git -C "$G" update-ref -d refs/remotes/origin/main
+
+# --- 10. the public known issues list (rule 4) -----------------------------------------------------------------------
+echo "Status: beta." >"$G/README.md"
+# A list checked before the previous release is refused, naming both dates and what to do.
+known_issues "2020-01-01"
+KI_STALE="$(commit "known issues last checked long ago")"
+changelog "$KI_STALE" "- A new thing you will notice."
+STALE_KI="$(commit "docs checked on a stale known issues list")"
+out="$(run 0.1.0-beta.3 "$STALE_KI" "$PREV")" && fail "a known issues list older than the previous release must fail: $out"
+echo "$out" | tail -n 1 | grep -q "known issues list is older than the previous release (2020-01-01 before " || fail "the one-line reason should name both dates: $out"
+echo "$out" | grep -q "re-check every entry, update \"checked:\" in apps/site/src/guides/known-issues.md" || fail "the refusal should say what to do: $out"
+# Checked on the previous release's commit date is not older than it, so it passes.
+PREV_DATE="$(git -C "$G" show -s --format=%cs "$PREV")"
+known_issues "$PREV_DATE"
+KI_FRESH="$(commit "known issues re-checked on the previous release date")"
+changelog "$KI_FRESH" "- A new thing you will notice."
+FRESH_KI="$(commit "docs checked on a fresh known issues list")"
+out="$(run 0.1.0-beta.3 "$FRESH_KI" "$PREV")" || fail "a known issues list checked on the previous release date should pass: $out"
+echo "$out" | grep -q "ok for 0.1.0-beta.3 (beta)" || fail "pass line: $out"
+# A first release has no previous release to compare with, but the page still needs a valid checked date.
+out="$(run 0.1.0-beta.1 "$FRESH_KI" "")" || fail "a first release with a valid known issues date should pass: $out"
+# Missing or impossible dates are refused even on a first release.
+known_issues ""
+KI_NODATE="$(commit "known issues with no checked date")"
+changelog "$KI_NODATE" "- A new thing you will notice."
+NODATE_KI="$(commit "docs checked with no known issues date")"
+out="$(run 0.1.0-beta.3 "$NODATE_KI" "$PREV")" && fail "a known issues page with no checked date must fail: $out"
+echo "$out" | grep -q 'has no "checked: YYYY-MM-DD" line in its front matter' || fail "should say the checked date line is missing: $out"
+known_issues "2026-02-30"
+KI_BADDATE="$(commit "known issues with an impossible checked date")"
+changelog "$KI_BADDATE" "- A new thing you will notice."
+BADDATE_KI="$(commit "docs checked with an impossible known issues date")"
+out="$(run 0.1.0-beta.3 "$BADDATE_KI" "$PREV")" && fail "a known issues page with an impossible checked date must fail: $out"
+echo "$out" | grep -q 'which is not a real date' || fail "should say the checked date is not a real date: $out"
+rm "$G/apps/site/src/guides/known-issues.md"
+KI_MISSING="$(commit "known issues page deleted")"
+changelog "$KI_MISSING" "- A new thing you will notice."
+MISSING_KI="$(commit "docs checked with no known issues page")"
+out="$(run 0.1.0-beta.3 "$MISSING_KI" "$PREV")" && fail "a release with no known issues page must fail: $out"
+echo "$out" | grep -q 'apps/site/src/guides/known-issues.md is missing' || fail "should say the known issues page is missing: $out"
+known_issues "$(date -u +%F)"
 
 echo "release-docs-gate.test.sh: ok"
