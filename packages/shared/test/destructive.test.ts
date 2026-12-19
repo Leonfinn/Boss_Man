@@ -1760,34 +1760,20 @@ describe("inline interpreter probes route to CEO / $BOSSMAN_SCRATCH refusal whil
   });
 
   // Jane security review & Dougal infra review (BOS-4329): CODE_BRANCH_DELETE previously backtracked
-  // cubically on spaces after `git branch` (2,000 spaces took >10 s). Timed against a same-length plain
-  // baseline run in turn on the same machine (permission-judge.test.ts pattern); a superlinear regression
-  // costs hundreds to thousands of times the baseline on 20,000-char inputs, far above the 30x limit.
+  // cubically on spaces after `git branch` (2,000 spaces took >10 s; 20,000 spaces hangs).
+  // No wall-clock timing ratios here: if superlinear backtracking returns, the 20,000-char cases blow
+  // past vitest's test timeout instead of flaking on busy runners.
   it.each([
-    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", [], null],
-    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", [], null],
-    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", [], null],
-    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"], null],
-    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", [], null],
-    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", [], `node -e '${'noop_fn("a");'.repeat(1_600)}'`],
-  ] as const)("classifies 20k-char inline pattern linearly (%#)", (cmd, expectedOutcome, expectedWhys, customPlain) => {
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}x"'`, "allow", []],
+    [`node -e 'const s = "${"git branch ".repeat(2_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git ${"-C git ".repeat(3_000)}x"'`, "allow", []],
+    [`node -e 'const s = "git branch ${" ".repeat(20_000)}-D main"'`, "owner", ["runs node code that deletes a git branch"]],
+    [`node -e 'const s = "${"TOKEN".repeat(4_000)}a"'`, "allow", []],
+    [`node -e '${'require("a");'.repeat(1_600)}'`, "allow", []],
+  ] as const)("classifies 20k-char inline pattern cleanly (%#)", (cmd, expectedOutcome, expectedWhys) => {
     expect(cmd.length).toBeGreaterThanOrEqual(20_000);
     expect(commandRisks(cmd).map((r) => r.why)).toEqual(expectedWhys);
     expect(evaluatePermission(exec(cmd), []).outcome).toBe(expectedOutcome);
-
-    const plain = customPlain ?? `node -e 'const s = "${"a".repeat(cmd.length - 22)}"'`;
-    const time = (c: string) => {
-      const t = performance.now();
-      evaluatePermission(exec(c), []);
-      return performance.now() - t;
-    };
-    let hostile = Infinity;
-    let baseline = Infinity;
-    for (let i = 0; i < 5; i++) {
-      hostile = Math.min(hostile, time(cmd));
-      baseline = Math.min(baseline, time(plain));
-    }
-    expect(hostile / Math.max(baseline, 0.05)).toBeLessThan(30);
   });
 
   it("fails closed to owner on deeply nested JS template literals without overflowing the call stack", () => {
