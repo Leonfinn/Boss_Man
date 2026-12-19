@@ -541,10 +541,11 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.update(tickets).set({ mergeCommit: m.commit, ...(checkedSha ? { checkedCommit: checkedSha } : {}) }).where(eq(tickets.id, ticketId));
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
-  // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the BOS-1749 sweep, the minute sweep
-  // and the merge gate together, at most once every 10 minutes) removes it; before, each merged ticket deleted its own at
-  // once, so five merges cost five separate delete requests (and the branch was gone for any rebuild). The pass is asked for
-  // now, so it runs as soon as its window opens. Best effort: the minute sweep runs it too. Its deletes are recorded by
+  // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the merge gate asks, the minute sweep
+  // runs a queued pass, the 30-minute idle sweep covers leftovers, at most once every 10 minutes) removes it; before, each
+  // merged ticket deleted its own at once, so five merges cost five separate delete requests (and the branch was gone for
+  // any rebuild). The pass is asked for now, so it runs as soon as its window opens (or is queued for the next minute sweep
+  // once the window does). Its deletes are recorded by
   // git-hosts.deleteCiBranch (BOS-4245) from the project's target config. BOS-4325: when "Wait for GitHub CI before merging"
   // (or the project's GitHub CI setting) is off, no delete pass is asked for here.
   if (m.status === "merged" && ciParts.hasPushedCi() && (await ciParts.ciWantedNow(false))) void this.ciBranchPass()?.catch(() => undefined);

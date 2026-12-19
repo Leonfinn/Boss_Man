@@ -671,12 +671,15 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     seen.add(key);
     out.repos++;
     try {
-      for (const b of await deps.gitHosts.ciBranches(target.cfg, target.token)) {
+      for (const b of await deps.gitHosts.ciBranchRefs(target.cfg, target.token)) {
+        if (ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
         const id = ciBranchTicket(b.branch);
-        // The ticket is read before the age, so a leftover branch whose commit is far older than the 6-hour rule is still
-        // kept for a ticket that is open (a branch is force-moved on every push, so its commit is normally recent anyway).
-        const keep = id ? await ciBranchKeeps(db, id, landings) : false;
-        if (keep || Date.now() - b.committedAt < maxAgeMs || ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
+        const state = id ? await ciBranchState(db, id, landings) : "unknown";
+        // BOS-4242: a known open (or running) ticket keeps its branch; a known merged/done ticket loses it in this pass
+        // whatever the commit age. BOS-1749's 6-hour rule applies only to a branch whose ticket is gone from the table or
+        // whose name is not a ticket id, and only those branches cost the extra commit-date read.
+        if (state === "keep") continue;
+        if (state === "unknown" && Date.now() - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha)) < maxAgeMs) continue;
         if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch)) out.deleted.push(b.branch);
         else out.failed++;
       }
@@ -688,45 +691,62 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
 }
 
 /**
- * BOS-4242: is the ticket still open and unmerged, or is its merge running (or did the server start one and lose it)? A
- * merged ticket, including one in `watching` for its after-merge checks, no longer keeps its branch.
+ * BOS-4242: a ticket's branch state for the sweep. `keep`: the ticket is open and unmerged, or its merge is running (or the
+ * server started one and lost it); `delete`: the ticket exists and has merged or closed, including one still `watching` its
+ * after-merge checks; `unknown`: there is no such ticket, so BOS-1749's 6-hour age rule decides.
  */
-async function ciBranchKeeps(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<boolean> {
+async function ciBranchState(db: ReviewCtx["db"], ticketId: string, landings: ReviewCtx["landings"]): Promise<"keep" | "delete" | "unknown"> {
   const [row] = await db.select({ state: tickets.systemState, mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-  if (!row) return false;
-  if (landings.get(ticketId)?.state === "running") return true;
-  return row.mergeCommit === null && row.state !== "done";
+  if (!row) return "unknown";
+  if (landings.get(ticketId)?.state === "running") return "keep";
+  return row.mergeCommit === null && row.state !== "done" ? "keep" : "delete";
 }
 
 /** BOS-4242: the longest the gate's CI branches may wait between delete passes; a merge or a push can only bring the next pass forward, never run one of its own. */
 export const CI_BRANCH_BATCH_MS = 10 * 60_000;
 
+export type CiBranchPassResult = { deletes: number; failed: number };
+
 /**
- * BOS-4242: the one delete pass for the gate's bossman-ci/* branches, at most once every CI_BRANCH_BATCH_MS. The merge gate
- * calls `run()` after a merge to bring the pass forward, but a second call inside the window does nothing (null), so five
- * merges in ten minutes cause one pass and one delete per branch. The minute sweep also calls it, so a pass cut off by a
- * restart is picked up; any error is that step's to log and back off. `everyMs` and the clock are tests'.
+ * BOS-4242: the one delete pass for the gate's bossman-ci/* branches, at most once every CI_BRANCH_BATCH_MS. Three callers
+ * share one throttle and one clock:
+ * - `ask()` is the merge gate after a merge: it brings the pass forward, and if the window is closed (or a pass is running)
+ *   it queues the pass for `pending()` instead of dropping it.
+ * - `pending()` is the minute sweep: it runs only a queued pass, so idle minutes make no GitHub request.
+ * - `idle()` is the BOS-1749 leftover sweep (first at 5 minutes, then every 30): it runs when the window is open and never queues.
+ * `everyMs` and the clock are tests'.
  */
 export function ciBranchBatcher(o: { everyMs?: number; now?: () => number } = {}) {
   const everyMs = o.everyMs ?? CI_BRANCH_BATCH_MS;
   const now = o.now ?? Date.now;
   // shortcut: in-process throttle; lost on restart, harmless because a fresh process runs one pass at once and the sweep is idempotent.
   let last = -Infinity;
-  let busy: Promise<{ deletes: number }> | null = null;
+  let busy: Promise<CiBranchPassResult> | null = null;
+  let pending = false;
+  const start = (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => {
+    if (busy) return null;
+    if (now() - last < everyMs) return null;
+    last = now();
+    pending = false;
+    const p = sweep()
+      .then((r) => ({ deletes: r.deleted.length, failed: r.failed }))
+      .finally(() => {
+        busy = null;
+      });
+    busy = p;
+    return p;
+  };
   return {
-    /** Null when a pass ran inside the window (or one is still running); otherwise what that one pass did, from `sweep`. */
-    run: (sweep: () => Promise<{ deleted: string[] }>): Promise<{ deletes: number }> | null => {
-      if (busy) return null;
-      if (now() - last < everyMs) return null;
-      last = now();
-      const p = sweep()
-        .then((r) => ({ deletes: r.deleted.length }))
-        .finally(() => {
-          busy = null;
-        });
-      busy = p;
-      return p;
+    /** A merge asks: run now if the window is open, else queue the pass for `pending()`; null when nothing ran now. */
+    ask: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => {
+      const pass = start(sweep);
+      if (!pass) pending = true;
+      return pass;
     },
+    /** The minute sweep: run a queued pass once the window opens; null when none is queued, one is running or still throttled. */
+    pending: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => (pending ? start(sweep) : null),
+    /** The idle BOS-1749 sweep: run if the window is open, never queue. */
+    idle: (sweep: () => Promise<{ deleted: string[]; failed: number }>): Promise<CiBranchPassResult> | null => start(sweep),
   };
 }
 

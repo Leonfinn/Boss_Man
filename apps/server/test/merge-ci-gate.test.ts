@@ -269,42 +269,65 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect((await c.review.sweepCiBranches()).deleted).toEqual([]);
   });
 
-  it("BOS-4242: five merged tickets leave five old branches that one delete pass removes, in one request each, never five passes", async () => {
+  it("BOS-4242: freshly merged tickets lose their branches in one pass regardless of age, open-ticket branches are kept and cost no commit read", async () => {
     const c = (ctx = await setup());
     const now = Date.now();
-    // Five tickets, each merged (done), each with a branch older than 6 hours: the shape a day of merges leaves behind.
+    // Five tickets, each merged (done), each with a branch committed a minute ago: freshly merged, so the old 6-hour age rule
+    // must not save them.
     const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
     const ids: string[] = [];
     for (let i = 0; i < 5; i++) {
       const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 100 + i, systemState: "done" } as never).returning();
       ids.push(t!.id);
-      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, now - 8 * 3_600_000);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, now - 60_000);
     }
-    // BOS-4242: a merged ticket still in Watching (after-merge checks) does not keep its branch either.
+    // BOS-4242: a merged ticket still in Watching (after-merge checks) does not keep its branch either, however fresh.
     const [watching] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged, watching", number: 200, systemState: "watching", mergeCommit: "a".repeat(40) } as never).returning();
-    c.gh.state.ciBranches.set(`bossman-ci/${watching!.id}`, now - 8 * 3_600_000);
-    // One branch of a ticket still open is kept (its ticket hasn't merged); one gone from the table is deleted.
+    c.gh.state.ciBranches.set(`bossman-ci/${watching!.id}`, now - 60_000);
+    // One branch of a ticket still open is kept even when old (its ticket hasn't merged).
     c.gh.state.ciBranches.set(`bossman-ci/${c.ticket.id}`, now - 8 * 3_600_000);
-    c.gh.state.ciBranches.set("bossman-ci/00000000-0000-4000-8000-000000000000", now - 8 * 3_600_000);
+    // A gone ticket's old branch is deleted; a gone ticket's recent branch and a recent non-ticket name stay under BOS-1749's
+    // 6-hour rule.
+    const goneOld = "00000000-0000-4000-8000-000000000000";
+    const goneRecent = "00000000-0000-4000-8000-000000000001";
+    c.gh.state.ciBranches.set(`bossman-ci/${goneOld}`, now - 8 * 3_600_000);
+    c.gh.state.ciBranches.set(`bossman-ci/${goneRecent}`, now - 30 * 60_000);
+    c.gh.state.ciBranches.set("bossman-ci/recent-no-ticket", now - 30 * 60_000);
     const deletes = () => c.gh.state.ciBranches.size;
     const before = deletes();
-    const batch = ciBranchBatcher({ everyMs: 10 * 60_000, now: () => now });
-    // Five merges in the ten minutes each ask for a pass: the first runs it, the other four are inside the window and do nothing.
-    const first = batch.run(() => c.review.sweepCiBranches());
-    const more = [batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches()), batch.run(() => c.review.sweepCiBranches())];
+    c.gh.calls.length = 0;
+    let clock = now;
+    const batch = ciBranchBatcher({ everyMs: 10 * 60_000, now: () => clock });
+    // Five merges in the ten minutes each ask for a pass: the first runs it, the other four are inside the window and queue
+    // one pending pass instead of dropping it.
+    const first = batch.ask(() => c.review.sweepCiBranches());
+    const more = [batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches()), batch.ask(() => c.review.sweepCiBranches())];
     expect(more.every((p) => p === null)).toBe(true);
-    // Five merged branches, the watching merged ticket's branch and the one whose ticket is gone, in one pass.
-    expect(await first).toEqual({ deletes: 7 });
+    // Five merged branches, the watching merged ticket's branch and the gone ticket's old branch, in one pass.
+    expect(await first).toEqual({ deletes: 7, failed: 0 });
     expect(before - deletes()).toBe(7);
-    // The open ticket's branch stays; every merged ticket's is gone.
-    expect([...c.gh.state.ciBranches.keys()]).toEqual([`bossman-ci/${c.ticket.id}`]);
+    // The open ticket's branch and the two recent unknowns stay; every merged ticket's is gone.
+    expect([...c.gh.state.ciBranches.keys()].sort()).toEqual([`bossman-ci/${c.ticket.id}`, `bossman-ci/${goneRecent}`, "bossman-ci/recent-no-ticket"].sort());
     expect(ids.every((id) => !c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
     expect(c.gh.state.ciBranches.has(`bossman-ci/${watching!.id}`)).toBe(false);
-    // Still inside the window: nothing at all.
-    expect(batch.run(() => c.review.sweepCiBranches())).toBeNull();
-    // Ten minutes later: a fresh pass, which finds nothing left.
-    const later = ciBranchBatcher({ everyMs: 10 * 60_000, now: () => now + 10 * 60_000 });
-    expect(await later.run(() => c.review.sweepCiBranches())).toEqual({ deletes: 0 });
+    // API calls: only the three branches whose ticket is unknown/non-UUID needed a commit-date read; known open/merged
+    // branches cost none.
+    const readShas = c.gh.calls.filter((u) => /\/git\/commits\//.test(u)).map((u) => u.split("/git/commits/")[1]!);
+    expect(readShas.sort()).toEqual([fakeSha(`bossman-ci/${goneOld}`), fakeSha(`bossman-ci/${goneRecent}`), fakeSha("bossman-ci/recent-no-ticket")].sort());
+    // Inside the window the minute sweep's pending pass and the idle sweep both wait; the queued pass survives and runs as
+    // soon as the same batcher's clock reaches ten minutes, then finds nothing left.
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+    expect(batch.idle(() => c.review.sweepCiBranches())).toBeNull();
+    clock = now + 10 * 60_000;
+    const queued = batch.pending(() => c.review.sweepCiBranches());
+    expect(queued).not.toBeNull();
+    expect(await queued).toEqual({ deletes: 0, failed: 0 });
+    // The queue is consumed: another minute tick does not hit GitHub again.
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+    // Ten minutes later the idle sweep (30-minute leftover schedule) runs when its window is open and never queues one.
+    clock += 10 * 60_000;
+    expect(await batch.idle(() => c.review.sweepCiBranches())).toEqual({ deletes: 0, failed: 0 });
+    expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
   });
 });
 
@@ -1238,7 +1261,7 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
       describe("one CI branch, pushed over, for the ticket's life (BOS-4242)", () => {
         const MERGE3 = "6".repeat(40);
         const TREE3 = "7".repeat(40);
-        it("three pushes in a row (main moved twice) never delete the branch: two publishes over it, then one merge", async () => {
+        it("main moved twice while the check waited: the queued job takes the newest merge, so only the newest commit is pushed, with no delete", async () => {
           let prepares = 0;
           const c = (ctx = await setup({
             features: REFRESH,
@@ -1276,6 +1299,32 @@ describe("merge gate waits for GitHub CI (BOS-1070)", () => {
           // BOS-4242: the branch from this attempt is not deleted; the fix's next attempt pushes over it.
           expect(c.merges()).toEqual(["prepare", "publish"]);
           expect(c.gh.calls.filter((u) => u.includes("DELETE"))).toEqual([]);
+        });
+
+        it("three consecutive pushes (two red CIs, then green) publish over the same branch with no unpublish or DELETE between", async () => {
+          const c = (ctx = await setup({ queue: true }));
+          let reads = 0;
+          c.gh.state.ci = (sha) => {
+            if (sha !== MERGE) return green();
+            reads++;
+            return reads < 3 ? { runs: [run("completed", "startup_failure", [])] } : green();
+          };
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const res = (await approveAndWait(c.req, c.ticket.id)).json();
+            if (attempt < 2) {
+              expect(res).toMatchObject({ outcome: "verify_failed" });
+              await c.db.update(tickets).set({ systemState: "review" }).where(eq(tickets.id, c.ticket.id));
+            } else {
+              expect(res).toMatchObject({ outcome: "merged" });
+            }
+          }
+          const phases = c.merges().filter((p) => p !== "prepare");
+          // Three publishes in a row over the one branch, then the finish; nothing deletes it between pushes.
+          expect(phases).toEqual(["publish", "publish", "publish", "finish"]);
+          expect(phases).not.toContain("unpublish");
+          expect(c.gh.calls.filter((u) => /DELETE/.test(u))).toEqual([]);
+          const publishes = c.sent.filter((m): m is Extract<RunnerCommand, { type: "workspace.merge" }> => m.type === "workspace.merge" && m.phase === "publish");
+          expect(publishes.map((p) => p.ticketId)).toEqual([c.ticket.id, c.ticket.id, c.ticket.id]);
         });
       });
 

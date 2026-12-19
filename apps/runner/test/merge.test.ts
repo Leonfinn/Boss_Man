@@ -234,6 +234,27 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     expect(() => git(repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${ciBranch}`)).toThrow();
   });
 
+  it("BOS-4242: three publishes push over one bossman-ci branch, created once and updated twice, with no delete between", async () => {
+    const o = origin();
+    withWorkflow(o);
+    git(o.url, "config", "core.logAllRefUpdates", "always");
+    const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
+    const commits: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      if (i) o.pushChange("other.txt", `other ${i}\n`);
+      const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
+      expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
+      expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
+      commits.push(prep.commit);
+    }
+    expect(new Set(commits).size).toBe(3);
+    expect(git(o.url, "for-each-ref", "--format=%(refname)", "refs/heads/bossman-ci/").trim().split("\n")).toEqual([`refs/heads/${ciBranch}`]);
+    // The ref's reflog has all three pushes: the branch existed from the first and was force-updated in place twice, never deleted and recreated.
+    const log = git(o.url, "reflog", "show", "--format=%gs", `refs/heads/${ciBranch}`).trim().split("\n");
+    expect(log).toHaveLength(3);
+    expect(log.every((line) => /push/i.test(line) && !/delete/i.test(line))).toBe(true);
+  });
+
   it("with mainWorkflows pushes the branch's code under main's workflow files, never the branch's own (BOS-2300)", async () => {
     const o = origin();
     withWorkflow(o);

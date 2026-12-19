@@ -598,10 +598,11 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
     },
 
     /**
-     * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host with the time of the commit each points at, newest
-     * first. GitHub only: other hosts get an empty list. Reads at most 5 pages of 100 refs.
+     * BOS-1749: the merge gate's CI branches (bossman-ci/*) on the host: names and commit shas only. GitHub only: other hosts
+     * get an empty list. Reads at most 5 pages of 100 refs. BOS-4242: commit dates are a separate read, asked only for
+     * branches that need the 6-hour age rule, so open tickets' branches cost no extra GitHub call.
      */
-    async ciBranches(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string; committedAt: number }>> {
+    async ciBranchRefs(cfg: GitHostConfig, token: string): Promise<Array<{ branch: string; sha: string }>> {
       if (cfg.kind !== "github") return [];
       const refs: Array<{ branch: string; sha: string }> = [];
       for (let page = 1; page <= 5; page++) {
@@ -614,14 +615,15 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
         }
         if (res.json.length < 100) break;
       }
-      const out: Array<{ branch: string; sha: string; committedAt: number }> = [];
-      for (const r of refs) {
-        const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(r.sha)}`, undefined, { okStatuses: [404] });
-        const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
-        // Unreadable commit: treated as old (0), so a branch whose commit can't be read is still cleared.
-        out.push({ ...r, committedAt: Number.isFinite(when) ? when : 0 });
-      }
-      return out.sort((a, b) => b.committedAt - a.committedAt);
+      return refs;
+    },
+
+    /** BOS-1749/BOS-4242: the commit time of one CI branch's commit; unreadable counts as old (0), so it is still cleared. */
+    async ciBranchCommittedAt(cfg: GitHostConfig, token: string, sha: string): Promise<number> {
+      if (cfg.kind !== "github") return 0;
+      const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(sha)}`, undefined, { okStatuses: [404] });
+      const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
+      return Number.isFinite(when) ? when : 0;
     },
 
     /** BOS-1749: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. */

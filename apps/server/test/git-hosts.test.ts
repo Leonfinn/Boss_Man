@@ -680,14 +680,18 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
       if (u.includes("/git/commits/")) return json(404, {});
       return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
-  it("lists them with the commit time, an unreadable commit counting as old", async () => {
+  it("lists their refs, and reads a commit date only when asked, an unreadable commit counting as old", async () => {
     calls.length = 0;
-    const list = await gitHostService({ fetch: fake() }).ciBranches(cfg("github"), "t");
+    const h = gitHostService({ fetch: fake() });
+    const list = await h.ciBranchRefs(cfg("github"), "t");
     expect(list).toEqual([
-      { branch: "bossman-ci/t1", sha: "a".repeat(40), committedAt: Date.parse("2026-11-17T01:00:00Z") },
-      { branch: "bossman-ci/t2", sha: "b".repeat(40), committedAt: 0 },
+      { branch: "bossman-ci/t1", sha: "a".repeat(40) },
+      { branch: "bossman-ci/t2", sha: "b".repeat(40) },
     ]);
     expect(calls[0]!.url).toContain("/git/matching-refs/heads/bossman-ci/");
+    expect(calls.filter((c) => c.url.includes("/git/commits/"))).toEqual([]);
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).toBe(Date.parse("2026-11-17T01:00:00Z"));
+    expect(await h.ciBranchCommittedAt(cfg("github"), "t", "b".repeat(40))).toBe(0);
   });
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;

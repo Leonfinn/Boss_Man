@@ -1090,9 +1090,9 @@ export async function buildApp(opts: AppOptions) {
     // The merge line jam alert (BOS-766) reads the same view the Merge queue screen does; `mergeQueue` is
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
-    // BOS-4242: the gate's bossman-ci/* branches are deleted in one throttled pass (once every 10 minutes); `review` is built
-    // above, so this resolves it per pass, and a pass already asked for by a merge is not repeated.
-    ciBranchSweep: () => review.ciBranchPass() ?? Promise.resolve({ deletes: 0 }),
+    // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
+    // call. The 5/30-minute idle timers below are the BOS-1749 leftover sweep.
+    ciBranchSweep: () => review.ciBranchPending() ?? Promise.resolve(undefined),
     checkHold: async () => {
       await checkHold?.sweepProgress().catch(() => undefined); // BOS-2114
       return checkHold?.sweep();
@@ -1459,6 +1459,7 @@ export async function buildApp(opts: AppOptions) {
     onLive: (ticketId) => feedback.syncFeaturesOf([ticketId]),
     recordGithubCall: (event) => githubCalls.record(event),
     githubRateLimit,
+    log: (m) => app.log.warn(m),
   });
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
   // The main-CI watcher (BOS-1072): a ticket for each distinct failing step of GitHub CI on main.
@@ -1800,10 +1801,11 @@ export async function buildApp(opts: AppOptions) {
   const stopReleaseWatch = releaseWatch.start();
   app.addHook("onClose", async () => stopReleaseWatch());
   // BOS-1749: bossman-ci/* branches the gate's own cleanup missed (a restart mid-check, a refused delete) are deleted from GitHub.
-  // BOS-4242: through the one throttled delete pass, so the minute sweep can run it and a merge can bring it forward, never
-  // more than once in 10 minutes. First pass 5 minutes after start (so old leftovers go without anyone asking); branches under
-  // 6 hours old, and branches of tickets still open, stay.
-  const sweepCi = () => void review.ciBranchPass()?.catch(() => undefined);
+  // BOS-4242: through the one throttled pass, so a merge can bring it forward and a queued pass runs on the minute sweep, never
+  // more than once in 10 minutes. This idle timer stays the 30-minute leftover schedule: first 5 minutes after start (so old
+  // leftovers go without anyone asking), then every 30 minutes; branches under 6 hours old with no ticket, and branches of
+  // tickets still open, stay.
+  const sweepCi = () => void review.ciBranchIdle()?.catch(() => undefined);
   const ciSweepFirst = setTimeout(sweepCi, 5 * 60_000);
   const ciSweepEvery = setInterval(sweepCi, 30 * 60_000);
   ciSweepFirst.unref();
