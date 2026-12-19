@@ -222,7 +222,7 @@ done
 # per setup-buildx.
 for wf in publish.yml release.yml; do
   grep -q 'use-docker-mirror.sh' ".github/workflows/$wf" || continue
-  buildx=$(grep -c 'uses: docker/setup-buildx-action@v3' ".github/workflows/$wf")
+  buildx=$(grep -c 'uses: docker/setup-buildx-action@v[0-9]' ".github/workflows/$wf")
   daemon=$(grep -c 'use-docker-mirror.sh' ".github/workflows/$wf")
   inline=$(grep -c 'mirrors = \["mirror.gcr.io"\]' ".github/workflows/$wf")
   if [ "$buildx" != "$daemon" ] || [ "$buildx" != "$inline" ]; then
