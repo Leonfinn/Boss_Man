@@ -1091,8 +1091,12 @@ export async function buildApp(opts: AppOptions) {
     // built below, so this resolves it per pass.
     mergeJam: () => mergeJam.run(),
     // BOS-4242: only a delete pass a merge queued is run here, once its 10-minute window opens; idle minutes make no GitHub
-    // call. The 5/30-minute idle timers below are the BOS-1749 leftover sweep.
-    ciBranchSweep: () => review.ciBranchPending() ?? Promise.resolve(undefined),
+    // call. The pass is started without awaiting it (as the idle timer below does), so a slow or rate-limited GitHub call
+    // cannot hold the minute sweep or a blue/green demotion waiting for background passes to finish.
+    ciBranchSweep: () => {
+      void review.ciBranchPending()?.catch(() => undefined);
+      return Promise.resolve(undefined);
+    },
     checkHold: async () => {
       await checkHold?.sweepProgress().catch(() => undefined); // BOS-2114
       return checkHold?.sweep();

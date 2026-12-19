@@ -91,6 +91,8 @@ function fakeGitHub() {
     ciReadAuth: [] as string[],
     /** BOS-4242: when set, CI branch deletes are refused with this answer (made-up wording). */
     deleteRefusal: null as { status: number; message: string } | null,
+    /** BOS-4242: when set, the CI branch list read waits for this promise (a slow GitHub). */
+    ciBranchesWait: null as Promise<void> | null,
     /** BOS-2082: the workflow's recent green runs (`/actions/workflows/<id>/runs?status=success`) and their jobs. */
     greenRuns: [] as Array<{ id: number; jobs: Job[] }>,
     /** BOS-2301: "cancel this run" requests, and the status GitHub answers them with. */
@@ -123,6 +125,7 @@ function fakeGitHub() {
     // BOS-1749: the CI branches on the repo (name -> commit time), listed and deleted by the sweep.
     const auth = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
     if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) {
+      if (state.ciBranchesWait) await state.ciBranchesWait;
       state.ciReadAuth.push(auth);
       return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
     }
@@ -425,6 +428,52 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(next.failed).toBe(0);
     expect(next.deleted.sort()).toEqual(branches.sort());
     expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
+  it("BOS-4242: an active GitHub rate-limit wait skips the delete pass and leaves the branches for a later pass", async () => {
+    let ms = Date.parse("2026-12-19T10:00:00.000Z");
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 330, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, ms - 60_000);
+    await c.githubRateLimit.record({ repo: "leon/site", until: new Date(ms + 60_000), status: 429, tokenName: "GIT_CI_TOKEN", said: "Too Many Requests (made-up)" });
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    // No GitHub list or delete call was made while the wait was active.
+    expect(c.gh.state.ciReadAuth).toEqual([]);
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(1);
+    // Once the wait has passed, the branch is deleted.
+    ms += 61_000;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
+  it("BOS-4242: a queued delete pass held up at GitHub does not hold the minute sweep loop", async () => {
+    // Fake only Date.now: the batcher's 10-minute window uses it, while PGlite and timers stay real.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let release: (() => void) | undefined;
+    try {
+      const c = (ctx = await setup());
+      // Start one pass and let it finish so the 10-minute window is closed; the next ask queues a pass for the minute sweep.
+      expect(await c.review.ciBranchPass()).toEqual({ deletes: 0, failed: 0 });
+      expect(c.review.ciBranchPass()).toBeNull();
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 331, systemState: "done" } as never).returning();
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+      c.gh.state.ciBranchesWait = new Promise<void>((r) => (release = r));
+      const result = await Promise.race([c.sweeps.run().then(() => "done"), new Promise((r) => setTimeout(() => r("held"), 5_000))]);
+      expect(result).toBe("done");
+      // The queued pass is still waiting on GitHub, so the branch stays until GitHub answers.
+      expect(c.gh.state.ciBranches.size).toBe(1);
+      release!();
+      release = undefined;
+      c.gh.state.ciBranchesWait = null;
+      await vi.waitFor(() => expect(c.gh.state.ciBranches.size).toBe(0), { timeout: 5_000 });
+    } finally {
+      release?.();
+      vi.useRealTimers();
+    }
   });
 
   it("BOS-4242: a real approveAndWait merge deletes its own bossman-ci branch in the delete pass that follows, once the landing is no longer running", async () => {

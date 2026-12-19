@@ -672,6 +672,9 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     seen.add(key);
     out.repos++;
     try {
+      // BOS-4242: while GitHub's rate-limit wait for this repo is active (BOS-4319), make no call and keep its branches for
+      // a later pass instead of sleeping on the wait inside the delete pass.
+      if (await deps.githubRateLimit?.active(`${target.cfg.owner}/${target.cfg.repo}`).catch(() => null)) continue;
       // BOS-4242/BOS-4238: ref and commit reads stay on GIT_TOKEN; deletes go out with the second account's GIT_CI_TOKEN
       // when the company granted one (never falling back to GIT_TOKEN), and make no call while that token is paused.
       const ciToken = await deps.gitCiToken?.(p.companyId).catch(() => undefined);
