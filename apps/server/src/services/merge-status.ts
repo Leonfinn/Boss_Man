@@ -10,7 +10,8 @@ import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced 
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
 import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
-import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
+import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
+import { activeCiPause, pauseCiToken } from "./ci-token-pause.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
@@ -671,6 +672,13 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
     seen.add(key);
     out.repos++;
     try {
+      // BOS-4242/BOS-4238: ref and commit reads stay on GIT_TOKEN; deletes go out with the second account's GIT_CI_TOKEN
+      // when the company granted one (never falling back to GIT_TOKEN), and make no call while that token is paused.
+      const ciToken = await deps.gitCiToken?.(p.companyId).catch(() => undefined);
+      const ciDelete = !!ciToken && ciToken !== target.token;
+      if (ciDelete && (await activeCiPause(db, p.companyId).catch(() => null))) continue;
+      const deleteCfg = ciDelete ? { ...target.cfg, tokenName: "GIT_CI_TOKEN" } : target.cfg;
+      const deleteToken = ciDelete ? ciToken! : target.token;
       for (const b of await deps.gitHosts.ciBranchRefs(target.cfg, target.token)) {
         if (ciWaits.has(b.branch.slice(CI_BRANCH_PREFIX.length))) continue;
         const id = ciBranchTicket(b.branch);
@@ -680,11 +688,22 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
         // whose name is not a ticket id, and only those branches cost the extra commit-date read.
         if (state === "keep") continue;
         if (state === "unknown" && Date.now() - (await deps.gitHosts.ciBranchCommittedAt(target.cfg, target.token, b.sha)) < maxAgeMs) continue;
-        if (await deps.gitHosts.deleteCiBranch(target.cfg, target.token, b.branch)) out.deleted.push(b.branch);
-        else out.failed++;
+        const res = await deps.gitHosts.deleteCiBranch(deleteCfg, deleteToken, b.branch);
+        if (res.ok) {
+          out.deleted.push(b.branch);
+          continue;
+        }
+        out.failed++;
+        // BOS-4238: a refused second account (suspended, blocked or revoked) pauses it and stops further deletes for this
+        // company; GIT_TOKEN is never used in its place.
+        if (ciDelete && res.refusal && actionsRefusalKind(res.refusal.status, res.refusal.said, { rateLimited: res.refusal.rateLimited }) === "stopped") {
+          await pauseCiToken(db, p.companyId, res.refusal).catch(() => undefined);
+          break;
+        }
       }
-    } catch {
+    } catch (err) {
       out.failed++;
+      deps.log?.(`CI branch sweep for ${p.repoUrl ?? "a project"} failed: ${(err as Error).message}`);
     }
   }
   return out;

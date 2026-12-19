@@ -141,6 +141,8 @@ export function rerunRefusal(status: number, message: string, rateLimited = fals
     return `the git token can't re-run GitHub jobs (it needs Actions: Read and write); GitHub answered ${status}: ${said}`;
   return `GitHub refused to re-run the failed jobs (${status ? `HTTP ${status}` : "no answer"}: ${said})`;
 }
+/** BOS-4242: what deleting one CI branch did; a refusal keeps GitHub's status and own words (redacted) so BOS-4238 can pause a suspended token. */
+export type DeleteCiBranchResult = { ok: true } | { ok: false; refusal?: { status?: number; said: string; rateLimited?: boolean } };
 /** BOS-2301: what cancelling a commit's unfinished runs did. `still` null: the runs couldn't be read, so it isn't known. */
 export type CancelAnswer = { cancelled: number; still: number | null; refused?: string; /** BOS-4238: GitHub's status and own words for the refusal, so a refused account can be told from a missing permission. */ status?: number; said?: string; /** BOS-4319: GitHub answered with a rate-limit refusal; never fall back to the other token. */ rateLimited?: true; retryAt?: Date };
 /** BOS-2301: a refused cancel in plain words, with GitHub's own status and message (redacted, cut). */
@@ -626,11 +628,12 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       return Number.isFinite(when) ? when : 0;
     },
 
-    /** BOS-1749: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. */
-    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<boolean> {
-      if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return false;
+    /** BOS-1749/BOS-4242: deletes one CI branch. Refuses any name outside bossman-ci/ so no other branch can ever be touched. Already gone counts as deleted. A refusal carries its status and own words so a suspended token can pause (BOS-4238). */
+    async deleteCiBranch(cfg: GitHostConfig, token: string, branch: string): Promise<DeleteCiBranchResult> {
+      if (cfg.kind !== "github" || !branch.startsWith(CI_BRANCH_PREFIX) || branch.includes("..") || branch.length <= CI_BRANCH_PREFIX.length) return { ok: false };
       const res = await call(cfg, token, "DELETE", `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, undefined, { kind: "branch_delete", okStatuses: [404, 422] });
-      return res.ok || res.status === 404 || res.status === 422;
+      if (res.ok || res.status === 404 || res.status === 422) return { ok: true };
+      return { ok: false, refusal: { status: res.status, said: saidOf(messageOf(res.json, res.status)), ...(res.rateLimited ? { rateLimited: true } : {}) } };
     },
 
     /**

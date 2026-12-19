@@ -17,7 +17,7 @@ vi.hoisted(() => {
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, checkResults, companies, decisions, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, checkResults, companies, decisions, githubCallCounts, reviewRequests, settings, ticketDependencies, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { createLeader } from "../src/leader.js";
 import { CANT_RERUN_EXIT, FLAKE_RETRY_KIND, GATE_RERUN_MARK, TOUCHED_EXIT } from "../src/services/ci-flake.js";
 import { CI_GAVE_UP_KIND, CI_GAVE_UP_WINDOW_MS } from "../src/services/merge-ci-step.js";
@@ -86,6 +86,11 @@ function fakeGitHub() {
     /** BOS-1733: a public repo: annotations read without a token are answered even when the token has no Checks. */
     publicRepo: false,
     ciBranches: new Map<string, number>(),
+    /** BOS-4242: the auth header of CI branch delete requests, and the auth header of CI branch list/commit reads, in order. */
+    deleteAuth: [] as string[],
+    ciReadAuth: [] as string[],
+    /** BOS-4242: when set, CI branch deletes are refused with this answer (made-up wording). */
+    deleteRefusal: null as { status: number; message: string } | null,
     /** BOS-2082: the workflow's recent green runs (`/actions/workflows/<id>/runs?status=success`) and their jobs. */
     greenRuns: [] as Array<{ id: number; jobs: Job[] }>,
     /** BOS-2301: "cancel this run" requests, and the status GitHub answers them with. */
@@ -116,13 +121,20 @@ function fakeGitHub() {
       }
     }
     // BOS-1749: the CI branches on the repo (name -> commit time), listed and deleted by the sweep.
-    if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
+    const auth = String((init?.headers as Record<string, string> | undefined)?.authorization ?? "");
+    if (/\/git\/matching-refs\/heads\/bossman-ci\//.test(url)) {
+      state.ciReadAuth.push(auth);
+      return json(200, [...state.ciBranches].map(([name]) => ({ ref: `refs/heads/${name}`, object: { sha: fakeSha(name) } })));
+    }
     const commit = /\/git\/commits\/([0-9a-f]{40})/.exec(url);
     if (commit) {
+      state.ciReadAuth.push(auth);
       const hit = [...state.ciBranches].find(([name]) => fakeSha(name) === commit[1]);
       return hit ? json(200, { committer: { date: new Date(hit[1]).toISOString() } }) : json(404, {});
     }
     if (init?.method === "DELETE" && /\/git\/refs\/heads\//.test(url)) {
+      state.deleteAuth.push(auth);
+      if (state.deleteRefusal) return json(state.deleteRefusal.status, { message: state.deleteRefusal.message });
       state.ciBranches.delete(decodeURIComponent(url.split("/git/refs/heads/")[1]!));
       return new Response(null, { status: 204 });
     }
@@ -176,7 +188,7 @@ function fakeGitHub() {
  * own check result (verifyRed; holdVerify keeps it running until release). Since BOS-1503 every merge with checks is a
  * queued job. The tests in "with the server check queue" end their jobs by hand (finishJob) and leave it off.
  */
-async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number } = {}) {
+async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRed?: boolean; workflows?: boolean; switchOn?: boolean; finishes?: unknown[]; prepares?: unknown[]; prepare?: (c: Extract<RunnerCommand, { type: "workspace.merge" }>) => unknown; changed?: string[]; noCiToken?: boolean; queue?: boolean; takes?: boolean; afterGatePassMs?: number; publishBranch?: boolean } = {}) {
   const gh = fakeGitHub();
   const { db, close } = await openPglite();
   // In charge until a test hands over (BOS-1752): `lead.on = false` plays the blue/green switch on this copy.
@@ -235,7 +247,11 @@ async function setup(opts: { features?: string[]; holdVerify?: boolean; verifyRe
           else reply(c, a);
         }
         else if (c.phase === "prepare") reply(c, opts.prepares?.length ? opts.prepares.shift() : { status: "prepared", commit: MERGE, tree: TREE, targetSha: MAIN });
-        else if (c.phase === "publish") reply(c, { status: "published", branch: `bossman-ci/${c.ticketId}`, commit: c.commit, hasWorkflows: opts.workflows !== false });
+        else if (c.phase === "publish") {
+          // BOS-4242: a test can simulate the branch existing on GitHub from the publish (the real runner pushes it).
+          if (opts.publishBranch) gh.state.ciBranches.set(`bossman-ci/${c.ticketId}`, Date.now());
+          reply(c, { status: "published", branch: `bossman-ci/${c.ticketId}`, commit: c.commit, hasWorkflows: opts.workflows !== false });
+        }
         else if (c.phase === "unpublish") reply(c, { status: "unpublished", branch: `bossman-ci/${c.ticketId}` });
         else if (c.phase === "finish" && opts.finishes?.length) reply(c, opts.finishes.shift());
         else reply(c, { status: "merged", commit: FINAL, ...(c.phase === "finish" ? { checked: { sha: MERGE, tree: TREE, ms: 0 } } : {}) });
@@ -328,6 +344,67 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     clock += 10 * 60_000;
     expect(await batch.idle(() => c.review.sweepCiBranches())).toEqual({ deletes: 0, failed: 0 });
     expect(batch.pending(() => c.review.sweepCiBranches())).toBeNull();
+  });
+
+  it("BOS-4242: deletes use GIT_CI_TOKEN when granted, while reads stay on GIT_TOKEN", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 300, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciReadAuth.length).toBeGreaterThan(0);
+    expect(c.gh.state.ciReadAuth.every((a) => a === "Bearer github-token-value")).toBe(true);
+    const rows = await c.db.select().from(githubCallCounts).where(eq(githubCallCounts.companyId, c.company.id));
+    expect(rows.find((r) => r.kind === "branch_delete")).toMatchObject({ tokenName: "GIT_CI_TOKEN", result: "ok" });
+  });
+
+  it("BOS-4242: with no GIT_CI_TOKEN configured, deletes use GIT_TOKEN", async () => {
+    const c = (ctx = await setup({ noCiToken: true }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 301, systemState: "done" } as never).returning();
+    c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${t!.id}`], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer github-token-value"]);
+    const rows = await c.db.select().from(githubCallCounts).where(eq(githubCallCounts.companyId, c.company.id));
+    expect(rows.find((r) => r.kind === "branch_delete")).toMatchObject({ tokenName: "GIT_TOKEN", result: "ok" });
+  });
+
+  it("BOS-4242/BOS-4238: a stopped refusal of GIT_CI_TOKEN pauses it, never falls back to GIT_TOKEN, and stops further deletes", async () => {
+    const c = (ctx = await setup());
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 310 + i, systemState: "done" } as never).returning();
+      ids.push(t!.id);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+    }
+    c.gh.state.deleteRefusal = { status: 401, message: "Bad credentials (made-up)" };
+    const r = await c.review.sweepCiBranches();
+    expect(r.deleted).toEqual([]);
+    expect(r.failed).toBe(1);
+    // One delete tried with the second account's token; none with the owner's, and the second branch was not tried.
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
+    expect(c.gh.state.ciBranches.size).toBe(2);
+    const pause = await c.db.select().from(settings).where(sql`${settings.key} like 'ci_token_pause:%'`);
+    expect(pause).toHaveLength(1);
+    const cards = await c.db.select({ dedupeKey: decisions.dedupeKey }).from(decisions).where(sql`${decisions.question} like 'GitHub refused the second account''s token for Boss Man%'`);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.dedupeKey).toContain(`owner-todo:ci-token-paused:${c.company.id}:`);
+    // While paused, another sweep makes no delete call at all and uses neither token for one.
+    c.gh.state.deleteRefusal = null;
+    c.gh.state.deleteAuth.length = 0;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 0 });
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(2);
+    expect(ids.every((id) => c.gh.state.ciBranches.has(`bossman-ci/${id}`))).toBe(true);
+  });
+
+  it("BOS-4242: a real approveAndWait merge deletes its own bossman-ci branch in the delete pass that follows, once the landing is no longer running", async () => {
+    const c = (ctx = await setup({ queue: true, publishBranch: true }));
+    expect((await approveAndWait(c.req, c.ticket.id)).json()).toMatchObject({ outcome: "merged" });
+    await vi.waitFor(() => expect(c.gh.state.ciBranches.has(`bossman-ci/${c.ticket.id}`)).toBe(false), { timeout: 5_000 });
+    expect(c.gh.state.deleteAuth).toEqual(["Bearer made-up-ci-token-value"]);
   });
 });
 

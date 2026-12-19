@@ -696,8 +696,12 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;
     const h = gitHostService({ fetch: fake() });
-    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toBe(true);
-    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toBe(false);
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: true });
+    for (const bad of ["main", "bossman/t1", "bossman-ci/", "bossman-ci/../main", "x/bossman-ci/t1"]) expect(await h.deleteCiBranch(cfg("github"), "t", bad)).toEqual({ ok: false });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["DELETE https://host/api/repos/leon/site/git/refs/heads/bossman-ci/t1"]);
+  });
+  it("returns a refused delete's status and own words, so a suspended token can pause (BOS-4238/4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(401, { message: "Bad credentials (made-up)" })) as unknown as typeof fetch });
+    expect(await h.deleteCiBranch(cfg("github"), "t", "bossman-ci/t1")).toEqual({ ok: false, refusal: { status: 401, said: "Bad credentials (made-up)" } });
   });
 });
