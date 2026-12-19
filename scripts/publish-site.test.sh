@@ -37,7 +37,7 @@ cat >"$t/bin/node" <<'FAKE'
 echo "node $*" >>"$FAKE_LOG"
 script="${1:-}"; shift || true
 case "$script" in
-  *build.mjs) echo "install_result=${INSTALL_RESULT_FILE:-}" >>"$FAKE_LOG"; mkdir -p "${SITE_OUT:?}"; printf '<urlset><url><loc>%s/a</loc></url></urlset>\n' "${SITE_URL}" >"$SITE_OUT/sitemap.xml" ;;
+  *build.mjs) echo "install_result=${INSTALL_RESULT_FILE:-}" >>"$FAKE_LOG"; echo "released_versions=${RELEASED_VERSIONS:-}" >>"$FAKE_LOG"; mkdir -p "${SITE_OUT:?}"; printf '<urlset><url><loc>%s/a</loc></url></urlset>\n' "${SITE_URL}" >"$SITE_OUT/sitemap.xml" ;;
   # The command check (BOS-4138): it must run before the deploy; COMMANDS_FAIL makes it refuse (a broken command or link).
   *commands.mjs) echo "commands_check=$1" >>"$FAKE_LOG"; [ -z "${COMMANDS_FAIL:-}" ] || { echo "Command check failed: 1 problem(s)." >&2; exit 1; } ;;
   *indexnow.mjs)
@@ -76,7 +76,7 @@ cat >"$t/bin/curl" <<'FAKE'
 out=""; url=""
 while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; http*) url="$1"; shift ;; *) shift ;; esac; done
 case "$url" in
-  */releases\?*) echo '[{"draft":false,"assets":[{"name":"images.env","browser_download_url":"https://example.test/images.env"},{"name":"install-result.json","browser_download_url":"https://example.test/install-result.json"}]}]' ;;
+  */releases\?*) echo '[{"draft":false,"tag_name":"v0.1.0-beta.5","assets":[{"name":"images.env","browser_download_url":"https://example.test/images.env"},{"name":"install-result.json","browser_download_url":"https://example.test/install-result.json"}]},{"draft":true,"tag_name":"v0.1.0-beta.6","assets":[]}]' ;;
   */install-result.json) echo '{"version":"0.1.0","date":"2026-11-23","result":"pass","minutes":6}' >"$out" ;;
   *) exit 22 ;;
 esac
@@ -98,7 +98,7 @@ default_hook="sh $repo/scripts/request-ceo-ticket.sh"
 # 1. The happy path: build, fetch previous, deploy, notice — in that order, with the right values.
 CF_PAGES_PROJECT=site INDEXNOW_KEY=k12345678 WRANGLER=wrangler DIST_TMP="$t/run1" SITE_URL="https://example.test/" \
   run || fail "publish should succeed"
-order="$(sed -e 's/ .*//' "$FAKE_LOG" | grep -v '^on_failure=\|^install_result=\|^commands_check=' | tr '\n' ' ')"
+order="$(sed -e 's/ .*//' "$FAKE_LOG" | grep -v '^on_failure=\|^install_result=\|^released_versions=\|^commands_check=' | tr '\n' ' ')"
 # build, command check, fetch previous, deploy, notice — the command check (BOS-4138) comes after the build and before any deploy.
 [[ "$order" == "node node node wrangler node " ]] || fail "wrong call order: $order"
 grep -q "^commands_check=.\+dist" "$FAKE_LOG" || fail "the command check did not run on the built dist: $(grep commands_check "$FAKE_LOG")"
@@ -166,12 +166,14 @@ grep -q "Settings → Secrets" "$t/out" || fail "missing SITE_URL error should s
 : >"$FAKE_LOG"
 GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT='' DIST_TMP="$t/run8" SITE_URL="https://example.test" "$s" >"$t/out" 2>&1 || fail "publish with a result should succeed: $(cat "$t/out")"
 grep -qx "install_result=$t/run8/install-result.json" "$FAKE_LOG" || fail "the build did not get the saved result: $(grep install_result "$FAKE_LOG")"
+grep -qx "released_versions=0.1.0-beta.5" "$FAKE_LOG" || fail "the build did not get only the published releases: $(grep released_versions "$FAKE_LOG")"
 grep -q '"result":"pass"' "$t/run8/install-result.json" || fail "the saved result is not the release's file"
 
 # 9. No result to fetch (GitHub unreachable): the publish still builds, with no file, and says so.
 : >"$FAKE_LOG"
 CURL_FAIL=1 GITHUB_REPOSITORY=owner/repo CF_PAGES_PROJECT='' DIST_TMP="$t/run9" SITE_URL="https://example.test" "$s" >"$t/out" 2>&1 || fail "a failed fetch must not fail the publish"
 grep -qx "install_result=" "$FAKE_LOG" || fail "the build should get no result file: $(grep install_result "$FAKE_LOG")"
+grep -qx "released_versions=" "$FAKE_LOG" || fail "the build should get no release list when it cannot be read: $(grep released_versions "$FAKE_LOG")"
 grep -q "no install test result found" "$t/out" || fail "the missing result should be said"
 
 echo "publish-site.test.sh: all passed"

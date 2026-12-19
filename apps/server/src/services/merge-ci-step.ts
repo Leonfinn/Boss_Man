@@ -8,7 +8,7 @@ import { agents, checkJobs, checkResults, companies, projects, ticketMessages, t
 import { RunnerGone } from "./runners.js";
 import { DIFFERENT_APPROACH } from "./loop-guards.js";
 import { CI_PAUSED, CiPublishError, ciAfterGatePassMs, ciStops, createCiStop, publishAndWait as ciPublishAndWait, RERUN_REFUSED, timedOutJobs, withActionsToken, type CiOutcome, type CiStop, type CiTarget, type FlakeAnswer } from "./ci-publish.js";
-import { ciBudgetWaitWords, publishCiBranch, unpublishCiBranch } from "./github-write-limiter.js";
+import { ciBudgetWaitWords, publishCiBranch } from "./github-write-limiter.js";
 import { describeCiWait, gaveUpReason, readCiWaitBudget, type CiWaitBudget } from "./ci-wait-budget.js";
 import { BASELINE_RUNS, CANT_RERUN_EXIT, describeSlow, FLAKE_RETRY_KIND, flakeDecision, gateRerunCommand, namedTestFiles, RETRIES_PER_WEEK, RETRY_WINDOW_MS, retryCounts, SLOW_RETRIES_PER_WEEK, SLOW_ROW_PREFIX, slowJobs, slowRetryCounts, TOUCHED_EXIT, type SlowEvidence, type SlowJob } from "./ci-flake.js";
 import type { CancelAnswer, CiRun, CiStatus } from "./git-hosts.js";
@@ -258,19 +258,20 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         }
         if (o.kind === "stopped") await cancelAbandoned(prep.commit, stop.why);
         if (o.kind === "failed") await ctx.wakeCiWatchers(t, o.kind);
-        // BOS-1749: the branch has done its job on every ending except a pass (the merge deletes it after landing) and a
-        // replacement by a newer push (that push owns the branch now). Best effort; the periodic sweep catches a miss.
-        if (o.kind !== "passed" && o.kind !== "superseded") await dropCiBranch();
+        // BOS-4242: the branch stays after every ending; the next push force-moves it (a "superseded" ending left it to that
+        // push already), and only the throttled sweep (BOS-1749) deletes it once the ticket has merged or gone. Before, a red
+        // CI, a refusal or an error deleted it here, and the next attempt created it again: one create/delete pair per retry.
         return o;
       },
       async (err: Error) => {
         await endCiWait("error");
-        if (!stop.disabled) await dropCiBranch();
+        // BOS-4242: nothing is deleted here; the branch stays for the next push and the throttled sweep, so a failed publish
+        // or a dropped attempt never costs a create/delete pair on GitHub. (BOS-4325: nothing is deleted when the switch is off either.)
         throw err instanceof CiPublishError ? new ReviewError(409, err.message) : err;
       },
     );
   };
-  let ciPushed = false; // a refusal before the push leaves nothing to delete
+  let ciPushed = false; // a refusal before the push leaves no run to cancel
   /**
    * BOS-2301: the gate stopped waiting for GitHub on a copy it pushed (its own check failed, the ticket left review, main
    * moved and the merge was rebuilt, ...). Its run would otherwise go on with nobody waiting, go red and email the owner
@@ -304,33 +305,6 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
         ? `Stopped waiting for GitHub CI on ${sha}${because} and cancelled its GitHub run${got.cancelled > 1 ? "s" : ""}, so no result comes for a merge copy Boss Man dropped. Nothing to do.`
         : `Stopped waiting for GitHub CI on ${sha}${because}. ${going} and no longer counts: ignore a GitHub email about ${sha}. Couldn't cancel: ${got.refused ?? "no reason given"}`;
     await record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary });
-  };
-  const dropCiBranch = async () => {
-    if (!ciPushed) return;
-    ciPushed = false;
-    const tokenName = resolvedCi?.actionsToken ? "GIT_CI_TOKEN" : "GIT_TOKEN";
-    const repoName = resolvedCi?.cfg.kind === "github" ? `${resolvedCi.cfg.owner}/${resolvedCi.cfg.repo}` : null;
-    if (repoName) await deps.githubRateLimit?.wait(repoName).catch(() => undefined);
-    try {
-      const res = await unpublishCiBranch(
-        deps.githubWrites,
-        { token: tokenName, companyId: t.companyId, projectId: t.projectId },
-        (build) => ask<MergeResult>(build, MERGE_WAIT_MS),
-        { projectId: t.projectId, ticketId, target: defaultBranch },
-      );
-      if (res.status === "unpublished") {
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result: "ok" })).catch(() => undefined);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/couldn't delete/i.test(msg)) {
-        const result = classifyGitPushError(msg);
-        await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName, kind: "branch_delete", result })).catch(() => undefined);
-        if (result === "rate_limited" && repoName) {
-          await deps.githubRateLimit?.record({ repo: repoName, companyId: t.companyId, projectId: t.projectId, tokenName, until: parseGitPushRateLimitUntil(msg), status: /\b429\b/.test(msg) ? 429 : 403, said: msg }).catch(() => undefined);
-        }
-      }
-    }
   };
   // Other tickets in this project that waited on an open CI card: CI can be read again, so start them.
   const startCiWaiters = () => {
@@ -928,7 +902,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
   }
   return null;
   };
-  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, dropCiBranch, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
+  return { ciNow, ciWantedNow, hasPushedCi: () => ciPushed, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy };
 }
 
 export type CiStepParts = Awaited<ReturnType<typeof ciStep>>;

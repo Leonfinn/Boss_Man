@@ -82,6 +82,8 @@ export type ReviewDeps = {
     recordGithubCall?: (event: GithubCallEvent) => Promise<void> | void;
     /** BOS-4319: per-repository rate-limit wait gate for GitHub pushes and branch deletes. */
     githubRateLimit?: GithubRateLimitGate;
+    /** Where background review work logs a failure that would otherwise be silent (BOS-4242: a CI branch delete pass that could not delete). */
+    log?: (message: string) => void;
 };
 
 /**

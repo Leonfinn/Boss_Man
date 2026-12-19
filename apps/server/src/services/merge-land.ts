@@ -87,13 +87,18 @@ export async function claimLanding(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
 export async function landVisible(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions) {
   const { landings } = ctx;
   const startedAt = await this.claimLanding(ticketId, reviewer);
+  let ciBranchPass = false;
   try {
-    return await this.land(ticketId, reviewer, causedByRunId, opts);
+    const r = await this.land(ticketId, reviewer, causedByRunId, opts);
+    ciBranchPass = !!r.ciBranchPass;
+    return r;
   } finally {
     // The ticket page reloads when a running marker goes away; a finished banner comes from startLanding.
     // Only our own marker (BOS-1769): a landing that outlived its pass through the line must not clear the one that replaced it.
     const m = landings.get(ticketId);
     if (m?.state === "running" && m.startedAt === startedAt) landings.delete(ticketId);
+    // BOS-4242: ask for the CI branch delete pass only after the landing is no longer "running" and its merged riders are closed.
+    if (ciBranchPass) void this.ciBranchPass()?.catch(() => undefined);
     void this.afterLandingSweep(ticketId);
   }
 }
@@ -138,8 +143,10 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     let text: string;
     let outcome = "failed";
     let url: string | null = null;
+    let ciBranchPass = false;
     try {
       const r = await this.land(ticketId, reviewer, causedByRunId, opts);
+      ciBranchPass = !!r.ciBranchPass;
       const [a] = t.assigneeAgentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId)) : [];
       outcome = r.outcome;
       url = (r.detail as { url?: string | null } | undefined)?.url ?? null;
@@ -163,6 +170,8 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
     }
     // Only over our own marker (BOS-1769): a newer landing that replaced this one keeps showing as running.
     if (landings.get(ticketId) === running) landings.set(ticketId, { state: "finished", outcome, text, url, finishedAt: new Date().toISOString() });
+    // BOS-4242: ask for the CI branch delete pass only after the landing is no longer "running" and its merged riders are closed.
+    if (ciBranchPass) void this.ciBranchPass()?.catch(() => undefined);
     await this.afterLandingSweep(ticketId);
   })();
   return running;
@@ -174,7 +183,7 @@ export async function startLanding(this: ReviewSelf, rctx: ReviewCtx, ticketId: 
  * default branch, and the merge closes the ticket. A failed check, a conflict or
  * uncommitted work sends the ticket back to the agent with what to do.
  */
-export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown }> {
+export async function land(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewer: string, causedByRunId?: string | null, opts?: LandOptions): Promise<{ outcome: "done" | "merged" | "pull_request" | "empty" | "verify_failed" | "check_stuck" | "lock_wait" | "conflicts" | "uncommitted" | "carried" | "migration_journal" | "branch_changed"; delivered: string | null; detail?: unknown; ciBranchPass?: boolean }> {
   const { db, deps, phases, beatNow, ticketWithRepo, tellCeo, mergeStuck, checkStuck, setGitNote } = ctx;
   // BOS-1769: this landing's pass through the line began now; once the ticket leaves review after this, the landing is over.
   const begun = new Date();

@@ -250,7 +250,7 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     // 2. Branch delete via runner unpublish
     await unpublishCiBranch(limiter, { token: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" }, sendRunner, { projectId: "p1", ticketId: "t1", target: "main" });
     // 3. Branch delete via GitHub API
-    expect(await hosts.deleteCiBranch(CFG, "tok", "bossman-ci/t2", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
+    expect(await hosts.deleteCiBranch(CFG, "tok", "bossman-ci/t2", { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toEqual({ ok: true });
     // 4. Workflow re-run via GitHub API (boolean + BOS-4238 detailed answer)
     expect(await hosts.rerunRun(CFG, "tok", 42, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toBe(true);
     expect(await hosts.rerunRunAnswer(CFG, "tok", 43, { tokenName: "GIT_CI_TOKEN", companyId: "c1", projectId: "p1" })).toEqual({ ok: true });
