@@ -127,7 +127,7 @@ import { checkHoldService } from "./services/check-hold.js";
 import { mainCiService } from "./services/main-ci.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { secretScanService } from "./services/secret-scan.js";
-import { PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
+import { CEO_EVERY_MS, PRIORITY_WATCH_REASON, priorityWatchService } from "./services/priority-watch.js";
 import { checkIdleService, IDLE_CHECK_SLOT_REASON, idleView } from "./services/check-idle.js";import { MERGE_STALL_REASON, mergeStallService, mergeTrainStatus, stallStanding } from "./services/merge-stall.js";
 import { milestoneRiskService } from "./services/milestone-risk.js";
 import { watchEndSweeps } from "./services/event-check-end.js";
@@ -168,7 +168,7 @@ import { goLiveNote, openUpdateCards } from "./services/go-live-note.js";
 import { checkRequestService, projectCheckCommand } from "./services/check-request.js";
 import { checkQueue } from "./services/check-queue.js";
 import { retierWaiting, trainFacts } from "./services/merge-train.js";
-import { runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
+import { runnerCaughtUpTo, runnerIngestWaiting, runnerSocketRoutes } from "./routes/runner-socket.js";
 import { serverAdminRoutes } from "./routes/server-admin.js";
 import { settingsLimitsRoutes } from "./routes/settings-limits.js";
 import { emailSettingsRoutes } from "./routes/email-settings.js";
@@ -595,6 +595,8 @@ export async function buildApp(opts: AppOptions) {
   const trace = chatTraceService();
   const chat = chatService(db, {
     notify: (agentId, input) => scheduler.notify(agentId, input),
+    // BOS-4404: a chat run that never started is asked again later, not at once.
+    later: (agentId, input, until, why) => scheduler.wake({ ...input, agentId, defer: { until, why } }),
     workspaceRoot: opts.workspaceRoot ?? "/home/node/workspaces",
     trace,
     flag: (n) => notes.notify({ ...n, level: "flag" }),
@@ -1059,6 +1061,11 @@ export async function buildApp(opts: AppOptions) {
       .then((closed) => (closed ? notes.syncDecisions() : null))
       .catch((err) => app.log.error({ err, companyId: runner.companyId }, "closing a stall alert failed"));
     // A clean run (or the ticket finishing, or the deploy settling) can clear other cards too.
+    // BOS-4404: only when a run ends. This hook is awaited before each event is acknowledged, and one runner's events
+    // are applied one at a time, so a check over every open card on each streamed update put the runner's queue
+    // minutes behind: a run's "started" waited past the never-started limit and a working run was ended as lost.
+    // The sweep (clearAlerts) runs the same check every pass for every other kind of condition.
+    if (event.type !== "run.ended") return;
     await clearing
       .check()
       .then((closed) => (closed ? notes.syncDecisions() : null))
@@ -1166,6 +1173,7 @@ export async function buildApp(opts: AppOptions) {
     wake: (input) => scheduler.notify(input.agentId, input),
     isConnected: (runnerId) => runners.isConnected(runnerId),
     runnerSettling: (runnerId) => runners.isSettling(runnerId, (opts.now ?? (() => new Date()))()),
+    caughtUpTo: runnerCaughtUpTo,
     runnerRestartedAt: (runnerId) => runners.restartedAt(runnerId),
     endRun: (runId, outcome, at, how) => runners.endRun(runId, outcome, at, how),
     // Free run slots go to idle in-progress work (BOS-574, DR-029).
@@ -1684,6 +1692,9 @@ export async function buildApp(opts: AppOptions) {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
       return ceo ? scheduler.notify(ceo.id, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }) : null;
     },
+    // BOS-4404: "nothing is under way" wakes the ticket's own assignee first; the CEO is woken at most every 30 minutes.
+    wakeAssignee: ({ agentId, ticketId, note }) => scheduler.notify(agentId, { reason: PRIORITY_WATCH_REASON, ticketId, priority: 2, note }),
+    ceoEveryMs: CEO_EVERY_MS,
     notify: (input) => notes.notify(input),
     now: opts.now,
     log: (m) => app.log.warn(m),
