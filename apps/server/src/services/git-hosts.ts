@@ -620,10 +620,11 @@ export function gitHostService(opts: { fetch?: typeof fetch; onCall?: (event: Gi
       return refs;
     },
 
-    /** BOS-1749/BOS-4242: the commit time of one CI branch's commit; unreadable counts as old (0), so it is still cleared. */
+    /** BOS-1749/BOS-4242: the commit time of one CI branch's commit; unreadable counts as old (0), so it is still cleared. A rate-limit refusal throws so a sweep doesn't treat the branch as old and go on to delete it. */
     async ciBranchCommittedAt(cfg: GitHostConfig, token: string, sha: string): Promise<number> {
       if (cfg.kind !== "github") return 0;
       const c = await call(cfg, token, "GET", `/git/commits/${encodeURIComponent(sha)}`, undefined, { okStatuses: [404] });
+      if (c.rateLimited) throw new GitHostError(c.status, `Couldn't read the commit time of a ${CI_BRANCH_PREFIX} branch: ${messageOf(c.json, c.status)}`, rlErr(c));
       const when = c.ok && c.json && !Array.isArray(c.json) ? Date.parse(String((c.json.committer as { date?: unknown } | undefined)?.date ?? "")) : NaN;
       return Number.isFinite(when) ? when : 0;
     },

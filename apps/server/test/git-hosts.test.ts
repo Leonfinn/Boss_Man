@@ -693,6 +693,10 @@ describe("the gate's CI branches (BOS-1749): list and delete only bossman-ci/", 
     expect(await h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).toBe(Date.parse("2026-11-17T01:00:00Z"));
     expect(await h.ciBranchCommittedAt(cfg("github"), "t", "b".repeat(40))).toBe(0);
   });
+  it("throws on a rate-limited commit-date read instead of counting the branch as old (BOS-4242)", async () => {
+    const h = gitHostService({ fetch: (async () => json(429, { message: "Too Many Requests (made-up)" })) as unknown as typeof fetch });
+    await expect(h.ciBranchCommittedAt(cfg("github"), "t", "a".repeat(40))).rejects.toMatchObject({ status: 429, rateLimited: true });
+  });
   it("deletes a bossman-ci branch and refuses every other name", async () => {
     calls.length = 0;
     const h = gitHostService({ fetch: fake() });

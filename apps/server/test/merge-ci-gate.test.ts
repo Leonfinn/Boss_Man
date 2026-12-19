@@ -91,6 +91,8 @@ function fakeGitHub() {
     ciReadAuth: [] as string[],
     /** BOS-4242: when set, CI branch deletes are refused with this answer (made-up wording). */
     deleteRefusal: null as { status: number; message: string } | null,
+    /** BOS-4242: when set, CI branch commit-date reads are refused with this answer (made-up wording). */
+    commitRefusal: null as { status: number; message: string } | null,
     /** BOS-4242: when set, the CI branch list read waits for this promise (a slow GitHub). */
     ciBranchesWait: null as Promise<void> | null,
     /** BOS-2082: the workflow's recent green runs (`/actions/workflows/<id>/runs?status=success`) and their jobs. */
@@ -132,6 +134,7 @@ function fakeGitHub() {
     const commit = /\/git\/commits\/([0-9a-f]{40})/.exec(url);
     if (commit) {
       state.ciReadAuth.push(auth);
+      if (state.commitRefusal) return json(state.commitRefusal.status, { message: state.commitRefusal.message });
       const hit = [...state.ciBranches].find(([name]) => fakeSha(name) === commit[1]);
       return hit ? json(200, { committer: { date: new Date(hit[1]).toISOString() } }) : json(404, {});
     }
@@ -404,14 +407,14 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
   });
 
   it("BOS-4242: a rate-limited delete stops the pass and leaves the remaining branches for the next pass", async () => {
-    let ms = Date.parse("2026-12-19T10:00:00.000Z");
+    let ms = Date.now();
     const c = (ctx = await setup({ now: () => new Date(ms) }));
     const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
     const branches: string[] = [];
     for (let i = 0; i < 3; i++) {
       const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: `Merged ${i}`, number: 320 + i, systemState: "done" } as never).returning();
       branches.push(`bossman-ci/${t!.id}`);
-      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, Date.now() - 60_000);
+      c.gh.state.ciBranches.set(`bossman-ci/${t!.id}`, ms - 60_000);
     }
     c.gh.state.deleteRefusal = { status: 429, message: "Too Many Requests (made-up)" };
     expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
@@ -430,8 +433,26 @@ describe("the sweep of leftover CI branches (BOS-1749)", () => {
     expect(c.gh.state.ciBranches.size).toBe(0);
   });
 
+  it("BOS-4242: a rate-limited commit-date read stops the pass instead of treating the branch as old", async () => {
+    let ms = Date.now();
+    const c = (ctx = await setup({ now: () => new Date(ms) }));
+    const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
+    const gone = "00000000-0000-4000-8000-000000000002";
+    c.gh.state.ciBranches.set(`bossman-ci/${gone}`, ms - 8 * 3_600_000);
+    c.gh.state.commitRefusal = { status: 429, message: "Too Many Requests (made-up)" };
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [], failed: 1 });
+    // The branch was not treated as old and deleted, and no delete call was made while the wait is on.
+    expect(c.gh.state.deleteAuth).toEqual([]);
+    expect(c.gh.state.ciBranches.size).toBe(1);
+    // Once the wait has passed and GitHub answers, the next pass clears the leftover old branch.
+    ms += 61_000;
+    c.gh.state.commitRefusal = null;
+    expect(await c.review.sweepCiBranches()).toEqual({ repos: 1, deleted: [`bossman-ci/${gone}`], failed: 0 });
+    expect(c.gh.state.ciBranches.size).toBe(0);
+  });
+
   it("BOS-4242: an active GitHub rate-limit wait skips the delete pass and leaves the branches for a later pass", async () => {
-    let ms = Date.parse("2026-12-19T10:00:00.000Z");
+    let ms = Date.now();
     const c = (ctx = await setup({ now: () => new Date(ms) }));
     const [co] = await c.db.select().from(companies).where(eq(companies.id, c.company.id));
     const [t] = await c.db.insert(tickets).values({ companyId: co!.id, projectId: c.project.id, title: "Merged", number: 330, systemState: "done" } as never).returning();
