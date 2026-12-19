@@ -151,7 +151,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .leftJoin(features, eq(features.id, tickets.featureId))
       .where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "backlog"), isNull(tickets.assigneeAgentId), eq(tickets.assignedToOwner, false)))
       .orderBy(asc(tickets.createdAt));
-    const nowBacklog = backlog.filter((t) => (t.featureStatus != null && featureHorizon({ status: t.featureStatus, horizon: t.featureHorizon }) === "now") || (nearestMilestoneId != null && (t.milestoneId ?? t.featureMilestoneId) === nearestMilestoneId));
+    const nowBacklog = backlog.filter((t) => (t.featureStatus != null && t.featureStatus !== "declined" && featureHorizon({ status: t.featureStatus, horizon: t.featureHorizon }) === "now") || (nearestMilestoneId != null && (t.milestoneId ?? t.featureMilestoneId) === nearestMilestoneId));
     // Sign-off cards whose owner sees a real conflict with a branch ahead in the merge line (BOS-1411): the same
     // line the owner reads, so the CEO can order the two tickets. A warning only; nothing is linked.
     const conflictCards = await db

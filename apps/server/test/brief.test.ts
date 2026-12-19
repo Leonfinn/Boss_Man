@@ -10,6 +10,7 @@ import { activity, agents, checkWorkers, decisions, features, milestones, object
 import { issueRunToken } from "../src/mcp.js";
 import { record } from "../src/services/activity.js";
 import { buildBrief } from "../src/services/brief.js";
+import { daysFromToday } from "./helpers/today.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
 
@@ -288,14 +289,16 @@ describe("CEO brief (R84)", () => {
 
   it("lists unassigned Backlog tickets under a Now feature or the nearest open milestone, capped at 10 (BOS-4385)", async () => {
     const [obj] = await ctx.db.insert(objectives).values({ companyId: cid(), title: "Objective" }).returning();
-    const [near] = await ctx.db.insert(milestones).values({ objectiveId: obj!.id, title: "Week 2", targetDate: "2027-01-01" }).returning();
-    const [far] = await ctx.db.insert(milestones).values({ objectiveId: obj!.id, title: "Later", targetDate: "2027-06-01" }).returning();
+    const [near] = await ctx.db.insert(milestones).values({ objectiveId: obj!.id, title: "Week 2", targetDate: daysFromToday(14) }).returning();
+    const [far] = await ctx.db.insert(milestones).values({ objectiveId: obj!.id, title: "Later", targetDate: daysFromToday(180) }).returning();
     const [nowFeat] = await ctx.db.insert(features).values({ companyId: cid(), title: "Efficiency", status: "in_progress" }).returning();
     const [laterFeat] = await ctx.db.insert(features).values({ companyId: cid(), title: "Someday", status: "idea", horizon: "later" }).returning();
+    const [declinedFeat] = await ctx.db.insert(features).values({ companyId: cid(), title: "Dropped", status: "declined", horizon: "now" }).returning();
     await ctx.ticket("Now feature backlog", { systemState: "backlog", featureId: nowFeat!.id });
     await ctx.ticket("Nearest milestone backlog", { systemState: "backlog", milestoneId: near!.id });
     await ctx.ticket("Assigned now feature backlog", { systemState: "backlog", featureId: nowFeat!.id, assigneeAgentId: ctx.dev.id });
     await ctx.ticket("Later feature backlog", { systemState: "backlog", featureId: laterFeat!.id });
+    await ctx.ticket("Declined feature backlog", { systemState: "backlog", featureId: declinedFeat!.id });
     await ctx.ticket("Far milestone backlog", { systemState: "backlog", featureId: laterFeat!.id, milestoneId: far!.id });
     await ctx.ticket("Ready now feature", { systemState: "ready", featureId: nowFeat!.id });
     const b = await brief(ctx.co.ceo.id, "ceo");
@@ -304,6 +307,7 @@ describe("CEO brief (R84)", () => {
     expect(part).toContain("Nearest milestone backlog");
     expect(part).not.toContain("Assigned now feature backlog");
     expect(part).not.toContain("Later feature backlog");
+    expect(part).not.toContain("Declined feature backlog");
     expect(part).not.toContain("Far milestone backlog");
     expect(part).not.toContain("Ready now feature");
     for (let i = 1; i <= 12; i++) await ctx.ticket(`Backlog ${i}`, { systemState: "backlog", featureId: nowFeat!.id });
