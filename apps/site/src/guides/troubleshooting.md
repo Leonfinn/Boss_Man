@@ -303,7 +303,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 This is for a build-from-source install, whose backups are files in the install folder. Backups made before Boss Man locked them down may be readable by everyone, and they hold password hashes and logins. List them with:
 
 ```sh
-find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
+find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
 ```
 
 Lock them down by running the same command with `-exec chmod 600 {} +` in place of `-print`. Then run the first command again: it should print nothing. If you set `BOSSMAN_BACKUP_DIR`, use that folder in place of `$B`.
