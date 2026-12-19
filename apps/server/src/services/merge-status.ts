@@ -112,7 +112,7 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
   // BOS-4241: waiting for the hourly GitHub write budget before pushing the CI copy.
-  const budget = ctx.ciBudgetWaits.get(ticketId);
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
   if (budget) return `merge ${ciBudgetWaitWords(budget.nextSlotAt)}`;
   const ci = ctx.ciWaits.get(ticketId);
   if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId), ci.rides)}`;
@@ -267,7 +267,7 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
     const ci = ciWaits.get(ticketId);
-    const budget = ciBudgetWaits.get(ticketId);
+    const budget = ciBudgetWaits?.get(ticketId);
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
@@ -280,8 +280,8 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  * building the merge copy or pushing ("merging" covers both: one phase marks the start of a landing and its push), waiting
  * for another ticket's turn, or "no merge running" when it has none on this server (it will start again, DR-026).
  */
-export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "ciBudgetWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
-  const budget = ctx.ciBudgetWaits.get(ticketId);
+export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits"> & Partial<Pick<ReviewCtx, "ciBudgetWaits">>, ticketId: string, checkEnd?: MergeCheckEnd): string {
+  const budget = ctx.ciBudgetWaits?.get(ticketId);
   if (budget) return ciBudgetWaitWords(budget.nextSlotAt);
   const ci = ctx.ciWaits.get(ticketId);
   if (ci) return ciPhaseWords(ci.since, checkEnd, ci.rides);

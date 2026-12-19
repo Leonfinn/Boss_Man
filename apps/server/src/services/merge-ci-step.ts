@@ -182,15 +182,15 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
                   signal: stop.signal,
                   onWait: (w) => {
                     if (w) {
-                      const prev = ciBudgetWaits.get(ticketId);
-                      ciBudgetWaits.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
+                      const prev = ciBudgetWaits?.get(ticketId);
+                      ciBudgetWaits?.set(ticketId, { since: prev?.since ?? Date.now(), nextSlotAt: w.nextSlotAt });
                       void touch().catch(() => undefined);
                       if (budgetAnnouncedAt !== w.nextSlotAt) {
                         budgetAnnouncedAt = w.nextSlotAt;
                         void record(db, { companyId: t.companyId, ticketId, kind: "merge_ci", summary: `Merge gate: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do; Boss Man pushes for GitHub CI automatically when the slot opens.` }).catch(() => undefined);
                       }
                     } else {
-                      ciBudgetWaits.delete(ticketId);
+                      ciBudgetWaits?.delete(ticketId);
                     }
                   },
                 },
@@ -216,7 +216,7 @@ export async function ciStep(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt) 
             }
             throw err;
           } finally {
-            ciBudgetWaits.delete(ticketId);
+            ciBudgetWaits?.delete(ticketId);
           }
         },
         announce: async (branch) => {
