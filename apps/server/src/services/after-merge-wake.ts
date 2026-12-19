@@ -39,11 +39,11 @@ export async function coveredAfterMergeWake(
     .select({ context: decisions.context })
     .from(decisions)
     .where(and(eq(decisions.companyId, w.companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'ticketId' = ${w.ticketId}`));
-  const covered = new Set<number>();
+  const covered: number[] = [];
   for (const card of cards) {
     const idx = (card.context as { criterionIndexes?: unknown } | null)?.criterionIndexes;
     if (!Array.isArray(idx)) continue;
-    for (const i of idx) if (typeof i === "number" && Number.isInteger(i)) covered.add(i);
+    for (const i of idx) if (typeof i === "number" && Number.isInteger(i) && !covered.includes(i)) covered.push(i);
   }
-  return cardCoversAfterMerge([...covered], unreported) ? COVERED_AFTER_MERGE_DROP_WHY : null;
+  return cardCoversAfterMerge(covered, unreported) ? COVERED_AFTER_MERGE_DROP_WHY : null;
 }

@@ -91,7 +91,8 @@ describe("BOS-4355: one wake when a go-live deploy also fires a watch trigger", 
     const t = await c.ticket({ goLiveWait: "runner", watchTrigger: "runner_update", watchingFor: "the next runner update", touchesRunner: true });
     // The runner's hello releases the go-live wait first, then maintenance reports the update's end.
     expect(await c.review.releaseGoLiveWaiters(c.company.id)).toBe(1);
-    expect(await wakeWatchers(c.db, c.notify, "runner_update", "runner update ended", { liveSince: new Date(Date.now() - 60_000) })).toBe(0);
+    const liveSince = new Date(Date.now() - 60_000);
+    expect(await wakeWatchers(c.db, c.notify, "runner_update", "runner update ended", { liveSince })).toBe(0);
     expect((await c.liveWakes(t.id)).map((w) => w.reason)).toEqual([AFTER_MERGE_REASON]);
   });
 
