@@ -1,5 +1,5 @@
 {
-  "id": "4504476f-bd69-4cec-ac18-7b6842251232",
+  "id": "d27fe235-8012-42c3-b3ff-a17a442ef9bc",
   "prevId": "6a7aed75-4e91-454b-be1d-143e92ab29a7",
   "version": "7",
   "dialect": "postgresql",
@@ -10600,6 +10600,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "setup_step": {
+          "name": "setup_step",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "setup_at": {
+          "name": "setup_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "outcome": {
           "name": "outcome",
           "type": "text",
@@ -10627,12 +10639,6 @@
         "silent_steered_at": {
           "name": "silent_steered_at",
           "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "fence": {
-          "name": "fence",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }

@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, runFenceLevelOf, traceKindOf, TRACE_CLIP, type RunFence, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
+import { AGY_SIGNIN_NEEDED, agentProcessExitedError, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, runFenceLevelOf, RUN_SETUP_REPEAT_MS, traceKindOf, TRACE_CLIP, type RunFence, type RunnerCommand, type RunnerEvent, type RunSetupStep } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
@@ -52,6 +52,13 @@ const MCP_PREFLIGHT_DELAY_MS = 2_000;
 
 export type SessionManagerOptions = {
   emit: (event: RunnerEvent) => void;
+  /**
+   * BOS-4404: tells the server which setup step a run is on before it starts (run.setup, not journalled). Called at each
+   * step and every RUN_SETUP_REPEAT_MS while one lasts; without it nothing is reported and the server judges from launch.
+   */
+  setup?: (runId: string, step: RunSetupStep) => void;
+  /** BOS-4404: test tuning for the setup deadlines and the repeat (production: SETUP_DEADLINES_MS and RUN_SETUP_REPEAT_MS). */
+  setupTiming?: { deadlinesMs?: Partial<Record<RunSetupStep, number>>; repeatMs?: number };
   /** The company's granted secrets for this run, fetched from the server (which logs the access). */
   resolveEnv: (runId: string) => Promise<Record<string, string>>;
   /** How long and how often a failed secrets fetch is tried again (BOS-2526); default 3 min, 1 s doubling to 10 s. Tests shorten it. */
@@ -422,6 +429,8 @@ type RunState = {
   cancel: () => void;
   /** BOS-4032: ends the run with this error (set once the run's finish exists); the memory guard uses it. */
   end?: (error: string) => void;
+  /** BOS-4404: ends the run as cancelled and kills its agent; what a stop does before the session is open. */
+  abort?: () => void;
   pendingPermissions: Map<string, (verdict: "allow" | "deny") => void>;
   /** Owner or CEO messages waiting to be sent as the next prompt (R37). */
   queued: string[];
@@ -435,6 +444,17 @@ type RunState = {
   /** BOS-3731: the poll that sends session/cancel for a queued atNextStep message; set while one waits, so the cancel goes out once. */
   nextStepPoll?: ReturnType<typeof setInterval>;
 };
+
+/**
+ * BOS-4404: how long each agent step before run.started may take. Past it the run ends with a named error and the agent's
+ * process group is killed, so a start that hangs is bounded on the runner, not left holding memory after the server gave up.
+ * Session open (which may replay an old conversation, or wait on a slow tool server's handshake) gets the longest.
+ */
+export const SETUP_DEADLINES_MS: Partial<Record<RunSetupStep, number>> = { "agent start": 5 * 60_000, "tools check": 5 * 60_000, "session open": 10 * 60_000, options: 5 * 60_000 };
+const SETUP_WORDS: Record<RunSetupStep, string> = { secrets: "load its secrets", workspace: "get its workspace", "agent start": "answer its first call", "tools check": "reach the Boss Man tools", "session open": "open its session", options: "take its model and options" };
+
+/** BOS-4404: a setup step that ran past its deadline. */
+export class SetupDeadline extends Error {}
 
 /** BOS-3731: how long an atNextStep message waits for the agent's open tool calls to end before the turn is cancelled anyway. */
 export const AT_NEXT_STEP_WAIT_MS = 120_000;
@@ -650,6 +670,48 @@ export class SessionManager {
 
   private starting = new Set<string>();
   private cancelledEarly = new Set<string>();
+  /** BOS-4404: the setup step each starting run is on, and its repeat timer, until run.started or its end. */
+  private setupSteps = new Map<string, { step: RunSetupStep; timer: ReturnType<typeof setInterval> }>();
+
+  /** BOS-4404: tells the server the run is on this setup step now, and again every RUN_SETUP_REPEAT_MS while it lasts. */
+  private setupReport(runId: string, step: RunSetupStep) {
+    const send = this.opts.setup;
+    if (!send) return;
+    const had = this.setupSteps.get(runId);
+    if (had) had.step = step;
+    else {
+      const timer = setInterval(() => {
+        const s = this.setupSteps.get(runId);
+        if (s) send(runId, s.step);
+      }, this.opts.setupTiming?.repeatMs ?? RUN_SETUP_REPEAT_MS);
+      timer.unref?.();
+      this.setupSteps.set(runId, { step, timer });
+    }
+    send(runId, step);
+  }
+
+  /** BOS-4404: the run started or ended: no more setup reports. */
+  private setupDone(runId: string) {
+    const s = this.setupSteps.get(runId);
+    if (!s) return;
+    clearInterval(s.timer);
+    this.setupSteps.delete(runId);
+  }
+
+  /**
+   * BOS-4404: one agent step before run.started, bounded by its deadline. Past it the promise rejects with a named
+   * SetupDeadline, which the start's catch turns into the run's error (and finish kills the agent's process group).
+   */
+  private setupStep<T>(runId: string, step: RunSetupStep, work: () => Promise<T>): Promise<T> {
+    this.setupReport(runId, step);
+    const ms = this.opts.setupTiming?.deadlinesMs?.[step] ?? SETUP_DEADLINES_MS[step];
+    if (!ms) return work();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new SetupDeadline(`Couldn't start: the agent didn't ${SETUP_WORDS[step]} within ${Math.round(ms / 60_000) || 1} min (step: ${step}).`)), ms);
+    });
+    return Promise.race([work(), late]).finally(() => clearTimeout(timer));
+  }
   /** BOS-4032: the host refused an agent's oom_score_adj once already (logged then, not on every run). */
   private oomScoreRefused = false;
 
@@ -657,7 +719,10 @@ export class SessionManager {
     switch (command.type) {
       case "run.start":
         this.starting.add(command.runId);
-        void this.start(command).finally(() => this.starting.delete(command.runId));
+        void this.start(command).finally(() => {
+          this.starting.delete(command.runId);
+          this.setupDone(command.runId);
+        });
         return;
       case "check.run":
         this.opts.checkJobs?.run(command);
@@ -698,7 +763,9 @@ export class SessionManager {
         }
         // A stop means stop: queued messages don't start another turn.
         run.queued.length = 0;
-        run.cancel();
+        // BOS-4404: no session yet (the agent is still starting, checking tools or opening it): end the run here.
+        if (!run.sessionId && run.abort) run.abort();
+        else run.cancel();
         return;
       }
       case "permission.decide":
@@ -1254,6 +1321,7 @@ export class SessionManager {
 
     let env: NodeJS.ProcessEnv;
     let secrets: Record<string, string>;
+    this.setupReport(cmd.runId, "secrets");
     try {
       // BOS-2526: right after a server restart the server's address answers nothing for a minute or two, and a run
       // dispatched in that gap used to end at once on "fetch failed". A network failure or a 5xx is tried again with a
@@ -1289,6 +1357,7 @@ export class SessionManager {
         return;
       }
       const spec = cmd.workspace;
+      this.setupReport(cmd.runId, "workspace");
       try {
         const workspaces = this.opts.workspaces;
         // Many runs start together after a restart and the repo lock is shared with merge checks, so a
@@ -1663,6 +1732,7 @@ export class SessionManager {
     const finish = (stopReason: string | null, error: string | null) => {
       if (!this.runs.has(cmd.runId)) return;
       this.runs.delete(cmd.runId);
+      this.setupDone(cmd.runId);
       this.saveState();
       if (state.nextStepPoll) clearInterval(state.nextStepPoll);
       state.nextStepPoll = undefined;
@@ -1676,6 +1746,9 @@ export class SessionManager {
       dropMcp();
     };
     state.end = (error) => finish(null, error);
+    // BOS-4404: a stop before the session opens ends the run as cancelled and kills the agent's group. Until then the
+    // session cancel has nothing to cancel, and the stuck start used to stay on the runner after the server gave up on it.
+    state.abort = () => finish("cancelled", null);
     // BOS-4089: the container's OOM kills so far, so a run whose agent dies by SIGKILL after it rose ends with a plain reason.
     const oomAtStart = this.opts.oomKills?.() ?? null;
     // A tool that can't be started (missing, not executable) emits "error" and, with no listener, throws and takes the
@@ -1705,14 +1778,17 @@ export class SessionManager {
     });
 
     try {
-      const init = await agent.request(methods.agent.initialize, {
-        protocolVersion: ACP_PROTOCOL_VERSION,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      });
+      const init = await this.setupStep(cmd.runId, "agent start", () =>
+        agent.request(methods.agent.initialize, {
+          protocolVersion: ACP_PROTOCOL_VERSION,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        }),
+      );
       const authIds = (init.authMethods ?? []).map((m) => m.id);
       if (authIds.includes("api-key") && (env.CODEX_API_KEY || env.OPENAI_API_KEY)) {
-        await agent.request(methods.agent.authenticate, { methodId: "api-key" } as never);
+        await this.setupStep(cmd.runId, "agent start", () => agent.request(methods.agent.authenticate, { methodId: "api-key" } as never));
       }
+      this.setupReport(cmd.runId, "tools check");
 
       const mcpServers: McpServer[] = [{ type: "http", name: "bossman", url: this.opts.mcpUrl, headers: [{ name: "Authorization", value: `Bearer ${cmd.mcpToken}` }] }];
       // Wait out a server stall before the agent's own (about 5 s) MCP handshake can give up on us (BOS-403):
@@ -1749,13 +1825,13 @@ export class SessionManager {
         const injected = this.opts.checkBossManTools;
         let result: { ok: boolean; reason?: string };
         if (injected) {
-          result = await injected(this.opts.mcpUrl, cmd.mcpToken);
+          result = await this.setupStep(cmd.runId, "tools check", () => injected(this.opts.mcpUrl, cmd.mcpToken));
         } else {
           const reach = this.opts.mcpPreflightMs
             ? await waitForBossMan(this.opts.mcpPreflightMs, this.opts.mcpPreflightTuning)
             : await mcpPreflight(this.opts.mcpUrl, cmd.mcpToken, { budgetMs: MCP_PREFLIGHT_TIMEOUT_MS * MCP_PREFLIGHT_ATTEMPTS, attemptTimeoutMs: MCP_PREFLIGHT_TIMEOUT_MS, delayMs: MCP_PREFLIGHT_DELAY_MS, ...this.opts.mcpRequiredPreflight });
           if (!this.runs.has(cmd.runId)) return;
-          result = reach.ok ? await checkBossManTools(this.opts.mcpUrl, cmd.mcpToken) : { ok: false, reason: reach.lastError ?? "no answer" };
+          result = reach.ok ? await this.setupStep(cmd.runId, "tools check", () => checkBossManTools(this.opts.mcpUrl, cmd.mcpToken)) : { ok: false, reason: reach.lastError ?? "no answer" };
         }
         if (!result.ok) {
           finish(null, `This run was stopped because it couldn't reach the Boss Man tools (${result.reason ?? "no answer"}), so it would have worked blind. It runs again when the server is reachable.`);
@@ -1813,7 +1889,7 @@ export class SessionManager {
         if (cmd.resumeSessionId) emit({ type: "run.update", runId: cmd.runId, update: { kind: "resumed", mode: "fresh" } });
         return { ...(fresh as { sessionId: string; configOptions?: unknown[] | null }), resumed: false };
       };
-      const session = await openSession();
+      const session = await this.setupStep(cmd.runId, "session open", openSession);
       // Claude Code has read the file by now. Production runs are unfenced and share one user, so don't leave the token readable for the whole run (BOS-553 review).
       if (cmd.agentKind === "claude") dropMcp();
       state.sessionId = session.sessionId;
@@ -1843,7 +1919,7 @@ export class SessionManager {
       // Setting an option answers with the session's options again; the thinking levels on offer depend on the model.
       let options = session.configOptions;
       const setOption = async (configId: string, value: string) => {
-        const r = (await agent.request(methods.agent.session.setConfigOption, { sessionId: session.sessionId, configId, value } as never)) as { configOptions?: unknown[] | null } | null;
+        const r = (await this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setConfigOption, { sessionId: session.sessionId, configId, value } as never))) as { configOptions?: unknown[] | null } | null;
         // An empty reply (some adapters send {}) keeps the options seen so far.
         if (r?.configOptions?.length) options = r.configOptions;
       };
@@ -1864,7 +1940,7 @@ export class SessionManager {
       // Plan-first tickets (R40) start in plan mode; a reopened session keeps the mode it had.
       // shortcut: OpenCode's plan mode has no approval step Boss Man understands, so plan-first tickets run in build mode for it; add one if wanted.
       if (cmd.mode === "plan" && !session.resumed && cmd.agentKind === "claude") {
-        await agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId: "plan" });
+        await this.setupStep(cmd.runId, "options", () => agent.request(methods.agent.session.setMode, { sessionId: session.sessionId, modeId: "plan" }));
       }
       if (!model) {
         const opt = (session.configOptions ?? []).find((o) => (o as { category?: string }).category === "model") as { currentValue?: string } | undefined;
@@ -1877,6 +1953,7 @@ export class SessionManager {
         this.reportedModels.set(cmd.agentKind, seen);
         emit({ type: "runner.models", agentKind: cmd.agentKind, models: choices });
       }
+      this.setupDone(cmd.runId);
       emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }), fence: runFence });
 
       // A session that couldn't be reopened gets the full prompt, so it doesn't miss what the old one knew.

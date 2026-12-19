@@ -1935,6 +1935,12 @@ p.dash-line { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0;
 @media (pointer: coarse) { .mq-front .btn { min-height: 44px; } }
 .mq-next { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .mq-next a { color: var(--accent-ink); }
+/* BOS-3945: a seat's GitHub CI restarts. The latest stays on one line; older ones fold behind a small "+N earlier
+   restarts" so a much-restarted seat doesn't push the queue down. */
+.mq-ci-restarts { display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier > summary { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.mq-ci-earlier ul { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.mq-ci-earlier li { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- Page intros: one lead line and a "More about this" fold (P7, BOS-1278) ---------- */
 /* The fold draws its own chevron (P12) rather than the browser's ▸/▾, which some phones did not show. */
