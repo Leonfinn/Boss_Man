@@ -64,10 +64,17 @@ export function usePoll<T>(load: (signal: AbortSignal) => Promise<T>, everyMs: n
   const [error, setError] = useState<ApiError | null>(null);
   const loadRef = useRef(load);
   loadRef.current = load;
+  // BOS-4121: polls fire every 5-10 s across App and Board; calling setData with a fresh object
+  // reference for an unchanged JSON payload re-renders the entire Board (~700 ms on throttled CPU)
+  // mid-scroll. Skip setData when the serialized payload matches the last delivered one.
+  const lastJsonRef = useRef<string | undefined>(undefined);
+  const hasErrorRef = useRef(false);
   const [tick, setTick] = useState(0);
   const reload = useCallback(() => setTick((t) => t + 1), []);
 
   useEffect(() => {
+    lastJsonRef.current = undefined;
+    hasErrorRef.current = false;
     setData(null);
     setError(null);
   }, [key]);
@@ -99,10 +106,23 @@ export function usePoll<T>(load: (signal: AbortSignal) => Promise<T>, everyMs: n
       try {
         const next = await loadRef.current(new AbortController().signal);
         if (!live) return;
-        setData(next);
-        setError(null);
+        let nextJson: string | undefined;
+        try {
+          nextJson = JSON.stringify(next);
+        } catch {
+          nextJson = undefined;
+        }
+        if (nextJson === undefined || nextJson !== lastJsonRef.current) {
+          lastJsonRef.current = nextJson;
+          setData(next);
+        }
+        if (hasErrorRef.current) {
+          hasErrorRef.current = false;
+          setError(null);
+        }
       } catch (err) {
         if (!live || (err as Error).name === "AbortError") return;
+        hasErrorRef.current = true;
         setError(err instanceof ApiError ? err : new ApiError(0, String(err)));
       } finally {
         running = false;

@@ -8,12 +8,13 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
-import { ciBranchFor, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
+import { ciBranchFor, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, usesGithubCi, ticketRef, type GitHostKind, type MainLogResult, type MergeLineConflictsResult } from "@boss-man/shared";
 import { agents, checkResults, companies, projects, runners, settings, ticketMerges, tickets } from "../db/schema.js";
 import { CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
 import { clearMergeCards } from "./decisions.js";
 import { record } from "./activity.js";
 import { mergeLineApproved } from "./merge-line-conflicts.js";
+import { clearPauseDates } from "./review-holds.js";
 import { MERGE_CARRY_KEY, MERGE_RETARGET_KEY, MERGE_TURN_KEY, MERGE_TURN_MAX_MIN, ReviewError, WAIT_FOR_CI_KEY, type GitTemplates, type LandingView } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
@@ -77,9 +78,11 @@ export async function landing(this: ReviewSelf, ctx: ReviewCtx, ticketId: string
 }
 
 /** BOS-2605: the one wording of the GitHub CI wait: the Merges tab's tag line, mergeState, server_status's holder and seats. */
-export function ciPhaseWords(sinceMs: number, checkEnd?: MergeCheckEnd): string {
+export function ciPhaseWords(sinceMs: number, checkEnd?: MergeCheckEnd, rides?: string): string {
   const passed = checkEnd === undefined ? "" : ` (${checkEndWords(checkEnd)})`;
-  return `waiting for GitHub CI since ${new Date(sinceMs).toISOString().slice(11, 16)} UTC${passed}`;
+  // BOS-4239: a merge-train member that pushed nothing itself waits on the run of the member behind it.
+  const on = rides ? ` on ${rides}'s run, which includes this change,` : "";
+  return `waiting for GitHub CI${on} since ${new Date(sinceMs).toISOString().slice(11, 16)} UTC${passed}`;
 }
 
 /** BOS-2605: does the ticket's merge check hold a check slot now? Without the server queue (or on an error) it doesn't. */
@@ -108,7 +111,7 @@ export async function mergeState(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   // BOS-2605 (F1): holderPhase's order, CI wait first. A landing whose check still holds a slot is "checking": GitHub runs
   // beside it, and the wait only counts once the check is over (the Merges tab's rule).
   const ci = ctx.ciWaits.get(ticketId);
-  if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId))}`;
+  if (ci && !(await holdsCheckSlot(ctx, ticketId))) return `merge ${ciPhaseWords(ci.since, (await endedMergeAt(ctx.db, [ticketId])).get(ticketId), ci.rides)}`;
   const turn = ctx.turnWaits.get(ticketId);
   if (turn) return `merge ${await turnWaitWords(ctx.db, turn)} (since ${at(new Date(turn.since).toISOString())})`;
   const word = { queued: "queued for a check slot", checking: "checking", merging: "merging", waiting_to_retry: "waiting to try again after the runner restarted", retrying_git: "retrying after a push/fetch failure to the git host" }[l.phase ?? "checking"];
@@ -143,7 +146,7 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
   const a = repoUrl ? parseRepoUrl(repoUrl) : null;
   const token = await deps.gitToken?.(t.companyId);
   if (!a || (gitHost !== "github" && gitHost !== "gitea") || !gitApiBase || !token) return null;
-  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+  const cfg = { kind: gitHost as GitHostKind, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" };
   let sha: string;
   let copy: string | undefined;
   try {
@@ -168,6 +171,12 @@ export async function branchChecksOrThrow(this: ReviewSelf, ctx: ReviewCtx, tick
  */
 export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<string | null> {
   try {
+    // BOS-4243: a project set to "before a release only" or "off" never pushes a merge copy, so the "no CI copy yet" line below
+    // would promise one. Say what is true instead; the ticket itself carries the "GitHub CI was not used" line at its merge.
+    const own = await ctx.ticketWithRepo(ticketId, companyId);
+    if (own.gitHost === "github" && !usesGithubCi(own.githubCi) && !own.t.mergeCommit && own.t.systemState !== "done") {
+      return `GitHub CI is not used for this project (set to "${GITHUB_CI_LABELS[githubCiMode(own.githubCi)].label}"): Boss Man pushes no merge copy, so there is no CI run on this ticket.`;
+    }
     const r = await this.branchChecksOrThrow(ticketId, companyId, true);
     if (!r) return null;
     const c = r;
@@ -184,6 +193,9 @@ export async function branchChecksLine(this: ReviewSelf, ctx: ReviewCtx, ticketI
     if (err instanceof NoCiCopy) {
       const l = await this.landing(ticketId);
       const merging = l?.state === "running" && !l.stale;
+      // BOS-4239: stacked ahead in the merge queue, it pushes no copy of its own while the one behind runs for it.
+      const rides = merging ? ctx.ciWaits.get(ticketId)?.rides : undefined;
+      if (rides) return `CI on the merge copy ${err.copy}: not pushed (the merge rides on ${rides}'s GitHub run, which includes this change; it pushes its own only if that run fails or ${rides} leaves the merge queue). The ticket's own branch is never pushed, so there is no CI on it.`;
       return merging
         ? `CI on the merge copy ${err.copy}: not pushed yet (the merge is running and has not reached GitHub). The ticket's own branch is never pushed, so there is no CI on it.`
         : `CI on the merge copy ${err.copy}: no CI copy yet (Boss Man pushes one when a merge or a pre-review check starts). The ticket's own branch is never pushed, so there is no CI on it.`;
@@ -208,7 +220,7 @@ export async function imagesJobLines(this: ReviewSelf, ctx: ReviewCtx, ticketId:
     const a = repoUrl ? parseRepoUrl(repoUrl) : null;
     const token = await deps.gitToken?.(t.companyId);
     if (!a || !token) return null;
-    const cfg = { kind: "github" as const, apiBase: gitApiBase, owner: a.owner, repo: a.repo };
+    const cfg = { kind: "github" as const, apiBase: gitApiBase, owner: a.owner, repo: a.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" };
     const kinds = { started: PREFLIGHT_STARTED_KIND, result: PREFLIGHT_KIND };
     const commit = async (run: WorkflowRun) => {
       const rows = await db.select({ kind: checkResults.kind, sha: checkResults.sha, at: checkResults.at }).from(checkResults).where(and(eq(checkResults.ticketId, t.id), inArray(checkResults.kind, [kinds.started, kinds.result]))).orderBy(desc(checkResults.at)).limit(40);
@@ -245,7 +257,7 @@ export async function ciWaitCount(this: ReviewSelf, ctx: ReviewCtx, refined = fa
 }
 
 /** Every merge this process has running, with its phase, for the merge queue screen (BOS-587). */
-export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[] }; turn?: TurnWait; pushingSince?: string }> {
+export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketId: string; startedAt: string; startedBy: string; phase?: "queued" | "checking" | "merging" | "waiting_to_retry" | "retrying_git"; ci?: { since: string; waiting: string[]; rides?: string }; turn?: TurnWait; pushingSince?: string }> {
   const { landings, phases, ciWaits, turnWaits } = ctx;
   return [...landings.entries()].flatMap(([ticketId, l]) => {
     if (l.state !== "running") return [];
@@ -253,7 +265,7 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
     const turn = turnWaits.get(ticketId);
     // BOS-2479: a push to main under way, the one merge state a runner swap waits for; the Merges tab shows it in Running now.
     const push = pushingSince(ctx, ticketId);
-    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
+    return [{ ticketId, startedAt: l.startedAt, startedBy: l.startedBy, phase: phases.get(ticketId) ?? ("checking" as const), ...(ci ? { ci: { since: new Date(ci.since).toISOString(), waiting: ci.waiting, ...(ci.rides ? { rides: ci.rides } : {}) } } : {}), ...(turn ? { turn } : {}), ...(push ? { pushingSince: push } : {}) }];
   });
 }
 
@@ -264,7 +276,7 @@ export function runningMerges(this: ReviewSelf, ctx: ReviewCtx): Array<{ ticketI
  */
 export function holderPhase(ctx: Pick<ReviewCtx, "landings" | "phases" | "ciWaits" | "turnWaits">, ticketId: string, checkEnd?: MergeCheckEnd): string {
   const ci = ctx.ciWaits.get(ticketId);
-  if (ci) return ciPhaseWords(ci.since, checkEnd);
+  if (ci) return ciPhaseWords(ci.since, checkEnd, ci.rides);
   if (ctx.turnWaits.has(ticketId)) return "waiting for another ticket's landing turn";
   if (ctx.landings.get(ticketId)?.state !== "running") return "no merge running";
   const phase = ctx.phases.get(ticketId) ?? "checking";
@@ -541,7 +553,7 @@ export async function notifyChecks(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   const { db, deps, state: reviewState, ticketWithRepo, prTarget, tellAgent } = ctx;
   const { t, repoUrl, gitHost, gitApiBase } = await ticketWithRepo(ticketId);
   if (!t.pullRequestHead || !t.pullRequestNumber || t.systemState !== "review") return;
-  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase);
+  const { cfg, token } = await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId);
   const c = await deps.gitHosts!.checks(cfg, token, t.pullRequestHead);
   const key = `${t.pullRequestHead}:${c.state}`;
   if ((c.state !== "failed" && c.state !== "passed") || key === t.pullRequestCi) return;
@@ -638,10 +650,10 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
   const { db, deps, ciWaits, prTarget } = ctx;
   const out = { repos: 0, deleted: [] as string[], failed: 0 };
   if (!deps.gitHosts) return out;
-  const rows = await db.select({ companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
+  const rows = await db.select({ id: projects.id, companyId: projects.companyId, repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase }).from(projects).where(eq(projects.gitHost, "github"));
   const seen = new Set<string>(); // not state: local to this call
   for (const p of rows) {
-    const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase).catch(() => null);
+    const target = await prTarget(p.companyId, p.repoUrl, p.gitHost, p.gitApiBase, p.id).catch(() => null);
     if (!target) continue;
     const key = `${target.cfg.apiBase}/${target.cfg.owner}/${target.cfg.repo}`.toLowerCase();
     if (seen.has(key)) continue;
@@ -663,6 +675,12 @@ export async function sweepCiBranches(this: ReviewSelf, ctx: ReviewCtx, maxAgeMs
 export async function setWaitForCi(this: ReviewSelf, ctx: ReviewCtx, on: boolean) {
   const { db } = ctx;
   await db.insert(settings).values({ key: WAIT_FOR_CI_KEY, value: on }).onConflictDoUpdate({ target: settings.key, set: { value: on } });
+  // BOS-4238: the "GitHub CI is paused" card offers this as a way out. A merge it already holds keeps the pause's date, so the date
+  // goes now and those merges start again on Boss Man's own check (the gate skips GitHub's run while this is off).
+  if (!on) {
+    await clearPauseDates(db).catch(() => 0);
+    void this.releaseHolds().catch(() => undefined);
+  }
   return on;
 }
 

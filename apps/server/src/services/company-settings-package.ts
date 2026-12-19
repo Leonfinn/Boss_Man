@@ -38,6 +38,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "runner-hand": "how this server's runner is started",
   merge_brake_off: "an alert marker",
   merge_jam: "an alert marker",
+  ci_token_pause: "a pause marker for this server's second GitHub account after GitHub refused it (BOS-4238); the new server asks GitHub itself",
   merge_slow_note: "an alert marker",
   live_unplaced: "a marker about this server's merges",
   "no-progress": "an alert marker",
@@ -61,6 +62,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   "cost-out-of-band": "a card dedupe key, not a setting",
   fault: "a stuck-work fault card's group key, not a setting",
   "fault-cap": "a card dedupe key, not a setting",
+  "github-rate-limited": "a card dedupe key for a GitHub rate-limit refusal alert, not a setting (BOS-4319)",
 };
 
 /**
