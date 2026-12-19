@@ -112,6 +112,15 @@ Remember to put an empty line after any line you add outside this comment, so th
 
 <!-- Docs checked up to 3cff2aa76d31a124fc43a0f6b9e93f3bcc2bdf35 -->
 
+## 19 December 2026
+
+**Not in an image yet:** comes with the next weekly image (Tuesdays).
+
+- Chat: a reply to your chat message no longer gets lost when the agent's run is slow to start. Boss Man now waits for a slow start instead of giving up. If the run still cannot start, one line in the chat says which step it stopped at and that your message is kept, and Boss Man tries again by itself: at once, then after 5 and 15 minutes, then every 30 minutes, for up to 6 hours. If it fails twice in a row, you get one card about it. This takes full effect after you update the runners.
+- Merge queue: when a merge's GitHub CI run had to start again, its row now says so, for example "Attempt 4 (3 restarts)", with the time and reason of the latest restart. Earlier restarts are folded under "+2 earlier restarts", which you can open. The wait line also gives the total time since the merge took its place in the merge queue, beside the minutes of the current GitHub CI run. A merge whose run never restarted looks as before.
+- Merge queue: a merge that has passed Boss Man's own check and only waits for GitHub CI no longer takes a merge slot, so other approved merges can be checked meanwhile.
+- Runner memory: the card about the runners' memory now says whether `BOSSMAN_RUNNER_MEMORY` is set in your server's `.env`, and gives the step to remove it only when it is. If your launcher is too old to report it, the card says Boss Man cannot tell and why.
+
 ## 18 December 2026
 
 **Not in an image yet:** comes with the next weekly image (Tuesdays).
