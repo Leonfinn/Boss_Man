@@ -17,7 +17,7 @@ import { mergeJamService } from "../src/services/merge-jam.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
 import { record } from "../src/services/activity.js";
-import { lineEvent } from "../src/services/merge-line.js";
+import { lineEvent, passedCheckWaitingToLand } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
 import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
@@ -849,6 +849,69 @@ describe("passed-not-landed: GitHub CI passing after the local merge check (BOS-
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain('"Waiting change" passed its merge check at 13:52 UTC and GitHub CI at 13:55 UTC, the merge check ahead of it ended at 14:20 UTC, and has not landed');
     expect(await ctx.faultCards("seat-no-check")).toHaveLength(0);
+  });
+
+  it("a passed GitHub CI after a failed local check does not excuse the seat while another merge check runs", async () => {
+    clock = at(14, 0);
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", queuedAt: at(13, 25), startedAt: at(13, 30) });
+    const ended = await ctx.ticket("Failed then CI passed");
+    await ctx.job(ended.id, { state: "failed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(ended, at(13, 10), { event: "ci_wait_started", commit: "e".repeat(40) });
+    await event(ended, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: false });
+    await event(ended, at(13, 55), { event: "ci_wait_ended", commit: "e".repeat(40), outcome: "passed", waitedMs: 45 * MIN });
+    const covered = await ctx.ticket("Failed then covered");
+    await ctx.job(covered.id, { state: "failed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(covered, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: false });
+    await event(covered, at(13, 55), { event: "ci_covered", by: "ticket behind", commit: "e".repeat(40) });
+    expect(await passedCheckWaitingToLand(ctx.db, ended.id, ctx.projectId)).toBe(false);
+    expect(await passedCheckWaitingToLand(ctx.db, covered.id, ctx.projectId)).toBe(false);
+  });
+
+  it("a check_ended pass does not excuse the seat when GitHub CI had already failed for that check", async () => {
+    clock = at(14, 0);
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", queuedAt: at(13, 25), startedAt: at(13, 30) });
+    const back = await ctx.ticket("Passed check, failed CI");
+    await ctx.job(back.id, { state: "passed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 47) });
+    await event(back, at(13, 10), { event: "ci_wait_started", commit: "e".repeat(40) });
+    await event(back, at(13, 29), { event: "ci_wait_ended", commit: "e".repeat(40), outcome: "failed", waitedMs: 19 * MIN });
+    await event(back, at(13, 47), { event: "check_ended", check: "merge", way: "queue", passed: true });
+    expect(await passedCheckWaitingToLand(ctx.db, back.id, ctx.projectId)).toBe(false);
+  });
+
+  it("a stale passed job is not excused after a restack or failed attempt followed by a hold row", async () => {
+    clock = at(14, 0);
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", queuedAt: at(13, 25), startedAt: at(13, 30) });
+    const restacked = await ctx.ticket("Restacked then held");
+    await ctx.job(restacked.id, { state: "passed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(restacked, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: true });
+    await event(restacked, at(13, 56), { event: "restacked", why: "ahead_changed", restacks: 1 });
+    await event(restacked, at(13, 58), { event: "hold_started", hold: "train" });
+    const failed = await ctx.ticket("Failed attempt then held");
+    await ctx.job(failed.id, { state: "passed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(failed, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: true });
+    await event(failed, at(13, 56), { event: "attempt_failed", reason: "check_failed" });
+    await event(failed, at(13, 58), { event: "hold_started", hold: "train" });
+    const held = await ctx.ticket("Held after pass");
+    await ctx.job(held.id, { state: "passed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(held, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: true });
+    await event(held, at(13, 58), { event: "hold_started", hold: "train" });
+    expect(await passedCheckWaitingToLand(ctx.db, restacked.id, ctx.projectId)).toBe(false);
+    expect(await passedCheckWaitingToLand(ctx.db, failed.id, ctx.projectId)).toBe(false);
+    expect(await passedCheckWaitingToLand(ctx.db, held.id, ctx.projectId)).toBe(true);
+  });
+
+  it("a flaky rerun pass is a pass while another merge check runs", async () => {
+    clock = at(14, 0);
+    const front = await ctx.ticket("Front change");
+    await ctx.job(front.id, { state: "running", queuedAt: at(13, 25), startedAt: at(13, 30) });
+    const back = await ctx.ticket("Flaky pass");
+    await ctx.job(back.id, { state: "passed", queuedAt: at(13, 5), startedAt: at(13, 10), endedAt: at(13, 52) });
+    await event(back, at(13, 52), { event: "check_ended", check: "merge", way: "queue", passed: true });
+    await event(back, at(13, 53), { event: "rerun", check: "merge", passed: true });
+    expect(await passedCheckWaitingToLand(ctx.db, back.id, ctx.projectId)).toBe(true);
   });
 });
 
