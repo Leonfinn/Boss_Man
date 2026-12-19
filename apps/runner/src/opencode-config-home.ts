@@ -16,6 +16,7 @@
 //  - an already set-up folder: closed as it is.
 import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import { cleanOpencodeConfigDir } from "./protected-files.js";
 
 export type OpencodeConfigHomeResult = {
   /** The folder OpenCode reads its global config from: `<XDG_CONFIG_HOME>/opencode`. */
@@ -44,6 +45,8 @@ export function prepareOpencodeConfigHome(xdgConfigHome: string, opts: { isRoot?
     before = "replaced-link";
   }
   if (before !== "existing") mkdirSync(dir, { mode: 0o755 });
+  // BOS-4417: wipe any planted OpenCode config/plugins (preserving BOS-4044's node_modules/bun.lock/package.json) before re-closing.
+  else cleanOpencodeConfigDir(xdgConfigHome, []);
   // Read and enter, no write: OpenCode's own check for "can I write here" fails, so it skips the install.
   chmodSync(dir, 0o555);
   const isRoot = opts.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);

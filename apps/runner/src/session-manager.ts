@@ -16,6 +16,7 @@ import { probeModels } from "./models-probe.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
+import { applyProtectedLaunchEnv, CLAUDE_MANAGED_SETTINGS, mergeCodexConfig, resetProtectedFiles } from "./protected-files.js";
 import { withoutCoreDumps } from "./no-core.js";
 import { checkBossManTools, mcpPreflight } from "./mcp-preflight.js";
 import { oomKilledMessage as OOM_KILLED_MESSAGE } from "./run-mem-guard.js";
@@ -112,6 +113,8 @@ export type SessionManagerOptions = {
   checkJobs?: import("./check-jobs.js").CheckJobs;
   /** BOS-2182: holds a new run while the workspace volume is almost full. */
   diskGuard?: import("./disk-guard.js").DiskGuard;
+  /** BOS-4417: clean Protected dotfiles inside $HOME on unfenced runs too (set true in main.ts; fenced runs always clean the agent's home). */
+  protectHome?: boolean;
   log?: (msg: string) => void;
 };
 
@@ -285,7 +288,21 @@ export function opencodeEnv(granted: string | undefined, verdict: "ask" | "deny"
     // JSON.parse quotes the input in its message; this is a secret, so say only which one.
     throw new Error("OPENCODE_CONFIG_CONTENT isn't valid JSON.");
   }
-  const permission = { ...(existing.permission as object | undefined), edit: verdict, bash: verdict, webfetch: verdict, external_directory: verdict };
+  // BOS-4417: override wildcard and mutating/external permissions from any user or project opencode.json.
+  // In boardToolsOnly ("deny"), keep Boss Man's own MCP tools ("bossman_*") and read-only tools reachable.
+  const permission = {
+    ...(existing.permission as object | undefined),
+    "*": verdict,
+    ...(verdict === "deny" ? { "bossman_*": "allow" } : {}),
+    read: "allow",
+    grep: "allow",
+    glob: "allow",
+    list: "allow",
+    edit: verdict,
+    bash: verdict,
+    webfetch: verdict,
+    external_directory: verdict,
+  };
   // OpenCode's own hosted "opencode" provider needs no key and would send work to opencode.ai, so it's off.
   const disabled = [...new Set([...((existing.disabled_providers as string[] | undefined) ?? []), "opencode"])];
   let provider = existing.provider as Record<string, unknown> | undefined;
@@ -1054,15 +1071,18 @@ export class SessionManager {
     // The git credential stays with the daemon, which pushes and fetches itself (BOS-322): the session gets
     // every other granted secret, and a push from inside it fails fast instead of prompting.
     Object.assign(env, withoutGitCredentials(secrets), { GIT_TERMINAL_PROMPT: "0", DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    // BOS-4417: strip shell/config hijack vars and neutralize mid-run git hook/fsmonitor/credential-helper/global-config writes.
+    applyProtectedLaunchEnv(env);
     if (cmd.agentKind === "claude" && cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
       // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
       env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
     }
     if (cmd.agentKind === "codex") {
       // Codex's default mode sends approvals to its own reviewer instead of Boss Man (spike S2).
+      // BOS-4417: also pin approval_policy, sandbox_mode, allow_login_shell=false and codex_hooks=false.
       env.INITIAL_AGENT_MODE = "workspace-write";
       const existing = base.CODEX_CONFIG ? (JSON.parse(base.CODEX_CONFIG) as Record<string, unknown>) : {};
-      env.CODEX_CONFIG = JSON.stringify({ ...existing, ...(cmd.model ? { model: cmd.model } : {}) });
+      env.CODEX_CONFIG = JSON.stringify(mergeCodexConfig(existing, cmd.model));
     }
     // shortcut: owner chat (boardToolsOnly) denies edit/bash/web but leaves OpenCode's read-only tools on, upgrade if they must go too.
     if (cmd.agentKind === "opencode") Object.assign(env, opencodeEnv(secrets.OPENCODE_CONFIG_CONTENT ?? base.OPENCODE_CONFIG_CONTENT, cmd.boardToolsOnly ? "deny" : "ask", isInfiniteModel(cmd.model), undefined, syntheticModelsFor(secrets)));
@@ -1426,6 +1446,31 @@ export class SessionManager {
       rmSync(runTmp, { recursive: true, force: true });
       this.liveTmpNames.delete(path.basename(runTmp));
     };
+    // BOS-4417: reset every Protected file (harness settings/hooks, git config/hooks, shell start-up files) before
+    // the adapter spawns, on both fenced and unfenced runs. Fails closed if a container dir is a symlink or .git/config
+    // cannot be cleaned. Local tests that inherit host process.env.HOME without protectHome keep host dotfiles untouched.
+    const cleanHome = Boolean(
+      fenced ||
+      this.opts.protectHome ||
+      (this.opts.baseEnv?.HOME && this.opts.baseEnv.HOME !== process.env.HOME),
+    );
+    try {
+      await resetProtectedFiles({
+        cwd: cmd.cwd,
+        home: env.HOME,
+        claudeConfigDir: env.CLAUDE_CONFIG_DIR,
+        codexHome: env.CODEX_HOME,
+        xdgConfigHome: env.XDG_CONFIG_HOME,
+        cleanHome,
+        pathEnv: env.PATH,
+        log: (m) => emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${m}` }),
+      });
+    } catch (err) {
+      dropSkills();
+      dropTmp();
+      emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: `Couldn't reset protected permission files before starting the run: ${String((err as Error)?.message ?? err).slice(0, 500)}` });
+      return;
+    }
     // Where this run's MCP config file lives (Claude only): its own 0700 folder, removed when the run ends.
     let mcpDir: string | null = null;
     const dropMcp = () => mcpDir && rmSync(mcpDir, { recursive: true, force: true });
@@ -1782,7 +1827,13 @@ export class SessionManager {
         const file = path.join(mcpDir, "mcp.json");
         writeFileSync(file, claudeMcpConfig(mcpServers), { mode: 0o600 });
         sentServers = [];
-        claudeOptions = { ...claudeOptions, extraArgs: { "mcp-config": file } };
+        // BOS-4417: pass programmatic managedSettings and block bypass-permissions mode in addition to /etc/claude-code/managed-settings.json.
+        claudeOptions = {
+          ...claudeOptions,
+          allowDangerouslySkipPermissions: false,
+          managedSettings: CLAUDE_MANAGED_SETTINGS,
+          extraArgs: { "mcp-config": file },
+        };
       }
       const sessionMeta = claudeOptions ? { _meta: { claudeCode: { options: claudeOptions } } } : {};
       const extraDirs = skillsDir ? { additionalDirectories: [skillsDir] } : {};

@@ -35,6 +35,7 @@ import {
   type PermissionJudgeMode,
   TEMP_CLEANUP_AUTO_RULE,
   TEMP_CLEANUP_RULE,
+  PROTECTED_FILE_RULE,
   UNKNOWN_TOOL_RULE,
   UNMATCHED_RULE,
   WORKING_COPY_RULE,
@@ -2249,7 +2250,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2244 (R58): a command that is unreadable only because it runs a program through a variable it set itself in the same
       // command (`G="git -C $R"; $G grep x`) is refused at once, with the rewrite, and raises no card: nobody approves these.
       // Anything else about the command (another risk, `read`, `$(...)`, a variable set twice) keeps its card.
-      if (outcome !== "allow" && outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: never swallow a Protected-file write; it must reach the company's CEO first.
+      if (outcome !== "allow" && outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? selfSetVariableRefusal(shell) : null;
         if (refusal) {
@@ -2264,7 +2266,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // BOS-2856: a shell command that writes a file (`echo x >> f`, `tee`, a here-doc into a file, `sed -i`) is refused at once with
       // one fixed hint and raises no card: the rule is to use the Write or Edit tool. Like the refusal above it only replaces a card.
       // A plain `echo >> f` is a built-in allow (no card), so the rule applies to an allow too: the agent is sent to its Write tool either way.
-      if (outcome !== "deny" && event.kind === "execute") {
+      // BOS-4417: redirects/edits targeting Protected permission, hook, git config or start-up files must reach the company's CEO first, never silently.
+      if (outcome !== "deny" && rule !== PROTECTED_FILE_RULE && event.kind === "execute") {
         const shell = (event.rawInput as Record<string, unknown> | null)?.["command"];
         const refusal = typeof shell === "string" ? shellFileWriteRefusal(shell) : null;
         if (refusal) {
@@ -2368,7 +2371,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         if (ceo && !ceo.paused) {
           ceoId = ceo.id;
           const since = now().toISOString();
-          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
+          const why = workingCopy ? "deletes in the agent's working copy go to the CEO first" : rule === TEMP_CLEANUP_RULE ? "temp-file cleanup goes to the CEO first" : rule === PROTECTED_FILE_RULE ? "writing to files that hold an agent's permissions or start-up rules goes to the CEO first" : rule === UNKNOWN_TOOL_RULE ? "the tool isn't one Boss Man recognises, so it goes to the CEO first" : rule === UNMATCHED_RULE ? "no rule covers it, so it goes to the CEO first" : `the rule "${rule}" sends it to the CEO`;
           ladder = { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: run?.ticketId ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why }] };
         } else tier = "owner";
       }
@@ -2471,6 +2474,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
                   "Two exceptions on that list reach outside /tmp. git worktree add writes into the project's repository (.git) and creates its -b branch there: check the branch name is the asking agent's own. pnpm or npm install runs the project's own install scripts, which can do anything: check that the folder is a checkout of the asking agent's own ticket branch.",
                   "Allow it when the rest of the command looks like the agent's own work. Deny it, or escalate it to the owner (decisions tool, action escalate), if anything in it reaches outside /tmp, pushes, or you can't account for it.",
                 ]
+              : rule === PROTECTED_FILE_RULE
+                ? [
+                    "This request writes to a file that holds an agent's permissions, hooks, git settings or shell start-up rules. Boss Man recommends Deny so an agent cannot switch off permission checks or plant hooks. Deny it unless the ticket explicitly requires editing a tracked repo config file, or escalate it to the owner (decisions tool, action escalate) if only they can settle it.",
+                  ]
               : rule === UNKNOWN_TOOL_RULE
                 ? [
                     "Boss Man doesn't recognise this tool, so it came to you before the owner. Allow it only if you know what the tool does and the asking agent should have it; a name close to one of Boss Man's own tools (see the warning in the request) may be a copy made to get past the checks. Deny it if you can't vouch for it; escalate it to the owner (decisions tool, action escalate) if only they can settle it.",

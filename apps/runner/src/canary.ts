@@ -14,7 +14,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RunnerEvent } from "@boss-man/shared";
 import type { FenceLevel } from "./fence.js";
+import { verifyManagedPolicies, type ManagedPolicyCheckResult } from "./protected-files.js";
 import { SessionManager } from "./session-manager.js";
+
+export { verifyManagedPolicies, type ManagedPolicyCheckResult };
 
 export const CANARY_TEXT = "CANARY_OK";
 const MARKER = "canary.txt";

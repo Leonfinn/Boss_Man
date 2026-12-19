@@ -102,6 +102,11 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 # Docker copies a path's ownership into a fresh named volume only when the path exists in the image, so
 # without this a new volume mounts root-owned and the installer (uid 1000) can't create its folder in it.
 RUN mkdir -p /opt/bossman-claude && chown node:node /opt/bossman-claude
+# BOS-4417: root-owned managed policy locks for Claude Code and Codex so an agent (running as node)
+# cannot relax permission checks, enable hooks or start login shells mid-run or across runs.
+RUN mkdir -p /etc/claude-code /etc/codex && chmod 0755 /etc/claude-code /etc/codex
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/claude-managed-settings.json /etc/claude-code/managed-settings.json
+COPY --chown=root:root --chmod=0644 apps/runner/managed-policy/codex-requirements.toml /etc/codex/requirements.toml
 # The container is the sandbox (agents already run shell commands in it); Chromium's own sandbox
 # needs privileges the runner doesn't have. Both are ignored when the add-on isn't installed.
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium \

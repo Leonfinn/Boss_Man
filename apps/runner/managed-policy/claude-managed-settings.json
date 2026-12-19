@@ -1,0 +1,8 @@
+{
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
+  "disableAllHooks": true,
+  "permissions": {
+    "disableBypassPermissionsMode": "disable"
+  }
+}

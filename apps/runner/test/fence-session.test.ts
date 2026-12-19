@@ -122,8 +122,11 @@ describe.skipIf(!live)("a fenced run", () => {
       CODEX_HOME: path.join(r.home, ".codex"),
       XDG_CACHE_HOME: path.join(r.home, ".cache"),
       CHECK_ALL_LOCK: path.join(r.coordDir, "queue", "check-all"),
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "gc.auto",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_COUNT: "5",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_KEY_4: "gc.auto",
     });
     expect(r.reach.env.npm_config_store_dir).toBe(r.sharedStore);
     // The shared store (BOS-568) is the one writable place outside HOME, so installs don't make a new store per run.
@@ -194,7 +197,7 @@ describe("a run that isn't asked to be fenced", () => {
     const r = await reachRun({ runnerLevel: live ? level : "full" });
     // Today's reach: the agent can change another ticket's file and read other agents' transcripts.
     expect(r.reach).toMatchObject({ wroteInside: true, wroteOutside: true, readSharedClaude: true });
-    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_COUNT: null });
+    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_0: "core.hooksPath" });
     // The check queue's folder is the one change every session gets, so fenced and unfenced checks take turns.
     expect(r.reach.env.CHECK_ALL_LOCK).toBe(path.join(r.coordDir, "queue", "check-all"));
     expect(r.events.find((e) => e.type === "run.started")).not.toHaveProperty("fenced");

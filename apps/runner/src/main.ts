@@ -162,6 +162,7 @@ const sessions = new SessionManager({
   coordDir,
   checkJobs,
   diskGuard,
+  protectHome: true,
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050).
   ...(claudePack.ready && claudePack.dir ? { adapterBins: { claude: adapterBin(claudePack.dir) } } : {}),
   fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },

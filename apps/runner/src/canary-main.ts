@@ -5,10 +5,11 @@
 // (src/claude-pack-main.ts), which runs the same Claude canary once it has installed the pack.
 import { existsSync } from "node:fs";
 import { addonList, canaryAddons } from "./addons.js";
-import { runCanary, type CanaryKind } from "./canary.js";
+import { runCanary, verifyManagedPolicies, type CanaryKind } from "./canary.js";
 import { sandboxSelfTest } from "./fence.js";
 
 const sandbox = sandboxSelfTest();
+const managedPolicies = verifyManagedPolicies();
 // Claude is present only when an executable is pointed at (the pack installer sets CLAUDE_CODE_EXECUTABLE).
 const claudeBin = process.env.CLAUDE_CODE_EXECUTABLE;
 const claudePresent = !!claudeBin && existsSync(claudeBin);
@@ -18,7 +19,7 @@ const skipped: CanaryKind[] = claudePresent ? [] : ["claude"];
 const sessions: Partial<Record<CanaryKind, Awaited<ReturnType<typeof runCanary>>>> = {};
 for (const kind of kinds) sessions[kind] = await runCanary({ agentKind: kind, fence: sandbox.level });
 const addons = await canaryAddons(addonList());
-const ok = Object.values(sessions).every((r) => r.ok) && addons.ok;
+const ok = managedPolicies.ok && Object.values(sessions).every((r) => r.ok) && addons.ok;
 const note = claudePresent ? undefined : "no Claude executable (DR-050: the pack installs it)";
-console.log(JSON.stringify({ ok, sandbox, sessions, skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
+console.log(JSON.stringify({ ok, sandbox, managedPolicies, sessions, skipped, ...(note ? { claudeSkippedBecause: note } : {}), addons }));
 process.exit(ok ? 0 : 1);
