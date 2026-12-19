@@ -833,7 +833,9 @@ if [ "${CHECK_QUICK_PHASE:-}" = heavy ]; then
       files="$kept"
       [ "$left_out" -eq 0 ] || echo "INFO  $left_out test files left out of the whole-repo step ($d): an earlier step of this check ran them (BOS-3878)"
       [ -n "$files" ] || continue
-      [ "$d" != apps/web ] || web_browser_info "$files"
+      # Not on a queued pre-review check that skipped the browser sweep: its SKIP line above is the whole story there, and a
+      # "N of M run" or "all of them run" line would contradict it.
+      if [ "$d" = apps/web ] && ! { pre_review_skip_browser && [[ " ${pkgs[*]-} " == *" apps/web "* ]]; }; then web_browser_info "$files"; fi
       name="$(node -p "require('./$d/package.json').name")"
       # The browser tests of apps/web open the built app (apps/web/dist) and skip when it is missing: build it first, here in
       # the slot, so they really run. The build step after the slot wait is then left out (web_built_early). A browser test

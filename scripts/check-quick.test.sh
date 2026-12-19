@@ -1120,6 +1120,17 @@ notlogged "zz-twice-browser.test.ts" "pre-review web skips unrelated browser tes
 notlogged "removed-browser.test.tsx" "pre-review web skips other unrelated browser test"
 [ "$(grep -cF "pnpm --filter @boss-man/web build" "$LOG")" -eq 1 ] || fail "pre-review web: web built not exactly once: $(cat "$LOG")"
 
+# 1b. (BOS-4294, infra review) With the browser-pick script present, a pre-review check that skipped the browser sweep prints the
+#     SKIP line and no "N of M run" / "all of them run" line beside it (that would contradict it), while the merge gate, which runs the
+#     sweep, does print one. The script is copied in only for these two runs, so the cases around them are unchanged.
+cp "$here/web-browser-tests.mjs" "$repo/scripts/"
+run 0 "pre-review web change with the browser pick present" env BOSSMAN_MERGE_CHECK=1 BOSSMAN_PRE_REVIEW_CHECK=1
+grep -q "^SKIP  whole-repo browser tests (apps/web" "$t/out" || fail "pre-review web (pick present): missing SKIP line: $(cat "$t/out")"
+! grep -q "INFO  browser tests (apps/web)" "$t/out" || fail "pre-review web (pick present): an INFO line contradicts the SKIP line: $(cat "$t/out")"
+run 0 "merge gate with the browser pick present" env BOSSMAN_MERGE_CHECK=1
+grep -q "INFO  browser tests (apps/web): [0-9]* of [0-9]* run" "$t/out" || fail "merge gate (pick present): no browser-pick INFO line: $(cat "$t/out")"
+rm "$repo/scripts/web-browser-tests.mjs"
+
 # 2. Real merge-gate check (no BOSSMAN_PRE_REVIEW_CHECK) and explicit CHECK_QUICK_WHOLE_REPO=1 keep running all 4 browser tests.
 run 0 "merge gate keeps full browser sweep" env BOSSMAN_MERGE_CHECK=1
 ! grep -q "SKIP  whole-repo browser tests" "$t/out" || fail "merge gate printed browser SKIP: $(cat "$t/out")"
