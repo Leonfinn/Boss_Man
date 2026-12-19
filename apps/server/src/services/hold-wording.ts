@@ -186,7 +186,7 @@ function datePatterns(d: HoldDate): RegExp[] {
 
 /** Hold wording a text names: a hold phrase with a date or a bound ("until …", "pending …"). */
 export function findHolds(text: string): Hold[] {
-  const out = new Map<string, Hold>();
+  const out = new Map<string, Hold>(); // not state: local to this call and returned
   for (const rawLine of text.split(/\r?\n+/)) {
     for (const raw of rawLine.split(/(?<=[.!?])\s+/)) {
       const segment = flat(raw.replace(/^[\s>*•\-–—]+/, ""));
