@@ -1149,8 +1149,11 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         // BOS-2855: a follow-up an open check ticket already carries is not opened; say which ticket holds it.
         const joined = opened?.filter((o) => o.joined) ?? [];
         if (joined.length) followUp += `\n\n${joined.map((o) => `Follow-up "${o.title}" was not opened: open check ticket ${o.ref} (#/tickets/${o.id}) already carries ${o.carried.length === 1 ? "its criterion" : "its criteria"} (${o.carried.map((c) => `"${c}"`).join(", ")}) and reports the result on this ticket`).join("; ")}. If it was meant as separate work, create it with create_ticket.`;
-        const made = opened?.filter((o) => !o.joined) ?? null;
-        followUp += made && !made.length && joined.length
+        // BOS-4172: a follow-up is not opened when an open ticket in the project has a similar title; name it, as create_ticket does.
+        const similar = opened?.filter((o) => o.similar) ?? [];
+        if (similar.length) followUp += `\n\n${similar.map((o) => `Follow-up "${o.title}" was not opened: open ticket ${o.similar!.ref} (#/tickets/${o.similar!.id}) in this project has a similar title`).join("; ")}. If one of them already covers it, don't file it again; if yours is different, repeat the move with notDuplicateReason on that followUps entry (one line saying why), and the reason is kept on the new ticket.`;
+        const made = opened?.filter((o) => !o.joined && !o.similar) ?? null;
+        followUp += made && !made.length && (joined.length || similar.length)
           ? ""
           : made
           ? `\n\nBoss Man opened ${made.length === 1 ? "the follow-up" : "the follow-ups"}: ${made.map((o) => `${o.ref} (#/tickets/${o.id}) "${o.title}" for ${o.assignee}${o.feature ? `, kept under the unreleased feature "${o.feature}" because it carries its unfinished criterion` : ", filed with no feature (a delivered feature is baselined)"}${o.carried.length ? `, carrying ${o.carried.length === 1 ? "this criterion" : `these ${o.carried.length} criteria`}: ${o.carried.map((c) => `"${c}"`).join(", ")}` : ""}${o.checks.length ? `, with its long watch on check ticket${o.checks.length > 1 ? "s" : ""} ${o.checks.join(", ")}` : ""}`).join("; ")}. Don't create them again.`
