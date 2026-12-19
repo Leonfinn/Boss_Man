@@ -362,6 +362,8 @@ export type MemoryBudget = {
   peerIdleBytes: number;
   /** BOS-4106: companies whose runner got less than the least it should have (6 GB with an agent), even with every other runner idle. */
   short: string[];
+  /** BOS-4429: BOSSMAN_RUNNER_MEMORY in the host's .env (bytes), or null when it is not set. Absent from an older launcher. */
+  envMemoryCap?: number | null;
   /** What the runners need together, before any scaling. */
   needBytes: number;
   /** What the runners are given together. */
@@ -543,7 +545,7 @@ export function planMemory(cfg: LauncherConfig, slugs: string[], others: HostCon
   const scaled = [...needs].some(([s, p]) => sizes[s]!.memoryBytes < p.memoryBytes);
   // A size over its cap (BOSSMAN_RUNNER_MEMORY, or the 1 GB floor on a tiny host) or a runner short of its least is over.
   const over = short.length > 0 || slugs.some((s) => sizes[s]!.memoryBytes > caps.get(s)!);
-  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, needBytes, runnersBytes, scaled, over }, sizes };
+  return { budget: { hostBytes: host, reserveBytes, otherLimitedBytes, guardBytes, others: limited, unlimited, budgetBytes, peerIdleBytes: PEER_IDLE_BYTES, short, envMemoryCap: cfg.envMemoryCap ?? null, needBytes, runnersBytes, scaled, over }, sizes };
 }
 
 /**

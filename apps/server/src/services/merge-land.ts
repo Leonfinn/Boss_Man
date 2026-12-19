@@ -36,7 +36,8 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
   if (landings.get(ticketId)?.state === "running" && !(await landingStale(ticketId))) throw new ReviewError(409, "This ticket is already being checked and merged. If it waits too long, cancel_merge stops that attempt, then retry_merge starts a fresh one.");
   if (await ownerSignoffOpen(ticketId)) throw new ReviewError(409, "The owner's sign-off is open on this ticket; nothing can merge until it is answered.");
   if (await openHold(db, ticketId)) throw new ReviewHeldError();
-  await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again." });
+  // BOS-4336: the run id lets another CEO run's retry_merge or cancel_merge list this action as someone else's (merge-control-log.ts).
+  await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "merge_retried", summary: "The CEO started the merge again.", detail: { runId: input.causedByRunId ?? null } });
   // An older merge card no longer describes the state of the ticket: this attempt will raise its own if it fails.
   await clearMergeCards(db, ticketId, { by: "system", note: "Replaced by a new merge attempt the CEO started.", at: new Date().toISOString() });
   return this.startLanding(ticketId, "the CEO (retrying the merge)", input.causedByRunId);
@@ -49,13 +50,13 @@ export async function retryMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: str
  * wait for GitHub's next poll, and retry_merge or the owner's merge button starts a fresh one. It never skips a check, and it
  * stops nothing on GitHub's side. Refused for a ticket with no attempt running, so a press on an idle ticket changes nothing.
  */
-export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, input: { by: string; byAgentId?: string | null; companyId: string }): Promise<{ stopped: true }> {
+export async function cancelMerge(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, input: { by: string; byAgentId?: string | null; companyId: string; runId?: string | null }): Promise<{ stopped: true }> {
   const { db, landings, ticketWithRepo } = ctx;
   const { t } = await ticketWithRepo(ticketId, input.companyId);
   if (t.systemState !== "review") throw new ReviewError(409, "That ticket isn't in review, so it has no merge attempt to stop.");
   if (landings.get(ticketId)?.state !== "running") throw new ReviewError(409, "No merge attempt is running on that ticket, so there is nothing to stop.");
   await recordCancelled(db, t, input.by);
-  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.` });
+  await record(db, { companyId: t.companyId, ...(input.byAgentId ? { agentId: input.byAgentId } : {}), ticketId, kind: "merge_cancelled", summary: `${input.by} stopped the merge attempt, so it gave up its place in line. The ticket is still approved and in review; the merge can be started again.`, detail: { runId: input.runId ?? null } });
   return { stopped: true };
 }
 
@@ -431,7 +432,7 @@ export async function retryHeldBy(this: ReviewSelf, ctx: ReviewCtx, mergedId: st
     const ok = await this.startLanding(h.id, `Boss Man (the ticket it waited for, "${m.title}", has merged)`).then(() => true, () => false);
     if (!ok) continue;
     started.push(h.id);
-    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.` });
+    await record(db, { companyId: h.companyId, ticketId: h.id, kind: "merge_retried", summary: `"${m.title}" merged, so the merge this ticket was waiting for was started again. Nothing to do.`, detail: { by: "system" } });
   }
   return started;
 }

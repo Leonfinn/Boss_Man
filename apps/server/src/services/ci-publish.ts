@@ -431,7 +431,9 @@ export async function publishAndWait(deps: PublishDeps, prep: { commit: string; 
 }
 
 /** Whether the files a branch changed need GitHub's own jobs: workflows or image paths (the changes job's images_paths in ci.yml). */
-export const CI_IMAGES_PATHS = /(^|\/)Dockerfile|^docker-compose|^deploy\/|^scripts\/|^skills\/|^pnpm-lock\.yaml|^\.github\/workflows\/|^apps\/runner\/|^apps\/updater\/|check-worker|^packages\/shared\/src\/protocol/;
+// BOS-4270: "check-worker" names the real check-worker code paths, not any path whose name contains those words: a docs or
+// site-guide file called check-workers.md used to match and start GitHub's image and CI jobs for a docs-only branch.
+export const CI_IMAGES_PATHS = /(^|\/)Dockerfile|^docker-compose|^deploy\/|^scripts\/|^skills\/|^pnpm-lock\.yaml|^\.github\/workflows\/|^apps\/runner\/|^apps\/updater\/|^apps\/server\/src\/(services\/check-workers|routes\/check-worker-socket)\.|^apps\/web\/src\/pages\/settings\/[Cc]heck[Ww]orkers|^apps\/web\/src\/pages\/settings\/check-worker-compose|^deploy\/check-worker\/|^packages\/shared\/src\/protocol/;
 export const touchesGithubOnlyJobs = (files: string[]) => files.some((f) => CI_IMAGES_PATHS.test(f));
 /**
  * BOS-1664 (security, F1): GitHub runs the workflow files of whatever commit is pushed, with a token the workflow can widen, so

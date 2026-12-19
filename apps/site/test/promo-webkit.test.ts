@@ -1,10 +1,10 @@
-import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { describeInOneBrowser } from "./site-browser.js";
 
 // BOS-4135: in Safari the home page's silent loop drew two pictures at once (the owner's screenshot, 11 Dec): the
 // still/poster stayed above the playing loop. The site's own `img { display: block }` beat the browser's built-in
@@ -17,53 +17,9 @@ import { build } from "../scripts/build.mjs";
 // has a box, and the loop fills its frame edge to edge. Any element that carries the `hidden` attribute must have no
 // box at all, which is the site-wide rule the fix adds.
 //
-// Needs WebKit and the playwright module (apps/site/package.json). On a laptop without the browser it skips; at the
-// merge gate or when BOSSMAN_REQUIRE_BROWSER is set, a missing browser fails the check, so a green run there always
-// measured the real page. GitHub CI's `CI / check` job runs every package's suite on ubuntu-latest, which does not
-// install Playwright WebKit, so `CI` alone must not be strict here or this file fails there (BOS-4146 is adding WebKit
-// to GitHub's `check` job for all site browser tests).
-
-const strict = Boolean(process.env.BOSSMAN_MERGE_CHECK || process.env.BOSSMAN_REQUIRE_BROWSER);
-type Page = {
-  goto: (url: string, opts?: { waitUntil?: "load" }) => Promise<unknown>;
-  evaluate: <T>(fn: () => T) => Promise<T>;
-  waitForFunction: <T>(fn: () => T, arg?: unknown, opts?: { timeout?: number }) => Promise<unknown>;
-  close: () => Promise<void>;
-};
-type Context = { newPage: () => Promise<Page>; close: () => Promise<void> };
-type Browser = {
-  newPage: (opts?: { viewport?: { width: number; height: number } }) => Promise<Page>;
-  newContext: (opts?: { viewport?: { width: number; height: number }; reducedMotion?: "reduce" | "no-preference" }) => Promise<Context>;
-  close: () => Promise<void>;
-};
-
-let reason = "";
-async function launch(): Promise<Browser | null> {
-  let webkit: { launch: () => Promise<Browser> };
-  try {
-    webkit = createRequire(import.meta.url)("playwright").webkit;
-  } catch {
-    try {
-      webkit = createRequire(path.join(process.cwd(), "package.json"))("playwright").webkit;
-    } catch {
-      reason = "the playwright module is not installed (the site package has it; a check runner image may need it from the global install)";
-      return null;
-    }
-  }
-  try {
-    return await webkit.launch();
-  } catch (error) {
-    reason = `no WebKit could be started (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
-    return null;
-  }
-}
-
-const browser = await launch();
-afterAll(async () => {
-  await browser?.close();
-});
-
-const needsBrowser = strict ? it : it.skipIf(!browser);
+// This runs in WebKit only (BOS-3846: WebKit plays the mp4 loop where headless Chromium often cannot), so it uses the
+// shared harness's single-engine form (BOS-4146). The harness starts the browser, shares the missing-browser skip/fail
+// rule (skip on a laptop, fail at the merge gate and on GitHub CI), and gives each case the settled WebKit browser.
 
 let tmp = "";
 let out = "";
@@ -101,14 +57,10 @@ afterAll(() => {
   if (tmp) rmSync(tmp, { recursive: true, force: true });
 });
 
-describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
-  needsBrowser("has WebKit to drive the home page", () => {
-    expect(browser, `rendering needs WebKit: ${reason}`).not.toBeNull();
-  });
-
+describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit (BOS-4135)", (browserTest) => {
   for (const [size, width, height] of [["laptop", 1720, 1000], ["phone", 390, 844]] as const) {
-    needsBrowser(`at ${width}px with the loop playing, only the loop is drawn and it fills the frame edge to edge`, async () => {
-      const context = await browser!.newContext({ viewport: { width, height }, reducedMotion: "no-preference" });
+    browserTest(`at ${width}px (${size}) with the loop playing, only the loop is drawn and it fills the frame edge to edge`, async (browser) => {
+      const context = await browser.newContext({ viewport: { width, height }, reducedMotion: "no-preference" });
       const page = await context.newPage();
       try {
         await page.goto(`${base}/`, { waitUntil: "load" });
@@ -148,8 +100,8 @@ describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
     });
   }
 
-  needsBrowser("draws no box for any element that carries the hidden attribute", async () => {
-    const context = await browser!.newContext({ viewport: { width: 1720, height: 1000 }, reducedMotion: "no-preference" });
+  browserTest("draws no box for any element that carries the hidden attribute", async (browser) => {
+    const context = await browser.newContext({ viewport: { width: 1720, height: 1000 }, reducedMotion: "no-preference" });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/`, { waitUntil: "load" });
@@ -173,8 +125,8 @@ describe("Home page promo loop draws one picture in WebKit (BOS-4135)", () => {
     }
   });
 
-  needsBrowser("still shows the still and its Play button when reduced motion is on, with the loop not drawn", async () => {
-    const context = await browser!.newContext({ viewport: { width: 1720, height: 1000 }, reducedMotion: "reduce" });
+  browserTest("still shows the still and its Play button when reduced motion is on, with the loop not drawn", async (browser) => {
+    const context = await browser.newContext({ viewport: { width: 1720, height: 1000 }, reducedMotion: "reduce" });
     const page = await context.newPage();
     try {
       await page.goto(`${base}/`, { waitUntil: "load" });
