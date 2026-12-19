@@ -302,7 +302,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 This is for a build-from-source install, whose backups are files in the install folder. Backups made before Boss Man locked them down may be readable by everyone, and they hold password hashes and logins. List them with:
 
-```sh
+```sh Run on the Linux machine, as root
 find $B -maxdepth 1 -type f \( -name 'bossman-*.sql.gz' -o -name 'rebuild-*.sql.gz' -o -name 'restore-test-*.sql.gz' -o -name 'before-*.sql.gz' -o -name 'db-backup-before-*.sql.gz' -o -name 'opencode-data-backup-*.tar.gz' -o -name 'penpot-*.tar' \) -perm /077 -print
 ```
 

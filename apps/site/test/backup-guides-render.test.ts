@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -53,6 +53,11 @@ const pages = [
       { snippet: "boss-man-keys.tgz", must: "umask 077 &&" },
       { snippet: "before-restore-", must: "umask 077;" },
     ],
+    shots: [
+      { name: "backups", title: "Backups made before each update" },
+      { name: "keys", title: "Copy the two keys" },
+      { name: "restore", title: "Restore the live database" },
+    ],
   },
   {
     path: "/guides/troubleshooting.html",
@@ -60,6 +65,7 @@ const pages = [
       { snippet: "opencode-data-backup-*.tar.gz", must: "-perm /077 -print" },
       { snippet: "db-backup-before-*.sql.gz", must: "before-*.sql.gz" },
     ],
+    shots: [{ name: "older-backups", title: "Older backups can be read by every user on the machine" }],
   },
 ];
 
@@ -70,7 +76,7 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
   ] as const) {
     browserTest(
       `${width}px (${size}): every changed backup command is drawn inside the window`,
-      async (browser) => {
+      async (browser, engineName) => {
         const page = await browser.newPage({ viewport: { width, height } });
         try {
           for (const target of pages) {
@@ -82,6 +88,31 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
                 if (!container) return null;
                 const box = container.getBoundingClientRect();
                 const cs = getComputedStyle(container);
+                const block = container.closest(".g-code");
+                const copy = block?.querySelector(".copy")?.getBoundingClientRect();
+                const codeEl = container.tagName === "PRE" ? container.querySelector("code") : null;
+                // A Range rect spans the whole line box, including its half-leading; the glyphs sit in the middle.
+                // Shrink each line box to the font's height so a button that touches only the empty leading is not
+                // called a collision, while one drawn over the command text is. Collisions within 2px are rounding.
+                const codeStyle = codeEl ? getComputedStyle(codeEl) : null;
+                const fontSize = codeStyle ? parseFloat(codeStyle.fontSize) || 0 : 0;
+                const lineHeight = codeStyle ? parseFloat(codeStyle.lineHeight) || fontSize : 0;
+                const halfLeading = Math.max(0, (lineHeight - fontSize) / 2);
+                const textRects = codeEl
+                  ? (() => {
+                      const range = document.createRange();
+                      range.selectNodeContents(codeEl);
+                      return Array.from(range.getClientRects()).map((r) => ({
+                        left: r.left,
+                        right: r.right,
+                        top: r.top + halfLeading,
+                        bottom: r.bottom - halfLeading,
+                      }));
+                    })()
+                  : [];
+                const overlaps = (r: { left: number; right: number; top: number; bottom: number }, c: { left: number; right: number; top: number; bottom: number }) =>
+                  Math.min(r.right, c.right) - Math.max(r.left, c.left) > 2 &&
+                  Math.min(r.bottom, c.bottom) - Math.max(r.top, c.top) > 2;
                 return {
                   text: container.textContent ?? "",
                   left: box.left,
@@ -89,6 +120,11 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
                   width: box.width,
                   height: box.height,
                   drawn: box.width > 0 && box.height > 0 && cs.visibility !== "hidden" && cs.display !== "none",
+                  isBlock: container.tagName === "PRE",
+                  copy: copy ? { left: copy.left, right: copy.right, top: copy.top, bottom: copy.bottom } : null,
+                  hasLabel: Boolean(block?.querySelector(".g-code-label")),
+                  preBox: { left: box.left, right: box.right, top: box.top, bottom: box.bottom },
+                  copyOverText: copy ? textRects.some((r) => overlaps(r, copy)) : false,
                 };
               };
               return {
@@ -103,6 +139,42 @@ describeInBrowsers("Backup guide commands render on laptop and phone (BOS-4375)"
               expect(item.measured!.text, `${target.path}: ${item.snippet}`).toContain(item.must);
               expect(item.measured!.left, `${target.path}: ${item.snippet} starts off screen`).toBeGreaterThanOrEqual(-1);
               expect(item.measured!.right, `${target.path}: ${item.snippet} runs off screen`).toBeLessThanOrEqual(width + 1);
+              if (item.measured!.isBlock) {
+                expect(item.measured!.copy, `${target.path}: ${item.snippet} has no Copy button`).not.toBeNull();
+                expect(item.measured!.hasLabel, `${target.path}: ${item.snippet} has no code label above the Copy button`).toBe(true);
+                expect(
+                  item.measured!.copyOverText,
+                  `${target.path}: the Copy button covers ${item.snippet} at ${width}px: ${JSON.stringify({ copy: item.measured!.copy, pre: item.measured!.preBox })}`,
+                ).toBe(false);
+              }
+            }
+            if (process.env.BOSSMAN_SCRATCH) {
+              const shotsDir = path.join(process.env.BOSSMAN_SCRATCH, "shots");
+              mkdirSync(shotsDir, { recursive: true });
+              for (const shot of target.shots) {
+                await page.evaluate((title: string) => {
+                  const heading = Array.from(document.querySelectorAll(".g-main h2, .g-main h3")).find((el) => (el.textContent ?? "").includes(title));
+                  if (heading) window.scrollTo(0, Math.max(0, heading.getBoundingClientRect().top + window.scrollY - 16));
+                }, shot.title);
+                const clip = await page.evaluate((title: string) => {
+                  const heading = Array.from(document.querySelectorAll(".g-main h2, .g-main h3")).find((el) => (el.textContent ?? "").includes(title));
+                  if (!heading) return null;
+                  const section: Element[] = [heading];
+                  let next = heading.nextElementSibling;
+                  while (next && !/^H[23]$/.test(next.tagName)) {
+                    section.push(next);
+                    next = next.nextElementSibling;
+                  }
+                  const rects = section.map((el) => el.getBoundingClientRect()).filter((r) => r.width > 0 || r.height > 0);
+                  const top = Math.max(0, Math.min(...rects.map((r) => r.top)) - 8);
+                  const bottom = Math.min(window.innerHeight, Math.max(...rects.map((r) => r.bottom)) + 8);
+                  return { x: 0, y: top, width: window.innerWidth, height: bottom - top };
+                }, shot.title);
+                if (!clip) throw new Error(`${target.path}: no heading "${shot.title}" for screenshot ${shot.name}`);
+                await (
+                  page as unknown as { screenshot: (opts: { path: string; clip: typeof clip }) => Promise<unknown> }
+                ).screenshot({ path: path.join(shotsDir, `${shot.name}-${engineName}-${width}.png`), clip });
+              }
             }
           }
         } finally {
