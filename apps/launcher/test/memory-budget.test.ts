@@ -152,12 +152,13 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(planMemory({ ...cfg, companies: { one: { agents: 0, checks: false } } }, ["one"], others).sizes.one!.memoryBytes).toBe(2 * GIB);
   });
 
-  it("counts a BOSSMAN_RUNNER_MEMORY size as it is, and says when it is more than one runner may have", () => {
+  it("counts a BOSSMAN_RUNNER_MEMORY size as it is, says when it is more than one runner may have, and reports whether it is set", () => {
     // The 9 December stopgap (9 GB each) fits now: one runner may have 40 − 6 − 6 − 2 − 2 = 24 GB.
     const cfg = { ...pushed, companies, hostMemoryBytes: 40 * GIB, envMemoryCap: 9 * GIB };
     const { budget, sizes } = planMemory(cfg, ["big", "small1", "small2"], others);
     expect(Object.values(sizes).map((s) => s.memoryBytes)).toEqual([9 * GIB, 9 * GIB, 9 * GIB]);
-    expect(budget).toMatchObject({ scaled: false, over: false, runnersBytes: 27 * GIB });
+    expect(budget).toMatchObject({ scaled: false, over: false, runnersBytes: 27 * GIB, envMemoryCap: 9 * GIB });
+    expect(planMemory({ ...cfg, envMemoryCap: undefined }, ["big", "small1", "small2"], others).budget!.envMemoryCap).toBeNull();
     // 25 GB each is more than any one runner may have there.
     expect(planMemory({ ...cfg, envMemoryCap: 25 * GIB }, ["big", "small1", "small2"], others).budget!.over).toBe(true);
   });

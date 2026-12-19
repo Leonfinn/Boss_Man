@@ -55,7 +55,7 @@ jobs:
           WEEKLY: "47 4 * * 0"
         run: |
           # images_paths: Docker builds and container tests, which the runner can't do (it has no Docker socket).
-          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|check-worker|^packages/shared/src/protocol'
+          images_paths='(^|/)Dockerfile|^docker-compose|^deploy/|^scripts/|^skills/|^pnpm-lock\.yaml|^\.github/workflows/|^apps/runner/|^apps/updater/|^apps/server/src/(services/check-workers|routes/check-worker-socket)\.|^apps/web/src/pages/settings/[Cc]heck[Ww]orkers|^apps/web/src/pages/settings/check-worker-compose|^deploy/check-worker/|^packages/shared/src/protocol'
           # The nightly run builds no images; the weekly run and a run by hand build everything.
           if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$SCHEDULE" != "$WEEKLY" ]; then
             printf 'check=true\nimages=false\nhoststeps=true\nweb=true\n' >>"$GITHUB_OUTPUT"; exit 0
@@ -497,7 +497,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/img"
           docker save boss-man-server:ci boss-man-launcher:current boss-man-netguard:current | gzip -1 > "$RUNNER_TEMP/img/images-${{ matrix.arch }}.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: images-${{ matrix.arch }}
           path: ${{ runner.temp }}/img/images-${{ matrix.arch }}.tar.gz
@@ -590,7 +590,7 @@ jobs:
         ports:
           - 5000:5000
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/in
       - name: Join each image's two architectures and check both are in it
